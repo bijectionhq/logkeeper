@@ -595,7 +595,7 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
     use journal_contract::Journal;
 
     use crate::stream::{
-        repair::{Outcome, repair_lost},
+        repair::{Outcome, Repairer},
         wire::{test_anchor, test_genesis, test_member},
         writer::Writer,
     };
@@ -703,7 +703,8 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
         TcpTransport::new(&repairer_credentials, routes, Duration::from_secs(5)).unwrap(),
     );
     let repair_writer = Writer::new(repairer.clone(), ids.clone(), test_anchor()).unwrap();
-    let report = repair_lost(&*repairer, &repair_writer, &ids, ids[2], &[]).await;
+    let repairer = Repairer::new(repairer, repair_writer, ids.clone(), Duration::ZERO);
+    let report = repairer.repair(ids[2], &[]).await;
     // The journal stream named the lost keeper too.
     assert_eq!(report.pending(), 0, "{report:?}");
     let repaired = report

@@ -161,6 +161,14 @@ impl Network {
             .ensemble()
     }
 
+    /// Whether `keeper` dropped its records of `stream` on a `Discard`.
+    pub(super) fn departed(&self, keeper: KeeperId, stream: StreamId) -> bool {
+        self.state.lock().nodes[slot(keeper)]
+            .as_ref()
+            .and_then(|engine| engine.streams.get(&stream))
+            .is_some_and(|stream| stream.departed)
+    }
+
     /// Restart `keeper` with the newer history key `signer`, keeping its old one.
     pub(super) fn rekey(&self, keeper: KeeperId, signer: journal_history::Signer) {
         let mut state = self.state.lock();

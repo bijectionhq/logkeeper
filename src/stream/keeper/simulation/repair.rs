@@ -1,12 +1,15 @@
-//! Seeded keeper loss with automatic repair racing a live writer on the shipped keeper.
-//! Interim: P9 rewrites this simulation with the repairer.
+//! Seeded keeper loss with automatic repair racing a live writer on the shipped keeper
+//! (`writer-driven-endgame.md`, section 5.6).
 //!
 //! Each seed loses one keeper's disk, then runs the repairer against a parked stream and
 //! an active stream while the active writer keeps appending and taking the stream back
-//! whenever it is fenced. A survivor can drop out during repair (a second loss) and a
-//! repair pass can be cut off mid-replacement (a repairer crash). The final state must
-//! be the replacement ensemble on every member, with every acknowledged record durable
-//! and the active stream's history linearizable.
+//! whenever it is fenced. The repairer acts on a stream only once its holders report it
+//! idle, so it can seal a writer that was merely quiet. A survivor can drop out during
+//! repair (a second loss) and a repair pass can be cut off mid-replacement (a repairer
+//! crash). In one seed in four, a spare also holds a learner copy of both streams that no
+//! change will ever admit: the repairer must discard it. The final state must be the
+//! replacement ensemble on every member, with every acknowledged record durable and the
+//! active stream's history linearizable.
 
 use std::{
     sync::{
@@ -21,16 +24,24 @@ use journal_contract::{
     conformance::history::{Op, Value},
 };
 
-use super::network::{ENSEMBLE, LEARNER, Network, sleep};
-use crate::stream::writer::Writer;
+use super::network::{ENSEMBLE, LEARNER, Network, SPARE, sleep};
 use super::{
-    E1, History, LIMITS, NEW, OLD, READER, STREAM, STREAM_GENESIS, network::random, payload, position, writer,
+    E1, History, LIMITS, NEW, OLD, READER, STREAM, STREAM_GENESIS, network::random, payload,
+    position, writer,
 };
-use crate::stream::{keeper::Limits, repair::repair_lost, wire::*};
+use crate::stream::{
+    keeper::Limits,
+    repair::{Outcome, Repairer},
+    wire::*,
+    writer::Writer,
+};
 
 static PARKED_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(2, ENSEMBLE));
 static PARKED: LazyLock<StreamId> = LazyLock::new(|| PARKED_GENESIS.stream_id());
 static REPAIRER: Identity = Identity::from_static("urn:logkeeper:client:repair");
+/// How long every holder must report a stream idle before the repairer acts.
+/// The live writer pauses for longer than this between some of its appends.
+const IDLE_AFTER: Duration = Duration::from_millis(20);
 
 /// Fails every call after its budget, as if the repairer process died there.
 struct Crashing {
@@ -113,7 +124,14 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     );
     // The spare enrolls in the zone of the keeper the seed loses.
     network.enroll(LEARNER, zones[(seed % 3) as usize]);
-    let keepers = [ENSEMBLE[0], ENSEMBLE[1], ENSEMBLE[2], LEARNER];
+    // One seed in four leaves a learner copy behind on a spare that no change
+    // admits: its zone is a survivor's, so no replacement ever takes it.
+    let orphan = seed % 4 == 1;
+    let mut keepers = vec![ENSEMBLE[0], ENSEMBLE[1], ENSEMBLE[2], LEARNER];
+    if orphan {
+        network.enroll(SPARE, zones[((seed + 1) % 3) as usize]);
+        keepers.push(SPARE);
+    }
     let history = Arc::new(History::new(&network));
 
     // A parked stream: its writer commits and goes away.
@@ -131,8 +149,27 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
         }
     }
     let old = writer(&network, &OLD, ENSEMBLE);
-    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
+    history
+        .call(&old, &OLD, Op::Create(STREAM_GENESIS.clone()))
+        .await
+        .unwrap();
     sleep(18).await;
+    if orphan {
+        for genesis in [&*STREAM_GENESIS, &*PARKED_GENESIS] {
+            let join = Request::Join {
+                stream: genesis.stream_id(),
+                authority: journal_history::Authority {
+                    journal: Vec::new(),
+                    genesis: genesis.clone(),
+                    links: Vec::new(),
+                },
+            };
+            assert_eq!(
+                network.client(&OLD).call(SPARE, join).await.unwrap(),
+                Reply::Joined
+            );
+        }
+    }
     assert_eq!(
         position(history.call(&old, &OLD, Op::Seal(E1)).await),
         Lsn(0)
@@ -191,8 +228,9 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
         inner: network.client(&REPAIRER),
         history: history.clone(),
     });
-    let repairing_writer = |transport: &Arc<dyn Transport>| {
-        Writer::new(transport.clone(), keepers, test_anchor()).unwrap()
+    let repairer_on = |transport: &Arc<dyn Transport>| {
+        let writer = Writer::new(transport.clone(), keepers.clone(), test_anchor()).unwrap();
+        Repairer::new(transport.clone(), writer, keepers.clone(), IDLE_AFTER)
     };
     // Repair passes, the first cut off after a seeded number of calls.
     let repairing = async {
@@ -205,15 +243,12 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
             inner: Arc::new(crashing),
             history: history.clone(),
         });
-        let first = repair_lost(
-            &*crashing,
-            &repairing_writer(&crashing),
-            &keepers,
-            target,
-            &[],
-        )
-        .await;
-        if first.pending() > 0 {
+        let first = repairer_on(&crashing).repair(target, &[]).await;
+        if first
+            .outcomes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
+        {
             hits.push("repairer crash");
         }
         let mut done = first.pending() == 0 && first.listed > 0;
@@ -221,14 +256,7 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
             if done {
                 break;
             }
-            let report = repair_lost(
-                &*repairer,
-                &repairing_writer(&repairer),
-                &keepers,
-                target,
-                &[],
-            )
-            .await;
+            let report = repairer_on(&repairer).repair(target, &[]).await;
             done = report.pending() == 0;
             sleep(25).await;
         }
@@ -256,17 +284,28 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     }
     network.isolate(None);
     // Converge: passes after the faults end must finish every stream.
-    let converging = repairing_writer(&repairer);
-    let mut report = repair_lost(&*repairer, &converging, &keepers, target, &[]).await;
+    let converging = repairer_on(&repairer);
+    let mut report = converging.repair(target, &[]).await;
     for _ in 0..4 {
         if report.pending() == 0 {
             break;
         }
         sleep(30).await;
-        report = repair_lost(&*repairer, &converging, &keepers, target, &[]).await;
+        report = converging.repair(target, &[]).await;
     }
     assert_eq!(report.pending(), 0, "seed {seed}: {report:?}");
     hits.push("keeper loss repaired");
+    if orphan {
+        // The pass that finished the change, or an earlier one, dropped the
+        // spare's copies and kept only the chain.
+        for stream in [*STREAM, *PARKED] {
+            assert!(
+                network.departed(SPARE, stream),
+                "seed {seed}: the orphan learner copy of {stream:?} stayed"
+            );
+        }
+        hits.push("orphan learner discarded");
+    }
 
     for stream in [*STREAM, *PARKED] {
         for keeper in next {
@@ -340,6 +379,7 @@ async fn seeded_keeper_loss_repair() {
             "repairer crash",
             "second loss during repair",
             "live writer fenced by repair",
+            "orphan learner discarded",
         ] {
             assert!(
                 coverage.contains_key(event),

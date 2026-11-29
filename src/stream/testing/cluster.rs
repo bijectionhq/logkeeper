@@ -25,7 +25,7 @@ use super::{
 use crate::stream::{
     journal,
     keeper::{self, Keeper, Limits},
-    repair::{self, Report},
+    repair::{Repairer, Report},
     timed::TimedOriginalClock,
     transport::{self, Credentials, HistoryConfig, SyncMode, TcpTransport},
     wire::{KeeperId, Reply, Request, Transport},
@@ -763,11 +763,14 @@ impl Cluster {
     }
 
     /// One repairer pass for `lost` (H3): every stream that names it is
-    /// sealed by the harness identity and reconfigured onto a spare.
+    /// sealed by the harness identity and reconfigured onto a spare, and
+    /// stale copies are discarded. The pass does not wait for a stream to be
+    /// idle, so it acts at once.
     pub async fn repair_now(&self, lost: KeeperId) -> io::Result<Report> {
         let transport = self.transport(HARNESS_PRINCIPAL)?;
-        let repairer = self.journal(HARNESS_PRINCIPAL)?;
-        Ok(repair::repair_lost(&*transport, &repairer, &self.ids(), lost, &[]).await)
+        let writer = self.journal(HARNESS_PRINCIPAL)?;
+        let repairer = Repairer::new(transport, writer, self.ids(), Duration::ZERO);
+        Ok(repairer.repair(lost, &[]).await)
     }
 
     /// Takes `stream` over with the harness identity at a fresh epoch, so

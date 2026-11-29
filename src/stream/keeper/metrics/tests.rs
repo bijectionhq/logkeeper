@@ -23,16 +23,6 @@ const ALERTS: [&str; 11] = [
     "LogkeeperCertificationLagging",
 ];
 
-/// The repairer's families (section 12.3), which the repairer's exporter
-/// renders once it lands.
-const REPAIRER: [&str; 5] = [
-    "logkeeper_repair_keepers_lost",
-    "logkeeper_streams_degraded",
-    "logkeeper_streams_lost",
-    "logkeeper_repair_pending",
-    "logkeeper_reconfigurations_total",
-];
-
 const RULES: &str = include_str!("../../../../deploy/prometheus/logkeeper-alerts.yml");
 const DASHBOARD: &str = include_str!("../../../../deploy/grafana/logkeeper.json");
 
@@ -346,7 +336,8 @@ async fn a_cluster_exports_every_series_the_alerts_and_dashboard_name() {
         assert!(value(body, "logkeeper_certified_lag_records_max") <= 3.0);
         rendered.extend(families(body));
     }
-    rendered.extend(REPAIRER.iter().map(|name| name.to_string()));
+    // The repairer exports its own families (section 12.3).
+    rendered.extend(families(&crate::stream::repair::Gauges::default().render(&Default::default())));
     for (file, source) in [("alert rules", RULES), ("dashboard", DASHBOARD)] {
         let names = named(source);
         assert!(names.len() >= 10, "{file} names too few series");

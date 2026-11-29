@@ -735,7 +735,7 @@ with no live writer, including the journal stream.
    proposer's last mutation.
 4. Seal at `max(promised) + 1` with the repairer identity, using the same `Writer`, then
    call `Writer::reconfigure`. The `Seal` link records the repairer's tenure.
-5. Report each stream as `Reconfigured`, `Degraded` (no spare) or `Lost`.
+5. Report each stream as `Reconfigured`, `Degraded` (no spare), `Lost`, or `Active` (step 3 skipped it).
 6. Send `Discard` to orphan learners and departed copies.
 
 The idle test only decides when to act. If a quiet writer is actually live:
@@ -1093,8 +1093,13 @@ Keeper (`logkeeper keeper --config FILE`):
 Repairer:
 
 ```json
-{ "tls": {...}, "journal_url": "...", "anchor": "PATH", "lane_timeout_secs": 5, "idle_after_secs": 60, "probe_secs": 1 }
+{ "tls": {...}, "journal_url": "...", "anchor": "PATH", "lane_timeout_secs": 5, "idle_after_secs": 60, "probe_secs": 1,
+  "metrics_listen": "127.0.0.1:9449" }
 ```
+
+`metrics_listen` is optional. When set, the repairer serves the gauges and the counter of section 12.3 there. A
+stream that a pass left alone because a holder was active counts as pending until a later pass acts on it, so
+`logkeeper_repair_pending` stays above zero for a stream that no writer ever repairs.
 
 Consumer: `journalUrl` (named entries, spares included) and `journalTrustAnchor`.
 

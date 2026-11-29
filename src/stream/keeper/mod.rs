@@ -9,7 +9,7 @@ mod ledger;
 pub mod offline;
 #[cfg(test)]
 pub(super) mod memory;
-mod metrics;
+pub(crate) mod metrics;
 mod round;
 mod rules;
 mod state;

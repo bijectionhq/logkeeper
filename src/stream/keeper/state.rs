@@ -4,12 +4,11 @@ use std::{
     io,
     path::PathBuf,
     sync::Arc,
-    time::Instant,
 };
 
 use bytes::{Bytes, BytesMut};
 use journal_history::LinkKind;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use super::{
     chain::{self, Chain},

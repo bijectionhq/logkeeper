@@ -655,8 +655,7 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             // The repairer's configuration names the keepers, the TLS
             // identity and the anchor.
             let config = logkeeper::stream::repair::Config::read(std::path::Path::new(config))?;
-            let transport = std::sync::Arc::new(config.transport()?);
-            let writer = config.writer(transport.clone())?;
+            let (transport, writer, _) = config.open()?;
             if verb == "enroll" {
                 // The keeper names its newest key and zone, and proves it holds the key.
                 let enrolled = journal::enrolled(&*transport, keeper).await?;

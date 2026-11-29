@@ -1,28 +1,36 @@
-//! Automatic repair of writer-driven streams after a keeper is lost.
+//! The repairer (`writer-driven-endgame.md`, sections 5.6 and 5.7).
 //!
-//! Interim (P9 rewrites the repairer, `writer-driven-endgame.md` section 5.6):
-//! the repairer is an ordinary writer with its own identity. For each stream
-//! whose ensemble names the lost keeper, it seals at a fresh epoch above every
-//! promise it observed and then calls the same `Writer::reconfigure_lost` a
-//! live writer uses, which chooses a spare from the verified roster, catches
-//! it up and commits the `Reconfigure` link on both ensembles. Safety rests on
-//! the keeper rules alone: epochs fence other proposers, including a live
-//! writer, and time only decides when to start.
+//! It handles only what a writer cannot: streams with no live writer,
+//! including the journal stream. For a lost keeper it lists the copies that
+//! name it, leaves every stream alone unless each reachable holder reports it
+//! idle, then seals the stream above every promise it observed and calls the
+//! same `Writer::reconfigure_lost` a live writer uses. There is one
+//! mechanism, not two. It then sends `Discard` to the orphan learners that a
+//! failed change left behind and to the departed member.
+//!
+//! Safety rests on the keeper rules alone: epochs fence other proposers,
+//! including a live writer that was only quiet, and a keeper accepts a
+//! `Discard` only against a verified chain that excludes it. Time only
+//! decides when to start. The repairer keeps no state between passes.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use futures::future::join_all;
 use journal_contract::{Journal, JournalError};
 
 use crate::stream::{
     proposer::driver,
     wire::*,
-    writer::{Reconfiguration, Writer},
+    writer::{Reconfiguration, Writer, WriterStats},
 };
 
 #[cfg(feature = "stream")]
 mod daemon;
 #[cfg(feature = "stream")]
-pub use daemon::{Config, KeeperEntry, USAGE, command};
+pub use daemon::{Config, USAGE, command};
+
+#[cfg(all(test, feature = "testing"))]
+mod tests;
 
 /// Fresh-epoch attempts per stream in one pass when another proposer fences the repairer.
 const ATTEMPTS: usize = 3;
@@ -32,6 +40,12 @@ const ATTEMPTS: usize = 3;
 pub enum Outcome {
     /// The stream no longer names the lost keeper. `epoch` is the repairer's seal.
     Reconfigured { epoch: Epoch },
+    /// The stream's chain already excludes the lost keeper; only stale
+    /// copies named it, and the repairer discarded them.
+    Discarded,
+    /// A holder reported activity within `idle_after`: a writer may be live
+    /// and replaces the member itself, so the repairer left the stream alone.
+    Active,
     /// No roster keeper qualifies as a spare.
     Degraded,
     /// A second member of the stream's ensemble is lost too.
@@ -45,6 +59,8 @@ pub enum Outcome {
 pub struct Report {
     /// Streams found on reachable keepers whose ensemble names the lost keeper.
     pub listed: usize,
+    /// Copies a keeper dropped on a `Discard` of this pass.
+    pub discarded: usize,
     pub outcomes: Vec<(StreamId, Outcome)>,
 }
 
@@ -53,76 +69,266 @@ impl Report {
     pub fn pending(&self) -> usize {
         self.outcomes
             .iter()
-            .filter(|(_, outcome)| matches!(outcome, Outcome::Degraded | Outcome::Failed(_)))
+            .filter(|(_, outcome)| {
+                matches!(
+                    outcome,
+                    Outcome::Active | Outcome::Degraded | Outcome::Failed(_)
+                )
+            })
             .count()
     }
 }
 
-/// Move every stream off `lost`. `keepers` are the keepers to list streams
-/// on, and `unavailable` lists keepers that must not be asked, such as
-/// keepers that are also declared lost.
-pub async fn repair_lost(
-    transport: &dyn Transport,
-    writer: &Writer,
-    keepers: &[KeeperId],
-    lost: KeeperId,
-    unavailable: &[KeeperId],
-) -> Report {
-    let streams = affected(transport, keepers, lost, unavailable).await;
-    let mut report = Report {
-        listed: streams.len(),
-        outcomes: Vec::with_capacity(streams.len()),
-    };
-    for stream in streams.into_keys() {
-        let outcome = repair_stream(transport, writer, keepers, lost, stream).await;
-        report.outcomes.push((stream, outcome));
-    }
-    report
+/// The repairer's gauges (section 12.3): the snapshot of its latest passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gauges {
+    /// Keepers currently declared lost.
+    pub keepers_lost: u64,
+    /// Streams the passes found with no spare.
+    pub streams_degraded: u64,
+    /// Streams the passes found with a second member lost.
+    pub streams_lost: u64,
+    /// Streams that still need a pass.
+    pub pending: u64,
 }
 
-/// The streams whose ensemble names `lost`, as listed by every reachable keeper.
-pub async fn affected(
-    transport: &dyn Transport,
-    keepers: &[KeeperId],
-    lost: KeeperId,
-    unavailable: &[KeeperId],
-) -> BTreeMap<StreamId, [KeeperId; 3]> {
-    let mut found = BTreeMap::new();
-    for &keeper in keepers {
-        if keeper == lost || unavailable.contains(&keeper) {
-            continue;
-        }
-        let mut after = StreamId(0);
-        loop {
-            let request = Request::List {
-                cursor: after,
-                member: lost,
-                max: LIST_MAX,
-            };
-            let reply =
-                tokio::time::timeout(driver::RPC_TIMEOUT, transport.call(keeper, request)).await;
-            let Ok(Ok(Reply::Listed { streams })) = reply else {
-                break;
-            };
-            let complete = streams.len() < LIST_MAX as usize;
-            for (stream, ensemble) in &streams {
-                if *stream <= after {
-                    break;
+impl Gauges {
+    /// The gauges after one pass per lost keeper, `reports` in order.
+    pub fn of<'a>(keepers_lost: usize, reports: impl IntoIterator<Item = &'a Report>) -> Self {
+        let mut gauges = Self {
+            keepers_lost: keepers_lost as u64,
+            ..Self::default()
+        };
+        for report in reports {
+            gauges.pending += report.pending() as u64;
+            for (_, outcome) in &report.outcomes {
+                match outcome {
+                    Outcome::Degraded => gauges.streams_degraded += 1,
+                    Outcome::Lost => gauges.streams_lost += 1,
+                    _ => {}
                 }
-                found.entry(*stream).or_insert(*ensemble);
             }
-            match streams.last() {
-                Some((last, _)) if !complete && *last > after => after = *last,
-                _ => break,
-            }
+        }
+        gauges
+    }
+
+    /// The repairer's Prometheus text: its four gauges and the repairing
+    /// writer's `logkeeper_reconfigurations_total`.
+    pub fn render(&self, writer: &WriterStats) -> String {
+        let mut out = String::new();
+        for (name, help, value) in [
+            (
+                "logkeeper_repair_keepers_lost",
+                "Keepers the repairer currently declares lost.",
+                self.keepers_lost,
+            ),
+            (
+                "logkeeper_streams_degraded",
+                "Streams the repairer found with no spare for a lost member.",
+                self.streams_degraded,
+            ),
+            (
+                "logkeeper_streams_lost",
+                "Streams the repairer found with a second member lost.",
+                self.streams_lost,
+            ),
+            (
+                "logkeeper_repair_pending",
+                "Streams that still name a lost keeper and need another pass.",
+                self.pending,
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+            ));
+        }
+        out.push_str(&writer.render());
+        out
+    }
+}
+
+/// The copies of one stream that name the lost keeper, as keepers list them.
+struct Copies {
+    /// The ensemble a keeper's copy lists.
+    ensemble: [KeeperId; 3],
+    /// Keepers whose copy lists an ensemble that excludes them.
+    learners: Vec<KeeperId>,
+}
+
+/// The repairer: its identity's writer and the keepers it may ask.
+pub struct Repairer {
+    transport: Arc<dyn Transport>,
+    writer: Writer,
+    keepers: Vec<KeeperId>,
+    idle_after: Duration,
+}
+
+impl Repairer {
+    /// `keepers` are the keepers to list streams on, spares included.
+    /// `writer` must send through `transport`. A stream is acted on only
+    /// when every reachable holder reports it idle for `idle_after`.
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        writer: Writer,
+        keepers: Vec<KeeperId>,
+        idle_after: Duration,
+    ) -> Self {
+        Self {
+            transport,
+            writer,
+            keepers,
+            idle_after,
         }
     }
-    found
+
+    /// The repairing writer, for its `stats()`.
+    pub fn writer(&self) -> &Writer {
+        &self.writer
+    }
+
+    /// One pass for `lost`: move every idle stream off it and discard the
+    /// copies that no longer belong. `unavailable` lists keepers that must
+    /// not be asked, such as keepers that are also declared lost.
+    pub async fn repair(&self, lost: KeeperId, unavailable: &[KeeperId]) -> Report {
+        let streams = self.affected(lost, unavailable).await;
+        let mut report = Report {
+            listed: streams.len(),
+            ..Report::default()
+        };
+        // A lost keeper that does not answer one `Discard` is not asked again.
+        let mut lost_answers = true;
+        for (stream, copies) in streams {
+            let holders: Vec<_> = copies
+                .ensemble
+                .into_iter()
+                .chain(copies.learners.iter().copied())
+                .filter(|keeper| *keeper != lost && !unavailable.contains(keeper))
+                .collect();
+            if !self.idle(stream, &holders).await {
+                report.outcomes.push((stream, Outcome::Active));
+                continue;
+            }
+            let outcome = match self.writer.verified_authority(stream).await {
+                Ok((_, governing)) if !governing.contains(&lost) => Outcome::Discarded,
+                Ok(_) => {
+                    repair_stream(&*self.transport, &self.writer, &self.keepers, lost, stream).await
+                }
+                Err(error) => Outcome::Failed(format!("chain: {error}")),
+            };
+            if matches!(
+                outcome,
+                Outcome::Reconfigured { .. } | Outcome::Discarded | Outcome::Degraded
+            ) {
+                let mut orphans = copies.learners;
+                if lost_answers {
+                    orphans.push(lost);
+                }
+                let (dropped, lost_replied) = self.discard(stream, &orphans, lost).await;
+                report.discarded += dropped;
+                lost_answers &= lost_replied;
+            }
+            report.outcomes.push((stream, outcome));
+        }
+        report
+    }
+
+    /// The streams whose ensemble names `lost`, as listed by every reachable
+    /// keeper (section 5.6, step 2).
+    async fn affected(
+        &self,
+        lost: KeeperId,
+        unavailable: &[KeeperId],
+    ) -> BTreeMap<StreamId, Copies> {
+        let mut found: BTreeMap<StreamId, Copies> = BTreeMap::new();
+        for &keeper in &self.keepers {
+            if keeper == lost || unavailable.contains(&keeper) {
+                continue;
+            }
+            let mut after = StreamId(0);
+            loop {
+                let request = Request::List {
+                    cursor: after,
+                    member: lost,
+                    max: LIST_MAX,
+                };
+                let reply =
+                    tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(keeper, request))
+                        .await;
+                let Ok(Ok(Reply::Listed { streams })) = reply else {
+                    break;
+                };
+                let complete = streams.len() < LIST_MAX as usize;
+                for (stream, ensemble) in &streams {
+                    if *stream <= after {
+                        break;
+                    }
+                    let copies = found.entry(*stream).or_insert(Copies {
+                        ensemble: *ensemble,
+                        learners: Vec::new(),
+                    });
+                    if !ensemble.contains(&keeper) && !copies.learners.contains(&keeper) {
+                        copies.learners.push(keeper);
+                    }
+                }
+                match streams.last() {
+                    Some((last, _)) if !complete && *last > after => after = *last,
+                    _ => break,
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether every reachable holder reports `stream` idle for `idle_after`.
+    async fn idle(&self, stream: StreamId, holders: &[KeeperId]) -> bool {
+        let idle_ms = u64::try_from(self.idle_after.as_millis()).unwrap_or(u64::MAX);
+        join_all(
+            holders
+                .iter()
+                .map(|&keeper| check(&*self.transport, keeper, stream)),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .all(|view| view.idle_ms >= idle_ms)
+    }
+
+    /// Send `Discard` to each of `orphans` that the stream's newest verified
+    /// chain no longer names (section 5.7). Returns the copies dropped and
+    /// whether `lost`, if asked, replied: a keeper that never answers is down.
+    async fn discard(
+        &self,
+        stream: StreamId,
+        orphans: &[KeeperId],
+        lost: KeeperId,
+    ) -> (usize, bool) {
+        let Ok((authority, governing)) = self.writer.verified_authority(stream).await else {
+            return (0, true);
+        };
+        let mut dropped = 0;
+        let mut lost_replied = true;
+        for &keeper in orphans.iter().filter(|keeper| !governing.contains(keeper)) {
+            let request = Request::Discard {
+                stream,
+                authority: authority.clone(),
+            };
+            let reply =
+                tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(keeper, request))
+                    .await;
+            match reply {
+                Ok(Ok(Reply::Discarded)) => dropped += 1,
+                // The keeper refused: its own chain keeps it a member.
+                Ok(Ok(_)) => {}
+                _ => lost_replied &= keeper != lost,
+            }
+        }
+        (dropped, lost_replied)
+    }
 }
 
 /// The highest epoch any reachable keeper of `keepers` promised for `stream`.
 async fn promised(transport: &dyn Transport, keepers: &[KeeperId], stream: StreamId) -> Epoch {
-    futures::future::join_all(
+    join_all(
         keepers
             .iter()
             .map(|&keeper| check(transport, keeper, stream)),
@@ -136,7 +342,7 @@ async fn promised(transport: &dyn Transport, keepers: &[KeeperId], stream: Strea
 }
 
 /// Seal one stream above every promise a reachable keeper reports, then
-/// replace `lost`.
+/// replace `lost` (section 5.6, step 4). It does not test idleness.
 pub async fn repair_stream(
     transport: &dyn Transport,
     writer: &Writer,
