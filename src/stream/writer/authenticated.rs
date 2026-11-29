@@ -200,12 +200,10 @@ impl Writer {
             let signed = certify(&self.io, keys, &stream, size).await?;
             for (keeper, reply) in ask_all(&self.io, &stream, &AuthRequest::Status).await {
                 if let Ok(AuthReply::Status {
-                    ingested,
-                    floor,
-                    complete: false,
+                    complete: false, ..
                 }) = reply
                 {
-                    seed(&self.io, stream.id, keeper, ingested, floor, &signed).await?;
+                    seed(&self.io, stream.id, keeper, &signed).await?;
                 }
             }
             Ok(())
@@ -337,10 +335,10 @@ async fn certify(
                 signatures.sort_by_key(|signature| signature.keeper);
                 let signed = SignedHead { head, signatures };
                 if signed.verify(keys).is_ok() {
-                    for (keeper, ingested, floor) in std::mem::take(&mut missing) {
+                    for keeper in std::mem::take(&mut missing) {
                         let (io, id, signed) = (io.clone(), stream.id, signed.clone());
                         tokio::spawn(async move {
-                            let _ = seed(&io, id, keeper, ingested, floor, &signed).await;
+                            let _ = seed(&io, id, keeper, &signed).await;
                         });
                     }
                     return Ok(signed);
@@ -348,8 +346,8 @@ async fn certify(
                 // Two shares over one statement that still fail is a key-set fault.
                 errors.push(JournalError::Corrupted);
             }
-            Ok(AuthReply::Missing { ingested, floor }) => {
-                missing.push((keeper, ingested, floor));
+            Ok(AuthReply::Missing { .. }) => {
+                missing.push(keeper);
                 errors.push(JournalError::Unavailable);
             }
             Ok(AuthReply::Unsupported) => errors.push(JournalError::Unsupported),
@@ -361,17 +359,42 @@ async fn certify(
     Err(refusal(&errors))
 }
 
-/// Copy the leaves `ingested + 1 .. floor` from the head's signers to `target`.
+/// Copy the leaves `target` lacks below its floor from the head's signers.
 /// The target installs them only if they extend to the signed root through its
 /// own records, so a faulty relay cannot plant leaves.
-async fn seed(
-    io: &Io,
-    stream: StreamId,
-    target: KeeperId,
-    ingested: u64,
-    floor: Lsn,
-    signed: &SignedHead,
-) -> Result<()> {
+///
+/// Seeds of one target and stream run one at a time: the keeper stages a single
+/// seed per stream and restarts it at any page that begins at its ledger's end,
+/// so interleaved pages from two seeds would fail with a gap. Each seed reads the
+/// target's status after it gets its turn, so a seed that waited finds the work
+/// done instead of starting over.
+async fn seed(io: &Io, stream: StreamId, target: KeeperId, signed: &SignedHead) -> Result<()> {
+    let turn = io
+        .seeding
+        .lock()
+        .entry((stream, target))
+        .or_default()
+        .clone();
+    let result = {
+        let _turn = turn.lock().await;
+        seed_turn(io, stream, target, signed).await
+    };
+    let mut seeding = io.seeding.lock();
+    // The map and this call hold the only references when no other seed waits.
+    if Arc::strong_count(&turn) == 2 {
+        seeding.remove(&(stream, target));
+    }
+    result
+}
+
+async fn seed_turn(io: &Io, stream: StreamId, target: KeeperId, signed: &SignedHead) -> Result<()> {
+    let (ingested, floor) = match ask(io, target, stream, &AuthRequest::Status).await? {
+        AuthReply::Status { complete: true, .. } => return Ok(()),
+        AuthReply::Status {
+            ingested, floor, ..
+        } => (ingested, floor),
+        _ => return Err(JournalError::Unavailable),
+    };
     let end = floor.0.saturating_sub(1);
     if ingested >= end || signed.head.size < end {
         return Ok(());

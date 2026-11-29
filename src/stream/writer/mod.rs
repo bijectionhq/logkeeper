@@ -53,6 +53,11 @@ struct Io {
     proposal: u128,
     /// Most pending records one lane sends in a single keeper append.
     append_records: usize,
+    /// One authenticated-history seed at a time per stream and target keeper. A
+    /// keeper stages one seed per stream, so two concurrent seeds would restart
+    /// each other's staging.
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
+    seeding: Mutex<HashMap<(StreamId, KeeperId), Arc<AsyncMutex<()>>>>,
 }
 
 type Heads = Vec<oneshot::Sender<Result<Lsn>>>;
@@ -89,6 +94,7 @@ impl Writer {
                 transport,
                 proposal: uuid::Uuid::new_v4().as_u128(),
                 append_records: append::APPEND_RECORDS,
+                seeding: Mutex::default(),
             }),
             keepers,
             streams: Arc::default(),
@@ -106,6 +112,7 @@ impl Writer {
             transport: self.io.transport.clone(),
             proposal: self.io.proposal,
             append_records: records,
+            seeding: Mutex::default(),
         });
         self
     }

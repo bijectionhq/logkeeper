@@ -481,3 +481,124 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
     let signers: Vec<_> = signed.signatures.iter().map(|s| s.keeper).collect();
     assert_eq!(signers, [second, spare]);
 }
+
+/// A spare that lacks more than one leaf page is seeded while a certify started
+/// the same seed in the background. The two seeds take turns, so their pages
+/// never interleave in the spare's single staging file.
+#[tokio::test]
+async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
+    use bytes::Bytes;
+    use futures::future::join_all;
+    use journal_contract::Journal;
+
+    use crate::stream::{
+        authenticated::protocol::LEAF_PAGE,
+        repair::{Member, Outcome, Roster, repair_lost},
+        writer::Writer,
+    };
+
+    const RECORDS: u64 = LEAF_PAGE as u64 * 2 + 100;
+    let ids = [1, 2, 3, 4].map(KeeperId);
+    let [first, second, lost, spare] = ids;
+    let directories: Vec<_> = ids.iter().map(|_| tempdir().unwrap()).collect();
+    let keepers = ids
+        .iter()
+        .zip(&directories)
+        .map(|(&id, dir)| {
+            let authentication = Authentication {
+                signer: Signer::new(id, JOURNAL, pair(id)),
+                keys: Arc::new(installed()),
+            };
+            let keeper = Keeper::open_authenticated(
+                dir.path(),
+                id,
+                Limits::default(),
+                Arc::new(Allow),
+                None,
+                authentication,
+            )
+            .unwrap();
+            (id, keeper)
+        })
+        .collect();
+    let fleet = Arc::new(Fleet {
+        keepers,
+        down: parking_lot::Mutex::default(),
+    });
+    let client = || {
+        Writer::new(fleet.clone(), ids)
+            .unwrap()
+            .with_authentication(installed())
+            .unwrap()
+    };
+
+    let writer = client();
+    writer.create(A).await.unwrap();
+    for id in [first, second, lost] {
+        fleet.until(id, |_| true).await;
+    }
+    assert_eq!(writer.seal(A, Epoch(1)).await, Ok(Lsn(0)));
+    for chunk in (1..=RECORDS).collect::<Vec<_>>().chunks(256) {
+        let appended =
+            join_all(chunk.iter().map(|&at| {
+                writer.append(A, Epoch(1), Lsn(at), Bytes::from(format!("record-{at}")))
+            }))
+            .await;
+        for (&at, result) in chunk.iter().zip(appended) {
+            assert_eq!(result, Ok(Lsn(at)));
+        }
+    }
+    // Keep one record so the spare can check the seeded leaves against it.
+    writer.trim(A, Epoch(1), Lsn(RECORDS - 1)).await.unwrap();
+    for id in [first, second] {
+        fleet.until(id, |view| view.floor == Lsn(RECORDS)).await;
+    }
+
+    fleet.down.lock().push(lost);
+    let roster = Roster::new(
+        ids.iter()
+            .zip(["a", "b", "c", "c"])
+            .map(|(&id, zone)| Member {
+                id,
+                zone: zone.into(),
+            }),
+    );
+    let report = repair_lost(&*fleet, &roster, lost, &[]).await;
+    let moved = match report.outcomes[..] {
+        [(stream, Outcome::Repaired { ensemble, .. })] if stream == A => ensemble,
+        _ => panic!("{report:?}"),
+    };
+    assert!(matches!(
+        fleet.status(spare).await,
+        AuthReply::Status {
+            ingested: 0,
+            complete: false,
+            ..
+        }
+    ));
+
+    let repairer = client();
+    repairer.bind_ensemble(A, moved).unwrap();
+    // The certify finds the spare missing and seeds it in the background, while
+    // the explicit seed starts on the same spare.
+    let (head, seeded) = tokio::join!(
+        repairer.authenticated_head(A, None),
+        repairer.seed_authenticated(A),
+    );
+    head.unwrap();
+    assert_eq!(seeded, Ok(()));
+    assert!(matches!(
+        fleet.status(spare).await,
+        AuthReply::Status {
+            ingested: RECORDS,
+            complete: true,
+            ..
+        }
+    ));
+    fleet.down.lock().push(first);
+    let signed = repairer.authenticated_head(A, None).await.unwrap();
+    signed.verify(&installed()).unwrap();
+    assert_eq!(signed.head.size, RECORDS);
+    let signers: Vec<_> = signed.signatures.iter().map(|s| s.keeper).collect();
+    assert_eq!(signers, [second, spare]);
+}
