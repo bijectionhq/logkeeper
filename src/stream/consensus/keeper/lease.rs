@@ -45,7 +45,7 @@ use tokio::time::timeout;
 
 use super::{Engine, Reply, Request, catalog_stream};
 use crate::{
-    server::durability::{sync_directory, sync_file},
+    stream::keeper::durability::{sync_directory, sync_file},
     stream::consensus::{authority::Grant, decisions},
 };
 

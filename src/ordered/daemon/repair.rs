@@ -9,7 +9,7 @@ use crate::ordered::{
     replication::{DurableVoter, RepairSeed, transport::RemoteVoter},
     service::Coordinator,
 };
-use crate::server::durability::sync_directory;
+use crate::stream::keeper::durability::sync_directory;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};

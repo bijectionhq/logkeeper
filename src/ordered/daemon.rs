@@ -26,7 +26,7 @@ use crate::ordered::{
         wire::{self, Operation, Reply},
     },
 };
-use crate::server::durability::sync_directory;
+use crate::stream::keeper::durability::sync_directory;
 use receipt_keys::ReceiptKeys;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

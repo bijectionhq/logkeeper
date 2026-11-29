@@ -60,7 +60,7 @@ use super::{
     state::{Command, Outcome, TimedRecord},
     storage::{self, Authority, Disk, Enrollment, FollowerAppend, LogStore, Record, StateMachine},
 };
-use crate::server::durability::SyncMode;
+use crate::stream::keeper::durability::SyncMode;
 use crate::stream::consensus::Voters;
 use crate::stream::{transport, wire::KeeperId};
 use admission::ReplicationIngress;

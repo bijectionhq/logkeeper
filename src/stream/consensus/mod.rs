@@ -41,7 +41,7 @@ use serde::{
 };
 
 pub use super::transport::Credentials;
-pub use crate::server::durability::SyncMode;
+pub use crate::stream::keeper::durability::SyncMode;
 pub use address::Address;
 pub use authority::{Grant, Recovered, RecoveryRecord, RecoverySource};
 pub use client::Client;

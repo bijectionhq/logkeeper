@@ -340,7 +340,7 @@ impl SimCluster {
                 offload: options
                     .offload
                     .then(|| offload_config(&dir.path().join("offload"))),
-                sync_mode: crate::server::durability::SyncMode::Fsync,
+                sync_mode: crate::stream::keeper::durability::SyncMode::Fsync,
                 retired: BTreeSet::new(),
             };
             provision(&config);

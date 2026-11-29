@@ -11,7 +11,7 @@ use crate::ordered::{
     replication::{DurableVoter, transport::RemoteVoter},
     service::Coordinator,
 };
-use crate::server::durability::{sync_directory, sync_file};
+use crate::stream::keeper::durability::{sync_directory, sync_file};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{

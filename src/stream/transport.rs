@@ -46,7 +46,7 @@ use super::{
 };
 
 mod timed_original;
-pub use crate::server::durability::SyncMode;
+pub use crate::stream::keeper::durability::SyncMode;
 pub use timed_original::ClockConfig;
 pub(crate) use timed_original::{read_mount, verify_signature};
 

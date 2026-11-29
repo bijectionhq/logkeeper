@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Engine, Group};
-use crate::server::durability::{sync_directory, sync_file};
+use crate::stream::keeper::durability::{sync_directory, sync_file};
 
 /// The mode's file in the keeper's data directory.
 pub(super) const MODE_FILE: &str = "operator-mode.json";

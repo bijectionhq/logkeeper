@@ -212,7 +212,7 @@ fn segment_path(segments: &Path, sequence: u64) -> PathBuf { segments.join(forma
 
 fn sync_directory(directory: &Path, fsync: bool) -> Result<()> {
     if !fsync { return Ok(()); }
-    super::durability::sync_directory(directory).map_err(|error| io_error(directory, error))
+    crate::stream::keeper::durability::sync_directory(directory).map_err(|error| io_error(directory, error))
 }
 
 fn list_segments(segments: &Path, remove_temporary: bool) -> Result<BTreeMap<u64, PathBuf>> {
@@ -295,7 +295,7 @@ fn write_identity(data_dir: &Path, path: &Path, identity: &str, fsync: bool) -> 
     let mut file = OpenOptions::new().create(true).truncate(true).write(true)
         .open(&temporary).map_err(|error| io_error(&temporary, error))?;
     file.write_all(identity.as_bytes()).map_err(|error| io_error(&temporary, error))?;
-    if fsync { super::durability::sync_file(&file).map_err(|error| io_error(&temporary, error))?; }
+    if fsync { crate::stream::keeper::durability::sync_file(&file).map_err(|error| io_error(&temporary, error))?; }
     fs::rename(&temporary, path).map_err(|error| io_error(path, error))?;
     sync_directory(data_dir, fsync)
 }
@@ -372,7 +372,7 @@ impl Journal {
             if end < length {
                 if Some(index) != last_index { return Err(corrupt(path, format!("a damaged record at {end} before the last segment"))); }
                 let file = OpenOptions::new().write(true).open(path).map_err(|error| io_error(path, error))?;
-                file.set_len(end).and_then(|_| super::durability::sync_file(&file)).map_err(|error| io_error(path, error))?;
+                file.set_len(end).and_then(|_| crate::stream::keeper::durability::sync_file(&file)).map_err(|error| io_error(path, error))?;
             }
             if Some(index) != last_index { files.insert(*sequence, Arc::new(File::open(path).map_err(|error| io_error(path, error))?)); }
             total += end;
@@ -388,7 +388,7 @@ impl Journal {
         let identity = if let Some(identity) = identity {
             identity
         } else {
-            if fsync { super::durability::sync_file(&file).map_err(|error| io_error(&path, error))?; }
+            if fsync { crate::stream::keeper::durability::sync_file(&file).map_err(|error| io_error(&path, error))?; }
             sync_directory(&segments, fsync)?;
             write_identity(data_dir, identity_path, &candidate, fsync)?;
             candidate
@@ -665,7 +665,7 @@ impl Journal {
     pub fn cache_bytes(&self) -> usize { self.cache.lock().bytes() }
 
     fn sync(&self, file: &File, path: &Path) -> Result<()> {
-        if self.fsync { super::durability::sync_file(file).map_err(|error| io_error(path, error))?; }
+        if self.fsync { crate::stream::keeper::durability::sync_file(file).map_err(|error| io_error(path, error))?; }
         Ok(())
     }
 }

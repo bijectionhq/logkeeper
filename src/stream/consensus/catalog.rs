@@ -16,7 +16,7 @@ use std::{
 use crate::stream::consensus::legacy::{JournalError, Lsn, StreamId};
 use tokio::{sync::Mutex, time::Instant};
 
-use crate::server::durability::{sync_directory, sync_file};
+use crate::stream::keeper::durability::{sync_directory, sync_file};
 
 use super::{
     Genesis, Stage, authority, invalid,

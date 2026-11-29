@@ -7,7 +7,7 @@ use crate::ordered::admission::matches_fingerprint;
 use super::slot_header::{
     DESCRIPTOR_BYTES, HEADER, decode_header, encode_descriptor, encode_header, matches_slot,
 };
-use crate::server::durability::sync_directory;
+use crate::stream::keeper::durability::sync_directory;
 use bytes::{Buf, Bytes};
 use fs2::FileExt;
 use parking_lot::Mutex;

@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{Command, Engine, Group, Outcome, REQUEST_TIMEOUT, Reply, Request, failure, invalid};
-use crate::server::durability::{sync_directory, sync_file};
+use crate::stream::keeper::durability::{sync_directory, sync_file};
 use crate::stream::consensus::{
     CATALOG_STREAM, CLUSTER_VERSION_AUTHENTICATED, Configuration, Voters,
     authenticated::{
