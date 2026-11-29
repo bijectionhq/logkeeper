@@ -1,26 +1,18 @@
 # Logkeeper
 
-Logkeeper is a Rust journal server and quorum client for named streams of opaque records.
-The original quorum client takes the ensemble and the writer epoch from the caller.
-The client seals an intersecting quorum before opening a writer.
-It reports append durability once a write quorum has persisted the record.
-Readers receive committed records in stream order.
+Logkeeper is a Rust journal for named streams of opaque records.
+A writer holds an epoch, seals a quorum of a stream's keepers at that epoch, and appends once a write quorum holds each entry durably.
+Readers receive committed entries in stream order.
+The design is in [`verification/writer-driven-endgame.md`](verification/writer-driven-endgame.md).
 
 ## Run locally
 
 Use Rust 1.94.1 or newer.
 
 ```sh
-cargo test --locked --all-features
-cargo run --locked -- 127.0.0.1:7654 ./journal-data 65f66914-8889-40a8-91f6-a31476b84014
+cargo test --locked --workspace --all-features
+cargo run --locked --features stream -- keeper --config keeper.json
 ```
-
-Run a separate process with its own address, directory, and nonzero UUID for each ensemble member.
-Use three independent journals and a quorum of two to tolerate one journal failure.
-A restart uses the same durable directory and journal identity.
-The serving process takes an exclusive journal lock before accepting traffic.
-Run listeners on a trusted private network.
-A deployment that needs its own discovery, credential, or placement policy can embed `PreparedJournal` and supply its own listener.
 
 ## Keeper-hosted consensus streams
 
@@ -1708,12 +1700,4 @@ returns its receipt while that checkpoint remains selected.
 or offload before selecting it under the current writer session.
 The journal owns the persisted promise, commit position, and record retention for that stream.
 The server, client and journal format ship together.
-Version 0.2 adds the durable journal identity handshake from [RTDB](https://github.com/bijectionhq/rtdb/commit/65d0a3d9f1340372d4bd71453b7af980fe02b91f).
-For identity-bound streams, the client verifies the journal on connection and requires that identity on operations.
-Version 0.1 remains available for installations using the earlier elastic-cell wire layout.
-Upgrade those clients and journal services together before using version 0.2 administrative operations.
-The `simulation` feature exposes state-machine hooks for tests, with compatibility tied to the pinned release.
 
-The initial release extracts the journal from [RTDB Multi](https://github.com/bijectionhq/rtdb/tree/d445003c4f/rust/crates/logkeeper).
-It preserves the original on-disk records.
-RTDB's adapter continues to own its storage types, checkpoint policy, and directory membership.

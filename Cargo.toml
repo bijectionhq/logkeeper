@@ -12,7 +12,6 @@ repository = "https://github.com/bijectionhq/logkeeper"
 description = "Epoch-fenced durable journals and a Rust quorum client"
 
 [features]
-simulation = []
 stream = ["dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:tracing", "dep:x509-parser", "uuid/serde", "journal-contract/serde", "journal-history/serde", "dep:bincode", "dep:openraft", "tokio/fs", "dep:object_store"]
 consensus-testing = ["stream", "dep:rcgen", "dep:tempfile"]
 testing = ["stream", "dep:rcgen", "dep:tempfile", "journal-contract/conformance"]
