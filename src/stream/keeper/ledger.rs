@@ -174,6 +174,18 @@ impl Ledger {
         Ok(file.ingested + 1 >= state.view.floor.0)
     }
 
+    /// Whether the stream's ledger is loaded and lacks leaves below its floor.
+    /// It never loads one, so a scrape costs no I/O; a ledger loads on its
+    /// stream's first round or proof read after a restart.
+    pub(super) fn known_incomplete(&self, id: StreamId, state: &Stream) -> bool {
+        !state.deleted
+            && !state.departed
+            && self
+                .files
+                .get(&id)
+                .is_some_and(|file| file.ingested + 1 < state.view.floor.0)
+    }
+
     /// The root of the committed leaves through `size`, or `None` when the
     /// ledger does not hold them.
     pub(super) fn root(

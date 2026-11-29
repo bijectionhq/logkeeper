@@ -1500,8 +1500,6 @@ pub(super) async fn report(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     fn sample_scrape() -> ScrapeSnapshot {
@@ -1568,62 +1566,6 @@ mod tests {
             },
             catalog_voters: 5,
         }
-    }
-
-    /// Every `logkeeper_*` series name in `source`.
-    fn metric_names(source: &str) -> BTreeSet<&str> {
-        let mut names = BTreeSet::new();
-        let mut rest = source;
-        while let Some(at) = rest.find("logkeeper_") {
-            let tail = &rest[at..];
-            let end = tail
-                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .unwrap_or(tail.len());
-            names.insert(&tail[..end]);
-            rest = &tail[end..];
-        }
-        names
-    }
-
-    #[test]
-    fn alert_rules_and_dashboard_name_only_rendered_metrics() {
-        let mut text = Metrics::new().render_prometheus(&sample_scrape());
-        super::super::offload::OffloadMetrics::default().render_prometheus(&mut text);
-        let rendered = text
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split(['{', ' ']).next())
-            .collect::<BTreeSet<_>>();
-        let rules = include_str!("../../../deploy/prometheus/logkeeper-alerts.yml");
-        let dashboard = include_str!("../../../deploy/grafana/logkeeper.json");
-        for (file, source) in [("alert rules", rules), ("dashboard", dashboard)] {
-            let names = metric_names(source);
-            assert!(names.len() > 10, "{file} names too few metrics");
-            for name in names {
-                // A histogram's family name stands for its series.
-                assert!(
-                    rendered.contains(name) || rendered.contains(format!("{name}_bucket").as_str()),
-                    "{file} name {name}, which /metrics does not render"
-                );
-            }
-        }
-        // Each rule carries what the README's runbook and the pager need.
-        let alerts = rules.matches("- alert: ").count();
-        assert!(alerts >= 15);
-        for field in [
-            "expr: ",
-            "for: ",
-            "severity: ",
-            "summary: ",
-            "description: ",
-        ] {
-            assert_eq!(
-                rules.matches(field).count(),
-                alerts,
-                "every alert has {field}"
-            );
-        }
-        serde_json::from_str::<serde_json::Value>(dashboard).unwrap();
     }
 
     #[test]

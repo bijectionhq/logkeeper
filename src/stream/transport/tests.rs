@@ -325,6 +325,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
         let config = Config {
             keeper,
             listen,
+            metrics_listen: None,
             data: dir.join(name),
             zone: format!("test-zone-{zone}"),
             tls,
@@ -463,6 +464,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
     let config = Config {
         keeper,
         listen,
+        metrics_listen: None,
         data: dir.join("data"),
         zone: "test-zone".into(),
         tls,
@@ -633,6 +635,7 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
         let config = Config {
             keeper,
             listen,
+            metrics_listen: None,
             data: dir.join(name),
             zone: zone.into(),
             tls,
@@ -800,6 +803,7 @@ async fn a_client_starts_with_one_keeper_unreachable() {
         let config = Config {
             keeper,
             listen,
+            metrics_listen: None,
             data: dir.join(&name),
             zone: format!("zone-{index}"),
             tls: credentials(

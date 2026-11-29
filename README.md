@@ -1666,45 +1666,29 @@ default) holding:
 
 #### Alerts and dashboard
 
-Scrape each keeper's admin listener as `job="logkeeper"` and load
-`deploy/prometheus/logkeeper-alerts.yml`. A test renders `/metrics` and fails
-when the rules or the dashboard name a series the keeper does not export. The
-rules read the keeper's own gates rather than copying them:
+The writer-driven keeper serves Prometheus text at `/metrics` on
+`metrics_listen` (plain HTTP, normally loopback). Scrape keepers as
+`job="logkeeper"` and the repairer as `job="logkeeper-repair"`, and load
+`deploy/prometheus/logkeeper-alerts.yml`. A test scrapes a three-keeper cluster
+and fails when the rules or the dashboard name a series no exporter renders;
+`promtool test rules deploy/prometheus/logkeeper-alerts.test.yml` exercises
+every alert.
 
 | Alert | Severity | Fires when | First response |
 | --- | --- | --- | --- |
-| `LogkeeperKeeperDown` | critical | a scrape target is down for 2 m | check the process and its admin listener |
-| `LogkeeperKeeperDead` | critical | peers have not heard from a keeper for the repair delay | leaders replace it; restore or retire the host |
-| `LogkeeperWalUnhealthy` | critical | the WAL thread stopped | restart the keeper; run `verify` if it will not start |
-| `LogkeeperMediaSlow` | warning | a WAL round passed 2.5 s within the last 10 s, for 1 m | the keeper already handed off its leadership; check the disk |
-| `LogkeeperNotAccepting` | warning | a serving (not drained) keeper accepts no new streams for 10 m | slow media, a stopped WAL, or a full volume |
-| `LogkeeperCriticalInvariant` | critical | `critical!` fired | collect a debug bundle and the `logkeeper::critical` lines |
-| `LogkeeperFsyncSlow` | warning | fsync p99 above 40% of the slow-round gate for 10 m | check the disk and its neighbours |
-| `LogkeeperWalRoundNearSlowGate` | warning | WAL round p99 above half the slow-round gate for 10 m | as above |
-| `LogkeeperWalRoundNearWatchdog` | critical | WAL round p99 above a quarter of the 20 s watchdog for 2 m | move load off the keeper before the watchdog ends it |
-| `LogkeeperDiskHeadroomLow` / `Critical` | warning / critical | free bytes above reservations under 4× / 1.5× the ordinary floor | trim streams or grow the volume |
-| `LogkeeperDiskFillingUp` | warning | the 6 h trend reaches the floor within a day | as above |
-| `LogkeeperStreamLeaderless` | critical | a hosted stream has had no leader for 1 m | `/problems`, then the voters' liveness |
-| `LogkeeperStreamUnderReplicated` | warning | for 5 m | repair replaces a voter silent for the repair delay |
-| `LogkeeperParkedStreamDeadVoter` | warning | for 10 m | the wake sweep should reopen it for repair; check `/problems` |
-| `LogkeeperQuarantinedReplica` | critical | a replica is quarantined | its leader repairs it; `verify` the stopped keeper |
-| `LogkeeperJointConfigStuck` | warning | a joint configuration lasts 15 m | check the target voters' liveness |
-| `LogkeeperStreamNearRecordCeiling` / `NearSuffixCeiling` / `NearQuota` | warning | a stream passes 75% of a ceiling | the writer should trim; for the suffix, check snapshots |
-| `LogkeeperRepairQueueStuck` | warning | a repair waited over 15 m | `logkeeper_consensus_repair_backoff_streams` and the repair log lines |
-| `LogkeeperSlowProposals` | warning | proposals stay in flight over 1 s for 5 m | `logkeeper_consensus_commit_stage_seconds` names the stage |
-| `LogkeeperOffloadLagging` | warning | a led stream's oldest waiting record is over 5 m old, for 10 m | check upload failures and the store |
-| `LogkeeperOffloadUploadsFailing` | warning | uploads fail for 10 m | the store's reachability, credentials, bucket policy |
-| `LogkeeperOffloadBackpressure` | critical | appends are refused because offload fell behind | restore the store, or accept the risk with `backpressure: false` |
-| `LogkeeperOffloadCorruptObject` | critical | a fetched object failed its checksum | `docs/runbooks/offload.md` |
-| `LogkeeperLeaseRenewalStale` | warning | an enforced lease was last renewed over 15 s ago | the catalog voters and the path to them; past the lease less the margin the keeper stops leading |
-| `LogkeeperLeaseLapsed` | critical | an enforced lease lapsed for 30 s | the keeper leads and serves nothing; if every keeper fires, restore the catalog's majority |
-| `LogkeeperLeaseRenewalFailures` | warning | over 5 renewals failed in 5 m | `logkeeper_consensus_lease_age_seconds` shows how close the lease is to lapsing |
-| `LogkeeperLeaseRefused` | warning | the catalog refused a renewal | an epoch bump (fence, recovery, new media) or replaced media; replaced media needs a new keeper ID |
-| `LogkeeperCatalogBelowFiveVoters` | warning | `logkeeper_consensus_catalog_voters` below 5 for 1 h | grow the catalog to five (`docs/deployment.md`); one voter is a development catalog keeper |
+| `LogkeeperKeeperDown` | critical | a keeper's scrape is down for 2 m | check the process and its `metrics_listen`; writers route around one keeper |
+| `LogkeeperFsyncSlow` | warning | WAL round p99 (write, sync, signature) above 50 ms for 10 m | check the disk and its neighbours |
+| `LogkeeperNotAccepting` | critical | uncheckpointed WAL above 90% of the limit for 5 m | checkpoints lag; the keeper refuses mutations at the limit |
+| `LogkeeperDiskHeadroomLow` / `Critical` | warning / critical | free space under 20% / 10% of the volume | trim streams or grow the volume |
+| `LogkeeperStreamNearQuota` | warning | the fullest stream passes 90% of its quota for 5 m | its writer should trim |
+| `LogkeeperCorruption` | critical | `logkeeper_corrupt_total` rose within 1 h | stop the keeper and run `logkeeper keeper verify` |
+| `LogkeeperCertificationLagging` | warning | a stream is over 10,000 records past its stored certified head for 10 m | salvage would lose more than intended; check the writers' piggyback |
+| `LogkeeperStreamsDegraded` | warning | the repairer reports degraded streams for 30 m | `logkeeper_repair_pending`, spare keepers, the repairer log |
+| `LogkeeperStreamLost` | page | the repairer reports a lost stream | salvage it from its survivors into a successor (endgame spec, section 9) |
+| `LogkeeperRepairStuck` | warning | a repair is pending for 1 h | `logkeeper_reconfigurations_total` by outcome, spare capacity |
 
 `deploy/grafana/logkeeper.json` (data source and keeper variables) charts the
-same families in four rows: overview, writes and commit stages, WAL and disk,
-and replication and repair.
+same series in four rows: overview, writes and WAL, streams, and repair.
 
 ## Integration
 

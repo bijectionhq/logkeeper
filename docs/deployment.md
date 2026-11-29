@@ -702,28 +702,14 @@ The [two-voter-loss runbook](runbooks/lose-two-voters.md) covers the sequence.
 
 ## Monitoring
 
-Scrape `/metrics` with a node-local agent on loopback, or remotely over mTLS,
-as `job="logkeeper"`, and load the alert rules in
+Each keeper serves Prometheus text at `/metrics` on `metrics_listen` in its
+config, over plain HTTP; bind it to loopback for a node-local agent. Scrape
+keepers as `job="logkeeper"` and the repairer as `job="logkeeper-repair"`, and
+load the alert rules in
 [`deploy/prometheus/logkeeper-alerts.yml`](../deploy/prometheus/logkeeper-alerts.yml)
 and the dashboard in [`deploy/grafana/logkeeper.json`](../deploy/grafana/logkeeper.json).
 The README's operations section lists every alert with its first response.
-The rules cover at least:
-
-| Signal | Metric or endpoint | Alert when |
-| --- | --- | --- |
-| Keeper down | `/live` | 503 or no answer for 30 s |
-| Not caught up | `/ready` | 503 for more than 5 minutes after a start |
-| WAL stall | `logkeeper_consensus_wal_round_duration_seconds`, `logkeeper_consensus_media_responsive` | p99 above half the 2.5 s slow-round gate, where the keeper hands off leadership; the watchdog ends the keeper at 20 s |
-| Under-replication | `/problems` `under_replicated`, `logkeeper_consensus_keeper_liveness{state="dead"}` | Any for longer than `repair_after_secs` |
-| Quorum risk | `/problems` `leaderless`, `parked_with_dead_voter` | Any |
-| Ceilings | `/problems` `near_record_ceiling`, `near_quota_ceiling`, `near_suffix_ceiling` | Any. The writer is not trimming |
-| Refusals | `logkeeper_consensus_refusals_total{reason}` | Sustained increase |
-| Disk room | `logkeeper_consensus_accepting` | 0. The keeper refuses new streams |
-| Quarantine | `logkeeper_consensus_streams{state="quarantined"}` | Above 0 |
-| Certificate expiry | your PKI | Under 30 days |
-| Offload lag | `logkeeper_offload_lag_seconds`, `logkeeper_offload_upload_failures_total` | Over 5 minutes; failures for 10 minutes |
-| Offload backpressure | `logkeeper_offload_backpressured_appends_total` | Any increase: writers are refused |
-| Damaged object | `logkeeper_offload_corrupt_objects_total` | Any increase |
+Certificate expiry is your PKI's to watch: alert under 30 days.
 
 Logs go to stderr, structured (`log_format`, `LOGKEEPER_LOG`).
 Administrative actions are logged under `logkeeper::audit`, and critical

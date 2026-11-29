@@ -1163,7 +1163,12 @@ async fn read_waits_for_commit_and_times_out_at_the_end() {
     test.writer(*A);
     test.send(append(*A, 1, 1, &[b"x"], 0));
     let (work, mut incoming) = mpsc::channel(1);
-    let keeper = Keeper { work };
+    let (scrapes, _) = mpsc::channel(1);
+    let keeper = Keeper {
+        work,
+        scrapes,
+        metrics: Arc::clone(&test.engine.metrics),
+    };
     let process_read = |test: &mut Harness,
                         incoming: &mut mpsc::Receiver<Vec<Work>>,
                         wait_ms,

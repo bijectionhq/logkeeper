@@ -75,6 +75,10 @@ pub struct Credentials {
 pub struct Config {
     pub keeper: uuid::Uuid,
     pub listen: SocketAddr,
+    /// Where the keeper serves Prometheus text at `/metrics` over plain HTTP,
+    /// normally loopback for a node-local agent (section 12.3).
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
     pub data: PathBuf,
     pub zone: String,
     pub tls: Credentials,
@@ -155,6 +159,10 @@ impl Config {
         {
             return Err(invalid("invalid keeper zone or authorized client URI"));
         }
+        let metrics = match self.metrics_listen {
+            Some(address) => Some(TcpListener::bind(address).await?),
+            None => None,
+        };
         let clients: Arc<HashSet<String>> = Arc::new(self.clients.into_iter().collect());
         let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
         let runtime = tokio::runtime::Handle::current();
@@ -182,6 +190,12 @@ impl Config {
             }
         })
         .await??;
+        // Aborted with the keeper if serving ends early; drained after `stop`.
+        let exporter = metrics.map(|listener| {
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                keeper.clone().serve_metrics(listener, stop.clone()),
+            ))
+        });
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
@@ -202,6 +216,9 @@ impl Config {
             }
         }
         tasks.shutdown().await;
+        if let Some(exporter) = exporter {
+            let _ = exporter.await;
+        }
         Ok(())
     }
 }

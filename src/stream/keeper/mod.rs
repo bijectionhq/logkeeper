@@ -7,6 +7,7 @@ pub mod durability;
 mod ledger;
 #[cfg(test)]
 pub(super) mod memory;
+mod metrics;
 mod round;
 mod rules;
 mod state;
@@ -75,6 +76,9 @@ impl SealPolicy for Allow {
 pub struct Keeper {
     /// Each item is one envelope: a single request, or every request of a batch.
     work: mpsc::Sender<Vec<Work>>,
+    /// Scrapes waiting for the WAL thread's gauges.
+    scrapes: mpsc::Sender<oneshot::Sender<metrics::Gauges>>,
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl Keeper {
@@ -109,19 +113,34 @@ impl Keeper {
 
     fn start(engine: Engine, limits: Limits) -> io::Result<Self> {
         let (work, incoming) = mpsc::channel::<Vec<Work>>(limits.round_requests);
+        let (scrapes, scraped) = mpsc::channel(1);
+        let metrics = Arc::clone(&engine.metrics);
         std::thread::Builder::new()
             .name("stream-keeper-wal".into())
             .spawn(move || {
-                if let Err(error) = engine.run(incoming) {
+                let metrics = Arc::clone(&engine.metrics);
+                if let Err(error) = engine.run(incoming, scraped) {
+                    metrics.corrupt(&error);
                     eprintln!("stream keeper WAL stopped: {error}");
                 }
             })?;
-        Ok(Self { work })
+        Ok(Self {
+            work,
+            scrapes,
+            metrics,
+        })
     }
 
     /// Process one request from an already authenticated identity. An `Envelope` is
     /// admitted to a single round and answered with one reply per request, in order.
     pub async fn call(&self, identity: &Identity, request: Request) -> CallResult {
+        let kinds = metrics::kinds(&request);
+        let result = self.decide(identity, request).await;
+        self.metrics.requests(&kinds, &result);
+        result
+    }
+
+    async fn decide(&self, identity: &Identity, request: Request) -> CallResult {
         if identity.as_str().is_empty() || identity.as_str().len() > MAX_IDENTITY_BYTES {
             return Ok(Reply::Refused(Refusal::Unauthorized));
         }
@@ -339,6 +358,7 @@ struct Engine {
     clock: Option<Arc<dyn TimedOriginalClock>>,
     stages: timed::Stages,
     ledger: ledger::Ledger,
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl Engine {
@@ -392,6 +412,7 @@ impl Engine {
             clock,
             stages,
             ledger: ledger::Ledger::open(path)?,
+            metrics: Arc::new(metrics::Metrics::new(path.to_owned())),
         })
     }
 
@@ -406,24 +427,37 @@ impl Engine {
         Self::open(path, keeper, limits, test_history(keeper), policy, None)
     }
 
-    fn run(mut self, mut incoming: mpsc::Receiver<Vec<Work>>) -> io::Result<()> {
+    fn run(
+        mut self,
+        mut incoming: mpsc::Receiver<Vec<Work>>,
+        mut scrapes: mpsc::Receiver<oneshot::Sender<metrics::Gauges>>,
+    ) -> io::Result<()> {
+        enum Event {
+            Rotation,
+            Scrape(oneshot::Sender<metrics::Gauges>),
+            Work(Vec<Work>),
+        }
         self.maintain()?;
         loop {
             let event = futures::executor::block_on(async {
                 tokio::select! {
                     biased;
-                    _ = self.wal.rotation_ready() => Some(None),
-                    first = incoming.recv() => first.map(Some),
+                    _ = self.wal.rotation_ready() => Some(Event::Rotation),
+                    Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
+                    first = incoming.recv() => first.map(Event::Work),
                 }
             });
             match event {
-                Some(Some(first)) => {
+                Some(Event::Scrape(scrape)) => {
+                    let _ = scrape.send(self.gauges());
+                }
+                Some(Event::Work(first)) => {
                     if first.iter().any(Work::is_mutation) {
                         std::thread::sleep(Duration::from_micros(200));
                     }
                     self.process(admit(first, &mut incoming, self.limits.round_requests))?;
                 }
-                Some(None) => {
+                Some(Event::Rotation) => {
                     self.complete_rotation()?;
                     self.maintain()?;
                 }
@@ -554,7 +588,10 @@ impl Engine {
                 let answer = self
                     .ledger
                     .read(stream, self.streams.get(&stream), &work.request, &mut self.wal.reader)
-                    .map_err(|_| TransportError::TimedOut);
+                    .map_err(|error| {
+                        self.metrics.corrupt(&error);
+                        TransportError::TimedOut
+                    });
                 replies.push(reply(work.done, (answer, None)));
                 continue;
             }
@@ -741,6 +778,7 @@ impl Engine {
                 ..reply(work.done, (Ok(answer), None))
             });
         }
+        let started = std::time::Instant::now();
         self.wal.write_round(&buffer)?;
         for &id in &changed {
             let state = &self.streams[&id];
@@ -762,6 +800,9 @@ impl Engine {
             }
         }
         self.sign(&changed, &mut replies)?;
+        if buffer.len() != 0 {
+            self.metrics.round(started.elapsed());
+        }
         for id in changed {
             self.streams[&id].changed.send_replace(());
         }

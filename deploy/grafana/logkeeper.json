@@ -1,6 +1,6 @@
 {
-  "title": "Logkeeper consensus keepers",
-  "uid": "logkeeper-consensus",
+  "title": "Logkeeper",
+  "uid": "logkeeper",
   "tags": [
     "logkeeper"
   ],
@@ -32,10 +32,10 @@
         },
         "label": "Keeper",
         "query": {
-          "query": "label_values(logkeeper_build_info{job=\"logkeeper\"}, instance)",
+          "query": "label_values(up{job=\"logkeeper\"}, instance)",
           "refId": "instance"
         },
-        "definition": "label_values(logkeeper_build_info{job=\"logkeeper\"}, instance)",
+        "definition": "label_values(up{job=\"logkeeper\"}, instance)",
         "includeAll": true,
         "multi": true,
         "allValue": ".*",
@@ -113,13 +113,13 @@
     },
     {
       "type": "stat",
-      "title": "Streams hosted",
+      "title": "Streams lost",
       "id": 3,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "",
+      "description": "Streams that lost two members of an ensemble. Salvage them (section 9).",
       "gridPos": {
         "h": 4,
         "w": 4,
@@ -135,6 +135,10 @@
               {
                 "color": "green",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
               }
             ]
           }
@@ -155,14 +159,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(logkeeper_consensus_streams{job=\"logkeeper\", instance=~\"$instance\", state=\"hosted\"})",
+          "expr": "max(logkeeper_streams_lost{job=\"logkeeper-repair\"})",
           "refId": "A"
         }
       ]
     },
     {
       "type": "stat",
-      "title": "Streams led",
+      "title": "Streams degraded",
       "id": 4,
       "datasource": {
         "type": "prometheus",
@@ -184,6 +188,10 @@
               {
                 "color": "green",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
               }
             ]
           }
@@ -204,14 +212,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(logkeeper_consensus_streams{job=\"logkeeper\", instance=~\"$instance\", state=\"led\"})",
+          "expr": "max(logkeeper_streams_degraded{job=\"logkeeper-repair\"})",
           "refId": "A"
         }
       ]
     },
     {
       "type": "stat",
-      "title": "Streams parked",
+      "title": "Repairs pending",
       "id": 5,
       "datasource": {
         "type": "prometheus",
@@ -233,6 +241,10 @@
               {
                 "color": "green",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
               }
             ]
           }
@@ -253,14 +265,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(logkeeper_consensus_streams{job=\"logkeeper\", instance=~\"$instance\", state=\"parked\"})",
+          "expr": "max(logkeeper_repair_pending{job=\"logkeeper-repair\"})",
           "refId": "A"
         }
       ]
     },
     {
       "type": "stat",
-      "title": "Quarantined replicas",
+      "title": "Keepers lost",
       "id": 6,
       "datasource": {
         "type": "prometheus",
@@ -306,14 +318,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(logkeeper_consensus_streams{job=\"logkeeper\", instance=~\"$instance\", state=\"quarantined\"})",
+          "expr": "max(logkeeper_repair_keepers_lost{job=\"logkeeper-repair\"})",
           "refId": "A"
         }
       ]
     },
     {
       "type": "stat",
-      "title": "Critical violations (1h)",
+      "title": "Corruption (1 h)",
       "id": 7,
       "datasource": {
         "type": "prometheus",
@@ -359,29 +371,42 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(logkeeper_consensus_critical_total{job=\"logkeeper\", instance=~\"$instance\"}[1h]))",
+          "expr": "sum(increase(logkeeper_corrupt_total{job=\"logkeeper\", instance=~\"$instance\"}[1h]))",
           "refId": "A"
         }
       ]
     },
     {
-      "type": "timeseries",
-      "title": "Problem streams by reason",
+      "type": "row",
+      "title": "Writes and WAL",
+      "collapsed": false,
       "id": 8,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "WAL round (write, sync, signature)",
+      "id": 9,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Each keeper reports the streams it hosts; the max across keepers approximates the cluster count.",
+      "description": "LogkeeperFsyncSlow fires above 50 ms at p99 for 10 m.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 5
+        "y": 6
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "s"
         },
         "overrides": []
       },
@@ -400,16 +425,25 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (reason) (logkeeper_consensus_problem_streams{job=\"logkeeper\", instance=~\"$instance\"})",
-          "legendFormat": "{{reason}}",
+          "expr": "histogram_quantile(0.99, sum by (instance, le) (rate(logkeeper_wal_round_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p99 {{instance}}",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (instance, le) (rate(logkeeper_wal_round_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[5m])))",
+          "legendFormat": "p50 {{instance}}",
+          "refId": "B"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Keepers seen dead or suspect",
-      "id": 9,
+      "title": "WAL rounds per second",
+      "id": 10,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -419,11 +453,11 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 5
+        "y": 6
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -442,25 +476,16 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (keeper, domain) (logkeeper_consensus_keeper_liveness{job=\"logkeeper\", instance=~\"$instance\", state=\"dead\"})",
-          "legendFormat": "dead {{keeper}} ({{domain}})",
+          "expr": "sum by (instance) (rate(logkeeper_wal_round_seconds_count{job=\"logkeeper\", instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "max by (keeper, domain) (logkeeper_consensus_keeper_liveness{job=\"logkeeper\", instance=~\"$instance\", state=\"suspect\"})",
-          "legendFormat": "suspect {{keeper}} ({{domain}})",
-          "refId": "B"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Keeper health",
-      "id": 10,
+      "title": "Requests by kind",
+      "id": 11,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -468,13 +493,13 @@
       "description": "",
       "gridPos": {
         "h": 8,
-        "w": 24,
+        "w": 12,
         "x": 0,
-        "y": 13
+        "y": 14
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "reqps"
         },
         "overrides": []
       },
@@ -493,46 +518,15 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_consensus_wal_healthy{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "wal healthy {{instance}}",
+          "expr": "sum by (kind) (rate(logkeeper_requests_total{job=\"logkeeper\", instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{kind}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_media_responsive{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "media responsive {{instance}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_accepting{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "accepting {{instance}}",
-          "refId": "C"
         }
       ]
     },
     {
-      "type": "row",
-      "title": "Writes",
-      "collapsed": false,
-      "id": 11,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 21
-      },
-      "panels": []
-    },
-    {
       "type": "timeseries",
-      "title": "Commit latency",
+      "title": "Refused and failed requests by outcome",
       "id": 12,
       "datasource": {
         "type": "prometheus",
@@ -542,12 +536,12 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 22
+        "x": 12,
+        "y": 14
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s"
+          "unit": "reqps"
         },
         "overrides": []
       },
@@ -566,81 +560,30 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(logkeeper_consensus_commit_duration_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "sum by (outcome) (rate(logkeeper_requests_total{job=\"logkeeper\", instance=~\"$instance\", outcome!=\"ok\"}[5m]))",
+          "legendFormat": "{{outcome}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(logkeeper_consensus_commit_duration_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "p99",
-          "refId": "B"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Commit stage p99",
+      "title": "Uncheckpointed WAL over its limit",
       "id": 13,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "queue: WAL queue wait; wal: the durable round; replication: durable append to apply on the leader; apply: one apply batch.",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 22
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (stage, le) (rate(logkeeper_consensus_commit_stage_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "{{stage}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Commits per second",
-      "id": 14,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
+      "description": "The keeper refuses mutations at 100%; LogkeeperNotAccepting fires above 90%.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 30
+        "y": 22
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops"
+          "unit": "percentunit"
         },
         "overrides": []
       },
@@ -659,7 +602,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(logkeeper_consensus_commit_duration_seconds_count{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "logkeeper_wal_uncheckpointed_bytes{job=\"logkeeper\", instance=~\"$instance\"} / logkeeper_wal_uncheckpointed_limit_bytes{job=\"logkeeper\", instance=~\"$instance\"}",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -667,18 +610,73 @@
     },
     {
       "type": "timeseries",
-      "title": "Slow proposals",
-      "id": 15,
+      "title": "Disk free",
+      "id": 14,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "",
+      "description": "LogkeeperDiskHeadroomLow under 20%, Critical under 10%.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
+        "y": 22
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "logkeeper_disk_free_bytes{job=\"logkeeper\", instance=~\"$instance\"} / logkeeper_disk_total_bytes{job=\"logkeeper\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Streams",
+      "collapsed": false,
+      "id": 15,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
         "y": 30
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Streams by role",
+      "id": 16,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Summed over keepers: a stream counts once per copy.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 31
       },
       "fieldConfig": {
         "defaults": {
@@ -701,34 +699,16 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_consensus_slow_proposals{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "in flight > 1s {{instance}}",
+          "expr": "sum by (role) (logkeeper_streams{job=\"logkeeper\", instance=~\"$instance\"})",
+          "legendFormat": "{{role}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_oldest_proposal_seconds{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "oldest age (s) {{instance}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(logkeeper_consensus_slow_proposals_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "slow/s {{instance}}",
-          "refId": "C"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Refusals by reason",
-      "id": 16,
+      "title": "Largest stream over its quota",
+      "id": 17,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -736,13 +716,13 @@
       "description": "",
       "gridPos": {
         "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 38
+        "w": 8,
+        "x": 8,
+        "y": 31
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops"
+          "unit": "percentunit"
         },
         "overrides": []
       },
@@ -761,43 +741,30 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (rate(logkeeper_consensus_refusals_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{reason}}",
+          "expr": "logkeeper_stream_quota_used_ratio_max{job=\"logkeeper\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
     },
     {
-      "type": "row",
-      "title": "WAL and disk",
-      "collapsed": false,
-      "id": 17,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 46
-      },
-      "panels": []
-    },
-    {
       "type": "timeseries",
-      "title": "WAL round duration",
+      "title": "Certification lag (records)",
       "id": 18,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "",
+      "description": "Head minus stored certified size. Salvage loses at most this much.",
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 47
+        "w": 8,
+        "x": 16,
+        "y": 31
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -816,24 +783,15 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (instance, le) (rate(logkeeper_consensus_wal_round_duration_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{instance}}",
+          "expr": "logkeeper_certified_lag_records_max{job=\"logkeeper\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "max(logkeeper_consensus_wal_slow_round_seconds{job=\"logkeeper\", instance=~\"$instance\"})",
-          "legendFormat": "slow-round gate",
-          "refId": "B"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "fsync p99",
+      "title": "Streams with an incomplete ledger",
       "id": 19,
       "datasource": {
         "type": "prometheus",
@@ -843,50 +801,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 47
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "histogram_quantile(0.99, sum by (instance, target, le) (rate(logkeeper_consensus_wal_fsync_duration_seconds_bucket{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "{{target}} {{instance}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "WAL round size",
-      "id": 20,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
         "x": 0,
-        "y": 55
+        "y": 39
       },
       "fieldConfig": {
         "defaults": {
@@ -909,30 +825,30 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(logkeeper_consensus_wal_round_records_sum{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval])) / sum by (instance) (rate(logkeeper_consensus_wal_round_records_count{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "records/round {{instance}}",
+          "expr": "logkeeper_ledger_incomplete_streams{job=\"logkeeper\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "WAL write rate",
-      "id": 21,
+      "title": "History keys",
+      "id": 20,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "",
+      "description": "Unreferenced older keys can leave the keeper's config.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 55
+        "y": 39
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -951,15 +867,28 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(logkeeper_consensus_wal_round_bytes_sum{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
+          "expr": "sum by (state) (logkeeper_history_keys{job=\"logkeeper\", instance=~\"$instance\"})",
+          "legendFormat": "{{state}}",
           "refId": "A"
         }
       ]
     },
     {
+      "type": "row",
+      "title": "Repair",
+      "collapsed": false,
+      "id": 21,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 47
+      },
+      "panels": []
+    },
+    {
       "type": "timeseries",
-      "title": "Disk headroom",
+      "title": "Degraded, lost and pending",
       "id": 22,
       "datasource": {
         "type": "prometheus",
@@ -970,11 +899,11 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -993,8 +922,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_consensus_disk_available_bytes{job=\"logkeeper\", instance=~\"$instance\"} - logkeeper_consensus_disk_reserved_bytes{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "free above reservations {{instance}}",
+          "expr": "logkeeper_streams_degraded{job=\"logkeeper-repair\"}",
+          "legendFormat": "degraded",
           "refId": "A"
         },
         {
@@ -1002,15 +931,33 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_consensus_disk_ordinary_floor_bytes{job=\"logkeeper\", instance=~\"$instance\"})",
-          "legendFormat": "ordinary floor",
+          "expr": "logkeeper_streams_lost{job=\"logkeeper-repair\"}",
+          "legendFormat": "lost",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "logkeeper_repair_pending{job=\"logkeeper-repair\"}",
+          "legendFormat": "pending",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "logkeeper_repair_keepers_lost{job=\"logkeeper-repair\"}",
+          "legendFormat": "keepers lost",
+          "refId": "D"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Retention",
+      "title": "Reconfigurations by outcome",
       "id": 23,
       "datasource": {
         "type": "prometheus",
@@ -1021,58 +968,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 63
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_retained_bytes_total{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "bytes {{instance}}",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_retained_bytes_max{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "largest stream {{instance}}",
-          "refId": "B"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Ceilings",
-      "id": 24,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 71
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
@@ -1095,379 +991,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_consensus_retained_records_max{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "most records on a stream {{instance}}",
+          "expr": "sum by (outcome) (increase(logkeeper_reconfigurations_total{job=\"logkeeper-repair\"}[1h]))",
+          "legendFormat": "{{outcome}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_wal_suffix_entries_max{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "longest WAL suffix {{instance}}",
-          "refId": "B"
-        }
-      ]
-    },
-    {
-      "type": "row",
-      "title": "Replication and repair",
-      "collapsed": false,
-      "id": 25,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 79
-      },
-      "panels": []
-    },
-    {
-      "type": "timeseries",
-      "title": "Replication lag (max entries)",
-      "id": 26,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 80
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "max by (follower) (logkeeper_consensus_replication_lag_entries_max{job=\"logkeeper\", instance=~\"$instance\"})",
-          "legendFormat": "{{follower}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Elections and votes",
-      "id": 27,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 80
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (outcome) (rate(logkeeper_consensus_elections_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "elections {{outcome}}",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (kind, outcome) (rate(logkeeper_consensus_votes_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{kind}} {{outcome}}",
-          "refId": "B"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Snapshots",
-      "id": 28,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 88
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (outcome) (rate(logkeeper_consensus_snapshots_sent_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "sent {{outcome}}",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (outcome) (rate(logkeeper_consensus_snapshots_received_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "received {{outcome}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(logkeeper_consensus_snapshots_built_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "built",
-          "refId": "C"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Repairs",
-      "id": 29,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 88
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (kind, outcome) (rate(logkeeper_consensus_repairs_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{kind}} {{outcome}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Repair queue",
-      "id": 30,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 96
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_repair_pending_streams{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "pending {{instance}}",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_repairs_in_flight{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "in flight {{instance}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_repair_backoff_streams{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "backing off {{instance}}",
-          "refId": "C"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Oldest pending repair",
-      "id": 31,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 96
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "logkeeper_consensus_repair_oldest_pending_seconds{job=\"logkeeper\", instance=~\"$instance\"}",
-          "legendFormat": "{{instance}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Parks and wakes",
-      "id": 32,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 104
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(logkeeper_consensus_stream_parks_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "parked",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (trigger) (rate(logkeeper_consensus_stream_wakes_total{job=\"logkeeper\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "woken by {{trigger}}",
-          "refId": "B"
         }
       ]
     }
