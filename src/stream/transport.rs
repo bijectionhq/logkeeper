@@ -48,7 +48,6 @@ use super::{
 mod timed_original;
 pub use crate::stream::keeper::durability::SyncMode;
 pub use timed_original::ClockConfig;
-pub(crate) use timed_original::{read_mount, verify_signature};
 
 const ALPN: &[u8] = b"logkeeper-stream/2";
 const KEEPER_URI: &str = "urn:logkeeper:keeper:";
@@ -679,27 +678,6 @@ pub(super) async fn connect_protocols(
     Ok((id, negotiated, channel))
 }
 
-/// Whether `error` came from TLS ALPN negotiation failing because the peer
-/// runs an incompatible protocol version.
-pub(super) fn is_alpn_mismatch(error: &io::Error) -> bool {
-    let mut source = error
-        .get_ref()
-        .map(|inner| inner as &(dyn std::error::Error + 'static));
-    while let Some(current) = source {
-        if let Some(tls) = current.downcast_ref::<rustls::Error>()
-            && matches!(
-                tls,
-                rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)
-                    | rustls::Error::NoApplicationProtocol
-            )
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    false
-}
-
 impl Credentials {
     /// The credentials in `dir`: `certificate.pem`, `private-key.pem` and
     /// `ca.pem`, as `deploy/issue-client.sh` and `logkeeper dev` write them.
@@ -713,15 +691,6 @@ impl Credentials {
 
     fn server(&self, keeper: KeeperId) -> io::Result<(TlsAcceptor, Vec<u8>)> {
         self.keyed_server(keeper, &[ALPN])
-    }
-
-    #[cfg(test)]
-    pub(super) fn server_protocols(
-        &self,
-        keeper: KeeperId,
-        protocols: &[&[u8]],
-    ) -> io::Result<TlsAcceptor> {
-        Ok(self.keyed_server(keeper, protocols)?.0)
     }
 
     /// Builds a server for the given ALPN protocols and returns the keeper's
@@ -787,26 +756,6 @@ impl Credentials {
         Ok((self.connector(protocols, chain)?, identity))
     }
 
-    pub(super) fn peer_protocol(
-        &self,
-        keeper: KeeperId,
-        protocol: &[u8],
-    ) -> io::Result<TlsConnector> {
-        self.peer_protocols(keeper, &[protocol])
-    }
-
-    pub(super) fn peer_protocols(
-        &self,
-        keeper: KeeperId,
-        protocols: &[&[u8]],
-    ) -> io::Result<TlsConnector> {
-        let chain = certificates(&self.certificate)?;
-        if keeper_id(leaf(Some(&chain))?)? != keeper {
-            return Err(invalid("configured keeper does not match certificate URI"));
-        }
-        self.connector(protocols, chain)
-    }
-
     fn connector(
         &self,
         protocols: &[&[u8]],
@@ -839,29 +788,6 @@ impl Credentials {
         Ok(TlsConnector::from(Arc::new(config)))
     }
 
-    /// Loads one credential set for both directions of a keeper's TLS traffic.
-    pub(super) fn keeper_tls(&self, keeper: KeeperId) -> io::Result<KeeperTls> {
-        use sha2::{Digest, Sha256};
-
-        let pem = std::fs::read(&self.certificate)?;
-        let chain = CertificateDer::pem_slice_iter(&pem)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(display_error)?;
-        let key = self.key()?;
-        let roots = self.root_store()?;
-        let (server, public_key) =
-            Self::build_server(keeper, &[], chain.clone(), key.clone_key(), roots.clone())?;
-        let client = Self::build_connector(&[], chain.clone(), key, roots.clone())?;
-        Ok(KeeperTls {
-            server: server.config().as_ref().clone(),
-            client: client.config().as_ref().clone(),
-            public_key,
-            certificate_digest: Sha256::digest(&pem).into(),
-            chain,
-            roots,
-        })
-    }
-
     pub(super) fn key(&self) -> io::Result<PrivateKeyDer<'static>> {
         PrivateKeyDer::from_pem_file(&self.private_key).map_err(display_error)
     }
@@ -872,40 +798,6 @@ impl Credentials {
             roots.add(certificate).map_err(display_error)?;
         }
         Ok(roots)
-    }
-}
-
-pub(super) struct KeeperTls {
-    pub server: ServerConfig,
-    pub client: ClientConfig,
-    pub public_key: Vec<u8>,
-    pub certificate_digest: [u8; 32],
-    chain: Vec<CertificateDer<'static>>,
-    roots: RootCertStore,
-}
-
-impl KeeperTls {
-    /// Checks the keeper's own certificate as every peer will: it chains to
-    /// the configured CA, it is within its validity window `now`, and it
-    /// names `keeper`. A reload checks this before swapping, so it never
-    /// installs credentials peers would refuse and cut the keeper off.
-    pub fn verify_own(&self, keeper: KeeperId, now: UnixTime) -> io::Result<()> {
-        let (leaf, intermediates) = self
-            .chain
-            .split_first()
-            .ok_or_else(|| invalid("empty keeper certificate chain"))?;
-        let verifier = KeeperVerifier {
-            roots: self.roots.clone(),
-            algorithms: ring::default_provider().signature_verification_algorithms,
-        };
-        let name = ServerName::try_from("logkeeper").map_err(display_error)?;
-        verifier
-            .verify_server_cert(leaf, intermediates, &name, &[], now)
-            .map_err(|error| invalid(&format!("keeper certificate refused: {error}")))?;
-        if keeper_id(leaf)? != keeper {
-            return Err(invalid("keeper certificate names another keeper"));
-        }
-        Ok(())
     }
 }
 

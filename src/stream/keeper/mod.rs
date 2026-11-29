@@ -22,7 +22,6 @@ mod wal_layout;
 pub use round::History;
 pub use rules::Limits;
 #[cfg(feature = "stream")]
-pub(super) use rules::record_charge;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
