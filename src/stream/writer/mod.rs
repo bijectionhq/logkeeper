@@ -88,8 +88,13 @@ struct Stream {
     id: StreamId,
     ensemble: [KeeperId; 3],
     /// The verified chain, when some keeper served it or this writer created
-    /// the stream. Its newest link is the chain head this writer seals at.
+    /// the stream.
     chain: Option<Chain>,
+    /// The newest committed link this writer knows: its seals carry it.
+    chain_head: std::sync::atomic::AtomicU64,
+    /// The committed links from link 1, as far as this writer holds them
+    /// contiguously. A seal adopts them without asking a keeper again.
+    links: Mutex<Vec<journal_history::Link>>,
     mutation: AsyncMutex<Option<Recovery>>,
     active: Mutex<Option<Arc<Active>>>,
     heads: Mutex<Heads>,
@@ -174,7 +179,7 @@ impl Writer {
         let mut streams = self.streams.lock();
         let entry = streams
             .entry(stream)
-            .or_insert_with(|| Arc::new(Stream::new(stream, ensemble, None)));
+            .or_insert_with(|| Arc::new(Stream::new(stream, ensemble, None, LinkIndex(0))));
         if entry.ensemble != ensemble {
             return Err(JournalError::Unavailable);
         }
@@ -193,8 +198,9 @@ impl Writer {
             return Ok(stream.clone());
         }
         let located = match self.locate(id).await? {
-            Located::Chain(chain) => Stream::new(id, authority::keepers(&chain), Some(chain)),
-            Located::Ensemble(ensemble) => Stream::new(id, ensemble, None),
+            Located::Chain(known) => Stream::new(id, known.ensemble, Some(known.chain), known.head)
+                .with_links(known.links),
+            Located::Ensemble(ensemble) => Stream::new(id, ensemble, None, LinkIndex(0)),
         };
         Ok(self
             .streams
@@ -236,10 +242,14 @@ impl Writer {
         }
         // Keep the selected history across lost replies or cancellation at this epoch.
         let selected = recovery.as_ref().unwrap();
+        if let Some(seal) = selected.seal_link() {
+            self.io.transport.propose(stream.id, seal.clone());
+        }
         let active = Active::start(self.io.clone(), stream, selected.clone());
         active.ready().await?;
         let head = selected.tail();
         active.published(head).await?;
+        stream.committed(&active.tip());
         if let Some(previous) = stream.active.lock().replace(active) {
             // The new epoch adopted and published some of the old epoch's pending
             // appends. Those committed, so they must not report a fence.
@@ -296,7 +306,7 @@ impl Writer {
         let mut stream = self.stream(id).await?;
         for _ in 0..MOVES {
             match operation(stream.clone()).await {
-                Err(JournalError::Unavailable) => match self.follow(&stream).await {
+                Err(JournalError::Unavailable) => match self.follow(&stream).await? {
                     Some(next) => stream = next,
                     None => return Err(JournalError::Unavailable),
                 },
@@ -308,36 +318,71 @@ impl Writer {
 
     /// The stream's newer placement, if this writer already followed one or
     /// the roster reports one.
-    async fn follow(&self, stream: &Arc<Stream>) -> Option<Arc<Stream>> {
+    /// A stream whose chain ends in a `Delete` reports it.
+    async fn follow(&self, stream: &Arc<Stream>) -> Result<Option<Arc<Stream>>> {
         let current = self.streams.lock().get(&stream.id).cloned();
         if let Some(current) = current.filter(|current| !Arc::ptr_eq(current, stream)) {
-            return Some(current);
+            return Ok(Some(current));
         }
-        if let Ok(Located::Chain(chain)) = self.locate(stream.id).await {
-            let newer = stream
-                .chain
-                .as_ref()
-                .is_none_or(|known| chain.checkpoint().index > known.checkpoint().index);
-            if newer && authority::keepers(&chain) != stream.ensemble {
-                return Some(self.rebind(stream, authority::keepers(&chain), Some(chain)));
+        match self.locate(stream.id).await {
+            Ok(Located::Chain(known)) if known.head > stream.chain_head() => {
+                let next = self.rebind(stream, known.ensemble, Some(known.chain), known.head);
+                *next.links.lock() = known.links;
+                return Ok(Some(next));
             }
+            Err(JournalError::Deleted) => return Err(JournalError::Deleted),
+            _ => {}
         }
         // Interim (P6 and P9 delete `Replace`): a replacement moves a stream
         // without a link, so members report the new ensemble in their views.
-        let ensemble = self.reported_ensemble(stream.id).await?;
-        (ensemble != stream.ensemble).then(|| self.rebind(stream, ensemble, stream.chain.clone()))
+        let Some(ensemble) = self.reported_ensemble(stream.id).await else {
+            return Ok(None);
+        };
+        Ok((ensemble != stream.ensemble)
+            .then(|| self.rebind(stream, ensemble, stream.chain.clone(), stream.chain_head())))
     }
 
-    /// Follow verified links that extend the stream's chain, from a keeper
-    /// that refused a seal as stale.
+    /// Follow the links that members refusing a seal as stale sent: as far
+    /// as they verify, then as far as a majority of each link's governing
+    /// ensemble sent it.
     fn advance(
         &self,
         stream: &Arc<Stream>,
-        links: &[journal_history::CertifiedLink],
+        reports: &[(KeeperId, Vec<journal_history::CertifiedLink>)],
     ) -> Option<Arc<Stream>> {
-        let chain = Self::follow_links(stream.chain.as_ref()?, links)?;
-        let ensemble = authority::keepers(&chain);
-        Some(self.rebind(stream, ensemble, Some(chain)))
+        let start = stream.chain.as_ref()?;
+        let chain = reports
+            .iter()
+            .map(|(_, links)| Self::follow_links(start, links))
+            .max_by_key(|chain| chain.checkpoint().index)?;
+        let served: Vec<(KeeperId, Vec<journal_history::Link>)> = reports
+            .iter()
+            .map(|(keeper, links)| {
+                (
+                    *keeper,
+                    links.iter().map(|link| link.link.clone()).collect(),
+                )
+            })
+            .collect();
+        // Links past the verified chain extend from the head this writer
+        // already knows.
+        let known = if chain.checkpoint().index >= stream.chain_head() {
+            authority::Known::served(chain, &served)
+        } else {
+            authority::Known {
+                chain,
+                head: stream.chain_head(),
+                ensemble: stream.ensemble,
+                deleted: false,
+                links: stream.known_links(),
+            }
+            .extend(&served)
+        };
+        (known.head > stream.chain_head()).then(|| {
+            let next = self.rebind(stream, known.ensemble, Some(known.chain), known.head);
+            *next.links.lock() = known.links;
+            next
+        })
     }
 
     fn rebind(
@@ -345,11 +390,15 @@ impl Writer {
         stream: &Arc<Stream>,
         ensemble: [KeeperId; 3],
         chain: Option<Chain>,
+        chain_head: LinkIndex,
     ) -> Arc<Stream> {
         let mut streams = self.streams.lock();
         let entry = streams.entry(stream.id).or_insert_with(|| stream.clone());
         if Arc::ptr_eq(entry, stream) {
-            *entry = Arc::new(Stream::new(stream.id, ensemble, chain));
+            *entry = Arc::new(
+                Stream::new(stream.id, ensemble, chain, chain_head)
+                    .with_links(stream.known_links()),
+            );
             // A newer epoch sealed the moved stream, which fenced this writer.
             // Pending appends may already be on a keeper whose history the
             // successor adopted, so they fail as `Unavailable`, not as a
@@ -418,11 +467,42 @@ impl Writer {
 }
 
 impl Stream {
-    fn new(id: StreamId, ensemble: [KeeperId; 3], chain: Option<Chain>) -> Self {
+    fn chain_head(&self) -> LinkIndex {
+        LinkIndex(self.chain_head.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Record a link this writer committed, after the links it knows.
+    fn committed(&self, link: &journal_history::Link) {
+        self.chain_head
+            .fetch_max(link.index.0, std::sync::atomic::Ordering::AcqRel);
+        let mut links = self.links.lock();
+        if links.len() as u64 + 1 == link.index.0 {
+            links.push(link.clone());
+        }
+    }
+
+    /// The committed links this writer knows from link 1.
+    fn known_links(&self) -> Vec<journal_history::Link> {
+        self.links.lock().clone()
+    }
+
+    fn with_links(self, links: Vec<journal_history::Link>) -> Self {
+        *self.links.lock() = links;
+        self
+    }
+
+    fn new(
+        id: StreamId,
+        ensemble: [KeeperId; 3],
+        chain: Option<Chain>,
+        chain_head: LinkIndex,
+    ) -> Self {
         Self {
             id,
             ensemble,
             chain,
+            chain_head: chain_head.0.into(),
+            links: Mutex::default(),
             mutation: AsyncMutex::default(),
             active: Mutex::default(),
             heads: Mutex::default(),
@@ -443,7 +523,12 @@ impl Journal for Writer {
                 .lock()
                 .entry(id)
                 .or_insert_with(|| {
-                    Arc::new(Stream::new(id, authority::keepers(&chain), Some(chain)))
+                    Arc::new(Stream::new(
+                        id,
+                        authority::keepers(&chain),
+                        Some(chain),
+                        LinkIndex(0),
+                    ))
                 })
                 .clone();
             let _mutation = stream.mutation.lock().await;
@@ -549,19 +634,65 @@ impl Journal for Writer {
 }
 
 impl Writer {
-    async fn delete_stream(&self, stream: &Stream) -> Result<()> {
+    /// Commit a `Delete` link. A writer without an epoch first seals at the
+    /// promised epoch plus one.
+    async fn delete_stream(&self, stream: &Arc<Stream>) -> Result<()> {
+        let open = stream
+            .active
+            .lock()
+            .clone()
+            .filter(|active| !active.closed());
+        let active = match open {
+            Some(active) => active,
+            None => {
+                let epoch = match self.promised(stream).await {
+                    Ok(promised) => Epoch(promised.0 + 1),
+                    Err(JournalError::Deleted) => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                self.seal_stream(stream, epoch).await?;
+                stream
+                    .active
+                    .lock()
+                    .clone()
+                    .ok_or(JournalError::Unavailable)?
+            }
+        };
         let mut recovery = stream.mutation.lock().await;
-        driver::run_detached(
-            self.io.transport.clone(),
-            Mutation::new(Kind::Delete, stream.id, stream.ensemble),
-        )
-        .await?;
-        if let Some(active) = stream.active.lock().take() {
-            active.close(JournalError::Deleted);
-        }
+        active.delete().await?;
+        stream.committed(&active.tip());
+        stream.active.lock().take();
         *recovery = None;
         self.io.transport.forget(stream.id);
         Ok(())
+    }
+
+    /// The highest epoch a quorum of the ensemble reports promised.
+    async fn promised(&self, stream: &Stream) -> Result<Epoch> {
+        let mut calls = FuturesUnordered::from_iter(stream.ensemble.map(|keeper| {
+            self.io.call(
+                keeper,
+                Request::Check {
+                    stream: stream.id,
+                    epoch: Epoch(0),
+                },
+            )
+        }));
+        let mut epochs = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(reply) = calls.next().await {
+            match reply {
+                Ok(Reply::Checked(view)) => {
+                    epochs.push(view.promised.map_or(Epoch(0), |(epoch, ..)| epoch))
+                }
+                Ok(_) => errors.push(JournalError::Unavailable),
+                Err(error) => errors.push(error),
+            }
+        }
+        if epochs.len() < QUORUM {
+            return Err(refusal(&errors));
+        }
+        Ok(epochs.into_iter().max().unwrap())
     }
 }
 
@@ -589,6 +720,7 @@ impl Io {
         stream: StreamId,
         epoch: Epoch,
         head: Lsn,
+        chain_head: LinkIndex,
     ) -> Result<Lsn> {
         match self
             .call(
@@ -599,7 +731,7 @@ impl Io {
                     at: Lsn(head.0 + 1),
                     entries: Vec::new(),
                     head,
-                    chain_head: LinkIndex(0),
+                    chain_head,
                     certified: None,
                 },
             )

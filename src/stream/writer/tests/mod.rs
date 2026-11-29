@@ -2,6 +2,7 @@ mod authority;
 mod batch;
 mod certify;
 mod keeper;
+mod links;
 mod repair;
 
 use std::{
@@ -201,12 +202,14 @@ async fn trim_and_delete_wait_for_a_distinct_durable_reply() {
     assert_eq!(trim.await, Ok(()));
 
     let gate = Gate::new();
-    network.fault(second, Kind::Delete, Fault::HoldReply(gate.clone()));
+    // The publication that commits the `Delete` link is answered after the
+    // keeper erased the stream.
+    network.fault(second, Kind::Publish, Fault::HoldReply(gate.clone()));
     let delete = writer.delete(*STREAM);
     tokio::pin!(delete);
     tokio::select! {
         _ = gate.reached() => {}
-        _ = &mut delete => panic!("Delete returned without the second keeper reply"),
+        _ = &mut delete => panic!("Delete returned without the second keeper's publication"),
     }
     assert!(poll!(&mut delete).is_pending());
     gate.release();
@@ -318,7 +321,8 @@ async fn head_and_reseal_accept_the_winning_identity_amid_a_split_promise() {
                 ensemble,
                 epoch: E2,
                 proposal: 1,
-                chain_head: LinkIndex(0),
+                // The seal committed its `Seal` link, link 1.
+                chain_head: LinkIndex(1),
                 certified: None,
             },
         )
@@ -1533,13 +1537,19 @@ async fn observer_head_while_tails_lead(
         at: Lsn(at),
         entries: records_entries(vec![record("lead")]),
         head: Lsn(head),
-        chain_head: LinkIndex(0),
+        // The seal committed its `Seal` link, link 1.
+        chain_head: LinkIndex(1),
         certified: None,
     };
     for keeper in &KEEPERS[..2] {
         assert_eq!(
             raw.call(*keeper, append(1, 0)).await,
-            Ok(Reply::Appended { tail: Lsn(1), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None })
+            Ok(Reply::Appended {
+                tail: Lsn(1),
+                chain_tail: LinkIndex(1),
+                shares: Vec::new(),
+                admission: None
+            })
         );
     }
     let gate = Gate::new();
@@ -1555,7 +1565,12 @@ async fn observer_head_while_tails_lead(
     for keeper in &KEEPERS[..2] {
         assert_eq!(
             raw.call(*keeper, append(2, 1)).await,
-            Ok(Reply::Appended { tail: Lsn(2), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None })
+            Ok(Reply::Appended {
+                tail: Lsn(2),
+                chain_tail: LinkIndex(1),
+                shares: Vec::new(),
+                admission: None
+            })
         );
     }
     gate.release();
@@ -1599,7 +1614,8 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
         at: Lsn(1),
         entries: records_entries(vec![record(value); records]),
         head: Lsn(0),
-        chain_head: LinkIndex(0),
+        // The seal committed its `Seal` link, link 1.
+        chain_head: LinkIndex(1),
         certified: None,
     };
     assert!(matches!(
@@ -1608,7 +1624,12 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
     ));
     assert_eq!(
         raw.call(lost, retry("one", 1)).await,
-        Ok(Reply::Appended { tail: Lsn(4), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None })
+        Ok(Reply::Appended {
+            tail: Lsn(4),
+            chain_tail: LinkIndex(1),
+            shares: Vec::new(),
+            admission: None
+        })
     );
 
     // The lost keeper is now needed for a quorum. Its lane must not resend 1..=8.

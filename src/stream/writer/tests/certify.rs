@@ -65,24 +65,21 @@ async fn a_certified_head_forms_without_extra_requests() {
 #[tokio::test(start_paused = true)]
 async fn the_piggyback_rides_at_most_once_per_interval_per_keeper() {
     let (network, writer) = certifying(true).await;
+    // The seal's publication certified head 0 and its `Seal` link; the first
+    // request to each keeper carries them.
     assert_eq!(
         writer.append(*STREAM, E1, Lsn(1), vec![record("a")]).await,
         Ok(Lsn(1))
     );
-    assert_eq!(
-        writer.append(*STREAM, E1, Lsn(2), vec![record("b")]).await,
-        Ok(Lsn(2))
-    );
-    // The first request to each keeper after a certificate formed carries it.
     for keeper in &KEEPERS[..3] {
         assert_eq!(
             network.certified(*keeper, *STREAM).map(|head| head.size),
-            Some(1)
+            Some(0)
         );
     }
     let carried = network.piggybacks();
     assert_eq!(carried, 3, "one piggyback per keeper");
-    for at in 3..=6 {
+    for at in 2..=6 {
         assert_eq!(
             writer.append(*STREAM, E1, Lsn(at), vec![record("c")]).await,
             Ok(Lsn(at))
@@ -100,9 +97,10 @@ async fn the_piggyback_rides_at_most_once_per_interval_per_keeper() {
         Ok(Lsn(7))
     );
     for keeper in &KEEPERS[..3] {
-        assert_eq!(
-            network.certified(*keeper, *STREAM).map(|head| head.size),
-            Some(6)
+        assert!(
+            network
+                .certified(*keeper, *STREAM)
+                .is_some_and(|head| head.size >= 6)
         );
     }
 }

@@ -1,4 +1,4 @@
-//! Quorum completion for Create, Trim and Delete.
+//! Quorum completion for Create and Trim.
 
 use std::time::Duration;
 
@@ -11,7 +11,6 @@ use crate::stream::wire::{KeeperId, Reply, Request};
 pub(in crate::stream) enum Kind {
     Create(Genesis),
     Trim { epoch: Epoch, through: Lsn },
-    Delete,
 }
 
 pub(in crate::stream) struct Mutation {
@@ -40,7 +39,6 @@ impl Mutation {
             Kind::Create(genesis) => Request::Create {
                 genesis: genesis.clone(),
             },
-            Kind::Delete => Request::Delete { stream, ensemble },
             &Kind::Trim { epoch, through } => Request::Trim {
                 stream,
                 epoch,
@@ -52,7 +50,7 @@ impl Mutation {
 
     fn receive(&mut self, response: Response) -> Effects<Result<Lsn>> {
         let reply = journal_reply(response).and_then(|reply| match (&self.kind, reply) {
-            (Kind::Create(_), Reply::Created) | (Kind::Delete, Reply::Deleted) => Ok(Lsn(0)),
+            (Kind::Create(_), Reply::Created) => Ok(Lsn(0)),
             (Kind::Trim { through, .. }, Reply::Trimmed { floor }) if floor > *through => Ok(floor),
             _ => Err(JournalError::Unavailable),
         });

@@ -1278,9 +1278,19 @@ impl Stream {
         }
     }
 
-    /// The digest of the chain tail, to notice a change of links.
-    fn chain_digest(&self) -> Option<Digest> {
-        self.chain.as_ref().and_then(|chain| chain.digest(chain.tail()))
+    /// The ensemble the chain names after its tail.
+    fn chain_ensemble(&self) -> Option<[KeeperId; 3]> {
+        let chain = self.chain.as_ref()?;
+        Some(chain.ensemble(chain.tail()).map(|member| member.keeper))
+    }
+
+    /// Follow a link that changed the chain's ensemble. Interim (P6 and P9
+    /// delete `Replace`): a link that names the same ensemble, such as a
+    /// writer's `Seal`, keeps the ensemble a replacement installed.
+    fn govern_change(&mut self, before: Option<[KeeperId; 3]>) {
+        if self.chain_ensemble() != before {
+            self.govern();
+        }
     }
 
     /// The ensemble governing the next entry, from the chain.
@@ -1340,7 +1350,6 @@ impl Stream {
                 | Request::CreateCopy { .. }
                 | Request::Join { .. }
                 | Request::Discard { .. }
-                | Request::Delete { .. }
                 | Request::Replace { .. }
         ) {
             self.touched = Instant::now();
@@ -1487,13 +1496,11 @@ impl Stream {
                     );
                 }
                 if complete {
-                    let before = self.chain_digest();
+                    let before = self.chain_ensemble();
                     self.install(staging, head);
                     self.view.synced = Some(epoch);
                     self.publish(head, chain_head, certified);
-                    if self.chain_digest() != before {
-                        self.govern();
-                    }
+                    self.govern_change(before);
                 } else {
                     self.staging = Some(staging);
                     self.publish(self.view.head, self.view.chain_head, certified);
@@ -1510,7 +1517,7 @@ impl Stream {
                 ..
             } => {
                 let items = items(&entries, at).ok_or_else(|| invalid("invalid Append entries"))?;
-                let before = self.chain_digest();
+                let before = self.chain_ensemble();
                 for item in items {
                     match item {
                         Item::Record { at, stored, evidence } if at > self.view.tail => {
@@ -1530,9 +1537,7 @@ impl Stream {
                         _ => {}
                     }
                 }
-                if self.chain_digest() != before {
-                    self.govern();
-                }
+                self.govern_change(before);
                 self.publish(head, chain_head, certified);
                 Ok(Reply::Appended {
                     tail: self.view.tail,
@@ -1546,11 +1551,6 @@ impl Stream {
                 Ok(Reply::Trimmed {
                     floor: self.view.floor,
                 })
-            }
-            Request::Delete { ensemble, .. } => {
-                self.erase();
-                self.view.ensemble = ensemble;
-                Ok(Reply::Deleted)
             }
             Request::Replace { to, .. } => {
                 (self.view.ensemble, _) = rules::install_ensemble(to);

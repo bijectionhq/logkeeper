@@ -6,7 +6,8 @@ use std::sync::Arc;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Genesis, JournalError, Result, StreamId};
 use journal_history::{
-    Anchor, Chain, Ensemble, JournalChain, LinkIndex, Roster, StreamGenesis, genesis,
+    Anchor, Chain, Ensemble, JournalChain, Link, LinkIndex, LinkKind, Roster, StreamGenesis,
+    genesis,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -34,9 +35,90 @@ impl VerifiedJournal {
     }
 }
 
-/// A stream's verified chain as some keeper reported it.
+/// A stream's authority as the writer knows it: the longest verified chain,
+/// then the committed links after it that a majority of each link's
+/// governing ensemble serves identically. Keepers sign committed links, but a
+/// link's certificate reaches them only on a later request of its writer, so
+/// a writer that crashed first leaves its last links uncertified. Keepers are
+/// crash-fault, so a majority serving a link is its commit; no single keeper
+/// can redirect a writer.
+#[derive(Clone)]
+pub(super) struct Known {
+    pub(super) chain: Chain,
+    pub(super) head: LinkIndex,
+    pub(super) ensemble: [KeeperId; 3],
+    pub(super) deleted: bool,
+    /// The links from link 1, as far as they are known contiguously.
+    pub(super) links: Vec<Link>,
+}
+
+impl Known {
+    /// Extend a verified chain with links that a majority of each one's
+    /// governing ensemble served.
+    pub(super) fn served(chain: Chain, reports: &[(KeeperId, Vec<Link>)]) -> Self {
+        let state = chain.checkpoint();
+        let mut links = Vec::new();
+        for index in 1..=state.index.0 {
+            let digest = chain.at(LinkIndex(index)).map(|state| state.digest);
+            let Some(link) = reports
+                .iter()
+                .flat_map(|(_, links)| links)
+                .find(|link| link.index.0 == index && Some(link.digest()) == digest)
+            else {
+                break;
+            };
+            links.push(link.clone());
+        }
+        let known = Self {
+            head: state.index,
+            ensemble: keepers(&chain),
+            deleted: state.deleted,
+            chain,
+            links,
+        };
+        known.extend(reports)
+    }
+
+    /// Extend what is known with links that follow its head.
+    pub(super) fn extend(mut self, reports: &[(KeeperId, Vec<Link>)]) -> Self {
+        let known = &mut self;
+        while !known.deleted {
+            let next = LinkIndex(known.head.0 + 1);
+            let served: Vec<&Link> = reports
+                .iter()
+                .filter(|(keeper, _)| known.ensemble.contains(keeper))
+                .filter_map(|(_, links)| links.iter().find(|link| link.index == next))
+                .collect();
+            // A `Seal` link moves no member, so one member serving it only
+            // tells the writer which chain head to seal at; the seal's ranking
+            // still decides what it adopts.
+            let Some(link) = served.iter().find(|link| {
+                matches!(link.kind, LinkKind::Seal { .. })
+                    || served.iter().filter(|other| other == link).count() >= QUORUM
+            }) else {
+                break;
+            };
+            match &link.kind {
+                LinkKind::Reconfigure { slot, member, .. } => {
+                    if let Some(seat) = known.ensemble.get_mut(usize::from(*slot)) {
+                        *seat = member.keeper;
+                    }
+                }
+                LinkKind::Delete => known.deleted = true,
+                _ => {}
+            }
+            if known.links.len() as u64 == known.head.0 {
+                known.links.push((*link).clone());
+            }
+            known.head = next;
+        }
+        self
+    }
+}
+
+/// Where a stream lives.
 pub(super) enum Located {
-    Chain(Chain),
+    Chain(Known),
     /// Interim (P2 serves `Chain`; P6 and P9 delete `Replace`): an ensemble a
     /// member reports in its view.
     Ensemble([KeeperId; 3]),
@@ -128,16 +210,19 @@ impl Writer {
             .map_err(|_| JournalError::Unavailable)
     }
 
-    /// Extend `chain` with certified links that follow it.
-    pub(super) fn follow_links(chain: &Chain, links: &[CertifiedLink]) -> Option<Chain> {
+    /// Extend `chain` with the certified links that follow it, as far as
+    /// their certificates verify.
+    pub(super) fn follow_links(chain: &Chain, links: &[CertifiedLink]) -> Chain {
         let mut next = chain.clone();
         for link in links {
             if link.link.index <= next.checkpoint().index {
                 continue;
             }
-            next.extend(link).ok()?;
+            if next.extend(link).is_err() {
+                break;
+            }
         }
-        (next.checkpoint().index > chain.checkpoint().index).then_some(next)
+        next
     }
 
     /// Find a stream this writer has not seen, or find where it moved: ask
@@ -160,14 +245,16 @@ impl Writer {
             (keeper, reply)
         }));
         let mut best: Option<Chain> = None;
+        let mut reports = Vec::new();
         let mut errors = Vec::new();
-        while let Some((_, reply)) = calls.next().await {
+        while let Some((keeper, reply)) = calls.next().await {
             match reply {
                 Ok(Reply::Chain { genesis, links }) => {
                     let Ok(start) = self.verify_genesis(stream, &genesis).await else {
                         continue;
                     };
-                    let chain = Self::follow_links(&start, &links).unwrap_or(start);
+                    let chain = Self::follow_links(&start, &links);
+                    reports.push((keeper, links.into_iter().map(|link| link.link).collect()));
                     if best
                         .as_ref()
                         .is_none_or(|best| chain.checkpoint().index > best.checkpoint().index)
@@ -180,10 +267,11 @@ impl Writer {
             }
         }
         if let Some(chain) = best {
-            if chain.checkpoint().deleted {
+            let known = Known::served(chain, &reports);
+            if known.deleted {
                 return Err(JournalError::Deleted);
             }
-            return Ok(Located::Chain(chain));
+            return Ok(Located::Chain(known));
         }
         if let Some(ensemble) = self.reported_ensemble(stream).await {
             return Ok(Located::Ensemble(ensemble));

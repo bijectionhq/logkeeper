@@ -636,8 +636,16 @@ impl Engine {
                     )?,
                 };
                 match decision {
-                    Decision::Reply(Reply::Deleted) => {
-                        let response = (Ok(Reply::Deleted), None);
+                    // A repeated publication of a stream whose erasure is still
+                    // running waits for it, so no writer learns that its `Delete`
+                    // committed before the erasure is durable.
+                    Decision::Reply(Reply::Refused(Refusal::Deleted))
+                        if matches!(work.request, Request::Append { .. })
+                            && (self.recovering
+                                || self.deletions.contains_key(&id)
+                                || self.rotating_deletions.contains_key(&id)) =>
+                    {
+                        let response = (Ok(Reply::Refused(Refusal::Deleted)), None);
                         if let Some(waiting) = self.deletions.get_mut(&id) {
                             waiting.push((work.done, response));
                         } else if self.recovering || self.rotating_deletions.contains_key(&id) {

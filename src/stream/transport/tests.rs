@@ -226,7 +226,6 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
             chain_head: LinkIndex(0),
             certified: None,
         },
-        Request::Delete { stream, ensemble },
     ] {
         assert_eq!(
             reader.call(id, request).await.unwrap(),

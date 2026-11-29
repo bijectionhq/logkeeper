@@ -23,7 +23,7 @@ pub(super) use crate::stream::proposer::append::APPEND_RECORDS;
 use crate::stream::{
     proposer::append::{Admission, Completions, State, Work},
     timed::{Entry, TimedOriginal},
-    wire::{LinkIndex, records_entries},
+    wire::{Link, LinkIndex, records_entries},
 };
 type Observation = watch::Receiver<Option<Result<Lsn>>>;
 
@@ -31,6 +31,11 @@ pub(super) struct Active {
     pub(super) epoch: Epoch,
     io: Arc<Io>,
     stream: StreamId,
+    /// The ensemble this epoch's lanes replicate to.
+    ensemble: [KeeperId; 3],
+    /// The newest link of this epoch's chain: its `Seal` link, then any link
+    /// it appended. Publications commit through it.
+    tip: Mutex<Link>,
     recovery: Recovery,
     state: Mutex<DriverState>,
     change: watch::Sender<()>,
@@ -55,12 +60,19 @@ impl DriverState {
 
 impl Active {
     pub(super) fn start(io: Arc<Io>, stream: &Stream, recovery: Recovery) -> Arc<Self> {
-        let proposer = State::new(recovery.tail(), recovery.floor, stream.ensemble);
+        let ensemble = recovery.ensemble();
+        let proposer = State::new(recovery.tail(), recovery.floor, ensemble);
         let keepers = proposer.keepers();
+        let tip = recovery
+            .seal_link()
+            .cloned()
+            .expect("an adopted recovery holds its Seal link");
         let active = Arc::new(Self {
             epoch: recovery.epoch,
             io,
             stream: stream.id,
+            ensemble,
+            tip: Mutex::new(tip),
             state: Mutex::new(DriverState {
                 proposer,
                 waiters: HashMap::new(),
@@ -97,10 +109,21 @@ impl Active {
         self.state.lock().proposer.head()
     }
 
+    pub(super) fn closed(&self) -> bool {
+        self.state.lock().proposer.closed()
+    }
+
+    /// The chain head this epoch's publications commit.
+    pub(super) fn chain_head(&self) -> LinkIndex {
+        self.tip.lock().index
+    }
+
+    /// The newest link of this epoch's chain.
+    pub(super) fn tip(&self) -> Link {
+        self.tip.lock().clone()
+    }
+
     pub(super) async fn published(&self, tail: Lsn) -> Result<()> {
-        if tail == Lsn(0) {
-            return Ok(());
-        }
         let mut change = self.change.subscribe();
         loop {
             if let Some(result) = self.state.lock().proposer.publication(tail) {
@@ -229,6 +252,12 @@ impl Active {
         // Check retained bytes before publishing. Caller-supplied bytes are never
         // sent in a lane Append until the writer has assigned them a position.
         let last = Lsn(at.0 + payloads.len() as u64 - 1);
+        // A retry repeats this epoch's records. A record the seal adopted from
+        // an earlier epoch is never this writer's, however equal its bytes.
+        let adopted = Lsn(last.0.min(self.recovery.tail().0));
+        if (at.0..=adopted.0).any(|position| !self.recovery.holds(self.epoch, Lsn(position))) {
+            return Err(JournalError::Conflict { head: self.head() });
+        }
         let accepted = {
             let state = self.state.lock();
             state
@@ -244,7 +273,9 @@ impl Active {
             if retained != payloads {
                 return Err(JournalError::Conflict { head: self.head() });
             }
-            self.io.publish(keeper, self.stream, self.epoch, last).await
+            self.io
+                .publish(keeper, self.stream, self.epoch, last, self.chain_head())
+                .await
         }))
         .await
         .map(|_| last)
@@ -252,6 +283,76 @@ impl Active {
             JournalError::Conflict { .. } => JournalError::Conflict { head: self.head() },
             error => error,
         })
+    }
+
+    /// Commit a `Delete` link once every admitted append has finished: the
+    /// link sits at the final head, then a publication commits it. Keepers
+    /// answer that publication after erasing the stream.
+    pub(super) async fn delete(&self) -> Result<()> {
+        let mut change = self.change.subscribe();
+        loop {
+            let idle = {
+                let mut state = self.state.lock();
+                let idle = state.proposer.idle();
+                if idle {
+                    let completions = state.proposer.close(JournalError::Deleted);
+                    state.complete(completions);
+                }
+                idle
+            };
+            if idle {
+                break;
+            }
+            change
+                .changed()
+                .await
+                .map_err(|_| JournalError::Unavailable)?;
+        }
+        self.wake();
+        let head = self.head();
+        let (link, chain_head) = {
+            let tip = self.tip.lock();
+            let link = Link {
+                stream: self.stream,
+                index: LinkIndex(tip.index.0 + 1),
+                previous: tip.digest(),
+                epoch: self.epoch,
+                at: head,
+                kind: journal_history::LinkKind::Delete,
+            };
+            (link, tip.index)
+        };
+        let index = link.index;
+        self.io.transport.propose(self.stream, link.clone());
+        quorum(self.ensemble.map(|keeper| {
+            let request = Request::Append {
+                stream: self.stream,
+                epoch: self.epoch,
+                at: Lsn(head.0 + 1),
+                entries: vec![crate::stream::wire::Entry::Link(link.clone())],
+                head,
+                chain_head,
+                certified: None,
+            };
+            async move {
+                match self.io.call(keeper, request).await? {
+                    Reply::Appended { chain_tail, .. } if chain_tail >= index => Ok(()),
+                    _ => Err(JournalError::Unavailable),
+                }
+            }
+        }))
+        .await?;
+        // The publication continues to the third keeper after a quorum answers,
+        // so every member that holds the link erases the stream.
+        quorum(self.ensemble.map(|keeper| {
+            let (io, stream, epoch) = (self.io.clone(), self.stream, self.epoch);
+            let call =
+                tokio::spawn(async move { io.publish(keeper, stream, epoch, head, index).await });
+            async move { call.await.unwrap_or(Err(JournalError::Unavailable)) }
+        }))
+        .await?;
+        *self.tip.lock() = link;
+        Ok(())
     }
 
     pub(super) fn reserve_timed(&self, original: TimedOriginal) -> Result<()> {
@@ -299,9 +400,11 @@ impl Active {
 
     async fn run(&self, keeper: KeeperId, work: Work) -> Result<Option<Lsn>> {
         match work {
-            Work::Sync(floor) => recovery::sync(&self.io, &self.recovery, keeper, floor)
-                .await
-                .map(Some),
+            Work::Sync(floor) => {
+                recovery::sync(&self.io, &self.recovery, self.ensemble, keeper, floor)
+                    .await
+                    .map(Some)
+            }
             Work::InstallFloor(floor) => {
                 recovery::install_floor(&self.io, keeper, self.stream, self.epoch, floor)
                     .await
@@ -337,7 +440,10 @@ impl Active {
             }
             Work::Publish(head) => {
                 let observed = self.observe(keeper);
-                let result = self.io.publish(keeper, self.stream, self.epoch, head).await;
+                let result = self
+                    .io
+                    .publish(keeper, self.stream, self.epoch, head, self.chain_head())
+                    .await;
                 observed.send_replace(Some(result.clone()));
                 result.map(|_| None)
             }
@@ -404,7 +510,7 @@ impl Active {
                         .collect::<Result<_>>()?,
                 ),
                 head,
-                chain_head: LinkIndex(0),
+                chain_head: self.chain_head(),
                 certified: None,
             },
         };
@@ -436,7 +542,13 @@ async fn replicate(active: Weak<Active>, keeper: KeeperId, mut change: watch::Re
                 let head = current.head();
                 let _ = current
                     .io
-                    .publish(keeper, current.stream, current.epoch, head)
+                    .publish(
+                        keeper,
+                        current.stream,
+                        current.epoch,
+                        head,
+                        current.chain_head(),
+                    )
                     .await;
                 // The request counts as activity, so a lost reply is retried
                 // one interval later.

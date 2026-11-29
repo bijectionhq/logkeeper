@@ -686,6 +686,10 @@ it judged idle, at most once per move.
 - A seal holds promises from a majority of the ensemble at its `chain_head`, and from a
   majority of every ensemble that a link in the winning history names after it. Each
   time a newly named ensemble adds promises, the proposer re-ranks over all reports.
+- A seal installs its `Seal` link with the chosen history in its sync round, and its
+  publication round commits it, even at head 0. The sync copies from each target's head:
+  every committed prefix is the same on every keeper, and the chosen links the target
+  lacks travel before the records they precede.
 - So a seal that adopts a history ending after an uncommitted `Reconfigure` promises a
   majority of the new ensemble before appending its own `Seal` link, because the new
   ensemble governs that link. It promises and syncs the joiner if the joiner is
@@ -693,6 +697,14 @@ it judged idle, at most once per move.
   Each pass consumes a link, so the loop is bounded.
 - **Locate.** A client that has not seen a stream broadcasts `Chain { stream, from: 0 }`
   to the roster, and adopts the longest chain that verifies against the stream ID.
+- **Links ahead of their certificates.** A link's certificate reaches keepers only on a
+  later request of the writer that committed it, so a writer that stops first leaves its
+  last links uncertified. To route, a writer therefore also follows a committed link
+  that a majority of the ensemble before it serves identically, and a `Seal` link that
+  one member serves, since a `Seal` moves no member and the seal's ranking still decides
+  what it adopts. It never trusts one keeper for a `Reconfigure`. Proofs still need
+  certificates; the writer assembles a link's certificate from the shares on the
+  publication that commits it and piggybacks it at once.
 - `Stale` or `NotFound` from a departed member triggers the same lookup. A keeper cannot
   redirect a client, because the links are verified.
 - `follow`, `rebind` and `FOLLOW_LIMIT` are deleted.

@@ -311,10 +311,15 @@ impl Network {
                 Err(TransportError::Unreachable)
             }
             Ok(()) => {
-                if matches!(request, Request::Delete { .. }) {
-                    engine.drain_checkpoints().expect("finish delete compaction");
-                }
-                let reply = result.try_recv().expect("keeper must finish work").0;
+                // A publication that commits a `Delete` is answered after the
+                // erasing checkpoint.
+                let reply = match result.try_recv() {
+                    Ok(reply) => reply.0,
+                    Err(_) => {
+                        engine.drain_checkpoints().expect("finish delete compaction");
+                        result.try_recv().expect("keeper must finish work").0
+                    }
+                };
                 record(Some(&reply), engine);
                 if matches!(request, Request::Append { head, .. } if head.0 != 0)
                     && matches!(reply, Ok(Reply::Appended { .. }))
@@ -498,7 +503,6 @@ fn trace_row(
             ("recover", format!("{} {} {}", epoch.0, from.0, max))
         }
         Request::Read { from, max, .. } => ("read", format!("{} {}", from.0, max)),
-        Request::Delete { ensemble: e, .. } => ("delete", ensemble(e)),
         Request::Replace { epoch, from, to, .. } => (
             "replace",
             format!("{} {} {}", epoch.0, ensemble(from), ensemble(to)),
@@ -549,7 +553,6 @@ fn trace_row(
                     write!(row, " {}", lsn.0).unwrap();
                 }
             }
-            Reply::Deleted => row.push_str(" 8"),
             Reply::Replaced => row.push_str(" 9"),
             Reply::Listed { .. } => unreachable!("listings are not traced"),
             Reply::OriginalSample(_)

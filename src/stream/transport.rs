@@ -531,11 +531,10 @@ impl TcpTransport {
             .routes
             .get(&keeper)
             .ok_or(TransportError::Unreachable)?;
-        // Waiting reads, Delete compaction and timed staging can hold the shared connection.
+        // Waiting reads and timed staging can hold the shared connection.
         let measured = if matches!(
             request,
             Request::Read { wait_ms: 1.., .. }
-                | Request::Delete { .. }
                 | Request::StageOriginal { .. }
                 | Request::Envelope(_)
         ) {

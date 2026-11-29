@@ -119,10 +119,41 @@ fn seal_at(stream: StreamId, epoch: u64, ensemble: [KeeperId; 3]) -> Request {
         certified: None,
     }
 }
-fn delete(stream: StreamId) -> Request {
-    Request::Delete {
+/// The `Delete` link of a stream that [`Harness::writer`] opened, at its
+/// final size `at`: the first link after the genesis.
+fn delete_link(stream: StreamId, at: u64) -> Request {
+    use sha2::Digest as _;
+
+    let link = Link {
         stream,
-        ensemble: MEMBERS,
+        index: LinkIndex(1),
+        previous: sha2::Sha256::digest(genesis(stream).as_bytes()).into(),
+        epoch: Epoch(1),
+        at: Lsn(at),
+        kind: journal_history::LinkKind::Delete,
+    };
+    Request::Append {
+        stream,
+        epoch: Epoch(1),
+        at: Lsn(at + 1),
+        entries: vec![Entry::Link(link)],
+        head: Lsn(at),
+        chain_head: LinkIndex(0),
+        certified: None,
+    }
+}
+
+/// The publication that commits [`delete_link`]. A keeper answers it once the
+/// stream's files are erased.
+fn deletion(stream: StreamId, at: u64) -> Request {
+    Request::Append {
+        stream,
+        epoch: Epoch(1),
+        at: Lsn(at + 1),
+        entries: Vec::new(),
+        head: Lsn(at),
+        chain_head: LinkIndex(1),
+        certified: None,
     }
 }
 fn sync(
@@ -934,7 +965,8 @@ fn delete_rotates_and_removes_only_its_payloads() {
     let pack = pack_files(test.dir.path()).pop().unwrap();
     let before = fs::read(&pack).unwrap();
     assert!(before.windows(6).any(|bytes| bytes == b"remove"));
-    assert_eq!(test.send(delete(*B)), Reply::Deleted);
+    assert!(matches!(test.send(delete_link(*B, 1)), Reply::Appended { .. }));
+    assert!(matches!(test.send(deletion(*B, 1)), Reply::Appended { .. }));
     assert_ne!(test.segment(), segment, "delete must rotate");
     assert!(!segment.exists(), "old shared segment still exists");
     assert!(!pack.exists(), "deleted stream kept a shared pack");
@@ -942,7 +974,7 @@ fn delete_rotates_and_removes_only_its_payloads() {
     assert_eq!(packs.len(), 1);
     assert_eq!(fs::read(&packs[0]).unwrap(), b"keep");
     assert_eq!(test.send(create(*B)), Reply::Refused(Refusal::Deleted));
-    assert_eq!(test.send(delete(*B)), Reply::Deleted);
+    assert_eq!(test.send(deletion(*B, 1)), Reply::Refused(Refusal::Deleted));
     let Harness { engine, dir } = test;
     drop(engine);
     let mut reopened = Harness {
@@ -951,13 +983,6 @@ fn delete_rotates_and_removes_only_its_payloads() {
     };
     assert_eq!(reopened.send(check(*B)), Reply::Refused(Refusal::Deleted));
     assert_eq!(reopened.send(read(*A, 1)), page(1, 1, &[(1, b"keep")]));
-}
-
-#[test]
-fn create_after_delete_of_an_absent_stream_is_refused() {
-    let mut test = Harness::new(Limits::default());
-    assert_eq!(test.send(delete(*A)), Reply::Deleted);
-    assert_eq!(test.send(create(*A)), Reply::Refused(Refusal::Deleted));
 }
 
 #[test]
@@ -1623,7 +1648,8 @@ fn checkpoint_pack_writes_and_reopens_exact_extents() {
     ]);
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     // Deleting *B makes the next checkpoint repack *A's already packed records.
-    test.send(delete(*B));
+    test.send(delete_link(*B, 1));
+    test.send(deletion(*B, 1));
     let mut paths = pack_files(test.dir.path());
     assert_eq!(paths.len(), 1);
     assert_eq!(
@@ -1769,13 +1795,6 @@ async fn replacement_fences_stale_routes_and_resumes_a_split_install() {
         transport.call(MEMBERS[2], seal(*A, 4)).await.unwrap(),
         Reply::Sealed { .. }
     ));
-    for id in [MEMBERS[0], MEMBERS[1]] {
-        assert_eq!(
-            transport.call(id, delete(*A)).await.unwrap(),
-            Reply::Refused(Refusal::WrongEnsemble { ensemble: next }),
-            "stale route gained a tombstone"
-        );
-    }
 }
 
 #[test]
@@ -1815,17 +1834,6 @@ fn replacement_ensemble_survives_wal_recovery() {
         reopened.send(seal_at(*A, 2, new)),
         Reply::Sealed { .. }
     ));
-    assert_eq!(
-        reopened.send(Request::Delete {
-            stream: *A,
-            ensemble: new
-        }),
-        Reply::Deleted
-    );
-    assert_eq!(
-        reopened.send(delete(*A)),
-        Reply::Refused(Refusal::WrongEnsemble { ensemble: new })
-    );
 }
 
 /// Feed envelopes through the WAL thread's admission and count the synced rounds.
@@ -2027,12 +2035,13 @@ fn delete_joins_its_compaction_without_blocking_other_rounds() {
     test.writer(*A);
     test.writer(*B);
     test.send(append(*B, 1, 1, &[b"secret"], 1));
+    assert!(matches!(test.send(delete_link(*B, 1)), Reply::Appended { .. }));
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     let old_pack = pack_files(test.dir.path()).pop().unwrap();
     let (gate, wait) = std::sync::mpsc::channel();
     test.engine.wal.rotation_gate = Some(wait);
 
-    let (delete_work, mut deleted) = work(&CLIENT, delete(*B));
+    let (delete_work, mut deleted) = work(&CLIENT, deletion(*B, 1));
     let Harness { mut engine, dir } = test;
     let (return_engine, returned) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2048,7 +2057,7 @@ fn delete_joins_its_compaction_without_blocking_other_rounds() {
         engine: engine.unwrap(),
         dir,
     };
-    let (retry_work, mut retried) = work(&CLIENT, delete(*B));
+    let (retry_work, mut retried) = work(&CLIENT, deletion(*B, 1));
     test.engine.process(VecDeque::from([retry_work])).unwrap();
 
     assert!(old_pack.exists());
@@ -2068,8 +2077,11 @@ fn delete_joins_its_compaction_without_blocking_other_rounds() {
 
     drop(gate);
     test.engine.drain_checkpoints().unwrap();
-    assert_eq!(deleted.try_recv().unwrap().0, Ok(Reply::Deleted));
-    assert_eq!(retried.try_recv().unwrap().0, Ok(Reply::Deleted));
+    assert!(matches!(deleted.try_recv().unwrap().0, Ok(Reply::Appended { .. })));
+    assert_eq!(
+        retried.try_recv().unwrap().0,
+        Ok(Reply::Refused(Refusal::Deleted))
+    );
     assert!(!old_pack.exists());
 }
 
@@ -2188,7 +2200,8 @@ fn recovered_delete_retry_waits_for_obsolete_pack_cleanup() {
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     let orphan = pack_files(test.dir.path()).pop().unwrap();
     let data = fs::read(&orphan).unwrap();
-    assert_eq!(test.send(delete(*A)), Reply::Deleted);
+    assert!(matches!(test.send(delete_link(*A, 1)), Reply::Appended { .. }));
+    assert!(matches!(test.send(deletion(*A, 1)), Reply::Appended { .. }));
     // Crash after publishing the tombstone index but before unlinking its old pack.
     fs::write(&orphan, data).unwrap();
     let Harness { engine, dir } = test;
@@ -2197,7 +2210,7 @@ fn recovered_delete_retry_waits_for_obsolete_pack_cleanup() {
         Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
     let (gate, wait) = std::sync::mpsc::channel();
     engine.wal.rotation_gate = Some(wait);
-    let (retry, mut result) = work(&CLIENT, delete(*A));
+    let (retry, mut result) = work(&CLIENT, deletion(*A, 1));
     engine.process(VecDeque::from([retry])).unwrap();
     assert!(
         matches!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
@@ -2205,7 +2218,10 @@ fn recovered_delete_retry_waits_for_obsolete_pack_cleanup() {
     );
     drop(gate);
     engine.drain_checkpoints().unwrap();
-    assert_eq!(result.try_recv().unwrap().0, Ok(Reply::Deleted));
+    assert_eq!(
+        result.try_recv().unwrap().0,
+        Ok(Reply::Refused(Refusal::Deleted))
+    );
     assert!(!orphan.exists());
 }
 

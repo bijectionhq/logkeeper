@@ -72,6 +72,9 @@ struct Selected {
     history: StreamView,
     floor: Lsn,
     head: Lsn,
+    /// Each survivor's committed chain head. A Sync without links keeps a
+    /// keeper's committed links only, so each publishes its own.
+    chain_heads: [LinkIndex; 2],
 }
 
 struct Copy {
@@ -79,6 +82,7 @@ struct Copy {
     head: Lsn,
     from: Lsn,
     target_tail: Lsn,
+    chain_head: LinkIndex,
 }
 
 impl Replacement {
@@ -135,7 +139,10 @@ impl Replacement {
                 stream: self.plan.stream,
                 epoch: self.plan.epoch,
                 proposal: self.plan.proposal,
-                chain_head: LinkIndex(0),
+                // Interim (P6 and P9 replace the sweep): a replacement moves a
+                // stream without a link and never follows chains, so it is
+                // never refused as stale.
+                chain_head: LinkIndex(u64::MAX),
                 certified: None,
                 ensemble: if self.retried_seal[slot as usize] {
                     self.next
@@ -159,6 +166,10 @@ impl Replacement {
     }
 
     fn publish(&self, slot: Slot, tail: Lsn) -> Send {
+        let chain_head = self
+            .selected
+            .as_ref()
+            .map_or(LinkIndex(0), |selected| selected.chain_heads[slot as usize]);
         self.send(
             slot,
             Request::Append {
@@ -167,7 +178,7 @@ impl Replacement {
                 at: Lsn(tail.0 + 1),
                 entries: Vec::new(),
                 head: tail,
-                chain_head: LinkIndex(0),
+                chain_head,
                 certified: None,
             },
         )
@@ -180,11 +191,12 @@ impl Replacement {
         })
     }
 
-    /// Compare a reply with `expected`, ignoring the round's shares.
+    /// Compare a reply with `expected`, ignoring the round's shares and chain tail.
     fn expect(&self, slot: Slot, response: Response, expected: Reply) -> Result<()> {
         let reply = self.reply(slot, response)?;
         let bare = match &reply {
             Reply::Synced { tail, .. } => synced(*tail),
+            // A sweep moves no links, so it reads only the record tail.
             Reply::Appended { tail, .. } => appended(*tail),
             other => other.clone(),
         };
@@ -251,6 +263,7 @@ impl Replacement {
         }
         let head = left.head.max(right.head);
         let floor = left.floor.max(right.floor);
+        let chain_heads = [left.chain_head, right.chain_head];
         let (source, history, other, target) =
             if (left.synced, left.tail) >= (right.synced, right.tail) {
                 (Slot::First, left, Slot::Second, right)
@@ -265,6 +278,7 @@ impl Replacement {
             history,
             floor,
             head,
+            chain_heads,
         });
         self.copy(other, target, head)
     }
@@ -290,6 +304,7 @@ impl Replacement {
             head,
             from,
             target_tail: target.tail,
+            chain_head: target.chain_head,
         })
     }
 
@@ -329,11 +344,14 @@ impl Replacement {
         // Interim (P6 reconfigures through links): the sweep copies plain records.
         let mut records = Vec::new();
         for entry in entries {
-            let Entry::Records(run) = entry else {
-                return Err(SweepError::History);
-            };
-            for payload in run {
-                records.push((Lsn(copy.from.0 + records.len() as u64), payload));
+            match entry {
+                Entry::Records(run) => {
+                    for payload in run {
+                        records.push((Lsn(copy.from.0 + records.len() as u64), payload));
+                    }
+                }
+                Entry::Link(_) => {}
+                Entry::Timed { .. } => return Err(SweepError::History),
             }
         }
         let mut used = 128usize;
@@ -388,7 +406,7 @@ impl Replacement {
                 entries: records_entries(records),
                 leaves: Vec::new(),
                 head: copy.head.min(last),
-                chain_head: LinkIndex(0),
+                chain_head: copy.chain_head,
                 complete,
                 certified: None,
                 runs,
@@ -426,7 +444,7 @@ impl Replacement {
                 entries: Vec::new(),
                 leaves: Vec::new(),
                 head: selected.head,
-                chain_head: LinkIndex(0),
+                chain_head: selected.chain_heads[selected.source as usize],
                 complete: true,
                 certified: None,
                 runs: Vec::new(),

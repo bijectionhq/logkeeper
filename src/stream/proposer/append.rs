@@ -8,7 +8,9 @@ use super::refusal;
 use crate::stream::{
     timed::{Entry, TimedOriginal},
     wire::KeeperId,
-    writer::decision::{QUORUM, accepted_tail, acknowledged, append_head},
+    writer::decision::{
+        QUORUM, accepted_tail, acknowledged, append_head, committed_across, reports_fenced,
+    },
 };
 
 pub(in crate::stream) const APPEND_RECORDS: usize = 1024;
@@ -87,7 +89,9 @@ pub(in crate::stream) enum Admission {
 /// lane position, advertised head and revision that produced it.
 pub(in crate::stream) struct Flight {
     at: Lsn,
-    published: Lsn,
+    /// The head this request publishes. A Sync publishes none: the seal's
+    /// own publication commits its `Seal` link, even at head 0.
+    published: Option<Lsn>,
     floor: Option<Lsn>,
     sent_through: Option<Lsn>,
     revision: u64,
@@ -151,6 +155,11 @@ impl State {
 
     pub(in crate::stream) fn head(&self) -> Lsn {
         self.head
+    }
+
+    /// Whether no admitted append is pending or awaiting publication.
+    pub(in crate::stream) fn idle(&self) -> bool {
+        self.pending.is_empty() && self.publishing.is_empty()
     }
 
     pub(in crate::stream) fn closed(&self) -> bool {
@@ -358,10 +367,10 @@ impl State {
     ) -> Option<(Work, Flight)> {
         let work = self.work(keeper, records)?;
         let (at, published, floor) = match &work {
-            Work::Sync(floor) => (Lsn(0), Lsn(floor.0 - 1), Some(*floor)),
-            Work::InstallFloor(floor) => (*floor, Lsn(floor.0 - 1), Some(*floor)),
-            Work::Append { at, head, .. } => (*at, *head, None),
-            Work::Publish(head) => (Lsn(head.0 + 1), *head, None),
+            Work::Sync(floor) => (Lsn(0), None, Some(*floor)),
+            Work::InstallFloor(floor) => (*floor, Some(Lsn(floor.0 - 1)), Some(*floor)),
+            Work::Append { at, head, .. } => (*at, Some(*head), None),
+            Work::Publish(head) => (Lsn(head.0 + 1), Some(*head), None),
         };
         let sent_through = match &work {
             Work::Append {
@@ -411,7 +420,7 @@ impl State {
                 if let Some(tail) = accepted {
                     lane.accepted = Some(tail);
                 }
-                lane.published = lane.published.max(Some(published));
+                lane.published = lane.published.max(published);
                 lane.floor = lane.floor.max(floor);
                 lane.failure = None;
                 self.advance(epoch);
@@ -591,12 +600,33 @@ impl State {
         }
     }
 
+    /// Whether every ensemble change before `at` that is not yet committed
+    /// is held by a majority of both the outgoing and the incoming ensemble
+    /// (section 5.3). A lane past the change holds its link, because keepers
+    /// accept entries contiguously.
+    fn changes_committed(&self, at: Lsn) -> bool {
+        self.governance.windows(2).all(|pair| {
+            let [(_, old), (change, new)] = [pair[0], pair[1]];
+            if change < self.head || change >= at {
+                return true;
+            }
+            let past = |keeper: KeeperId| {
+                self.lanes[&keeper]
+                    .accepted
+                    .is_some_and(|tail| tail > change)
+            };
+            let [old_a, old_b, old_c] = old.map(past);
+            let [new_a, new_b, new_c] = new.map(past);
+            committed_across(old_a, old_b, old_c, new_a, new_b, new_c)
+        })
+    }
+
     fn advance(&mut self, epoch: Epoch) {
         while let Some((&at, _)) = self.pending.first_key_value() {
             let [a, b, c] = self
                 .members(at)
                 .map(|lane| lane.accepted.map(|tail| (epoch.0, tail.0)));
-            if !acknowledged(a, b, c, epoch.0, at.0) {
+            if !acknowledged(a, b, c, epoch.0, at.0) || !self.changes_committed(at) {
                 break;
             }
             self.head = at;
@@ -716,26 +746,23 @@ impl State {
                             .lanes
                             .values()
                             .any(|lane| lane.accepted.is_some_and(|tail| tail >= at));
-                    if held {
-                        return Some((at, JournalError::Unavailable));
-                    }
-                    if self
+                    // An Append carrying the record still in flight decides
+                    // whether that keeper holds it.
+                    let sending = self
                         .lanes
                         .values()
-                        .any(|lane| lane.sending.is_some_and(|last| last >= at))
-                    {
-                        // An Append carrying the record is still in flight. Its reply
-                        // decides whether that keeper holds it.
-                        return None;
-                    }
-                    if fences < QUORUM {
+                        .any(|lane| lane.sending.is_some_and(|last| last >= at));
+                    if !reports_fenced(fences, held, sending) {
+                        if held {
+                            return Some((at, JournalError::Unavailable));
+                        }
                         // A third reply can still make the fence a quorum.
                         let outstanding = self.members(at).iter().any(|lane| {
                             !lane.failure.as_ref().is_some_and(|failure| {
                                 failure.revision == self.revision && failure.at <= at
                             })
                         });
-                        if outstanding {
+                        if sending || outstanding {
                             return None;
                         }
                         return Some((at, JournalError::Unavailable));
@@ -852,6 +879,41 @@ mod tests {
             state.append(Lsn(2), &stale),
             Admission::Refused(JournalError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn a_change_commits_only_on_a_majority_of_both_ensembles() {
+        let joiner = KeeperId(4);
+        let incoming = [ENSEMBLE[0], ENSEMBLE[1], joiner];
+        let accepted = |tail: u64| Lane {
+            accepted: Some(Lsn(tail)),
+            ..Lane::default()
+        };
+        let mut state = State::new(Lsn(2), Lsn(1), ENSEMBLE);
+        state.enabled = true;
+        // Records after position 2 are governed by the incoming ensemble.
+        state.governance.push((Lsn(2), incoming));
+        state.lanes = [
+            (ENSEMBLE[0], accepted(3)),
+            (ENSEMBLE[1], accepted(2)),
+            (ENSEMBLE[2], accepted(2)),
+            (joiner, accepted(3)),
+        ]
+        .into();
+        state.pending.insert(
+            Lsn(3),
+            Pending {
+                payload: Entry::Ordinary(bytes::Bytes::from_static(b"after")),
+                waiters: Vec::new(),
+            },
+        );
+        // The incoming majority {1, 4} holds the record, but only keeper 1 of
+        // the outgoing ensemble holds the change, so it has not committed.
+        state.advance(Epoch(1));
+        assert_eq!(state.head, Lsn(2));
+        state.lanes.insert(ENSEMBLE[1], accepted(3));
+        state.advance(Epoch(1));
+        assert_eq!(state.head, Lsn(3));
     }
 }
 

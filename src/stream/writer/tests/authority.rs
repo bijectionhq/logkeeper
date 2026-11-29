@@ -154,7 +154,8 @@ async fn locate_ignores_a_chain_whose_genesis_is_not_the_streams() {
         [KEEPERS[0], KEEPERS[1], KEEPERS[3]].map(keeper::member),
     );
     let foreign = reconfigure(&mut chain, KEEPERS[2]);
-    network.serve_links(*STREAM, vec![foreign]);
+    // One keeper serves it in place of the stream's own links.
+    network.serve_links(KEEPERS[0], *STREAM, vec![foreign]);
     let successor = writer(&network, 2);
     assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert!(
@@ -194,21 +195,46 @@ fn reconfigure(chain: &mut Chain, joiner: KeeperId) -> journal_history::Certifie
     certified
 }
 
-fn stream_chain() -> Chain {
-    Chain::new(
+/// The stream's chain as a keeper serves it, through its writer's `Seal`
+/// link, verified only by its genesis.
+async fn stream_chain(network: &Arc<Network>) -> Chain {
+    use crate::stream::wire::{Reply, Request, Transport};
+
+    let Ok(Reply::Chain { links, .. }) = network
+        .client(1)
+        .call(
+            KEEPERS[0],
+            Request::Chain {
+                stream: *STREAM,
+                from: LinkIndex(0),
+            },
+        )
+        .await
+    else {
+        panic!("the keeper serves the stream's chain");
+    };
+    let mut chain = Chain::new(
         ANCHOR.journal(),
         *STREAM,
         &STREAM_GENESIS,
         [KEEPERS[0], KEEPERS[1], KEEPERS[2]].map(keeper::member),
-    )
+    );
+    // Certify the served links as their ensemble would, to build on them.
+    for served in links {
+        let [first, second, _] = chain.checkpoint().ensemble.map(|member| member.keeper);
+        chain
+            .extend(&keeper::certify(served.link, [first, second]))
+            .unwrap();
+    }
+    chain
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stale_seal_follows_verified_links_to_the_new_ensemble() {
+async fn a_stale_seal_follows_the_links_a_majority_sends_to_the_new_ensemble() {
     let (network, _) = started().await;
-    let mut chain = stream_chain();
+    let mut chain = stream_chain(&network).await;
     let link = reconfigure(&mut chain, KEEPERS[3]);
-    assert_eq!(chain.checkpoint().index, LinkIndex(1));
+    assert_eq!(link.link.index, LinkIndex(2));
     // Two members hold the committed link, so no quorum can seal the old ensemble.
     for keeper in &KEEPERS[..2] {
         network.fault(*keeper, Kind::Seal, Fault::Stale(vec![link.clone()]));
@@ -217,16 +243,16 @@ async fn a_stale_seal_follows_verified_links_to_the_new_ensemble() {
     let _ = successor.seal(*STREAM, E2).await;
     assert!(
         network.calls(Kind::Seal).contains(&KEEPERS[3]),
-        "the writer did not seal on the ensemble the verified links name"
+        "the writer did not seal on the ensemble the links name"
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stale_seal_with_forged_links_moves_nothing() {
+async fn a_stale_seal_from_one_member_moves_nothing() {
     let (network, _) = started().await;
-    let mut chain = stream_chain();
+    let mut chain = stream_chain(&network).await;
     let mut link = reconfigure(&mut chain, KEEPERS[3]);
-    // Both certifying shares now come from one keeper.
+    // Both certifying shares now come from one keeper, and only it sends the link.
     link.shares[1] = link.shares[0].clone();
     network.fault(KEEPERS[0], Kind::Seal, Fault::Stale(vec![link]));
     let successor = writer(&network, 2);

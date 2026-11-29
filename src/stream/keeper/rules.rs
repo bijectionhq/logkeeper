@@ -476,24 +476,6 @@ mod implementation {
     }
 
     pub(crate) fn decide(view: &StreamView<'_>, request: &Request, limits: &Limits) -> Decision {
-        if let Request::Delete { ensemble, .. } = request {
-            if let Some(state) = view.durable {
-                if *ensemble != state.ensemble {
-                    return wrong_ensemble(state);
-                }
-            }
-            if view.deleted {
-                return Decision::Reply(Reply::Deleted);
-            }
-            if !valid_ensemble(ensemble) || !ensemble.contains(&view.keeper) {
-                return refuse(Refusal::Unauthorized);
-            }
-            return if tombstone(view.deleted, true) {
-                Decision::Persist
-            } else {
-                Decision::Reply(Reply::Deleted)
-            };
-        }
         if !live(view.deleted) {
             return refuse(Refusal::Deleted);
         }
@@ -716,7 +698,7 @@ mod implementation {
             | Request::AppendOriginal { .. }
             | Request::SyncOriginal { .. }
             | Request::ProveOriginal { .. } => refuse(Refusal::Unauthorized),
-            Request::CreateCopy { .. } | Request::Delete { .. } => unreachable!(),
+            Request::CreateCopy { .. } => unreachable!(),
         }
     }
 

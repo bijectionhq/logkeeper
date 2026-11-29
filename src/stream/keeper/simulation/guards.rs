@@ -276,22 +276,6 @@ async fn wire_guards() {
         ),
         "a synced learner refused an append",
     );
-
-    let delete = Request::Delete {
-        stream: *STREAM,
-        ensemble: ENSEMBLE,
-    };
-    assert_eq!(
-        old.call(keeper, delete.clone()).await.unwrap(),
-        Reply::Deleted
-    );
-    network.restart_survivors();
-    assert_eq!(
-        old.call(keeper, create).await.unwrap(),
-        Reply::Refused(Refusal::Deleted),
-        "delete permitted stream reuse after restart",
-    );
-    assert_eq!(old.call(keeper, delete).await.unwrap(), Reply::Deleted);
 }
 
 #[tokio::test(start_paused = true)]
@@ -325,7 +309,8 @@ async fn recovery_prefers_newer_synced_history() {
             )
             .await
             .unwrap()),
-        Reply::Appended { tail: Lsn(2), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None },
+        // The writer's seal put its `Seal` link first.
+        Reply::Appended { tail: Lsn(2), chain_tail: LinkIndex(1), shares: Vec::new(), admission: None },
     );
     network.isolate(Some(lagging));
     assert_eq!(
@@ -547,7 +532,8 @@ async fn capacity_reply_is_uncertain_while_a_duplicate_can_arrive() {
                 at: Lsn(2),
                 entries: records_entries(vec![Bytes::from_static(b"y")]),
                 head: Lsn(1),
-                chain_head: LinkIndex(0),
+                // The writer's seal committed its `Seal` link, link 1.
+                chain_head: LinkIndex(1),
                 certified: None,
             },
         )

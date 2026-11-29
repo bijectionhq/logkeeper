@@ -12,8 +12,8 @@ use std::{
 
 use journal_contract::{BoxFuture, Genesis, Identity, StreamId};
 use journal_history::{
-    Anchor, CertifiedLink, Enrolled, JournalChain, JournalId, LinkKind, Member,
-    Signer, TreeHead, next_link, sign_round,
+    Anchor, CertifiedLink, Enrolled, JournalChain, JournalId, LinkKind, Member, Signer, TreeHead,
+    next_link, sign_round,
 };
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
@@ -106,7 +106,6 @@ pub(super) enum Kind {
     Check,
     Poll,
     Read,
-    Delete,
     List,
     Chain,
 }
@@ -125,7 +124,6 @@ impl Kind {
             Request::Check { .. } => Self::Check,
             Request::Read { wait_ms, .. } if *wait_ms > 0 => Self::Poll,
             Request::Read { .. } => Self::Read,
-            Request::Delete { .. } => Self::Delete,
             Request::List { .. } => Self::List,
             Request::Chain { .. } => Self::Chain,
             Request::StageOriginal { .. }
@@ -194,7 +192,7 @@ struct State {
     /// The genesis each keeper created each stream from.
     geneses: BTreeMap<(KeeperId, StreamId), Genesis>,
     /// Certified links each stream's chain serves after its genesis.
-    links: BTreeMap<StreamId, Vec<CertifiedLink>>,
+    links: BTreeMap<(KeeperId, StreamId), Vec<CertifiedLink>>,
     /// Whether keepers answer with shares of their committed heads.
     shares: bool,
     /// The newest certified head piggybacked to each keeper for each stream.
@@ -273,8 +271,13 @@ impl Network {
     }
 
     /// Serve these certified links after the stream's genesis.
-    pub(super) fn serve_links(&self, stream: StreamId, links: Vec<CertifiedLink>) {
-        self.state.lock().links.insert(stream, links);
+    pub(super) fn serve_links(
+        &self,
+        keeper: KeeperId,
+        stream: StreamId,
+        links: Vec<CertifiedLink>,
+    ) {
+        self.state.lock().links.insert((keeper, stream), links);
     }
 
     /// The newest certified head piggybacked to `keeper` for `stream`.
@@ -473,13 +476,13 @@ fn emulate(
             };
         }
         // Links a test serves in place of the keeper's own chain.
-        (Request::Chain { stream, from }, _) if state.links.contains_key(stream) => {
+        (Request::Chain { stream, from }, _) if state.links.contains_key(&(keeper, *stream)) => {
             if let Some(genesis) = state.geneses.get(&(keeper, *stream)) {
                 return Reply::Chain {
                     genesis: genesis.clone(),
                     links: state
                         .links
-                        .get(stream)
+                        .get(&(keeper, *stream))
                         .into_iter()
                         .flatten()
                         .filter(|link| link.link.index >= *from)

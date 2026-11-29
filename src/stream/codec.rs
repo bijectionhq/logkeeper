@@ -55,7 +55,6 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Discard { stream, .. }
         | Request::CreateCopy { stream, .. }
         | Request::Replace { stream, .. }
-        | Request::Delete { stream, .. }
         | Request::StageOriginal { stream, .. }
         | Request::AppendOriginal { stream, .. }
         | Request::SyncOriginal { stream, .. }
@@ -972,10 +971,6 @@ request_messages! {
         #[prost(uint32, tag = "3")]
         wait_ms: u32 => copy,
     },
-    Delete [stream] = "10" {
-        #[prost(bytes = "bytes", repeated, tag = "1")]
-        ensemble: Vec<Bytes> => ensemble,
-    },
     Replace [stream] = "11" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
@@ -1088,8 +1083,6 @@ enum ReplyBody {
     Checked(View),
     #[prost(message, tag = "7")]
     Records(ReplyRecords),
-    #[prost(message, tag = "8")]
-    Deleted(Empty),
     #[prost(message, tag = "9")]
     Replaced(Empty),
     #[prost(message, tag = "10")]
@@ -1372,7 +1365,6 @@ impl From<&Reply> for ReplyFrame {
                 evidence: Bytes::copy_from_slice(&evidence.encode()),
                 payload: Bytes::new(),
             }),
-            Reply::Deleted => ReplyBody::Deleted(Empty {}),
             Reply::Replaced => ReplyBody::Replaced(Empty {}),
             Reply::Discarded => ReplyBody::Discarded(Empty {}),
             Reply::Listed { streams } => ReplyBody::Listed(Listing {
@@ -1488,7 +1480,6 @@ impl TryFrom<ReplyFrame> for Reply {
                 ReplyBody::OriginalSample(_) | ReplyBody::OriginalEvidence(_) => {
                     return Err(invalid("unexpected timed proof payload"));
                 }
-                ReplyBody::Deleted(_) => Self::Deleted,
                 ReplyBody::Replaced(_) => Self::Replaced,
                 ReplyBody::Discarded(_) => Self::Discarded,
                 ReplyBody::Listed(body) => Self::Listed {
@@ -1837,7 +1828,6 @@ mod tests {
                 authority: authority(stream),
             },
             Request::CreateCopy { stream, ensemble },
-            Request::Delete { stream, ensemble },
             Request::Replace {
                 stream,
                 epoch,
@@ -1926,7 +1916,6 @@ mod tests {
             },
             Reply::Discarded,
             Reply::OriginalEvidence(evidence(stream)),
-            Reply::Deleted,
             Reply::Replaced,
             Reply::Authenticated(Bytes::from_static(b"\x03")),
         ]

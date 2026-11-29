@@ -126,7 +126,8 @@ fn stale_seal(stream: StreamId, ensemble: [KeeperId; 3]) -> Request {
         ensemble,
         epoch: Epoch(1000),
         proposal: 1,
-        chain_head: LinkIndex(0),
+        // Past every committed link, so only the ensemble check refuses it.
+        chain_head: LinkIndex(u64::MAX),
         certified: None,
     }
 }
@@ -468,9 +469,11 @@ async fn listing_pages_streams_by_member_after_the_cursor() {
         client.call(K[0], list(StreamId(0), K[4], 2)).await,
         Ok(Reply::Listed { streams: vec![] })
     );
+    let published = network.calls(Kind::Publish).len();
     writer(&network, 1).delete(STREAMS[0]).await.unwrap();
+    // The publication that commits the `Delete` link reaches all three members.
     network
-        .until(|| network.calls(Kind::Delete).len() == 3)
+        .until(|| network.calls(Kind::Publish).len() >= published + 3)
         .await;
     assert_eq!(
         client.call(K[1], list(StreamId(0), K[2], 8)).await,

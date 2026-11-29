@@ -11,7 +11,10 @@
 use std::{collections::HashMap, time::Duration};
 
 use journal_contract::{BoxFuture, Identity, StreamId};
-use journal_history::{CERTIFICATE_SIGNERS, Certificate, Share, Statement, TreeHead};
+use journal_history::{
+    CERTIFICATE_SIGNERS, Certificate, CertifiedLink, Digest, Link, LinkIndex, Share, Statement,
+    TreeHead,
+};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
@@ -37,6 +40,12 @@ struct Certify {
     sent: HashMap<KeeperId, (TreeHead, Instant)>,
     /// When the writer last sent each keeper a request for this stream.
     requested: HashMap<KeeperId, Instant>,
+    /// Links this writer appended, with the shares gathered for their commit.
+    proposed: Vec<(Link, Vec<Share>)>,
+    /// Links whose commit a majority certified, in index order.
+    links: Vec<CertifiedLink>,
+    /// The newest certified link each keeper acknowledged receiving.
+    sent_links: HashMap<KeeperId, LinkIndex>,
 }
 
 fn newer(head: &TreeHead, than: &TreeHead) -> bool {
@@ -53,12 +62,16 @@ fn head_of(certificate: &Certificate) -> &TreeHead {
 impl Certify {
     fn gather(&mut self, keeper: KeeperId, shares: &[Certificate]) {
         for signed in shares {
-            let Statement::Head(head) = &signed.statement else {
-                // Link certificates are assembled with the links the writer proposes.
-                continue;
-            };
             let Some(share) = signed.shares.iter().find(|share| share.keeper == keeper) else {
                 continue;
+            };
+            let head = match &signed.statement {
+                Statement::Head(head) => head,
+                Statement::Link(digest) => {
+                    self.gather_link(keeper, *digest, share);
+                    continue;
+                }
+                Statement::Admission { .. } => continue,
             };
             if self
                 .head
@@ -92,9 +105,45 @@ impl Certify {
         }
     }
 
-    /// When the newest certificate is due at `keeper`, if it has not received it.
+    /// A share of a link this writer proposed. Two distinct members certify it.
+    fn gather_link(&mut self, keeper: KeeperId, digest: Digest, share: &Share) {
+        let Some(index) = self
+            .proposed
+            .iter()
+            .position(|(link, _)| link.digest() == digest)
+        else {
+            return;
+        };
+        let shares = &mut self.proposed[index].1;
+        if !shares.iter().any(|seen| seen.keeper == keeper) {
+            shares.push(share.clone());
+        }
+        if shares.len() >= CERTIFICATE_SIGNERS {
+            let (link, shares) = self.proposed.remove(index);
+            let at = self
+                .links
+                .partition_point(|held| held.link.index < link.index);
+            self.links.insert(at, CertifiedLink { link, shares });
+        }
+    }
+
+    /// The certified links `keeper` has not acknowledged.
+    fn unsent_links(&self, keeper: KeeperId) -> Vec<CertifiedLink> {
+        let sent = self.sent_links.get(&keeper).copied().unwrap_or_default();
+        self.links
+            .iter()
+            .filter(|link| link.link.index > sent)
+            .cloned()
+            .collect()
+    }
+
+    /// When the newest certificate is due at `keeper`, if it has not received
+    /// it. A newly certified link is due at once.
     fn due(&self, keeper: KeeperId, interval: Duration) -> Option<Option<Instant>> {
         let head = head_of(self.head.as_ref()?);
+        if !self.unsent_links(keeper).is_empty() {
+            return Some(None);
+        }
         match self.sent.get(&keeper) {
             Some((sent, _)) if !newer(head, sent) => None,
             Some((_, at)) => Some(Some(*at + interval)),
@@ -125,7 +174,7 @@ impl Certify {
         }
         Some(Certified {
             head: self.head.clone()?,
-            links: Vec::new(),
+            links: self.unsent_links(keeper),
         })
     }
 }
@@ -171,6 +220,15 @@ impl Certifying {
             .idle(keeper, self.interval, Instant::now())
     }
 
+    /// A link this writer appends: replies' shares over its commit certify it.
+    pub(super) fn propose(&self, stream: StreamId, link: Link) {
+        let mut streams = self.streams.lock();
+        let certify = streams.entry(stream).or_default();
+        if !certify.proposed.iter().any(|(held, _)| *held == link) {
+            certify.proposed.push((link, Vec::new()));
+        }
+    }
+
     pub(super) fn forget(&self, stream: StreamId) {
         self.streams.lock().remove(&stream);
     }
@@ -205,9 +263,10 @@ impl Transport for Certifying {
                     let certify = streams.entry(*stream).or_default();
                     certify.requested.insert(keeper, Instant::now());
                     *certified = certify.attach(keeper, self.interval, Instant::now());
-                    certified
-                        .as_ref()
-                        .map(|certified| (*stream, *certified_head(certified)))
+                    certified.as_ref().map(|certified| {
+                        let links = certified.links.last().map(|link| link.link.index);
+                        (*stream, *certified_head(certified), links)
+                    })
                 }
                 _ => None,
             };
@@ -227,11 +286,15 @@ impl Transport for Certifying {
                     _ => None,
                 };
                 let mut streams = self.streams.lock();
-                if let Some((stream, head)) = attached.filter(|_| shares.is_some()) {
+                if let Some((stream, head, links)) = attached.filter(|_| shares.is_some()) {
                     let certify = streams.entry(stream).or_default();
                     let seen = certify.sent.get(&keeper).map(|(seen, _)| *seen);
                     if seen.is_none_or(|seen| newer(&head, &seen)) {
                         certify.sent.insert(keeper, (head, sent));
+                    }
+                    if let Some(index) = links {
+                        let held = certify.sent_links.entry(keeper).or_default();
+                        *held = (*held).max(index);
                     }
                 }
                 if let Some(shares) = shares.filter(|shares| !shares.is_empty()) {
@@ -249,8 +312,6 @@ fn certified_head(certified: &Certified) -> &TreeHead {
 
 #[cfg(test)]
 mod tests {
-    use journal_history::LinkIndex;
-
     use super::*;
 
     fn head(size: u64) -> TreeHead {

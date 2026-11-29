@@ -73,15 +73,6 @@ pub(crate) fn outranks(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (
-        if checked.is_some() { checked == Some(expected) } else { false }
-    )
-))]
-pub(crate) fn matches_epoch(checked: Option<u64>, expected: u64) -> bool {
-    checked == Some(expected)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (
         if head < last { head } else { last }
     )
 ))]
@@ -137,4 +128,40 @@ pub(crate) fn eligible_sample(
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (count >= 2)))]
 pub(crate) fn head_quorum(count: usize) -> bool {
     count >= QUORUM
+}
+
+/// A majority of one ensemble of three, from whether each member counts.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == ((a && b) || (a && c) || (b && c))
+))]
+pub(crate) fn seal_quorum(a: bool, b: bool, c: bool) -> bool {
+    (a && b) || (a && c) || (b && c)
+}
+
+/// Section 5.3: a `Reconfigure` link commits only once a majority of the
+/// outgoing ensemble and a majority of the incoming one accept it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (((old_a && old_b) || (old_a && old_c) || (old_b && old_c))
+        && ((new_a && new_b) || (new_a && new_c) || (new_b && new_c)))
+))]
+pub(crate) fn committed_across(
+    old_a: bool,
+    old_b: bool,
+    old_c: bool,
+    new_a: bool,
+    new_b: bool,
+    new_c: bool,
+) -> bool {
+    seal_quorum(old_a, old_b, old_c) && seal_quorum(new_a, new_b, new_c)
+}
+
+/// Section 5.4: an append reports `Fenced` only when a majority of its
+/// governing ensemble refused it as fenced and no lane may hold it: none
+/// acknowledged it, none left an Append carrying it unanswered, and none is
+/// still sending one.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (fences >= 2 && !held && !sending)
+))]
+pub(crate) fn reports_fenced(fences: usize, held: bool, sending: bool) -> bool {
+    fences >= QUORUM && !held && !sending
 }

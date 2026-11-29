@@ -14,9 +14,10 @@ pub use journal_history::{
 
 /// One contiguous run of records written under one epoch, used to rank histories at seal.
 ///
-/// Interim: P3 part 2 deletes this type once seals append their `Seal` links.
-/// Until then a Sync without runs takes each record's epoch from the last
-/// `Seal` link before it.
+/// Interim (P6 and P9 delete `Replace` and the sweep): the sweep copies
+/// records with their runs, and a writer sends runs only to a replacement's
+/// copy that holds no chain. A Sync without runs takes each record's epoch
+/// from the last `Seal` link before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochRun {
     pub epoch: Epoch,
@@ -126,8 +127,8 @@ pub enum Request {
     /// Install a range of entries from the chosen history, and leaves from the
     /// first missing one. `floor` and `head` describe the prefix installed by this chunk.
     ///
-    /// Interim: `runs`, when not empty, covers exactly the records until P3 part 2
-    /// ranks by links.
+    /// Interim (P6 and P9): `runs`, when not empty, covers exactly the records,
+    /// for the sweep and for a replacement's copy without a chain.
     Sync {
         stream: StreamId,
         epoch: Epoch,
@@ -223,12 +224,6 @@ pub enum Request {
         stream: StreamId,
         ensemble: [KeeperId; 3],
     },
-    /// Interim (P3 appends the `Delete` link instead): tombstone the stream
-    /// without a link.
-    Delete {
-        stream: StreamId,
-        ensemble: [KeeperId; 3],
-    },
     /// Interim (deleted with the sweep in P6 and P9): install a one-keeper
     /// replacement at a synced epoch.
     Replace {
@@ -284,7 +279,7 @@ pub struct StreamView {
     pub ledger_complete: bool,
     /// Time since the promised proposer's last mutation.
     pub idle_ms: u64,
-    /// Interim (P3 part 2 deletes runs).
+    /// Interim (P6 and P9 delete the sweep, which reads them).
     pub runs: Vec<EpochRun>,
     /// Interim (P6 and P9 reconfigure through verified chains):
     /// the ensemble governing the next entry, from the chain or an interim
@@ -357,8 +352,6 @@ pub enum Reply {
     Envelope(Vec<Reply>),
     /// Interim (P7).
     OriginalEvidence(Arc<TimedEvidence>),
-    /// Interim (P3): answers `Request::Delete`.
-    Deleted,
     /// Interim (P6 and P9).
     Replaced,
     /// Interim (P5): an `AuthReply` body answering `Request::Authenticated`.

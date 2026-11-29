@@ -1,13 +1,15 @@
 {
-  "summary": "Allocate fresh proposer tickets, match outcomes to them, and rank histories at seal by (synced, tail, chain_tail).",
+  "summary": "Allocate fresh proposer tickets, rank histories at seal by (synced, tail, chain_tail), commit an ensemble change on both majorities, complete a seal over every named ensemble, and report Fenced only when no lane may hold the entry.",
   "flags": [
     "--no-external-by-default",
     "--verify-module",
     "production",
     "--verify-module",
-    "decision"
+    "decision",
+    "--verify-module",
+    "laws"
   ],
-  "min_verified_functions": 14,
+  "min_verified_functions": 20,
   "controls": {
     "reuse-issued-ticket": {
       "mutate": [
@@ -24,7 +26,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 1
+      "min_verified_functions": 17
     },
     "match-other-ticket": {
       "mutate": [
@@ -41,7 +43,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 1
+      "min_verified_functions": 17
     },
     "ignore-chain-tail": {
       "defect": "Seal ranks by (synced, tail) and ignores links past an equal tail.",
@@ -59,7 +61,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 13
+      "min_verified_functions": 17
     },
     "unsynced-outranks-synced": {
       "defect": "An unsynced keeper's longer tail outranks a synced history.",
@@ -77,7 +79,61 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 13
+      "min_verified_functions": 17
+    },
+    "change-on-outgoing-majority": {
+      "defect": "A Reconfigure link commits on the outgoing ensemble's majority alone (Study 119 link-outgoing-only).",
+      "mutate": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "find": "    seal_quorum(old_a, old_b, old_c) && seal_quorum(new_a, new_b, new_c)\n",
+          "replace": "    seal_quorum(old_a, old_b, old_c)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "function": "committed_across",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "seal-on-one-member": {
+      "defect": "A seal counts one promise of a named ensemble as its majority (Study 119 seal-chain-head-only).",
+      "mutate": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "find": "pub(crate) fn seal_quorum(a: bool, b: bool, c: bool) -> bool {\n    (a && b) || (a && c) || (b && c)\n",
+          "replace": "pub(crate) fn seal_quorum(a: bool, b: bool, c: bool) -> bool {\n    a || b || c\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "function": "seal_quorum",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "fenced-while-held": {
+      "defect": "An append is reported Fenced although an unanswered lane may hold it.",
+      "mutate": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "find": "    fences >= QUORUM && !held && !sending\n",
+          "replace": "    fences >= QUORUM && !sending\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "function": "reports_fenced",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
     }
   }
 }
