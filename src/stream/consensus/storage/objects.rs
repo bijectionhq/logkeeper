@@ -53,14 +53,18 @@ impl Key {
 /// `index` with Merkle root `root`. The same subtree has the same id on
 /// every keeper, and subtrees that differ after a recovery have different
 /// ids. Version 8 ids never collide with the random version 4 ids of other
-/// objects, and the reaper reads the position back.
-pub(in crate::stream::consensus) fn tree_id(height: usize, index: u64, root: &[u8; 32]) -> Uuid {
+/// objects, and the reaper reads the position back. An index needing more
+/// than 44 bits, past 2^52 leaves, has no id.
+pub(in crate::stream::consensus) fn tree_id(height: usize, index: u64, root: &[u8; 32]) -> Option<Uuid> {
+    if height > 15 || index >> 44 != 0 {
+        return None;
+    }
     let mut bytes = [0; 16];
     bytes[0] = height as u8;
     bytes[1..6].copy_from_slice(&index.to_be_bytes()[3..]);
     bytes[6] = (index >> 40) as u8 & 0x0f;
     bytes[7..].copy_from_slice(&root[..9]);
-    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    Some(uuid::Builder::from_custom_bytes(bytes).into_uuid())
 }
 
 /// The height and index a tree id names, if it names one.
@@ -355,11 +359,20 @@ impl Objects {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let partial = self.0.root.join(format!(".{}.partial", key.name()));
-        let mut file = File::create(&partial)?;
+        // Each writer writes its own copy under a pinned random name, which
+        // the reaper takes once unpinned if a crash leaves it behind.
+        let partial = self.pin(Key {
+            id: Uuid::new_v4(),
+            ..key
+        })?;
+        let partial_path = self.path_for(partial.key().unwrap())?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&partial_path)?;
         file.write_all(bytes)?;
         sync_file(&file)?;
-        fs::rename(&partial, &path)?;
+        fs::rename(&partial_path, &path)?;
         Ok(object)
     }
 
@@ -369,6 +382,19 @@ impl Objects {
         key.scope == scope
             && key.len <= MAX_OBJECT_BYTES
             && tree_end(key.id).is_some_and(|end| end <= size)
+    }
+
+    /// Reads a standalone object by `key` without pinning it, so that a key
+    /// a peer supplied cannot shadow a holder's own. Its bytes must match.
+    pub fn read_unpinned(&self, key: Key) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(self.path_for(key)?)?
+            .take(key.len + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != key.len || <[u8; 32]>::from(Sha256::digest(&bytes)) != key.digest {
+            return Err(invalid("immutable object differs from the requested reference"));
+        }
+        Ok(bytes)
     }
 
     /// Whether a standalone object with `key`'s name and length is stored.

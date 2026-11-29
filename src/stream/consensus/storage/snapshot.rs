@@ -952,7 +952,7 @@ impl StateMachine {
             return Err(invalid("subtree is not in this replica's tree"));
         }
         let objects = self.inner.disk.objects.clone();
-        blocking(move || objects.pin(key)?.read()).await
+        blocking(move || objects.read_unpinned(key)).await
     }
 
     /// Reads the authenticated tree on a blocking thread, outside the
@@ -1541,7 +1541,8 @@ impl RaftStateMachine<RaftTypes> for StateMachine {
         let transferred = snapshot.meta().clone();
         let (file, temporary, digest, subtrees) = snapshot.received().await?;
         let objects = inner.disk.objects.clone();
-        let (meta, image, selected, mut temporary, tree) = blocking(move || {
+        let booked = Arc::new(Mutex::new(Vec::new()));
+        let (meta, image, selected, temporary, tree) = blocking(move || {
             let (stored, image, tree) = read_image(
                 file.try_clone()?,
                 &source.genesis,
@@ -1571,10 +1572,20 @@ impl RaftStateMachine<RaftTypes> for StateMachine {
                 .as_ref()
                 .and_then(|active| active.image.authenticated.as_ref().map(Tree::size))
                 .unwrap_or(0);
-            let fetched =
-                authenticated::fetch(&inner.disk.objects, received, trusted, subtrees).await?;
-            let length = std::fs::metadata(&temporary.path)?.len();
-            temporary.transfer.grow(length.saturating_add(fetched))?;
+            // Fetched subtrees are booked before each is written and stay
+            // booked until selection, after which the filesystem accounts
+            // for them, as a build's are.
+            let space = inner.disk.space.clone();
+            let admit: Arc<dyn Fn(u64) -> io::Result<()> + Send + Sync> = {
+                let booked = booked.clone();
+                Arc::new(move |bytes| {
+                    booked.lock().push(space.reserve_authentication(bytes)?);
+                    Ok(())
+                })
+            };
+            authenticated::fetch(&inner.disk.objects, received, trusted, subtrees, admit).await?;
+            let objects = inner.disk.objects.clone();
+            blocking(move || objects.publish_files()).await?;
         }
         let _publish = inner.publishing.lock().await;
         // An installed image carries its records in its own file.
@@ -1583,6 +1594,7 @@ impl RaftStateMachine<RaftTypes> for StateMachine {
             return Err(invalid("snapshot would roll back applied state"));
         }
         inner.select(&temporary.path, selected, true).await?;
+        drop(booked);
         #[cfg(test)]
         if let Some(trace) = &inner.disk.trace {
             trace.event(

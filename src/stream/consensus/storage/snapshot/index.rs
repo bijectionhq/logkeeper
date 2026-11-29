@@ -767,9 +767,27 @@ mod tests {
         let receiver = Objects::open(receiver_dir.path()).unwrap();
         let (received, _received_stored) =
             super::super::authenticated::open_frontier(&receiver, scope, decode(&frontier).unwrap()).unwrap();
-        let fetched = super::super::authenticated::fetch(&receiver, &received, 0, source.clone())
+        let refuse: Arc<dyn Fn(u64) -> io::Result<()> + Send + Sync> =
+            Arc::new(|_| Err(io::Error::other("no space")));
+        assert!(
+            super::super::authenticated::fetch(&receiver, &received, 0, source.clone(), refuse)
+                .await
+                .is_err()
+        );
+        assert_eq!(tree_objects(receiver_dir.path()), 0, "a refused admission stores nothing");
+        reads.store(0, Relaxed);
+        let admitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let admit: Arc<dyn Fn(u64) -> io::Result<()> + Send + Sync> = {
+            let admitted = admitted.clone();
+            Arc::new(move |bytes| {
+                admitted.fetch_add(bytes, Relaxed);
+                Ok(())
+            })
+        };
+        let fetched = super::super::authenticated::fetch(&receiver, &received, 0, source.clone(), admit.clone())
             .await
             .unwrap();
+        assert_eq!(admitted.load(Relaxed), fetched);
         assert_eq!(reads.swap(0, Relaxed), 1 + FANOUT + 2);
         assert!(fetched > 0);
         assert_eq!(tree_objects(receiver_dir.path()), 1 + FANOUT + 2);
@@ -781,11 +799,11 @@ mod tests {
         }
         assert_eq!(received.leaves().filter(Result::is_ok).count() as u64, count);
 
-        super::super::authenticated::fetch(&receiver, &received, count, source.clone())
+        super::super::authenticated::fetch(&receiver, &received, count, source.clone(), admit.clone())
             .await
             .unwrap();
         assert_eq!(reads.swap(0, Relaxed), 0, "a receiver whose tree covers every subtree fetches none");
-        super::super::authenticated::fetch(&receiver, &received, (PAGE * FANOUT) as u64, source)
+        super::super::authenticated::fetch(&receiver, &received, (PAGE * FANOUT) as u64, source, admit)
             .await
             .unwrap();
         assert_eq!(
@@ -793,6 +811,15 @@ mod tests {
             2,
             "subtrees beyond the receiver's own tree are fetched again"
         );
+
+        let (_, page) = super::super::authenticated::frontier_page_key(&tree).unwrap();
+        let forged = Key {
+            digest: [7; 32],
+            ..page
+        };
+        assert!(sender.read_unpinned(forged).is_err());
+        assert!(sender.pin(page).unwrap().read().is_ok(), "a refused read leaves the real key readable");
+        assert!(crate::stream::consensus::storage::objects::tree_id(0, 1 << 44, &[0; 32]).is_none());
     }
 
     #[test]

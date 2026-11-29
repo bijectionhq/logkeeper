@@ -104,7 +104,7 @@ impl StoredNode for SnapshotNode {
 fn reference(scope: StreamId, position: Position, child: ChildRef) -> io::Result<ChildRef> {
     if child.key.scope != scope
         || child.key.len > MAX_NODE_BYTES
-        || child.key.id != tree_id(position.height, position.index, &child.root)
+        || Some(child.key.id) != tree_id(position.height, position.index, &child.root)
     {
         return Err(invalid("invalid authenticated subtree reference"));
     }
@@ -212,7 +212,9 @@ pub(super) fn store(objects: &Objects, scope: StreamId, tree: &mut Tree) -> io::
         if bytes.len() as u64 > MAX_NODE_BYTES {
             return Err(invalid("authenticated subtree exceeds its bound"));
         }
-        let object = objects.put_tree(scope, tree_id(position.height, position.index, &root), &bytes)?;
+        let id = tree_id(position.height, position.index, &root)
+            .ok_or_else(|| invalid("authenticated tree exceeds its addressable size"))?;
+        let object = objects.put_tree(scope, id, &bytes)?;
         let key = object
             .key()
             .ok_or_else(|| invalid("authenticated subtree is not a standalone object"))?;
@@ -334,6 +336,7 @@ pub(super) async fn fetch(
     tree: &Tree,
     trusted: u64,
     source: Arc<dyn SubtreeSource>,
+    admit: Arc<dyn Fn(u64) -> io::Result<()> + Send + Sync>,
 ) -> io::Result<u64> {
     let Some(scope) = tree.stream() else {
         return Ok(0);
@@ -345,6 +348,7 @@ pub(super) async fn fetch(
         trusted,
         source,
         fetches,
+        admit,
     };
     let mut fetched = 0;
     for (position, subtree) in tree.frontier() {
@@ -359,6 +363,8 @@ struct Fetch {
     trusted: u64,
     source: Arc<dyn SubtreeSource>,
     fetches: Arc<tokio::sync::Semaphore>,
+    // Books disk space for a subtree before it is written.
+    admit: Arc<dyn Fn(u64) -> io::Result<()> + Send + Sync>,
 }
 
 impl Fetch {
@@ -388,6 +394,7 @@ impl Fetch {
                     .try_fold(0, |total, bytes| async move { Ok(total + bytes) })
                     .await?;
             }
+            (self.admit)(child.key.len)?;
             let objects = self.objects.clone();
             let scope = self.scope;
             let stored = tokio::task::spawn_blocking(move || objects.put_tree(scope, child.key.id, &bytes))
@@ -441,4 +448,13 @@ impl Check {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn frontier_page_key(tree: &Tree) -> io::Result<(Position, Key)> {
+    let (position, subtree) = tree
+        .frontier()
+        .find(|(position, _)| position.height == 0)
+        .ok_or_else(|| invalid("no frontier page"))?;
+    Ok((position, child_ref(subtree)?.key))
 }
