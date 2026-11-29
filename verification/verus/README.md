@@ -6,7 +6,7 @@ toolchain and Z3. Run from the Logkeeper checkout root.
 
 ```sh
 tools=/Users/sachaichbiah/code/codesign-agents/tools
-python3 verification/verus/run.py --verus "$tools/verus" ordered_admission
+python3 verification/verus/run.py --verus "$tools/verus" stream_keeper
 ```
 
 Omit the area name to run every area, or pass several area names to run them
@@ -49,32 +49,12 @@ python3 verification/link/run.py
 
 The area READMEs describe the checked production functions and Lean mappings.
 
-- [Compact image](compact_image/README.md)
 - [Consensus admission and keeper decisions](consensus_admission/README.md)
 - [Consensus offload restore planning](consensus_offload/README.md)
 - [Consensus storage rules](consensus_storage/README.md)
 - [Consensus wire version gate](consensus_wire/README.md)
-- [Mirrored voter media](mirrored_voter_media/README.md)
-- [Voter mirror body reuse](voter_mirror_body/area.json)
-- [Object-name codec](object_name_codec/README.md)
-- [Object withdrawal](object_withdrawal/README.md)
-- [Ordered admission](ordered_admission/README.md)
-- [Ordered budgets](ordered_budgets/README.md)
-- [Ordered checkpoint custody](ordered_checkpoint/README.md)
-- [Ordered codec](ordered_codec/README.md)
-- [Ordered cohort confirmation and repair](ordered_cohort/README.md)
-- [Ordered lease reducer](ordered_lease_reducer/README.md)
-- [Ordered receipt retention and retry](ordered_receipt/README.md)
-- [Ordered reducer projections](ordered_reducer/README.md)
-- [Ordered replay interval and cursor](ordered_replay/area.json)
-- [Ordered rotation](ordered_rotation/README.md)
-- [Ordered serving lease](ordered_serving_lease/README.md)
-- [Ordered trim](ordered_trim/README.md)
-- [Ordered writer](ordered_writer/README.md)
-- [Prefix agreement](prefix_agreement/README.md)
-- [Stream chain rules](stream_chain/README.md)
-- [Stream keeper rules](stream_keeper/README.md)
-- [Receipt signatures and repair keys](receipt_signatures/README.md)
-- [Rotation slot evidence](rotation_slot_evidence/README.md)
-- [Voter slot header](voter_slot_header/README.md)
-- [Voter transport](voter_transport/README.md)
+- [Stream chain](stream_chain/README.md)
+- [Stream keeper](stream_keeper/README.md)
+- [Stream proposer](stream_proposer/area.json)
+- [Stream wal](stream_wal/area.json)
+- [Stream writer](stream_writer/README.md)

@@ -14,30 +14,6 @@
     "edits": [{"find": "ensures out == (issued == received)", "replace": "ensures out == (issued <= received)"}]
   },
   {
-    "name": "verus-permits-empty-pin",
-    "file": "verification/verus/ordered_admission/laws.rs",
-    "find": "    start < end && start < floor",
-    "replace": "    start <= end && start < floor",
-    "area": "ordered_admission",
-    "theorem": "link_pinsSuffix"
-  },
-  {
-    "name": "verus-omits-lease-key-order",
-    "file": "src/ordered/codec/snapshot_checks.rs",
-    "find": "        && duration <= lease_end <= time + duration\n        && key_increases",
-    "replace": "        && duration <= lease_end <= time + duration",
-    "area": "compact_image",
-    "theorem": "link_leaseRowValid"
-  },
-  {
-    "name": "lean-reverses-fence-key-order",
-    "file": "verification/lean/Logkeeper/CompactImage.lean",
-    "find": "0 < position \u2227 position \u2264 lastPosition \u2227 time \u2264 lastTime \u2227 keyIncreases = true",
-    "replace": "0 < position \u2227 position \u2264 lastPosition \u2227 time \u2264 lastTime \u2227 keyIncreases = false",
-    "area": "compact_image",
-    "theorem": "link_fenceRowValid"
-  },
-  {
     "name": "verus-stream-clears-tombstone",
     "area": "stream_keeper",
     "theorem": "link_tombstone",

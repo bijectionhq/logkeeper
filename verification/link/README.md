@@ -37,35 +37,23 @@ projection gaps for the remaining claims.
 ## Representations
 
 - Mathematical `int` and `nat` map to `Int` and `Nat`. An unsigned value
-  carried as `Nat` comes from the interval `[0, 2^bits)`. The lease and
-  rotation theorems use the exact `u64` maximum. Ballot order and image
-  dominance use explicit nonce bounds for the lexicographic rank. Trim credit
-  uses ordered byte endpoints so the cast to `nat` has a nonnegative operand.
-  The `usize` width for this harness is 64 bits. Finite unsigned casts retain
-  truncation. [Verus cast semantics](https://verus-lang.github.io/verus/guide/reference-as.html)
-- Bytes use `UInt8`, including when carried by a list. The voter codec
-  references use `BitVec 8` and the equivalences convert between them.
-  Array width and slice extent come from the applicable Rust type or proof
-  domain. Predicates use `Prop`, with `Bool` for stored flags and theorems
-  equating Boolean references to `true` where necessary.
+  carried as `Nat` comes from the interval `[0, 2^bits)`. The `usize` width for
+  this harness is 64 bits. Finite unsigned casts retain truncation.
+  [Verus cast semantics](https://verus-lang.github.io/verus/guide/reference-as.html)
+- Bytes use `UInt8`, including when carried by a list. Array width and slice
+  extent come from the applicable Rust type or proof domain. Predicates use
+  `Prop`, with `Bool` for stored flags and theorems equating Boolean references
+  to `true` where necessary.
 - `Seq` is a list, `Map` is an option-valued function, and `Set` and `ISet`
   are predicates. Linked index operations at an unspecified value remain
   opaque. The indexed membership and pairwise lemmas prove that the explicit
-  bounds suffice. Map-value and hold-set correspondences use membership views.
+  bounds suffice.
 - [mappings.py](mappings.py) and [Bridge.lean](Bridge.lean) give the concrete
-  field and variant projections. In particular, a cut carries both its next
-  LSN and digest, a receipt row carries the original outcome, and the compact
-  image uses the Lean reducer image with its key lists embedded in `Int`.
-  A rank image keeps an accepted ballot and history length. For the vote
-  guard, `AtFence` checks the coordinates attested by the vote under its
-  read-back flag. The physical-read proof supplies the connection to disk.
+  field and variant projections. The stream specs use none beyond `Ordering`.
 
 The translator and its representation mappings are part of the trusted
 bridge. The Lean audit covers the emitted definitions and the stated
-equivalences. Predicate links in the inventory use the existing Verus proofs
-for executable obligations, including opaque foreign contracts and native
-state projections wherever those are premises. The open rows delimit the
-remaining compositional work.
+equivalences.
 
 ## Mutation controls
 

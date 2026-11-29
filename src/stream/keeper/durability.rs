@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// `fdatasync` already ask the device to flush its cache.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 #[cfg_attr(
-    any(feature = "stream", feature = "ordered-daemon"),
+    feature = "stream",
     derive(serde::Deserialize, serde::Serialize),
     serde(rename_all = "lowercase")
 )]
@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(SyncMode::default(), SyncMode::Full);
     }
 
-    #[cfg(any(feature = "stream", feature = "ordered-daemon"))]
+    #[cfg(feature = "stream")]
     #[test]
     fn configurations_name_the_mode_in_lowercase() {
         let parse = |text: &str| serde_json::from_str::<SyncMode>(text);
