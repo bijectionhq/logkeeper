@@ -110,7 +110,7 @@ impl Measured {
     }
 
     fn writer(self: &Arc<Self>) -> Result<Writer> {
-        Ok(Writer::new(self.clone(), ENSEMBLE)?)
+        Ok(Writer::new(self.clone(), ENSEMBLE, anchor(ENSEMBLE))?)
     }
 
     fn counters(&self) -> [u64; 8] {
@@ -856,19 +856,35 @@ pub async fn pool(binary: &Path, rtt: Duration, check: bool) -> Result<()> {
     Ok(())
 }
 
-/// A stream's genesis on `ensemble`, keyed by the benchmark's stream number.
 /// Interim: keepers check genesis keys only from P2, so the keys are derived
 /// from the keeper IDs.
+fn member(keeper: KeeperId) -> journal_history::Member {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    journal_history::Member {
+        keeper,
+        key,
+        attestation: None,
+    }
+}
+
+/// The benchmark journal's anchor on `ensemble`. Interim: keepers serve no
+/// journal chain before P2, so writers leave geneses unchecked against it.
+fn anchor(ensemble: [KeeperId; 3]) -> journal_history::Anchor {
+    let zones = ["a", "b", "c"];
+    journal_history::Anchor::new(
+        journal_history::JournalId(1),
+        std::array::from_fn(|i| journal_history::Enrolled {
+            member: member(ensemble[i]),
+            zone: zones[i].to_owned(),
+        }),
+    )
+    .expect("distinct benchmark keepers")
+}
+
+/// A stream's genesis on `ensemble`, keyed by the benchmark's stream number.
 fn genesis_on(id: u64, ensemble: [KeeperId; 3]) -> journal_contract::Genesis {
-    let members = ensemble.map(|keeper| {
-        let mut key = [0; 32];
-        key[..16].copy_from_slice(&keeper.0.to_be_bytes());
-        journal_history::Member {
-            keeper,
-            key,
-            attestation: None,
-        }
-    });
+    let members = ensemble.map(member);
     journal_history::genesis(
         journal_history::JournalId(1),
         &journal_contract::Identity::from_static("urn:logkeeper:client:bench"),

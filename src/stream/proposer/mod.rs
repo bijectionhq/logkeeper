@@ -231,7 +231,9 @@ pub(in crate::stream) fn map_refusal(refusal: Refusal) -> JournalError {
         Refusal::TooLarge { max } => JournalError::TooLarge { max: max as usize },
         Refusal::Deleted => JournalError::Deleted,
         Refusal::NotFound => JournalError::NotFound,
-        // Interim (P3 verifies the newer links and follows them).
+        // A stale or departed member no longer governs the stream. The
+        // election follows a stale refusal's verified links, and the writer
+        // locates the stream again after `Unavailable`.
         Refusal::NotSynced
         | Refusal::Unauthorized
         | Refusal::WrongEnsemble { .. }

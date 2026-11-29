@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::stream::wire::Transport as _;
 use journal_contract::{Lsn, Page, Result};
 
 use super::{Io, Stream};

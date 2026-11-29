@@ -411,7 +411,7 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
         stream,
     });
     let client = || {
-        Writer::new(fleet.clone(), ids)
+        Writer::new(fleet.clone(), ids, crate::stream::wire::test_anchor())
             .unwrap()
             .with_authentication(installed())
             .unwrap()
@@ -541,7 +541,7 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
         stream,
     });
     let client = || {
-        Writer::new(fleet.clone(), ids)
+        Writer::new(fleet.clone(), ids, crate::stream::wire::test_anchor())
             .unwrap()
             .with_authentication(installed())
             .unwrap()

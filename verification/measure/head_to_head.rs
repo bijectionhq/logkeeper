@@ -1000,7 +1000,11 @@ impl Cluster {
                 let (transport, ensemble) =
                     TcpTransport::discover(&self.url, credentials, Duration::from_secs(5)).await?;
                 let _ = PLACEMENT.set([ensemble[0], ensemble[1], ensemble[2]]);
-                let writer = Writer::new(Arc::new(transport), ensemble)?;
+                let writer = Writer::new(
+                    Arc::new(transport),
+                    ensemble,
+                    anchor([ensemble[0], ensemble[1], ensemble[2]]),
+                )?;
                 Handle::Writer(match &self.keys {
                     Some(keys) => writer.with_authentication(keys.clone())?,
                     None => writer,
@@ -1582,7 +1586,10 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             // ledger right after its sweep, as `repair::seed_repaired` does.
             let seeder = match &cluster.keys {
                 Some(keys) => {
-                    Some(Writer::new(transport.clone(), ids)?.with_authentication(keys.clone())?)
+                    Some(
+                        Writer::new(transport.clone(), ids, anchor(ensemble))?
+                            .with_authentication(keys.clone())?,
+                    )
                 }
                 None => None,
             };
@@ -1732,19 +1739,35 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
     }
 }
 
-/// A stream's genesis on `ensemble`, keyed by the benchmark's stream number.
 /// Interim: keepers check genesis keys only from P2, so the keys are derived
 /// from the keeper IDs.
+fn member(keeper: KeeperId) -> journal_history::Member {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    journal_history::Member {
+        keeper,
+        key,
+        attestation: None,
+    }
+}
+
+/// The benchmark journal's anchor on `ensemble`. Interim: keepers serve no
+/// journal chain before P2, so writers leave geneses unchecked against it.
+fn anchor(ensemble: [KeeperId; 3]) -> journal_history::Anchor {
+    let zones = ["a", "b", "c"];
+    journal_history::Anchor::new(
+        journal_history::JournalId(1),
+        std::array::from_fn(|i| journal_history::Enrolled {
+            member: member(ensemble[i]),
+            zone: zones[i].to_owned(),
+        }),
+    )
+    .expect("distinct benchmark keepers")
+}
+
+/// A stream's genesis on `ensemble`, keyed by the benchmark's stream number.
 fn genesis_on(id: u64, ensemble: [KeeperId; 3]) -> journal_contract::Genesis {
-    let members = ensemble.map(|keeper| {
-        let mut key = [0; 32];
-        key[..16].copy_from_slice(&keeper.0.to_be_bytes());
-        journal_history::Member {
-            keeper,
-            key,
-            attestation: None,
-        }
-    });
+    let members = ensemble.map(member);
     journal_history::genesis(
         journal_history::JournalId(1),
         &journal_contract::Identity::from_static("urn:logkeeper:client:bench"),

@@ -335,7 +335,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
         let (transport, ensemble) = TcpTransport::discover(&url, credentials, Duration::MAX)
             .await
             .unwrap();
-        Writer::new(Arc::new(transport), ensemble).unwrap()
+        Writer::new(Arc::new(transport), ensemble, crate::stream::wire::test_anchor()).unwrap()
     };
     let writer = open(&writer_credentials).await;
     let successor = open(&successor_credentials).await;
@@ -649,7 +649,12 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
             .await
             .unwrap();
     assert_eq!(ensemble, [ids[0], ids[1], ids[2]]);
-    let writer = Writer::new(Arc::new(transport), ensemble).unwrap();
+    let writer = Writer::new(
+        Arc::new(transport),
+        ensemble,
+        crate::stream::wire::test_anchor(),
+    )
+    .unwrap();
     let stream = writer
         .create(crate::stream::wire::test_genesis(31, ensemble))
         .await
@@ -689,7 +694,12 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
         TcpTransport::discover(&url, &writer_credentials, Duration::from_secs(5))
             .await
             .unwrap();
-    let successor = Writer::new(Arc::new(transport), ensemble).unwrap();
+    let successor = Writer::new(
+        Arc::new(transport),
+        ensemble,
+        crate::stream::wire::test_anchor(),
+    )
+    .unwrap();
     assert_eq!(
         successor
             // The repairer sealed `repaired`, so the successor seals above it.

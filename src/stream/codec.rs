@@ -335,6 +335,10 @@ fn decode_certificate(certificate: CertificateFrame) -> io::Result<Certificate> 
     })
 }
 
+fn decode_certificates(certificates: Vec<CertificateFrame>) -> io::Result<Vec<Certificate>> {
+    certificates.into_iter().map(decode_certificate).collect()
+}
+
 fn encode_link(link: &CertifiedLink) -> CertifiedLinkFrame {
     CertifiedLinkFrame {
         link: Bytes::from(link.link.bytes()),
@@ -1074,16 +1078,18 @@ enum ReplyBody {
 struct SealedFrame {
     #[prost(message, optional, tag = "1")]
     view: Option<View>,
+    /// This keeper's share of each statement, with the statement.
     #[prost(message, repeated, tag = "2")]
-    shares: Vec<ShareFrame>,
+    shares: Vec<CertificateFrame>,
 }
 
 #[derive(Clone, Message)]
 struct SyncedFrame {
     #[prost(fixed64, tag = "1")]
     tail: u64,
+    /// This keeper's share of each statement, with the statement.
     #[prost(message, repeated, tag = "2")]
-    shares: Vec<ShareFrame>,
+    shares: Vec<CertificateFrame>,
     #[prost(message, optional, tag = "3")]
     admission: Option<ShareFrame>,
 }
@@ -1094,8 +1100,9 @@ struct AppendedFrame {
     tail: u64,
     #[prost(fixed64, tag = "2")]
     chain_tail: u64,
+    /// This keeper's share of each statement, with the statement.
     #[prost(message, repeated, tag = "3")]
-    shares: Vec<ShareFrame>,
+    shares: Vec<CertificateFrame>,
     #[prost(message, optional, tag = "4")]
     admission: Option<ShareFrame>,
 }
@@ -1250,7 +1257,7 @@ impl From<&Reply> for ReplyFrame {
             Reply::Joined => ReplyBody::Joined(Empty {}),
             Reply::Sealed { view, shares } => ReplyBody::Sealed(SealedFrame {
                 view: Some(encode_view(view)),
-                shares: encode_shares(shares),
+                shares: shares.iter().map(encode_certificate).collect(),
             }),
             Reply::Synced {
                 tail,
@@ -1258,7 +1265,7 @@ impl From<&Reply> for ReplyFrame {
                 admission,
             } => ReplyBody::Synced(SyncedFrame {
                 tail: tail.0,
-                shares: encode_shares(shares),
+                shares: shares.iter().map(encode_certificate).collect(),
                 admission: admission.as_ref().map(encode_share),
             }),
             Reply::Appended {
@@ -1269,7 +1276,7 @@ impl From<&Reply> for ReplyFrame {
             } => ReplyBody::Appended(AppendedFrame {
                 tail: tail.0,
                 chain_tail: chain_tail.0,
-                shares: encode_shares(shares),
+                shares: shares.iter().map(encode_certificate).collect(),
                 admission: admission.as_ref().map(encode_share),
             }),
             Reply::Trimmed { floor } => ReplyBody::Trimmed(Position { lsn: floor.0 }),
@@ -1382,17 +1389,17 @@ impl TryFrom<ReplyFrame> for Reply {
                 ReplyBody::Joined(_) => Self::Joined,
                 ReplyBody::Sealed(body) => Self::Sealed {
                     view: decode_view(body.view.ok_or_else(|| invalid("missing sealed view"))?)?,
-                    shares: decode_shares(body.shares)?,
+                    shares: decode_certificates(body.shares)?,
                 },
                 ReplyBody::Synced(body) => Self::Synced {
                     tail: Lsn(body.tail),
-                    shares: decode_shares(body.shares)?,
+                    shares: decode_certificates(body.shares)?,
                     admission: body.admission.map(decode_share).transpose()?,
                 },
                 ReplyBody::Appended(body) => Self::Appended {
                     tail: Lsn(body.tail),
                     chain_tail: LinkIndex(body.chain_tail),
-                    shares: decode_shares(body.shares)?,
+                    shares: decode_certificates(body.shares)?,
                     admission: body.admission.map(decode_share).transpose()?,
                 },
                 ReplyBody::Trimmed(body) => Self::Trimmed {
@@ -1595,6 +1602,14 @@ mod tests {
                 digest: [5; 32],
             }),
             shares: vec![share(1), share(3)],
+        }
+    }
+
+    /// One keeper's share of a head statement.
+    fn signed(stream: StreamId, keeper: u128) -> Certificate {
+        Certificate {
+            shares: vec![share(keeper)],
+            ..certificate(stream)
         }
     }
 
@@ -1825,11 +1840,11 @@ mod tests {
             Reply::Joined,
             Reply::Sealed {
                 view: view(stream),
-                shares: vec![share(1)],
+                shares: vec![signed(stream, 1)],
             },
             Reply::Synced {
                 tail: Lsn(2),
-                shares: vec![share(1), share(2)],
+                shares: vec![signed(stream, 1), signed(stream, 2)],
                 admission: Some(share(4)),
             },
             Reply::Synced {
@@ -1840,7 +1855,7 @@ mod tests {
             Reply::Appended {
                 tail: Lsn(2),
                 chain_tail: LinkIndex(1),
-                shares: vec![share(2)],
+                shares: vec![signed(stream, 2)],
                 admission: Some(share(4)),
             },
             Reply::Trimmed { floor: Lsn(1) },
@@ -1998,11 +2013,11 @@ mod tests {
         // Wrong-length digests, signatures and IDs never decode.
         let mut reply = ReplyFrame::from(&Reply::Synced {
             tail: Lsn(1),
-            shares: vec![share(1)],
+            shares: vec![signed(StreamId(1), 1)],
             admission: None,
         });
         if let Some(ReplyBody::Synced(body)) = &mut reply.body {
-            body.shares[0].signature = Bytes::from_static(&[0; 63]);
+            body.shares[0].shares[0].signature = Bytes::from_static(&[0; 63]);
         }
         assert!(decode_reply(encode(&reply, MAX_FRAME_BYTES).unwrap()).is_err());
         let mut reply = ReplyFrame::from(&Reply::Consistency {

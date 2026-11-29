@@ -1326,7 +1326,12 @@ async fn sweeper_transfers_multiple_pages_across_successive_replacements() {
     }
     transport.0.remove(&lost).unwrap();
     let transport = Arc::new(transport);
-    let stale = Writer::new(transport.clone(), MEMBERS).unwrap();
+    let stale = Writer::new(
+        transport.clone(),
+        MEMBERS,
+        crate::stream::wire::test_anchor(),
+    )
+    .unwrap();
     let first = Sweep::new(A, MEMBERS, [source, lagging], learner, Epoch(2));
     let [(_, outcome)] = sweep_idle(&*transport, [first]).await.try_into().unwrap();
     assert!(
@@ -1334,7 +1339,12 @@ async fn sweeper_transfers_multiple_pages_across_successive_replacements() {
         "sweep rejected its incomplete Sync reply: {outcome:?}"
     );
     let middle = [source, lagging, learner];
-    let writer = Writer::new(transport.clone(), middle).unwrap();
+    let writer = Writer::new(
+        transport.clone(),
+        middle,
+        crate::stream::wire::test_anchor(),
+    )
+    .unwrap();
     assert_eq!(writer.head(A).await, Ok(end));
     // A writer bound to the old ensemble follows the move on `Unavailable`: a voting
     // member reports the new ensemble, so the stale roster still reads the fresh head.
@@ -1362,7 +1372,12 @@ async fn sweeper_transfers_multiple_pages_across_successive_replacements() {
         outcome.is_ok(),
         "second replacement lost the recovered prefix: {outcome:?}"
     );
-    let observer = Writer::new(transport.clone(), [successor, lagging, learner]).unwrap();
+    let observer = Writer::new(
+        transport.clone(),
+        [successor, lagging, learner],
+        crate::stream::wire::test_anchor(),
+    )
+    .unwrap();
     assert_eq!(observer.head(A).await, Ok(last));
     assert_eq!(
         transport.call(successor, read(A, end.0)).await.unwrap(),
@@ -2208,6 +2223,7 @@ async fn writers_on_durable_keepers_conform_to_the_journal_contract() {
             crate::stream::writer::Writer::new(
                 Arc::new(Identified(keepers.clone(), identity)),
                 MEMBERS,
+                crate::stream::wire::test_anchor(),
             )
             .unwrap(),
         )

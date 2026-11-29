@@ -7,6 +7,7 @@ use journal_contract::{Epoch, JournalError, Lsn, Result};
 use super::refusal;
 use crate::stream::{
     timed::{Entry, TimedOriginal},
+    wire::KeeperId,
     writer::decision::{QUORUM, accepted_tail, acknowledged, append_head},
 };
 
@@ -29,7 +30,11 @@ pub(in crate::stream) struct State {
     /// Chosen payloads that some lane may still need. Bounded by `RETAIN_BYTES`.
     committed: BTreeMap<Lsn, Entry>,
     committed_bytes: usize,
-    lanes: [Lane; 3],
+    /// One lane per keeper that receives this epoch's entries.
+    lanes: BTreeMap<KeeperId, Lane>,
+    /// The ensemble governing the records after each position, in position
+    /// order. Each record commits on a quorum of its own ensemble.
+    governance: Vec<(Lsn, [KeeperId; 3])>,
     revision: u64,
     serial: u64,
     next_waiter: u64,
@@ -89,7 +94,7 @@ pub(in crate::stream) struct Flight {
 }
 
 impl State {
-    pub(in crate::stream) fn new(head: Lsn, floor: Lsn) -> Self {
+    pub(in crate::stream) fn new(head: Lsn, floor: Lsn, ensemble: [KeeperId; 3]) -> Self {
         Self {
             enabled: false,
             closed: None,
@@ -101,16 +106,38 @@ impl State {
             uncertain_through: Lsn(0),
             committed: BTreeMap::new(),
             committed_bytes: 0,
-            lanes: std::array::from_fn(|_| Lane::default()),
+            lanes: ensemble.map(|keeper| (keeper, Lane::default())).into(),
+            governance: vec![(Lsn(0), ensemble)],
             revision: 0,
             serial: 0,
             next_waiter: 0,
         }
     }
 
+    /// The keepers this epoch's lanes replicate to.
+    pub(in crate::stream) fn keepers(&self) -> Vec<KeeperId> {
+        self.lanes.keys().copied().collect()
+    }
+
+    /// The ensemble governing the record at `at`, or the first one for position 0.
+    pub(in crate::stream) fn ensemble(&self, at: Lsn) -> [KeeperId; 3] {
+        self.governance
+            .iter()
+            .rev()
+            .find(|(after, _)| *after < at)
+            .unwrap_or(&self.governance[0])
+            .1
+    }
+
+    /// The lanes of the ensemble governing the record at `at`.
+    fn members(&self, at: Lsn) -> [&Lane; 3] {
+        self.ensemble(at).map(|keeper| &self.lanes[&keeper])
+    }
+
     pub(in crate::stream) fn ready(&mut self) -> Option<Result<()>> {
+        let next = Lsn(self.head.0 + 1);
         if self
-            .lanes
+            .members(next)
             .iter()
             .filter(|lane| lane.accepted.is_some())
             .count()
@@ -221,7 +248,7 @@ impl State {
             // This payload was never sent, so a fence is a definite refusal.
             return Admission::Refused(match self.impossible(at) {
                 Some(error @ JournalError::Fenced { .. }) => error,
-                _ => self.fenced().unwrap_or(JournalError::Unavailable),
+                _ => self.fenced(at).unwrap_or(JournalError::Unavailable),
             });
         }
         Admission::Waiting
@@ -265,8 +292,10 @@ impl State {
             .map_or(self.head, |(at, _)| *at)
     }
 
-    pub(in crate::stream) fn accepted(&self, index: usize, at: Lsn) -> bool {
-        self.lanes[index].accepted.is_some_and(|tail| tail >= at)
+    pub(in crate::stream) fn accepted(&self, keeper: KeeperId, at: Lsn) -> bool {
+        self.lanes
+            .get(&keeper)
+            .is_some_and(|lane| lane.accepted.is_some_and(|tail| tail >= at))
     }
 
     pub(in crate::stream) fn open(&self) -> u64 {
@@ -295,22 +324,27 @@ impl State {
         self.impossible(sample).map(Err)
     }
 
+    /// The other lanes' keepers holding committed records from `at`, with how
+    /// many each can serve for `target`.
     pub(in crate::stream) fn recover(
         &self,
         at: Lsn,
-        target: usize,
+        target: KeeperId,
         limit: usize,
-    ) -> Result<[Option<u32>; 3]> {
+    ) -> Result<Vec<(KeeperId, u32)>> {
         if at < self.floor {
             return Err(JournalError::Trimmed { floor: self.floor });
         }
         let committed = (self.head.0 - at.0 + 1).min(limit.max(1) as u64);
-        Ok(std::array::from_fn(|index| {
-            self.lanes[index]
-                .accepted
-                .filter(|tail| index != target && *tail >= at)
-                .map(|tail| committed.min(tail.0 - at.0 + 1) as u32)
-        }))
+        Ok(self
+            .lanes
+            .iter()
+            .filter(|&(&keeper, _)| keeper != target)
+            .filter_map(|(&keeper, lane)| {
+                let tail = lane.accepted.filter(|tail| *tail >= at)?;
+                Some((keeper, committed.min(tail.0 - at.0 + 1) as u32))
+            })
+            .collect())
     }
 
     pub(in crate::stream) fn accepted_tail(&self, tail: Lsn, last: Lsn) -> Lsn {
@@ -319,10 +353,10 @@ impl State {
 
     pub(in crate::stream) fn dispatch(
         &mut self,
-        index: usize,
+        keeper: KeeperId,
         records: usize,
     ) -> Option<(Work, Flight)> {
-        let work = self.work(index, records)?;
+        let work = self.work(keeper, records)?;
         let (at, published, floor) = match &work {
             Work::Sync(floor) => (Lsn(0), Lsn(floor.0 - 1), Some(*floor)),
             Work::InstallFloor(floor) => (*floor, Lsn(floor.0 - 1), Some(*floor)),
@@ -337,7 +371,7 @@ impl State {
             } => Some(Lsn(at.0 + payloads.len() as u64 - 1)),
             _ => None,
         };
-        self.lanes[index].sending = sent_through;
+        self.lanes.get_mut(&keeper)?.sending = sent_through;
         Some((
             work,
             Flight {
@@ -353,7 +387,7 @@ impl State {
     pub(in crate::stream) fn receive(
         &mut self,
         epoch: Epoch,
-        index: usize,
+        keeper: KeeperId,
         flight: Flight,
         result: Result<Option<Lsn>>,
     ) -> Completions {
@@ -368,7 +402,9 @@ impl State {
             sent_through,
             revision,
         } = flight;
-        let lane = &mut self.lanes[index];
+        let Some(lane) = self.lanes.get_mut(&keeper) else {
+            return completions;
+        };
         lane.sending = None;
         match result {
             Ok(accepted) => {
@@ -399,8 +435,8 @@ impl State {
 }
 
 impl State {
-    fn work(&self, index: usize, records: usize) -> Option<Work> {
-        let lane = &self.lanes[index];
+    fn work(&self, keeper: KeeperId, records: usize) -> Option<Work> {
+        let lane = self.lanes.get(&keeper)?;
         if self.closed.is_some()
             || lane
                 .failure
@@ -423,7 +459,7 @@ impl State {
         // A lane that is not itself fenced may still accept one, and a later sealer
         // could adopt that copy, so it receives no pending record it does not have.
         // That keeps a quorum fence definite for every record no lane was sent.
-        let withhold = self.fenced().is_some()
+        let withhold = self.fenced(at).is_some()
             && !lane
                 .failure
                 .as_ref()
@@ -483,10 +519,10 @@ impl State {
     fn release_committed(&mut self) {
         let accepted = self
             .lanes
-            .iter()
+            .values()
             .map(|lane| lane.accepted.unwrap_or(Lsn(0)))
             .min()
-            .unwrap();
+            .unwrap_or(Lsn(0));
         while let Some((&lsn, payload)) = self.committed.first_key_value() {
             if lsn > accepted && lsn >= self.floor && self.committed_bytes <= RETAIN_BYTES {
                 break;
@@ -496,12 +532,13 @@ impl State {
         }
     }
 
-    /// The fence a quorum of lanes reported in any revision. A fence is
-    /// permanent, so a retry round that has not yet repeated it still holds.
-    fn fenced(&self) -> Option<JournalError> {
+    /// The fence a quorum of the ensemble governing `at` reported in any
+    /// revision. A fence is permanent, so a retry round that has not yet
+    /// repeated it still holds.
+    fn fenced(&self, at: Lsn) -> Option<JournalError> {
         let fences: Vec<_> = self
-            .lanes
-            .iter()
+            .members(at)
+            .into_iter()
             .filter_map(|lane| match lane.failure.as_ref()?.error {
                 JournalError::Fenced { current } => Some(current),
                 _ => None,
@@ -513,7 +550,7 @@ impl State {
     }
 
     fn impossible(&self, at: Lsn) -> Option<JournalError> {
-        self.failed(|_, failure| failure.at <= at)
+        self.failed(at, |_, failure| failure.at <= at)
     }
 
     pub(in crate::stream) fn publication(&self, tail: Lsn) -> Option<Result<()>> {
@@ -521,17 +558,25 @@ impl State {
             return Some(Err(error.clone()));
         }
         let covered = |lane: &Lane| lane.published.is_some_and(|head| head >= tail);
-        if self.lanes.iter().filter(|lane| covered(lane)).count() >= QUORUM {
+        if self
+            .members(tail)
+            .iter()
+            .filter(|lane| covered(lane))
+            .count()
+            >= QUORUM
+        {
             return Some(Ok(()));
         }
         // A failed later append can block a lane before it publishes this head.
-        self.failed(|lane, _| !covered(lane)).map(Err)
+        self.failed(tail, |lane, _| !covered(lane)).map(Err)
     }
 
-    fn failed(&self, blocked: impl Fn(&Lane, &Failure) -> bool) -> Option<JournalError> {
+    /// The refusal of a quorum of the ensemble governing `at` whose failures
+    /// in this revision are `blocked`.
+    fn failed(&self, at: Lsn, blocked: impl Fn(&Lane, &Failure) -> bool) -> Option<JournalError> {
         let errors: Vec<_> = self
-            .lanes
-            .iter()
+            .members(at)
+            .into_iter()
             .filter_map(|lane| {
                 lane.failure
                     .as_ref()
@@ -547,11 +592,10 @@ impl State {
     }
 
     fn advance(&mut self, epoch: Epoch) {
-        let [a, b, c] = self
-            .lanes
-            .each_ref()
-            .map(|lane| lane.accepted.map(|tail| (epoch.0, tail.0)));
         while let Some((&at, _)) = self.pending.first_key_value() {
+            let [a, b, c] = self
+                .members(at)
+                .map(|lane| lane.accepted.map(|tail| (epoch.0, tail.0)));
             if !acknowledged(a, b, c, epoch.0, at.0) {
                 break;
             }
@@ -600,7 +644,7 @@ impl State {
         let Some((&first, _)) = self.pending.first_key_value() else {
             return;
         };
-        let failed_at_first = self.lanes.iter().all(|lane| {
+        let failed_at_first = self.members(first).iter().all(|lane| {
             lane.failure.as_ref().is_some_and(|failure| {
                 failure.revision == self.revision
                     && failure.at == first
@@ -635,7 +679,7 @@ impl State {
                     JournalError::Full { .. } | JournalError::TooLarge { .. }
                 ) {
                     // A third reply can still make the refusal definitive.
-                    let outstanding = self.lanes.iter().any(|lane| {
+                    let outstanding = self.members(at).iter().any(|lane| {
                         lane.accepted.is_none_or(|tail| tail < at)
                             && !lane.failure.as_ref().is_some_and(|failure| {
                                 failure.revision == self.revision && failure.at <= at
@@ -653,7 +697,7 @@ impl State {
                     // history of its quorum, so a lane's copy can still commit: a
                     // repair sealing past a lost keeper adopts the survivor's copy.
                     let fences = self
-                        .lanes
+                        .members(at)
                         .iter()
                         .filter(|lane| {
                             lane.failure.as_ref().is_some_and(|failure| {
@@ -670,14 +714,14 @@ impl State {
                     let held = at <= self.uncertain_through
                         || self
                             .lanes
-                            .iter()
+                            .values()
                             .any(|lane| lane.accepted.is_some_and(|tail| tail >= at));
                     if held {
                         return Some((at, JournalError::Unavailable));
                     }
                     if self
                         .lanes
-                        .iter()
+                        .values()
                         .any(|lane| lane.sending.is_some_and(|last| last >= at))
                     {
                         // An Append carrying the record is still in flight. Its reply
@@ -686,7 +730,7 @@ impl State {
                     }
                     if fences < QUORUM {
                         // A third reply can still make the fence a quorum.
-                        let outstanding = self.lanes.iter().any(|lane| {
+                        let outstanding = self.members(at).iter().any(|lane| {
                             !lane.failure.as_ref().is_some_and(|failure| {
                                 failure.revision == self.revision && failure.at <= at
                             })
@@ -714,20 +758,20 @@ impl State {
 mod tests {
     use super::*;
 
+    const ENSEMBLE: [KeeperId; 3] = [KeeperId(1), KeeperId(2), KeeperId(3)];
+
+    fn state(head: Lsn, floor: Lsn, lanes: [Lane; 3]) -> State {
+        let mut state = State::new(head, floor, ENSEMBLE);
+        state.lanes = ENSEMBLE.into_iter().zip(lanes).collect();
+        state
+    }
+
     #[test]
     fn publication_detects_a_lane_blocked_by_a_later_append() {
-        let mut state = State {
-            enabled: true,
-            closed: None,
-            head: Lsn(3),
-            floor: Lsn(1),
-            pending: BTreeMap::new(),
-            timed_reservation: None,
-            publishing: BTreeMap::new(),
-            uncertain_through: Lsn(0),
-            committed: BTreeMap::new(),
-            committed_bytes: 0,
-            lanes: [
+        let mut state = state(
+            Lsn(3),
+            Lsn(1),
+            [
                 Lane {
                     accepted: Some(Lsn(4)),
                     published: Some(Lsn(2)),
@@ -752,10 +796,9 @@ mod tests {
                     ..Lane::default()
                 },
             ],
-            revision: 1,
-            serial: 0,
-            next_waiter: 0,
-        };
+        );
+        state.enabled = true;
+        state.revision = 1;
         assert_eq!(
             state.publication(Lsn(3)),
             Some(Err(JournalError::Unavailable)),
@@ -777,8 +820,11 @@ mod tests {
             }),
             ..Lane::default()
         };
-        let mut state = State::new(Lsn(1), Lsn(1));
-        state.lanes = [fenced(Epoch(2)), fenced(Epoch(2)), Lane::default()];
+        let mut state = state(
+            Lsn(1),
+            Lsn(1),
+            [fenced(Epoch(2)), fenced(Epoch(2)), Lane::default()],
+        );
         state.revision = 1;
         // The fenced append keeps its slot without a waiter.
         state.pending.insert(
@@ -800,7 +846,8 @@ mod tests {
             Admission::Refused(JournalError::Fenced { current: Epoch(2) })
         ));
         // One fence is no quorum: the outcome stays unknown.
-        state.lanes[1].failure.as_mut().unwrap().error = JournalError::Unavailable;
+        let second = state.lanes.get_mut(&ENSEMBLE[1]).unwrap();
+        second.failure.as_mut().unwrap().error = JournalError::Unavailable;
         assert!(matches!(
             state.append(Lsn(2), &stale),
             Admission::Refused(JournalError::Unavailable)

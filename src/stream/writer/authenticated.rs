@@ -5,6 +5,7 @@
 //! `KeeperKeys` before it is returned. Proof reads never use the writer's
 //! epoch, so any client of the stream can make them.
 
+use crate::stream::wire::Transport as _;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream::FuturesUnordered};

@@ -31,7 +31,8 @@ const OLD: [KeeperId; 3] = [K[0], K[1], K[2]];
 /// The spare in the lost keeper's zone.
 const NEW: [KeeperId; 3] = [K[0], K[1], K[3]];
 const REPAIRER: u128 = 99;
-static GENESES: LazyLock<[Genesis; 3]> = LazyLock::new(|| [7, 8, 9].map(|nonce| genesis(nonce, OLD)));
+static GENESES: LazyLock<[Genesis; 3]> =
+    LazyLock::new(|| [7, 8, 9].map(|nonce| genesis(nonce, OLD)));
 /// In ascending order, as listings page them.
 static STREAMS: LazyLock<[StreamId; 3]> = LazyLock::new(|| {
     let mut streams = GENESES.clone().map(|genesis| genesis.stream_id());
@@ -62,7 +63,7 @@ fn network() -> Arc<Network> {
 }
 
 fn writer(network: &Arc<Network>, identity: u128) -> Writer {
-    Writer::new(network.client(identity), K).unwrap()
+    Writer::new(network.client(identity), K, super::keeper::ANCHOR.clone()).unwrap()
 }
 
 fn record(index: u64) -> Bytes {
@@ -81,7 +82,9 @@ async fn parked(network: &Arc<Network>, streams: &[StreamId], records: u64) {
         assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
         for at in 1..=records {
             assert_eq!(
-                writer.append(stream, Epoch(1), Lsn(at), vec![record(at)]).await,
+                writer
+                    .append(stream, Epoch(1), Lsn(at), vec![record(at)])
+                    .await,
                 Ok(Lsn(at))
             );
         }
@@ -109,7 +112,9 @@ async fn reopen(network: &Arc<Network>, stream: StreamId, epoch: Epoch, records:
     assert_eq!(page.records, expected);
     let next = Lsn(records + 1);
     assert_eq!(
-        successor.append(stream, epoch, next, vec![record(next.0)]).await,
+        successor
+            .append(stream, epoch, next, vec![record(next.0)])
+            .await,
         Ok(next)
     );
     assert_eq!(successor.head(stream).await, Ok(next));
@@ -192,13 +197,17 @@ async fn a_live_writer_is_fenced_by_repair_and_follows_the_new_ensemble() {
         "{report:?}"
     );
     assert_eq!(
-        active.append(stream, Epoch(1), Lsn(3), vec![record(3)]).await,
+        active
+            .append(stream, Epoch(1), Lsn(3), vec![record(3)])
+            .await,
         Err(JournalError::Fenced { current: Epoch(2) })
     );
     // The consumer takes the stream back at a higher epoch; the writer follows.
     assert_eq!(active.seal(stream, Epoch(3)).await, Ok(Lsn(2)));
     assert_eq!(
-        active.append(stream, Epoch(3), Lsn(3), vec![record(3)]).await,
+        active
+            .append(stream, Epoch(3), Lsn(3), vec![record(3)])
+            .await,
         Ok(Lsn(3))
     );
     assert!(installed(&network, stream, NEW));

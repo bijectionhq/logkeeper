@@ -186,7 +186,7 @@ impl<'a> History<'a> {
 }
 
 fn writer(network: &Arc<Network>, identity: &Identity, ensemble: [KeeperId; 3]) -> Writer {
-    Writer::new(network.client(identity), ensemble).unwrap()
+    Writer::new(network.client(identity), ensemble, crate::stream::wire::test_anchor()).unwrap()
 }
 
 fn position(result: Outcome) -> Lsn {

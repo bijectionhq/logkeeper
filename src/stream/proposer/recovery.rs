@@ -7,7 +7,10 @@ use journal_contract::{Epoch, Identity, JournalError, Lsn, Result, StreamId};
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
 use crate::stream::{
     timed::Entry,
-    wire::{EpochRun, KeeperId, LinkIndex, Reply, Request, StreamView, records_entries},
+    wire::{
+        CertifiedLink, EpochRun, KeeperId, LinkIndex, Refusal, Reply, Request, StreamView,
+        records_entries,
+    },
     writer::decision::{can_sync_from, matches_epoch, outranks},
 };
 
@@ -18,8 +21,22 @@ pub(in crate::stream) struct Election {
     epoch: Epoch,
     identity: Identity,
     proposal: u128,
+    /// The newest committed link the proposer knows. A keeper with a newer
+    /// one refuses the seal as stale and sends the links that follow.
+    chain_head: LinkIndex,
     first: Option<(Slot, StreamView)>,
     failures: Vec<JournalError>,
+    /// Links a member that refused as stale sent.
+    stale: Option<Vec<CertifiedLink>>,
+}
+
+/// What an election decided.
+pub(in crate::stream) enum Chosen {
+    /// The highest-ranked history of a quorum, to adopt.
+    History(Recovery),
+    /// A member's committed chain is newer than the proposer's: the certified
+    /// links that follow its chain head.
+    Stale(Vec<CertifiedLink>),
 }
 
 impl Election {
@@ -29,6 +46,7 @@ impl Election {
         epoch: Epoch,
         identity: Identity,
         proposal: u128,
+        chain_head: LinkIndex,
     ) -> Self {
         Self {
             stream,
@@ -36,8 +54,10 @@ impl Election {
             epoch,
             identity,
             proposal,
+            chain_head,
             first: None,
             failures: Vec::new(),
+            stale: None,
         }
     }
 
@@ -52,7 +72,7 @@ impl Election {
                 stream: self.stream,
                 epoch: self.epoch,
                 proposal: self.proposal,
-                chain_head: LinkIndex(0),
+                chain_head: self.chain_head,
                 certified: None,
                 ensemble: self.ensemble,
             },
@@ -104,8 +124,10 @@ impl Recovery {
         let (source, history) = if outranks(
             a.synced.map(|e| e.0),
             a.tail.0,
+            a.chain_tail.0,
             b.synced.map(|e| e.0),
             b.tail.0,
+            b.chain_tail.0,
         ) {
             (second, b)
         } else {
@@ -136,27 +158,39 @@ impl Recovery {
 }
 
 impl Operation for Election {
-    type Output = Result<Recovery>;
+    type Output = Result<Chosen>;
 
     fn advance(&mut self, event: Event, _: Duration) -> Effects<Self::Output> {
         match event {
             Event::Invoke => Effects::Round(Slot::ALL.map(|slot| self.seal(slot))),
             Event::Reply(slot, response) => {
+                // A keeper with a newer committed chain refuses as stale. Two
+                // members hold every committed link, so no quorum can then seal
+                // this ensemble, and the links show where the stream went.
+                let response = match response {
+                    Ok(Reply::Refused(Refusal::Stale { links })) if !links.is_empty() => {
+                        self.stale.get_or_insert(links);
+                        Ok(Reply::Refused(Refusal::Stale { links: Vec::new() }))
+                    }
+                    response => response,
+                };
                 match self.sealed(response) {
                     Ok(view) => {
                         if let Some(first) = self.first.take() {
-                            return Effects::Complete(Recovery::choose(
-                                self.clone(),
-                                first,
-                                (slot, view),
-                            ));
+                            return Effects::Complete(
+                                Recovery::choose(self.clone(), first, (slot, view))
+                                    .map(Chosen::History),
+                            );
                         }
                         self.first = Some((slot, view));
                     }
                     Err(error) => self.failures.push(error),
                 }
                 if self.failures.len() + usize::from(self.first.is_some()) == Slot::ALL.len() {
-                    return Effects::Complete(Err(refusal(&self.failures)));
+                    return Effects::Complete(match self.stale.take() {
+                        Some(links) => Ok(Chosen::Stale(links)),
+                        None => Err(refusal(&self.failures)),
+                    });
                 }
                 Effects::Pending
             }

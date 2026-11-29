@@ -3,6 +3,8 @@
 mod append;
 #[cfg(feature = "stream")]
 mod authenticated;
+mod authority;
+mod certify;
 pub(super) mod decision;
 mod head;
 mod read;
@@ -16,19 +18,27 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{
-    BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, Page, Result, StreamId,
+    BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, MAX_APPEND_RECORDS, Page,
+    Result, StreamId,
 };
-use journal_history::StreamGenesis;
+use journal_history::{Anchor, Chain};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
-use self::{append::Active, decision::QUORUM, recovery::Recovery};
+use self::{
+    append::Active,
+    authority::{Located, SharedJournal, VerifiedJournal},
+    certify::{CERTIFY_INTERVAL, Certifying},
+    decision::QUORUM,
+    recovery::{Chosen, Recovery},
+};
 use super::{
     proposer::{
         driver, map_refusal,
         mutation::{Kind, Mutation},
         refusal,
     },
+    timed::Entry,
     wire::{KeeperId, LinkIndex, Reply, Request, Transport},
 };
 
@@ -40,7 +50,10 @@ pub trait SealPolicy: Send + Sync {
 #[derive(Clone)]
 pub struct Writer {
     io: Arc<Io>,
+    /// The keepers known from the journal URL. The roster comes from the journal chain.
     keepers: Arc<[KeeperId]>,
+    anchor: Arc<Anchor>,
+    journal: SharedJournal,
     streams: Arc<Mutex<HashMap<StreamId, Arc<Stream>>>>,
     seal_policy: Option<Arc<dyn SealPolicy>>,
     timed_authority: Option<Arc<timed::Authority>>,
@@ -50,7 +63,8 @@ pub struct Writer {
 }
 
 struct Io {
-    transport: Arc<dyn Transport>,
+    /// Piggybacks certificates and gathers shares on every stream request.
+    transport: Arc<Certifying>,
     proposal: u128,
     /// Most pending records one lane sends in a single keeper append.
     append_records: usize,
@@ -63,23 +77,33 @@ struct Io {
 
 type Heads = Vec<oneshot::Sender<Result<Lsn>>>;
 
-/// Ensemble moves one call follows, enough for a second replacement during the call.
-const FOLLOW_LIMIT: usize = 3;
+/// Most bytes in one `append` batch of several records, matching a keeper's
+/// per-stream round budget.
+const MAX_APPEND_BYTES: usize = 4 * 1024 * 1024;
+
+/// Moves one call follows, enough for a second reconfiguration during the call.
+const MOVES: usize = 3;
 
 struct Stream {
     id: StreamId,
     ensemble: [KeeperId; 3],
+    /// The verified chain, when some keeper served it or this writer created
+    /// the stream. Its newest link is the chain head this writer seals at.
+    chain: Option<Chain>,
     mutation: AsyncMutex<Option<Recovery>>,
     active: Mutex<Option<Arc<Active>>>,
     heads: Mutex<Heads>,
 }
 
 impl Writer {
-    /// `keepers` are the authenticated keeper IDs in `journal_url` order. The transport
-    /// authenticates the writer identity. Clone the writer to share its per-stream state.
+    /// `keepers` are the authenticated keeper IDs in `journal_url` order. The
+    /// transport authenticates the writer identity, and `anchor` is the
+    /// journal's trust anchor: every roster, genesis and chain the writer acts
+    /// on is verified against it. Clone the writer to share its per-stream state.
     pub fn new(
         transport: Arc<dyn Transport>,
         keepers: impl IntoIterator<Item = KeeperId>,
+        anchor: Anchor,
     ) -> Result<Self> {
         let keepers: Arc<[KeeperId]> = keepers.into_iter().collect();
         if keepers.len() < 3
@@ -92,12 +116,14 @@ impl Writer {
         }
         Ok(Self {
             io: Arc::new(Io {
-                transport,
+                transport: Arc::new(Certifying::new(transport, CERTIFY_INTERVAL)),
                 proposal: uuid::Uuid::new_v4().as_u128(),
                 append_records: append::APPEND_RECORDS,
                 seeding: Mutex::default(),
             }),
             keepers,
+            journal: Arc::new(Mutex::new(VerifiedJournal::new(&anchor))),
+            anchor: Arc::new(anchor),
             streams: Arc::default(),
             seal_policy: None,
             timed_authority: None,
@@ -106,16 +132,28 @@ impl Writer {
         })
     }
 
-    /// Negative control for append amortization: limit each keeper append to `records`.
-    #[cfg(test)]
-    fn with_append_records(mut self, records: usize) -> Self {
+    fn with_io(mut self, append_records: usize, interval: std::time::Duration) -> Self {
         self.io = Arc::new(Io {
-            transport: self.io.transport.clone(),
+            transport: Arc::new(Certifying::new(self.io.transport.inner().clone(), interval)),
             proposal: self.io.proposal,
-            append_records: records,
+            append_records,
             seeding: Mutex::default(),
         });
         self
+    }
+
+    /// Negative control for append amortization: limit each keeper append to `records`.
+    #[cfg(test)]
+    fn with_append_records(self, records: usize) -> Self {
+        let interval = self.io.transport.interval();
+        self.with_io(records, interval)
+    }
+
+    /// How often the newest certified head rides on requests to each keeper.
+    /// Zero piggybacks it on every request.
+    pub fn with_certify_interval(self, interval: std::time::Duration) -> Self {
+        let records = self.io.append_records;
+        self.with_io(records, interval)
     }
 
     pub fn with_seal_policy(mut self, policy: Arc<dyn SealPolicy>) -> Self {
@@ -123,39 +161,51 @@ impl Writer {
         self
     }
 
-    /// Supplies the placement of a stream with an explicit ensemble. All clients of
-    /// that stream must use the same placement. Bind it before creating or opening it.
+    /// Interim (deleted with the sweep in P6 and P9): supplies the placement
+    /// of a stream that a replacement moved, before this writer opens it.
     pub fn bind_ensemble(&self, stream: StreamId, ensemble: [KeeperId; 3]) -> Result<()> {
         if ensemble
             .iter()
             .enumerate()
-            .any(|(i, id)| ensemble[..i].contains(id) || !self.keepers.contains(id))
+            .any(|(i, id)| ensemble[..i].contains(id) || id.0 == 0)
         {
             return Err(JournalError::Unavailable);
         }
         let mut streams = self.streams.lock();
         let entry = streams
             .entry(stream)
-            .or_insert_with(|| Arc::new(Stream::new(stream, ensemble)));
+            .or_insert_with(|| Arc::new(Stream::new(stream, ensemble, None)));
         if entry.ensemble != ensemble {
             return Err(JournalError::Unavailable);
         }
         Ok(())
     }
 
-    fn stream(&self, id: StreamId) -> Arc<Stream> {
-        self.streams
+    /// The newest certified head of `stream` this writer assembled.
+    #[cfg(test)]
+    fn certified_head(&self, stream: StreamId) -> Option<journal_history::Certificate> {
+        self.io.transport.head(stream)
+    }
+
+    /// The stream as this writer knows it, or as the roster reports it.
+    async fn stream(&self, id: StreamId) -> Result<Arc<Stream>> {
+        if let Some(stream) = self.streams.lock().get(&id) {
+            return Ok(stream.clone());
+        }
+        let located = match self.locate(id).await? {
+            Located::Chain(chain) => Stream::new(id, authority::keepers(&chain), Some(chain)),
+            Located::Ensemble(ensemble) => Stream::new(id, ensemble, None),
+        };
+        Ok(self
+            .streams
             .lock()
             .entry(id)
-            .or_insert_with(|| Arc::new(Stream::new(id, self.keepers[..3].try_into().unwrap())))
-            .clone()
+            .or_insert_with(|| Arc::new(located))
+            .clone())
     }
 
     async fn seal_stream(&self, stream: &Arc<Stream>, epoch: Epoch) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
-        if let Some(policy) = &self.seal_policy {
-            policy.authorize(stream.id, epoch, self.io.transport.identity())?;
-        }
         let active = stream.active.lock().clone();
         if let Some(active) = active {
             if active.epoch > epoch {
@@ -174,7 +224,15 @@ impl Writer {
             });
         }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
-            *recovery = Some(recovery::choose(&self.io, stream, epoch).await?);
+            match recovery::choose(&self.io, stream, epoch).await? {
+                Chosen::History(history) => *recovery = Some(history),
+                Chosen::Stale(links) => {
+                    // A member holds a newer committed chain. Follow its verified
+                    // links; the caller then seals on the ensemble they name.
+                    self.advance(stream, &links);
+                    return Err(JournalError::Unavailable);
+                }
+            }
         }
         // Keep the selected history across lost replies or cancellation at this epoch.
         let selected = recovery.as_ref().unwrap();
@@ -227,16 +285,16 @@ impl Writer {
         Ok(())
     }
 
-    /// Run `operation`, following the stream's ensemble after a replacement. An
-    /// `Unavailable` result can mean that the keepers moved the stream. Each keeper
-    /// enforces its own ensemble on Seal and Replace, so the ensemble this client
-    /// follows chooses only which keepers it asks, never what they accept.
+    /// Run `operation`, following the stream after a reconfiguration. An
+    /// `Unavailable` result can mean that the stream moved. The writer then
+    /// locates it again, and a move it follows is either a longer verified
+    /// chain or, for interim replacements, an ensemble a member reports.
     async fn following<T, F>(&self, id: StreamId, operation: impl Fn(Arc<Stream>) -> F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
-        let mut stream = self.stream(id);
-        for _ in 0..FOLLOW_LIMIT {
+        let mut stream = self.stream(id).await?;
+        for _ in 0..MOVES {
             match operation(stream.clone()).await {
                 Err(JournalError::Unavailable) => match self.follow(&stream).await {
                     Some(next) => stream = next,
@@ -248,47 +306,55 @@ impl Writer {
         operation(stream).await
     }
 
-    /// Learn a newer ensemble from a voting member of the current one. A member's
-    /// ensemble contains itself and changes only through Replace, so the members of
-    /// the ensemble this client uses never report an older one.
+    /// The stream's newer placement, if this writer already followed one or
+    /// the roster reports one.
     async fn follow(&self, stream: &Arc<Stream>) -> Option<Arc<Stream>> {
-        let mut calls = FuturesUnordered::from_iter(stream.ensemble.map(|keeper| async move {
-            let check = Request::Check {
-                stream: stream.id,
-                epoch: Epoch(0),
-            };
-            (keeper, self.io.call(keeper, check).await)
-        }));
-        while let Some((keeper, reply)) = calls.next().await {
-            let Ok(Reply::Checked(view)) = reply else {
-                continue;
-            };
-            let ensemble = view.ensemble;
-            let distinct = ensemble
-                .iter()
-                .enumerate()
-                .all(|(i, id)| id.0 != 0 && !ensemble[..i].contains(id));
-            if view.learner
-                || ensemble == stream.ensemble
-                || !ensemble.contains(&keeper)
-                || !distinct
-            {
-                continue;
-            }
-            return Some(self.rebind(stream, ensemble));
+        let current = self.streams.lock().get(&stream.id).cloned();
+        if let Some(current) = current.filter(|current| !Arc::ptr_eq(current, stream)) {
+            return Some(current);
         }
-        None
+        if let Ok(Located::Chain(chain)) = self.locate(stream.id).await {
+            let newer = stream
+                .chain
+                .as_ref()
+                .is_none_or(|known| chain.checkpoint().index > known.checkpoint().index);
+            if newer && authority::keepers(&chain) != stream.ensemble {
+                return Some(self.rebind(stream, authority::keepers(&chain), Some(chain)));
+            }
+        }
+        // Interim (P6 and P9 delete `Replace`): a replacement moves a stream
+        // without a link, so members report the new ensemble in their views.
+        let ensemble = self.reported_ensemble(stream.id).await?;
+        (ensemble != stream.ensemble).then(|| self.rebind(stream, ensemble, stream.chain.clone()))
     }
 
-    fn rebind(&self, stream: &Arc<Stream>, ensemble: [KeeperId; 3]) -> Arc<Stream> {
+    /// Follow verified links that extend the stream's chain, from a keeper
+    /// that refused a seal as stale.
+    fn advance(
+        &self,
+        stream: &Arc<Stream>,
+        links: &[journal_history::CertifiedLink],
+    ) -> Option<Arc<Stream>> {
+        let chain = Self::follow_links(stream.chain.as_ref()?, links)?;
+        let ensemble = authority::keepers(&chain);
+        Some(self.rebind(stream, ensemble, Some(chain)))
+    }
+
+    fn rebind(
+        &self,
+        stream: &Arc<Stream>,
+        ensemble: [KeeperId; 3],
+        chain: Option<Chain>,
+    ) -> Arc<Stream> {
         let mut streams = self.streams.lock();
         let entry = streams.entry(stream.id).or_insert_with(|| stream.clone());
         if Arc::ptr_eq(entry, stream) {
-            *entry = Arc::new(Stream::new(stream.id, ensemble));
-            // The replacement sealed a higher epoch, which fenced this writer. Pending
-            // appends may already be on a keeper whose history the replacement adopted,
-            // so they fail as `Unavailable`, not as a definite fence. The next append
-            // finds no active writer and reports the fence from the new ensemble.
+            *entry = Arc::new(Stream::new(stream.id, ensemble, chain));
+            // A newer epoch sealed the moved stream, which fenced this writer.
+            // Pending appends may already be on a keeper whose history the
+            // successor adopted, so they fail as `Unavailable`, not as a
+            // definite fence. The next append finds no active writer and
+            // reports the fence from the new ensemble.
             if let Some(active) = stream.active.lock().take() {
                 active.close(JournalError::Unavailable);
             }
@@ -352,10 +418,11 @@ impl Writer {
 }
 
 impl Stream {
-    fn new(id: StreamId, ensemble: [KeeperId; 3]) -> Self {
+    fn new(id: StreamId, ensemble: [KeeperId; 3], chain: Option<Chain>) -> Self {
         Self {
             id,
             ensemble,
+            chain,
             mutation: AsyncMutex::default(),
             active: Mutex::default(),
             heads: Mutex::default(),
@@ -364,18 +431,21 @@ impl Stream {
 }
 
 impl Journal for Writer {
-    /// Interim (P3 places streams from the verified roster): the genesis
-    /// ensemble's keepers must be among this writer's keepers, and their keys
-    /// are not checked until P2.
+    /// Idempotent: an identical genesis returns the same stream. The genesis
+    /// must name this writer's journal and its keys must be the roster's at
+    /// its roster link. Returns once two members hold it.
     fn create(&self, genesis: Genesis) -> BoxFuture<'_, Result<StreamId>> {
         Box::pin(async move {
             let id = genesis.stream_id();
-            let ensemble = StreamGenesis::parse(&genesis)
-                .map_err(|_| JournalError::Unavailable)?
-                .ensemble
-                .map(|member| member.keeper);
-            self.bind_ensemble(id, ensemble)?;
-            let stream = self.stream(id);
+            let chain = self.verify_genesis(id, &genesis).await?;
+            let stream = self
+                .streams
+                .lock()
+                .entry(id)
+                .or_insert_with(|| {
+                    Arc::new(Stream::new(id, authority::keepers(&chain), Some(chain)))
+                })
+                .clone();
             let _mutation = stream.mutation.lock().await;
             driver::run_detached(
                 self.io.transport.clone(),
@@ -388,6 +458,9 @@ impl Journal for Writer {
 
     fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
+            if let Some(policy) = &self.seal_policy {
+                policy.authorize(stream, epoch, self.io.transport.identity())?;
+            }
             self.following(stream, |stream| async move {
                 self.seal_stream(&stream, epoch).await
             })
@@ -395,9 +468,6 @@ impl Journal for Writer {
         })
     }
 
-    /// Interim (P3 sends a batch as one run): admits as much of the batch as
-    /// it can at once, then appends the rest one record at a time. A refusal
-    /// after a committed prefix reports `Unavailable`.
     fn append(
         &self,
         stream: StreamId,
@@ -406,42 +476,35 @@ impl Journal for Writer {
         records: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
-            let stream = self.stream(stream);
-            if records.is_empty() {
-                return match self.active(&stream, epoch) {
-                    Ok(active) => Err(JournalError::Conflict {
-                        head: active.head(),
-                    }),
-                    Err(error) => Err(self.authority(&stream, epoch, error).await),
-                };
-            }
-            let waits = match self.active(&stream, epoch) {
-                Ok(active) => active.admit(at, &records),
+            let stream = self.stream(stream).await?;
+            let active = match self.active(&stream, epoch) {
+                Ok(active) => active,
                 Err(error) => return Err(self.authority(&stream, epoch, error).await),
             };
-            let admitted = waits.len();
-            let mut last = at;
-            for (offset, wait) in waits.into_iter().enumerate() {
-                last = match wait.await.unwrap_or(Err(JournalError::Unavailable)) {
-                    Ok(last) => last,
-                    Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. }))
-                        if offset == 0 =>
-                    {
-                        return Err(self.authority(&stream, epoch, error).await);
-                    }
-                    Err(error) if offset == 0 => return Err(error),
-                    Err(_) => return Err(JournalError::Unavailable),
-                };
+            if records.is_empty() {
+                return Err(JournalError::Conflict {
+                    head: active.head(),
+                });
             }
-            for (offset, payload) in records.into_iter().enumerate().skip(admitted) {
-                let position = Lsn(at.0 + offset as u64);
-                last = match self.append_one(&stream, epoch, position, payload).await {
-                    Ok(last) => last,
-                    Err(error) if offset == 0 => return Err(error),
-                    Err(_) => return Err(JournalError::Unavailable),
-                };
+            if records.len() > MAX_APPEND_RECORDS {
+                return Err(JournalError::TooLarge {
+                    max: MAX_APPEND_RECORDS,
+                });
             }
-            Ok(last)
+            // A lone record is bounded only by the keepers' record limit.
+            if records.len() > 1 && records.iter().map(Bytes::len).sum::<usize>() > MAX_APPEND_BYTES
+            {
+                return Err(JournalError::TooLarge {
+                    max: MAX_APPEND_BYTES,
+                });
+            }
+            let entries = records.into_iter().map(Entry::Ordinary).collect();
+            match active.append_batch(at, entries).await {
+                Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. })) => {
+                    Err(self.authority(&stream, epoch, error).await)
+                }
+                result => result,
+            }
         })
     }
 
@@ -468,7 +531,10 @@ impl Journal for Writer {
     }
 
     fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { self.trim_stream(&self.stream(stream), epoch, through).await })
+        Box::pin(async move {
+            let stream = self.stream(stream).await?;
+            self.trim_stream(&stream, epoch, through).await
+        })
     }
 
     fn delete(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
@@ -483,27 +549,6 @@ impl Journal for Writer {
 }
 
 impl Writer {
-    async fn append_one(
-        &self,
-        stream: &Stream,
-        epoch: Epoch,
-        at: Lsn,
-        payload: Bytes,
-    ) -> Result<Lsn> {
-        match self.active(stream, epoch) {
-            Ok(active) => match active
-                .append(at, super::timed::Entry::Ordinary(payload))
-                .await
-            {
-                Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. })) => {
-                    Err(self.authority(stream, epoch, error).await)
-                }
-                result => result,
-            },
-            Err(error) => Err(self.authority(stream, epoch, error).await),
-        }
-    }
-
     async fn delete_stream(&self, stream: &Stream) -> Result<()> {
         let mut recovery = stream.mutation.lock().await;
         driver::run_detached(
@@ -515,6 +560,7 @@ impl Writer {
             active.close(JournalError::Deleted);
         }
         *recovery = None;
+        self.io.transport.forget(stream.id);
         Ok(())
     }
 }

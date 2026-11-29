@@ -76,20 +76,24 @@ pub fn records_entries(records: Vec<Bytes>) -> Vec<Entry> {
     }
 }
 
-/// Interim test helper (P3 builds geneses from the verified roster): a
-/// genesis of `nonce` on `ensemble`, with keys derived from the keeper IDs.
-/// Keepers check genesis keys only from P2.
+/// A member whose key is derived from its keeper ID, for tests whose keepers
+/// hold no history keys.
+#[cfg(test)]
+fn test_member(keeper: KeeperId) -> journal_history::Member {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    journal_history::Member {
+        keeper,
+        key,
+        attestation: None,
+    }
+}
+
+/// Interim test helper (P2 keepers check genesis keys): a genesis of `nonce`
+/// on `ensemble`, with keys derived from the keeper IDs.
 #[cfg(test)]
 pub(crate) fn test_genesis(nonce: u128, ensemble: [KeeperId; 3]) -> Genesis {
-    let members = ensemble.map(|keeper| {
-        let mut key = [0; 32];
-        key[..16].copy_from_slice(&keeper.0.to_be_bytes());
-        journal_history::Member {
-            keeper,
-            key,
-            attestation: None,
-        }
-    });
+    let members = ensemble.map(test_member);
     journal_history::genesis(
         journal_history::JournalId(1),
         &Identity::from_static("urn:logkeeper:client:test"),
@@ -97,6 +101,21 @@ pub(crate) fn test_genesis(nonce: u128, ensemble: [KeeperId; 3]) -> Genesis {
         LinkIndex(0),
         &members,
     )
+}
+
+/// The anchor of [`test_genesis`]'s journal, on keepers 1, 2 and 3. Keepers
+/// that serve no journal chain leave a writer's roster unchecked.
+#[cfg(test)]
+pub(crate) fn test_anchor() -> journal_history::Anchor {
+    let enrolled = |id: u128, zone: &str| journal_history::Enrolled {
+        member: test_member(KeeperId(id)),
+        zone: zone.to_owned(),
+    };
+    journal_history::Anchor::new(
+        journal_history::JournalId(1),
+        [enrolled(1, "a"), enrolled(2, "b"), enrolled(3, "c")],
+    )
+    .expect("a valid test anchor")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,23 +308,27 @@ pub struct StreamView {
     pub learner: bool,
 }
 
+/// The replies to `Seal`, `Sync` and `Append` carry `shares`: this keeper's
+/// share of each statement its deciding round signed for the stream, each as
+/// a one-share [`Certificate`] so that the writer can merge identical
+/// statements from different keepers without recomputing them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Created,
     Joined,
     Sealed {
         view: StreamView,
-        shares: Vec<Share>,
+        shares: Vec<Certificate>,
     },
     Synced {
         tail: Lsn,
-        shares: Vec<Share>,
+        shares: Vec<Certificate>,
         admission: Option<Share>,
     },
     Appended {
         tail: Lsn,
         chain_tail: LinkIndex,
-        shares: Vec<Share>,
+        shares: Vec<Certificate>,
         admission: Option<Share>,
     },
     Trimmed {

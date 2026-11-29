@@ -1,7 +1,13 @@
 {
-  "summary": "Allocate fresh proposer tickets and match outcomes to them.",
-  "flags": ["--no-external-by-default", "--verify-module", "production"],
-  "min_verified_functions": 2,
+  "summary": "Allocate fresh proposer tickets, match outcomes to them, and rank histories at seal by (synced, tail, chain_tail).",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "decision"
+  ],
+  "min_verified_functions": 14,
   "controls": {
     "reuse-issued-ticket": {
       "mutate": [
@@ -36,6 +42,42 @@
         }
       ],
       "min_verified_functions": 1
+    },
+    "ignore-chain-tail": {
+      "defect": "Seal ranks by (synced, tail) and ignores links past an equal tail.",
+      "mutate": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "find": "    let later = right_tail > left_tail || (right_tail == left_tail && right_chain > left_chain);\n",
+          "replace": "    let later = right_tail > left_tail;\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "function": "outranks",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 13
+    },
+    "unsynced-outranks-synced": {
+      "defect": "An unsynced keeper's longer tail outranks a synced history.",
+      "mutate": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "find": "        (Some(_), None) => false,\n    }\n}\n",
+          "replace": "        (Some(_), None) => later,\n    }\n}\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/decision.rs",
+          "function": "outranks",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 13
     }
   }
 }

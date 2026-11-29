@@ -40,6 +40,10 @@ pub struct Config {
     /// leaves below the stream's floor right after the move.
     #[serde(default)]
     pub keys_file: Option<std::path::PathBuf>,
+    /// The journal's anchor file, which the seeding writer verifies against.
+    /// Required with `keys_file`.
+    #[serde(default)]
+    pub anchor: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -102,11 +106,15 @@ impl Config {
             return Ok(None);
         };
         let keys = KeeperKeys::read(path)?;
+        let anchor = self.anchor.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "keys_file requires an anchor")
+        })?;
+        let anchor = journal_history::Anchor::read(&mut std::fs::File::open(anchor)?)?;
         let ids = self
             .keepers
             .iter()
             .map(|keeper| KeeperId(keeper.id.as_u128()));
-        Writer::new(transport, ids)
+        Writer::new(transport, ids, anchor)
             .and_then(|writer| writer.with_authentication(keys))
             .map(Some)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))

@@ -5,7 +5,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use parking_lot::Mutex;
@@ -32,7 +31,6 @@ pub(super) struct Active {
     pub(super) epoch: Epoch,
     io: Arc<Io>,
     stream: StreamId,
-    ensemble: [KeeperId; 3],
     recovery: Recovery,
     state: Mutex<DriverState>,
     change: watch::Sender<()>,
@@ -41,7 +39,8 @@ pub(super) struct Active {
 struct DriverState {
     proposer: State,
     waiters: HashMap<u64, Sender>,
-    observations: [Option<(u64, Observation)>; 3],
+    /// The latest lane request per keeper, with the round serial it was sent in.
+    observations: HashMap<KeeperId, (u64, Observation)>,
 }
 
 impl DriverState {
@@ -56,23 +55,24 @@ impl DriverState {
 
 impl Active {
     pub(super) fn start(io: Arc<Io>, stream: &Stream, recovery: Recovery) -> Arc<Self> {
+        let proposer = State::new(recovery.tail(), recovery.floor, stream.ensemble);
+        let keepers = proposer.keepers();
         let active = Arc::new(Self {
             epoch: recovery.epoch,
             io,
             stream: stream.id,
-            ensemble: stream.ensemble,
             state: Mutex::new(DriverState {
-                proposer: State::new(recovery.tail(), recovery.floor),
+                proposer,
                 waiters: HashMap::new(),
-                observations: [None, None, None],
+                observations: HashMap::new(),
             }),
             recovery,
             change: watch::channel(()).0,
         });
-        for lane in 0..active.ensemble.len() {
+        for keeper in keepers {
             tokio::spawn(replicate(
                 Arc::downgrade(&active),
-                lane,
+                keeper,
                 active.change.subscribe(),
             ));
         }
@@ -138,86 +138,116 @@ impl Active {
         self.wake();
     }
 
-    /// Interim (P3 sends a batch as one run): admits the longest prefix of a
-    /// batch that is admissible at once, under one lock, so the lanes send it
-    /// together and a keeper's refusal covers all of it.
-    pub(super) fn admit(&self, at: Lsn, records: &[Bytes]) -> Vec<oneshot::Receiver<Result<Lsn>>> {
-        let mut state = self.state.lock();
-        let mut waits = Vec::new();
-        for (offset, record) in records.iter().enumerate() {
-            let entry = Entry::Ordinary(record.clone());
-            let Admission::Accepted(id) = state.proposer.append(Lsn(at.0 + offset as u64), &entry)
-            else {
-                break;
+    /// Append a batch at `at`. Every record is admitted under one lock before
+    /// any lane is woken, so lanes send the batch in one keeper append. The
+    /// batch commits as a prefix: a definite error means no record committed,
+    /// and `Unavailable` means any prefix may have.
+    pub(super) async fn append_batch(&self, at: Lsn, entries: Vec<Entry>) -> Result<Lsn> {
+        let mut change = self.change.subscribe();
+        let mut waits = Vec::with_capacity(entries.len());
+        let mut next = 0;
+        while next < entries.len() {
+            let position = Lsn(at.0 + next as u64);
+            let admission = {
+                let mut state = self.state.lock();
+                loop {
+                    let admission = state
+                        .proposer
+                        .append(Lsn(at.0 + next as u64), &entries[next]);
+                    let Admission::Accepted(id) = admission else {
+                        break Some(admission);
+                    };
+                    let (send, wait) = oneshot::channel();
+                    state.waiters.insert(id, send);
+                    waits.push(wait);
+                    next += 1;
+                    if next == entries.len() {
+                        break None;
+                    }
+                }
             };
-            let (send, wait) = oneshot::channel();
-            state.waiters.insert(id, send);
-            waits.push(wait);
+            self.wake();
+            match admission {
+                None => {}
+                Some(Admission::Accepted(_)) => unreachable!("admitted in the loop"),
+                Some(Admission::Retry) => {
+                    // A committed prefix of this batch: verify the retained copies,
+                    // which also publishes them, then admit the rest.
+                    let head = self.head();
+                    let overlap = ((head.0 + 1).saturating_sub(position.0) as usize)
+                        .clamp(1, entries.len() - next);
+                    let verified = self
+                        .retry_committed(position, &entries[next..next + overlap])
+                        .await;
+                    match verified {
+                        Ok(_) => next += overlap,
+                        Err(error) if next == 0 => return Err(error),
+                        Err(_) => return Err(JournalError::Unavailable),
+                    }
+                }
+                Some(Admission::Refused(error)) if next == 0 => return Err(error),
+                Some(Admission::Refused(_)) => {
+                    // Earlier records of this batch may still commit.
+                    return Err(JournalError::Unavailable);
+                }
+                Some(Admission::Waiting) => {
+                    // A competing live append can choose this position. Wait for
+                    // that decision before reporting the head in a conflict.
+                    change
+                        .changed()
+                        .await
+                        .map_err(|_| JournalError::Unavailable)?;
+                }
+            }
         }
-        drop(state);
-        self.wake();
-        waits
+        let last = Lsn(at.0 + entries.len() as u64 - 1);
+        let verified = entries.len() - waits.len();
+        let mut waits = waits.into_iter();
+        // Commit is prefix-closed: the first admitted record decides whether a
+        // definite error holds for the batch, and the last whether all committed.
+        if let Some(first) = waits.next() {
+            match first.await.unwrap_or(Err(JournalError::Unavailable)) {
+                Ok(_) => {}
+                Err(error) if verified == 0 => return Err(error),
+                Err(_) => return Err(JournalError::Unavailable),
+            }
+        }
+        if let Some(wait) = waits.last() {
+            wait.await
+                .unwrap_or(Err(JournalError::Unavailable))
+                .map_err(|_| JournalError::Unavailable)?;
+        }
+        Ok(last)
     }
 
     pub(super) async fn append(&self, at: Lsn, payload: Entry) -> Result<Lsn> {
-        let mut change = self.change.subscribe();
-        let wait = loop {
-            {
-                let mut state = self.state.lock();
-                match state.proposer.append(at, &payload) {
-                    Admission::Accepted(id) => {
-                        let (send, wait) = oneshot::channel();
-                        state.waiters.insert(id, send);
-                        self.wake();
-                        break Some(wait);
-                    }
-                    Admission::Retry => {
-                        self.wake();
-                        break None;
-                    }
-                    Admission::Refused(error) => return Err(error),
-                    Admission::Waiting => {}
-                }
-            }
-            // A competing live append can choose this position. Wait for that
-            // decision before reporting the head in a conflict.
-            change
-                .changed()
-                .await
-                .map_err(|_| JournalError::Unavailable)?;
-        };
-        match wait {
-            Some(wait) => wait.await.unwrap_or(Err(JournalError::Unavailable)),
-            None => self.retry_committed(at, payload).await,
-        }
+        self.append_batch(at, vec![payload]).await
     }
 
-    async fn retry_committed(&self, at: Lsn, payload: Entry) -> Result<Lsn> {
+    /// Verify that keepers retain exactly `payloads` from `at` and publish them.
+    async fn retry_committed(&self, at: Lsn, payloads: &[Entry]) -> Result<Lsn> {
         // Check retained bytes before publishing. Caller-supplied bytes are never
         // sent in a lane Append until the writer has assigned them a position.
+        let last = Lsn(at.0 + payloads.len() as u64 - 1);
         let accepted = {
             let state = self.state.lock();
-            std::array::from_fn::<_, 3, _>(|index| {
-                state
-                    .proposer
-                    .accepted(index, at)
-                    .then_some(self.ensemble[index])
-            })
+            state
+                .proposer
+                .ensemble(last)
+                .map(|keeper| state.proposer.accepted(keeper, last).then_some(keeper))
         };
-        quorum(accepted.map(|keeper| {
-            let payload = &payload;
-            async move {
-                let keeper = keeper.ok_or(JournalError::Unavailable)?;
-                let retained =
-                    recovery::fetch(&self.io, keeper, self.stream, self.epoch, at).await?;
-                if retained != *payload {
-                    return Err(JournalError::Conflict { head: self.head() });
-                }
-                self.io.publish(keeper, self.stream, self.epoch, at).await
+        quorum(accepted.map(|keeper| async move {
+            let keeper = keeper.ok_or(JournalError::Unavailable)?;
+            let max = u32::try_from(payloads.len()).map_err(|_| JournalError::Unavailable)?;
+            let retained =
+                recovery::fetch_run(&self.io, keeper, self.stream, self.epoch, at, max).await?;
+            if retained != payloads {
+                return Err(JournalError::Conflict { head: self.head() });
             }
+            self.io.publish(keeper, self.stream, self.epoch, last).await
         }))
         .await
-        .map(|_| at)
+        .map(|_| last)
         .map_err(|error| match error {
             JournalError::Conflict { .. } => JournalError::Conflict { head: self.head() },
             error => error,
@@ -245,9 +275,11 @@ impl Active {
         self.wake();
     }
 
-    pub(super) fn observation(&self, lane: usize, after: u64) -> Option<Observation> {
-        self.state.lock().observations[lane]
-            .as_ref()
+    pub(super) fn observation(&self, keeper: KeeperId, after: u64) -> Option<Observation> {
+        self.state
+            .lock()
+            .observations
+            .get(&keeper)
             .filter(|(serial, _)| fresh_sample(after, *serial))
             .map(|(_, result)| result.clone())
     }
@@ -265,8 +297,7 @@ impl Active {
         }
     }
 
-    async fn run(&self, index: usize, work: Work) -> Result<Option<Lsn>> {
-        let keeper = self.ensemble[index];
+    async fn run(&self, keeper: KeeperId, work: Work) -> Result<Option<Lsn>> {
         match work {
             Work::Sync(floor) => recovery::sync(&self.io, &self.recovery, keeper, floor)
                 .await
@@ -285,7 +316,7 @@ impl Active {
                 let (payloads, head) = match payloads {
                     Some(payloads) => (payloads, head),
                     None => {
-                        let run = self.fetch_committed(at, index, limit).await?;
+                        let run = self.fetch_committed(at, keeper, limit).await?;
                         // The fetched run is committed. Lane bookkeeping keeps the lower
                         // `head` from the work item, which costs at most an extra publish.
                         let last = Lsn(at.0 + run.len() as u64 - 1);
@@ -296,7 +327,7 @@ impl Active {
                     }
                 };
                 let last = Lsn(at.0 + payloads.len() as u64 - 1);
-                let observed = self.observe(index);
+                let observed = self.observe(keeper);
                 let result = self.send_append(keeper, at, payloads, head).await;
                 observed.send_replace(Some(result.clone()));
                 // After a lost reply the keeper can already hold more of this writer's
@@ -305,7 +336,7 @@ impl Active {
                 result.map(|tail| Some(self.state.lock().proposer.accepted_tail(tail, last)))
             }
             Work::Publish(head) => {
-                let observed = self.observe(index);
+                let observed = self.observe(keeper);
                 let result = self.io.publish(keeper, self.stream, self.epoch, head).await;
                 observed.send_replace(Some(result.clone()));
                 result.map(|_| None)
@@ -313,25 +344,20 @@ impl Active {
         }
     }
 
-    fn observe(&self, index: usize) -> watch::Sender<Option<Result<Lsn>>> {
+    fn observe(&self, keeper: KeeperId) -> watch::Sender<Option<Result<Lsn>>> {
         let (send, receive) = watch::channel(None);
         let mut state = self.state.lock();
         let serial = state.proposer.mark_sent();
-        state.observations[index] = Some((serial, receive));
+        state.observations.insert(keeper, (serial, receive));
         send
     }
 
     /// Fetch a contiguous committed run from `at`, up to the writer's head.
-    async fn fetch_committed(&self, at: Lsn, index: usize, limit: usize) -> Result<Vec<Entry>> {
-        let sources = self.state.lock().proposer.recover(at, index, limit)?;
-        let mut fetches =
-            FuturesUnordered::from_iter(self.ensemble.into_iter().zip(sources).filter_map(
-                |(keeper, max)| {
-                    max.map(|max| {
-                        recovery::fetch_run(&self.io, keeper, self.stream, self.epoch, at, max)
-                    })
-                },
-            ));
+    async fn fetch_committed(&self, at: Lsn, target: KeeperId, limit: usize) -> Result<Vec<Entry>> {
+        let sources = self.state.lock().proposer.recover(at, target, limit)?;
+        let mut fetches = FuturesUnordered::from_iter(sources.into_iter().map(|(keeper, max)| {
+            recovery::fetch_run(&self.io, keeper, self.stream, self.epoch, at, max)
+        }));
         while let Some(result) = fetches.next().await {
             if let Ok(payload) = result {
                 return Ok(payload);
@@ -389,7 +415,7 @@ impl Active {
     }
 }
 
-async fn replicate(active: Weak<Active>, index: usize, mut change: watch::Receiver<()>) {
+async fn replicate(active: Weak<Active>, keeper: KeeperId, mut change: watch::Receiver<()>) {
     loop {
         change.borrow_and_update();
         let Some(current) = active.upgrade() else {
@@ -399,17 +425,46 @@ async fn replicate(active: Weak<Active>, index: usize, mut change: watch::Receiv
             .state
             .lock()
             .proposer
-            .dispatch(index, current.io.append_records);
+            .dispatch(keeper, current.io.append_records);
         let Some((work, flight)) = next else {
+            // An idle lane delivers the newest certificate in one trailing
+            // empty append, once its keeper is due for it.
+            let closed = current.state.lock().proposer.closed();
+            let idle = current.io.transport.idle(current.stream, keeper);
+            let now = tokio::time::Instant::now();
+            if !closed && idle.is_some_and(|due| due <= now) {
+                let head = current.head();
+                let _ = current
+                    .io
+                    .publish(keeper, current.stream, current.epoch, head)
+                    .await;
+                // The request counts as activity, so a lost reply is retried
+                // one interval later.
+                continue;
+            }
+            let wake = idle.filter(|_| !closed);
             drop(current);
-            if change.changed().await.is_err() {
+            let changed = async {
+                match wake {
+                    Some(wake) => {
+                        tokio::select! {
+                            changed = change.changed() => changed.is_ok(),
+                            () = tokio::time::sleep_until(wake) => true,
+                        }
+                    }
+                    None => change.changed().await.is_ok(),
+                }
+            };
+            if !changed.await {
                 return;
             }
             continue;
         };
-        let result = current.run(index, work).await;
+        let result = current.run(keeper, work).await;
         let mut state = current.state.lock();
-        let completions = state.proposer.receive(current.epoch, index, flight, result);
+        let completions = state
+            .proposer
+            .receive(current.epoch, keeper, flight, result);
         state.complete(completions);
         current.wake();
     }

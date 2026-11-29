@@ -1,5 +1,6 @@
 //! Drive election and recovery transfers for the writer.
 
+use crate::stream::wire::Transport as _;
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 
 use crate::stream::proposer::{
@@ -7,18 +8,23 @@ use crate::stream::proposer::{
     recovery::{Election, SyncLane, floor_reply, floor_request, recover_request, single_record},
 };
 
-pub(super) use crate::stream::proposer::recovery::Recovery;
+pub(super) use crate::stream::proposer::recovery::{Chosen, Recovery};
 
-use super::{Io, KeeperId, Reply, Stream};
+use super::{Io, KeeperId, LinkIndex, Reply, Stream};
 use crate::stream::timed::Entry;
 
-pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Recovery> {
+pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Chosen> {
+    let chain_head = stream
+        .chain
+        .as_ref()
+        .map_or(LinkIndex(0), |chain| chain.checkpoint().index);
     let election = Election::new(
         stream.id,
         stream.ensemble,
         epoch,
         io.transport.identity().clone(),
         io.proposal,
+        chain_head,
     );
     driver::run(&*io.transport, election, Some(driver::RPC_TIMEOUT)).await
 }
@@ -47,20 +53,6 @@ pub(super) async fn install_floor(
     floor_reply(
         io.call(keeper, floor_request(stream, epoch, floor)).await?,
         floor,
-    )
-}
-
-pub(super) async fn fetch(
-    io: &Io,
-    keeper: KeeperId,
-    stream: StreamId,
-    epoch: Epoch,
-    from: Lsn,
-) -> Result<Entry> {
-    single_record(
-        io.call(keeper, recover_request(stream, epoch, from, 1))
-            .await,
-        from,
     )
 }
 

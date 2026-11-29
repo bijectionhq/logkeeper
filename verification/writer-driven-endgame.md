@@ -307,7 +307,9 @@ At the end of each WAL round:
 2. It signs `"logkeeper/round\0" ‖ keeper ‖ round_size ‖ round_root` once with its history
    key.
 3. Every reply carries the shares for that request's stream: the round signature, the
-   statement's index, and its path.
+   statement's index, and its path. Each share travels with its statement, as a one-share
+   `Certificate`, so the writer merges identical statements from different keepers
+   without recomputing a root.
 
 ```rust
 pub struct Share { pub keeper: KeeperId, pub round_size: u32, pub index: u32, pub path: Vec<Digest>, pub signature: [u8; 64] }
@@ -325,8 +327,9 @@ head statements match in the common case.
 **Piggyback.**
 - When the writer holds a certificate for a head newer than the last one it sent, it
   attaches it to the next `Append`, `Seal` or `Sync`, together with any new link
-  certificates. It does this at most once per `certify_interval` (default 10 ms;
-  section 17, D6). A stream that goes idle gets one trailing empty `Append` carrying it.
+  certificates. It does this at most once per `certify_interval` per keeper (default
+  10 ms; section 17, D6). A lane that stays idle for `certify_interval` sends one
+  trailing empty `Append` carrying it.
 - Keepers store the newest certified head per stream, and every link certificate, in the
   stream view. Both reach the WAL inside the request that carried them.
 - Keepers do not verify piggybacked certificates, because the writer is trusted.
@@ -672,8 +675,8 @@ it judged idle, at most once per move.
   syncs the joiner, if it is reachable, before appending its own `Seal` link, because
   the new ensemble governs that link. The two surviving members alone already form a
   majority of both ensembles. Each pass consumes a link, so the loop is bounded.
-- **Locate.** A client that has not seen a stream broadcasts `Check` to the roster, and
-  adopts the longest chain that verifies against the stream ID.
+- **Locate.** A client that has not seen a stream broadcasts `Chain { stream, from: 0 }`
+  to the roster, and adopts the longest chain that verifies against the stream ID.
 - `Stale` or `NotFound` from a departed member triggers the same lookup. A keeper cannot
   redirect a client, because the links are verified.
 - `follow`, `rebind` and `FOLLOW_LIMIT` are deleted.
@@ -741,8 +744,9 @@ fn append(&self, stream: StreamId, epoch: Epoch, at: Lsn, records: Vec<Bytes>) -
   not provided (section 17, D7).
 - **Limits.**
   - Each record is at most `max_record_bytes`.
-  - The batch is at most 4,096 records, and at most `max_append_bytes` (default 4 MiB,
-    matching `round_bytes_per_stream`).
+  - The batch is at most 4,096 records. A batch of more than one record is at most
+    `max_append_bytes` (default 4 MiB, matching `round_bytes_per_stream`). A lone record
+    is bounded only by `max_record_bytes`, which may exceed it.
   - An empty batch returns `Conflict { head }`.
   - Exceeding a limit returns `TooLarge { max }`, where `max` is the limit exceeded.
     No record of the batch commits.
@@ -815,7 +819,8 @@ removed.
 
 **Replies.**
 - Every reply to `Seal`, `Sync` and `Append` carries
-  `shares: Vec<Share>` for its stream from the round that decided it.
+  `shares: Vec<Certificate>` for its stream from the round that decided it: this
+  keeper's share of each statement, each with its statement.
 - `Appended` also carries `chain_tail` and an optional admission.
 - `Join` is answered `Joined`, `Discard` is answered `Discarded`, and `Recover` is
   answered `Entries { floor, entries, head }`, the entries from its `from`.
@@ -976,7 +981,7 @@ except that the pure `Anchor::read` takes a reader and RTDB opens the path.
 ```rust
 Writer::new(transport: Arc<dyn Transport>, keepers: impl IntoIterator<Item = KeeperId>, anchor: Anchor) -> Result<Writer>
 impl Journal for Writer; impl History for Writer;
-Writer::genesis(&self) -> Result<Genesis>                 // fresh nonce, placement from the verified roster
+async fn Writer::genesis(&self) -> Result<Genesis>        // refreshes the verified journal chain; fresh nonce, placement from its roster
 Writer::with_seal_policy(policy) -> Writer
 Writer::with_timed_original(max_payload_bytes: usize) -> Writer
 Writer::append_timed_original(&self, original: TimedOriginal, payload: Bytes) -> Result<Inclusion>

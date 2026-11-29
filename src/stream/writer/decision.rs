@@ -40,24 +40,33 @@ pub(crate) fn acknowledged(
     (a && b) || (a && c) || (b && c)
 }
 
+/// Whether the right history outranks the left at seal: the highest
+/// `(synced, tail, chain_tail)` wins, with an unsynced keeper lowest. Within
+/// one epoch every keeper holds a prefix of one proposer's entry order, so
+/// this order is prefix inclusion.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == match (left, right) {
-        (Some(a), Some(b)) => b > a || (b == a && right_tail > left_tail),
+        (Some(a), Some(b)) => b > a || (b == a && (right_tail > left_tail
+            || (right_tail == left_tail && right_chain > left_chain))),
         (None, Some(_)) => true,
-        (None, None) => right_tail > left_tail,
+        (None, None) => right_tail > left_tail
+            || (right_tail == left_tail && right_chain > left_chain),
         (Some(_), None) => false,
     }
 ))]
 pub(crate) fn outranks(
     left: Option<u64>,
     left_tail: u64,
+    left_chain: u64,
     right: Option<u64>,
     right_tail: u64,
+    right_chain: u64,
 ) -> bool {
+    let later = right_tail > left_tail || (right_tail == left_tail && right_chain > left_chain);
     match (left, right) {
-        (Some(a), Some(b)) => b > a || (b == a && right_tail > left_tail),
+        (Some(a), Some(b)) => b > a || (b == a && later),
         (None, Some(_)) => true,
-        (None, None) => right_tail > left_tail,
+        (None, None) => later,
         (Some(_), None) => false,
     }
 }

@@ -1,3 +1,6 @@
+mod authority;
+mod batch;
+mod certify;
 mod keeper;
 mod repair;
 
@@ -11,10 +14,19 @@ use futures::{future::join_all, poll};
 use journal_contract::{Epoch, Genesis, Identity, Journal, JournalError, Lsn, StreamId};
 
 use super::{SealPolicy, Writer};
-use crate::stream::wire::{LinkIndex, records_entries};
+use crate::stream::wire::{KeeperId, LinkIndex, records_entries};
 use keeper::{Fault, Gate, KEEPERS, Kind, Network};
 
-pub(super) use crate::stream::wire::test_genesis as genesis;
+/// A genesis of `nonce` on `ensemble`, with the roster's keys.
+pub(super) fn genesis(nonce: u128, ensemble: [KeeperId; 3]) -> Genesis {
+    journal_history::genesis(
+        keeper::ANCHOR.journal(),
+        &Identity::from_static("urn:logkeeper:client:test"),
+        nonce,
+        keeper::ROSTER,
+        &ensemble.map(keeper::member),
+    )
+}
 
 static STREAM_GENESIS: LazyLock<Genesis> =
     LazyLock::new(|| genesis(42, [KEEPERS[0], KEEPERS[1], KEEPERS[2]]));
@@ -25,7 +37,7 @@ const E3: Epoch = Epoch(3);
 const WAIT: Duration = Duration::from_secs(2);
 
 fn writer(network: &Arc<Network>, identity: u128) -> Writer {
-    Writer::new(network.client(identity), KEEPERS).unwrap()
+    Writer::new(network.client(identity), KEEPERS, keeper::ANCHOR.clone()).unwrap()
 }
 
 async fn started() -> (Arc<Network>, Writer) {
@@ -62,7 +74,9 @@ async fn different_payload_after_uncertain_append_has_no_decided_conflict() {
     network.down(third, true);
 
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("first")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("first")])
+            .await,
         Err(JournalError::Unavailable)
     );
     network
@@ -70,7 +84,9 @@ async fn different_payload_after_uncertain_append_has_no_decided_conflict() {
         .await;
     assert_eq!(network.view(survivor, *STREAM).unwrap().head, Lsn(0));
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("different")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("different")])
+            .await,
         Err(JournalError::Unavailable),
         "an unresolved append cannot report a decided conflict"
     );
@@ -78,11 +94,15 @@ async fn different_payload_after_uncertain_append_has_no_decided_conflict() {
     network.down(second, false);
     network.down(third, false);
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("first")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("first")])
+            .await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("different")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("different")])
+            .await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
 }
@@ -94,7 +114,8 @@ async fn publishing_on_first_accept_would_expose_a_history_takeover_can_discard(
     network.down(left, true);
     network.down(right, true);
     assert_eq!(
-        old.append(*STREAM, E1, Lsn(1), vec![record("unselected")]).await,
+        old.append(*STREAM, E1, Lsn(1), vec![record("unselected")])
+            .await,
         Err(JournalError::Unavailable)
     );
     network
@@ -116,7 +137,9 @@ async fn publishing_on_first_accept_would_expose_a_history_takeover_can_discard(
     let successor = writer(&network, 2);
     assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        successor.append(*STREAM, E2, Lsn(1), vec![record("chosen")]).await,
+        successor
+            .append(*STREAM, E2, Lsn(1), vec![record("chosen")])
+            .await,
         Ok(Lsn(1))
     );
     let observed = reader
@@ -132,7 +155,9 @@ async fn stale_trim_checks_the_fence_before_reporting_a_local_head_conflict() {
     let successor = writer(&network, 2);
     assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        successor.append(*STREAM, E2, Lsn(1), vec![record("first")]).await,
+        successor
+            .append(*STREAM, E2, Lsn(1), vec![record("first")])
+            .await,
         Ok(Lsn(1))
     );
     assert_eq!(
@@ -207,18 +232,24 @@ async fn trim_and_delete_wait_for_a_distinct_durable_reply() {
 async fn zombie_writer_is_fenced_and_recovery_contains_the_prior_commit() {
     let (network, zombie) = started().await;
     assert_eq!(
-        zombie.append(*STREAM, E1, Lsn(1), vec![record("prior")]).await,
+        zombie
+            .append(*STREAM, E1, Lsn(1), vec![record("prior")])
+            .await,
         Ok(Lsn(1))
     );
     let successor = writer(&network, 2);
     assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
     assert_eq!(
-        zombie.append(*STREAM, E1, Lsn(2), vec![record("zombie")]).await,
+        zombie
+            .append(*STREAM, E1, Lsn(2), vec![record("zombie")])
+            .await,
         Err(JournalError::Fenced { current: E2 })
     );
     assert_eq!(zombie.head(*STREAM).await, Ok(Lsn(1)));
     assert_eq!(
-        successor.append(*STREAM, E2, Lsn(2), vec![record("new")]).await,
+        successor
+            .append(*STREAM, E2, Lsn(2), vec![record("new")])
+            .await,
         Ok(Lsn(2))
     );
     let page = successor.read(*STREAM, Lsn(1), 2, WAIT).await.unwrap();
@@ -238,11 +269,15 @@ async fn two_identities_at_the_same_epoch_cannot_both_seal() {
     );
     let (winner, loser) = if a_seal.is_ok() { (&a, &b) } else { (&b, &a) };
     assert_eq!(
-        winner.append(*STREAM, E2, Lsn(1), vec![record("chosen")]).await,
+        winner
+            .append(*STREAM, E2, Lsn(1), vec![record("chosen")])
+            .await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        loser.append(*STREAM, E2, Lsn(1), vec![record("other")]).await,
+        loser
+            .append(*STREAM, E2, Lsn(1), vec![record("other")])
+            .await,
         Err(JournalError::Fenced { current: E2 })
     );
 }
@@ -293,7 +328,9 @@ async fn head_and_reseal_accept_the_winning_identity_amid_a_split_promise() {
     let winner = writer(&network, 2);
     assert_eq!(winner.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        winner.append(*STREAM, E2, Lsn(1), vec![record("winner")]).await,
+        winner
+            .append(*STREAM, E2, Lsn(1), vec![record("winner")])
+            .await,
         Ok(Lsn(1))
     );
     let observer = writer(&network, 3);
@@ -326,7 +363,9 @@ async fn recovery_discards_a_longer_tail_from_a_lower_synced_epoch() {
     network.down(KEEPERS[0], true);
     network.down(KEEPERS[1], true);
     assert_eq!(
-        first.append(*STREAM, E1, Lsn(2), vec![record("minority")]).await,
+        first
+            .append(*STREAM, E1, Lsn(2), vec![record("minority")])
+            .await,
         Err(JournalError::Unavailable)
     );
     network
@@ -358,7 +397,9 @@ async fn recovery_fetches_a_durable_tail_before_any_keeper_advertises_commit() {
         network.fault(keeper, Kind::Append, Fault::LoseReply);
     }
     assert_eq!(
-        first.append(*STREAM, E1, Lsn(1), vec![record("unknown")]).await,
+        first
+            .append(*STREAM, E1, Lsn(1), vec![record("unknown")])
+            .await,
         Err(JournalError::Unavailable)
     );
     network
@@ -398,27 +439,39 @@ async fn append_retry_after_lost_replies_is_exact() {
         network.fault(keeper, Kind::Append, Fault::LoseReply);
     }
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("once")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("once")])
+            .await,
         Err(JournalError::Unavailable)
     );
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("changed")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("changed")])
+            .await,
         Err(JournalError::Unavailable)
     );
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("once")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("once")])
+            .await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("once")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("once")])
+            .await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("changed")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("changed")])
+            .await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(3), vec![record("gap")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(3), vec![record("gap")])
+            .await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
 }
@@ -427,7 +480,9 @@ async fn append_retry_after_lost_replies_is_exact() {
 async fn committed_retry_does_not_send_unassigned_bytes() {
     let (network, writer) = started().await;
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("chosen")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("chosen")])
+            .await,
         Ok(Lsn(1))
     );
     network
@@ -439,7 +494,9 @@ async fn committed_retry_does_not_send_unassigned_bytes() {
         .await;
     let sent = network.calls(Kind::Append);
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("different")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("different")])
+            .await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
     assert_eq!(
@@ -455,13 +512,17 @@ async fn conflicting_retry_cannot_fill_a_lagging_keeper() {
     let lagging = KEEPERS[2];
     network.down(lagging, true);
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("chosen")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("chosen")])
+            .await,
         Ok(Lsn(1))
     );
     network.down(lagging, false);
 
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("other")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("other")])
+            .await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
     // The background lane may have already repaired the keeper. A retry must
@@ -529,7 +590,9 @@ async fn one_keeper_down_requires_both_survivors_to_acknowledge() {
     assert_eq!(pending.await, Ok(Lsn(1)));
     network.down(KEEPERS[1], true);
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(2), vec![record("minority")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(2), vec![record("minority")])
+            .await,
         Err(JournalError::Unavailable)
     );
 }
@@ -847,7 +910,9 @@ async fn same_epoch_seal_resumes_after_lost_publication_replies() {
     assert_eq!(observer.head(*STREAM).await, Ok(Lsn(2)));
     assert_eq!(writer.seal(*STREAM, E1).await, Ok(Lsn(2)));
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(3), vec![record("third")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(3), vec![record("third")])
+            .await,
         Ok(Lsn(3))
     );
     assert_eq!(
@@ -1038,7 +1103,9 @@ async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
         gate.release();
     }
     assert_eq!(
-        writer.append(*STREAM, E2, Lsn(2), vec![record("next")]).await,
+        writer
+            .append(*STREAM, E2, Lsn(2), vec![record("next")])
+            .await,
         Ok(Lsn(2))
     );
 }
@@ -1047,7 +1114,7 @@ async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
 async fn create_places_a_stream_on_its_genesis_ensemble_and_delete_is_terminal() {
     let network = Arc::new(Network::default());
     let order = [KEEPERS[3], KEEPERS[1], KEEPERS[2], KEEPERS[0]];
-    let writer = Writer::new(network.client(1), order).unwrap();
+    let writer = Writer::new(network.client(1), order, keeper::ANCHOR.clone()).unwrap();
     let placed = genesis(42, [order[0], order[1], order[2]]);
     let stream = placed.stream_id();
     assert_eq!(writer.create(placed.clone()).await, Ok(stream));
@@ -1068,7 +1135,7 @@ async fn create_places_a_stream_on_its_genesis_ensemble_and_delete_is_terminal()
     writer.delete(stream).await.unwrap();
     assert_eq!(writer.create(explicit).await, Err(JournalError::Deleted));
     assert_eq!(writer.head(stream).await, Err(JournalError::Deleted));
-    assert!(Writer::new(network.client(2), [KEEPERS[0]; 3]).is_err());
+    assert!(Writer::new(network.client(2), [KEEPERS[0]; 3], keeper::ANCHOR.clone()).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1171,7 +1238,7 @@ async fn seal_policy_refuses_before_sending_a_seal() {
 async fn a_writer_head_reuses_only_append_requests_opened_inside_its_round() {
     let (network, writer) = started().await;
     network.down(KEEPERS[2], true);
-    let stream = writer.stream(*STREAM);
+    let stream = writer.stream(*STREAM).await.unwrap();
     let active = stream.active.lock().clone();
     let checking = super::head::check(&writer.io, &stream, active.clone());
     tokio::pin!(checking);
@@ -1220,14 +1287,18 @@ async fn lagging_keeper_can_rejoin_after_a_committed_trim() {
     let (network, writer) = started().await;
     network.down(KEEPERS[2], true);
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), vec![record("retired")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("retired")])
+            .await,
         Ok(Lsn(1))
     );
     writer.trim(*STREAM, E1, Lsn(1)).await.unwrap();
     network.down(KEEPERS[2], false);
     network.down(KEEPERS[0], true);
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(2), vec![record("retained")]).await,
+        writer
+            .append(*STREAM, E1, Lsn(2), vec![record("retained")])
+            .await,
         Ok(Lsn(2))
     );
     let view = network.view(KEEPERS[2], *STREAM).unwrap();
@@ -1242,7 +1313,8 @@ async fn unsynced_keeper_installs_the_seed_before_advancing_past_it() {
     let next = writer(&network, 2);
     assert_eq!(next.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        next.append(*STREAM, E2, Lsn(1), vec![record("trimmed")]).await,
+        next.append(*STREAM, E2, Lsn(1), vec![record("trimmed")])
+            .await,
         Ok(Lsn(1))
     );
     next.trim(*STREAM, E2, Lsn(1)).await.unwrap();
@@ -1251,7 +1323,8 @@ async fn unsynced_keeper_installs_the_seed_before_advancing_past_it() {
     network.down(lagging, false);
     network.down(first, true);
     assert_eq!(
-        next.append(*STREAM, E2, Lsn(2), vec![record("retained")]).await,
+        next.append(*STREAM, E2, Lsn(2), vec![record("retained")])
+            .await,
         Ok(Lsn(2)),
         "lagging keeper must join after the floor passes the seed"
     );
@@ -1286,7 +1359,14 @@ async fn journal_contract_conformance() {
     let start = tokio::time::Instant::now();
     run_with_clock(
         |identity| {
-            Arc::new(Writer::new(network.connect(identity), KEEPERS[..3].iter().copied()).unwrap())
+            Arc::new(
+                Writer::new(
+                    network.connect(identity),
+                    KEEPERS[..3].iter().copied(),
+                    keeper::ANCHOR.clone(),
+                )
+                .unwrap(),
+            )
         },
         |nonce| genesis(nonce, [KEEPERS[0], KEEPERS[1], KEEPERS[2]]),
         || start.elapsed(),
@@ -1299,7 +1379,12 @@ async fn journal_contract_conformance() {
 async fn read_assembles_a_page_across_keeper_frames() {
     let size = 32 * 1024 * 1024;
     let network = Arc::new(Network::new(3, size, 2 * u64::from(size)));
-    let writer = Writer::new(network.client(1), KEEPERS[..3].iter().copied()).unwrap();
+    let writer = Writer::new(
+        network.client(1),
+        KEEPERS[..3].iter().copied(),
+        keeper::ANCHOR.clone(),
+    )
+    .unwrap();
     writer.create(STREAM_GENESIS.clone()).await.unwrap();
     writer.seal(*STREAM, E1).await.unwrap();
     let payload = Bytes::from(vec![7; size as usize]);
@@ -1411,7 +1496,8 @@ async fn data_appends_for_a_batch(records: usize) -> usize {
     let (network, writer) = started_with_append_records(records).await;
     let before = network.calls(Kind::Append).len();
     let acks =
-        join_all((1..=BATCH).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("batch")]))).await;
+        join_all((1..=BATCH).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("batch")])))
+            .await;
     assert_eq!(acks, (1..=BATCH).map(|at| Ok(Lsn(at))).collect::<Vec<_>>());
     network.calls(Kind::Append).len() - before
 }
@@ -1459,7 +1545,7 @@ async fn observer_head_while_tails_lead(
     let gate = Gate::new();
     network.fault(KEEPERS[2], Kind::Check, Fault::HoldReply(gate.clone()));
     let observer = writer(&network, 9);
-    let stream = observer.stream(*STREAM);
+    let stream = observer.stream(*STREAM).await.unwrap();
     let head = super::head::observe(&observer.io, &stream, index);
     tokio::pin!(head);
     tokio::select! {
@@ -1496,7 +1582,8 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
     let (network, writer) = started().await;
     let [lost, down, survivor] = KEEPERS[..3].try_into().unwrap();
     network.fault(lost, Kind::Append, Fault::LoseReply);
-    let first = join_all((1..=4).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("one")]))).await;
+    let first =
+        join_all((1..=4).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("one")]))).await;
     assert_eq!(first, (1..=4).map(|at| Ok(Lsn(at))).collect::<Vec<_>>());
     network
         .until(|| network.view(lost, *STREAM).unwrap().tail == Lsn(4))
@@ -1517,10 +1604,7 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
         raw.call(lost, retry(8)).await,
         Ok(Reply::Refused(Refusal::Conflict { .. }))
     ));
-    assert_eq!(
-        raw.call(lost, retry(1)).await,
-        Ok(Reply::appended(Lsn(4)))
-    );
+    assert_eq!(raw.call(lost, retry(1)).await, Ok(Reply::appended(Lsn(4))));
 
     // The lost keeper is now needed for a quorum. Its lane must not resend 1..=8.
     network.down(down, true);

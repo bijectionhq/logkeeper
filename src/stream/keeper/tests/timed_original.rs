@@ -180,7 +180,7 @@ async fn timed_original_proof_survives_reply_loss_and_takeover_but_an_equal_cuto
             .collect(),
     ));
     let writer = |transport: Arc<dyn Transport>| {
-        let writer = Writer::new(transport, MEMBERS)
+        let writer = Writer::new(transport, MEMBERS, crate::stream::wire::test_anchor())
             .unwrap()
             .with_timed_original(keys.clone(), Some(1024));
         writer.bind_ensemble(*A, MEMBERS).unwrap();

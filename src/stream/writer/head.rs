@@ -1,5 +1,6 @@
 //! A fresh quorum round for the callers queued when the round opens.
 
+use crate::stream::wire::Transport as _;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -55,9 +56,9 @@ async fn writer(io: &Io, stream: &Stream, active: &Active) -> Result<Lsn> {
     let opened = active.open_round();
     // Give append lanes an opportunity to issue a request after the round opens.
     tokio::task::yield_now().await;
-    let mut calls = FuturesUnordered::from_iter(stream.ensemble.into_iter().enumerate().map(
-        |(index, keeper)| async move {
-            if let Some(mut observation) = active.observation(index, opened) {
+    let mut calls =
+        FuturesUnordered::from_iter(stream.ensemble.into_iter().map(|keeper| async move {
+            if let Some(mut observation) = active.observation(keeper, opened) {
                 if let Ok(tail) = observation.wait_for(|seen| seen.is_some()).await {
                     match tail.as_ref().unwrap() {
                         Ok(tail) => return Ok(*tail),
@@ -68,8 +69,7 @@ async fn writer(io: &Io, stream: &Stream, active: &Active) -> Result<Lsn> {
             }
             let view = check_keeper(io, stream, keeper, active.epoch).await?;
             writer_tail(view, active.epoch, io.transport.identity(), io.proposal)
-        },
-    ));
+        }));
     let mut samples = Samples::new(active.epoch);
     while let Some(reply) = calls.next().await {
         if let Some(sample) = samples.receive(reply) {

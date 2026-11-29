@@ -1,15 +1,95 @@
 //! In-memory transport and deterministic fault gates around the real keeper reducer.
+//!
+//! The fixture also emulates what the endgame keeper adds (P2): it serves the
+//! journal chain and each stream's chain, and, when enabled, answers with the
+//! keeper's share of its committed head whenever a request moved that head.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
-use journal_contract::{BoxFuture, Identity, StreamId};
+use journal_contract::{BoxFuture, Genesis, Identity, StreamId};
+use journal_history::{
+    Anchor, Certificate, CertifiedLink, Enrolled, JournalChain, JournalId, LinkKind, Member,
+    Signer, Statement, TreeHead, next_link, sign_round,
+};
 use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, watch};
 
 use crate::stream::{
     keeper::{Limits, memory::Memory},
-    wire::{KeeperId, Reply, Request, StreamView, Transport, TransportError},
+    wire::{KeeperId, LinkIndex, Refusal, Reply, Request, StreamView, Transport, TransportError},
 };
+
+/// History keys of keepers 1 to 5.
+static SIGNERS: LazyLock<Vec<Signer>> =
+    LazyLock::new(|| (0..5).map(|_| Signer::generate().0).collect());
+
+/// Zones of keepers 1 to 5: keeper 4 spares zone c and keeper 5 zone a.
+const ZONES: [&str; 5] = ["a", "b", "c", "c", "a"];
+
+pub(super) fn signer(keeper: KeeperId) -> &'static Signer {
+    &SIGNERS[slot(keeper)]
+}
+
+pub(super) fn member(keeper: KeeperId) -> Member {
+    Member {
+        keeper,
+        key: signer(keeper).public_key(),
+        attestation: None,
+    }
+}
+
+fn enrolled(keeper: KeeperId) -> Enrolled {
+    Enrolled {
+        member: member(keeper),
+        zone: ZONES[slot(keeper)].to_owned(),
+    }
+}
+
+/// The journal anchor: keepers 1, 2 and 3 form the first journal ensemble.
+pub(super) static ANCHOR: LazyLock<Anchor> = LazyLock::new(|| {
+    Anchor::new(JournalId(1), [1, 2, 3].map(|id| enrolled(KeeperId(id)))).unwrap()
+});
+
+/// Certify `link` as two members of the ensemble before it would.
+pub(super) fn certify(link: journal_history::Link, signers: [KeeperId; 2]) -> CertifiedLink {
+    let statement = link.commit();
+    CertifiedLink {
+        link,
+        shares: signers
+            .map(|keeper| sign_round(signer(keeper), keeper, &[statement.clone()]).remove(0))
+            .to_vec(),
+    }
+}
+
+/// The journal chain: enrollments of keepers 4 and 5, certified by keepers 1 and 2.
+pub(super) static JOURNAL: LazyLock<Vec<CertifiedLink>> = LazyLock::new(|| {
+    let mut chain = JournalChain::new(&ANCHOR);
+    [4, 5]
+        .map(|id| {
+            let kind = LinkKind::Enroll {
+                member: member(KeeperId(id)),
+                zone: ZONES[id as usize - 1].to_owned(),
+            };
+            let link = next_link(
+                &chain.chain().checkpoint(),
+                journal_contract::Epoch(0),
+                journal_contract::Lsn(0),
+                kind,
+            );
+            let certified = certify(link, [KeeperId(1), KeeperId(2)]);
+            chain.extend(&certified).unwrap();
+            certified
+        })
+        .to_vec()
+});
+
+/// The roster link at which every test keeper is enrolled.
+pub(super) const ROSTER: LinkIndex = LinkIndex(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
@@ -26,6 +106,7 @@ pub(super) enum Kind {
     Read,
     Delete,
     List,
+    Chain,
 }
 
 impl Kind {
@@ -44,13 +125,13 @@ impl Kind {
             Request::Read { .. } => Self::Read,
             Request::Delete { .. } => Self::Delete,
             Request::List { .. } => Self::List,
+            Request::Chain { .. } => Self::Chain,
             Request::StageOriginal { .. }
             | Request::AppendOriginal { .. }
             | Request::SyncOriginal { .. }
             | Request::ProveOriginal { .. }
             | Request::Authenticated { .. }
             | Request::Join { .. }
-            | Request::Chain { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }
@@ -71,6 +152,8 @@ pub(super) enum Fault {
     HoldReply(Arc<Gate>),
     /// Hold the request before the keeper applies it, then deliver it and its reply.
     HoldRequest(Arc<Gate>),
+    /// Refuse the request as stale with these links, without applying it.
+    Stale(Vec<CertifiedLink>),
 }
 
 pub(super) struct Gate {
@@ -106,6 +189,16 @@ struct State {
     down: Vec<bool>,
     faults: BTreeMap<(KeeperId, Kind), Fault>,
     calls: Vec<(KeeperId, Kind)>,
+    /// The genesis each keeper created each stream from.
+    geneses: BTreeMap<(KeeperId, StreamId), Genesis>,
+    /// Certified links each stream's chain serves after its genesis.
+    links: BTreeMap<StreamId, Vec<CertifiedLink>>,
+    /// Whether keepers answer with shares of their committed heads.
+    shares: bool,
+    /// The newest certified head piggybacked to each keeper for each stream.
+    certified: BTreeMap<(KeeperId, StreamId), TreeHead>,
+    /// How many requests carried a certified head.
+    piggybacks: usize,
 }
 
 pub(super) struct Client {
@@ -127,6 +220,11 @@ impl Network {
                 down: vec![false; keepers],
                 faults: BTreeMap::new(),
                 calls: Vec::new(),
+                geneses: BTreeMap::new(),
+                links: BTreeMap::new(),
+                shares: false,
+                certified: BTreeMap::new(),
+                piggybacks: 0,
             }),
             change: watch::channel(()).0,
             limits: Limits {
@@ -163,6 +261,27 @@ impl Network {
             .iter()
             .filter_map(|&(keeper, seen)| (kind == seen).then_some(keeper))
             .collect()
+    }
+
+    /// Keepers answer with the share of their committed head that the
+    /// endgame keeper's round signature gives.
+    pub(super) fn with_shares(self) -> Self {
+        self.state.lock().shares = true;
+        self
+    }
+
+    /// Serve these certified links after the stream's genesis.
+    pub(super) fn serve_links(&self, stream: StreamId, links: Vec<CertifiedLink>) {
+        self.state.lock().links.insert(stream, links);
+    }
+
+    /// The newest certified head piggybacked to `keeper` for `stream`.
+    pub(super) fn certified(&self, keeper: KeeperId, stream: StreamId) -> Option<TreeHead> {
+        self.state.lock().certified.get(&(keeper, stream)).copied()
+    }
+
+    pub(super) fn piggybacks(&self) -> usize {
+        self.state.lock().piggybacks
     }
 
     pub(super) fn view(&self, keeper: KeeperId, stream: StreamId) -> Option<StreamView> {
@@ -223,11 +342,18 @@ impl Transport for Client {
             };
             let (mut reply, fault) = {
                 let mut state = network.state.lock();
+                if slot(keeper) >= state.keepers.len() {
+                    return Err(TransportError::Unreachable);
+                }
                 state.calls.push((keeper, kind));
                 if state.down[slot(keeper)] {
                     return Err(TransportError::Unreachable);
                 }
                 let fault = state.faults.remove(&(keeper, kind));
+                if let Some(Fault::Stale(links)) = fault {
+                    return Ok(Reply::Refused(Refusal::Stale { links }));
+                }
+                record_piggyback(&mut state, keeper, &request);
                 if let Some(Fault::DelayRequest(gate)) = fault {
                     let network = Arc::clone(network);
                     let identity = self.identity.clone();
@@ -245,7 +371,11 @@ impl Transport for Client {
                     });
                     return Err(TransportError::TimedOut);
                 }
-                (apply(&mut state), fault)
+                let before = stream_of(&request)
+                    .and_then(|stream| state.keepers[slot(keeper)].view(stream))
+                    .map(|view| view.head);
+                let reply = apply(&mut state);
+                (emulate(&mut state, keeper, &request, reply, before), fault)
             };
             if let Request::Read {
                 from, wait_ms, max, ..
@@ -271,6 +401,7 @@ impl Transport for Client {
                 Some(Fault::LoseReply) => Err(TransportError::TimedOut),
                 Some(Fault::DelayRequest(_)) => unreachable!("delayed before delivery"),
                 Some(Fault::HoldRequest(_)) => unreachable!("held before delivery"),
+                Some(Fault::Stale(_)) => unreachable!("refused before delivery"),
                 Some(Fault::HoldReply(gate)) => {
                     gate.reached.add_permits(1);
                     gate.released.acquire().await.unwrap().forget();
@@ -284,4 +415,114 @@ impl Transport for Client {
 
 fn slot(keeper: KeeperId) -> usize {
     usize::try_from(keeper.0).unwrap() - 1
+}
+
+fn stream_of(request: &Request) -> Option<StreamId> {
+    match request {
+        Request::Seal { stream, .. }
+        | Request::Sync { stream, .. }
+        | Request::Append { stream, .. } => Some(*stream),
+        _ => None,
+    }
+}
+
+fn record_piggyback(state: &mut State, keeper: KeeperId, request: &Request) {
+    let (Request::Seal {
+        stream, certified, ..
+    }
+    | Request::Sync {
+        stream, certified, ..
+    }
+    | Request::Append {
+        stream, certified, ..
+    }) = request
+    else {
+        return;
+    };
+    if let Some(head) = certified.as_ref().and_then(|c| c.head.statement.head()) {
+        state.piggybacks += 1;
+        state.certified.insert((keeper, *stream), *head);
+    }
+}
+
+/// The head statement of a committed prefix. The fixture's root stands in for
+/// the leaf tree's: writers group statements without recomputing them.
+fn head_statement(stream: StreamId, size: u64) -> Statement {
+    let root = Sha256::new()
+        .chain_update(stream.0.to_be_bytes())
+        .chain_update(size.to_be_bytes())
+        .finalize()
+        .into();
+    Statement::Head(TreeHead {
+        stream,
+        size,
+        root,
+        link: LinkIndex(0),
+        digest: [0; 32],
+    })
+}
+
+/// Add what the endgame keeper serves: chains, and the share of a committed
+/// head that the request's round moved.
+fn emulate(
+    state: &mut State,
+    keeper: KeeperId,
+    request: &Request,
+    mut reply: Reply,
+    before: Option<journal_contract::Lsn>,
+) -> Reply {
+    match (request, &reply) {
+        (Request::Create { genesis }, Reply::Created) => {
+            state
+                .geneses
+                .insert((keeper, genesis.stream_id()), genesis.clone());
+        }
+        (Request::Chain { stream, from }, _) if *stream == ANCHOR.stream() => {
+            return Reply::Chain {
+                genesis: ANCHOR.genesis().clone(),
+                links: JOURNAL
+                    .iter()
+                    .filter(|link| link.link.index >= *from)
+                    .cloned()
+                    .collect(),
+            };
+        }
+        (Request::Chain { stream, from }, Reply::Refused(Refusal::Unauthorized)) => {
+            if let Some(genesis) = state.geneses.get(&(keeper, *stream)) {
+                return Reply::Chain {
+                    genesis: genesis.clone(),
+                    links: state
+                        .links
+                        .get(stream)
+                        .into_iter()
+                        .flatten()
+                        .filter(|link| link.link.index >= *from)
+                        .cloned()
+                        .collect(),
+                };
+            }
+        }
+        _ => {}
+    }
+    let Some(stream) = stream_of(request) else {
+        return reply;
+    };
+    let after = state.keepers[slot(keeper)]
+        .view(stream)
+        .map(|view| view.head);
+    if !state.shares || after.is_none() || after == before {
+        return reply;
+    }
+    if let Reply::Sealed { shares, .. }
+    | Reply::Synced { shares, .. }
+    | Reply::Appended { shares, .. } = &mut reply
+    {
+        let statement = head_statement(stream, after.unwrap().0);
+        let share = sign_round(signer(keeper), keeper, &[statement.clone()]).remove(0);
+        shares.push(Certificate {
+            statement,
+            shares: vec![share],
+        });
+    }
+    reply
 }

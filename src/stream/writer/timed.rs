@@ -58,7 +58,7 @@ impl Writer {
             .timed_authority
             .as_ref()
             .ok_or(JournalError::Unavailable)?;
-        let stream = self.stream(original.stream);
+        let stream = self.stream(original.stream).await?;
         let _mutation = stream.mutation.lock().await;
         let active = self.active(&stream, original.epoch)?;
 
@@ -112,7 +112,7 @@ impl Writer {
         if !original.valid() {
             return Err(JournalError::Unavailable);
         }
-        let stream = self.stream(original.stream);
+        let stream = self.stream(original.stream).await?;
         let [first, second] = quorum(stream.ensemble.map(|keeper| async move {
             match self
                 .io
