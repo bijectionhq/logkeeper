@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub(crate) use archive::{ArchiveReader, ArchiveWriter};
 pub use keys::{KeeperKeys, Signer, TrustedKeeper};
 pub use merkle::{Frontier, MerkleLeaf};
 
