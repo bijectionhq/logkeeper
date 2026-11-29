@@ -196,7 +196,7 @@ async fn authenticated_consensus_survives_trim_replacement_rotation_and_shutdown
         .join("0000000000000005.archive");
     let archive = Archive::read_from(&mut File::open(path).unwrap()).unwrap();
     archive.verify(root).unwrap();
-    assert_eq!(archive.tree.leaf(Lsn(2)), Some(leaf));
+    assert_eq!(archive.tree.leaf(Lsn(2)).unwrap().as_ref(), Some(leaf));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -274,6 +274,75 @@ async fn authenticated_refused_stage_does_not_reserve_the_position() {
         committed
     );
     cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_proofs_survive_restarts_from_snapshot_pages() {
+    let principal = "urn:logkeeper:client:authenticated-pages";
+    let mut cluster = LocalCluster::start_authenticated(&[principal])
+        .await
+        .unwrap();
+    cluster
+        .finalize_version(principal, CLUSTER_VERSION_AUTHENTICATED)
+        .await
+        .unwrap();
+    let config = cluster.journal_config(1 << 20, 1024);
+    let journal = cluster.journal(principal, &config).unwrap();
+    let root = cluster.catalog_root().unwrap();
+    let stream = StreamId(75);
+    journal.create_authenticated(stream).await.unwrap();
+    let writer = journal
+        .seal_session(stream, Epoch(0), WriterSessionId(1))
+        .await
+        .unwrap();
+    // Enough entries for snapshots, enough leaves for full pages.
+    let mut next = 1;
+    for _ in 0..140 {
+        let batch = (next..next + 5).map(|at| Bytes::from(format!("record {at}"))).collect();
+        journal
+            .append_session_batch(writer.fence, Lsn(next), batch)
+            .await
+            .unwrap();
+        next += 5;
+    }
+    let (earlier, _) = journal.authenticated_head(stream, Some(300)).await.unwrap();
+
+    for keeper in cluster.voters().into_sorted().to_vec() {
+        cluster.stop(keeper).await.unwrap();
+        cluster.restart(keeper).await.unwrap();
+    }
+
+    for at in [3, 256, 257, 600, 700] {
+        let leaf = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(proof) = journal.inclusion(stream, Lsn(at), None).await {
+                    break proof.verify(root).unwrap().clone();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            leaf.payload_sha256,
+            <[u8; 32]>::from(Sha256::digest(format!("record {at}")))
+        );
+    }
+    let (later, _) = journal.authenticated_head(stream, None).await.unwrap();
+    assert_eq!(later.head.size, 700);
+    journal
+        .consistency(earlier, later)
+        .await
+        .unwrap()
+        .verify(root)
+        .unwrap();
+    journal.client().delete(stream).await.unwrap();
+    let archived = journal.inclusion(stream, Lsn(3), None).await.unwrap();
+    cluster.shutdown().await.unwrap();
+    assert_eq!(
+        archived.verify(root).unwrap().payload_sha256,
+        <[u8; 32]>::from(Sha256::digest("record 3"))
+    );
 }
 
 fn now_micros() -> i64 {

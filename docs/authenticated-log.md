@@ -12,7 +12,11 @@ A timed leaf also binds its exclusive cutoff and receiver certificate digest.
 An exact retry leaves the original leaf and durability bound intact.
 Leaves are added on successful apply in position order, one leaf per position starting at one.
 The committed state preserves each leaf's metadata so replay and failover derive the same tree.
-Leaves are kept in shared pages of 256, each with its subtree root, and a snapshot persists the same pages, so cloning a tree copies page pointers and a proof hashes at most one page's leaves.
+Leaves are kept in pages of 256, each with its subtree root, and a snapshot persists the same pages.
+Once a snapshot holds a full page, the replica keeps only its root and the snapshot object, and reads the leaves back when a proof or archive needs them.
+A replica's leaves in memory are therefore the pages applied since its last snapshot.
+The current root needs no stored page, and a proof reads at most two.
+A stored page that cannot be read makes the read answer unavailable rather than not found, and one that fails its checksum quarantines the replica.
 
 Leaves use SHA-256 with distinct domains for leaf and inner node hashing.
 The head identifies the catalog, stream, leaf count, tree root, stream authority revision and head timestamp.

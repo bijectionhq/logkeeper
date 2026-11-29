@@ -114,8 +114,10 @@ impl Engine {
         }
         let applied = group
             .state
-            .with_authenticated_tree(|tree| tree.root_at(head.size).ok());
-        if !head.valid() || applied.flatten() != Some(head.root) || !authentication.timely(head) {
+            .read_authenticated(move |tree| tree.root_at(head.size))
+            .await
+            .and_then(Result::ok);
+        if !head.valid() || applied != Some(head.root) || !authentication.timely(head) {
             return Ok(failure(JournalError::Unavailable));
         }
         let request = Request::AuthenticationPeer(AuthenticationPeerRequest::HeadAuthority {
@@ -296,31 +298,30 @@ impl Engine {
             Inclusion(Leaf, Vec<Hash>, u64, Hash),
             Reply(Reply),
         }
-        let read = group.state.with_authenticated_tree(|tree| match request {
-            AuthenticationRequest::Head { size } => {
-                let size = size.unwrap_or_else(|| tree.size());
-                match tree.root_at(size) {
-                    Ok(root) => Read::Head(size, root),
-                    Err(_) => Read::Reply(failure(JournalError::NotFound)),
+        let read = group
+            .state
+            .read_authenticated(move |tree| match request {
+                AuthenticationRequest::Head { size } => {
+                    let size = size.unwrap_or_else(|| tree.size());
+                    Ok(Read::Head(size, tree.root_at(size)?))
                 }
-            }
-            AuthenticationRequest::Inclusion { at, size } => {
-                let size = size.unwrap_or_else(|| tree.size());
-                match (tree.leaf(at), tree.inclusion(at, size), tree.root_at(size)) {
-                    (Some(leaf), Ok(path), Ok(root)) => Read::Inclusion(*leaf, path, size, root),
-                    _ => Read::Reply(failure(JournalError::NotFound)),
+                AuthenticationRequest::Inclusion { at, size } => {
+                    let size = size.unwrap_or_else(|| tree.size());
+                    let leaf = tree.leaf(at)?.ok_or(ProofError::Position)?;
+                    Ok(Read::Inclusion(leaf, tree.inclusion(at, size)?, size, tree.root_at(size)?))
                 }
-            }
-            request => Read::Reply(Self::tree_read(tree, request)),
-        });
+                request => Self::tree_read(tree, request).map(Read::Reply),
+            })
+            .await;
         match read {
             None => failure(JournalError::Unavailable),
-            Some(Read::Reply(reply)) => reply,
-            Some(Read::Head(size, root)) => match self.certify_head(group, size, root).await {
+            Some(Err(error)) => read_failure(error),
+            Some(Ok(Read::Reply(reply))) => reply,
+            Some(Ok(Read::Head(size, root))) => match self.certify_head(group, size, root).await {
                 Ok(head) => authentication_reply(&head),
                 Err(reply) => reply,
             },
-            Some(Read::Inclusion(leaf, path, size, root)) => {
+            Some(Ok(Read::Inclusion(leaf, path, size, root))) => {
                 match self.certify_head(group, size, root).await {
                     Ok(signed_head) => authentication_reply(&Included {
                         leaf,
@@ -333,29 +334,26 @@ impl Engine {
         }
     }
 
-    pub(super) fn tree_read(tree: &Tree, request: AuthenticationRequest) -> Reply {
-        match request {
+    pub(super) fn tree_read(tree: &Tree, request: AuthenticationRequest) -> Result<Reply, ReadError> {
+        Ok(match request {
             AuthenticationRequest::Consistency { earlier, later } => {
-                match tree.consistency(earlier, later) {
-                    Ok(path) => authentication_reply(&path),
-                    Err(_) => failure(JournalError::NotFound),
-                }
+                authentication_reply(&tree.consistency(earlier, later)?)
             }
             AuthenticationRequest::ArchivePage { from, through } => {
-                let Ok(start) = usize::try_from(from.0.saturating_sub(1)) else {
-                    return failure(JournalError::NotFound);
-                };
-                let Ok(through) = usize::try_from(through) else {
-                    return failure(JournalError::NotFound);
+                let (Ok(start), Ok(through)) =
+                    (usize::try_from(from.0.saturating_sub(1)), usize::try_from(through))
+                else {
+                    return Err(ProofError::Position.into());
                 };
                 if from.0 == 0 || start > through || through as u64 > tree.size() {
-                    return failure(JournalError::NotFound);
+                    return Err(ProofError::Position.into());
                 }
-                let leaves = tree.leaf_range(start as u64, through.min(start.saturating_add(ARCHIVE_PAGE)) as u64);
-                authentication_reply(&leaves)
+                authentication_reply(
+                    &tree.leaf_range(start as u64, through.min(start.saturating_add(ARCHIVE_PAGE)) as u64)?,
+                )
             }
             _ => failure(JournalError::Unsupported),
-        }
+        })
     }
 
     /// Reads the catalog history's new transitions into this keeper's copy.
@@ -453,5 +451,12 @@ impl Engine {
             }
             from = transitions.len();
         }
+    }
+}
+
+pub(super) fn read_failure(error: ReadError) -> Reply {
+    match error {
+        ReadError::Proof(_) => failure(JournalError::NotFound),
+        ReadError::Page(_) => failure(JournalError::Unavailable),
     }
 }

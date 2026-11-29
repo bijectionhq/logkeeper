@@ -41,7 +41,7 @@ impl Archive {
         }
         for leaf in self.tree.leaves() {
             options()
-                .serialize_into(&mut *file, leaf)
+                .serialize_into(&mut *file, &leaf?)
                 .map_err(io::Error::other)?;
         }
         Ok(())

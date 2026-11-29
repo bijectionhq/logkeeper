@@ -145,7 +145,7 @@ fn authenticated_tree_proves_every_prefix() {
     tree.extend((1..=17).map(leaf)).unwrap();
     for size in 0..=tree.size() {
         let root = tree.root_at(size).unwrap();
-        assert_eq!(root, reference_root(&tree.leaf_range(0, size)));
+        assert_eq!(root, reference_root(&tree.leaf_range(0, size).unwrap()));
         for at in 1..=size {
             let path = tree.inclusion(Lsn(at), size).unwrap();
             tree::verify_inclusion(Lsn(at), leaf(at).hash(), size, root, &path).unwrap();
@@ -208,7 +208,8 @@ fn authenticated_archive_produces_offline_proofs() {
     assert_eq!(proof.verify(root), Err(ProofError::Path));
 
     let mut cut = archive.clone();
-    cut.tree = cut.tree.prefix(2).unwrap();
+    cut.tree = Tree::default();
+    cut.tree.extend(archive.tree.leaf_range(0, 2).unwrap()).unwrap();
     assert_eq!(cut.verify(root), Err(ProofError::Head));
 }
 
@@ -345,7 +346,7 @@ fn authenticated_tree_proves_across_pages() {
     assert_eq!(decoded, tree);
     for size in [1, PAGE as u64 - 1, PAGE as u64, PAGE as u64 + 1, 2 * PAGE as u64, count - 1, count] {
         let root = tree.root_at(size).unwrap();
-        assert_eq!(root, reference_root(&tree.leaf_range(0, size)));
+        assert_eq!(root, reference_root(&tree.leaf_range(0, size).unwrap()));
         for at in [1, size / 2, size].into_iter().filter(|at| *at > 0) {
             let path = tree.inclusion(Lsn(at), size).unwrap();
             tree::verify_inclusion(Lsn(at), leaf(at).hash(), size, root, &path).unwrap();
@@ -355,6 +356,64 @@ fn authenticated_tree_proves_across_pages() {
             tree::verify_consistency(prior, size, tree.root_at(prior).unwrap(), root, &path).unwrap();
         }
     }
-    assert_eq!(tree.pages().count(), 4);
-    assert_eq!(tree.leaf(Lsn(count)), Some(&leaf(count)));
+    assert_eq!(tree.full_pages(), 3);
+    assert_eq!(tree.leaf(Lsn(count)).unwrap(), Some(leaf(count)));
+}
+
+#[derive(Debug)]
+struct CountedPage {
+    leaves: Option<std::sync::Arc<[Leaf]>>,
+    loads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tree::StoredPage for CountedPage {
+    fn load(&self) -> std::io::Result<std::sync::Arc<[Leaf]>> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.leaves
+            .clone()
+            .ok_or_else(|| std::io::Error::other("page is gone"))
+    }
+}
+
+#[test]
+fn authenticated_tree_reads_stored_pages_on_demand() {
+    let count = 3 * PAGE as u64 + 17;
+    let mut resident = Tree::default();
+    resident.extend((1..=count).map(leaf)).unwrap();
+    let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut stored = resident.clone();
+    for index in 0..stored.full_pages() {
+        let page = CountedPage {
+            leaves: Some(resident.page(index).unwrap()),
+            loads: loads.clone(),
+        };
+        let root = resident.page_root(index).unwrap();
+        assert!(!stored.store(index, [0; 32], std::sync::Arc::new(CountedPage { leaves: None, loads: loads.clone() })));
+        assert!(stored.store(index, root, std::sync::Arc::new(page)));
+    }
+    assert_eq!(stored, resident);
+    assert_eq!(stored.root(), resident.root());
+    assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    let size = 2 * PAGE as u64 + 5;
+    let at = Lsn(PAGE as u64 + 9);
+    assert_eq!(stored.inclusion(at, size).unwrap(), resident.inclusion(at, size).unwrap());
+    assert_eq!(loads.swap(0, std::sync::atomic::Ordering::Relaxed), 2);
+    let earlier = PAGE as u64 + 3;
+    assert_eq!(stored.consistency(earlier, count).unwrap(), resident.consistency(earlier, count).unwrap());
+    assert_eq!(loads.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(stored.leaf(at).unwrap(), Some(leaf(at.0)));
+    let leaves: Vec<_> = stored.leaves().collect::<std::io::Result<_>>().unwrap();
+    assert_eq!(leaves, resident.leaf_range(0, count).unwrap());
+    let decoded: Tree = crate::stream::consensus::decode(&crate::stream::consensus::encode(&stored).unwrap()).unwrap();
+    assert_eq!(decoded, resident);
+
+    let mut lost = resident.clone();
+    let root = resident.page_root(1).unwrap();
+    assert!(lost.store(1, root, std::sync::Arc::new(CountedPage { leaves: None, loads: loads.clone() })));
+    assert_eq!(lost.root(), resident.root());
+    assert!(matches!(lost.inclusion(at, size), Err(tree::ReadError::Page(_))));
+    assert!(matches!(lost.inclusion(Lsn(count + 1), count), Err(tree::ReadError::Proof(ProofError::Position))));
+    assert!(lost.leaves().any(|leaf| leaf.is_err()));
+    assert!(crate::stream::consensus::encode(&lost).is_err());
 }

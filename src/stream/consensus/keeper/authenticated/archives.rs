@@ -105,15 +105,15 @@ impl Engine {
                     archive.tree.leaf(at),
                     archive.tree.inclusion(at, archive.tree.size()),
                 ) {
-                    (Some(leaf), Ok(path)) => authentication_reply(&Included {
-                        leaf: leaf.clone(),
+                    (Ok(Some(leaf)), Ok(path)) => authentication_reply(&Included {
+                        leaf,
                         path,
                         signed_head: archive.signed_head,
                     }),
                     _ => failure(JournalError::NotFound),
                 }
             }
-            request => Self::tree_read(&archive.tree, request),
+            request => Self::tree_read(&archive.tree, request).unwrap_or_else(certification::read_failure),
         })
     }
 

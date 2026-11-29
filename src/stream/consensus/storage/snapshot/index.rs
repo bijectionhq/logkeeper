@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Genesis, Image, Payload, Selected, SnapshotMeta, invalid, sha256};
 use crate::stream::consensus::{
-    authenticated::{Leaf, Tree},
+    authenticated::{Leaf, StoredPage, Tree},
     decode, encode,
     state::{EpochRuns, MAX_RETAINED_WITH_HEADROOM, Offload, RecordKind, Recorded, Recoveries},
     storage::objects::{Key, Location, Object, Objects, Reference},
@@ -146,8 +146,9 @@ fn write_authentication(
     dependencies: &mut Dependencies,
 ) -> io::Result<Option<AuthenticatedPageRef>> {
     let mut tail = None;
-    for (index, leaves) in tree.pages().enumerate() {
-        let through = (index * AUTHENTICATED_PAGE + leaves.len()) as u64;
+    let pages = tree.size().div_ceil(AUTHENTICATED_PAGE as u64) as usize;
+    for index in 0..pages {
+        let through = ((index + 1) as u64 * AUTHENTICATED_PAGE as u64).min(tree.size());
         let (reference, page) = if let Some((reference, page)) = previous
             .authenticated
             .get(index)
@@ -157,7 +158,7 @@ fn write_authentication(
         } else {
             let body = encode(&AuthenticatedPage {
                 previous: tail,
-                leaves: leaves.to_vec(),
+                leaves: tree.page(index)?.to_vec(),
             })?;
             if body.len() as u64 > MAX_AUTHENTICATED_PAGE_BYTES {
                 return Err(invalid("authenticated page exceeds its bound"));
@@ -218,25 +219,91 @@ pub(in crate::stream::consensus::storage) fn scrub_authenticated_page(
     Ok(decode_authentication_page(bytes, scope, reference)?.previous)
 }
 
+/// A full authenticated page that a snapshot holds, read back on demand.
+/// Holding it pins the object.
+struct SnapshotPage {
+    scope: StreamId,
+    reference: AuthenticatedPageRef,
+    object: Arc<Object>,
+}
+
+impl std::fmt::Debug for SnapshotPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotPage")
+            .field("through", &self.reference.through)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoredPage for SnapshotPage {
+    fn load(&self) -> io::Result<Arc<[Leaf]>> {
+        Ok(decode_authentication_page(&self.object.read()?, self.scope, self.reference)?
+            .leaves
+            .into())
+    }
+}
+
+/// Lets each full page of `tree` that a snapshot with `dependencies` holds
+/// drop its leaves. A page whose root differs from the tree the snapshot
+/// was built from is left in memory.
+pub(super) fn store_authentication(
+    tree: &mut Tree,
+    built: &Tree,
+    scope: StreamId,
+    dependencies: &Dependencies,
+) {
+    for (index, (reference, object)) in dependencies
+        .authenticated
+        .iter()
+        .enumerate()
+        .take(built.full_pages())
+    {
+        if let Some(root) = built.page_root(index) {
+            tree.store(
+                index,
+                root,
+                Arc::new(SnapshotPage {
+                    scope,
+                    reference: *reference,
+                    object: object.clone(),
+                }),
+            );
+        }
+    }
+}
+
 fn read_authentication(
     objects: &Objects,
     scope: StreamId,
     mut tail: Option<AuthenticatedPageRef>,
     dependencies: &mut Dependencies,
 ) -> io::Result<Tree> {
-    let mut pages = Vec::new();
     while let Some(reference) = tail {
         validate_authentication_reference(reference, scope)?;
         let object = objects.pin(reference.key)?;
-        let page = decode_authentication_page(&object.read()?, scope, reference)?;
-        tail = page.previous;
-        pages.push(page.leaves);
+        tail = decode_authentication_page(&object.read()?, scope, reference)?.previous;
         dependencies.authenticated.push((reference, object));
     }
     dependencies.authenticated.reverse();
+    // The walk above holds no leaves; this one appends a page at a time and
+    // lets each full one go once its root is in the tree.
     let mut tree = Tree::default();
-    tree.extend(pages.into_iter().rev().flatten())
-        .map_err(|_| invalid("invalid authenticated snapshot tree"))?;
+    for (index, (reference, object)) in dependencies.authenticated.iter().enumerate() {
+        let page = decode_authentication_page(&object.read()?, scope, *reference)?;
+        tree.extend(page.leaves)
+            .map_err(|_| invalid("invalid authenticated snapshot tree"))?;
+        if let Some(root) = tree.page_root(index) {
+            tree.store(
+                index,
+                root,
+                Arc::new(SnapshotPage {
+                    scope,
+                    reference: *reference,
+                    object: object.clone(),
+                }),
+            );
+        }
+    }
     Ok(tree)
 }
 
@@ -766,11 +833,51 @@ mod tests {
             retained.authenticated.len(),
             dependencies.authenticated.len()
         );
+        let resident = image.authenticated.as_ref().unwrap();
+        let reopened = recovered.authenticated.as_ref().unwrap();
+        assert_eq!(reopened.stored_pages(), 2);
+        assert_eq!(
+            reopened.inclusion(Lsn(300), 650).unwrap(),
+            resident.inclusion(Lsn(300), 650).unwrap()
+        );
 
-        let mut wire = tempfile::tempfile().unwrap();
-        super::super::write_image(&mut wire, &genesis, &meta, &image, true, true, |_| {}).unwrap();
-        let (_, received) = super::super::read_image(wire, &genesis, [0; 32], 0).unwrap();
-        assert_eq!(received.authenticated, image.authenticated);
+        let mut live = resident.clone();
+        let mut built = resident.clone();
+        store_authentication(&mut built, resident, genesis.stream, &dependencies);
+        assert_eq!(built.stored_pages(), 2);
+        let first = live.leaf(Lsn(1)).unwrap().unwrap();
+        live.extend((701..=800).map(|position| Leaf {
+            at: Lsn(position),
+            ..first
+        }))
+        .unwrap();
+        store_authentication(&mut live, &built, genesis.stream, &dependencies);
+        assert_eq!(live.stored_pages(), 2);
+        assert_eq!(live.leaf(Lsn(256)).unwrap(), resident.leaf(Lsn(256)).unwrap());
+
+        let mut index = tempfile::tempfile().unwrap();
+        build(
+            &mut index,
+            &objects,
+            &genesis,
+            &meta,
+            &recovered,
+            &retained,
+            true,
+            true,
+        )
+        .unwrap();
+        std::io::Seek::rewind(&mut index).unwrap();
+        let (_, rebuilt, _) = open(index, dir.path(), selected, &genesis, &objects).unwrap();
+        assert_eq!(rebuilt.authenticated, image.authenticated);
+
+        for source in [&image, &recovered] {
+            let mut wire = tempfile::tempfile().unwrap();
+            super::super::write_image(&mut wire, &genesis, &meta, source, true, true, |_| {})
+                .unwrap();
+            let (_, received) = super::super::read_image(wire, &genesis, [0; 32], 0).unwrap();
+            assert_eq!(received.authenticated, image.authenticated);
+        }
     }
 
     #[test]

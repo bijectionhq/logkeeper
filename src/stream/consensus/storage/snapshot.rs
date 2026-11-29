@@ -36,7 +36,7 @@ use crate::stream::{
     consensus::{
         Configuration, Entry, Genesis, LogId, MAX_MESSAGE, Membership, RaftTypes, SnapshotMeta,
         Stage,
-        authenticated::{Leaf, Timing, Tree},
+        authenticated::{Leaf, ReadError, Timing, Tree},
         decisions::WrittenStep,
         invalid, options, ownership,
         placement::Placement,
@@ -103,8 +103,8 @@ impl Image {
             Some(tree)
                 if genesis.authenticated
                     && tree
-                        .leaf(Lsn(1))
-                        .is_none_or(|leaf| leaf.stream == genesis.stream)
+                        .stream()
+                        .is_none_or(|stream| stream == genesis.stream)
                     && self.state.head().is_ok_and(|head| head.0 == tree.size()) =>
             {
                 Ok(())
@@ -120,8 +120,8 @@ impl Image {
                 if genesis.authenticated
                     && self.state.is_deleted()
                     && tree
-                        .leaf(Lsn(1))
-                        .is_none_or(|leaf| leaf.stream == genesis.stream) =>
+                        .stream()
+                        .is_none_or(|stream| stream == genesis.stream) =>
             {
                 Ok(())
             }
@@ -938,6 +938,21 @@ impl StateMachine {
 
     pub(in crate::stream::consensus) fn authenticated_tree(&self) -> Option<Tree> {
         self.with_authenticated_tree(Clone::clone)
+    }
+
+    /// Reads the authenticated tree on a blocking thread, outside the
+    /// applied lock. A stored page that fails its checksum quarantines the
+    /// replica, as a corrupt retained record does.
+    pub(in crate::stream::consensus) async fn read_authenticated<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Tree) -> Result<R, ReadError> + Send + 'static,
+    ) -> Option<Result<R, ReadError>> {
+        let tree = self.authenticated_tree()?;
+        let result = tokio::task::spawn_blocking(move || read(&tree)).await.ok()?;
+        if let Err(ReadError::Page(error)) = &result {
+            self.inner.fail(error);
+        }
+        Some(result)
     }
 
     pub fn head(&self) -> journal_contract::Result<Lsn> {
@@ -1983,6 +1998,11 @@ impl RaftSnapshotBuilder<RaftTypes> for Builder {
                 with_epochs,
                 with_recoveries,
             )?;
+            let mut image = image;
+            if let Some(tree) = &mut image.authenticated {
+                let built = tree.clone();
+                index::store_authentication(tree, &built, source.genesis.stream, &dependencies);
+            }
             let selected = prepare_selection(file, &meta)?;
             Ok((
                 ActiveSnapshot {
@@ -2007,6 +2027,12 @@ impl RaftSnapshotBuilder<RaftTypes> for Builder {
                 inner.genesis.stream,
                 super::super::trace::cut(active.meta.last_log_id),
             );
+        }
+        if let (Some(tree), Some(built)) = (
+            &mut inner.applied.write().authenticated,
+            &active.image.authenticated,
+        ) {
+            index::store_authentication(tree, built, inner.genesis.stream, &active.dependencies);
         }
         inner.installed(active);
         if let Some(moved) = moved {

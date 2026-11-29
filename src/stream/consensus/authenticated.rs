@@ -13,7 +13,7 @@ pub use authority::{
     CatalogAuthority, CatalogHistory, CatalogRoot, QuorumSignature, SignedAuthority,
     SignedStreamAuthority, StreamAuthority, VoterKeys,
 };
-pub use tree::{PAGE, Tree};
+pub use tree::{PAGE, ReadError, StoredPage, Tree};
 
 pub type Hash = [u8; 32];
 
@@ -211,10 +211,10 @@ impl Archive {
         Ok(())
     }
 
-    pub fn inclusion(&self, at: Lsn) -> Result<Inclusion, ProofError> {
-        let leaf = self.tree.leaf(at).ok_or(ProofError::Position)?;
+    pub fn inclusion(&self, at: Lsn) -> Result<Inclusion, ReadError> {
+        let leaf = self.tree.leaf(at)?.ok_or(ProofError::Position)?;
         Ok(Inclusion {
-            leaf: *leaf,
+            leaf,
             path: self.tree.inclusion(at, self.signed_head.head.size)?,
             signed_head: self.signed_head.clone(),
             certification: self.certification.clone(),
