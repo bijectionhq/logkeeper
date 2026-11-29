@@ -49,10 +49,6 @@ python3 verification/link/run.py
 
 The area READMEs describe the checked production functions and Lean mappings.
 
-- [Consensus admission and keeper decisions](consensus_admission/README.md)
-- [Consensus offload restore planning](consensus_offload/README.md)
-- [Consensus storage rules](consensus_storage/README.md)
-- [Consensus wire version gate](consensus_wire/README.md)
 - [Stream chain](stream_chain/README.md)
 - [Stream keeper](stream_keeper/README.md)
 - [Stream proposer](stream_proposer/area.json)

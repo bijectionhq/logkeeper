@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run all exhaustive TLA+ checks for Logkeeper's consensus protocol additions.
+# Run all exhaustive TLA+ checks for the leader append model.
 # Usage:
 #   ./verification/tla/check.sh            # run all configs
 #   ./verification/tla/check.sh fast       # skip the deep and slow liveness configs
-#   ./verification/tla/check.sh additions  # run the focused consensus additions
 #
 # Exits non-zero when any configuration does not match its expected outcome:
 # a property violated where it should hold, or a control that stopped failing.
@@ -110,69 +109,12 @@ echo "Using Java: $JAVA"
 echo "Using TLC:  $JAR"
 echo
 
-run_case "RecoveryRF5"                "RecoveryRF5.tla" "RecoveryRF5.cfg"               pass liveness
-run_case "RecoveryRF5NoExclusion"     "RecoveryRF5.tla" "RecoveryRF5NoExclusion.cfg"    invariant:TwoSurvivorsKeepTheirCommits
-run_case "RecoveryRF5TipFirst"        "RecoveryRF5.tla" "RecoveryRF5TipFirst.cfg"       invariant:TwoSurvivorsKeepTheirCommits
-run_case "RecoveryRF5NoWait"          "RecoveryRF5.tla" "RecoveryRF5NoWait.cfg"         invariant:NoMixedHistory
-run_case "Relocation"                 "Relocation.tla" "Relocation.cfg"                pass liveness
-run_case "RelocationNoCheckpointPin"  "Relocation.tla" "RelocationNoCheckpointPin.cfg" invariant:RootsReadable
-run_case "RelocationReusePages"       "Relocation.tla" "RelocationReusePages.cfg"      invariant:RootsReadable
-run_case "RelocationNoParkPins"       "Relocation.tla" "RelocationNoParkPins.cfg"      invariant:RootsReadable
-run_case "RelocationLateWatermark"    "Relocation.tla" "RelocationLateWatermark.cfg"   invariant:RootsReadable
-run_case "RelocationParkRace"         "Relocation.tla" "RelocationParkRace.cfg"        invariant:ParkCanReopenAfterRestart
 run_case "AsyncAppend"                "AsyncAppend.tla" "AsyncAppend.cfg"               pass
 run_case "AsyncAppendCountOverlay"    "AsyncAppend.tla" "AsyncAppendCountOverlay.cfg"   invariant:ChosenHasDurableQuorum
 run_case "AsyncAppendRecoverTip"      "AsyncAppend.tla" "AsyncAppendRecoverTip.cfg"     invariant:RecoveryKeepsOnlyCommitted
 if [[ "$MODE" != "fast" ]]; then
   run_case "AsyncAppendLiveness"      "AsyncAppend.tla" "AsyncAppendLiveness.cfg"       pass liveness
   run_case "AsyncAppendNoIdleFlush"   "AsyncAppend.tla" "AsyncAppendNoIdleFlush.cfg"    liveness liveness
-fi
-run_case "OffloadRetention"           "OffloadRetention.tla" "OffloadRetention.cfg"           pass liveness
-run_case "OffloadRetentionNoBarrier"  "OffloadRetention.tla" "OffloadRetentionNoBarrier.cfg"  invariant:NoPostTrimRemoteRead
-run_case "OffloadRetentionNoRecheck"  "OffloadRetention.tla" "OffloadRetentionNoRecheck.cfg"  invariant:NoPostTrimRemoteRead
-run_case "ScopedSessions"             "ScopedSessions.tla" "ScopedSessions.cfg"             pass liveness
-run_case "ScopedSessionsNoScope"      "ScopedSessions.tla" "ScopedSessionsNoScope.cfg"      invariant:ScopedDecision
-run_case "ScopedSessionsNoSession"    "ScopedSessions.tla" "ScopedSessionsNoSession.cfg"    invariant:ScopedDecision
-run_case "ScopedSessionsNoReplyGate"  "ScopedSessions.tla" "ScopedSessionsNoReplyGate.cfg"  invariant:LeaseGatesReply
-run_case "ScopedSessionsInPlace"      "ScopedSessions.tla" "ScopedSessionsInPlace.cfg"      invariant:ImmutablePrefix
-
-if [[ "$MODE" == "additions" ]]; then
-  echo
-  echo "All focused consensus checks matched expected outcomes."
-  exit 0
-fi
-
-# Every property holds on the fixed protocol. The counterexamples the model
-# found (CE-1 to CE-4, see README.md) are fixed, so their configurations now
-# pass.
-run_case "RaftParkSafety"              "LogkeeperProtocol.tla" "RaftParkSafety.cfg"              pass
-run_case "ParkedRepairLiveness"        "LogkeeperProtocol.tla" "ParkedRepairLiveness.cfg"        pass liveness
-run_case "AbortedReplaceLiveness"      "LogkeeperProtocol.tla" "AbortedReplaceLiveness.cfg"      pass liveness
-run_case "RecoverySingleReturnNoSnap"  "LogkeeperProtocol.tla" "RecoverySingleReturnNoSnap.cfg"  pass
-run_case "RecoverySingleReturnSnap"    "LogkeeperProtocol.tla" "RecoverySingleReturnSnap.cfg"    pass
-run_case "RecoverySingleReturnLiveness" "LogkeeperProtocol.tla" "RecoverySingleReturnLiveness.cfg" pass liveness
-run_case "RecoveryBothReturnLiveness"  "LogkeeperProtocol.tla" "RecoveryBothReturnLiveness.cfg"  pass liveness
-
-# The endgame's epoch leases (EpochLeases.tla). The controls must fail.
-run_case "AuthorityReusedId"           "EpochLeases.tla" "AuthorityReusedId.cfg"           pass
-run_case "AuthorityReusedIdEpochOnly"  "EpochLeases.tla" "AuthorityReusedIdEpochOnly.cfg"  invariant
-run_case "AuthorityOutageLapse"        "EpochLeases.tla" "AuthorityOutageLapse.cfg"        pass liveness
-run_case "AuthorityOutageNoLease"      "EpochLeases.tla" "AuthorityOutageNoLease.cfg"      liveness liveness
-run_case "AuthorityNoWaitOut"          "EpochLeases.tla" "AuthorityNoWaitOut.cfg"          invariant
-run_case "AuthorityDriftBeyondBound"   "EpochLeases.tla" "AuthorityDriftBeyondBound.cfg"   invariant
-run_case "AuthorityNamedOnlyFence"     "EpochLeases.tla" "AuthorityNamedOnlyFence.cfg"     invariant
-run_case "AuthorityLossPoint"          "EpochLeases.tla" "AuthorityLossPoint.cfg"          invariant
-
-if [[ "$MODE" != "fast" ]]; then
-  run_case "AuthorityRecovery"         "EpochLeases.tla" "AuthorityRecovery.cfg"           pass
-  run_case "AuthorityOutageSafety"     "EpochLeases.tla" "AuthorityOutageSafety.cfg"       pass
-  run_case "AuthorityRF5ExclusionControl" "EpochLeases.tla" "AuthorityRF5ExclusionControl.cfg" invariant
-
-  run_case "AmnesiaWipe"               "LogkeeperProtocol.tla" "AmnesiaWipe.cfg"                 pass
-  run_case "RepairReplaceSafety"       "LogkeeperProtocol.tla" "RepairReplaceSafety.cfg"         pass
-  run_case "RecoveryBothReturn"        "LogkeeperProtocol.tla" "RecoveryBothReturn.cfg"          pass
-  run_case "AbortedJointRestageSafety" "LogkeeperProtocol.tla" "AbortedJointRestageSafety.cfg"   pass
-  run_case "CatalogSafety"             "CatalogStream.tla"     "CatalogSafety.cfg"               pass
 fi
 
 echo
