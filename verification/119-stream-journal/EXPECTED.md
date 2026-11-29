@@ -6,10 +6,19 @@ lengths count transitions after the initial state.
 
 ## Lean
 
-The Lake package builds. The 21 stream-journal reports, 19 I/O automaton
-reports, nine replacement reports, nine WAL reports and one Study 117
-bridge report contain only standard axioms. The reports include the
-two-keeper commit, capacity discard, split install and background checkpoint witnesses.
+The Lake package builds with no `sorry`. These reports contain only standard
+axioms:
+- 21 stream-journal reports;
+- 24 I/O automaton reports;
+- 15 replacement reports;
+- 23 reconfiguration reports;
+- 20 WAL reports;
+- 11 writer reports;
+- four head reports;
+- one Study 117 bridge report.
+
+The reports include the two-keeper commit, capacity discard, split install and
+background checkpoint witnesses.
 
 | Control | Failing check |
 | --- | --- |
@@ -19,8 +28,16 @@ two-keeper commit, capacity discard, split install and background checkpoint wit
 | Trim beyond the local head | `trim_below_head` |
 | Read through the accepted tail | `read_returns_exact_committed_records` |
 | Reuse a round from before invocation | `confirmed_round_is_fresh` |
+| Rank by the tail alone (reconfiguration) | `rank_is_prefix_order` |
+| Accept a cut that covers an uncommitted link (reconfiguration) | `cut_bounds_later_links` |
+| Commit `Reconfigure` on the outgoing majority alone (reconfiguration) | `committed_entries_agree_across_reconfiguration` |
+| Drop the joiner's admission (reconfiguration) | `two_copies_after_change` |
 
 ## Passing TLC baselines
+
+On the M4 with one TLC worker, `reconfigure` takes 71 s and `takeover` takes
+13 min 39 s. The endgame cases therefore get a one-hour timeout instead of the
+default 60 s.
 
 | Scenario | Distinct states |
 | --- | ---: |
@@ -32,6 +49,8 @@ two-keeper commit, capacity discard, split install and background checkpoint wit
 | retention | 23 |
 | replacement | 86 |
 | capacity | 43 |
+| reconfigure | 59,756 |
+| takeover | 2,116,120 |
 
 ## Reachable TLC executions
 
@@ -49,6 +68,10 @@ that state is reachable with the baseline guards.
 | `NoReplacementRecoveryWitness` | The sweep resumes from a split and promotes the learner with the acknowledged prefix on all three keepers. | 27 |
 | `NoSecondLossWitness` | A second loss after promotion leaves two copies of the transferred record. | 26 |
 | `NoNewEnsembleWriteWitness` | After a split and recovery, a later epoch publishes a new record and a read returns both records. | 36 |
+| `NoReconfigureWitness` | The spare joins, `Reconfigure` commits on both ensembles, and a later record commits under the new ensemble. | 6 |
+| `NoPiggybackWitness` | The joiner stores a certified head under the `Reconfigure` link. | 9 |
+| `NoAdoptionWitness` | The epoch-2 seal adopts the `Reconfigure` link and commits its own `Seal` link under the new ensemble. | 10 |
+| `NoFencedWitness` | The epoch-1 writer reports `Fenced` after a majority refuses and no lane may hold the entry. | 9 |
 
 ## TLC controls
 
@@ -91,6 +114,10 @@ that state is reachable with the baseline guards.
 | skip-repair (replacement) | `PublishedOnSurvivors` | 19 |
 | append-promise (replacement) | `ReplacementFencesOldAppends` | 16 |
 | read-uncommitted (replacement) | `ReplacementReadExact` | 31 |
+| no-barrier (reconfigure) | `JoinerHoldsHistory` | 3 |
+| sign-tail (reconfigure) | `HeadsConsistent` | 2 |
+| head-old-link (reconfigure) | `HeadsConsistent` | 7 |
+| seal-ignores-chain-tail (takeover) | `NoFork` | 11 |
 
 ## TLC specification probes
 
@@ -99,6 +126,8 @@ that state is reachable with the baseline guards.
 | Immediate D03 with two acknowledgements | `BothSurvivorsAfterLoss` | 13 |
 | Writer answers with its locally known cut after a lost reply | `HeadLinearizable` | 16 |
 | Seal returns only the advertised commit watermark | `DelayedAppendAlreadyCommitted` | 16 |
+| `Reconfigure` commits on the outgoing majority alone (`link-outgoing-only`) | `NoFork` | 12 |
+| A seal is promised only by its chain-head ensemble (`seal-chain-head-only`) | `NoFork` | 14 |
 
 ## Pending capacity
 

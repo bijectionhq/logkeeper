@@ -125,7 +125,7 @@ Decide(id,k,r) ==
         Stay(IF Fault = "delete-forgets" THEN Empty ELSE [k EXCEPT !.deleted = TRUE])
 
 VARIABLES store, pc, event, writer, wal, head
-vars == <<store,pc,event,writer,wal,head>>
+legacy == <<store,pc,event,writer,wal,head>>
 Frame(s,k) == [stream |-> s, image |-> k]
 NoEvent == [before |-> Empty, request |-> Simple("none"), result |-> Refuse(Empty)]
 InitialWriter ==
@@ -134,7 +134,7 @@ InitialWriter ==
      lost |-> FALSE, repaired |-> FALSE, zombie |-> FALSE, tried |-> FALSE,
      retried |-> FALSE, rankOK |-> TRUE, sealedEnd |-> 0, sealPrior |-> 0,
      pending |-> <<>>, refused |-> {}, uncertain |-> FALSE, discarded |-> FALSE]
-Init ==
+LegacyInit ==
     /\ store = [k \in Keepers |-> [s \in Streams |-> Empty]]
     /\ pc = 1
     /\ event = NoEvent
@@ -610,7 +610,7 @@ CapacityAppend ==
       [] pc \in 25..26 -> Do(1,Stream,AppendTo(1,2,SubSeq(writer.pending,1,1),1))
       [] OTHER -> FALSE
 
-Next ==
+LegacyNext ==
     CASE Scenario = "rules" -> Rules
       [] Scenario = "rank" -> StartupStep \/ RankProbe
       [] Scenario = "protocol" -> Protocol
@@ -619,6 +619,275 @@ Next ==
       [] Scenario = "retention" -> StartupStep \/ TrimRead
       [] Scenario = "capacity" -> StartupStep \/ CapacityAppend \/ DiscardPending
       [] Scenario = "wal" -> WalWriteNext \/ WalFlush \/ WalReply \/ WalTear(1)
+\* ---------------------------------------------------------------------------
+\* Writer-driven endgame (writer-driven-endgame.md sections 3 to 5 and 9).
+\* A keeper log holds entries: records, which take LSNs, and links, which take
+\* none and record `at`, the record count before them. The ensemble named by
+\* the last link before an entry governs it. Keepers 1..3 form the genesis
+\* ensemble. The epoch-1 writer adds the spare, keeper 4, through a learner
+\* lane and a barrier, then appends Reconfigure. In `takeover`, an epoch-2
+\* proposer (the repairer) may seal at any point and adopt pending links.
+\* An attacker holds a minority of every ensemble's keys, so one genuine share
+\* from a member already completes a certificate (section 1, trust model).
+\* ---------------------------------------------------------------------------
+VARIABLES ks, ps, votes, signed, fenced
+endgame == <<ks,ps,votes,signed,fenced>>
+vars == <<legacy,endgame>>
+
+Endgame == Scenario \in {"reconfigure", "takeover"}
+\* `reconfigure` checks signing, publication and the piggyback in the live
+\* writer's change, with two records. `takeover` checks elections, adoption and
+\* Fenced, with one lost reply and one record after the link, and leaves heads
+\* uncertified.
+Signing == Scenario = "reconfigure"
+LostReplies == Scenario = "takeover"
+EKeepers == 1..4
+EEpochs == 1..2
+Genesis == <<1,2,3>>
+Spare == 4
+Joined == <<1,2,4>>
+MaxRecords(e) == IF e = 1 /\ Signing THEN 2 ELSE IF e = 1 THEN 1 ELSE 0
+
+\* Content-addressed stream IDs (section 4.2): StreamId = H(genesis), so
+\* uniqueness rests on collision resistance. That is an assumption, stated
+\* here over the geneses a writer and the repairer can build with fresh nonces.
+\* The model then has one stream, and the Lean module proves the rest.
+Geneses == [creator : {"writer","repairer"}, nonce : 1..2, ensemble : {Genesis}]
+StreamId(g) == g
+ASSUME CollisionResistance == \A a, b \in Geneses : StreamId(a) = StreamId(b) => a = b
+
+ERec(e,n) == [kind |-> "rec", epoch |-> e, id |-> n, lk |-> "", ens |-> Genesis, at |-> 0]
+ELink(lk,e,ens,at) == [kind |-> "link", epoch |-> e, id |-> 0, lk |-> lk, ens |-> ens, at |-> at]
+IsRec(x) == x.kind = "rec"
+IsLink(x) == x.kind = "link"
+IsReconf(x) == IsLink(x) /\ x.lk = "reconf"
+RecsOf(h) == SelectSeq(h,IsRec)
+LinksOf(h) == SelectSeq(h,IsLink)
+ETail(h) == Len(RecsOf(h))
+ChainTail(h) == Len(LinksOf(h))
+HasReconf(h) == \E i \in 1..Len(h) : IsReconf(h[i])
+RECURSIVE EnsAfter(_,_)
+EnsAfter(h,n) == IF n = 0 THEN Genesis ELSE IF IsLink(h[n]) THEN h[n].ens ELSE EnsAfter(h,n-1)
+Gov(h,i) == EnsAfter(h,i-1)
+LinkEns(h,j) == IF j = 0 THEN Genesis ELSE LinksOf(h)[j].ens
+LinkAt(h,j) == IF j = 0 THEN 0 ELSE LinksOf(h)[j].at
+LinkDigest(h,j) == IF j = 0 THEN <<>> ELSE <<LinksOf(h)[j]>>
+Quorum2(S,ens) == Cardinality(S \cap Members(ens)) >= 2
+
+\* Commit is per entry against that entry's governing ensemble, prefix-closed.
+\* A Reconfigure link also needs a majority of the ensemble it names, so the
+\* incoming ensemble holds the committed link (with the outgoing member lost,
+\* the two survivors are a majority of both).
+EntryQuorum(h,i,S) ==
+    /\ Quorum2(S,Gov(h,i))
+    /\ IsReconf(h[i]) /\ Fault # "link-outgoing-only" => Quorum2(S,h[i].ens)
+PrefixLen(h,Ok(_)) ==
+    CHOOSE n \in 0..Len(h) : (\A i \in 1..n : Ok(i)) /\ (n = Len(h) \/ ~Ok(n+1))
+Voters(e,i) == {k \in EKeepers : Len(votes[k][e]) >= i}
+ChosenLen(e) == PrefixLen(ps[e].issued, LAMBDA i : EntryQuorum(ps[e].issued,i,Voters(e,i)))
+Chosen(e) == SubSeq(ps[e].issued,1,ChosenLen(e))
+Committed == IF Len(Chosen(2)) >= Len(Chosen(1)) THEN Chosen(2) ELSE Chosen(1)
+Acked(e,i) == {k \in EKeepers : ps[e].acks[k] >= i}
+SeenLen(e) == PrefixLen(ps[e].issued, LAMBDA i : EntryQuorum(ps[e].issued,i,Acked(e,i)))
+Seen(e) == SubSeq(ps[e].issued,1,SeenLen(e))
+
+\* A head statement: size, link index, the records it covers (its root) and
+\* the link's digest.
+Statement(h,size,link) ==
+    [size |-> size, link |-> link, recs |-> SubSeq(RecsOf(h),1,size), digest |-> LinkDigest(h,link)]
+NoCert == Statement(<<>>,0,0)
+Newer(a,b) == a.size > b.size \/ (a.size = b.size /\ a.link > b.link)
+\* Section 3.1: a publication is one cut of the entry sequence.
+CutOK(h,size,link) ==
+    /\ size <= ETail(h) /\ link <= ChainTail(h)
+    /\ \A j \in (link+1)..ChainTail(h) : LinkAt(h,j) >= size
+    /\ LinkAt(h,link) <= size
+
+EKeeper(p) == [joined |-> p > 0, promised |-> p, synced |-> p, log |-> <<>>,
+               head |-> 0, chead |-> 0, cert |-> NoCert]
+NoReport == [synced |-> 0, log |-> <<>>]
+Off == [phase |-> "off", start |-> 0, startEns |-> Genesis, prom |-> {},
+        reports |-> [k \in EKeepers |-> NoReport], issued |-> <<>>,
+        acks |-> [k \in EKeepers |-> 0], maybe |-> [k \in EKeepers |-> 0],
+        refused |-> {}, learner |-> FALSE, barrier |-> FALSE, admitted |-> 0,
+        cert |-> NoCert]
+
+EndgameInit ==
+    /\ ks = [k \in EKeepers |-> EKeeper(IF k \in Members(Genesis) THEN 1 ELSE 0)]
+    /\ ps = [e \in EEpochs |-> IF e = 1 THEN [Off EXCEPT !.phase = "live"] ELSE Off]
+    /\ votes = [k \in EKeepers |-> [e \in EEpochs |-> <<>>]]
+    /\ signed = {}
+    /\ fenced = {}
+
+\* One reply in the run may go missing. A lost keeper needs no action: every
+\* behaviour with a lost keeper is one in which it is never reached again.
+Unanswered == Cardinality({<<e,k>> \in EEpochs \X EKeepers : ps[e].maybe[k] > 0})
+Lanes(e) ==
+    {k \in EKeepers : \E n \in 0..Len(ps[e].issued) : k \in Members(EnsAfter(ps[e].issued,n))}
+    \cup (IF ps[e].learner THEN {Spare} ELSE {})
+
+\* A keeper signs every committed state it reaches, and its reply carries the
+\* share, so two members of the link's ensemble in one state certify it.
+CommittedStatement(kp) == Statement(kp.log,kp.head,kp.chead)
+WithCert(p,k,stmt,member) ==
+    LET signers == {k} \cup {j \in EKeepers \ {k} : CommittedStatement(ks[j]) = stmt}
+    IN IF member /\ Quorum2(signers,LinkEns(p.issued,stmt.link)) /\ Newer(stmt,p.cert)
+       THEN [p EXCEPT !.cert = stmt] ELSE p
+
+\* One request on a lane: Sync on first contact after the promise, Append
+\* afterwards. It carries every assigned entry, the publication cut and the
+\* newest certified head (the piggyback). The reply carries the keeper's share.
+ESend(e,k) ==
+    LET p == ps[e]
+        kp == ks[k]
+        h == p.issued
+        seen == Seen(e)
+    IN /\ p.phase = "live"
+       /\ k \in Lanes(e)
+       /\ kp.joined
+       /\ \E lag \in BOOLEAN, delivered \in BOOLEAN :
+          LET cut == ETail(seen)
+              chain == IF lag THEN ChainTail(seen) - 1 ELSE ChainTail(seen)
+              sync == kp.synced < e
+              newlog == IF sync \/ Len(h) > Len(kp.log) THEN h ELSE kp.log
+              accept ==
+                  /\ kp.promised = e
+                  /\ sync => /\ Prefix(SubSeq(RecsOf(kp.log),1,kp.head),RecsOf(h))
+                             /\ Prefix(SubSeq(LinksOf(kp.log),1,kp.chead),LinksOf(h))
+                  /\ CutOK(newlog,cut,chain) \/ Fault = "head-old-link"
+              nhead == IF Signing THEN Max(kp.head,cut) ELSE 0
+              nchead == IF Signing THEN Max(kp.chead,chain) ELSE 0
+              stmt == IF Fault = "sign-tail"
+                      THEN Statement(newlog,ETail(newlog),ChainTail(newlog))
+                      ELSE Statement(newlog,nhead,nchead)
+              member == Signing /\ k \in Members(LinkEns(newlog,stmt.link))
+              cert == IF Newer(p.cert,kp.cert) THEN p.cert ELSE kp.cert
+          IN /\ lag => Signing /\ ETail(seen) > LinkAt(seen,ChainTail(seen))
+             /\ ~delivered => LostReplies /\ Unanswered = 0
+             /\ IF accept
+                THEN /\ ks' = [ks EXCEPT ![k] = [kp EXCEPT !.synced = e, !.log = newlog,
+                                  !.head = nhead, !.chead = nchead, !.cert = cert]]
+                     /\ votes' = [votes EXCEPT ![k][e] = newlog]
+                     /\ signed' = IF member THEN signed \cup {stmt} ELSE signed
+                     /\ ps' = [ps EXCEPT ![e] =
+                          IF delivered
+                          THEN WithCert([p EXCEPT !.acks[k] = Len(newlog),
+                                  !.admitted = IF k = Spare /\ Len(newlog) = Len(h) THEN Len(h) ELSE @],
+                                  k,stmt,member)
+                          ELSE [p EXCEPT !.maybe[k] = Len(h)]]
+                ELSE /\ ps' = [ps EXCEPT ![e] =
+                          IF delivered
+                          THEN IF kp.promised > e THEN [p EXCEPT !.refused = @ \cup {k}] ELSE p
+                          ELSE [p EXCEPT !.maybe[k] = Len(h)]]
+                     /\ UNCHANGED <<ks,votes,signed>>
+    /\ UNCHANGED fenced
+
+EIssue(e) ==
+    LET h == ps[e].issued IN
+    /\ ps[e].phase = "live"
+    /\ ~ps[e].barrier
+    /\ Signing \/ HasReconf(h)
+    /\ Len(SelectSeq(h, LAMBDA x : IsRec(x) /\ x.epoch = e)) < MaxRecords(e)
+    /\ ps' = [ps EXCEPT ![e].issued =
+                Append(@,ERec(e,Len(SelectSeq(h, LAMBDA x : IsRec(x) /\ x.epoch = e))+1))]
+    /\ UNCHANGED <<ks,votes,signed,fenced>>
+
+\* Section 5.3 steps 2 and 3: Join, promise and catch-up Sync of the spare.
+EJoin ==
+    LET p == ps[1] IN
+    /\ p.phase = "live" /\ ~p.learner /\ ~ks[Spare].joined
+    /\ ks' = [ks EXCEPT ![Spare] = [@ EXCEPT !.joined = TRUE, !.promised = 1, !.synced = 1,
+                 !.log = p.issued,
+                 !.head = IF Signing THEN ETail(Seen(1)) ELSE 0,
+                 !.chead = IF Signing THEN ChainTail(Seen(1)) ELSE 0]]
+    /\ votes' = [votes EXCEPT ![Spare][1] = p.issued]
+    /\ ps' = [ps EXCEPT ![1] = [p EXCEPT !.learner = TRUE, !.acks[Spare] = Len(p.issued),
+                                          !.admitted = Len(p.issued)]]
+    /\ UNCHANGED <<signed,fenced>>
+
+\* Step 4: hold new admissions until the learner holds the assigned tail.
+EBarrier ==
+    LET p == ps[1] IN
+    /\ Fault # "no-barrier"
+    /\ p.phase = "live" /\ p.learner /\ ~p.barrier /\ ~HasReconf(p.issued)
+    /\ ps' = [ps EXCEPT ![1].barrier = TRUE]
+    /\ UNCHANGED <<ks,votes,signed,fenced>>
+
+\* The admission attests the whole assigned tail; Reconfigure goes at that tail.
+EReconfigure ==
+    LET p == ps[1] IN
+    /\ p.phase = "live" /\ p.learner /\ ~HasReconf(p.issued)
+    /\ Fault = "no-barrier" \/ (p.barrier /\ p.admitted = Len(p.issued))
+    /\ ps' = [ps EXCEPT ![1] = [p EXCEPT !.barrier = FALSE,
+                 !.issued = Append(@,ELink("reconf",1,Joined,ETail(p.issued)))]]
+    /\ UNCHANGED <<ks,votes,signed,fenced>>
+
+\* The epoch-2 proposer starts from a committed chain index it has verified.
+EBegin ==
+    /\ Scenario = "takeover"
+    /\ ps[2].phase = "off"
+    /\ \E s \in 0..ChainTail(Committed) :
+         /\ ps' = [ps EXCEPT ![2] = [Off EXCEPT !.phase = "seal", !.start = s,
+                                                 !.startEns = LinkEns(Committed,s)]]
+    /\ UNCHANGED <<ks,votes,signed,fenced>>
+
+\* Seal: a keeper with a newer committed chain head refuses Stale. A promise
+\* can land while its reply goes missing.
+EPromise(k) ==
+    LET p == ps[2] kp == ks[k] IN
+    /\ p.phase = "seal" /\ k \notin p.prom /\ kp.joined /\ kp.promised <= 2
+    /\ kp.chead <= p.start
+    /\ ks' = [ks EXCEPT ![k].promised = 2]
+    /\ \E delivered \in BOOLEAN :
+         /\ ~delivered => LostReplies /\ Unanswered = 0
+         /\ ps' = IF delivered
+                  THEN [ps EXCEPT ![2].prom = @ \cup {k},
+                                  ![2].reports[k] = [synced |-> kp.synced, log |-> kp.log]]
+                  ELSE [ps EXCEPT ![2].maybe[k] = 1]
+    /\ UNCHANGED <<votes,signed,fenced>>
+
+RankLT(a,b) ==
+    \/ a.synced < b.synced
+    \/ a.synced = b.synced /\ ETail(a.log) < ETail(b.log)
+    \/ /\ Fault # "seal-ignores-chain-tail"
+       /\ a.synced = b.synced /\ ETail(a.log) = ETail(b.log)
+       /\ ChainTail(a.log) < ChainTail(b.log)
+
+\* Ranking by (synced, tail, chain_tail). The election needs a majority of the
+\* start ensemble and of every ensemble that a link in the winner names, then
+\* appends the Seal link under the winner's final ensemble.
+EElect ==
+    LET p == ps[2] IN
+    /\ p.phase = "seal"
+    /\ \E w \in p.prom :
+         LET W == p.reports[w].log IN
+         /\ \A k \in p.prom : ~RankLT(p.reports[w],p.reports[k])
+         /\ Quorum2(p.prom,p.startEns)
+         /\ Fault # "seal-chain-head-only" =>
+                \A j \in (p.start+1)..ChainTail(W) : Quorum2(p.prom,LinkEns(W,j))
+         /\ ps' = [ps EXCEPT ![2] = [p EXCEPT !.phase = "live",
+                      !.issued = Append(W,ELink("seal",2,EnsAfter(W,Len(W)),ETail(W)))]]
+    /\ UNCHANGED <<ks,votes,signed,fenced>>
+
+\* Fenced only when a majority of the governing ensemble refused and no lane
+\* may hold the entry (af9a1dc4). The writer then retires its lanes.
+EFence(e) ==
+    LET p == ps[e] h == p.issued IN
+    /\ p.phase = "live"
+    /\ \E i \in (SeenLen(e)+1)..Len(h) :
+         /\ Quorum2(p.refused,Gov(h,i))
+         /\ \A k \in EKeepers : p.acks[k] < i /\ p.maybe[k] < i
+         /\ fenced' = fenced \cup {h[i]}
+    /\ ps' = [ps EXCEPT ![e].phase = "fenced"]
+    /\ UNCHANGED <<ks,votes,signed>>
+
+EndgameNext ==
+    \/ \E e \in EEpochs : EIssue(e) \/ EFence(e) \/ \E k \in EKeepers : ESend(e,k)
+    \/ EJoin \/ EBarrier \/ EReconfigure
+    \/ EBegin \/ EElect \/ \E k \in EKeepers : EPromise(k)
+
+Init == LegacyInit /\ EndgameInit
+Next == IF Endgame THEN EndgameNext /\ UNCHANGED legacy ELSE LegacyNext /\ UNCHANGED endgame
 Spec == Init /\ [][Next]_vars
 
 CheckRule(verb) == event.request.verb = verb /\ event.result.ok
@@ -730,4 +999,33 @@ NoSecondLossWitness == ~(pc = 36 /\ writer.repaired /\ Cardinality(Copies(X)) = 
 NoNewEnsembleWriteWitness ==
     ~(pc = 35 /\ writer.acknowledged = 2 /\ writer.tried /\ writer.zombie /\
         CheckRule("read") /\ event.result.value.head = 2)
+
+\* Endgame invariants.
+NoFork == \A a, b \in EEpochs : Prefix(Chosen(a),Chosen(b)) \/ Prefix(Chosen(b),Chosen(a))
+\* What a verifier checks of a certified head (section 4.6 step 4), plus its root.
+StatementOK(s,c) ==
+    /\ s.link <= ChainTail(c)
+    /\ s.digest = LinkDigest(c,s.link)
+    /\ s.size <= ETail(c)
+    /\ s.recs = SubSeq(RecsOf(c),1,s.size)
+    /\ LinkAt(c,s.link) <= s.size
+    /\ s.link < ChainTail(c) => s.size <= LinkAt(c,s.link+1)
+HeadsConsistent == \A s \in signed : StatementOK(s,Committed)
+SurvivorCertifiedCommitted == \A k \in EKeepers : StatementOK(ks[k].cert,Committed)
+NoCommittedFenced == \A e \in EEpochs : \A i \in 1..ChosenLen(e) : Chosen(e)[i] \notin fenced
+Holds(k,c,i) == Len(ks[k].log) >= i /\ ks[k].log[i] = c[i]
+TwoCopiesAfterChange ==
+    LET c == Committed IN
+    \A j \in 1..Len(c) : IsReconf(c[j]) =>
+        \A i \in 1..(j-1) : Cardinality({k \in Members(c[j].ens) : Holds(k,c,i)}) >= 2
+\* Full history before effect (section 5.3): when Reconfigure enters the
+\* writer's log, the joiner holds every entry before it, as its admission says.
+JoinerHoldsHistory ==
+    \A j \in 1..Len(ps[1].issued) : IsReconf(ps[1].issued[j]) => Len(votes[Spare][1]) >= j-1
+NoReconfigureWitness == ~\E j, i \in 1..Len(Committed) :
+    j < i /\ IsReconf(Committed[j]) /\ IsRec(Committed[i])
+NoAdoptionWitness == ~\E i \in 1..ChosenLen(2) :
+    IsLink(Chosen(2)[i]) /\ Chosen(2)[i].lk = "seal" /\ Chosen(2)[i].ens = Joined
+NoPiggybackWitness == ~(ks[Spare].cert.link >= 1 /\ ks[Spare].cert.size >= 1)
+NoFencedWitness == fenced = {}
 =============================================================================

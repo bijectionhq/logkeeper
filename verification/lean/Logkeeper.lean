@@ -31,6 +31,7 @@ import Logkeeper.StreamIO
 import Logkeeper.StreamIOWitness
 import Logkeeper.StreamWriter
 import Logkeeper.StreamHead
+import Logkeeper.StreamReconfiguration
 import Logkeeper.StreamReplacement
 import Logkeeper.StreamWAL
 import Logkeeper.StreamRpc

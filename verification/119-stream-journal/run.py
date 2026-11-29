@@ -32,6 +32,11 @@ PROTOCOL = (
     "RecoverableAfterLoss", "BothSurvivorsAfterRepair", "LearnerExcluded", "ReplyDurable", "ExactDemux",
 )
 WAL = ("ReplyDurable", "ExactDemux")
+RECONFIGURE = ("NoFork", "HeadsConsistent", "SurvivorCertifiedCommitted", "TwoCopiesAfterChange",
+               "JoinerHoldsHistory")
+TAKEOVER = ("NoFork", "NoCommittedFenced", "TwoCopiesAfterChange")
+ENDGAME = ("reconfigure", "takeover")
+ENDGAME_TIMEOUT = 3600
 BASELINES = {
     "rules": (*RULES, "KeeperBounds"),
     "rank": ("WinnerRank",),
@@ -44,6 +49,8 @@ BASELINES = {
                     "LearnerAfterSurvivors", "LearnerCannotAppend", "PublishedOnSurvivors",
                     "ReplacementDurability", "ReplacementCommittedPrefix",
                     "ReplacementFencesOldAppends", "ReplacementReadExact"),
+    "reconfigure": RECONFIGURE,
+    "takeover": TAKEOVER,
 }
 WITNESSES = (
     ("protocol", "NoProtocolWitness"),
@@ -58,6 +65,10 @@ WITNESSES = (
     ("replacement", "NoReplacementRecoveryWitness"),
     ("replacement", "NoSecondLossWitness"),
     ("replacement", "NoNewEnsembleWriteWitness"),
+    ("reconfigure", "NoReconfigureWitness"),
+    ("reconfigure", "NoPiggybackWitness"),
+    ("takeover", "NoAdoptionWitness"),
+    ("takeover", "NoFencedWitness"),
 )
 CONTROLS = (
     ("rules", "recreate", "CreateGuard"),
@@ -100,18 +111,25 @@ CONTROLS = (
     ("replacement", "skip-repair", "PublishedOnSurvivors"),
     ("replacement", "append-promise", "ReplacementFencesOldAppends"),
     ("replacement", "read-uncommitted", "ReplacementReadExact"),
+    ("reconfigure", "no-barrier", "JoinerHoldsHistory"),
+    ("reconfigure", "sign-tail", "HeadsConsistent"),
+    ("reconfigure", "head-old-link", "HeadsConsistent"),
+    ("takeover", "seal-ignores-chain-tail", "NoFork"),
 )
 GAPS = (
     ("protocol", "writer-known-only", "HeadLinearizable"),
     ("protocol", "none", "BothSurvivorsAfterLoss"),
     ("handoff", "seal-observed-only", "DelayedAppendAlreadyCommitted"),
+    ("takeover", "link-outgoing-only", "NoFork"),
+    ("takeover", "seal-chain-head-only", "NoFork"),
 )
 
 
 def tla(scenario, name, laws, fault="none", expected=None):
     check_tla(ROOT, "StreamJournal", name, "Spec",
               {"Scenario": f'"{scenario}"', "Fault": f'"{fault}"'},
-              tuple(("INVARIANT", law) for law in laws), expected=expected)
+              tuple(("INVARIANT", law) for law in laws), expected=expected,
+              timeout=ENDGAME_TIMEOUT if scenario in ENDGAME else 60)
 
 
 def verify_tla(selected):
@@ -145,8 +163,9 @@ def verify_lean(shared_wal):
     command = [str(LAKE), f"+{toolchain}", "-d", str(LEAN), "env", "lean"]
     source = LEAN / "Logkeeper/StreamJournal.lean"
     check_lean_theorems(ROOT, command, source, count=21)
-    for model, count in (("StreamIO", 17), ("StreamIOWitness", 2),
-                         ("StreamReplacement", 13), ("StreamWAL", 14),
+    for model, count in (("StreamIO", 21), ("StreamIOWitness", 3),
+                         ("StreamReplacement", 15), ("StreamReconfiguration", 23),
+                         ("StreamWAL", 20),
                          ("StreamWriter", 11), ("StreamHead", 4)):
         check_lean_theorems(ROOT, command, LEAN / f"Logkeeper/{model}.lean",
                             count=count, case=f"lean-{model}")
@@ -180,6 +199,29 @@ def verify_lean(shared_wal):
     )
     for name, old, new, failure in controls:
         check_lean_mutation(ROOT, command, source, name, ((old, new),), failure)
+
+    reconfiguration = LEAN / "Logkeeper/StreamReconfiguration.lean"
+    for name, old, new, failure in (
+        ("rank-tail-only",
+         "  tail a < tail b ∨ (tail a = tail b ∧ chainTail a < chainTail b)",
+         "  tail a < tail b",
+         "omega -- the rank key counts links"),
+        ("cut-ignores-next",
+         "chainHead ≤ ats.length ∧ atOf ats chainHead ≤ head ∧\n"
+         "    ∀ j, chainHead < j → j ≤ ats.length → head ≤ atOf ats j",
+         "chainHead ≤ ats.length ∧ atOf ats chainHead ≤ head ∧ True",
+         "cut.2.2 -- the cut covers no uncommitted link"),
+        ("link-outgoing-only",
+         "    (linkIncoming : Chosen (governedBy L incoming) epoch linked)\n",
+         "    (linkIncoming : True)\n",
+         "linkIncoming -- both majorities"),
+        ("no-admission",
+         "(admitted : holds d = true)",
+         "(admitted : True)",
+         "-- the joiner's copy"),
+    ):
+        check_lean_mutation(ROOT, command, reconfiguration, f"reconfiguration-{name}",
+                            ((old, new),), failure)
 
     external = shared_wal / "SharedWAL.lean"
     if not external.is_file():

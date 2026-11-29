@@ -13,14 +13,14 @@ TLA_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools
 TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 
-def command_in(root, case, command):
+def command_in(root, case, command, *, timeout=60):
     case.mkdir(parents=True, exist_ok=True)
     (case / "command.txt").write_text(shlex.join(command) + "\n", encoding="utf-8")
     log = case / "run.log"
     with log.open("w", encoding="utf-8") as output:
         result = subprocess.run(
             command, cwd=root, stdout=output, stderr=subprocess.STDOUT,
-            timeout=60, check=False,
+            timeout=timeout, check=False,
         )
     return result.returncode, log, log.read_text(encoding="utf-8")
 
@@ -39,7 +39,7 @@ def checker_jar(root):
     return jar
 
 
-def check_tla(root, module, name, specification, constants, checks, *, expected=None):
+def check_tla(root, module, name, specification, constants, checks, *, expected=None, timeout=60):
     case = root / ".results" / name
     case.mkdir(parents=True, exist_ok=True)
     config = case / f"{module}.cfg"
@@ -59,7 +59,7 @@ def check_tla(root, module, name, specification, constants, checks, *, expected=
             f"-Djava.io.tmpdir={java_tmp}",
             "-jar", str(checker_jar(root)), "-workers", "1", "-fp", "0", "-deadlock",
             "-metadir", str(states), "-config", str(config), f"{module}.tla",
-        ])
+        ], timeout=timeout)
     errors = [line for line in output.splitlines() if line.startswith("Error:")]
     if expected == "liveness":
         ok = code == 13 and errors == [

@@ -472,7 +472,8 @@ are consistent, and the authorities they carry agree on every link they share.
 `PrefixAgreement` over entries. Records and links are entries ranked by the one key
 `(synced, tail, chain_tail)`.
 - A commit needs acceptance by a majority of the governing ensemble, and then
-  publication.
+  publication. A `Reconfigure` link needs a majority of the ensemble it names as well
+  (section 5.3).
 - Any later election reaches a majority, which intersects the committing one, and adopts
   the highest-ranked history.
 
@@ -509,16 +510,23 @@ inside Lemma 1, where any two majorities of one ensemble share a member.
   under `k` has `size ≤ at(k+1)`.
 - The verifier enforces the same bound. So a stolen minority of keys from an old
   ensemble cannot certify any position after that ensemble's authority ended.
-- Positions at or below `at(k+1)` committed under the old ensemble. The joiner admitted
-  itself only after it held every entry through `at(k+1)` (section 5.3). Every record
-  committed before the link was on two old members, so it is on at least one of the two
-  members that stay. Every majority of the new ensemble therefore holds the committed
-  prefix. The ranking keeps it, and later heads extend it.
+- Positions at or below `at(k+1)` committed under the old ensemble. The link `k+1`
+  committed on a majority of the new ensemble as well, and keeper contiguity puts every
+  earlier entry on each keeper that holds it. Every majority of the new ensemble
+  therefore meets a holder of the committed prefix through the link. The ranking keeps
+  it, and later heads extend it.
+- Durability is the admission's job. The joiner admitted itself only after it held
+  every entry through `at(k+1)` (section 5.3). Every record committed before the link
+  was on two old members, so it is on at least one of the two members that stay, and on
+  the joiner. So it has two copies in the new ensemble.
 
 From Lemmas 3–5, any two cuts are consistent. ∎
 
-The hand-off needs no intersection between an old majority and a new majority. It rests
-on the single committed entry sequence, which carries the link itself (Lemma 1).
+The hand-off needs no intersection between an arbitrary old majority and an arbitrary new
+majority. It rests on the single committed entry sequence, which carries the link itself
+(Lemma 1), and on the link committing on a majority of each ensemble. The Lean module
+`StreamReconfiguration` proves this composition, and Study 119's `link-outgoing-only`
+probe shows the fork TLC finds when the link needs only the old majority.
 
 ### 4.9 Checkpoints
 
@@ -621,8 +629,12 @@ Writer at epoch `e`, ensemble `[a, b, c]`, member `c` lost:
    - If `d` does not answer within `RPC_TIMEOUT`, the barrier lifts with no link, and the
      procedure restarts with the next spare.
 5. **Commit.**
-   - The link is an ordinary entry governed by `[a, b, c]`. It commits when `a` and `b`
-     accept it and a publication covers it.
+   - The link is governed by both ensembles. It commits once a majority of `[a, b, c]`
+     and a majority of `[a, b, d]` accept it, and a publication covers it. With `c` lost,
+     both majorities are `{a, b}`, so the rule costs nothing on the usual path.
+   - The second majority is needed when `c` is alive. Otherwise the link can commit on
+     `{a, c}` while `b` lags, so neither `b` nor `d` holds it. A seal on `[a, b, d]` that
+     reaches only `b` and `d` would then put its own `Seal` link at that chain index.
    - Entries after the link are governed by `[a, b, d]`. The proposer computes commit per
      entry against that entry's ensemble, and commit is prefix-closed.
    - The publication replies carry the link shares. The certificate is piggybacked to
@@ -671,10 +683,14 @@ it judged idle, at most once per move.
   refuses with `Stale { links }`. The proposer verifies those links and moves to the new
   ensemble.
 - An old member that comes back is alone, so it cannot form a quorum.
-- A seal that adopts a history ending after an uncommitted `Reconfigure` promises and
-  syncs the joiner, if it is reachable, before appending its own `Seal` link, because
-  the new ensemble governs that link. The two surviving members alone already form a
-  majority of both ensembles. Each pass consumes a link, so the loop is bounded.
+- A seal holds promises from a majority of the ensemble at its `chain_head`, and from a
+  majority of every ensemble that a link in the winning history names after it. Each
+  time a newly named ensemble adds promises, the proposer re-ranks over all reports.
+- So a seal that adopts a history ending after an uncommitted `Reconfigure` promises a
+  majority of the new ensemble before appending its own `Seal` link, because the new
+  ensemble governs that link. It promises and syncs the joiner if the joiner is
+  reachable. The two surviving members alone already form a majority of both ensembles.
+  Each pass consumes a link, so the loop is bounded.
 - **Locate.** A client that has not seen a stream broadcasts `Chain { stream, from: 0 }`
   to the roster, and adopts the longest chain that verifies against the stream ID.
 - `Stale` or `NotFound` from a departed member triggers the same lookup. A keeper cannot
@@ -1384,7 +1400,11 @@ wave (section 16).
     `TwoCopiesAfterChange`, and `SurvivorCertifiedCommitted` (a stored certified head
     never exceeds the committed prefix);
   - negative controls: no barrier; sign the tail instead of the head; a head under an old
-    link with `size > next.at`; a seal that ignores `chain_tail`.
+    link with `size > next.at`; a seal that ignores `chain_tail`;
+  - specification probes, which must also fail: `link-outgoing-only` (a `Reconfigure`
+    link committed by the old ensemble alone, against section 5.3) and
+    `seal-chain-head-only` (a seal promised only by its chain-head ensemble, against
+    section 5.5).
 - Lean: `StreamReplacement` becomes `StreamReconfiguration`, refining `PrefixAgreement`
   over entries.
 
@@ -1524,6 +1544,8 @@ wave (section 16).
 - **D9. The barrier, not joint commit.** The barrier stalls admission for one round trip
   at a switch. Joint commit (old majority plus joiner) avoids the stall, but a joiner
   lost after accepting the link would then wedge the stream until a new epoch.
+  - The `Reconfigure` link itself still needs a majority of both ensembles (section
+    5.3). That rule never needs the joiner: the two members that stay satisfy it.
 - **D10. The repairer may fence a quiet live writer.** This is safe. Preventing it
   would need a liveness lease, which the design excludes.
 - **D11. Timed proofs are `Inclusion`.** `TimedCommitment` and `TimedOriginalProof` go,

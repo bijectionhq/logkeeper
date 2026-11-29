@@ -68,7 +68,31 @@ reply-survival theorem to stream keeper images. A covered frame survives
 in the correct stream's recovered projection. The runner compiles Study
 117's source into Study 119's results directory.
 
-[StreamReplacement.lean](../lean/Logkeeper/StreamReplacement.lean) models one
+[StreamReconfiguration.lean](../lean/Logkeeper/StreamReconfiguration.lean)
+models the writer-driven endgame over entries
+([spec](../writer-driven-endgame.md) sections 3 to 5 and 4.8). Records and links
+are entries, and links take no LSN. Ranking by `(tail, chain_tail)` is prefix
+order within an epoch. Each configuration's execution refines
+[PrefixAgreement](../lean/Logkeeper/PrefixAgreement.lean) over entries, so a
+configuration has one record per LSN and one link per chain index. A
+`Reconfigure` link that commits on a majority of the outgoing and of the
+incoming ensemble composes the two executions, so every two commits are
+prefixes of one another across the link. The incoming execution only needs
+PrefixAgreement's rules for the ballots after the link's epoch. The module also
+proves these properties:
+- the publication cut bounds a head under link `k` by `at(k+1)`;
+- a certificate holds a genuine share when fewer than a majority of keys are
+  stolen;
+- the admission leaves two incoming copies of every earlier commit and transfers
+  the committed prefix to the incoming ensemble.
+
+Stream IDs are content-addressed. Their uniqueness, and the fact that a deleted
+ID is never recreated, rest on the hypothesis `CollisionResistant digest`. It is
+an explicit premise of each theorem, never an axiom.
+
+[StreamReplacement.lean](../lean/Logkeeper/StreamReplacement.lean) still
+describes the keeper's `Replace` request, which the Rust rules and
+`verification/link` bind to. It goes when `Replace` is deleted. It models one
 lost identity, two surviving identities, and one fresh learner. It proves fresh
 Seal quorum exclusion across both split orders, and preservation of an arbitrary
 acknowledged history when both survivors and the learner acquire the recovery
@@ -97,6 +121,8 @@ scenarios. TLC explores each bounded program and its permitted interleavings.
 | `retention` | One stream, one epoch and three keepers. Two keepers trim the committed record. The third retains it and has one further accepted record. A read chooses one keeper and one of the two LSNs. |
 | `capacity` | One stream, one epoch, three keepers, two assigned pending positions, and a one-byte record limit and quota. The first pending record can exceed the quota or the record limit. One unanswered request can arrive after trim. A retained duplicate is then sent at the same position. |
 | `replacement` | One stream, three original identities, one learner, a permanent disk loss and three epochs. Two survivor installs can finish in either order. The model exercises stale Seal, a same-epoch retry on the installed route, delayed old Append, learner promotion, a second disk loss probe, and a new write and read. |
+| `reconfigure` | Writer-driven endgame. Keepers 1 to 3, spare 4, one epoch-1 writer with two records. Join, catch-up Sync, learner lane, barrier, admission and `Reconfigure` interleave freely with sends to any lane. The writer signs and piggybacks certified heads, and it may publish a stale chain head. |
+| `takeover` | The same writer with one record after the link, plus an epoch-2 proposer that starts from any committed chain index at any time. One Append or Seal reply may go missing. The proposer seals, ranks, adopts pending links, syncs, appends and can report `Fenced`. Heads are not certified. |
 
 The protocol tear occurs at the keeper that later holds the only live copy
 of the first choice after AZ loss. The later tail has a frame for each
@@ -107,6 +133,53 @@ projection inform the WAL actions here. The frames represent already
 decoded decisions. Quota is exercised in the capacity scenario. CRCs,
 authentication, runtime scheduling, liveness and long-poll deadlines are
 outside these bounds.
+
+## Writer-driven endgame
+
+The endgame section of [StreamJournal.tla](StreamJournal.tla) has its own
+variables. It covers the keeper accept, publication and signing rules, the
+writer's lanes and per-entry commit, the spare's learner lane, the barrier and
+admission, the epoch-2 seal, adoption of pending links, and Fenced. `takeover`
+publishes no heads, so `Stale` never fires there. Safety does not rest on it.
+Each send carries every assigned entry, the publication cut and the newest
+certified head. Its reply carries the keeper's share. The attacker holds a
+minority of every ensemble's keys. So one genuine share from a member already
+completes a certificate, and `HeadsConsistent` covers every head a member ever
+signs. A lost keeper needs no action of its own, since every behaviour with a
+lost keeper is one in which it is never reached again.
+
+| Invariant | Meaning |
+| --- | --- |
+| `NoFork` | Every two entry sequences that the per-entry commit rule chooses from durable votes, at any epochs, are prefixes of one another. |
+| `HeadsConsistent` | Every head statement a member signs passes the verifier's checks against the committed chain (section 4.6 step 4) and has the committed root. |
+| `SurvivorCertifiedCommitted` | A keeper's stored certified head never exceeds the committed prefix. |
+| `NoCommittedFenced` | No entry reported `Fenced` is ever committed. |
+| `TwoCopiesAfterChange` | Once `Reconfigure` commits, every earlier committed entry lies on two members of the new ensemble. |
+| `JoinerHoldsHistory` | When `Reconfigure` enters the writer's log, the joiner holds every earlier entry. |
+
+The negative controls break one rule each, as section 16 asks: no barrier, sign
+the tail instead of the head, a head under an old link with `size > next.at`
+(the keeper skips the cut check while the writer publishes a stale chain head),
+and a seal that ranks without `chain_tail`.
+
+Two specification probes found faults in the spec as first written. The spec now
+carries both fixes.
+- **`link-outgoing-only`.** A `Reconfigure` link governed by the old ensemble
+  alone forks. The link commits on `{1, 3}` while keeper 2 lags. An epoch-2 seal
+  that knows the link reaches keepers 2 and 4, neither of which holds it, and a
+  promise landing at keeper 1 lets its `Seal` link take the same chain index.
+  The link now needs a majority of both ensembles. With the outgoing member lost,
+  the two survivors are a majority of both, so the rule costs nothing on the
+  usual path.
+- **`seal-chain-head-only`.** A seal promised only by its chain-head ensemble
+  loses a record committed after a link it did not know. The seal must also hold
+  a majority of every ensemble that a link in the winner names, re-ranking as it
+  goes.
+
+With the joint rule, a new-ensemble majority holds the committed link, and so
+holds everything before it. `TwoCopiesAfterChange` then holds even without the
+barrier. The barrier keeps the admission true (`JoinerHoldsHistory`), and that
+matters for leaves below the floor, which this model leaves out.
 
 ## Specification probes
 
