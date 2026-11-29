@@ -741,7 +741,7 @@ impl Cluster {
             "logkeeper+tls://{}",
             primaries
                 .iter()
-                .map(|node| node.app.to_string())
+                .map(|node| format!("{}@{}", node.uuid, node.app))
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -1008,14 +1008,11 @@ impl Cluster {
         let credentials = &self.credentials[principal];
         Ok(match self.backend {
             Backend::Writer => {
-                let (transport, ensemble) =
-                    TcpTransport::discover(&self.url, credentials, Duration::from_secs(5)).await?;
-                let _ = PLACEMENT.set([ensemble[0], ensemble[1], ensemble[2]]);
-                let writer = Writer::new(
-                    Arc::new(transport),
-                    ensemble,
-                    anchor([ensemble[0], ensemble[1], ensemble[2]]),
-                )?;
+                let (transport, keepers) =
+                    TcpTransport::open(&self.url, credentials, Duration::from_secs(5))?;
+                let ensemble = [keepers[0], keepers[1], keepers[2]];
+                let _ = PLACEMENT.set(ensemble);
+                let writer = Writer::new(Arc::new(transport), keepers, anchor(ensemble))?;
                 Handle::Writer(match &self.keys {
                     Some(keys) => writer.with_authentication(keys.clone())?,
                     None => writer,
@@ -1804,7 +1801,7 @@ fn genesis_on(id: u64, ensemble: [KeeperId; 3]) -> journal_contract::Genesis {
     )
 }
 
-/// The writer-driven placement, the first three keepers the writer discovered.
+/// The writer-driven placement, the first three keepers of the journal URL.
 static PLACEMENT: std::sync::OnceLock<[KeeperId; 3]> = std::sync::OnceLock::new();
 
 fn genesis(id: u64) -> journal_contract::Genesis {

@@ -152,7 +152,7 @@ impl Keeper {
         Ok(Self { work })
     }
 
-    /// Process one request from an already authenticated identity. A `Batch` is
+    /// Process one request from an already authenticated identity. An `Envelope` is
     /// admitted to a single round and answered with one reply per request, in order.
     pub async fn call(&self, identity: &Identity, request: Request) -> CallResult {
         if identity.as_str().is_empty() || identity.as_str().len() > MAX_IDENTITY_BYTES {

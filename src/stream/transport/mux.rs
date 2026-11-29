@@ -29,9 +29,9 @@ use crate::stream::{
 
 /// Frames written but not yet answered on one connection.
 const PIPELINE: usize = 64;
-/// Upper bounds for one coalesced frame, well below the 64 MiB frame limit.
-pub(super) const BATCH_BYTES: usize = 4 * 1024 * 1024;
-const BATCH_REQUESTS: usize = 4096;
+/// Upper bounds for one envelope, well below the 64 MiB frame limit.
+pub(super) const ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+const ENVELOPE_REQUESTS: usize = 4096;
 /// Close an unused connection before the keeper's 60 s idle limit can race a new call.
 const IDLE: Duration = Duration::from_secs(30);
 /// The least time a connection may wait for an answered frame before it is presumed lost.
@@ -81,9 +81,16 @@ impl Mux {
         }
     }
 
-    /// Adopt an already authenticated channel, for example one opened during discovery.
+    /// Adopt an already authenticated channel, such as a proximity probe's,
+    /// unless a call already opened a live connection.
     pub(super) fn adopt(&self, channel: Channel) {
-        *self.current.lock() = Some(self.spawn(Some(channel)));
+        let mut current = self.current.lock();
+        if current
+            .as_ref()
+            .is_none_or(|connection| connection.closed.load(Ordering::Acquire))
+        {
+            *current = Some(self.spawn(Some(channel)));
+        }
     }
 
     pub(super) async fn call(&self, mut request: MeasuredRequest) -> Result<Reply, TransportError> {
@@ -206,18 +213,18 @@ async fn send(
             },
         };
         let mut bytes = first.size;
-        let mut batch = vec![first];
-        while batch.len() < BATCH_REQUESTS {
+        let mut envelope = vec![first];
+        while envelope.len() < ENVELOPE_REQUESTS {
             let Ok(call) = calls.try_recv() else { break };
-            if bytes + call.size > BATCH_BYTES {
+            if bytes + call.size > ENVELOPE_BYTES {
                 *carry = Some(call);
                 break;
             }
             bytes += call.size;
-            batch.push(call);
+            envelope.push(call);
         }
         // Skip requests whose callers have already given up.
-        let (requests, replies): (Vec<_>, Vec<_>) = batch
+        let (requests, replies): (Vec<_>, Vec<_>) = envelope
             .into_iter()
             .filter(|call| !call.reply.is_closed())
             .map(|call| (call.request, call.reply))
@@ -281,8 +288,8 @@ async fn receive(
         };
         let replies_len = replies.len();
         match (reply, replies_len) {
-            (Reply::Envelope(batch), count) if count > 1 && batch.len() == count => {
-                for (sender, reply) in replies.into_iter().zip(batch) {
+            (Reply::Envelope(decided), count) if count > 1 && decided.len() == count => {
+                for (sender, reply) in replies.into_iter().zip(decided) {
                     let _ = sender.send(Ok(reply));
                 }
             }
@@ -290,7 +297,7 @@ async fn receive(
                 let _ = replies.into_iter().next().unwrap().send(Ok(reply));
             }
             _ => {
-                let error = TransportError::Protocol("keeper batch reply mismatch".into());
+                let error = TransportError::Protocol("keeper envelope reply mismatch".into());
                 fail(replies, error.clone());
                 fail_all(&mut answers, &error);
                 return error;

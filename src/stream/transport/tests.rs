@@ -338,23 +338,19 @@ async fn writer_round_trips_through_three_tls_keepers() {
             authenticated: None,
         };
         tasks.push(tokio::spawn(config.serve(listener, stop.clone())));
-        routes.push(listen.to_string());
+        routes.push(format!("{keeper}@{listen}"));
     }
 
     let url = format!("logkeeper+tls://{}", routes.join(","));
-    let open = async |credentials: &Credentials| {
-        let (transport, ensemble) = TcpTransport::discover(&url, credentials, Duration::MAX)
-            .await
-            .unwrap();
-        Writer::new(Arc::new(transport), ensemble, crate::stream::wire::test_anchor()).unwrap()
+    let open = |credentials: &Credentials| {
+        let (transport, keepers) = TcpTransport::open(&url, credentials, Duration::MAX).unwrap();
+        Writer::new(Arc::new(transport), keepers, crate::stream::wire::test_anchor()).unwrap()
     };
-    let writer = open(&writer_credentials).await;
-    let successor = open(&successor_credentials).await;
-    let reader = open(&reader_credentials).await;
-    let (_, ensemble) = TcpTransport::discover(&url, &writer_credentials, Duration::MAX)
-        .await
-        .unwrap();
-    let genesis = crate::stream::wire::test_genesis(12, ensemble);
+    let writer = open(&writer_credentials);
+    let successor = open(&successor_credentials);
+    let reader = open(&reader_credentials);
+    // Placement comes from the roster of the verified journal chain.
+    let genesis = writer.genesis().await.unwrap();
     let stream = writer.create(genesis).await.unwrap();
     assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
     let payload = Bytes::from_static(b"over TLS");
@@ -370,7 +366,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
         "a different certificate identity must be fenced at the same epoch"
     );
     assert_eq!(writer.clone().seal(stream, Epoch(1)).await, Ok(Lsn(1)));
-    let restarted = open(&writer_credentials).await;
+    let restarted = open(&writer_credentials);
     assert_eq!(
         restarted.seal(stream, Epoch(1)).await,
         Err(JournalError::Fenced { current: Epoch(1) })
@@ -426,7 +422,7 @@ async fn counting_proxy(target: SocketAddr) -> (SocketAddr, Arc<std::sync::atomi
 }
 
 #[tokio::test]
-async fn concurrent_calls_share_one_connection_and_batches_authorize_each_request() {
+async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_request() {
     use std::sync::atomic::Ordering::Relaxed;
 
     const CALLS: usize = 256;
@@ -584,7 +580,7 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
                 head: Lsn(0)
             },
         ]),
-        "a read-only identity must be refused per request inside a batch"
+        "a read-only identity must be refused per request inside an envelope"
     );
     stop.cancel();
     task.await.unwrap().unwrap();
@@ -666,21 +662,17 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
         .collect();
 
     // The application starts with three keepers and a spare in zone c.
-    let (transport, ensemble) =
-        TcpTransport::discover(&url, &writer_credentials, Duration::from_secs(5))
-            .await
-            .unwrap();
-    assert_eq!(ensemble, [ids[0], ids[1], ids[2]]);
+    let (transport, named) =
+        TcpTransport::open(&url, &writer_credentials, Duration::from_secs(5)).unwrap();
+    assert_eq!(named, ids);
     let writer = Writer::new(
         Arc::new(transport),
-        ensemble,
+        named,
         crate::stream::wire::test_anchor(),
     )
     .unwrap();
-    let stream = writer
-        .create(crate::stream::wire::test_genesis(31, ensemble))
-        .await
-        .unwrap();
+    let genesis = writer.genesis().await.unwrap();
+    let stream = writer.create(genesis).await.unwrap();
     writer.seal(stream, Epoch(1)).await.unwrap();
     let payload = Bytes::from_static(b"before the loss");
     writer
@@ -711,14 +703,12 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
         _ => panic!("{report:?}"),
     };
 
-    // A fresh client still names the lost keeper first; discovery does not need it.
-    let (transport, ensemble) =
-        TcpTransport::discover(&url, &writer_credentials, Duration::from_secs(5))
-            .await
-            .unwrap();
+    // A fresh client still names the lost keeper first; opening does not need it.
+    let (transport, named) =
+        TcpTransport::open(&url, &writer_credentials, Duration::from_secs(5)).unwrap();
     let successor = Writer::new(
         Arc::new(transport),
-        ensemble,
+        named,
         crate::stream::wire::test_anchor(),
     )
     .unwrap();
@@ -735,16 +725,12 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
         .await
         .unwrap();
     assert_eq!(page.records, [(Lsn(1), payload)]);
-    // An unnamed unreachable keeper still fails discovery, since its identity is unknown.
+    // A keeper's identity comes from the URL, never from a connection.
     let unnamed = format!(
         "logkeeper+tls://{},{},{}",
         keepers[0].1, keepers[1].1, keepers[2].1
     );
-    assert!(
-        TcpTransport::discover(&unnamed, &writer_credentials, Duration::from_secs(5))
-            .await
-            .is_err()
-    );
+    assert!(TcpTransport::open(&unnamed, &writer_credentials, Duration::from_secs(5)).is_err());
     for (_, _, stop, task) in keepers {
         stop.cancel();
         if !task.is_finished() {
@@ -755,27 +741,131 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
 
 #[test]
 fn journal_urls_accept_named_entries_and_spares() {
-    let id = uuid::Uuid::from_u128(7);
-    let url = format!("logkeeper+tls://a:1,{id}@b:2,c:3,d:4");
-    let entries = journal_url(&url).unwrap();
+    let [a, b, c, d] = [1, 2, 3, 4].map(uuid::Uuid::from_u128);
+    let url = format!("logkeeper+tls://{a}@a:1,{b}@b:2,{c}@c:3,{d}@d:4");
     assert_eq!(
-        entries,
+        parse_journal_url(&url).unwrap(),
         [
-            (None, "a:1"),
-            (Some(KeeperId(7)), "b:2"),
-            (None, "c:3"),
-            (None, "d:4")
+            (KeeperId(1), "a:1"),
+            (KeeperId(2), "b:2"),
+            (KeeperId(3), "c:3"),
+            (KeeperId(4), "d:4")
         ]
     );
     for invalid in [
-        "logkeeper+tls://a:1,b:2",
-        "logkeeper://a:1,b:2,c:3",
-        "logkeeper+tls://a:1,b:2,",
-        "logkeeper+tls://nope@a:1,b:2,c:3",
-        "logkeeper+tls://00000000-0000-0000-0000-000000000000@a:1,b:2,c:3",
-        "logkeeper+tls://a:1/x,b:2,c:3",
+        format!("logkeeper+tls://{a}@a:1,{b}@b:2"),
+        format!("logkeeper://{a}@a:1,{b}@b:2,{c}@c:3"),
+        format!("logkeeper+tls://{a}@a:1,{b}@b:2,"),
+        format!("logkeeper+tls://a:1,{b}@b:2,{c}@c:3"),
+        format!("logkeeper+tls://nope@a:1,{b}@b:2,{c}@c:3"),
+        format!("logkeeper+tls://00000000-0000-0000-0000-000000000000@a:1,{b}@b:2,{c}@c:3"),
+        format!("logkeeper+tls://{a}@a:1/x,{b}@b:2,{c}@c:3"),
+        format!("logkeeper+tls://{a}@a:1,{a}@b:2,{c}@c:3"),
     ] {
-        assert!(journal_url(invalid).is_err(), "accepted {invalid}");
+        assert!(parse_journal_url(&invalid).is_err(), "accepted {invalid}");
+    }
+}
+
+/// A client starts while one keeper of its URL is unreachable: opening
+/// contacts no keeper, the writer places, creates, writes and reads on the
+/// two that answer, and reads rank the reachable keepers first.
+#[tokio::test]
+async fn a_client_starts_with_one_keeper_unreachable() {
+    use journal_contract::Journal;
+
+    use crate::stream::writer::Writer;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let roots = dir.join("ca.pem");
+    let root = ca(&roots);
+    let writer_credentials = credentials(
+        dir,
+        "writer",
+        CLIENT,
+        ExtendedKeyUsagePurpose::ClientAuth,
+        &root,
+        &roots,
+    );
+    let stop = CancellationToken::new();
+    let mut entries = Vec::new();
+    let mut tasks = Vec::new();
+    for index in 0..3 {
+        let keeper = uuid::Uuid::from_u128(index + 1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        entries.push(format!("{keeper}@{listen}"));
+        // The first keeper never starts: its port refuses connections.
+        if index == 0 {
+            drop(listener);
+            continue;
+        }
+        let name = format!("keeper-{index}");
+        let config = Config {
+            keeper,
+            listen,
+            data: dir.join(&name),
+            zone: format!("zone-{index}"),
+            tls: credentials(
+                dir,
+                &name,
+                &format!("{KEEPER_URI}{keeper}"),
+                ExtendedKeyUsagePurpose::ServerAuth,
+                &root,
+                &roots,
+            ),
+            clients: vec![CLIENT.into()],
+            writers: vec![CLIENT.into()],
+            limits: Limits::default(),
+            history: test_history(dir, keeper),
+            timed_original: None,
+            sync_mode: SyncMode::Fsync,
+            authenticated: None,
+        };
+        tasks.push(tokio::spawn(config.serve(listener, stop.clone())));
+    }
+    let url = format!("logkeeper+tls://{}", entries.join(","));
+    let (transport, keepers) =
+        TcpTransport::open(&url, &writer_credentials, Duration::from_secs(5)).unwrap();
+    let ids = [1, 2, 3].map(KeeperId);
+    assert_eq!(keepers, ids);
+    let transport = Arc::new(transport);
+    let writer = Writer::new(
+        transport.clone(),
+        keepers,
+        crate::stream::wire::test_anchor(),
+    )
+    .unwrap();
+    let genesis = writer.genesis().await.unwrap();
+    let stream = writer.create(genesis).await.unwrap();
+    assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
+    let payload = Bytes::from_static(b"two of three");
+    assert_eq!(
+        writer
+            .append(stream, Epoch(1), Lsn(1), vec![payload.clone()])
+            .await,
+        Ok(Lsn(1))
+    );
+    assert_eq!(
+        writer
+            .read(stream, Lsn(1), 1, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        [(Lsn(1), payload)]
+    );
+    // The URL names the unreachable keeper first, but reads rank it last
+    // once the reachable keepers answer.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while transport.read_order(ids)[2] != ids[0] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reachable keepers were never ranked first");
+    stop.cancel();
+    for task in tasks {
+        task.await.unwrap().unwrap();
     }
 }
 

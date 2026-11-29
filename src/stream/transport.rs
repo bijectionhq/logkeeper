@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::{StreamExt, stream::FuturesOrdered};
@@ -347,7 +347,7 @@ impl Access {
         }
     }
 
-    /// Authorize each request of a batch separately and submit the admitted ones together.
+    /// Authorize each request of an envelope separately and submit the admitted ones together.
     async fn answer(&self, request: Request) -> io::Result<Reply> {
         let failed = |error| io::Error::other(format!("{error:?}"));
         let Request::Envelope(requests) = request else {
@@ -373,10 +373,10 @@ impl Access {
                 .await
                 .map_err(failed)?
             else {
-                return Err(invalid("keeper refused a batch envelope"));
+                return Err(invalid("keeper refused an envelope"));
             };
             if decided.len() != positions.len() {
-                return Err(invalid("keeper batch reply mismatch"));
+                return Err(invalid("keeper envelope reply mismatch"));
             }
             for (position, reply) in positions.into_iter().zip(decided) {
                 replies[position] = Some(reply);
@@ -395,6 +395,7 @@ mod mux;
 const SHARED_REQUEST_BYTES: usize = 1024 * 1024;
 
 struct Route {
+    keeper: KeeperId,
     address: String,
     shared: mux::Mux,
     idle: Arc<Mutex<Idle>>,
@@ -411,6 +412,7 @@ impl Route {
     fn new(keeper: KeeperId, address: String, tls: &TlsConnector, deadline: Duration) -> Self {
         Self {
             shared: mux::Mux::new(keeper, address.clone(), tls.clone(), deadline),
+            keeper,
             address,
             idle: Arc::new(Mutex::new(Idle {
                 channels: Vec::new(),
@@ -450,87 +452,78 @@ impl Route {
 
 pub struct TcpTransport {
     identity: Identity,
-    read_order: Vec<KeeperId>,
     tls: TlsConnector,
-    routes: BTreeMap<KeeperId, Route>,
+    routes: BTreeMap<KeeperId, Arc<Route>>,
     deadline: Duration,
+    proximity: Arc<Mutex<Proximity>>,
+}
+
+/// Keepers nearest first: those whose first connection completed, in
+/// completion order, then the others in route order.
+struct Proximity {
+    order: Vec<KeeperId>,
+    measured: usize,
 }
 
 impl TcpTransport {
-    /// Use a placement whose keeper identities are already known.
+    /// Routes to keepers whose identities are already known, in order.
     pub fn new(
         credentials: &Credentials,
         routes: impl IntoIterator<Item = (KeeperId, String)>,
         deadline: Duration,
     ) -> io::Result<Self> {
         let (tls, identity) = credentials.client()?;
-        let mut transport = Self {
-            identity,
-            read_order: Vec::new(),
-            tls,
-            routes: BTreeMap::new(),
-            deadline,
-        };
+        let mut order = Vec::new();
+        let mut table = BTreeMap::new();
         for (id, address) in routes {
             if id.0 == 0
-                || transport
-                    .routes
-                    .insert(id, Route::new(id, address, &transport.tls, deadline))
+                || table
+                    .insert(id, Arc::new(Route::new(id, address, &tls, deadline)))
                     .is_some()
             {
                 return Err(invalid("invalid or duplicate keeper route"));
             }
-            transport.read_order.push(id);
+            order.push(id);
         }
-        Ok(transport)
+        Ok(Self {
+            identity,
+            tls,
+            routes: table,
+            deadline,
+            proximity: Arc::new(Mutex::new(Proximity { order, measured: 0 })),
+        })
     }
 
-    /// Resolve keeper routes in URL order. An entry `HOST:PORT` takes its identity
-    /// from the keeper's certificate, so it must be reachable now. An entry
-    /// `UUID@HOST:PORT` names the keeper and connects on first use, so a lost keeper
-    /// does not prevent startup; its certificate must still name that UUID. The first
-    /// three entries are the default ensemble. Further entries are the spares a
-    /// replacement can move a stream to, which the writer then follows.
-    pub async fn discover(
-        url: &str,
+    /// Routes to the named keepers of `journal_url`, spares included, and
+    /// their IDs in URL order for [`Writer::new`](super::writer::Writer::new).
+    /// The roster comes from the verified journal chain, so the URL is only
+    /// an address book. Opening contacts no keeper: each one is connected in
+    /// the background to rank reads by proximity, and a keeper that is down
+    /// keeps its URL place after the reachable ones. Call it within a Tokio
+    /// runtime.
+    pub fn open(
+        journal_url: &str,
         credentials: &Credentials,
         deadline: Duration,
-    ) -> io::Result<(Self, [KeeperId; 3])> {
-        let entries = journal_url(url)?;
-        let mut transport = Self::new(credentials, [], deadline)?;
-        let connections = timeout(
+    ) -> io::Result<(Self, Vec<KeeperId>)> {
+        let entries = parse_journal_url(journal_url)?;
+        let keepers: Vec<KeeperId> = entries.iter().map(|(id, _)| *id).collect();
+        let transport = Self::new(
+            credentials,
+            entries
+                .into_iter()
+                .map(|(id, address)| (id, address.to_owned())),
             deadline,
-            futures::future::try_join_all(entries.iter().map(|(named, address)| {
-                let tls = &transport.tls;
-                async move {
-                    if let Some(id) = named {
-                        return Ok::<_, io::Error>((Duration::MAX, *id, None));
-                    }
-                    let start = Instant::now();
-                    let (id, channel) = connect(tls, address).await?;
-                    Ok((start.elapsed(), id, Some(channel)))
-                }
-            })),
-        )
-        .await??;
-        let mut proximity = Vec::with_capacity(entries.len());
-        for ((_, address), (elapsed, id, channel)) in entries.into_iter().zip(connections) {
-            let route = Route::new(id, address.into(), &transport.tls, deadline);
-            if let Some(channel) = channel {
-                route.shared.adopt(channel);
-            }
-            if transport.routes.insert(id, route).is_some() {
-                return Err(invalid("duplicate keeper identity"));
-            }
-            proximity.push((elapsed, id));
+        )?;
+        for route in transport.routes.values() {
+            tokio::spawn(probe(
+                route.clone(),
+                transport.tls.clone(),
+                transport.proximity.clone(),
+                deadline,
+            ));
         }
-        let ensemble = [proximity[0].1, proximity[1].1, proximity[2].1];
-        // Keepers that were not measured keep their URL order after the measured ones.
-        proximity.sort_by_key(|(elapsed, _)| *elapsed);
-        transport
-            .read_order
-            .extend(proximity.into_iter().map(|(_, id)| id));
-        Ok((transport, ensemble))
+        Ok((transport, keepers))
     }
 
     async fn exchange(&self, keeper: KeeperId, request: Request) -> Result<Reply, TransportError> {
@@ -603,8 +596,10 @@ impl Transport for TcpTransport {
     }
 
     fn read_order(&self, mut ensemble: [KeeperId; 3]) -> [KeeperId; 3] {
+        let proximity = self.proximity.lock();
         ensemble.sort_by_key(|keeper| {
-            self.read_order
+            proximity
+                .order
                 .iter()
                 .position(|id| id == keeper)
                 .unwrap_or(usize::MAX)
@@ -629,6 +624,30 @@ impl Transport for TcpTransport {
             .await
             .map_err(|_| TransportError::TimedOut)?
         })
+    }
+}
+
+/// Connect to `route` once, rank it by when that completed, and keep the
+/// connection for its first calls.
+async fn probe(
+    route: Arc<Route>,
+    tls: TlsConnector,
+    proximity: Arc<Mutex<Proximity>>,
+    deadline: Duration,
+) {
+    let Ok(Ok((peer, channel))) = timeout(deadline, connect(&tls, &route.address)).await else {
+        return;
+    };
+    if peer != route.keeper {
+        return;
+    }
+    route.shared.adopt(channel);
+    let mut proximity = proximity.lock();
+    let Proximity { order, measured } = &mut *proximity;
+    if let Some(position) = order.iter().position(|id| *id == route.keeper) {
+        let keeper = order.remove(position);
+        order.insert(*measured, keeper);
+        *measured += 1;
     }
 }
 
@@ -998,34 +1017,38 @@ pub(super) fn keeper_id(certificate: &CertificateDer<'_>) -> io::Result<KeeperId
 /// Most keepers a journal URL can list.
 const MAX_URL_KEEPERS: usize = 1024;
 
-/// Parse `logkeeper+tls://ENTRY,ENTRY,ENTRY[,ENTRY...]`, where each entry is
-/// `HOST:PORT` or `UUID@HOST:PORT`.
-fn journal_url(url: &str) -> io::Result<Vec<(Option<KeeperId>, &str)>> {
+/// Parse `logkeeper+tls://UUID@HOST:PORT,UUID@HOST:PORT,UUID@HOST:PORT[,...]`:
+/// every keeper by name, spares included, each once.
+fn parse_journal_url(url: &str) -> io::Result<Vec<(KeeperId, &str)>> {
     let entries = url
         .strip_prefix("logkeeper+tls://")
         .ok_or_else(|| invalid("invalid journal URL scheme"))?
         .split(',')
         .map(|entry| {
-            let (id, address) = match entry.split_once('@') {
-                Some((id, address)) => {
-                    let id = uuid::Uuid::parse_str(id)
-                        .map_err(|_| invalid("invalid journal URL keeper UUID"))?
-                        .as_u128();
-                    if id == 0 {
-                        return Err(invalid("invalid journal URL keeper UUID"));
-                    }
-                    (Some(KeeperId(id)), address)
-                }
-                None => (None, entry),
-            };
+            let (id, address) = entry
+                .split_once('@')
+                .ok_or_else(|| invalid("a journal URL entry needs a keeper UUID"))?;
+            let id = uuid::Uuid::parse_str(id)
+                .map_err(|_| invalid("invalid journal URL keeper UUID"))?
+                .as_u128();
+            if id == 0 {
+                return Err(invalid("invalid journal URL keeper UUID"));
+            }
             if address.is_empty() || address.contains(['/', '?', '#', '@']) {
                 return Err(invalid("invalid journal URL keeper address"));
             }
-            Ok((id, address))
+            Ok((KeeperId(id), address))
         })
         .collect::<io::Result<Vec<_>>>()?;
     if !(3..=MAX_URL_KEEPERS).contains(&entries.len()) {
-        return Err(invalid("expected at least three keeper addresses"));
+        return Err(invalid("expected at least three keepers"));
+    }
+    if entries
+        .iter()
+        .enumerate()
+        .any(|(i, (id, _))| entries[..i].iter().any(|(seen, _)| seen == id))
+    {
+        return Err(invalid("duplicate journal URL keeper"));
     }
     Ok(entries)
 }
