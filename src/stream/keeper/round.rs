@@ -84,9 +84,9 @@ pub(super) fn statements(
     };
     let view = &state.view;
     let (head, chain_head) = (view.head, view.chain_head);
-    let held =
-        |member: Option<Member>| member.filter(|member| history.signer(&member.key).is_some());
-    let member = held(chain.member(chain_head, keeper));
+    let member = chain
+        .member(chain_head, keeper)
+        .filter(|member| history.signer(&member.key).is_some());
     let cut = chain.at(chain_head).is_some_and(|at| {
         let next = chain.next_at(chain_head);
         chain::publication_cut(
@@ -117,9 +117,32 @@ pub(super) fn statements(
             key: member.key,
         });
     }
-    for index in signed.1.0 + 1..=chain_head.0 {
-        let before = held(chain.member(LinkIndex(index - 1), keeper));
-        if chain::may_sign_link(index, signed.1.0, chain_head.0, before.is_some())
+    items.extend(links(keeper, history, stream, state, signed.1));
+    items
+}
+
+/// The link statements of the committed links after `from` that lack this
+/// keeper's own share, as a member of the ensemble before each. A round signs
+/// the links it committed; a keeper that restarts signs again the ones whose
+/// share it had not yet checkpointed.
+pub(super) fn links(
+    keeper: KeeperId,
+    history: &History,
+    stream: StreamId,
+    state: &Stream,
+    from: LinkIndex,
+) -> Vec<Item> {
+    let mut items = Vec::new();
+    let Some(chain) = state.chain.as_ref() else {
+        return items;
+    };
+    let chain_head = state.view.chain_head;
+    for index in from.0 + 1..=chain_head.0 {
+        let before = chain
+            .member(LinkIndex(index - 1), keeper)
+            .filter(|member| history.signer(&member.key).is_some());
+        if chain::may_sign_link(index, from.0, chain_head.0, before.is_some())
+            && chain.unsigned(LinkIndex(index), keeper)
             && let (Some(before), Some(digest)) = (before, chain.digest(LinkIndex(index)))
         {
             items.push(Item {
@@ -130,6 +153,42 @@ pub(super) fn statements(
         }
     }
     items
+}
+
+/// Keep this keeper's own share of every link statement it signed, in its
+/// chain, so that `Chain` serves it and any two members certify any committed
+/// link (section 4.4). Returns the streams whose chains changed.
+pub(super) fn keep(
+    keeper: KeeperId,
+    streams: &mut std::collections::HashMap<StreamId, Stream>,
+    items: &[Item],
+    shares: &[Share],
+) -> Vec<StreamId> {
+    let mut kept = Vec::new();
+    for (item, share) in items.iter().zip(shares) {
+        let Statement::Link(digest) = &item.statement else {
+            continue;
+        };
+        let Some(chain) = streams
+            .get_mut(&item.stream)
+            .and_then(|state| state.chain.as_mut())
+        else {
+            continue;
+        };
+        let held = (1..=chain.tail().0)
+            .map(LinkIndex)
+            .find(|index| chain.digest(*index) == Some(*digest))
+            .and_then(|index| chain.link(index).cloned());
+        if let Some(mut link) = held
+            && share.keeper == keeper
+        {
+            link.shares = vec![share.clone()];
+            if chain.certify(&link) && !kept.contains(&item.stream) {
+                kept.push(item.stream);
+            }
+        }
+    }
+    kept
 }
 
 /// The admission a learner signs when it holds the whole assigned tail with a

@@ -74,8 +74,10 @@ pub(crate) fn may_sign_head(
     changed && member && cut && ledger_through_head
 }
 
-/// A link statement enters a round only when the link committed in it and
-/// this keeper belongs to the ensemble before the link.
+/// A link statement enters a round only for a committed link after the last
+/// one this keeper signed (in the round that commits it, or from link 1 on a
+/// restart that lost its kept share), while it belongs to the ensemble before
+/// the link.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
     signed < index && index <= chain_head && member_before
 )))]
@@ -93,10 +95,13 @@ pub(crate) fn may_admit(learner: bool, ledger_complete: bool, tail: u64, assigne
 }
 
 /// A seal from a proposer whose chain head is older than this keeper's
-/// committed one is refused as stale (section 5.5).
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (requested < chain_head)))]
-pub(crate) fn stale(requested: u64, chain_head: u64) -> bool {
-    requested < chain_head
+/// committed one is refused as stale when a committed link after it moves the
+/// ensemble (section 5.5). Newer `Seal` links move no member: the seal's own
+/// election adopts them, so refusing would only strand a proposer that cannot
+/// yet certify them.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (requested < chain_head && moved)))]
+pub(crate) fn stale(requested: u64, chain_head: u64, moved: bool) -> bool {
+    requested < chain_head && moved
 }
 
 /// A committed link is never replaced (section 4.5, rule 3).
@@ -268,20 +273,38 @@ mod implementation {
             self.digests.truncate(index.0 as usize);
         }
 
-        /// Record shares that certify link `index` once they are known.
+        /// Whether `link` carries a share of a held link from a keeper whose
+        /// share this chain does not hold yet.
+        pub(crate) fn adds(&self, link: &CertifiedLink) -> bool {
+            self.link(link.link.index).is_some_and(|held| {
+                held.link == link.link
+                    && link
+                        .shares
+                        .iter()
+                        .any(|share| !held.shares.iter().any(|seen| seen.keeper == share.keeper))
+            })
+        }
+
+        /// Add the shares of a held link from keepers whose share it lacks:
+        /// piggybacked certificates and this keeper's own share. One share per
+        /// keeper, so any two members serving the link certify it.
         pub(crate) fn certify(&mut self, link: &CertifiedLink) -> bool {
-            let index = link.link.index;
-            match index
-                .0
-                .checked_sub(1)
-                .and_then(|offset| self.links.get_mut(offset as usize))
-            {
-                Some(held) if held.link == link.link && held.shares.len() < link.shares.len() => {
-                    held.shares = link.shares.clone();
-                    true
-                }
-                _ => false,
+            if !self.adds(link) {
+                return false;
             }
+            let held = &mut self.links[link.link.index.0 as usize - 1];
+            for share in &link.shares {
+                if !held.shares.iter().any(|seen| seen.keeper == share.keeper) {
+                    held.shares.push(share.clone());
+                }
+            }
+            true
+        }
+
+        /// Whether link `index` is held without `keeper`'s share.
+        pub(crate) fn unsigned(&self, index: LinkIndex, keeper: KeeperId) -> bool {
+            self.link(index)
+                .is_some_and(|held| !held.shares.iter().any(|share| share.keeper == keeper))
         }
 
         /// The links after `index` through `through`, as held.

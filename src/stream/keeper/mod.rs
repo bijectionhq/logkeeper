@@ -17,8 +17,6 @@ mod wal;
 mod wal_bytes;
 mod wal_layout;
 
-#[cfg(feature = "stream")]
-pub use ledger::legacy::Authentication;
 pub use round::History;
 pub use rules::Limits;
 #[cfg(feature = "stream")]
@@ -106,30 +104,6 @@ impl Keeper {
         clock: Arc<dyn TimedOriginalClock>,
     ) -> io::Result<Self> {
         let engine = Engine::open(path, keeper, limits, history, policy, Some(clock))?;
-        Self::start(engine, limits)
-    }
-
-    /// Interim (P5 serves history through the proof reads): also answer
-    /// `Request::Authenticated` with the operator's legacy key set.
-    /// `clock` optionally mounts a clock as in `open_with_clock`.
-    #[cfg(feature = "stream")]
-    pub fn open_authenticated(
-        path: &Path,
-        keeper: KeeperId,
-        limits: Limits,
-        history: History,
-        policy: Arc<dyn SealPolicy>,
-        clock: Option<Arc<dyn TimedOriginalClock>>,
-        authentication: Authentication,
-    ) -> io::Result<Self> {
-        if authentication.signer.keeper() != keeper {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the history signer belongs to another keeper",
-            ));
-        }
-        let mut engine = Engine::open(path, keeper, limits, history, policy, clock)?;
-        engine.ledger = engine.ledger.with_legacy(authentication)?;
         Self::start(engine, limits)
     }
 
@@ -276,7 +250,6 @@ impl Work {
                 | Request::Leaves { .. }
                 | Request::Path { .. }
                 | Request::Consistency { .. }
-                | Request::Authenticated { .. }
         )
     }
 
@@ -390,6 +363,19 @@ impl Engine {
         let (mut wal, mut streams) = Wal::open(path, keeper)?;
         for stream in streams.values_mut() {
             stream.signed = (stream.view.head, stream.view.chain_head);
+        }
+        // Own link shares are checkpointed, not logged: sign again every
+        // committed link whose share the last checkpoint missed, so this keeper
+        // serves its share of every link it committed.
+        let items: Vec<round::Item> = streams
+            .iter()
+            .flat_map(|(&id, state)| round::links(keeper, &history, id, state, LinkIndex(0)))
+            .collect();
+        if !items.is_empty() {
+            let shares = round::sign(keeper, &history, &items);
+            wal.dirty
+                .extend(round::keep(keeper, &mut streams, &items, &shares));
+            wal.bootstrap = true;
         }
         timed::verify_retained(&streams, &mut wal.reader)?;
         let stages = timed::Stages::open(path, &streams, clock.is_some())?;
@@ -561,11 +547,6 @@ impl Engine {
                 replies.push(reply(work.done, (Ok(listed), None)));
                 continue;
             }
-            if let Request::Authenticated { stream, request } = &work.request {
-                let answer = self.authenticated(*stream, request);
-                replies.push(reply(work.done, (answer, None)));
-                continue;
-            }
             if let Request::Leaves { stream, .. }
             | Request::Path { stream, .. }
             | Request::Consistency { stream, .. } = work.request
@@ -656,12 +637,34 @@ impl Engine {
                             } => (from, max, wait_ms != 0, false),
                             _ => unreachable!(),
                         };
+                        // A read also serves the records a stored certified
+                        // head covers above this keeper's head (section 9).
+                        let through = if recover {
+                            through
+                        } else {
+                            let above = self
+                                .ledger
+                                .above_head(id, state, &mut self.wal.reader)
+                                .map_or(0, |leaves| leaves.len() as u64);
+                            Lsn(through.0.max(state.view.head.0 + above))
+                        };
                         let changed =
                             (wait && max != 0 && from > through).then(|| state.changed.subscribe());
                         let page = if recover {
                             state.recover(id, from, max, through, &mut self.wal.reader)?
                         } else {
-                            state.page(from, max, through, &mut self.wal.reader)?
+                            match state.page(from, max, through, &mut self.wal.reader)? {
+                                Reply::Records {
+                                    floor,
+                                    records,
+                                    head,
+                                } => Reply::Records {
+                                    floor,
+                                    records,
+                                    head: head.max(through),
+                                },
+                                page => page,
+                            }
                         };
                         replies.push(reply(work.done, (Ok(page), changed)));
                         continue;
@@ -823,6 +826,10 @@ impl Engine {
         } else {
             round::sign(self.keeper, &self.history, &items)
         };
+        // Checkpoints persist the kept shares; a restart before one signs again.
+        self.wal
+            .dirty
+            .extend(round::keep(self.keeper, &mut self.streams, &items, &shares));
         for &id in changed {
             if let Some(state) = self.streams.get_mut(&id) {
                 state.signed = (state.view.head, state.view.chain_head);
@@ -848,21 +855,6 @@ impl Engine {
             }
         }
         Ok(())
-    }
-}
-
-impl Engine {
-    /// Answer an authenticated-history request without touching the WAL.
-    #[cfg(feature = "stream")]
-    fn authenticated(&mut self, id: StreamId, body: &Bytes) -> CallResult {
-        self.ledger
-            .answer(id, self.streams.get(&id), body, &mut self.wal.reader)
-            .map_err(|_| TransportError::TimedOut)
-    }
-
-    #[cfg(not(feature = "stream"))]
-    fn authenticated(&mut self, _: StreamId, _: &Bytes) -> CallResult {
-        Ok(Reply::Refused(Refusal::Unauthorized))
     }
 }
 

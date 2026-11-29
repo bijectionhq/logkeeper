@@ -14,11 +14,12 @@ the keeper's chain rules from `verification/writer-driven-endgame.md`, sections
 - **Sign only committed facts.** The signed size is the committed head
   (`signed_size`); a head statement needs membership in the ensemble at the chain
   head, a valid cut and the leaves through the head (`may_sign_head`); a link
-  statement enters the round in which the link commits, from a member of the
-  ensemble before it (`may_sign_link`).
+  statement enters a round once the link commits and this keeper's share of it is
+  missing, from a member of the ensemble before it (`may_sign_link`); the keeper
+  keeps that share in its chain.
 - **Admission and staleness.** A learner admits itself only with a complete ledger
-  and the whole assigned tail (`may_admit`); a seal behind the committed chain head
-  is stale (`stale`); a committed link is never replaced (`may_replace_link`).
+  and the whole assigned tail (`may_admit`); a seal behind a committed link that
+  moves the ensemble is stale (`stale`); a committed link is never replaced (`may_replace_link`).
 
 `laws.rs` states the independent checks. Each control changes one shipped
 function and its contract together, so production still verifies and the

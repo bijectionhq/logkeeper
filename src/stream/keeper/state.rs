@@ -622,12 +622,15 @@ impl Stream {
         self.touched = self.touched.checked_sub(by).expect("aged within the clock");
     }
 
-    /// The links this keeper committed after the caller's chain head, when it
-    /// has committed more than the caller knows.
+    /// The links this keeper committed after the caller's chain head, when
+    /// one of them moves the ensemble the caller would seal.
     fn stale(&self, requested: LinkIndex) -> Option<Vec<CertifiedLink>> {
         let chain = self.chain.as_ref()?;
-        chain::stale(requested.0, self.view.chain_head.0)
-            .then(|| chain.after(requested, self.view.chain_head))
+        let newer = chain.after(requested, self.view.chain_head);
+        let moved = newer
+            .iter()
+            .any(|link| matches!(link.link.kind, LinkKind::Reconfigure { .. }));
+        chain::stale(requested.0, self.view.chain_head.0, moved).then_some(newer)
     }
 
     /// Whether `request` carries a certified head or link shares this keeper
@@ -643,13 +646,10 @@ impl Stream {
             return false;
         };
         newer_head(self.view.certified.as_ref(), &certified.head)
-            || certified.links.iter().any(|link| {
-                self.chain.as_ref().is_some_and(|chain| {
-                    chain.link(link.link.index).is_some_and(|held| {
-                        held.link == link.link && held.shares.len() < link.shares.len()
-                    })
-                })
-            })
+            || certified
+                .links
+                .iter()
+                .any(|link| self.chain.as_ref().is_some_and(|chain| chain.adds(link)))
     }
 
     pub fn page(

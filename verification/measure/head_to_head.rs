@@ -34,8 +34,8 @@ use std::{
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use journal_contract::{Epoch, Journal, JournalError, Lsn, StreamId};
+use journal_history::History as _;
 use logkeeper::stream::{
-    authenticated::{KeeperKeys, TrustedKeeper},
     consensus::{CLUSTER_VERSION_CURRENT, ConsensusJournal, JournalConfig},
     keeper::{Sweep, SweepError, sweep_idle},
     transport::{Credentials, TcpTransport},
@@ -543,9 +543,9 @@ struct Cluster {
     url: String,
     journal_config: Option<JournalConfig>,
     credentials: BTreeMap<&'static str, Credentials>,
-    /// The generated keeper key set when the writer-driven keepers keep
-    /// authenticated (signed) history; `None` otherwise.
-    keys: Option<KeeperKeys>,
+    /// Whether the run measures signed history: cuts over certified heads.
+    /// Every writer-driven keeper signs its committed heads.
+    signed: bool,
     _local: tempfile::TempDir,
 }
 
@@ -706,36 +706,7 @@ impl Cluster {
                 running: false,
             });
         }
-        // One fresh Ed25519 history key per keeper, spare included, and the
-        // key set that installs them all, generated for this run only.
-        let mut signing = BTreeMap::new();
-        let keys = if authenticated {
-            let random = ring::rand::SystemRandom::new();
-            let mut keepers = Vec::new();
-            for node in &nodes {
-                let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&random)
-                    .map_err(|_| "Ed25519 key generation failed")?;
-                let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-                    .map_err(|_| "Ed25519 key parse failed")?;
-                use ring::signature::KeyPair as _;
-                let public: [u8; 32] = pair.public_key().as_ref().try_into()?;
-                keepers.push(TrustedKeeper {
-                    identity: node.uuid,
-                    keys: vec![public],
-                });
-                signing.insert(node.name, pkcs8.as_ref().to_vec());
-            }
-            let keys = KeeperKeys {
-                journal: Uuid::new_v4(),
-                keepers,
-            };
-            if !keys.valid() {
-                return Err("generated keeper key set is invalid".into());
-            }
-            Some(keys)
-        } else {
-            None
-        };
+        let signed = authenticated;
         let primaries = &nodes[..3];
         let url = format!(
             "logkeeper+tls://{}",
@@ -807,28 +778,6 @@ impl Cluster {
                     )
                     .await?;
                     config["history"] = json!({"keys": [format!("{}/history/key.pk8", node.path)]});
-                    if let Some(keys) = &keys {
-                        let hex = signing[node.name]
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>();
-                        opts.call(
-                            node.host,
-                            json!({"op": "write", "path": format!("{}/auth/history.pk8", node.dir),
-                                "hex": hex, "mode": 0o600}),
-                        )
-                        .await?;
-                        opts.call(
-                            node.host,
-                            json!({"op": "write", "path": format!("{}/auth/keeper-keys.json", node.dir),
-                                "data": serde_json::to_string(keys)?}),
-                        )
-                        .await?;
-                        config["authenticated"] = json!({
-                            "signer_pkcs8_file": format!("{}/auth/history.pk8", node.path),
-                            "keys_file": format!("{}/auth/keeper-keys.json", node.path),
-                        });
-                    }
                     config
                 }
                 Backend::Consensus => {
@@ -893,7 +842,7 @@ impl Cluster {
             url,
             journal_config,
             credentials,
-            keys,
+            signed,
             _local: local,
         };
         let started = Instant::now();
@@ -1013,10 +962,7 @@ impl Cluster {
                 let ensemble = [keepers[0], keepers[1], keepers[2]];
                 let _ = PLACEMENT.set(ensemble);
                 let writer = Writer::new(Arc::new(transport), keepers, anchor(ensemble))?;
-                Handle::Writer(match &self.keys {
-                    Some(keys) => writer.with_authentication(keys.clone())?,
-                    None => writer,
-                })
+                Handle::Writer(writer)
             }
             Backend::Consensus => Handle::Consensus(ConsensusJournal::new(
                 credentials,
@@ -1167,25 +1113,29 @@ async fn seed(handle: &Handle, ids: impl IntoIterator<Item = u64>) -> Result<Vec
 /// handle has a key set; `Null` otherwise. Returns latency stats and failures.
 async fn certify_all(
     handle: &Handle,
+    signed: bool,
     ids: impl IntoIterator<Item = u64>,
     size: Option<u64>,
 ) -> Result<Value> {
     let Handle::Writer(writer) = handle else {
         return Ok(Value::Null);
     };
-    if writer.keeper_keys().is_none() {
+    if !signed {
         return Ok(Value::Null);
     }
     let outcomes: Vec<std::result::Result<Duration, String>> = stream::iter(ids)
         .map(|id| async move {
             let start = Instant::now();
-            retry(|| writer.authenticated_head(stream(id), size))
-                .await
-                .map(|signed| {
-                    debug_assert!(signed.head.size == size.unwrap_or(signed.head.size));
-                    start.elapsed()
-                })
-                .map_err(|error| format!("{error}"))
+            retry(|| async move {
+                let size = match size {
+                    Some(size) => Lsn(size),
+                    None => writer.head(stream(id)).await?,
+                };
+                writer.cut(stream(id), size).await
+            })
+            .await
+            .map(|_| start.elapsed())
+            .map_err(|error| format!("{error}"))
         })
         .buffer_unordered(PARALLEL)
         .collect()
@@ -1321,7 +1271,7 @@ async fn commit(
     let after = cluster.resources().await?;
     // Outside the measured interval: every stream's final head must certify,
     // which shows the keepers ingested every committed leaf.
-    let certified = certify_all(&handle, 1..=streams, Some(passes * width)).await?;
+    let certified = certify_all(&handle, cluster.signed, 1..=streams, Some(passes * width)).await?;
     Ok(
         json!({"case": "commit", "streams": streams, "batch": width, "passes": passes,
         "certify_final_head": certified,
@@ -1361,7 +1311,7 @@ async fn head(cluster: &Cluster, streams: u64) -> Result<Value> {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let signed = matches!(&writer, Handle::Writer(w) if w.keeper_keys().is_some());
+        let signed = cluster.signed && matches!(&writer, Handle::Writer(_));
         let mut callers = vec![("writer", &writer, false), ("observer", &observer, false)];
         if signed {
             callers.push(("writer signed", &writer, true));
@@ -1376,12 +1326,15 @@ async fn head(cluster: &Cluster, streams: u64) -> Result<Value> {
                     for _ in 0..2000u64.div_ceil(streams).max(32) {
                         let start = Instant::now();
                         let stream = stream(id);
-                        // A signed head is a linearizable head read plus two
-                        // keeper signatures over its Merkle root, verified
-                        // against the key set by the writer.
+                        // A signed head is a linearizable head read plus a cut
+                        // over a certified head, verified against the anchor.
                         let result = match handle {
                             Handle::Writer(writer) if certify => {
-                                writer.authenticated_head(stream, None).await.map(|_| ())
+                                async {
+                                    let size = writer.head(stream).await?;
+                                    writer.cut(stream, size).await.map(|_| ())
+                                }
+                                .await
                             }
                             _ => handle.journal().head(stream).await.map(|_| ()),
                         };
@@ -1572,7 +1525,7 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
     let mut setup = serde_json::Map::new();
     match cluster.backend {
         Backend::Writer => {
-            let before_loss = certify_all(&handle, 1..=streams, None).await?;
+            let before_loss = certify_all(&handle, cluster.signed, 1..=streams, None).await?;
             drop(handle);
             // The learner is an idle keeper started before the loss, as the
             // consensus spare runs from the start.
@@ -1590,16 +1543,11 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             let ensemble = [ids[0], ids[1], ids[2]];
             // The sweep puts the learner in the lost keeper's slot.
             let moved = [ids[3], ids[1], ids[2]];
-            // With authentication, the repairer seeds each moved stream's
-            // ledger right after its sweep, as `repair::seed_repaired` does.
-            let seeder = match &cluster.keys {
-                Some(keys) => {
-                    Some(
-                        Writer::new(transport.clone(), ids, anchor(ensemble))?
-                            .with_authentication(keys.clone())?,
-                    )
-                }
-                None => None,
+            // A signed run checks the moved streams' cuts after the sweep.
+            let seeder = if cluster.signed {
+                Some(Writer::new(transport.clone(), ids, anchor(ensemble))?)
+            } else {
+                None
             };
             let start = Instant::now();
             let killed = cluster.kill(0).await?;
@@ -1626,11 +1574,7 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
                                     result.map_err(|error| format!("stream {id}: {error}"))?;
                                     let swept = start.elapsed();
                                     if let Some(seeder) = seeder {
-                                        let stream = stream(id);
-                                        seeder.bind_ensemble(stream, moved)?;
-                                        retry(|| seeder.seed_authenticated(stream))
-                                            .await
-                                            .map_err(|error| format!("seed {id}: {error}"))?;
+                                        let _ = seeder.bind_ensemble(stream(id), moved);
                                     }
                                     return Ok::<_, BenchError>((swept, start.elapsed()));
                                 }
@@ -1649,10 +1593,10 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             let mut check = Value::Null;
             if let Some(seeder) = &seeder {
                 let after_repair =
-                    certify_all(&Handle::Writer(seeder.clone()), 1..=streams, None).await?;
+                    certify_all(&Handle::Writer(seeder.clone()), true, 1..=streams, None).await?;
                 let killed_b = cluster.kill(1).await?;
                 let without_b =
-                    certify_all(&Handle::Writer(seeder.clone()), 1..=streams, None).await?;
+                    certify_all(&Handle::Writer(seeder.clone()), true, 1..=streams, None).await?;
                 check = json!({"after_repair": after_repair, "kill_b": killed_b,
                     "spare_and_c_only": without_b});
             }

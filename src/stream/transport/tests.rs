@@ -334,7 +334,6 @@ async fn writer_round_trips_through_three_tls_keepers() {
             history: test_history(dir, keeper),
             clock: None,
             sync_mode: SyncMode::Fsync,
-            authenticated: None,
         };
         tasks.push(tokio::spawn(config.serve(listener, stop.clone())));
         routes.push(format!("{keeper}@{listen}"));
@@ -473,7 +472,6 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
         history: test_history(dir, keeper),
         clock: None,
         sync_mode: SyncMode::Fsync,
-        authenticated: None,
     };
     let stop = CancellationToken::new();
     let task = tokio::spawn(config.serve(listener, stop.clone()));
@@ -644,7 +642,6 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
             history: test_history(dir, keeper),
             clock: None,
             sync_mode: SyncMode::Fsync,
-            authenticated: None,
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(config.serve(listener, stop.clone()));
@@ -819,7 +816,6 @@ async fn a_client_starts_with_one_keeper_unreachable() {
             history: test_history(dir, keeper),
             clock: None,
             sync_mode: SyncMode::Fsync,
-            authenticated: None,
         };
         tasks.push(tokio::spawn(config.serve(listener, stop.clone())));
     }

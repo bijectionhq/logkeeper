@@ -9,7 +9,6 @@ use tokio::sync::Notify;
 use super::*;
 
 #[cfg(feature = "stream")]
-mod authenticated;
 mod chain;
 #[cfg(feature = "stream")]
 mod timed_original;

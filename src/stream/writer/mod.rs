@@ -1,12 +1,11 @@
 //! Writer-driven stream journal over an authenticated keeper transport.
 
 mod append;
-#[cfg(feature = "stream")]
-mod authenticated;
 mod authority;
 mod certify;
 pub(super) mod decision;
 mod head;
+mod history;
 mod read;
 mod recovery;
 mod timed;
@@ -57,9 +56,6 @@ pub struct Writer {
     streams: Arc<Mutex<HashMap<StreamId, Arc<Stream>>>>,
     seal_policy: Option<Arc<dyn SealPolicy>>,
     timed_authority: Option<Arc<timed::Authority>>,
-    /// The installed keeper key set for authenticated history proofs.
-    #[cfg(feature = "stream")]
-    authentication: Option<Arc<super::authenticated::KeeperKeys>>,
 }
 
 struct Io {
@@ -68,11 +64,6 @@ struct Io {
     proposal: u128,
     /// Most pending records one lane sends in a single keeper append.
     append_records: usize,
-    /// One authenticated-history seed at a time per stream and target keeper. A
-    /// keeper stages one seed per stream, so two concurrent seeds would restart
-    /// each other's staging.
-    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
-    seeding: Mutex<HashMap<(StreamId, KeeperId), Arc<AsyncMutex<()>>>>,
 }
 
 type Heads = Vec<oneshot::Sender<Result<Lsn>>>;
@@ -124,7 +115,6 @@ impl Writer {
                 transport: Arc::new(Certifying::new(transport, CERTIFY_INTERVAL)),
                 proposal: uuid::Uuid::new_v4().as_u128(),
                 append_records: append::APPEND_RECORDS,
-                seeding: Mutex::default(),
             }),
             keepers,
             journal: Arc::new(Mutex::new(VerifiedJournal::new(&anchor))),
@@ -132,8 +122,6 @@ impl Writer {
             streams: Arc::default(),
             seal_policy: None,
             timed_authority: None,
-            #[cfg(feature = "stream")]
-            authentication: None,
         })
     }
 
@@ -142,7 +130,6 @@ impl Writer {
             transport: Arc::new(Certifying::new(self.io.transport.inner().clone(), interval)),
             proposal: self.io.proposal,
             append_records,
-            seeding: Mutex::default(),
         });
         self
     }
@@ -232,10 +219,18 @@ impl Writer {
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
             match recovery::choose(&self.io, stream, epoch).await? {
                 Chosen::History(history) => *recovery = Some(history),
-                Chosen::Stale(links) => {
-                    // A member holds a newer committed chain. Follow its verified
-                    // links; the caller then seals on the ensemble they name.
-                    self.advance(stream, &links);
+                Chosen::Stale(reports) => {
+                    // Members hold a newer committed chain. Follow it as far as
+                    // its links verify, with the shares every member keeps; the
+                    // caller then seals on the ensemble it names.
+                    let stale = reports.into_iter().map(|(_, links)| links).collect();
+                    if let Ok(known) = self.chain_of_with(stream.id, stale).await
+                        && known.head > stream.chain_head()
+                    {
+                        let next =
+                            self.rebind(stream, known.ensemble, Some(known.chain), known.head);
+                        *next.links.lock() = known.links;
+                    }
                     return Err(JournalError::Unavailable);
                 }
             }
@@ -340,49 +335,6 @@ impl Writer {
         };
         Ok((ensemble != stream.ensemble)
             .then(|| self.rebind(stream, ensemble, stream.chain.clone(), stream.chain_head())))
-    }
-
-    /// Follow the links that members refusing a seal as stale sent: as far
-    /// as they verify, then as far as a majority of each link's governing
-    /// ensemble sent it.
-    fn advance(
-        &self,
-        stream: &Arc<Stream>,
-        reports: &[(KeeperId, Vec<journal_history::CertifiedLink>)],
-    ) -> Option<Arc<Stream>> {
-        let start = stream.chain.as_ref()?;
-        let chain = reports
-            .iter()
-            .map(|(_, links)| Self::follow_links(start, links))
-            .max_by_key(|chain| chain.checkpoint().index)?;
-        let served: Vec<(KeeperId, Vec<journal_history::Link>)> = reports
-            .iter()
-            .map(|(keeper, links)| {
-                (
-                    *keeper,
-                    links.iter().map(|link| link.link.clone()).collect(),
-                )
-            })
-            .collect();
-        // Links past the verified chain extend from the head this writer
-        // already knows.
-        let known = if chain.checkpoint().index >= stream.chain_head() {
-            authority::Known::served(chain, &served)
-        } else {
-            authority::Known {
-                chain,
-                head: stream.chain_head(),
-                ensemble: stream.ensemble,
-                deleted: false,
-                links: stream.known_links(),
-            }
-            .extend(&served)
-        };
-        (known.head > stream.chain_head()).then(|| {
-            let next = self.rebind(stream, known.ensemble, Some(known.chain), known.head);
-            *next.links.lock() = known.links;
-            next
-        })
     }
 
     fn rebind(

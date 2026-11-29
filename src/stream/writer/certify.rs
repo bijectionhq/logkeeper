@@ -200,7 +200,6 @@ impl Certifying {
         &self.transport
     }
 
-    #[cfg(test)]
     pub(super) fn interval(&self) -> Duration {
         self.interval
     }

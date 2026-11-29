@@ -831,12 +831,14 @@ EBegin ==
                                                  !.startEns = LinkEns(Committed,s)]]
     /\ UNCHANGED <<ks,votes,signed,fenced>>
 
-\* Seal: a keeper with a newer committed chain head refuses Stale. A promise
-\* can land while its reply goes missing.
+\* Seal: a keeper that committed a link moving the ensemble after the
+\* proposer's start refuses Stale; newer links on the start ensemble move no
+\* member, so it promises and the election adopts them. A promise can land
+\* while its reply goes missing.
 EPromise(k) ==
     LET p == ps[2] kp == ks[k] IN
     /\ p.phase = "seal" /\ k \notin p.prom /\ kp.joined /\ kp.promised <= 2
-    /\ kp.chead <= p.start
+    /\ \A j \in (p.start+1)..kp.chead : LinkEns(kp.log,j) = p.startEns
     /\ ks' = [ks EXCEPT ![k].promised = 2]
     /\ \E delivered \in BOOLEAN :
          /\ ~delivered => LostReplies /\ Unanswered = 0

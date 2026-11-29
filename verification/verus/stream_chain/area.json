@@ -198,19 +198,19 @@
       "mutate": [
         {
           "file": "src/stream/keeper/chain.rs",
-          "find": "    requested < chain_head\n}",
-          "replace": "    let _ = (requested, chain_head);\n    false\n}"
+          "find": "    requested < chain_head && moved\n}",
+          "replace": "    let _ = (requested, chain_head, moved);\n    false\n}"
         },
         {
           "file": "src/stream/keeper/chain.rs",
-          "find": "ensures out == (requested < chain_head)))]",
+          "find": "ensures out == (requested < chain_head && moved)))]",
           "replace": "ensures out == false))]"
         }
       ],
       "expect": [
         {
           "file": "verification/verus/stream_chain/laws.rs",
-          "function": "a_seal_behind_the_committed_chain_is_stale",
+          "function": "a_seal_behind_a_committed_move_is_stale",
           "category": "assertion failed"
         }
       ],

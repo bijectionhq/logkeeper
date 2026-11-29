@@ -7,7 +7,7 @@ use journal_contract::{Genesis, Identity, Journal, JournalError, Lsn};
 use journal_history::{Chain, LinkIndex, LinkKind, Member, StreamGenesis, next_link, sign_round};
 
 use super::{
-    E1, E2, STREAM, STREAM_GENESIS, genesis,
+    E1, E2, E3, STREAM, STREAM_GENESIS, genesis,
     keeper::{self, ANCHOR, Fault, KEEPERS, Kind, Network, ROSTER},
     record, started, writer,
 };
@@ -230,7 +230,7 @@ async fn stream_chain(network: &Arc<Network>) -> Chain {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stale_seal_follows_the_links_a_majority_sends_to_the_new_ensemble() {
+async fn a_stale_seal_follows_verified_links_to_the_new_ensemble() {
     let (network, _) = started().await;
     let mut chain = stream_chain(&network).await;
     let link = reconfigure(&mut chain, KEEPERS[3]);
@@ -263,4 +263,93 @@ async fn a_stale_seal_from_one_member_moves_nothing() {
             .iter()
             .all(|keeper| *keeper != KEEPERS[3])
     );
+}
+
+/// The keepers whose shares `keeper` serves with each link of the stream.
+async fn served_shares(network: &Arc<Network>, keeper: KeeperId) -> Vec<Vec<KeeperId>> {
+    use crate::stream::wire::{Reply, Request, Transport};
+
+    let Ok(Reply::Chain { links, .. }) = network
+        .client(9)
+        .call(
+            keeper,
+            Request::Chain {
+                stream: *STREAM,
+                from: LinkIndex(0),
+            },
+        )
+        .await
+    else {
+        panic!("the keeper serves the stream's chain");
+    };
+    links
+        .iter()
+        .map(|link| link.shares.iter().map(|share| share.keeper).collect())
+        .collect()
+}
+
+/// A writer that stops right after its seal never piggybacks the `Seal`
+/// link's certificate (this network delivers no shares to writers at all).
+/// Every keeper kept its own share of the link it committed, so a new writer
+/// certifies the link from the shares two members serve, follows it, and
+/// seals after it.
+#[tokio::test(start_paused = true)]
+async fn a_new_writer_certifies_and_follows_a_seal_whose_writer_stopped() {
+    let (network, first) = started().await;
+    drop(first);
+    for &keeper in &KEEPERS[..3] {
+        assert_eq!(
+            served_shares(&network, keeper).await,
+            vec![vec![keeper]],
+            "only the keeper's own share of the seal link"
+        );
+    }
+    let successor = writer(&network, 2);
+    let known = successor.chain_of(*STREAM).await.unwrap();
+    assert_eq!(known.head, LinkIndex(1));
+    assert_eq!(
+        known.certified[0]
+            .shares
+            .iter()
+            .map(|share| share.keeper)
+            .collect::<BTreeSet<_>>(),
+        KEEPERS[..3].iter().copied().collect(),
+        "the merged shares of every member"
+    );
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(0)));
+    let shares = served_shares(&network, KEEPERS[0]).await;
+    assert_eq!(shares.len(), 2, "the successor's seal link follows");
+    assert_eq!(shares[1], vec![KEEPERS[0]]);
+}
+
+/// With one of the two keepers that committed a writer's last seal down, the
+/// seal's link has a single reachable share and cannot be certified yet. The
+/// next writer still seals on the other majority: newer `Seal` links move no
+/// member, so the keeper holding them promises instead of refusing as stale,
+/// and the election adopts them. Committing them on the third keeper adds the
+/// share that certifies them.
+#[tokio::test(start_paused = true)]
+async fn a_seal_behind_an_uncertified_seal_link_adopts_it() {
+    let (network, first) = started().await;
+    drop(first);
+    network.down(KEEPERS[2], true);
+    assert_eq!(writer(&network, 2).seal(*STREAM, E2).await, Ok(Lsn(0)));
+    network.down(KEEPERS[1], true);
+    network.down(KEEPERS[2], false);
+    let third = writer(&network, 3);
+    assert_eq!(
+        third.chain_of(*STREAM).await.unwrap().head,
+        LinkIndex(1),
+        "link 2 has one reachable share"
+    );
+    assert_eq!(third.seal(*STREAM, E3).await, Ok(Lsn(0)));
+    let shares = served_shares(&network, KEEPERS[2]).await;
+    assert_eq!(shares.len(), 3);
+    assert_eq!(
+        shares[1],
+        vec![KEEPERS[2]],
+        "the third keeper signs link 2 once it commits"
+    );
+    network.down(KEEPERS[1], false);
+    assert_eq!(third.chain_of(*STREAM).await.unwrap().head, LinkIndex(3));
 }

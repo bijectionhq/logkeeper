@@ -46,26 +46,17 @@ pub(super) struct Ledger {
     directory: PathBuf,
     files: HashMap<StreamId, Leaves>,
     seeds: HashMap<StreamId, Seeding>,
-    /// Interim (P5 serves history through the proof reads): the key set and
-    /// signer of `Request::Authenticated`.
-    #[cfg(feature = "stream")]
-    legacy: Option<legacy::Authentication>,
 }
 
-/// The roots of one frontier, over the leaf hashes and, while the legacy
-/// protocol lasts, over the legacy leaf hashes.
+/// The root of one prefix of the leaves.
 #[derive(Clone, Default)]
 struct Frontiers {
     history: Frontier,
-    #[cfg(feature = "stream")]
-    legacy: crate::stream::authenticated::Frontier,
 }
 
 impl Frontiers {
     fn push(&mut self, leaf: &Leaf) {
         self.history.push(leaf.hash());
-        #[cfg(feature = "stream")]
-        self.legacy.push(legacy::leaf(leaf).hash());
     }
 }
 
@@ -107,8 +98,6 @@ impl Ledger {
             directory,
             files: HashMap::new(),
             seeds: HashMap::new(),
-            #[cfg(feature = "stream")]
-            legacy: None,
         })
     }
 
@@ -207,8 +196,56 @@ impl Ledger {
         Ok(Some(frontier.root()))
     }
 
+    /// The leaves of the records above this keeper's head through its stored
+    /// certified head, when its own records there are the certified ones: the
+    /// root over its ledger and those records equals the certified root. Every
+    /// record at or below a certified head is committed, so a lone survivor
+    /// serves them although it never learned their publication (section 9).
+    /// Empty otherwise. They are derived on each use and never stored.
+    pub(super) fn above_head(
+        &mut self,
+        id: StreamId,
+        state: &Stream,
+        reader: &mut ExtentReader,
+    ) -> io::Result<Vec<Leaf>> {
+        let view = &state.view;
+        let Some(certified) = view
+            .certified
+            .as_ref()
+            .and_then(|certificate| certificate.statement.head().copied())
+            .filter(|head| {
+                head.stream == id && view.head.0 < head.size && head.size <= view.tail.0
+            })
+        else {
+            return Ok(Vec::new());
+        };
+        if state.deleted || state.departed {
+            return Ok(Vec::new());
+        }
+        self.ingest(id, state, reader, u64::MAX)?;
+        let file = load(&mut self.files, &self.directory, id, state)?;
+        if file.ingested != view.head.0 {
+            return Ok(Vec::new());
+        }
+        let mut frontier = file.frontiers.history.clone();
+        let mut leaves = Vec::new();
+        for at in view.head.0 + 1..=certified.size {
+            let Ok(leaf) = leaf_of(state, id, Lsn(at), reader) else {
+                return Ok(Vec::new());
+            };
+            frontier.push(leaf.hash());
+            leaves.push(leaf);
+        }
+        Ok(if frontier.root() == certified.root {
+            leaves
+        } else {
+            Vec::new()
+        })
+    }
+
     /// Answer a proof read: `Leaves`, `Path` or `Consistency`. Any holder
-    /// serves it, members, learners and lone survivors alike.
+    /// serves it, members, learners and lone survivors alike, through its head
+    /// or the certified head above it ([`Self::above_head`]).
     pub(super) fn read(
         &mut self,
         id: StreamId,
@@ -227,17 +264,40 @@ impl Ledger {
             return refuse(Refusal::Departed);
         }
         self.ingest(id, state, reader, u64::MAX)?;
-        let head = state.view.head;
+        let above = self.above_head(id, state, reader)?;
+        let head = Lsn(state.view.head.0 + above.len() as u64);
         let file = load(&mut self.files, &self.directory, id, state)?;
-        let ingested = file.ingested;
+        // The stored leaves, then the certified ones above the head.
+        let ingested = if above.is_empty() {
+            file.ingested
+        } else {
+            head.0
+        };
+        let stored = file.ingested;
+        let leaves = |from: u64, through: u64| -> io::Result<Vec<Leaf>> {
+            let mut leaves = read_leaves(&file.path, id, from, through.min(stored))?;
+            leaves.extend(
+                above
+                    .iter()
+                    .filter(|leaf| (from.max(stored + 1)..=through).contains(&leaf.at.0))
+                    .copied(),
+            );
+            Ok(leaves)
+        };
+        let tree = |size: u64| -> io::Result<Tree<Leaf>> {
+            let mut tree = Tree::default();
+            tree.extend(leaves(1, size)?)
+                .map_err(|_| invalid("damaged history ledger"))?;
+            Ok(tree)
+        };
         let gap = Refusal::Gap {
             head: Lsn(ingested),
         };
-        let above = Refusal::AboveHead { head };
+        let beyond = Refusal::AboveHead { head };
         match *request {
             Request::Leaves { from, max, .. } => {
                 if from.0 == 0 || from > head {
-                    return refuse(above);
+                    return refuse(beyond);
                 }
                 if from.0 > ingested {
                     return refuse(gap);
@@ -245,33 +305,36 @@ impl Ledger {
                 let max = (max as usize).clamp(1, LEAF_PAGE) as u64;
                 let end = head.0.min(ingested).min(from.0 + max - 1);
                 Ok(Reply::Leaves {
-                    leaves: read_leaves(&file.path, id, from.0, end)?,
+                    leaves: leaves(from.0, end)?,
                 })
             }
             Request::Path { at, size, .. } => {
                 if at.0 == 0 || at > size || size > head {
-                    return refuse(above);
+                    return refuse(beyond);
                 }
                 if size.0 > ingested {
                     return refuse(gap);
                 }
-                let tree = tree(&file.path, id, size.0)?;
+                let tree = tree(size.0)?;
                 match (tree.leaf(at)?, tree.inclusion(at, size.0)) {
                     (Some(leaf), Ok(path)) => Ok(Reply::Path { leaf, path }),
-                    _ => refuse(above),
+                    _ => refuse(beyond),
                 }
             }
             Request::Consistency { earlier, later, .. } => {
                 if earlier > later || later > head {
-                    return refuse(above);
+                    return refuse(beyond);
                 }
                 if later.0 > ingested {
                     return refuse(gap);
                 }
-                let tree = tree(&file.path, id, later.0)?;
-                match (tree.root_at(earlier.0), tree.consistency(earlier.0, later.0)) {
+                let tree = tree(later.0)?;
+                match (
+                    tree.root_at(earlier.0),
+                    tree.consistency(earlier.0, later.0),
+                ) {
                     (Ok(root), Ok(path)) => Ok(Reply::Consistency { root, path }),
-                    _ => refuse(above),
+                    _ => refuse(beyond),
                 }
             }
             _ => refuse(Refusal::Unauthorized),
@@ -515,13 +578,6 @@ fn read_leaves(path: &Path, id: StreamId, from: u64, through: u64) -> io::Result
     Ok(leaves)
 }
 
-fn tree(path: &Path, id: StreamId, size: u64) -> io::Result<Tree<Leaf>> {
-    let mut tree = Tree::default();
-    tree.extend(read_leaves(path, id, 1, size)?)
-        .map_err(|_| invalid("damaged history ledger"))?;
-    Ok(tree)
-}
-
 /// The leaf of the retained committed record at `at`.
 pub(super) fn leaf_of(
     state: &Stream,
@@ -600,236 +656,6 @@ fn decode_leaf(stream: StreamId, record: &[u8; RECORD_BYTES]) -> Option<Leaf> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-/// Interim (P5 deletes `stream::authenticated` and serves history through
-/// the proof reads): `Request::Authenticated`, signed with the operator's
-/// legacy key set.
-#[cfg(feature = "stream")]
-pub(super) mod legacy {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::stream::authenticated::{
-        self, Frontier, Head, KeeperKeys, SignedHead, Signer,
-        protocol::{self, AuthReply, AuthRequest, LEAF_PAGE},
-    };
-
-    /// The operator-installed signing key of this keeper and the fleet's key set.
-    pub struct Authentication {
-        pub signer: Signer,
-        pub keys: Arc<KeeperKeys>,
-    }
-
-    pub(super) fn leaf(leaf: &Leaf) -> authenticated::Leaf {
-        authenticated::Leaf {
-            stream: leaf.stream,
-            at: leaf.at,
-            writer_epoch: leaf.writer_epoch,
-            payload_sha256: leaf.payload_sha256,
-            timing: leaf.timing.map(|timing| authenticated::Timing {
-                exclusive_cutoff_micros: timing.exclusive_cutoff_micros,
-                receiver_certificate_sha256: timing.receiver_certificate_sha256,
-                quorum_sync_upper_micros: timing.quorum_sync_upper_micros,
-                evidence_sha256: timing.evidence_sha256,
-            }),
-        }
-    }
-
-    fn unleaf(leaf: &authenticated::Leaf) -> Leaf {
-        Leaf {
-            stream: leaf.stream,
-            at: leaf.at,
-            writer_epoch: leaf.writer_epoch,
-            payload_sha256: leaf.payload_sha256,
-            timing: leaf.timing.map(|timing| Timing {
-                exclusive_cutoff_micros: timing.exclusive_cutoff_micros,
-                receiver_certificate_sha256: timing.receiver_certificate_sha256,
-                quorum_sync_upper_micros: timing.quorum_sync_upper_micros,
-                evidence_sha256: timing.evidence_sha256,
-            }),
-        }
-    }
-
-    impl Ledger {
-        pub(in crate::stream::keeper) fn with_legacy(
-            mut self,
-            authentication: Authentication,
-        ) -> io::Result<Self> {
-            if authentication.signer.journal() != authentication.keys.journal
-                || !authentication.keys.valid()
-            {
-                return Err(invalid(
-                    "the history signer and key set name different journals",
-                ));
-            }
-            self.legacy = Some(authentication);
-            Ok(self)
-        }
-
-        pub(in crate::stream::keeper) fn answer(
-            &mut self,
-            id: StreamId,
-            state: Option<&Stream>,
-            body: &[u8],
-            reader: &mut ExtentReader,
-        ) -> io::Result<Reply> {
-            let Some(legacy) = self.legacy.as_ref() else {
-                return protocol::encode(&AuthReply::Unsupported).map(Reply::Authenticated);
-            };
-            let journal = legacy.signer.journal();
-            let signer_keeper = legacy.signer.keeper();
-            let keys = legacy.keys.clone();
-            let Ok(request) = protocol::decode::<AuthRequest>(body) else {
-                return Ok(Reply::Refused(Refusal::Unauthorized));
-            };
-            let Some(state) = state else {
-                return Ok(Reply::Refused(Refusal::NotFound));
-            };
-            if state.deleted {
-                return Ok(Reply::Refused(Refusal::Deleted));
-            }
-            if state.departed {
-                return Ok(Reply::Refused(Refusal::Departed));
-            }
-            self.ingest(id, state, reader, u64::MAX)?;
-            let view = &state.view;
-            let floor = view.floor;
-            let head = view.head;
-            let ingested = load(&mut self.files, &self.directory, id, state)?.ingested;
-            let missing = AuthReply::Missing { ingested, floor };
-            let reply = match request {
-                AuthRequest::Status => AuthReply::Status {
-                    ingested,
-                    floor,
-                    complete: ingested + 1 >= floor.0,
-                },
-                AuthRequest::Sign { size } => {
-                    if !view.ensemble.contains(&signer_keeper) {
-                        return Ok(Reply::Refused(Refusal::NotSynced));
-                    }
-                    if size > head.0 {
-                        return Ok(Reply::Refused(Refusal::AboveHead { head }));
-                    }
-                    match self.legacy_root(id, state, size)? {
-                        None => missing,
-                        Some(root) => {
-                            let head = Head {
-                                journal,
-                                stream: id,
-                                size,
-                                root,
-                                ensemble: view.ensemble,
-                            };
-                            let signer = &self.legacy.as_ref().expect("legacy signer").signer;
-                            AuthReply::Signed {
-                                head,
-                                signature: signer.sign(&head),
-                            }
-                        }
-                    }
-                }
-                AuthRequest::Leaves { from, through } => {
-                    if from.0 == 0 || from > head {
-                        return Ok(Reply::Refused(Refusal::AboveHead { head }));
-                    }
-                    if from.0 > ingested {
-                        missing
-                    } else {
-                        let end = through
-                            .min(head.0)
-                            .min(ingested)
-                            .min(from.0 + LEAF_PAGE as u64 - 1);
-                        let path = &load(&mut self.files, &self.directory, id, state)?.path;
-                        AuthReply::Leaves(
-                            read_leaves(path, id, from.0, end)?
-                                .iter()
-                                .map(leaf)
-                                .collect(),
-                        )
-                    }
-                }
-                AuthRequest::Path { at, size } => {
-                    if at.0 == 0 || at.0 > size || size > head.0 {
-                        return Ok(Reply::Refused(Refusal::AboveHead { head }));
-                    }
-                    match self.legacy_tree(id, state, size)? {
-                        None => missing,
-                        Some(tree) => match (tree.leaf(at), tree.inclusion(at, size)) {
-                            (Some(leaf), Ok(path)) => AuthReply::Path { leaf: *leaf, path },
-                            _ => return Ok(Reply::Refused(Refusal::AboveHead { head })),
-                        },
-                    }
-                }
-                AuthRequest::Consistency { earlier, later } => {
-                    if earlier > later || later > head.0 {
-                        return Ok(Reply::Refused(Refusal::AboveHead { head }));
-                    }
-                    match self.legacy_tree(id, state, later)? {
-                        None => missing,
-                        Some(tree) => match tree.consistency(earlier, later) {
-                            Ok(path) => AuthReply::Consistency(path),
-                            Err(_) => return Ok(Reply::Refused(Refusal::AboveHead { head })),
-                        },
-                    }
-                }
-                AuthRequest::Seed { from, leaves, head } => {
-                    let leaves: Vec<Leaf> = leaves.iter().map(unleaf).collect();
-                    let size = head.as_ref().map(|signed| signed.head.size);
-                    let accept = |size: u64, roots: &Frontiers| {
-                        head.is_some_and(|signed: SignedHead| {
-                            signed.head.stream == id
-                                && signed.head.journal == journal
-                                && signed.head.size == size
-                                && signed.head.root == roots.legacy.root()
-                                && signed.verify(&keys).is_ok()
-                        })
-                    };
-                    match self.seed(id, state, reader, from.0, &leaves, size, accept)? {
-                        Ok(ingested) => AuthReply::Seeded { ingested },
-                        Err(refusal) => return Ok(Reply::Refused(refusal)),
-                    }
-                }
-            };
-            Ok(Reply::Authenticated(protocol::encode(&reply)?))
-        }
-
-        fn legacy_root(
-            &mut self,
-            id: StreamId,
-            state: &Stream,
-            size: u64,
-        ) -> io::Result<Option<authenticated::Hash>> {
-            let file = load(&mut self.files, &self.directory, id, state)?;
-            if size == file.ingested {
-                return Ok(Some(file.frontiers.legacy.root()));
-            }
-            if size > file.ingested {
-                return Ok(None);
-            }
-            let mut frontier = Frontier::default();
-            for stored in read_leaves(&file.path, id, 1, size)? {
-                frontier.push(leaf(&stored).hash());
-            }
-            Ok(Some(frontier.root()))
-        }
-
-        fn legacy_tree(
-            &mut self,
-            id: StreamId,
-            state: &Stream,
-            size: u64,
-        ) -> io::Result<Option<authenticated::Tree>> {
-            let file = load(&mut self.files, &self.directory, id, state)?;
-            if size > file.ingested {
-                return Ok(None);
-            }
-            let mut tree = authenticated::Tree::default();
-            tree.extend(read_leaves(&file.path, id, 1, size)?.iter().map(leaf))
-                .map_err(|_| invalid("damaged history ledger"))?;
-            Ok(Some(tree))
-        }
-    }
 }
 
 #[cfg(test)]

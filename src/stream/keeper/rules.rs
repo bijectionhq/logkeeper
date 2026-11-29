@@ -693,7 +693,6 @@ mod implementation {
             | Request::Path { .. }
             | Request::Consistency { .. }
             | Request::List { .. }
-            | Request::Authenticated { .. }
             | Request::StageOriginal { .. } => refuse(Refusal::Unauthorized),
             Request::CreateCopy { .. } => unreachable!(),
         }

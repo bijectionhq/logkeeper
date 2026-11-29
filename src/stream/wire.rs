@@ -232,12 +232,6 @@ pub enum Request {
         from: [KeeperId; 3],
         to: [KeeperId; 3],
     },
-    /// Interim (P5 serves history through `Chain`, `Leaves`, `Path` and
-    /// `Consistency`): a `stream::authenticated::protocol::AuthRequest` body.
-    Authenticated {
-        stream: StreamId,
-        request: Bytes,
-    },
 }
 
 /// A keeper's durable view of one stream.
@@ -330,8 +324,6 @@ pub enum Reply {
     Envelope(Vec<Reply>),
     /// Interim (P6 and P9).
     Replaced,
-    /// Interim (P5): an `AuthReply` body answering `Request::Authenticated`.
-    Authenticated(Bytes),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

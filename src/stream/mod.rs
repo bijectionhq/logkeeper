@@ -2,7 +2,6 @@
 //! Specification: `verification/target-journal.md`. Contract: the `journal-contract` crate.
 
 #[cfg(feature = "stream")]
-pub mod authenticated;
 pub mod codec;
 #[cfg(feature = "stream")]
 pub mod consensus;

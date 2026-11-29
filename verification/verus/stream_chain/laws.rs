@@ -64,9 +64,10 @@ pub fn a_learner_admits_itself_only_with_the_whole_assigned_tail(
     assert(admits ==> learner && complete && tail == assigned);
 }
 
-pub fn a_seal_behind_the_committed_chain_is_stale(requested: u64, chain_head: u64) {
-    let refused = stale(requested, chain_head);
-    assert(refused == (requested < chain_head));
+pub fn a_seal_behind_a_committed_move_is_stale(requested: u64, chain_head: u64, moved: bool) {
+    let refused = stale(requested, chain_head, moved);
+    assert(refused == (requested < chain_head && moved));
+    assert(!moved ==> !refused);
 }
 
 pub fn a_committed_link_is_never_replaced(index: u64, chain_head: u64) {

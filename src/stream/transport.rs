@@ -85,10 +85,6 @@ pub struct Config {
     pub history: HistoryConfig,
     /// The timed-original clock mount, on a keeper that stages originals.
     pub clock: Option<ClockConfig>,
-    /// Keep authenticated history and sign stream heads. See
-    /// `verification/writer-driven-authenticated.md`.
-    #[serde(default)]
-    pub authenticated: Option<AuthenticatedConfig>,
     /// How durable writes reach stable storage: `"full"` (the default) or
     /// `"fsync"`. On Apple platforms only `"full"`, which issues
     /// `F_FULLFSYNC`, survives power loss; elsewhere both flush alike.
@@ -120,36 +116,6 @@ impl HistoryConfig {
             signers.push(signer);
         }
         Ok(signers)
-    }
-}
-
-/// The keeper's history signing key and the fleet's installed key set.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthenticatedConfig {
-    /// PKCS#8 Ed25519 key, independent of the TLS and timed-original keys.
-    pub signer_pkcs8_file: PathBuf,
-    /// `KeeperKeys` JSON: the journal UUID and every keeper's public keys.
-    pub keys_file: PathBuf,
-}
-
-impl AuthenticatedConfig {
-    fn load(
-        &self,
-        keeper: KeeperId,
-        tls_public_key: &[u8],
-    ) -> io::Result<super::keeper::Authentication> {
-        let keys = super::authenticated::KeeperKeys::read(&self.keys_file)?;
-        let signer = super::authenticated::Signer::load(
-            keeper,
-            &self.signer_pkcs8_file,
-            &keys,
-            tls_public_key,
-        )?;
-        Ok(super::keeper::Authentication {
-            signer,
-            keys: Arc::new(keys),
-        })
     }
 }
 
@@ -208,18 +174,6 @@ impl Config {
             let history = History::new(signers, attestation)?;
             let policy =
                 policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
-            if let Some(authenticated) = &self.authenticated {
-                let authentication = authenticated.load(id, &tls_public_key)?;
-                return Keeper::open_authenticated(
-                    &self.data,
-                    id,
-                    self.limits,
-                    history,
-                    policy,
-                    clock,
-                    authentication,
-                );
-            }
             match clock {
                 Some(clock) => {
                     Keeper::open_with_clock(&self.data, id, self.limits, history, policy, clock)
@@ -328,15 +282,6 @@ impl Access {
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. } => self.can_read,
-            // Proof reads only observe; a seed writes the keeper's leaf ledger.
-            Request::Authenticated { request, .. } => {
-                use super::authenticated::protocol::{AuthRequest, decode};
-                match decode::<AuthRequest>(request) {
-                    Ok(request) if request.mutates() => self.can_write,
-                    Ok(_) => self.can_read,
-                    Err(_) => false,
-                }
-            }
             // Listing exposes every stream ID on the keeper, so only writers may enumerate.
             Request::List { .. } => self.can_write,
             Request::Envelope(_) => false,

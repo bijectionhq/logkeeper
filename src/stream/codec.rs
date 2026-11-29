@@ -55,8 +55,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Discard { stream, .. }
         | Request::CreateCopy { stream, .. }
         | Request::Replace { stream, .. }
-        | Request::StageOriginal { stream, .. }
-        | Request::Authenticated { stream, .. } => stream,
+        | Request::StageOriginal { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
         Request::Envelope(_) => StreamId(0),
     }
@@ -982,10 +981,6 @@ request_messages! {
         #[prost(uint32, tag = "2")]
         max: u32 => copy,
     },
-    Authenticated [stream] = "18" {
-        #[prost(bytes = "bytes", tag = "1")]
-        request: Bytes => clone,
-    },
     Join [stream] = "19" {
         #[prost(message, optional, tag = "1")]
         authority: Option<AuthorityFrame> => authority,
@@ -1058,8 +1053,6 @@ enum ReplyBody {
     OriginalSample(TimedReply),
     #[prost(message, tag = "15")]
     Listed(Listing),
-    #[prost(message, tag = "16")]
-    Authenticated(Opaque),
     #[prost(message, tag = "17")]
     Joined(Empty),
     #[prost(message, tag = "18")]
@@ -1147,12 +1140,6 @@ struct ConsistencyFrame {
     root: Bytes,
     #[prost(bytes = "bytes", repeated, tag = "2")]
     path: Vec<Bytes>,
-}
-
-#[derive(Clone, Message)]
-struct Opaque {
-    #[prost(bytes = "bytes", tag = "1")]
-    body: Bytes,
 }
 
 #[derive(Clone, Message)]
@@ -1337,7 +1324,6 @@ impl From<&Reply> for ReplyFrame {
                     })
                     .collect(),
             }),
-            Reply::Authenticated(body) => ReplyBody::Authenticated(Opaque { body: body.clone() }),
             Reply::Refused(refusal) => ReplyBody::Refused(RefusalFrame::from(refusal)),
             Reply::Envelope(replies) => {
                 return Self {
@@ -1449,7 +1435,6 @@ impl TryFrom<ReplyFrame> for Reply {
                         })
                         .collect::<io::Result<_>>()?,
                 },
-                ReplyBody::Authenticated(body) => Self::Authenticated(body.body),
                 ReplyBody::Refused(body) => Self::Refused(Refusal::try_from(body)?),
             },
         )
@@ -1788,10 +1773,6 @@ mod tests {
                 from: ensemble,
                 to: [KeeperId(1), KeeperId(2), KeeperId(4)],
             },
-            Request::Authenticated {
-                stream,
-                request: Bytes::from_static(b"\x01\x02"),
-            },
         ]
     }
 
@@ -1855,7 +1836,6 @@ mod tests {
             },
             Reply::Discarded,
             Reply::Replaced,
-            Reply::Authenticated(Bytes::from_static(b"\x03")),
         ]
     }
 

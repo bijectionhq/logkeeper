@@ -275,34 +275,6 @@ pub async fn repair_stream(
     Outcome::Failed(last)
 }
 
-/// Seed the authenticated leaf ledger of each stream that `report` moved. The learner
-/// receives only the retained records, so it lacks the leaves below the stream's floor
-/// and cannot co-sign a head until a client copies them from the survivors under a
-/// head the survivors signed. Run it right after the repair, while both survivors still
-/// hold the full history. `writer` must mount the keeper key set
-/// (`Writer::with_authentication`) and list every keeper of the roster. Returns the
-/// streams that could not be seeded. A later pass, `Writer::seed_authenticated` or an
-/// `authenticated_head` read can retry them.
-#[cfg(feature = "stream")]
-pub async fn seed_repaired(
-    writer: &crate::stream::writer::Writer,
-    report: &Report,
-) -> Vec<(StreamId, journal_contract::JournalError)> {
-    let mut failed = Vec::new();
-    for (stream, outcome) in &report.outcomes {
-        let Outcome::Repaired { ensemble, .. } = outcome else {
-            continue;
-        };
-        // A writer that already knows the stream under another ensemble follows the
-        // move on its own, so a refused binding is not an error.
-        let _ = writer.bind_ensemble(*stream, *ensemble);
-        if let Err(error) = writer.seed_authenticated(*stream).await {
-            failed.push((*stream, error));
-        }
-    }
-    failed
-}
-
 async fn check(
     transport: &dyn Transport,
     keeper: KeeperId,

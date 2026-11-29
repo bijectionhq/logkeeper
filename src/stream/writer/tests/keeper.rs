@@ -127,7 +127,6 @@ impl Kind {
             Request::List { .. } => Self::List,
             Request::Chain { .. } => Self::Chain,
             Request::StageOriginal { .. }
-            | Request::Authenticated { .. }
             | Request::Join { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }

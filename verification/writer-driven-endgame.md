@@ -331,7 +331,8 @@ head statements match in the common case.
   10 ms; section 17, D6). A lane that stays idle for `certify_interval` sends one
   trailing empty `Append` carrying it.
 - Keepers store the newest certified head per stream, and every link certificate, in the
-  stream view. Both reach the WAL inside the request that carried them.
+  stream view. Both reach the WAL inside the request that carried them. A keeper also
+  keeps its own share of each link it commits (section 5.5).
 - Keepers do not verify piggybacked certificates, because the writer is trusted.
   Verifiers check them.
 - No reply is delayed for a signature beyond the round's single signing, and no request
@@ -679,9 +680,11 @@ it judged idle, at most once per move.
 
 ### 5.5 Stale proposers and following
 
-- `Seal` carries the proposer's `chain_head`. A keeper with a newer committed chain head
-  refuses with `Stale { links }`. The proposer verifies those links and moves to the new
-  ensemble.
+- `Seal` carries the proposer's `chain_head`. A keeper that committed a `Reconfigure` after
+  it refuses with `Stale { links }`, its committed links after that chain head. The
+  proposer verifies those links and moves to the new ensemble. Newer `Seal` links move no
+  member, so the keeper promises and the seal's election adopts them: refusing would
+  strand a proposer while only one reachable member holds a newer seal's share.
 - An old member that comes back is alone, so it cannot form a quorum.
 - A seal holds promises from a majority of the ensemble at its `chain_head`, and from a
   majority of every ensemble that a link in the winning history names after it. Each
@@ -697,14 +700,15 @@ it judged idle, at most once per move.
   Each pass consumes a link, so the loop is bounded.
 - **Locate.** A client that has not seen a stream broadcasts `Chain { stream, from: 0 }`
   to the roster, and adopts the longest chain that verifies against the stream ID.
-- **Links ahead of their certificates.** A link's certificate reaches keepers only on a
-  later request of the writer that committed it, so a writer that stops first leaves its
-  last links uncertified. To route, a writer therefore also follows a committed link
-  that a majority of the ensemble before it serves identically, and a `Seal` link that
-  one member serves, since a `Seal` moves no member and the seal's ranking still decides
-  what it adopts. It never trusts one keeper for a `Reconfigure`. Proofs still need
-  certificates; the writer assembles a link's certificate from the shares on the
-  publication that commits it and piggybacks it at once.
+- **Every committed link is certifiable.** Each keeper keeps its own share of every
+  link it commits as a member of the ensemble before it, beside the link in its chain,
+  and `Chain` and `Stale` serve it. A client merges the shares that different members
+  serve for one link, so any two members that committed a link certify it, even when
+  its writer stopped before piggybacking the certificate. A client follows only links
+  that verify. The writer also assembles each link's certificate from the shares on the
+  publication that commits it and piggybacks it at once. Own shares reach the
+  checkpoint row with the chain; a keeper that restarts before that signs its committed
+  links again.
 - `Stale` or `NotFound` from a departed member triggers the same lookup. A keeper cannot
   redirect a client, because the links are verified.
 - `follow`, `rebind` and `FOLLOW_LIMIT` are deleted.
@@ -836,11 +840,11 @@ removed.
 | --- | --- |
 | `Create { genesis }` | This keeper is a genesis member, and the keys match its enrolled keys. Derives the ID and persists chain `[genesis]`. Idempotent. Refused for a tombstoned or departed copy. |
 | `Join { stream, authority }` | Verifies the authority: the genesis digest against the stream ID and each link certificate along the chain from the genesis. A keeper holds no anchor, so the journal links and the genesis keys against the roster are the verifier's to check. Persists a learner. Replies `Joined` or `Stale { links }`. |
-| `Seal { stream, epoch, proposal, chain_head, certified? }` | As today, without `ensemble`. Refuses `Stale { links }` when this keeper's committed chain head is newer. Learners accept. |
+| `Seal { stream, epoch, proposal, chain_head, certified? }` | As today, without `ensemble`. Refuses `Stale { links }` when a link this keeper committed after `chain_head` is a `Reconfigure` (section 5.5). Learners accept. |
 | `Sync { stream, epoch, floor, from, entries, leaves, head, chain_head, complete, certified? }` | As today, over entries. Its links are the chosen history's from an index at or below the keeper's `chain_head + 1`; links before the first record may sit below `from`. The keeper keeps its committed links, checks that any it repeats are identical, and replaces its uncommitted ones; a Sync with no link drops them. A record takes the epoch of the last `Seal` link before it. `leaves` fills the ledger from its first missing leaf and installs once the root over them and the keeper's own records equals the stored certified head's; leaves are not written to the WAL. A learner's complete reply includes its admission share. |
 | `Append { stream, epoch, at, entries, head, chain_head, certified? }` | Requires the promise and `synced`. A synced learner accepts, and the proposer decides what counts. Applies section 4.5. The publication that commits a `Delete` is answered after the stream's files are durably retired. |
 | `Trim`, `Check`, `Recover`, `Read` | As today. `Recover` returns entries: the records from `from` and the links after record `from - 1`; a page that stops before the tail leaves the links after its last record to the next page. |
-| `Chain { stream, from }`, `Leaves`, `Path`, `Consistency` | Proof reads. Client authorization. Served by any holder, including a lone survivor. |
+| `Chain { stream, from }`, `Leaves`, `Path`, `Consistency` | Proof reads. Client authorization. Served by any holder, including a lone survivor. `Chain` links carry every share the keeper holds, its own included. |
 | `StageOriginal` | Unchanged. |
 | `List { cursor, member, max }` | Also lists learner and departed copies. |
 | `Discard { stream, authority }` | Section 5.7. |
@@ -903,7 +907,11 @@ If two members of the ensemble governing the next entry are lost, the stream is 
   head covers every commit up to the last piggyback, at most one `certify_interval`
   plus one commit before the loss.
 - Its records and leaves through that head. Every record at or below a certified head is
-  committed, even if it lies above the survivor's own published head.
+  committed, even if it lies above the survivor's own published head. A keeper serves
+  `Read` and the proof reads above its head through its stored certified head when the
+  root over its ledger and its own records there equals the certified root; those leaves
+  are derived per read and never stored, so a divergent uncommitted suffix is never
+  served.
 - The authority.
 
 **Salvage API (`History`, section 10.2).**

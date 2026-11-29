@@ -497,25 +497,106 @@ fn a_committed_delete_erases_the_records_and_keeps_a_tombstone() {
     let mut test = reopen(test);
     assert_eq!(test.send(create(stream)), Reply::Refused(Refusal::Deleted));
     assert_eq!(
-        test.send(Request::Chain {
-            stream,
-            from: LinkIndex(0)
-        }),
-        Reply::Chain {
-            genesis: genesis(stream),
-            links: vec![
-                CertifiedLink {
-                    link: seal_link(stream),
-                    shares: Vec::new()
-                },
-                CertifiedLink {
-                    link: delete,
-                    shares: Vec::new()
-                },
-            ],
-        },
-        "the tombstone keeps the chain"
+        served(&mut test, stream),
+        vec![
+            (seal_link(stream), vec![MEMBERS[0]]),
+            (delete, vec![MEMBERS[0]])
+        ],
+        "the tombstone keeps the chain, with this keeper's share of each link"
     );
+}
+
+/// The links `Chain` serves, each with the keepers whose shares it carries,
+/// after checking every share against that keeper's key.
+fn served(test: &mut Harness, stream: StreamId) -> Vec<(Link, Vec<KeeperId>)> {
+    let Reply::Chain {
+        genesis: served,
+        links,
+    } = test.send(Request::Chain {
+        stream,
+        from: LinkIndex(0),
+    })
+    else {
+        panic!("the keeper serves the chain");
+    };
+    assert_eq!(served, genesis(stream));
+    links
+        .into_iter()
+        .map(|certified| {
+            let statement = certified.link.commit();
+            let keepers = certified
+                .shares
+                .iter()
+                .map(|share| {
+                    assert_eq!(share.verify(&statement, &member(share.keeper).key), Ok(()));
+                    share.keeper
+                })
+                .collect();
+            (certified.link, keepers)
+        })
+        .collect()
+}
+
+/// A keeper keeps its own share of every link it commits and serves it with
+/// `Chain`, so the shares of any two members that committed a link certify it
+/// even when its writer stopped before piggybacking the certificate. A restart
+/// before any checkpoint signs the committed link again, and a piggybacked
+/// certificate adds the other members' shares, one per keeper.
+#[test]
+fn a_keeper_keeps_and_serves_its_own_share_of_each_committed_link() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    test.writer(stream);
+    test.send(entries(
+        stream,
+        1,
+        1,
+        vec![Entry::Link(seal_link(stream)), records(&[b"a"])],
+        0,
+        0,
+    ));
+    assert_eq!(
+        served(&mut test, stream),
+        Vec::new(),
+        "an uncommitted link is neither served nor signed"
+    );
+    test.send(entries(stream, 1, 2, vec![], 1, 1));
+    let own = vec![(seal_link(stream), vec![MEMBERS[0]])];
+    assert_eq!(served(&mut test, stream), own);
+
+    // Restarting before a checkpoint signs the committed link again.
+    let mut test = reopen(test);
+    assert_eq!(served(&mut test, stream), own);
+
+    // A piggybacked certificate merges: one share per keeper.
+    let piggyback = Request::Append {
+        stream,
+        epoch: Epoch(1),
+        at: Lsn(2),
+        entries: Vec::new(),
+        head: Lsn(1),
+        chain_head: LinkIndex(1),
+        certified: Some(Certified {
+            head: Certificate {
+                statement: Statement::Head(TreeHead {
+                    stream,
+                    size: 1,
+                    root: root(stream, &[b"a"]),
+                    link: LinkIndex(1),
+                    digest: seal_link(stream).digest(),
+                }),
+                shares: Vec::new(),
+            },
+            links: vec![certify(&seal_link(stream), &MEMBERS[..2])],
+        }),
+    };
+    assert!(matches!(test.send(piggyback), Reply::Appended { .. }));
+    let merged = vec![(seal_link(stream), vec![MEMBERS[0], MEMBERS[1]])];
+    assert_eq!(served(&mut test, stream), merged);
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    test.engine.drain_checkpoints().unwrap();
+    let mut test = reopen(test);
+    assert_eq!(served(&mut test, stream), merged);
 }
 
 #[test]
@@ -559,36 +640,45 @@ fn create_checks_the_genesis_keys_and_derives_the_id() {
 }
 
 #[test]
-fn seal_refuses_a_stale_chain_head_and_learners_accept() {
+fn seal_refuses_a_chain_head_behind_a_committed_move() {
     let mut test = Harness::new(Limits::default());
     let stream = *A;
     committed(&mut test, stream);
-    let stale = Request::Seal {
+    // Interim: seals still name the ensemble they expect (`Seal.ensemble`).
+    let seal = |chain_head: u64, ensemble: [KeeperId; 3]| Request::Seal {
         stream,
         epoch: Epoch(2),
         proposal: 2,
-        chain_head: LinkIndex(0),
+        chain_head: LinkIndex(chain_head),
         certified: None,
-        ensemble: MEMBERS,
+        ensemble,
     };
-    assert_eq!(
-        test.send(stale),
-        Reply::Refused(Refusal::Stale {
-            links: vec![CertifiedLink {
-                link: seal_link(stream),
-                shares: Vec::new()
-            }]
-        })
-    );
-    let current = Request::Seal {
+    // Newer `Seal` links move no member: the seal's election adopts them.
+    assert!(matches!(test.send(seal(0, MEMBERS)), Reply::Sealed { .. }));
+    let first = seal_link(stream);
+    let moved = reconfigure(stream, 2, &first, 2, 2);
+    let mut test = Harness::new(Limits::default());
+    committed(&mut test, stream);
+    test.send(entries(
         stream,
-        epoch: Epoch(2),
-        proposal: 2,
-        chain_head: LinkIndex(1),
-        certified: None,
-        ensemble: MEMBERS,
+        1,
+        3,
+        vec![Entry::Link(moved.clone())],
+        2,
+        1,
+    ));
+    test.send(entries(stream, 1, 3, vec![], 2, 2));
+    let moved_to = [MEMBERS[0], MEMBERS[1], JOINER];
+    let stale = |test: &mut Harness, chain_head: u64| match test.send(seal(chain_head, moved_to)) {
+        Reply::Refused(Refusal::Stale { links }) => links
+            .into_iter()
+            .map(|certified| certified.link)
+            .collect::<Vec<_>>(),
+        other => panic!("not refused as stale: {other:?}"),
     };
-    assert!(matches!(test.send(current), Reply::Sealed { .. }));
+    assert_eq!(stale(&mut test, 0), vec![first, moved.clone()]);
+    assert_eq!(stale(&mut test, 1), vec![moved]);
+    assert!(matches!(test.send(seal(2, moved_to)), Reply::Sealed { .. }));
 }
 
 /// The authority of a stream whose chain is `links`, certified by the first two members.
@@ -691,12 +781,13 @@ fn join_and_discard_refuse_an_authority_shorter_than_the_committed_chain() {
     let mut test = Harness::new(Limits::default());
     let stream = *A;
     committed(&mut test, stream);
-    let stale = Reply::Refused(Refusal::Stale {
-        links: vec![CertifiedLink {
-            link: seal_link(stream),
-            shares: Vec::new(),
-        }],
-    });
+    let Reply::Chain { links, .. } = test.send(Request::Chain {
+        stream,
+        from: LinkIndex(0),
+    }) else {
+        panic!("the keeper serves the chain");
+    };
+    let stale = Reply::Refused(Refusal::Stale { links });
     assert_eq!(
         test.send(Request::Join {
             stream,
@@ -990,15 +1081,10 @@ fn link_frames_and_certified_heads_survive_replay_and_checkpoints() {
             (view.chain_tail, view.chain_head),
             (LinkIndex(1), LinkIndex(1))
         );
+        // This keeper's own share, and the piggybacked one of the other member.
         assert_eq!(
-            test.send(Request::Chain {
-                stream,
-                from: LinkIndex(0)
-            }),
-            Reply::Chain {
-                genesis: genesis(stream),
-                links: vec![certified_link.clone()],
-            }
+            served(test, stream),
+            vec![(certified_link.link.clone(), MEMBERS[..2].to_vec())]
         );
     };
     expect(&mut test);
@@ -1171,4 +1257,81 @@ fn a_timed_entry_needs_samples_under_the_chain_attestation_keys() {
         test.send(timed(evidence(&attestation))),
         Reply::Appended { tail: Lsn(1), .. }
     ));
+}
+
+/// A survivor serves the records and leaves a stored certified head covers
+/// above its own head, when its own records there are the certified ones
+/// (section 9), and never a suffix whose root differs.
+#[test]
+fn reads_reach_a_stored_certified_head_above_the_head() {
+    let payloads: [&'static [u8]; 3] = [b"a", b"b", b"c"];
+    let piggyback = |stream: StreamId, root: Digest| Request::Append {
+        stream,
+        epoch: Epoch(1),
+        at: Lsn(4),
+        entries: Vec::new(),
+        head: Lsn(1),
+        chain_head: LinkIndex(1),
+        certified: Some(Certified {
+            head: Certificate {
+                statement: Statement::Head(TreeHead {
+                    stream,
+                    size: 3,
+                    root,
+                    link: LinkIndex(1),
+                    digest: seal_link(stream).digest(),
+                }),
+                shares: Vec::new(),
+            },
+            links: Vec::new(),
+        }),
+    };
+    let read = |stream: StreamId| Request::Read {
+        stream,
+        from: Lsn(1),
+        max: 10,
+        wait_ms: 0,
+    };
+    for (certified, served) in [(root(*A, &payloads), 3), ([7; 32], 1)] {
+        let mut test = Harness::new(Limits::default());
+        let stream = *A;
+        test.writer(stream);
+        test.send(entries(
+            stream,
+            1,
+            1,
+            vec![Entry::Link(seal_link(stream)), records(&payloads)],
+            0,
+            0,
+        ));
+        // The keeper learns only head 1, then a certified head at 3.
+        test.send(entries(stream, 1, 4, vec![], 1, 1));
+        assert!(matches!(
+            test.send(piggyback(stream, certified)),
+            Reply::Appended { .. }
+        ));
+        let Reply::Records { records, head, .. } = test.send(read(stream)) else {
+            panic!("the keeper serves reads");
+        };
+        assert_eq!((records.len(), head), (served, Lsn(served as u64)));
+        let Reply::Leaves { leaves } = test.send(Request::Leaves {
+            stream,
+            from: Lsn(1),
+            max: 10,
+        }) else {
+            panic!("the keeper serves leaves");
+        };
+        assert_eq!(
+            leaves,
+            (1..=served as u64)
+                .map(|at| leaf(stream, at, payloads[at as usize - 1]))
+                .collect::<Vec<_>>()
+        );
+        let path = test.send(Request::Path {
+            stream,
+            at: Lsn(3),
+            size: Lsn(3),
+        });
+        assert_eq!(matches!(path, Reply::Path { .. }), served == 3, "{path:?}");
+    }
 }

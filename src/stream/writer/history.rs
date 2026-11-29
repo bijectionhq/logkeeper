@@ -1,0 +1,476 @@
+//! The signed history of the writer's streams, and salvage
+//! (`writer-driven-endgame.md`, sections 4.7, 9 and 10.2).
+//!
+//! Every proof rests on a certified head: one this writer assembled, or one a
+//! keeper stored from a piggyback. Leaves, paths and authorities come from any
+//! holder, members, learners and lone survivors alike, and every proof is
+//! verified against the anchor before it is returned. Data that fails
+//! verification is `Corrupted`. Proof reads use no epoch, so any client of the
+//! journal can make them.
+
+use std::time::Duration;
+
+use futures::{StreamExt, stream::FuturesUnordered};
+use journal_contract::{BoxFuture, Epoch, JournalError, Lsn, Page, Result, StreamId};
+use journal_history::{
+    Anchor, Archive, Authority, Certificate, Consistency, Cut, History, Inclusion, KeeperRef, Leaf,
+    LinkIndex, StreamGenesis, Survivor, merkle::Tree,
+};
+
+use super::{Writer, authority::Known, head};
+use crate::stream::{
+    proposer::driver,
+    wire::{KeeperId, Reply, Request, Transport as _},
+};
+
+/// Most leaves one `Leaves` request asks for.
+const LEAF_PAGE: u32 = 1024;
+
+/// What one keeper's answer to a proof read came to.
+enum Served<T> {
+    Verified(T),
+    /// The keeper answered with data that does not verify.
+    Corrupted,
+    Unavailable,
+}
+
+/// The first verified answer, else `Corrupted` when some keeper served data
+/// that failed verification, else `Unavailable`.
+async fn first_verified<T, F>(keepers: &[KeeperId], ask: impl Fn(KeeperId) -> F) -> Result<T>
+where
+    F: Future<Output = Served<T>>,
+{
+    let mut corrupted = false;
+    for &keeper in keepers {
+        match ask(keeper).await {
+            Served::Verified(value) => return Ok(value),
+            Served::Corrupted => corrupted = true,
+            Served::Unavailable => {}
+        }
+    }
+    Err(if corrupted {
+        JournalError::Corrupted
+    } else {
+        JournalError::Unavailable
+    })
+}
+
+fn size_of(head: &Certificate) -> Option<Lsn> {
+    head.statement.head().map(|tree| Lsn(tree.size))
+}
+
+impl Writer {
+    /// The authority a head under `link` rests on: the journal links through
+    /// the genesis's roster link, the genesis, and the stream links through `link`.
+    fn authority_through(&self, known: &Known, link: LinkIndex) -> Result<Authority> {
+        let fields = StreamGenesis::parse(&known.genesis).map_err(|_| JournalError::Unavailable)?;
+        Ok(Authority {
+            journal: self.journal_links(fields.roster_link),
+            genesis: known.genesis.clone(),
+            links: known
+                .certified
+                .iter()
+                .take_while(|held| held.link.index <= link)
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// The keepers to ask for proofs: the newest ensemble in read order, then
+    /// every other keeper that may hold a copy.
+    fn proof_order(&self, known: &Known) -> Vec<KeeperId> {
+        let mut keepers = self.io.transport.read_order(known.ensemble).to_vec();
+        for keeper in self.candidates() {
+            if !keepers.contains(&keeper) {
+                keepers.push(keeper);
+            }
+        }
+        keepers
+    }
+
+    /// The certified head each of `keepers` stored for `stream`.
+    async fn stored_heads(
+        &self,
+        stream: StreamId,
+        keepers: &[KeeperId],
+    ) -> Vec<(KeeperId, Certificate)> {
+        let mut calls = FuturesUnordered::from_iter(keepers.iter().map(|&keeper| async move {
+            let check = Request::Check {
+                stream,
+                epoch: Epoch(0),
+            };
+            (keeper, self.io.call(keeper, check).await)
+        }));
+        let mut heads = Vec::new();
+        while let Some((keeper, reply)) = calls.next().await {
+            if let Ok(Reply::Checked(view)) = reply
+                && let Some(certified) = view.certified
+            {
+                heads.push((keeper, certified));
+            }
+        }
+        heads.sort_by_key(|(keeper, _)| *keeper);
+        heads
+    }
+
+    /// A cut at `end` under the certificate `head`: its root at `end` and the
+    /// consistency path from there, from the first of `keepers` whose answer
+    /// verifies.
+    async fn cut_under(
+        &self,
+        known: &Known,
+        head: Certificate,
+        end: Lsn,
+        keepers: &[KeeperId],
+    ) -> Result<Cut> {
+        let tree = *head.statement.head().ok_or(JournalError::Corrupted)?;
+        let authority = self.authority_through(known, tree.link)?;
+        if end.0 == tree.size {
+            let cut = Cut {
+                head,
+                end,
+                root: tree.root,
+                path: Vec::new(),
+                authority,
+            };
+            return cut
+                .verify(&self.anchor)
+                .map(|()| cut)
+                .map_err(|_| JournalError::Corrupted);
+        }
+        let stream = known.chain.stream();
+        let (head, authority) = (&head, &authority);
+        first_verified(keepers, |keeper| async move {
+            let request = Request::Consistency {
+                stream,
+                earlier: end,
+                later: Lsn(tree.size),
+            };
+            let Ok(Reply::Consistency { root, path }) = self.io.call(keeper, request).await else {
+                return Served::Unavailable;
+            };
+            let cut = Cut {
+                head: head.clone(),
+                end,
+                root,
+                path,
+                authority: authority.clone(),
+            };
+            match cut.verify(&self.anchor) {
+                Ok(()) => Served::Verified(cut),
+                Err(_) => Served::Corrupted,
+            }
+        })
+        .await
+    }
+
+    /// The smallest certified head of `stream` covering `size` that verifies
+    /// under the stream's chain: this writer's own, or one a keeper stored.
+    async fn covering(&self, stream: StreamId, size: Lsn) -> Result<Option<(Known, Certificate)>> {
+        let mut known = self.chain_of(stream).await?;
+        let mut heads: Vec<Certificate> = self.io.transport.head(stream).into_iter().collect();
+        let keepers = self.proof_order(&known);
+        heads.extend(
+            self.stored_heads(stream, &keepers)
+                .await
+                .into_iter()
+                .map(|(_, head)| head),
+        );
+        heads.retain(|head| size_of(head).is_some_and(|covered| covered >= size));
+        // A head under a link this writer has not verified needs the chain again.
+        if heads
+            .iter()
+            .filter_map(|head| head.statement.head())
+            .any(|tree| tree.link > known.head)
+        {
+            known = self.chain_of(stream).await?;
+        }
+        let best = heads
+            .into_iter()
+            .filter(|head| known.chain.verify_head(head).is_ok())
+            .min_by_key(|head| head.statement.head().map(|tree| (tree.size, tree.link)));
+        Ok(best.map(|head| (known, head)))
+    }
+
+    /// A cut at `size`, once some certified head covers it. On an active
+    /// stream that takes at most one certify interval.
+    async fn cut_at(&self, stream: StreamId, size: Lsn) -> Result<Cut> {
+        let deadline = tokio::time::Instant::now() + driver::RPC_TIMEOUT;
+        let mut checked = false;
+        loop {
+            if let Some((known, head)) = self.covering(stream, size).await? {
+                let keepers = self.proof_order(&known);
+                return self.cut_under(&known, head, size, &keepers).await;
+            }
+            // No certified head covers it yet, so it must at least be committed.
+            if !checked {
+                let current = head::head(self.io.clone(), self.stream(stream).await?).await?;
+                if size > current {
+                    return Err(JournalError::Conflict { head: current });
+                }
+                checked = true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(JournalError::Unavailable);
+            }
+            let pause = self.io.transport.interval().max(Duration::from_millis(1));
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    async fn inclusion_at(&self, stream: StreamId, at: Lsn, size: Lsn) -> Result<Inclusion> {
+        if at.0 == 0 || at > size {
+            return Err(JournalError::Conflict { head: size });
+        }
+        let cut = self.cut_at(stream, size).await?;
+        let known = self.chain_of(stream).await?;
+        self.prove(&known, &cut, at).await
+    }
+
+    /// The record at `at` under the smallest certified head that covers it,
+    /// once one does: the proof of a timed original.
+    pub(super) async fn inclusion_covering(&self, stream: StreamId, at: Lsn) -> Result<Inclusion> {
+        if at.0 == 0 {
+            return Err(JournalError::Conflict { head: at });
+        }
+        let deadline = tokio::time::Instant::now() + driver::RPC_TIMEOUT;
+        loop {
+            if let Some((known, head)) = self.covering(stream, at).await? {
+                let size = size_of(&head).ok_or(JournalError::Corrupted)?;
+                let cut = self.cut_under(&known, head, size, &[]).await?;
+                return self.prove(&known, &cut, at).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(JournalError::Unavailable);
+            }
+            let pause = self.io.transport.interval().max(Duration::from_millis(1));
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    /// The leaf at `at` and its path under `cut`, from the first keeper whose
+    /// answer verifies.
+    async fn prove(&self, known: &Known, cut: &Cut, at: Lsn) -> Result<Inclusion> {
+        let (stream, size) = (cut.stream(), cut.end);
+        first_verified(&self.proof_order(known), |keeper| async move {
+            let request = Request::Path { stream, at, size };
+            let Ok(Reply::Path { leaf, path }) = self.io.call(keeper, request).await else {
+                return Served::Unavailable;
+            };
+            let proof = Inclusion {
+                leaf,
+                path,
+                cut: cut.clone(),
+            };
+            match proof.verify(&self.anchor) {
+                Ok(leaf) if leaf.at == at => Served::Verified(proof),
+                _ => Served::Corrupted,
+            }
+        })
+        .await
+    }
+
+    async fn consistency_of(&self, earlier: Cut, later: Cut) -> Result<Consistency> {
+        if earlier.verify(&self.anchor).is_err() || later.verify(&self.anchor).is_err() {
+            return Err(JournalError::Corrupted);
+        }
+        let stream = earlier.stream();
+        if later.stream() != stream || earlier.end > later.end {
+            return Err(JournalError::Conflict { head: later.end });
+        }
+        if earlier.end == later.end {
+            // Equal ends need no path, only equal roots.
+            let proof = Consistency {
+                earlier,
+                later,
+                path: Vec::new(),
+            };
+            return proof
+                .verify(&self.anchor)
+                .map(|()| proof)
+                .map_err(|_| JournalError::Corrupted);
+        }
+        let known = self.chain_of(stream).await?;
+        let (earlier, later) = (&earlier, &later);
+        first_verified(&self.proof_order(&known), |keeper| async move {
+            let request = Request::Consistency {
+                stream,
+                earlier: earlier.end,
+                later: later.end,
+            };
+            let Ok(Reply::Consistency { path, .. }) = self.io.call(keeper, request).await else {
+                return Served::Unavailable;
+            };
+            let proof = Consistency {
+                earlier: earlier.clone(),
+                later: later.clone(),
+                path,
+            };
+            match proof.verify(&self.anchor) {
+                Ok(()) => Served::Verified(proof),
+                Err(_) => Served::Corrupted,
+            }
+        })
+        .await
+    }
+
+    /// Every leaf through `cut` from `keeper` alone, verified with the cut.
+    async fn archive_from(&self, keeper: KeeperId, cut: &Cut) -> Served<Archive> {
+        let stream = cut.stream();
+        let mut tree = Tree::<Leaf>::default();
+        while tree.size() < cut.end.0 {
+            let request = Request::Leaves {
+                stream,
+                from: Lsn(tree.size() + 1),
+                max: LEAF_PAGE,
+            };
+            let Ok(Reply::Leaves { leaves }) = self.io.call(keeper, request).await else {
+                return Served::Unavailable;
+            };
+            if leaves.is_empty() {
+                return Served::Unavailable;
+            }
+            let wanted = (cut.end.0 - tree.size()) as usize;
+            if tree.extend(leaves.into_iter().take(wanted)).is_err() {
+                return Served::Corrupted;
+            }
+        }
+        let archive = Archive {
+            cut: cut.clone(),
+            tree,
+        };
+        match archive.verify(&self.anchor) {
+            Ok(()) => Served::Verified(archive),
+            Err(_) => Served::Corrupted,
+        }
+    }
+
+    async fn archive_at(&self, stream: StreamId, size: Lsn) -> Result<Archive> {
+        let cut = self.cut_at(stream, size).await?;
+        let known = self.chain_of(stream).await?;
+        let cut = &cut;
+        first_verified(&self.proof_order(&known), |keeper| {
+            self.archive_from(keeper, cut)
+        })
+        .await
+    }
+
+    /// `keeper`'s stored certified head as a verified cut at its size.
+    async fn stored_cut(&self, known: &Known, keeper: KeeperId, head: Certificate) -> Result<Cut> {
+        known
+            .chain
+            .verify_head(&head)
+            .map_err(|_| JournalError::Corrupted)?;
+        let size = size_of(&head).ok_or(JournalError::Corrupted)?;
+        self.cut_under(known, head, size, &[keeper]).await
+    }
+
+    /// Every keeper holding the stream with a stored certified head that
+    /// verifies, highest cut first. No quorum is needed.
+    async fn survivors_of(&self, stream: StreamId) -> Result<Vec<Survivor>> {
+        let known = self.chain_of(stream).await?;
+        let keepers = self.proof_order(&known);
+        let mut survivors = Vec::new();
+        for (keeper, head) in self.stored_heads(stream, &keepers).await {
+            if let Ok(cut) = self.stored_cut(&known, keeper, head).await {
+                survivors.push(Survivor {
+                    keeper: KeeperRef::new(keeper),
+                    cut,
+                });
+            }
+        }
+        survivors.sort_by_key(|survivor| std::cmp::Reverse(survivor.cut.end));
+        Ok(survivors)
+    }
+
+    /// One keeper's verified cut.
+    async fn survivor(&self, stream: StreamId, keeper: KeeperId) -> Result<Cut> {
+        let known = self.chain_of(stream).await?;
+        let (_, head) = self
+            .stored_heads(stream, &[keeper])
+            .await
+            .pop()
+            .ok_or(JournalError::Unavailable)?;
+        self.stored_cut(&known, keeper, head).await
+    }
+
+    async fn salvage_read_from(
+        &self,
+        stream: StreamId,
+        keeper: KeeperId,
+        from: Lsn,
+        max: usize,
+    ) -> Result<Page> {
+        let end = self.survivor(stream, keeper).await?.end;
+        let request = Request::Read {
+            stream,
+            from,
+            max: u32::try_from(max).unwrap_or(u32::MAX),
+            wait_ms: 0,
+        };
+        match self.io.call(keeper, request).await? {
+            Reply::Records { floor, records, .. } => Ok(Page {
+                floor,
+                records: records
+                    .into_iter()
+                    .take_while(|(at, _)| *at <= end)
+                    .collect(),
+                head: end,
+            }),
+            _ => Err(JournalError::Unavailable),
+        }
+    }
+
+    async fn salvage_archive_from(&self, stream: StreamId, keeper: KeeperId) -> Result<Archive> {
+        let cut = self.survivor(stream, keeper).await?;
+        match self.archive_from(keeper, &cut).await {
+            Served::Verified(archive) => Ok(archive),
+            Served::Corrupted => Err(JournalError::Corrupted),
+            Served::Unavailable => Err(JournalError::Unavailable),
+        }
+    }
+}
+
+impl History for Writer {
+    fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
+    fn cut(&self, stream: StreamId, size: Lsn) -> BoxFuture<'_, Result<Cut>> {
+        Box::pin(self.cut_at(stream, size))
+    }
+
+    fn inclusion(&self, stream: StreamId, at: Lsn, size: Lsn) -> BoxFuture<'_, Result<Inclusion>> {
+        Box::pin(self.inclusion_at(stream, at, size))
+    }
+
+    fn consistency(&self, earlier: Cut, later: Cut) -> BoxFuture<'_, Result<Consistency>> {
+        Box::pin(self.consistency_of(earlier, later))
+    }
+
+    fn archive(&self, stream: StreamId, size: Lsn) -> BoxFuture<'_, Result<Archive>> {
+        Box::pin(self.archive_at(stream, size))
+    }
+
+    fn survivors(&self, stream: StreamId) -> BoxFuture<'_, Result<Vec<Survivor>>> {
+        Box::pin(self.survivors_of(stream))
+    }
+
+    fn salvage_read(
+        &self,
+        stream: StreamId,
+        keeper: KeeperRef,
+        from: Lsn,
+        max: usize,
+    ) -> BoxFuture<'_, Result<Page>> {
+        Box::pin(self.salvage_read_from(stream, keeper.keeper(), from, max))
+    }
+
+    fn salvage_archive(
+        &self,
+        stream: StreamId,
+        keeper: KeeperRef,
+    ) -> BoxFuture<'_, Result<Archive>> {
+        Box::pin(self.salvage_archive_from(stream, keeper.keeper()))
+    }
+}

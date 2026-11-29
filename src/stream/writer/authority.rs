@@ -6,8 +6,7 @@ use std::sync::Arc;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Genesis, JournalError, Result, StreamId};
 use journal_history::{
-    Anchor, Chain, Ensemble, JournalChain, Link, LinkIndex, LinkKind, Roster, StreamGenesis,
-    genesis,
+    Anchor, Chain, Ensemble, JournalChain, Link, LinkIndex, Roster, StreamGenesis, genesis,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -20,6 +19,8 @@ use crate::stream::{
 /// The newest verified journal chain.
 pub(super) struct VerifiedJournal {
     chain: JournalChain,
+    /// The verified journal links from link 1, with their certificates.
+    links: Vec<CertifiedLink>,
     /// Interim (P2 serves `Chain`): keepers that refuse to serve the journal
     /// chain also never check genesis keys, so the writer checks a genesis
     /// against its roster only once some keeper has served the chain.
@@ -30,90 +31,91 @@ impl VerifiedJournal {
     pub(super) fn new(anchor: &Anchor) -> Self {
         Self {
             chain: JournalChain::new(anchor),
+            links: Vec::new(),
             served: false,
         }
     }
 }
 
-/// A stream's authority as the writer knows it: the longest verified chain,
-/// then the committed links after it that a majority of each link's
-/// governing ensemble serves identically. Keepers sign committed links, but a
-/// link's certificate reaches them only on a later request of its writer, so
-/// a writer that crashed first leaves its last links uncertified. Keepers are
-/// crash-fault, so a majority serving a link is its commit; no single keeper
-/// can redirect a writer.
+/// A stream's authority as the writer knows it: the longest chain whose
+/// links verify. Every keeper keeps its own share of each link it commits and
+/// serves it with `Chain`, so the shares two members serve certify any
+/// committed link, even one whose writer stopped before piggybacking its
+/// certificate. No keeper can redirect a writer.
 #[derive(Clone)]
 pub(super) struct Known {
+    pub(super) genesis: Genesis,
     pub(super) chain: Chain,
     pub(super) head: LinkIndex,
     pub(super) ensemble: [KeeperId; 3],
     pub(super) deleted: bool,
-    /// The links from link 1, as far as they are known contiguously.
+    /// The verified links from link 1.
     pub(super) links: Vec<Link>,
+    /// The same links with the shares that certify them.
+    pub(super) certified: Vec<CertifiedLink>,
 }
 
 impl Known {
-    /// Extend a verified chain with links that a majority of each one's
-    /// governing ensemble served.
-    pub(super) fn served(chain: Chain, reports: &[(KeeperId, Vec<Link>)]) -> Self {
-        let state = chain.checkpoint();
-        let mut links = Vec::new();
-        for index in 1..=state.index.0 {
-            let digest = chain.at(LinkIndex(index)).map(|state| state.digest);
-            let Some(link) = reports
+    /// Verify the links after `start` that keepers served, merging each
+    /// link's shares across every keeper that served it.
+    pub(super) fn merged(genesis: Genesis, start: Chain, reports: &[Vec<CertifiedLink>]) -> Self {
+        let mut chain = start;
+        let mut certified: Vec<CertifiedLink> = Vec::new();
+        loop {
+            let next = LinkIndex(chain.checkpoint().index.0 + 1);
+            let mut candidates: Vec<CertifiedLink> = Vec::new();
+            for link in reports
                 .iter()
-                .flat_map(|(_, links)| links)
-                .find(|link| link.index.0 == index && Some(link.digest()) == digest)
+                .flatten()
+                .filter(|link| link.link.index == next)
+            {
+                match candidates.iter_mut().find(|held| held.link == link.link) {
+                    Some(held) => {
+                        for share in &link.shares {
+                            if !held.shares.iter().any(|seen| seen.keeper == share.keeper) {
+                                held.shares.push(share.clone());
+                            }
+                        }
+                    }
+                    None => candidates.push(link.clone()),
+                }
+            }
+            let Some(link) = candidates
+                .into_iter()
+                .filter_map(|link| certify(&chain, link))
+                .find(|link| chain.clone().extend(link).is_ok())
             else {
                 break;
             };
-            links.push(link.clone());
+            chain.extend(&link).expect("the link verified");
+            certified.push(link);
         }
-        let known = Self {
+        let state = chain.checkpoint();
+        Self {
+            genesis,
             head: state.index,
             ensemble: keepers(&chain),
             deleted: state.deleted,
+            links: certified.iter().map(|link| link.link.clone()).collect(),
+            certified,
             chain,
-            links,
-        };
-        known.extend(reports)
-    }
-
-    /// Extend what is known with links that follow its head.
-    pub(super) fn extend(mut self, reports: &[(KeeperId, Vec<Link>)]) -> Self {
-        let known = &mut self;
-        while !known.deleted {
-            let next = LinkIndex(known.head.0 + 1);
-            let served: Vec<&Link> = reports
-                .iter()
-                .filter(|(keeper, _)| known.ensemble.contains(keeper))
-                .filter_map(|(_, links)| links.iter().find(|link| link.index == next))
-                .collect();
-            // A `Seal` link moves no member, so one member serving it only
-            // tells the writer which chain head to seal at; the seal's ranking
-            // still decides what it adopts.
-            let Some(link) = served.iter().find(|link| {
-                matches!(link.kind, LinkKind::Seal { .. })
-                    || served.iter().filter(|other| other == link).count() >= QUORUM
-            }) else {
-                break;
-            };
-            match &link.kind {
-                LinkKind::Reconfigure { slot, member, .. } => {
-                    if let Some(seat) = known.ensemble.get_mut(usize::from(*slot)) {
-                        *seat = member.keeper;
-                    }
-                }
-                LinkKind::Delete => known.deleted = true,
-                _ => {}
-            }
-            if known.links.len() as u64 == known.head.0 {
-                known.links.push((*link).clone());
-            }
-            known.head = next;
         }
-        self
     }
+}
+
+/// `link` with only the shares that verify under the ensemble before it,
+/// one per member, or `None` when fewer than a certificate's worth remain.
+/// A keeper serving a bad share cannot spoil the others'.
+fn certify(chain: &Chain, mut link: CertifiedLink) -> Option<CertifiedLink> {
+    let ensemble = chain.checkpoint().ensemble;
+    let statement = link.link.commit();
+    link.shares.retain(|share| {
+        ensemble
+            .iter()
+            .find(|member| member.keeper == share.keeper)
+            .is_some_and(|member| share.verify(&statement, &member.key).is_ok())
+    });
+    (link.shares.len() >= journal_history::CERTIFICATE_SIGNERS).then_some(link)
 }
 
 /// Where a stream lives.
@@ -178,8 +180,21 @@ impl Writer {
                 if journal.chain.extend(link).is_err() {
                     break;
                 }
+                journal.links.push(link.clone());
             }
         }
+    }
+
+    /// The verified journal links through `through`: the journal part of a
+    /// proof's authority.
+    pub(super) fn journal_links(&self, through: LinkIndex) -> Vec<CertifiedLink> {
+        self.journal
+            .lock()
+            .links
+            .iter()
+            .take_while(|link| link.link.index <= through)
+            .cloned()
+            .collect()
     }
 
     /// The chain a genesis starts, checked against the stream ID, this
@@ -210,75 +225,71 @@ impl Writer {
             .map_err(|_| JournalError::Unavailable)
     }
 
-    /// Extend `chain` with the certified links that follow it, as far as
-    /// their certificates verify.
-    pub(super) fn follow_links(chain: &Chain, links: &[CertifiedLink]) -> Chain {
-        let mut next = chain.clone();
-        for link in links {
-            if link.link.index <= next.checkpoint().index {
-                continue;
-            }
-            if next.extend(link).is_err() {
-                break;
-            }
-        }
-        next
-    }
-
     /// Find a stream this writer has not seen, or find where it moved: ask
     /// every roster keeper for its chain and keep the longest that verifies.
     /// A keeper cannot redirect the writer, because every link is verified.
     pub(super) async fn locate(&self, stream: StreamId) -> Result<Located> {
+        match self.chain_of(stream).await {
+            Ok(known) if known.deleted => Err(JournalError::Deleted),
+            Ok(known) => Ok(Located::Chain(known)),
+            Err(error) => {
+                if let Some(ensemble) = self.reported_ensemble(stream).await {
+                    return Ok(Located::Ensemble(ensemble));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The stream's longest verified chain, from the genesis and links that
+    /// every candidate keeper serves.
+    pub(super) async fn chain_of(&self, stream: StreamId) -> Result<Known> {
+        self.chain_of_with(stream, Vec::new()).await
+    }
+
+    /// [`Self::chain_of`], also merging links reported otherwise, such as
+    /// those a `Stale` refusal sent.
+    pub(super) async fn chain_of_with(
+        &self,
+        stream: StreamId,
+        mut reports: Vec<Vec<CertifiedLink>>,
+    ) -> Result<Known> {
         self.refresh_journal().await;
         let keepers = self.candidates();
-        let mut calls = FuturesUnordered::from_iter(keepers.iter().map(|&keeper| async move {
-            let reply = self
-                .io
-                .call(
-                    keeper,
-                    Request::Chain {
-                        stream,
-                        from: LinkIndex(0),
-                    },
-                )
-                .await;
-            (keeper, reply)
+        let mut calls = FuturesUnordered::from_iter(keepers.iter().map(|&keeper| {
+            self.io.call(
+                keeper,
+                Request::Chain {
+                    stream,
+                    from: LinkIndex(0),
+                },
+            )
         }));
-        let mut best: Option<Chain> = None;
-        let mut reports = Vec::new();
+        let mut start: Option<(Genesis, Chain)> = None;
         let mut errors = Vec::new();
-        while let Some((keeper, reply)) = calls.next().await {
+        while let Some(reply) = calls.next().await {
             match reply {
                 Ok(Reply::Chain { genesis, links }) => {
-                    let Ok(start) = self.verify_genesis(stream, &genesis).await else {
+                    if start.is_none() {
+                        match self.verify_genesis(stream, &genesis).await {
+                            Ok(chain) => start = Some((genesis, chain)),
+                            Err(_) => continue,
+                        }
+                    } else if genesis.stream_id() != stream {
                         continue;
-                    };
-                    let chain = Self::follow_links(&start, &links);
-                    reports.push((keeper, links.into_iter().map(|link| link.link).collect()));
-                    if best
-                        .as_ref()
-                        .is_none_or(|best| chain.checkpoint().index > best.checkpoint().index)
-                    {
-                        best = Some(chain);
                     }
+                    reports.push(links);
                 }
                 Ok(_) => errors.push(JournalError::Unavailable),
                 Err(error) => errors.push(error),
             }
         }
-        if let Some(chain) = best {
-            let known = Known::served(chain, &reports);
-            if known.deleted {
-                return Err(JournalError::Deleted);
-            }
-            return Ok(Located::Chain(known));
-        }
-        if let Some(ensemble) = self.reported_ensemble(stream).await {
-            return Ok(Located::Ensemble(ensemble));
-        }
-        match refusal(&errors) {
-            error @ (JournalError::NotFound | JournalError::Deleted) => Err(error),
-            _ => Err(JournalError::Unavailable),
+        match start {
+            Some((genesis, start)) => Ok(Known::merged(genesis, start, &reports)),
+            None => match refusal(&errors) {
+                error @ (JournalError::NotFound | JournalError::Deleted) => Err(error),
+                _ => Err(JournalError::Unavailable),
+            },
         }
     }
 
@@ -316,7 +327,7 @@ impl Writer {
     }
 
     /// Every keeper that may hold a copy: the roster and the configured keepers.
-    fn candidates(&self) -> Vec<KeeperId> {
+    pub(super) fn candidates(&self) -> Vec<KeeperId> {
         let journal = self.journal.lock();
         let mut keepers: Vec<KeeperId> = journal
             .chain

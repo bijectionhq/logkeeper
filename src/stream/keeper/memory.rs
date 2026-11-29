@@ -137,6 +137,7 @@ impl Memory {
             view.ledger_complete = frontier.size() + 1 >= state.view.floor.0;
             view.idle_ms = state.idle_ms();
         }
+        round::keep(keeper, &mut self.streams, &items, &shares);
         reply
     }
 }

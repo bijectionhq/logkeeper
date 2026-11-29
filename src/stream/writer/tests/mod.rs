@@ -1,6 +1,7 @@
 mod authority;
 mod batch;
 mod certify;
+mod history;
 mod keeper;
 mod links;
 mod repair;
