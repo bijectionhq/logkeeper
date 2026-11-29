@@ -1107,7 +1107,7 @@ Consumer: `journalUrl` (named entries, spares included) and `journalTrustAnchor`
 
 | Command | Purpose |
 | --- | --- |
-| `logkeeper keeper --config FILE [--log-format human\|json]` | Serve the writer-driven keeper. The config sniffing that selected the consensus keeper is deleted. |
+| `logkeeper keeper --config FILE` | Serve the writer-driven keeper. The config sniffing that selected the consensus keeper and the `--log-format` flag, which only configured the consensus keeper's logging, are deleted. |
 | `logkeeper keeper inspect --config FILE [--stream ID] [--json]` | Offline. Streams with view, role and chain tip. For one stream: its chain, view, ledger and certified head. |
 | `logkeeper keeper verify --config FILE [--json]` | Offline. WAL, pack and index checksums; ledger roots against certified heads; chain certificates. |
 | `logkeeper keeper forget --config FILE --stream ID` | Offline. Reclaims a lost stream's survivor copy (section 9). The copy is lost when its records are dropped while its chain still names the keeper, which a `Discard` never leaves, so the mark needs no stored state; `inspect` and `logkeeper_streams{role="lost"}` derive it. |

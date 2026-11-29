@@ -3,8 +3,6 @@
 
 #[cfg(feature = "stream")]
 pub mod codec;
-#[cfg(feature = "stream")]
-pub mod consensus;
 pub mod journal;
 pub mod keeper;
 mod placement;

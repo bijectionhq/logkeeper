@@ -1,9 +1,11 @@
 use std::process::ExitCode;
 
+#[cfg(feature = "stream")]
 use tokio::net::TcpListener;
+#[cfg(feature = "stream")]
 use tokio_util::sync::CancellationToken;
 
-const USAGE: &str = "Usage: logkeeper keeper --config FILE [--log-format human|json]";
+const USAGE: &str = "Usage: logkeeper keeper --config FILE";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -16,10 +18,6 @@ async fn main() -> ExitCode {
             &logkeeper::stream::repair::USAGE["Usage: ".len()..]
         );
         #[cfg(feature = "stream")]
-        println!("       {}", &FENCE_USAGE["Usage: ".len()..]);
-        #[cfg(feature = "stream")]
-        println!("       {}", &RECOVER_USAGE["Usage: ".len()..]);
-        #[cfg(feature = "stream")]
         println!("       {}", &INSPECT_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
         println!("       {}", &VERIFY_USAGE["Usage: ".len()..]);
@@ -31,21 +29,6 @@ async fn main() -> ExitCode {
         println!("       {}", &JOURNAL_ROSTER_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
         println!("       {}", &DEV_USAGE["Usage: ".len()..]);
-        #[cfg(feature = "stream")]
-        println!(
-            "       logkeeper keeper dump-segment (--config FILE --segment ID | --file PATH) [--limit N] [--json]"
-        );
-        #[cfg(feature = "stream")]
-        println!("       {}", &DEBUG_BUNDLE_USAGE["Usage: ".len()..]);
-        #[cfg(feature = "stream")]
-        println!(
-            "       {}",
-            &logkeeper::stream::consensus::ADMIN_USAGE["Usage: ".len()..]
-        );
-        #[cfg(feature = "stream")]
-        println!("       logkeeper keeper clear-quarantine --config FILE --stream UUID");
-        #[cfg(feature = "stream")]
-        println!("       logkeeper keeper salvage --config FILE");
         return ExitCode::SUCCESS;
     }
     match run(&args).await {
@@ -58,22 +41,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    #[cfg(feature = "stream")]
-    if args.first().is_some_and(|arg| arg == "admin") {
-        let outcome = logkeeper::stream::consensus::admin_command(&args[1..]).await?;
-        if outcome.json {
-            println!("{}", serde_json::to_string_pretty(&outcome.report)?);
-        } else {
-            print!(
-                "{}",
-                logkeeper::stream::consensus::render_report(&outcome.report)
-            );
-        }
-        if !outcome.ok {
-            return Err("the command did not fully succeed; see the report".into());
-        }
-        return Ok(());
-    }
+    let _ = args;
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "journal") {
         return journal_command(&args[1..]).await;
@@ -99,80 +67,6 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     }
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "keeper") {
-        if let [_, action, flag, file, confirm, keeper] = args
-            && action == "fence-recovery"
-            && flag == "--config"
-            && confirm == "--acknowledge-keeper-retirement"
-        {
-            let config = logkeeper::stream::consensus::Config::read(std::path::Path::new(file))?;
-            let proof = config.fence_recovery(uuid::Uuid::parse_str(keeper)?)?;
-            println!("{}", serde_json::to_string(&proof)?);
-            return Ok(());
-        }
-        if args.get(1).is_some_and(|action| action == "fence-recovery") {
-            return Err(FENCE_USAGE.into());
-        }
-        if let [_, action, flag, file] = args
-            && action == "initialize"
-            && flag == "--config"
-        {
-            logkeeper::stream::consensus::Config::read(std::path::Path::new(file))?.initialize()?;
-            return Ok(());
-        }
-        if let [
-            _,
-            action,
-            flag,
-            file,
-            stream_flag,
-            stream,
-            snapshot_flag,
-            backup,
-        ] = args
-            && action == "repair-snapshot"
-            && flag == "--config"
-            && stream_flag == "--stream"
-            && snapshot_flag == "--snapshot"
-        {
-            let stream = journal_contract::StreamId(uuid::Uuid::parse_str(stream)?.as_u128());
-            logkeeper::stream::consensus::Config::read(std::path::Path::new(file))?
-                .repair_snapshot(stream, std::path::Path::new(backup))
-                .await?;
-            return Ok(());
-        }
-        if args.get(1).is_some_and(|action| action == "recover-stream") {
-            return recover_stream(&args[2..]).await;
-        }
-        if let [_, action, flag, file, stream_flag, stream] = args
-            && action == "clear-quarantine"
-            && flag == "--config"
-            && stream_flag == "--stream"
-        {
-            let stream = journal_contract::StreamId(uuid::Uuid::parse_str(stream)?.as_u128());
-            let cleared = logkeeper::stream::consensus::Config::read(std::path::Path::new(file))?
-                .clear_quarantine(stream)?;
-            if cleared {
-                println!("cleared quarantine marker for stream {:032x}", stream.0);
-            } else {
-                println!("stream {:032x} was not quarantined", stream.0);
-            }
-            return Ok(());
-        }
-        if let [_, action, flag, file] = args
-            && action == "salvage"
-            && flag == "--config"
-        {
-            let report = logkeeper::stream::consensus::Config::read(std::path::Path::new(file))?
-                .salvage()?;
-            println!(
-                "salvaged={} damaged_segments={} quarantined={} preserved={}",
-                report.salvaged,
-                report.damaged_segments.len(),
-                report.quarantined.len(),
-                report.preserved.len()
-            );
-            return Ok(());
-        }
         if args.get(1).is_some_and(|action| action == "inspect") {
             return inspect_keeper(&args[2..]);
         }
@@ -182,72 +76,17 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         if args.get(1).is_some_and(|action| action == "forget") {
             return forget_keeper(&args[2..]);
         }
-        if args.get(1).is_some_and(|action| action == "dump-segment") {
-            return dump_segment(&args[2..]);
-        }
-        if args.get(1).is_some_and(|action| action == "debug-bundle") {
-            return debug_bundle(&args[2..]).await;
-        }
-        let mut config_file = None;
-        let mut log_format = None;
-        let mut iter = args[1..].iter();
-        while let Some(flag) = iter.next() {
-            match flag.as_str() {
-                "--config" => config_file = iter.next(),
-                "--log-format" => {
-                    let value = iter
-                        .next()
-                        .ok_or("Usage: logkeeper keeper --config FILE [--log-format human|json]")?;
-                    log_format = Some(
-                        logkeeper::stream::consensus::LogFormat::parse(value)
-                            .ok_or("invalid --log-format: expected human or json")?,
-                    );
-                }
-                _ => {
-                    return Err(
-                        "Usage: logkeeper keeper --config FILE [--log-format human|json]".into(),
-                    );
-                }
-            }
-        }
-        let Some(file) = config_file else {
-            return Err("Usage: logkeeper keeper --config FILE [--log-format human|json]".into());
+        let (Some(flag), Some(file), None) = (args.get(1), args.get(2), args.get(3)) else {
+            return Err(USAGE.into());
         };
-        let bytes = std::fs::read(file)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let is_consensus = value.as_object().is_some_and(|object| {
-            object.contains_key("enrollment") || object.contains_key("peers")
-        });
-        enum KeeperConfig {
-            Consensus(logkeeper::stream::consensus::Config),
-            Stream(logkeeper::stream::transport::Config),
+        if flag != "--config" {
+            return Err(USAGE.into());
         }
-        let config = if is_consensus {
-            KeeperConfig::Consensus(logkeeper::stream::consensus::Config::from_json_slice(
-                &bytes,
-            )?)
-        } else {
-            KeeperConfig::Stream(serde_json::from_slice(&bytes)?)
-        };
-        let listen = match &config {
-            KeeperConfig::Consensus(config) => {
-                logkeeper::stream::consensus::logging::init(
-                    log_format.unwrap_or(config.log_format),
-                );
-                config.listen
-            }
-            KeeperConfig::Stream(config) => config.listen,
-        };
-        let listener = TcpListener::bind(listen).await?;
+        let config: logkeeper::stream::transport::Config =
+            serde_json::from_slice(&std::fs::read(file)?)?;
+        let listener = TcpListener::bind(config.listen).await?;
         let cancellation = CancellationToken::new();
-        let serving = async {
-            match config {
-                KeeperConfig::Consensus(config) => {
-                    config.serve(listener, cancellation.clone()).await
-                }
-                KeeperConfig::Stream(config) => config.serve(listener, cancellation.clone()).await,
-            }
-        };
+        let serving = config.serve(listener, cancellation.clone());
         tokio::pin!(serving);
         tokio::select! {
             result = &mut serving => result?,
@@ -263,117 +102,10 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
 }
 
 #[cfg(feature = "stream")]
-const FENCE_USAGE: &str =
-    "Usage: logkeeper keeper fence-recovery --config FILE --acknowledge-keeper-retirement KEEPER";
-
-#[cfg(feature = "stream")]
-const RECOVER_USAGE: &str = "Usage: logkeeper keeper recover-stream --config FILE --stream UUID \
-     [--acknowledge-data-loss [--lost KEEPER[,...]] [--fence-proof FILE ...]] \
-     [--with KEEPER[,...]]";
-
-/// Recovers a stream that lost a quorum of its voters (two of three, three
-/// or four of five) from this stopped keeper's replica. Without `--acknowledge-data-loss` it prints what it
-/// would do and refuses. Once liveness leases are finalized, `--lost`
-/// declares lost voters dead, which bumps their epochs, and is needed only
-/// for a lost voter that never held a lease; retirement proofs are optional.
-/// Before that, an acknowledged run names every lost voter with `--lost`
-/// and gives signed retirement evidence for each.
-#[cfg(feature = "stream")]
-async fn recover_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut config = None;
-    let mut stream = None;
-    let mut recovery = logkeeper::stream::consensus::Recovery::default();
-    let mut args = args.iter();
-    while let Some(flag) = args.next() {
-        match flag.as_str() {
-            "--config" => config = args.next(),
-            "--stream" => stream = args.next(),
-            "--acknowledge-data-loss" => recovery.acknowledge_data_loss = true,
-            "--fence-proof" if recovery.fence_proofs.len() < 2 => {
-                let path = std::path::Path::new(args.next().ok_or(RECOVER_USAGE)?);
-                recovery
-                    .fence_proofs
-                    .push(logkeeper::stream::consensus::FenceProof::read(path)?);
-            }
-            "--with" | "--lost" => {
-                let keepers = args
-                    .next()
-                    .ok_or(RECOVER_USAGE)?
-                    .split(',')
-                    .map(uuid::Uuid::parse_str)
-                    .collect::<Result<Vec<_>, _>>()?;
-                if flag == "--with" {
-                    if keepers.is_empty() || keepers.len() > 4 {
-                        return Err(RECOVER_USAGE.into());
-                    }
-                    recovery.with = Some(keepers);
-                } else {
-                    recovery.lost = Some(keepers);
-                }
-            }
-            _ => return Err(RECOVER_USAGE.into()),
-        }
-    }
-    let (Some(config), Some(stream)) = (config, stream) else {
-        return Err(RECOVER_USAGE.into());
-    };
-    let stream = journal_contract::StreamId(uuid::Uuid::parse_str(stream)?.as_u128());
-    let config = logkeeper::stream::consensus::Config::read(std::path::Path::new(config))?;
-    logkeeper::stream::consensus::logging::init(config.log_format);
-    let recovered = config.recover_stream(stream, recovery).await?;
-    println!("{recovered}");
-    Ok(())
-}
-
-#[cfg(feature = "stream")]
 const INSPECT_USAGE: &str =
     "Usage: logkeeper keeper inspect --config FILE [--stream UUID] [--json]";
 #[cfg(feature = "stream")]
 const VERIFY_USAGE: &str = "Usage: logkeeper keeper verify --config FILE [--json]";
-#[cfg(feature = "stream")]
-const DUMP_SEGMENT_USAGE: &str = "Usage: logkeeper keeper dump-segment (--config FILE --segment ID | --file PATH) [--limit N] [--json]";
-
-#[cfg(feature = "stream")]
-const DEBUG_BUNDLE_USAGE: &str = "Usage: logkeeper keeper debug-bundle --config FILE [--admin ADDR]... [--data DIR] [--out FILE]";
-
-#[cfg(feature = "stream")]
-async fn debug_bundle(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut config = None;
-    let mut admin = Vec::new();
-    let mut data = None;
-    let mut out = None;
-    let mut iter = args.iter();
-    while let Some(flag) = iter.next() {
-        match flag.as_str() {
-            "--config" => config = iter.next(),
-            "--admin" => admin.push(
-                iter.next()
-                    .ok_or(DEBUG_BUNDLE_USAGE)?
-                    .parse::<logkeeper::stream::consensus::Address>()?,
-            ),
-            "--data" => data = iter.next().map(std::path::PathBuf::from),
-            "--out" => out = iter.next().map(std::path::PathBuf::from),
-            _ => return Err(DEBUG_BUNDLE_USAGE.into()),
-        }
-    }
-    let Some(config) = config else {
-        return Err(DEBUG_BUNDLE_USAGE.into());
-    };
-    let raw = std::fs::read(config)?;
-    let parsed = serde_json::from_slice::<logkeeper::stream::consensus::Config>(&raw)?;
-    let raw = serde_json::from_slice::<serde_json::Value>(&raw)?;
-    let bundle = parsed.debug_bundle(&raw, &admin, data).await?;
-    let out = out.unwrap_or_else(|| {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        std::path::PathBuf::from(format!("logkeeper-debug-{}-{secs}.tar", parsed.keeper))
-    });
-    std::fs::write(&out, bundle)?;
-    println!("{}", out.display());
-    Ok(())
-}
 
 #[cfg(feature = "stream")]
 fn inspect_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -392,27 +124,12 @@ fn inspect_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Sen
     let Some(config) = config else {
         return Err(INSPECT_USAGE.into());
     };
-    if let Some(keeper) = stream_keeper(config)? {
-        let filter = stream
-            .map(|raw| logkeeper::stream::keeper::offline::parse_stream(raw))
-            .transpose()?;
-        let report =
-            logkeeper::stream::keeper::offline::inspect(&keeper.data, keeper_id(&keeper), filter)?;
-        if json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print!("{report}");
-        }
-        return Ok(());
-    }
-    let filter = match stream {
-        Some(raw) => Some(journal_contract::StreamId(
-            uuid::Uuid::parse_str(raw)?.as_u128(),
-        )),
-        None => None,
-    };
-    let report = logkeeper::stream::consensus::Config::read(std::path::Path::new(config))?
-        .inspect(filter)?;
+    let keeper = stream_keeper(config)?;
+    let filter = stream
+        .map(|raw| logkeeper::stream::keeper::offline::parse_stream(raw))
+        .transpose()?;
+    let report =
+        logkeeper::stream::keeper::offline::inspect(&keeper.data, keeper_id(&keeper), filter)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -436,20 +153,8 @@ fn verify_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send
     let Some(config) = config else {
         return Err(VERIFY_USAGE.into());
     };
-    if let Some(keeper) = stream_keeper(config)? {
-        let report = logkeeper::stream::keeper::offline::verify(&keeper.data, keeper_id(&keeper))?;
-        if json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print!("{report}");
-        }
-        if !report.ok {
-            return Err("keeper media verification failed".into());
-        }
-        return Ok(());
-    }
-    let report =
-        logkeeper::stream::consensus::Config::read(std::path::Path::new(config))?.verify()?;
+    let keeper = stream_keeper(config)?;
+    let report = logkeeper::stream::keeper::offline::verify(&keeper.data, keeper_id(&keeper))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -461,22 +166,12 @@ fn verify_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send
     Ok(())
 }
 
-/// The writer-driven keeper configuration in `file`, or `None` for a
-/// consensus keeper's (deleted with the consensus keeper).
+/// The writer-driven keeper configuration in `file`.
 #[cfg(feature = "stream")]
 fn stream_keeper(
     file: &str,
-) -> Result<Option<logkeeper::stream::transport::Config>, Box<dyn std::error::Error + Send + Sync>>
-{
-    let bytes = std::fs::read(file)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if value
-        .as_object()
-        .is_some_and(|object| object.contains_key("enrollment") || object.contains_key("peers"))
-    {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::from_slice(&bytes)?))
+) -> Result<logkeeper::stream::transport::Config, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
 }
 
 #[cfg(feature = "stream")]
@@ -498,9 +193,7 @@ fn forget_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send
         return Err(FORGET_USAGE.into());
     }
     let stream = logkeeper::stream::keeper::offline::parse_stream(stream)?;
-    let Some(keeper) = stream_keeper(config)? else {
-        return Err("forget applies to a writer-driven keeper".into());
-    };
+    let keeper = stream_keeper(config)?;
     let dropped =
         logkeeper::stream::keeper::offline::forget(&keeper.data, keeper_id(&keeper), stream)?;
     println!(
@@ -689,43 +382,7 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     }
 }
 
-#[cfg(feature = "stream")]
-fn dump_segment(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut config = None;
-    let mut segment = None;
-    let mut file = None;
-    let mut limit = None;
-    let mut json = false;
-    let mut iter = args.iter();
-    while let Some(flag) = iter.next() {
-        match flag.as_str() {
-            "--config" => config = iter.next(),
-            "--segment" => segment = Some(iter.next().ok_or(DUMP_SEGMENT_USAGE)?.parse::<u64>()?),
-            "--file" => file = iter.next(),
-            "--limit" => limit = Some(iter.next().ok_or(DUMP_SEGMENT_USAGE)?.parse::<usize>()?),
-            "--json" => json = true,
-            _ => return Err(DUMP_SEGMENT_USAGE.into()),
-        }
-    }
-    let dump = match (config, segment, file) {
-        (Some(config), Some(segment), None) => {
-            logkeeper::stream::consensus::Config::read(std::path::Path::new(config))?
-                .dump_segment(segment, limit)?
-        }
-        (None, None, Some(path)) => {
-            logkeeper::stream::consensus::dump_segment_file(std::path::Path::new(path), limit)?
-        }
-        _ => return Err(DUMP_SEGMENT_USAGE.into()),
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&dump)?);
-    } else {
-        print!("{dump}");
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stream"))]
 async fn shutdown_signal() -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -736,7 +393,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "stream"))]
 async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }

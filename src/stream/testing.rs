@@ -30,22 +30,6 @@
 //! fences the active writer and reconfigures the stream onto a spare, and
 //! spares, wiped keepers and rotated keys join the roster through
 //! journal-stream `Enroll` links.
-//!
-//! # Migration from `consensus::testing::LocalCluster`
-//!
-//! | Old | New |
-//! | --- | --- |
-//! | `start`, `start_authenticated` | [`Cluster::start`] |
-//! | `start_spared`, `start_timed`, `start_parking` | [`Options::spares`], [`Options::timed`], [`Options::limits`] |
-//! | `journal_config`, `placement_config`, `journal` | [`Cluster::url`], [`Cluster::anchor`], [`Cluster::journal`] |
-//! | `rotate_authentication_key` | [`Cluster::rotate_key`] |
-//! | `stop`, `restart`, `directory`, `shift_timed_clock`, `spares`, `keepers` | the same names |
-//! | `recover_stream` | [`Cluster::lose`] plus the consumer's salvage; there is no minority recovery |
-//!
-//! No replacement: `start_replicated_catalog`, `start_independent_catalog`,
-//! `start_five_voters`, `catalog`, `catalog_voters`, `voters`, `admin`,
-//! `enable_offload`, `finalize_version`, `timed_verifier` and
-//! `timed_verification_keys`.
 
 mod clock;
 mod cluster;
