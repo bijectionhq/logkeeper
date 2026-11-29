@@ -1,4 +1,5 @@
 //! Seeded keeper loss with automatic repair racing a live writer on the shipped keeper.
+//! Interim: P9 rewrites this simulation with the repairer.
 //!
 //! Each seed loses one keeper's disk, then runs the repairer against a parked stream and
 //! an active stream while the active writer keeps appending and taking the stream back
@@ -21,14 +22,11 @@ use journal_contract::{
 };
 
 use super::network::{ENSEMBLE, LEARNER, Network, sleep};
+use crate::stream::writer::Writer;
 use super::{
     E1, History, LIMITS, NEW, OLD, READER, STREAM, STREAM_GENESIS, network::random, payload, position, writer,
 };
-use crate::stream::{
-    keeper::Limits,
-    repair::{Member, Roster, repair_lost},
-    wire::*,
-};
+use crate::stream::{keeper::Limits, repair::repair_lost, wire::*};
 
 static PARKED_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(2, ENSEMBLE));
 static PARKED: LazyLock<StreamId> = LazyLock::new(|| PARKED_GENESIS.stream_id());
@@ -65,12 +63,12 @@ impl Transport for Crashing {
 }
 
 /// Records each seal of the history's stream in the history before sending it.
-struct Recording<'a> {
+struct Recording {
     inner: Arc<dyn Transport>,
-    history: &'a History<'a>,
+    history: Arc<History>,
 }
 
-impl Recording<'_> {
+impl Recording {
     fn record(&self, request: &Request) {
         match request {
             Request::Seal { stream, epoch, .. } if *stream == *STREAM => {
@@ -82,7 +80,7 @@ impl Recording<'_> {
     }
 }
 
-impl Transport for Recording<'_> {
+impl Transport for Recording {
     fn identity(&self) -> &Identity {
         self.inner.identity()
     }
@@ -104,19 +102,6 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     let survivors: Vec<_> = ENSEMBLE.into_iter().filter(|&id| id != target).collect();
     let next = ENSEMBLE.map(|id| if id == target { LEARNER } else { id });
     let zones = ["a", "b", "c"];
-    let roster = Roster::new(
-        ENSEMBLE
-            .iter()
-            .zip(zones)
-            .map(|(&id, zone)| Member {
-                id,
-                zone: zone.into(),
-            })
-            .chain([Member {
-                id: LEARNER,
-                zone: zones[(seed % 3) as usize].into(),
-            }]),
-    );
     let network = Network::new(
         seed,
         Limits {
@@ -126,7 +111,10 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
             ..Limits::default()
         },
     );
-    let history = History::new(&network);
+    // The spare enrolls in the zone of the keeper the seed loses.
+    network.enroll(LEARNER, zones[(seed % 3) as usize]);
+    let keepers = [ENSEMBLE[0], ENSEMBLE[1], ENSEMBLE[2], LEARNER];
+    let history = Arc::new(History::new(&network));
 
     // A parked stream: its writer commits and goes away.
     {
@@ -199,9 +187,12 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
 
     // The repairer's seals of the live stream enter the history as unacknowledged
     // seals, so the writer's `Fenced` replies name epochs the history knows.
-    let repairer = Recording {
+    let repairer: Arc<dyn Transport> = Arc::new(Recording {
         inner: network.client(&REPAIRER),
-        history: &history,
+        history: history.clone(),
+    });
+    let repairing_writer = |transport: &Arc<dyn Transport>| {
+        Writer::new(transport.clone(), keepers, test_anchor()).unwrap()
     };
     // Repair passes, the first cut off after a seeded number of calls.
     let repairing = async {
@@ -210,11 +201,18 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
             inner: network.client(&REPAIRER),
             budget: AtomicUsize::new(crash),
         };
-        let crashing = Recording {
+        let crashing: Arc<dyn Transport> = Arc::new(Recording {
             inner: Arc::new(crashing),
-            history: &history,
-        };
-        let first = repair_lost(&crashing, &roster, target, &[]).await;
+            history: history.clone(),
+        });
+        let first = repair_lost(
+            &*crashing,
+            &repairing_writer(&crashing),
+            &keepers,
+            target,
+            &[],
+        )
+        .await;
         if first.pending() > 0 {
             hits.push("repairer crash");
         }
@@ -223,7 +221,14 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
             if done {
                 break;
             }
-            let report = repair_lost(&repairer, &roster, target, &[]).await;
+            let report = repair_lost(
+                &*repairer,
+                &repairing_writer(&repairer),
+                &keepers,
+                target,
+                &[],
+            )
+            .await;
             done = report.pending() == 0;
             sleep(25).await;
         }
@@ -251,37 +256,26 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     }
     network.isolate(None);
     // Converge: passes after the faults end must finish every stream.
-    let mut report = repair_lost(&repairer, &roster, target, &[]).await;
+    let converging = repairing_writer(&repairer);
+    let mut report = repair_lost(&*repairer, &converging, &keepers, target, &[]).await;
     for _ in 0..4 {
         if report.pending() == 0 {
             break;
         }
         sleep(30).await;
-        report = repair_lost(&repairer, &roster, target, &[]).await;
+        report = repair_lost(&*repairer, &converging, &keepers, target, &[]).await;
     }
     assert_eq!(report.pending(), 0, "seed {seed}: {report:?}");
     hits.push("keeper loss repaired");
 
-    let probe = network.client(&READER);
     for stream in [*STREAM, *PARKED] {
         for keeper in next {
-            match probe
-                .call(
-                    keeper,
-                    Request::Check {
-                        stream,
-                        epoch: Epoch(0),
-                    },
-                )
-                .await
-            {
-                Ok(Reply::Checked(view)) => assert!(
-                    view.ensemble == next && view.ensemble.contains(&keeper),
-                    "seed {seed}: {keeper:?} holds {:?} for {stream:?}",
-                    view.ensemble
-                ),
-                other => panic!("seed {seed}: {keeper:?} answered {other:?}"),
-            }
+            let ensemble = network.ensemble(keeper, stream);
+            assert_eq!(
+                ensemble,
+                Some(next),
+                "seed {seed}: {keeper:?} holds {ensemble:?} for {stream:?}"
+            );
         }
     }
 
@@ -331,7 +325,9 @@ async fn seeded_keeper_loss_repair() {
         std::env::var("LOGKEEPER_SIM_SEEDS").map_or(48, |value| value.parse().unwrap());
     let mut coverage = std::collections::BTreeMap::<&str, usize>::new();
     for seed in first..first + count {
-        let hits = tokio::time::timeout(Duration::from_secs(120), seed_run(seed))
+        // Repair passes that lose the race to the live writer wait out a
+        // joiner's `RPC_TIMEOUT` before the next spare or pass.
+        let hits = tokio::time::timeout(Duration::from_secs(600), seed_run(seed))
             .await
             .unwrap_or_else(|_| panic!("executor did not quiesce in seed {seed}"));
         for hit in hits {

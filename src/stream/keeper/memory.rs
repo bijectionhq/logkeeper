@@ -23,6 +23,17 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
+    /// Replace this keeper's history keys, as a restart with a new key does.
+    #[cfg(test)]
+    pub(crate) fn set_history(&mut self, history: History) {
+        self.history = Some(history);
+    }
+
+    /// The ensemble `id`'s chain names after its tail.
+    pub(crate) fn ensemble(&self, id: StreamId) -> Option<[KeeperId; 3]> {
+        self.streams.get(&id)?.ensemble()
+    }
+
     pub(crate) fn view(&self, id: StreamId) -> Option<&StreamView> {
         self.streams.get(&id).map(|stream| &stream.view)
     }

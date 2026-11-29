@@ -25,10 +25,11 @@ use super::{
 use crate::stream::{
     journal,
     keeper::{self, Keeper, Limits},
-    repair::Report,
+    repair::{self, Report},
     timed::TimedOriginalClock,
     transport::{self, Credentials, HistoryConfig, SyncMode, TcpTransport},
     wire::{KeeperId, Reply, Request, Transport},
+    writer::Reconfiguration,
     writer::Writer,
 };
 
@@ -307,8 +308,29 @@ impl Cluster {
         anchor.write_to(&mut file)?;
         std::fs::write(self.anchor_file(), file)?;
         self.anchor = Some(anchor);
-        // Interim (P6): `Writer::enroll` adds keepers 4 and up to the roster.
+        // The first three form the anchor; the others join the roster.
+        for keeper in keepers.into_iter().skip(3) {
+            self.enroll(keeper).await?;
+        }
         Ok(())
+    }
+
+    /// Enroll `keeper`, or its newest key, in the roster: a journal-stream
+    /// `Enroll` link with the entry the keeper serves.
+    async fn enroll(&self, keeper: KeeperId) -> io::Result<()> {
+        let transport = self.transport(HARNESS_PRINCIPAL)?;
+        let until = tokio::time::Instant::now() + INIT_DEADLINE;
+        let enrolled = loop {
+            match journal::enrolled(&*transport, keeper).await {
+                Ok(enrolled) => break enrolled,
+                Err(error) if tokio::time::Instant::now() >= until => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        self.journal(HARNESS_PRINCIPAL)?
+            .enroll(enrolled.member, enrolled.zone)
+            .await
+            .map_err(journal_error)
     }
 
     fn slot_dir(&self, keeper: KeeperId) -> PathBuf {
@@ -680,8 +702,8 @@ impl Cluster {
     }
 
     /// Erases `keeper`'s media and starts a keeper with a new identity and
-    /// keys in its place, on its address and zone (H3). Returns the new ID.
-    /// Interim (P6): the new keeper is not enrolled in the roster.
+    /// keys in its place, on its address and zone (H3), enrolled in the
+    /// roster. Returns the new ID.
     pub async fn wipe(&mut self, keeper: KeeperId) -> io::Result<KeeperId> {
         let index = self.index(keeper)?;
         if self.slots[index].running.is_some() {
@@ -701,6 +723,9 @@ impl Cluster {
         let id = slot.id;
         self.boot(index).await?;
         self.save_state()?;
+        if self.anchor.is_some() {
+            self.enroll(id).await?;
+        }
         Ok(id)
     }
 
@@ -737,29 +762,34 @@ impl Cluster {
         self.faults.slow.lock().insert(keeper, delay);
     }
 
-    /// One repairer pass for `lost` (H3).
-    ///
-    /// Interim (P6): the repairer reconfigures through
-    /// `Writer::reconfigure_lost`, which lands with P6. Until then this
-    /// reports `Unsupported`.
+    /// One repairer pass for `lost` (H3): every stream that names it is
+    /// sealed by the harness identity and reconfigured onto a spare.
     pub async fn repair_now(&self, lost: KeeperId) -> io::Result<Report> {
-        let _ = lost;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "repair_now waits for writer reconfiguration (P6)",
-        ))
+        let transport = self.transport(HARNESS_PRINCIPAL)?;
+        let repairer = self.journal(HARNESS_PRINCIPAL)?;
+        Ok(repair::repair_lost(&*transport, &repairer, &self.ids(), lost, &[]).await)
     }
 
     /// Takes `stream` over with the harness identity at a fresh epoch, so
-    /// its active writer sees one `Fenced`, and returns that epoch (H3).
-    ///
-    /// Interim (P6): the move then reconfigures the stream onto a spare
-    /// with `Writer::reconfigure`; until P6 lands it only fences.
+    /// its active writer sees one `Fenced`, then reconfigures the first
+    /// member that a roster spare can replace onto it, and returns that
+    /// epoch (H3).
     pub async fn move_stream(&self, stream: StreamId) -> io::Result<Epoch> {
         let mover = self.journal(HARNESS_PRINCIPAL)?;
         let epoch = self.next_epoch(stream).await?;
         mover.seal(stream, epoch).await.map_err(journal_error)?;
-        Ok(epoch)
+        for member in mover.ensemble(stream).await.map_err(journal_error)? {
+            match mover
+                .reconfigure_lost(stream, member)
+                .await
+                .map_err(journal_error)?
+            {
+                Reconfiguration::Reconfigured => return Ok(epoch),
+                Reconfiguration::Degraded => continue,
+                Reconfiguration::Lost => break,
+            }
+        }
+        Err(io::Error::other("no spare can take a member of the stream"))
     }
 
     /// An epoch above every promise a reachable keeper holds for `stream`.
@@ -825,10 +855,10 @@ impl Cluster {
         Ok(())
     }
 
-    /// Gives `keeper` a new newest history key, keeping the old ones, and
-    /// restarts it (`rotate_authentication_key` before).
-    /// Interim (P6): re-enrolling the new key in the roster with
-    /// `Writer::enroll` lands with P6.
+    /// Gives `keeper` a new newest history key, keeping the old ones,
+    /// restarts it and re-enrolls it in the roster under that key. Writers
+    /// then rotate the member key of each stream it serves
+    /// (`rotate_authentication_key` before).
     pub async fn rotate_key(&mut self, keeper: KeeperId) -> io::Result<()> {
         let index = self.index(keeper)?;
         if self.slots[index].running.is_some() {
@@ -836,7 +866,11 @@ impl Cluster {
         }
         let number = self.history_keys(keeper)?.len();
         self.new_history_key(keeper, number)?;
-        self.boot(index).await
+        self.boot(index).await?;
+        if self.anchor.is_some() {
+            self.enroll(keeper).await?;
+        }
+        Ok(())
     }
 
     /// The SHA-256 of the receiver certificate the test clock authorizes,

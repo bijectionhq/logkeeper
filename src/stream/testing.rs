@@ -26,11 +26,10 @@
 //! alike. [`Cluster::stop`], [`Cluster::wipe`] and [`Cluster::lose`] act on
 //! the keepers themselves.
 //!
-//! **Interim (P6).** Writer reconfiguration and journal enrollment land with
-//! piece P6. Until then [`Cluster::repair_now`] reports
-//! [`std::io::ErrorKind::Unsupported`], [`Cluster::move_stream`] fences the
-//! active writer without moving the stream, and spares and rotated keys are
-//! not enrolled in the roster.
+//! [`Cluster::repair_now`] runs one repairer pass, [`Cluster::move_stream`]
+//! fences the active writer and reconfigures the stream onto a spare, and
+//! spares, wiped keepers and rotated keys join the roster through
+//! journal-stream `Enroll` links.
 //!
 //! # Migration from `consensus::testing::LocalCluster`
 //!

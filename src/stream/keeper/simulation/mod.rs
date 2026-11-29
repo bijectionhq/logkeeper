@@ -1,5 +1,6 @@
 mod guards;
 mod network;
+mod reconfigure;
 mod repair;
 
 use std::{
@@ -17,9 +18,8 @@ use journal_contract::{
     reference::Limits as ContractLimits,
 };
 use parking_lot::Mutex;
-use tokio::sync::Notify;
 
-use super::{Limits, Sweep, sweep_idle};
+use super::Limits;
 use crate::stream::{wire::*, writer::Writer};
 use network::{Coverage, ENSEMBLE, Fault, LEARNER, Network, random, sleep};
 
@@ -50,51 +50,15 @@ const FAULTS: [Fault; 9] = [
 
 type Outcome = journal_contract::Result<Value>;
 
-struct SplitInstall<'a> {
-    transport: &'a dyn Transport,
-    survivors: [KeeperId; 2],
-    installed: Notify,
-}
-
-impl Transport for SplitInstall<'_> {
-    fn identity(&self) -> &Identity {
-        self.transport.identity()
-    }
-
-    fn call(
-        &self,
-        keeper: KeeperId,
-        request: Request,
-    ) -> journal_contract::BoxFuture<'_, Result<Reply, TransportError>> {
-        Box::pin(async move {
-            if !matches!(request, Request::Replace { .. }) {
-                return self.transport.call(keeper, request).await;
-            }
-            if keeper == self.survivors[1] {
-                self.installed.notified().await;
-                return Err(TransportError::Unreachable);
-            }
-            assert_eq!(
-                keeper, self.survivors[0],
-                "learner installed before both survivors"
-            );
-            let reply = self.transport.call(keeper, request).await;
-            assert_eq!(reply, Ok(Reply::Replaced));
-            self.installed.notify_one();
-            reply
-        })
-    }
-}
-
-struct History<'a> {
-    network: &'a Network,
+struct History {
+    network: Arc<Network>,
     inner: Mutex<(usize, Vec<Call>)>,
 }
 
-impl<'a> History<'a> {
-    fn new(network: &'a Network) -> Self {
+impl History {
+    fn new(network: &Arc<Network>) -> Self {
         Self {
-            network,
+            network: network.clone(),
             inner: Mutex::default(),
         }
     }
@@ -185,8 +149,12 @@ impl<'a> History<'a> {
     }
 }
 
+/// A writer that replaces no member on its own: these simulations drive
+/// every change themselves (`reconfigure.rs` covers lane timeouts).
 fn writer(network: &Arc<Network>, identity: &Identity, ensemble: [KeeperId; 3]) -> Writer {
-    Writer::new(network.client(identity), ensemble, crate::stream::wire::test_anchor()).unwrap()
+    Writer::new(network.client(identity), ensemble, crate::stream::wire::test_anchor())
+        .unwrap()
+        .with_lane_timeout(Duration::from_secs(3600))
 }
 
 fn position(result: Outcome) -> Lsn {
@@ -223,7 +191,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     let history = History::new(&network);
     let old = writer(&network, &OLD, ENSEMBLE);
     let mut ensemble = ENSEMBLE;
-    let mut new = writer(&network, &NEW, ensemble);
+    let new = writer(&network, &NEW, ensemble);
     let mut reader = writer(&network, &READER, ensemble);
     let first = payload(seed, 1);
     let second = payload(seed, 2);
@@ -259,79 +227,35 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
             1,
             "disk loss witness must begin repair with one copy (seed {seed})"
         );
-        let survivors: [KeeperId; 2] = survivors.try_into().unwrap();
-        let plan = Sweep::new(*STREAM, ENSEMBLE, survivors, LEARNER, E2);
+        // The learner enrolls in the lost keeper's zone. A writer seals,
+        // adopting the surviving copy, and reconfigures the stream onto it.
+        let zone = ["a", "b", "c"][ENSEMBLE.iter().position(|&id| id == target).unwrap()];
+        network.enroll(LEARNER, zone);
         let next = ENSEMBLE.map(|id| if id == target { LEARNER } else { id });
-        let transport = network.client(&NEW);
-        let split = SplitInstall {
-            transport: &*transport,
-            survivors,
-            installed: Notify::new(),
-        };
-        let mut outcomes = sweep_idle(&split, [plan]).await;
-        let outcome = outcomes.pop().unwrap().1;
-        assert!(
-            matches!(
-                outcome,
-                Err(super::SweepError::Transport { keeper, error: TransportError::Unreachable })
-                    if keeper == survivors[1]
-            ),
-            "replacement did not repair both survivors before splitting (seed {seed}): {outcome:?}"
-        );
-        let stale_seal = Request::Seal {
-            stream: *STREAM,
-            ensemble: ENSEMBLE,
-            epoch: Epoch(9),
-            proposal: 1,
-            chain_head: LinkIndex(0),
-            certified: None,
-        };
         assert_eq!(
-            network
-                .client(&OLD)
-                .call(survivors[0], stale_seal.clone())
-                .await
-                .unwrap(),
-            Reply::Refused(Refusal::WrongEnsemble { ensemble: next }),
-            "replacement: split install admitted a stale seal (seed {seed})"
+            position(history.call(&new, &NEW, Op::Seal(E2)).await),
+            Lsn(1),
+            "the seal adopts the surviving copy (seed {seed})"
         );
-        network.hit("split install");
-        network.restart_survivors();
-        let results = sweep_idle(&*transport, [plan]).await;
-        results
-            .into_iter()
-            .next()
-            .unwrap()
-            .1
-            .unwrap_or_else(|error| {
-                panic!("replacement did not repair both survivors (seed {seed}): {error}")
-            });
-        network.hit("keeper replacement");
+        assert_eq!(
+            new.reconfigure_lost(*STREAM, target).await,
+            Ok(crate::stream::writer::Reconfiguration::Reconfigured),
+            "reconfiguration failed (seed {seed})"
+        );
+        network.hit("keeper reconfiguration");
         assert_eq!(
             network.copies(&survivors, *STREAM, Lsn(1), &first, false),
             2,
-            "durability: both survivors must hold the record after repair (seed {seed})"
+            "durability: both survivors must hold the record after reconfiguration (seed {seed})"
         );
         assert_eq!(
             network.copies(&[LEARNER], *STREAM, Lsn(1), &first, false),
             1,
-            "durability: replacement must install the record (seed {seed})"
+            "durability: the learner must hold the record before it joins (seed {seed})"
         );
         ensemble = next;
-        new = writer(&network, &NEW, ensemble);
         reader = writer(&network, &READER, ensemble);
-        assert_eq!(
-            network
-                .client(&OLD)
-                .call(survivors[0], stale_seal)
-                .await
-                .unwrap(),
-            Reply::Refused(Refusal::WrongEnsemble { ensemble }),
-            "replacement: a keeper promised an epoch on the stale ensemble (seed {seed})"
-        );
-        // The stale writer's lanes still target the old ensemble, so its append is
-        // refused. (A Writer that seals a higher epoch follows the new ensemble.) The
-        // sweep's E2 seal is outside the history, so this probe stays out of it too.
+        // The old writer was fenced by the seal: its append cannot commit.
         assert!(
             matches!(
                 Op::Append(E1, Lsn(2), vec![payload(seed, 5)])
@@ -339,7 +263,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
                     .await,
                 Err(JournalError::Fenced { .. } | JournalError::Unavailable)
             ),
-            "replacement: old ensemble still admitted an append (seed {seed})"
+            "reconfiguration: the fenced writer still admitted an append (seed {seed})"
         );
     } else {
         if let Some(fault) = fault {
@@ -477,8 +401,7 @@ async fn seeded_stream_journal() {
             "duplicate delivered",
             "reopened WAL",
             "disk loss",
-            "keeper replacement",
-            "split install",
+            "keeper reconfiguration",
         ]) {
             assert!(
                 coverage.contains_key(event),

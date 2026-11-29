@@ -190,12 +190,7 @@
       "sync_head_valid": "Logkeeper.StreamIO.SyncHeadAdmitted",
       "append_retry": "Logkeeper.StreamJournal.appendAt",
       "may_read": "Logkeeper.StreamJournal.readPage",
-      "may_replace": "Logkeeper.StreamReplacement.ReplaceAllowed",
-      "decide_replace": "Logkeeper.StreamReplacement.replaceDecision",
-      "valid_ensemble_ids": "Logkeeper.StreamReplacement.ValidEnsemble",
-      "install_ensemble": "Logkeeper.StreamReplacement.installEnsemble",
       "seal_matches": "Logkeeper.StreamIO.SealMatches",
-      "valid_epoch_run": "Logkeeper.StreamIO.EpochRunValid",
       "record_charge": "Logkeeper.StreamIO.RecordCharge"
     }
   },

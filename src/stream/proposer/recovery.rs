@@ -73,21 +73,44 @@ impl Election {
         Send::new(slot, self.ensemble[slot as usize], request)
     }
 
-    /// The seal request for `ensemble`. Interim (P6 and P9 delete `Replace`):
-    /// a keeper checks the ensemble it names.
-    pub(in crate::stream) fn seal_request(&self, ensemble: [KeeperId; 3]) -> Request {
+    /// This proposal's seal request.
+    pub(in crate::stream) fn seal_request(&self) -> Request {
+        self.seal_request_at(self.chain_head)
+    }
+
+    /// This proposal's seal request from a proposer whose committed chain
+    /// head is now `chain_head`: a joiner promises after the epoch's links.
+    pub(in crate::stream) fn seal_request_at(&self, chain_head: LinkIndex) -> Request {
         Request::Seal {
             stream: self.stream,
             epoch: self.epoch,
             proposal: self.proposal,
-            chain_head: self.chain_head,
+            chain_head,
             certified: None,
-            ensemble,
         }
     }
 
     fn seal(&self, slot: Slot) -> Send {
-        self.send(slot, self.seal_request(self.ensemble))
+        self.send(slot, self.seal_request())
+    }
+
+    /// Why this seal failed. A promise of a higher epoch shows that a later
+    /// seal was invoked, so even one fences this one; a refusal at this same
+    /// epoch is definite only from a majority, since otherwise neither of two
+    /// equal-epoch proposers sealed.
+    fn refused(&self) -> JournalError {
+        let higher = self
+            .failures
+            .iter()
+            .filter_map(|error| match error {
+                JournalError::Fenced { current } if *current > self.epoch => Some(*current),
+                _ => None,
+            })
+            .max();
+        match (refusal(&self.failures), higher) {
+            (JournalError::Unavailable, Some(current)) => JournalError::Fenced { current },
+            (error, _) => error,
+        }
     }
 
     /// A keeper's view after it promised this proposal.
@@ -244,6 +267,11 @@ impl Recovery {
         Ok(())
     }
 
+    /// The chosen history's links, from link 1 through its chain tail.
+    pub(in crate::stream) fn links(&self) -> &[Link] {
+        &self.links
+    }
+
     /// This seal's `Seal` link.
     pub(in crate::stream) fn seal_link(&self) -> Option<&Link> {
         self.seal.as_ref()
@@ -353,7 +381,7 @@ impl Operation for Election {
                 }
                 if self.failures.len() + self.views.len() == Slot::ALL.len() {
                     return Effects::Complete(if self.stale.is_empty() {
-                        Err(refusal(&self.failures))
+                        Err(self.refused())
                     } else {
                         Ok(Chosen::Stale(std::mem::take(&mut self.stale)))
                     });
@@ -375,9 +403,6 @@ pub(in crate::stream) struct SyncLane<'a> {
     keepers: [KeeperId; 3],
     requested_floor: Lsn,
     phase: Phase,
-    /// Interim (P6 and P9 delete `Replace`): the target is a replacement's
-    /// copy without a chain, which takes records with their epochs and no links.
-    chainless: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -393,7 +418,7 @@ enum Phase {
     Seal,
     Fetch(Copy, Epoch),
     Fallback(Copy, Epoch, [Fallback; 3]),
-    Stage(Copy, Entry),
+    Stage(Copy),
     Install(Copy),
     Floor,
     Done,
@@ -424,7 +449,6 @@ impl<'a> SyncLane<'a> {
             keepers,
             requested_floor,
             phase: Phase::Seal,
-            chainless: false,
         })
     }
 
@@ -433,11 +457,10 @@ impl<'a> SyncLane<'a> {
     }
 
     fn seal(&self, slot: Slot) -> Send {
-        let election = &self.recovery.election;
         self.send(
             slot,
             self.keepers[slot as usize],
-            election.seal_request(self.keepers),
+            self.recovery.election.seal_request(),
         )
     }
 
@@ -448,9 +471,7 @@ impl<'a> SyncLane<'a> {
         if target.synced == Some(self.recovery.epoch) {
             // Keep the elected history after a lost complete Sync reply. Only
             // this proposal syncs at this epoch, so the synced copy is its own.
-            let chained = target.chain_tail == seal.index;
-            // Interim: a chainless replacement copy reports no links.
-            if target.tail != tail || !(chained || target.chain_tail == LinkIndex(0)) {
+            if target.tail != tail || target.chain_tail != seal.index {
                 return Err(JournalError::Unavailable);
             }
             return self.finish(self.requested_floor > target.floor, tail);
@@ -508,28 +529,18 @@ impl<'a> SyncLane<'a> {
         let election = &self.recovery.election;
         let recovery = self.recovery;
         let target = self.keepers[self.target as usize];
-        let mut runs = Vec::new();
-        let mut entries = match (&record, self.chainless) {
-            (_, true) => Vec::new(),
-            (Some(_), false) => recovery.links_before(copy.committed, Lsn(copy.from.0 + 1)),
-            (None, false) => recovery.links_before(copy.committed, Lsn(u64::MAX)),
+        let mut entries = match &record {
+            // The links after the record before `from`; one after the record
+            // at `from` follows it in the next chunk.
+            Some(_) => recovery.links_before(copy.committed, copy.from),
+            None => recovery.links_before(copy.committed, Lsn(u64::MAX)),
         };
-        if self.chainless
-            && let (Some(_), Some(epoch)) = (&record, recovery.epoch_of(copy.from))
-        {
-            runs.push(wire::EpochRun {
-                epoch,
-                first: copy.from,
-                last: copy.from,
-            });
-        }
         match record {
             // A timed original is always its own entry.
             Some(Entry::Timed { evidence, payload }) => {
                 entries.push(wire::Entry::Timed { evidence, payload });
             }
             Some(Entry::Ordinary(bytes)) => entries.push(wire::Entry::Records(vec![bytes])),
-            None if self.chainless => {}
             None => entries.extend(recovery.seal_link().cloned().map(wire::Entry::Link)),
         }
         self.send(
@@ -546,7 +557,6 @@ impl<'a> SyncLane<'a> {
                 chain_head: recovery.head_link(copy.committed, copy.head),
                 complete,
                 certified: None,
-                runs,
             },
         )
     }
@@ -596,15 +606,6 @@ impl<'a> SyncLane<'a> {
             || (view.synced.is_some() && view.synced == history.synced && view.tail >= at)
     }
 
-    /// Interim (P6 and P9 delete `Replace`): a chainless copy refuses links
-    /// as unauthorized. The lane then resends the chunk without them, once.
-    fn refused_links(&mut self, response: &Response) -> bool {
-        let refused =
-            !self.chainless && matches!(response, Ok(Reply::Refused(Refusal::Unauthorized)));
-        self.chainless |= refused;
-        refused
-    }
-
     fn receive(&mut self, slot: Slot, response: Response) -> Result<Effects<Result<Lsn>>> {
         let phase = std::mem::replace(&mut self.phase, Phase::Done);
         match phase {
@@ -612,7 +613,7 @@ impl<'a> SyncLane<'a> {
             Phase::Fetch(copy, epoch) if slot == self.target => {
                 match self.fetched(response, copy.from, epoch) {
                     Ok(record) => {
-                        self.phase = Phase::Stage(copy, record.clone());
+                        self.phase = Phase::Stage(copy);
                         Ok(Effects::Send(self.sync(copy, Some(record), false)))
                     }
                     Err(_) => Ok(self.fallback(copy, epoch)),
@@ -636,7 +637,7 @@ impl<'a> SyncLane<'a> {
                     }
                     Fallback::Fetch => {
                         if let Ok(record) = self.fetched(response, copy.from, epoch) {
-                            self.phase = Phase::Stage(copy, record.clone());
+                            self.phase = Phase::Stage(copy);
                             return Ok(Effects::CancelAndSend(self.sync(
                                 copy,
                                 Some(record),
@@ -653,18 +654,10 @@ impl<'a> SyncLane<'a> {
                 self.phase = Phase::Fallback(copy, epoch, status);
                 Ok(Effects::Pending)
             }
-            Phase::Stage(copy, record) if slot == self.target && self.refused_links(&response) => {
-                self.phase = Phase::Stage(copy, record.clone());
-                Ok(Effects::Send(self.sync(copy, Some(record), false)))
-            }
-            Phase::Stage(mut copy, _) if slot == self.target => {
+            Phase::Stage(mut copy) if slot == self.target => {
                 sync_tail(journal_reply(response)?)?;
                 copy.from = Lsn(copy.from.0 + 1);
                 self.copy(copy)
-            }
-            Phase::Install(copy) if slot == self.target && self.refused_links(&response) => {
-                self.phase = Phase::Install(copy);
-                Ok(Effects::Send(self.sync(copy, None, true)))
             }
             Phase::Install(copy) if slot == self.target => {
                 let tail = sync_tail(journal_reply(response)?)?;
@@ -760,7 +753,6 @@ pub(in crate::stream) fn floor_request(stream: StreamId, epoch: Epoch, floor: Ls
         chain_head: LinkIndex(0),
         complete: false,
         certified: None,
-        runs: Vec::new(),
     }
 }
 
@@ -803,8 +795,6 @@ mod tests {
             certified: None,
             ledger_complete: true,
             idle_ms: 0,
-            runs: Vec::new(),
-            ensemble: ENSEMBLE,
         }
     }
 

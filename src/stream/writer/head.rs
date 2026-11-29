@@ -57,7 +57,7 @@ async fn writer(io: &Io, stream: &Stream, active: &Active) -> Result<Lsn> {
     // Give append lanes an opportunity to issue a request after the round opens.
     tokio::task::yield_now().await;
     let mut calls =
-        FuturesUnordered::from_iter(stream.ensemble.into_iter().map(|keeper| async move {
+        FuturesUnordered::from_iter(stream.ensemble().into_iter().map(|keeper| async move {
             if let Some(mut observation) = active.observation(keeper, opened) {
                 if let Ok(tail) = observation.wait_for(|seen| seen.is_some()).await {
                     match tail.as_ref().unwrap() {
@@ -107,7 +107,7 @@ async fn observer(io: &Io, stream: &Stream) -> Result<Lsn> {
 }
 
 pub(super) async fn observe(io: &Io, stream: &Stream, index: Index) -> Result<Lsn> {
-    let operation = Observer::new(stream.id, stream.ensemble, index.resamples());
+    let operation = Observer::new(stream.id, stream.ensemble(), index.resamples());
     driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT)).await
 }
 
@@ -126,6 +126,5 @@ pub(super) async fn check_keeper(
             },
         )
         .await?,
-        stream.ensemble,
     )
 }

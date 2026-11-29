@@ -13,7 +13,7 @@ pub(super) async fn read(
     max: usize,
     wait: Duration,
 ) -> Result<Page> {
-    let keepers = io.transport.read_order(stream.ensemble);
+    let keepers = io.transport.read_order(stream.ensemble());
     let operation = Read::new(stream.id, from, max, wait, keepers);
     driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT)).await
 }

@@ -40,20 +40,6 @@ pub(super) fn seal_matches(same_owner: bool, stored: u128, requested: u128) -> b
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (epoch <= promised && first == next && first <= last && last <= tail)
-))]
-pub(super) fn valid_epoch_run(
-    epoch: u64,
-    promised: u64,
-    first: u64,
-    last: u64,
-    next: u64,
-    tail: u64,
-) -> bool {
-    epoch <= promised && first == next && first <= last && last <= tail
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == if len == 0 { 1 } else { len as u64 }
 ))]
 pub(crate) fn record_charge(len: usize) -> u64 {
@@ -94,11 +80,6 @@ pub(super) fn retained_index(floor: u64, count: usize, at: u64) -> Option<usize>
     }
     let index = retained_offset(floor, count, at);
     if index < count { Some(index) } else { None }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (first <= at && at <= last)))]
-pub(super) fn epoch_run_contains(first: u64, last: u64, at: u64) -> bool {
-    first <= at && at <= last
 }
 
 /// The first incoming position that can replace local history.
@@ -178,70 +159,11 @@ pub(crate) fn may_read(floor: u64, from: u64) -> bool {
     floor <= from
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (current && synced && member && changed == 1)))]
-pub(crate) fn may_replace(current: bool, synced: bool, member: bool, changed: usize) -> bool {
-    current && synced && member && changed == 1
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (first != 0 && second != 0 && third != 0
-        && first != second && first != third && second != third)
-))]
-pub(crate) fn valid_ensemble_ids(first: u128, second: u128, third: u128) -> bool {
-    first != 0 && second != 0 && third != 0 && first != second && first != third && second != third
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (to, false)))]
-pub(crate) fn install_ensemble<T>(to: T) -> (T, bool) {
-    (to, false)
-}
-
-pub(crate) enum ReplaceDecision {
-    Fenced,
-    NotSynced,
-    Replaced,
-    WrongEnsemble,
-    Unauthorized,
-    Persist,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out ==
-    if !promised { ReplaceDecision::Fenced }
-    else if !synced { ReplaceDecision::NotSynced }
-    else if installed { ReplaceDecision::Replaced }
-    else if !current { ReplaceDecision::WrongEnsemble }
-    else if valid && member && changed == 1 { ReplaceDecision::Persist }
-    else { ReplaceDecision::Unauthorized }
-))]
-pub(crate) fn decide_replace(
-    promised: bool,
-    synced: bool,
-    installed: bool,
-    current: bool,
-    valid: bool,
-    member: bool,
-    changed: usize,
-) -> ReplaceDecision {
-    if !promised {
-        ReplaceDecision::Fenced
-    } else if !synced {
-        ReplaceDecision::NotSynced
-    } else if installed {
-        ReplaceDecision::Replaced
-    } else if !current {
-        ReplaceDecision::WrongEnsemble
-    } else if valid && may_replace(current, synced, member, changed) {
-        ReplaceDecision::Persist
-    } else {
-        ReplaceDecision::Unauthorized
-    }
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub use implementation::Limits;
 #[cfg(not(verus_keep_ghost))]
 pub(super) use implementation::{
-    Decision, Plan, StreamView, decide, installs_floor, last, promised, valid_limits, valid_runs,
+    Decision, Plan, StreamView, decide, installs_floor, last, promised, valid_limits,
 };
 
 #[cfg(verus_keep_ghost)]
@@ -356,7 +278,6 @@ mod implementation {
 
     /// A projection of the stream plus facts obtained by comparing retained payloads.
     pub(crate) struct StreamView<'a> {
-        pub keeper: KeeperId,
         pub durable: Option<&'a wire::StreamView>,
         pub deleted: bool,
         /// The floor and tail of an incomplete Sync's history.
@@ -391,17 +312,6 @@ mod implementation {
                 .as_ref()
                 .map_or(Epoch(0), |(epoch, ..)| *epoch),
         })
-    }
-
-    fn wrong_ensemble(state: &wire::StreamView) -> Decision {
-        refuse(Refusal::WrongEnsemble {
-            ensemble: state.ensemble,
-        })
-    }
-
-    fn valid_ensemble(ensemble: &[KeeperId; 3]) -> bool {
-        let [KeeperId(first), KeeperId(second), KeeperId(third)] = *ensemble;
-        valid_ensemble_ids(first, second, third)
     }
 
     fn synced(tail: Lsn) -> Decision {
@@ -440,23 +350,12 @@ mod implementation {
         (bytes > limits.stream_quota_bytes).then(|| refuse(Refusal::Full { floor }))
     }
 
-    pub(crate) fn valid_runs(epoch: Epoch, from: Lsn, tail: Lsn, runs: &[EpochRun]) -> bool {
-        let mut next = from.0;
-        for run in runs {
-            if !valid_epoch_run(run.epoch.0, epoch.0, run.first.0, run.last.0, next, tail.0) {
-                return false;
-            }
-            next = run.last.0 + 1;
-        }
-        next == tail.0 + 1
-    }
-
     pub(crate) fn installs_floor(state: &wire::StreamView, request: &Request) -> bool {
         matches!(request, Request::Sync {
-            epoch, floor, from, entries, runs, head, complete: false, ..
+            epoch, floor, from, entries, head, complete: false, ..
         } if state.synced == Some(*epoch)
             && floor == from && floor.0.checked_sub(1) == Some(head.0)
-            && entries.is_empty() && runs.is_empty())
+            && entries.is_empty())
     }
 
     pub(crate) fn promised(state: &wire::StreamView, epoch: Epoch, identity: &Identity) -> bool {
@@ -479,15 +378,6 @@ mod implementation {
         if !live(view.deleted) {
             return refuse(Refusal::Deleted);
         }
-        if let Request::CreateCopy { ensemble, .. } = request {
-            if view.durable.is_some() {
-                return Decision::Reply(Reply::Created);
-            }
-            if !valid_ensemble(ensemble) {
-                return refuse(Refusal::Unauthorized);
-            }
-            return Decision::Persist;
-        }
         let Some(state) = view.durable else {
             return refuse(Refusal::NotFound);
         };
@@ -495,16 +385,10 @@ mod implementation {
 
         match request {
             Request::Seal {
-                epoch,
-                ensemble,
-                proposal,
-                ..
+                epoch, proposal, ..
             } => {
                 if !view.seal_allowed {
                     return refuse(Refusal::Unauthorized);
-                }
-                if *ensemble != state.ensemble {
-                    return wrong_ensemble(state);
                 }
                 if let Some(links) = &view.stale {
                     return refuse(Refusal::Stale {
@@ -660,27 +544,6 @@ mod implementation {
                     through: state.tail,
                 }
             }
-            Request::Replace {
-                epoch, from, to, ..
-            } => {
-                let changed = from.iter().zip(to).filter(|(a, b)| a != b).count();
-                match decide_replace(
-                    promised(*epoch),
-                    state.synced == Some(*epoch),
-                    state.ensemble == *to,
-                    state.ensemble == *from,
-                    valid_ensemble(to),
-                    to.contains(&view.keeper),
-                    changed,
-                ) {
-                    ReplaceDecision::Fenced => fenced(state),
-                    ReplaceDecision::NotSynced => refuse(Refusal::NotSynced),
-                    ReplaceDecision::Replaced => Decision::Reply(Reply::Replaced),
-                    ReplaceDecision::WrongEnsemble => wrong_ensemble(state),
-                    ReplaceDecision::Unauthorized => refuse(Refusal::Unauthorized),
-                    ReplaceDecision::Persist => Decision::Persist,
-                }
-            }
             // The keeper decides the chain requests from the chain, serves the
             // proof reads from its ledger, and splits envelopes and answers
             // listings before any per-stream decision.
@@ -695,12 +558,11 @@ mod implementation {
             | Request::List { .. }
             | Request::Enrollment
             | Request::StageOriginal { .. } => refuse(Refusal::Unauthorized),
-            Request::CreateCopy { .. } => unreachable!(),
         }
     }
 
     pub(crate) fn valid_limits(limits: &Limits) -> bool {
-        // Leave room for one recovery record, its epoch run, and the Sync header.
+        // Leave room for one recovery record and the Sync header.
         (limits.max_record_bytes as usize) <= PAGE_BYTES - 128
     }
 }

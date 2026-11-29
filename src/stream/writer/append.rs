@@ -8,11 +8,14 @@ use std::{
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use parking_lot::Mutex;
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
 
 use super::{
     Io, KeeperId, Reply, Request, Stream,
-    decision::{append_head, fresh_sample},
+    decision::fresh_sample,
     quorum,
     recovery::{self, Recovery},
 };
@@ -23,29 +26,35 @@ pub(super) use crate::stream::proposer::append::APPEND_RECORDS;
 use crate::stream::{
     proposer::append::{Admission, Completions, State, Work},
     timed::{Entry, TimedOriginal},
-    wire::{self, Link, LinkIndex, records_entries},
+    wire::{self, Link, LinkIndex, Share},
 };
 type Observation = watch::Receiver<Option<Result<Lsn>>>;
 
 pub(super) struct Active {
     pub(super) epoch: Epoch,
-    io: Arc<Io>,
-    stream: StreamId,
-    /// The ensemble this epoch's lanes replicate to.
+    pub(super) io: Arc<Io>,
+    pub(super) stream: StreamId,
+    /// The ensemble the seal synced: its lanes take the chosen history.
     ensemble: [KeeperId; 3],
-    /// The newest link of this epoch's chain: its `Seal` link, then any link
-    /// it appended. Publications commit through it.
+    /// The newest committed link of this epoch's chain: its `Seal` link, then
+    /// each link it committed.
     tip: Mutex<Link>,
-    recovery: Recovery,
-    state: Mutex<DriverState>,
+    pub(super) recovery: Recovery,
+    pub(super) state: Mutex<DriverState>,
     change: watch::Sender<()>,
+    /// One ensemble change at a time.
+    pub(super) reconfiguring: tokio::sync::Mutex<()>,
 }
 
-struct DriverState {
-    proposer: State,
+pub(super) struct DriverState {
+    pub(super) proposer: State,
     waiters: HashMap<u64, Sender>,
     /// The latest lane request per keeper, with the round serial it was sent in.
     observations: HashMap<KeeperId, (u64, Observation)>,
+    /// When each lane's keeper last accepted a request, or when its lane opened.
+    pub(super) progress: HashMap<KeeperId, Instant>,
+    /// The newest admission share each keeper sent, with the tail it covers.
+    pub(super) admissions: HashMap<KeeperId, (Lsn, Share)>,
 }
 
 impl DriverState {
@@ -61,12 +70,13 @@ impl DriverState {
 impl Active {
     pub(super) fn start(io: Arc<Io>, stream: &Stream, recovery: Recovery) -> Arc<Self> {
         let ensemble = recovery.ensemble();
-        let proposer = State::new(recovery.tail(), recovery.floor, ensemble);
-        let keepers = proposer.keepers();
         let tip = recovery
             .seal_link()
             .cloned()
             .expect("an adopted recovery holds its Seal link");
+        let proposer = State::new(recovery.tail(), recovery.floor, ensemble, tip.index);
+        let keepers = proposer.keepers();
+        let now = Instant::now();
         let active = Arc::new(Self {
             epoch: recovery.epoch,
             io,
@@ -77,18 +87,62 @@ impl Active {
                 proposer,
                 waiters: HashMap::new(),
                 observations: HashMap::new(),
+                progress: keepers.iter().map(|keeper| (*keeper, now)).collect(),
+                admissions: HashMap::new(),
             }),
             recovery,
             change: watch::channel(()).0,
+            reconfiguring: tokio::sync::Mutex::new(()),
         });
         for keeper in keepers {
-            tokio::spawn(replicate(
-                Arc::downgrade(&active),
-                keeper,
-                active.change.subscribe(),
-            ));
+            active.spawn_lane(keeper);
         }
         active
+    }
+
+    /// Start the replication task of `keeper`'s lane.
+    pub(super) fn spawn_lane(self: &Arc<Self>, keeper: KeeperId) {
+        tokio::spawn(replicate(
+            Arc::downgrade(self),
+            keeper,
+            self.change.subscribe(),
+        ));
+    }
+
+    /// Open a learner lane for `keeper`: it syncs from the floor, then
+    /// receives every new entry.
+    pub(super) fn add_learner(self: &Arc<Self>, keeper: KeeperId) {
+        {
+            let mut state = self.state.lock();
+            state.proposer.add_learner(keeper);
+            state.progress.insert(keeper, Instant::now());
+            state.admissions.remove(&keeper);
+        }
+        self.spawn_lane(keeper);
+        self.wake();
+    }
+
+    /// Every link of this epoch's chain from link 1: the chosen history's,
+    /// the `Seal` link, then each link this epoch appended.
+    pub(super) fn chain(&self) -> Vec<Link> {
+        let mut links = self.recovery.links().to_vec();
+        links.extend(self.recovery.seal_link().cloned());
+        links.extend(self.state.lock().proposer.links().iter().cloned());
+        links
+    }
+
+    /// Record `link` as this epoch's newest committed link.
+    pub(super) fn committed(&self, link: Link) {
+        *self.tip.lock() = link;
+    }
+
+    /// Record that `keeper` accepted a request on its lane.
+    pub(super) fn progressed(&self, keeper: KeeperId) {
+        self.state.lock().progress.insert(keeper, Instant::now());
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<()> {
+        self.change.subscribe()
     }
 
     pub(super) async fn ready(&self) -> Result<()> {
@@ -113,9 +167,9 @@ impl Active {
         self.state.lock().proposer.closed()
     }
 
-    /// The chain head this epoch's publications commit.
-    pub(super) fn chain_head(&self) -> LinkIndex {
-        self.tip.lock().index
+    /// The chain head of the publication cut at `head`.
+    fn chain_head(&self, head: Lsn) -> LinkIndex {
+        self.state.lock().proposer.cut_link(head)
     }
 
     /// The newest link of this epoch's chain.
@@ -189,7 +243,12 @@ impl Active {
                     }
                 }
             };
-            self.wake();
+            // A held admission changed nothing, and waking on it would wake
+            // this loop's own wait.
+            if Lsn(at.0 + next as u64) != position || !matches!(admission, Some(Admission::Waiting))
+            {
+                self.wake();
+            }
             match admission {
                 None => {}
                 Some(Admission::Accepted(_)) => unreachable!("admitted in the loop"),
@@ -274,7 +333,7 @@ impl Active {
                 return Err(JournalError::Conflict { head: self.head() });
             }
             self.io
-                .publish(keeper, self.stream, self.epoch, last, self.chain_head())
+                .publish(keeper, self.stream, self.epoch, last, self.chain_head(last))
                 .await
         }))
         .await
@@ -324,7 +383,8 @@ impl Active {
         };
         let index = link.index;
         self.io.transport.propose(self.stream, link.clone());
-        quorum(self.ensemble.map(|keeper| {
+        let ensemble = self.state.lock().proposer.governing();
+        quorum(ensemble.map(|keeper| {
             let request = Request::Append {
                 stream: self.stream,
                 epoch: self.epoch,
@@ -344,7 +404,7 @@ impl Active {
         .await?;
         // The publication continues to the third keeper after a quorum answers,
         // so every member that holds the link erases the stream.
-        quorum(self.ensemble.map(|keeper| {
+        quorum(ensemble.map(|keeper| {
             let (io, stream, epoch) = (self.io.clone(), self.stream, self.epoch);
             let call =
                 tokio::spawn(async move { io.publish(keeper, stream, epoch, head, index).await });
@@ -363,7 +423,7 @@ impl Active {
         self.state.lock().proposer.timed_entry(original)
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         self.change.send_replace(());
     }
 
@@ -400,10 +460,16 @@ impl Active {
 
     async fn run(&self, keeper: KeeperId, work: Work) -> Result<Option<Lsn>> {
         match work {
-            Work::Sync(floor) => {
+            Work::Sync { floor, .. } if self.ensemble.contains(&keeper) => {
                 recovery::sync(&self.io, &self.recovery, self.ensemble, keeper, floor)
                     .await
                     .map(Some)
+            }
+            Work::Sync { floor, head, chain } => {
+                let (tail, admission) =
+                    super::reconfigure::catch_up(self, keeper, floor, head, chain).await?;
+                self.admitted(keeper, tail, admission);
+                Ok(Some(tail))
             }
             Work::InstallFloor(floor) => {
                 recovery::install_floor(&self.io, keeper, self.stream, self.epoch, floor)
@@ -412,37 +478,38 @@ impl Active {
             }
             Work::Append {
                 at,
+                link,
                 payloads,
                 limit,
                 head,
+                chain,
             } => {
                 let (payloads, head) = match payloads {
                     Some(payloads) => (payloads, head),
-                    None => {
-                        let run = self.fetch_committed(at, keeper, limit).await?;
-                        // The fetched run is committed. Lane bookkeeping keeps the lower
-                        // `head` from the work item, which costs at most an extra publish.
-                        let last = Lsn(at.0 + run.len() as u64 - 1);
-                        (
-                            run,
-                            Lsn(append_head(self.state.lock().proposer.head().0, last.0)).max(head),
-                        )
-                    }
+                    // The fetched run is committed. The request keeps the work
+                    // item's cut, which costs at most an extra publish.
+                    None => (self.fetch_committed(at, keeper, limit).await?, head),
                 };
                 let last = Lsn(at.0 + payloads.len() as u64 - 1);
                 let observed = self.observe(keeper);
-                let result = self.send_append(keeper, at, payloads, head).await;
+                let result = self
+                    .send_append(keeper, at, link, payloads, head, chain)
+                    .await
+                    .map(|(tail, admission)| {
+                        self.admitted(keeper, tail, admission);
+                        tail
+                    });
                 observed.send_replace(Some(result.clone()));
                 // After a lost reply the keeper can already hold more of this writer's
                 // records than the retry carried. Those positions stay assigned, so
                 // its tail is accepted up to the highest known position.
                 result.map(|tail| Some(self.state.lock().proposer.accepted_tail(tail, last)))
             }
-            Work::Publish(head) => {
+            Work::Publish { head, chain } => {
                 let observed = self.observe(keeper);
                 let result = self
                     .io
-                    .publish(keeper, self.stream, self.epoch, head, self.chain_head())
+                    .publish(keeper, self.stream, self.epoch, head, chain)
                     .await;
                 observed.send_replace(Some(result.clone()));
                 result.map(|_| None)
@@ -472,50 +539,64 @@ impl Active {
         Err(JournalError::Unavailable)
     }
 
+    /// Keep an admission share `keeper` sent with its tail.
+    fn admitted(&self, keeper: KeeperId, tail: Lsn, admission: Option<Share>) {
+        if let Some(share) = admission {
+            self.state.lock().admissions.insert(keeper, (tail, share));
+        }
+    }
+
     async fn send_append(
         &self,
         keeper: KeeperId,
         at: Lsn,
+        link: Option<Link>,
         entries: Vec<Entry>,
         head: Lsn,
-    ) -> Result<Lsn> {
-        let last = Lsn(at.0 + entries.len() as u64 - 1);
-        let entries = match entries.as_slice() {
-            // A timed original is always its own entry.
-            [Entry::Timed { evidence, payload }] => {
-                let original = evidence.origin.original;
-                if original.stream != self.stream
-                    || original.epoch != self.epoch
-                    || original.at != at
-                {
-                    return Err(JournalError::Unavailable);
+        chain_head: LinkIndex,
+    ) -> Result<(Lsn, Option<Share>)> {
+        let last = Lsn((at.0 + entries.len() as u64).saturating_sub(1));
+        let request = {
+            let mut wire_entries: Vec<wire::Entry> =
+                link.into_iter().map(wire::Entry::Link).collect();
+            let mut records = Vec::new();
+            for entry in entries {
+                match entry {
+                    Entry::Ordinary(bytes) => records.push(bytes),
+                    Entry::Timed { evidence, payload } => {
+                        // A timed original is always its own entry, at its
+                        // reserved position under this epoch.
+                        let original = evidence.origin.original;
+                        if original.stream != self.stream
+                            || original.epoch != self.epoch
+                            || original.at != Lsn(at.0 + (records.len() as u64))
+                        {
+                            return Err(JournalError::Unavailable);
+                        }
+                        if !records.is_empty() {
+                            wire_entries.push(wire::Entry::Records(std::mem::take(&mut records)));
+                        }
+                        wire_entries.push(wire::Entry::Timed { evidence, payload });
+                    }
                 }
-                vec![wire::Entry::Timed {
-                    evidence: evidence.clone(),
-                    payload: payload.clone(),
-                }]
             }
-            _ => records_entries(
-                entries
-                    .into_iter()
-                    .map(|entry| match entry {
-                        Entry::Ordinary(bytes) => Ok(bytes),
-                        _ => Err(JournalError::Unavailable),
-                    })
-                    .collect::<Result<_>>()?,
-            ),
-        };
-        let request = Request::Append {
-            stream: self.stream,
-            epoch: self.epoch,
-            at,
-            entries,
-            head,
-            chain_head: self.chain_head(),
-            certified: None,
+            if !records.is_empty() {
+                wire_entries.push(wire::Entry::Records(records));
+            }
+            Request::Append {
+                stream: self.stream,
+                epoch: self.epoch,
+                at,
+                entries: wire_entries,
+                head,
+                chain_head,
+                certified: None,
+            }
         };
         match self.io.call(keeper, request).await? {
-            Reply::Appended { tail, .. } if tail >= last => Ok(tail),
+            Reply::Appended {
+                tail, admission, ..
+            } if tail >= last => Ok((tail, admission)),
             _ => Err(JournalError::Unavailable),
         }
     }
@@ -547,7 +628,7 @@ async fn replicate(active: Weak<Active>, keeper: KeeperId, mut change: watch::Re
                         current.stream,
                         current.epoch,
                         head,
-                        current.chain_head(),
+                        current.chain_head(head),
                     )
                     .await;
                 // The request counts as activity, so a lost reply is retried
@@ -574,6 +655,9 @@ async fn replicate(active: Weak<Active>, keeper: KeeperId, mut change: watch::Re
         };
         let result = current.run(keeper, work).await;
         let mut state = current.state.lock();
+        if result.is_ok() {
+            state.progress.insert(keeper, Instant::now());
+        }
         let completions = state
             .proposer
             .receive(current.epoch, keeper, flight, result);

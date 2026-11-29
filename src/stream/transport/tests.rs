@@ -131,10 +131,10 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
     let deadline = Duration::MAX;
     let address = address.to_string();
     let transport = TcpTransport::new(&writer, [(id, address.clone())], deadline).unwrap();
-    let stream = StreamId(11);
+    let genesis = crate::stream::wire::test_genesis(11, [id, KeeperId(2), KeeperId(3)]);
+    let stream = genesis.stream_id();
     let epoch = Epoch(1);
-    let ensemble = [id, KeeperId(2), KeeperId(3)];
-    let create = transport.call(id, Request::CreateCopy { stream, ensemble });
+    let create = transport.call(id, Request::Create { genesis });
     let created = tokio::select! {
         reply = create => reply.unwrap(),
         server = &mut task => panic!("keeper stopped before serving create: {server:?}"),
@@ -144,7 +144,6 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         stream,
         epoch,
         proposal: 1,
-        ensemble,
         chain_head: LinkIndex(0),
         certified: None,
     };
@@ -156,7 +155,8 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         Some((epoch, Identity::from(CLIENT), 1)),
         "the promise must contain the authenticated certificate URI"
     );
-    assert_eq!(
+    // The keeper is a member, so its replies carry shares of its committed head.
+    assert!(matches!(
         transport
             .call(
                 id,
@@ -166,7 +166,6 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
                     floor: Lsn(1),
                     from: Lsn(1),
                     entries: records_entries(vec![]),
-                    runs: vec![],
                     head: Lsn(0),
                     complete: true,
                     chain_head: LinkIndex(0),
@@ -178,11 +177,11 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
             .unwrap(),
         Reply::Synced {
             tail: Lsn(0),
-            shares: Vec::new(),
             admission: None,
+            ..
         }
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         transport
             .call(
                 id,
@@ -201,10 +200,10 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         Reply::Appended {
             tail: Lsn(1),
             chain_tail: LinkIndex(0),
-            shares: Vec::new(),
             admission: None,
+            ..
         }
-    );
+    ));
     let read = Request::Read {
         stream,
         from: Lsn(1),
@@ -217,12 +216,13 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         Reply::Records { .. }
     ));
     for request in [
-        Request::CreateCopy { stream, ensemble },
+        Request::Create {
+            genesis: crate::stream::wire::test_genesis(12, [id, KeeperId(2), KeeperId(3)]),
+        },
         Request::Seal {
             stream,
             epoch: Epoch(2),
             proposal: 1,
-            ensemble,
             chain_head: LinkIndex(0),
             certified: None,
         },
@@ -481,10 +481,15 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
     let deadline = Duration::from_secs(30);
     let transport = TcpTransport::new(&writer, [(id, proxy.to_string())], deadline).unwrap();
     let ensemble = [id, KeeperId(2), KeeperId(3)];
+    let genesis = |n: u128| crate::stream::wire::test_genesis(1000 + n, ensemble);
 
     let replies = futures::future::join_all((0..CALLS).map(|n| {
-        let stream = StreamId(1000 + n as u128);
-        transport.call(id, Request::CreateCopy { stream, ensemble })
+        transport.call(
+            id,
+            Request::Create {
+                genesis: genesis(n as u128),
+            },
+        )
     }))
     .await;
     assert!(replies.iter().all(|reply| reply == &Ok(Reply::Created)));
@@ -497,11 +502,11 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
     // Negative control: requests over the shared-connection size use exclusive channels.
     let large = Bytes::from(vec![0; SHARED_REQUEST_BYTES]);
     let before = accepted.load(Relaxed);
-    let replies = futures::future::join_all((0..8).map(|n| {
+    let replies = futures::future::join_all((0..8u128).map(|n| {
         transport.call(
             id,
             Request::Append {
-                stream: StreamId(1000 + n),
+                stream: genesis(n).stream_id(),
                 epoch: Epoch(1),
                 at: Lsn(1),
                 entries: records_entries(vec![large.clone()]),
@@ -518,7 +523,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
         "concurrent exclusive calls should have opened several connections"
     );
 
-    let stream = StreamId(1000);
+    let stream = genesis(0).stream_id();
     let observer = TcpTransport::new(&reader, [(id, proxy.to_string())], deadline).unwrap();
     // The idle time is a clock reading; compare the rest of the view.
     let idle = |reply: Reply| match reply {
@@ -541,7 +546,6 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
                     },
                     Request::Seal {
                         stream,
-                        ensemble,
                         epoch: Epoch(1),
                         proposal: 1,
                         chain_head: LinkIndex(0),
@@ -569,8 +573,6 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
                 certified: None,
                 ledger_complete: true,
                 idle_ms: 0,
-                runs: Vec::new(),
-                ensemble,
             }),
             Reply::Refused(Refusal::Unauthorized),
             Reply::Records {
@@ -585,14 +587,16 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
     task.await.unwrap().unwrap();
 }
 
-/// A keeper is lost for good. The repairer moves the stream to the spare over mTLS,
-/// and a client that names the lost keeper in its URL still starts and follows the move.
+/// A keeper is lost for good. The repairer reconfigures the stream onto the
+/// spare over mTLS, and a client that names the lost keeper in its URL still
+/// starts and follows the change.
 #[tokio::test]
 async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
     use journal_contract::Journal;
 
     use crate::stream::{
-        repair::{Member, Outcome, Roster, repair_lost},
+        repair::{Outcome, repair_lost},
+        wire::{test_anchor, test_genesis, test_member},
         writer::Writer,
     };
 
@@ -664,14 +668,21 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
     let (transport, named) =
         TcpTransport::open(&url, &writer_credentials, Duration::from_secs(5)).unwrap();
     assert_eq!(named, ids);
-    let writer = Writer::new(
-        Arc::new(transport),
-        named,
-        crate::stream::wire::test_anchor(),
-    )
-    .unwrap();
-    let genesis = writer.genesis().await.unwrap();
-    let stream = writer.create(genesis).await.unwrap();
+    let writer = Writer::new(Arc::new(transport), named, test_anchor()).unwrap();
+    // The journal stream lives on the anchor's keepers; the spare enrolls in zone c.
+    writer.create(test_anchor().genesis().clone()).await.unwrap();
+    writer
+        .seal(test_anchor().stream(), Epoch(1))
+        .await
+        .unwrap();
+    writer
+        .enroll(test_member(ids[3]), "c".into())
+        .await
+        .unwrap();
+    let stream = writer
+        .create(test_genesis(7, [ids[0], ids[1], ids[2]]))
+        .await
+        .unwrap();
     writer.seal(stream, Epoch(1)).await.unwrap();
     let payload = Bytes::from_static(b"before the loss");
     writer
@@ -688,29 +699,26 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
     let routes = keepers
         .iter()
         .map(|(keeper, listen, ..)| (KeeperId(keeper.as_u128()), listen.to_string()));
-    let repairer =
-        TcpTransport::new(&repairer_credentials, routes, Duration::from_secs(5)).unwrap();
-    let roster = Roster::new(ids.iter().zip(zones).map(|(&id, zone)| Member {
-        id,
-        zone: zone.into(),
-    }));
-    let report = repair_lost(&repairer, &roster, ids[2], &[]).await;
-    let repaired = match report.outcomes[..] {
-        [(s, Outcome::Repaired { learner, epoch, .. })] if s == stream && learner == ids[3] => {
-            epoch
-        }
-        _ => panic!("{report:?}"),
-    };
+    let repairer = Arc::new(
+        TcpTransport::new(&repairer_credentials, routes, Duration::from_secs(5)).unwrap(),
+    );
+    let repair_writer = Writer::new(repairer.clone(), ids.clone(), test_anchor()).unwrap();
+    let report = repair_lost(&*repairer, &repair_writer, &ids, ids[2], &[]).await;
+    // The journal stream named the lost keeper too.
+    assert_eq!(report.pending(), 0, "{report:?}");
+    let repaired = report
+        .outcomes
+        .iter()
+        .find_map(|(s, outcome)| match outcome {
+            Outcome::Reconfigured { epoch } if *s == stream => Some(*epoch),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{report:?}"));
 
     // A fresh client still names the lost keeper first; opening does not need it.
     let (transport, named) =
         TcpTransport::open(&url, &writer_credentials, Duration::from_secs(5)).unwrap();
-    let successor = Writer::new(
-        Arc::new(transport),
-        named,
-        crate::stream::wire::test_anchor(),
-    )
-    .unwrap();
+    let successor = Writer::new(Arc::new(transport), named, test_anchor()).unwrap();
     assert_eq!(
         successor
             // The repairer sealed `repaired`, so the successor seals above it.

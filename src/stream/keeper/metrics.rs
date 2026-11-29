@@ -186,8 +186,6 @@ fn kind(request: &Request) -> &'static str {
         Request::Discard { .. } => "discard",
         Request::Enrollment => "enrollment",
         Request::Envelope(_) => "envelope",
-        Request::CreateCopy { .. } => "create_copy",
-        Request::Replace { .. } => "replace",
     }
 }
 
@@ -207,7 +205,6 @@ fn outcome(result: &Result<&Reply, &TransportError>) -> &'static str {
             Refusal::Unauthorized => "unauthorized",
             Refusal::Stale { .. } => "stale",
             Refusal::Departed => "departed",
-            Refusal::WrongEnsemble { .. } => "wrong_ensemble",
         },
         Ok(_) => "ok",
         Err(TransportError::TimedOut) => "timed_out",

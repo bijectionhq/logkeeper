@@ -17,6 +17,9 @@ use crate::stream::wire::*;
 
 pub(super) const ENSEMBLE: [KeeperId; 3] = [KeeperId(1), KeeperId(2), KeeperId(3)];
 pub(super) const LEARNER: KeeperId = KeeperId(4);
+/// A second spare.
+pub(super) const SPARE: KeeperId = KeeperId(5);
+const KEEPERS: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Fault {
@@ -56,7 +59,10 @@ pub(super) struct Network {
 }
 
 struct State {
-    nodes: [Option<Engine>; 4],
+    nodes: [Option<Engine>; KEEPERS],
+    /// The journal chain the network serves for the test anchor: the
+    /// enrollments of the spares, certified by two journal members.
+    journal: Vec<CertifiedLink>,
     isolated: Option<KeeperId>,
     lost: Option<KeeperId>,
     fault: Option<(KeeperId, Fault)>,
@@ -73,7 +79,7 @@ struct Trace {
     rows: Vec<String>,
     identities: Vec<Identity>,
     /// The durable images of a crashed keeper, compared with its reopened images.
-    durable: [Option<BTreeMap<StreamId, String>>; 4],
+    durable: [Option<BTreeMap<StreamId, String>>; KEEPERS],
 }
 
 struct Client {
@@ -87,7 +93,8 @@ impl Network {
             root: tempfile::tempdir().unwrap(),
             limits,
             state: Mutex::new(State {
-                nodes: [None, None, None, None],
+                nodes: [None, None, None, None, None],
+                journal: Vec::new(),
                 isolated: None,
                 lost: None,
                 fault: None,
@@ -99,8 +106,98 @@ impl Network {
             }),
         };
         let [first, second, third] = ENSEMBLE.map(|keeper| Some(network.open(keeper)));
-        network.state.get_mut().nodes = [first, second, third, None];
+        network.state.get_mut().nodes = [first, second, third, None, None];
         Arc::new(network)
+    }
+
+    /// Enroll `keeper` in `zone` in the journal chain the network serves,
+    /// and start it if it is not running.
+    pub(super) fn enroll(&self, keeper: KeeperId, zone: &str) {
+        self.enroll_member(crate::stream::wire::test_member(keeper), zone);
+    }
+
+    /// Enroll `member` in `zone`, or rotate its key, in the served journal.
+    pub(super) fn enroll_member(&self, member: journal_history::Member, zone: &str) {
+        let keeper = member.keeper;
+        let anchor = crate::stream::wire::test_anchor();
+        let mut state = self.state.lock();
+        let mut chain = journal_history::JournalChain::new(&anchor);
+        for link in &state.journal {
+            chain.extend(link).expect("the served journal verifies");
+        }
+        let link = journal_history::next_link(
+            &chain.chain().checkpoint(),
+            Epoch(0),
+            Lsn(0),
+            journal_history::LinkKind::Enroll {
+                member,
+                zone: zone.to_owned(),
+            },
+        );
+        let statement = link.commit();
+        let shares = ENSEMBLE[..2]
+            .iter()
+            .map(|&signer| {
+                journal_history::sign_round(
+                    &crate::stream::keeper::test_signer(signer),
+                    signer,
+                    std::slice::from_ref(&statement),
+                )
+                .remove(0)
+            })
+            .collect();
+        state.journal.push(CertifiedLink { link, shares });
+        if state.nodes[slot(keeper)].is_none() && state.lost != Some(keeper) {
+            state.nodes[slot(keeper)] = Some(self.open(keeper));
+        }
+    }
+
+    /// The ensemble `keeper`'s copy of `stream` names after its chain tail.
+    pub(super) fn ensemble(&self, keeper: KeeperId, stream: StreamId) -> Option<[KeeperId; 3]> {
+        self.state.lock().nodes[slot(keeper)]
+            .as_ref()?
+            .streams
+            .get(&stream)?
+            .ensemble()
+    }
+
+    /// Restart `keeper` with the newer history key `signer`, keeping its old one.
+    pub(super) fn rekey(&self, keeper: KeeperId, signer: journal_history::Signer) {
+        let mut state = self.state.lock();
+        drop(state.nodes[slot(keeper)].take());
+        let history = super::super::History::new(
+            vec![crate::stream::keeper::test_signer(keeper), signer],
+            None,
+        )
+        .unwrap();
+        state.nodes[slot(keeper)] = Some(
+            Engine::open(
+                &self.root.path().join(keeper.0.to_string()),
+                keeper,
+                self.limits,
+                history,
+                Arc::new(Allow),
+                None,
+            )
+            .unwrap(),
+        );
+    }
+
+    /// `keeper`'s view of `stream`.
+    pub(super) fn view(&self, keeper: KeeperId, stream: StreamId) -> Option<StreamView> {
+        Some(
+            self.state.lock().nodes[slot(keeper)]
+                .as_ref()?
+                .streams
+                .get(&stream)?
+                .view
+                .clone(),
+        )
+    }
+
+    /// Stop `keeper` for good, keeping its disk.
+    pub(super) fn stop(&self, keeper: KeeperId) {
+        self.state.lock().nodes[slot(keeper)] = None;
     }
 
     fn open(&self, keeper: KeeperId) -> Engine {
@@ -148,7 +245,9 @@ impl Network {
         }
         drop(lost);
         fs::remove_dir_all(self.root.path().join(keeper.0.to_string())).unwrap();
-        state.nodes[slot(LEARNER)] = Some(self.open(LEARNER));
+        if state.nodes[slot(LEARNER)].is_none() {
+            state.nodes[slot(LEARNER)] = Some(self.open(LEARNER));
+        }
         state.hit("disk loss");
     }
 
@@ -295,7 +394,16 @@ impl Network {
                     images.get(&stream).cloned().unwrap_or_else(|| trace_image(None, KeeperId(0), &mut Vec::new()))
                 };
                 let (before, after) = (image(before), image(&after));
-                let row = trace_row(packet, *caller, &before, &after, request, reply, &mut trace.identities);
+                let row = trace_row(
+                    packet,
+                    *caller,
+                    &before,
+                    &after,
+                    request,
+                    reply,
+                    engine.streams.get(&stream),
+                    &mut trace.identities,
+                );
                 trace.rows.push(row);
             }
         };
@@ -384,7 +492,31 @@ impl Trace {
     }
 }
 
-fn trace_runs(row: &mut String, runs: &[EpochRun]) {
+/// One run of records of one epoch, as the trace schema lists them.
+struct Run {
+    epoch: Epoch,
+    first: Lsn,
+    last: Lsn,
+}
+
+/// The epoch runs of `records` from `from`.
+fn runs<'a>(from: Lsn, records: impl Iterator<Item = &'a super::super::state::Record>) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (index, record) in records.enumerate() {
+        let lsn = Lsn(from.0 + index as u64);
+        match runs.last_mut() {
+            Some(run) if run.epoch == record.epoch => run.last = lsn,
+            _ => runs.push(Run {
+                epoch: record.epoch,
+                first: lsn,
+                last: lsn,
+            }),
+        }
+    }
+    runs
+}
+
+fn trace_runs(row: &mut String, runs: &[Run]) {
     use std::fmt::Write;
     write!(row, " {}", runs.len()).unwrap();
     for run in runs {
@@ -392,7 +524,15 @@ fn trace_runs(row: &mut String, runs: &[EpochRun]) {
     }
 }
 
-fn trace_view(row: &mut String, view: &StreamView, keeper: KeeperId, identities: &mut Vec<Identity>) {
+/// The view, with the ensemble and the epoch runs of `stream`, the keeper's
+/// state after the request.
+fn trace_view(
+    row: &mut String,
+    view: &StreamView,
+    stream: Option<&super::super::state::Stream>,
+    keeper: KeeperId,
+    identities: &mut Vec<Identity>,
+) {
     use std::fmt::Write;
     let (promised, owner) = view.promised.as_ref().map_or((0, 0), |(epoch, owner, _)| {
         let index = match identities.iter().position(|known| known == owner) {
@@ -404,6 +544,9 @@ fn trace_view(row: &mut String, view: &StreamView, keeper: KeeperId, identities:
         };
         (u128::from(epoch.0) + 1, index)
     });
+    let ensemble = stream
+        .and_then(super::super::state::Stream::ensemble)
+        .unwrap_or([KeeperId(0); 3]);
     write!(
         row,
         " {promised} {owner} {} {} {} {} {} {} {} {}",
@@ -411,13 +554,14 @@ fn trace_view(row: &mut String, view: &StreamView, keeper: KeeperId, identities:
         view.floor.0,
         view.tail.0,
         view.head.0,
-        u8::from(!view.ensemble.contains(&keeper)),
-        view.ensemble[0].0,
-        view.ensemble[1].0,
-        view.ensemble[2].0,
+        u8::from(!ensemble.contains(&keeper)),
+        ensemble[0].0,
+        ensemble[1].0,
+        ensemble[2].0,
     )
     .unwrap();
-    trace_runs(row, &view.runs);
+    let held = stream.map_or_else(Vec::new, |stream| runs(stream.view.floor, stream.records.iter()));
+    trace_runs(row, &held);
 }
 
 /// `exists deleted` then the view, then `0` or `1 floor from tail runs` for a staged Sync.
@@ -431,24 +575,12 @@ fn trace_image(
         return "0 0 0 0 0 1 0 0 1 0 0 0 0 0".into();
     };
     let mut row = format!("1 {}", u8::from(stream.deleted));
-    trace_view(&mut row, &stream.view, keeper, identities);
+    trace_view(&mut row, &stream.view, Some(stream), keeper, identities);
     match &stream.staging {
         None => row.push_str(" 0"),
         Some(staging) => {
             write!(row, " 1 {} {} {}", staging.floor.0, staging.from.0, staging.tail().0).unwrap();
-            let mut runs: Vec<EpochRun> = Vec::new();
-            for (index, record) in staging.records.iter().enumerate() {
-                let lsn = Lsn(staging.from.0 + index as u64);
-                match runs.last_mut() {
-                    Some(run) if run.epoch == record.epoch => run.last = lsn,
-                    _ => runs.push(EpochRun {
-                        epoch: record.epoch,
-                        first: lsn,
-                        last: lsn,
-                    }),
-                }
-            }
-            trace_runs(&mut row, &runs);
+            trace_runs(&mut row, &runs(staging.from, staging.records.iter()));
         }
     }
     row
@@ -462,6 +594,7 @@ fn trace_row(
     after: &str,
     request: &Request,
     reply: Option<&CallResult>,
+    state: Option<&super::super::state::Stream>,
     identities: &mut Vec<Identity>,
 ) -> String {
     use std::fmt::Write;
@@ -476,15 +609,21 @@ fn trace_row(
                     .map(|member| member.keeper),
             ),
         ),
-        Request::CreateCopy { ensemble: e, .. } => ("create", ensemble(e)),
-        Request::Seal { epoch, ensemble: e, .. } => ("seal", format!("{} {}", epoch.0, ensemble(e))),
-        Request::Sync { epoch, floor, from, entries, runs, head, complete, .. } => {
+        Request::Seal { epoch, .. } => (
+            "seal",
+            format!(
+                "{} {}",
+                epoch.0,
+                ensemble(&state.and_then(super::super::state::Stream::ensemble).unwrap_or([KeeperId(0); 3]))
+            ),
+        ),
+        Request::Sync { epoch, floor, from, entries, head, complete, .. } => {
             let records = super::super::state::record_count(entries);
             let mut fields = format!(
                 "{} {} {} {} {} {}",
                 epoch.0, floor.0, from.0, records, head.0, u8::from(*complete)
             );
-            trace_runs(&mut fields, runs);
+            trace_runs(&mut fields, &[]);
             ("sync", fields)
         }
         Request::Append { epoch, at, entries, head, .. } => (
@@ -503,10 +642,6 @@ fn trace_row(
             ("recover", format!("{} {} {}", epoch.0, from.0, max))
         }
         Request::Read { from, max, .. } => ("read", format!("{} {}", from.0, max)),
-        Request::Replace { epoch, from, to, .. } => (
-            "replace",
-            format!("{} {} {}", epoch.0, ensemble(from), ensemble(to)),
-        ),
         Request::List { .. } => unreachable!("listings observe no stream and are not traced"),
         Request::StageOriginal { .. }
         | Request::Join { .. }
@@ -528,21 +663,18 @@ fn trace_row(
         None => row.push_str(" 10"),
         Some(Err(_)) => row.push_str(" 11"),
         Some(Ok(reply)) => match reply {
-            Reply::Refused(Refusal::WrongEnsemble { ensemble: current }) => {
-                write!(row, " 12 {}", ensemble(current)).unwrap();
-            }
             Reply::Refused(_) => row.push_str(" 0"),
             Reply::Created => row.push_str(" 1"),
             Reply::Sealed { view, .. } => {
                 row.push_str(" 2");
-                trace_view(&mut row, view, packet.keeper, identities);
+                trace_view(&mut row, view, state, packet.keeper, identities);
             }
             Reply::Synced { tail, .. } => write!(row, " 3 {}", tail.0).unwrap(),
             Reply::Appended { tail, .. } => write!(row, " 4 {}", tail.0).unwrap(),
             Reply::Trimmed { floor } => write!(row, " 5 {}", floor.0).unwrap(),
             Reply::Checked(view) => {
                 row.push_str(" 6");
-                trace_view(&mut row, view, packet.keeper, identities);
+                trace_view(&mut row, view, state, packet.keeper, identities);
             }
             Reply::Records { floor, records, head } => {
                 write!(row, " 7 {} {} {}", floor.0, head.0, records.len()).unwrap();
@@ -550,7 +682,6 @@ fn trace_row(
                     write!(row, " {}", lsn.0).unwrap();
                 }
             }
-            Reply::Replaced => row.push_str(" 9"),
             Reply::Listed { .. } => unreachable!("listings are not traced"),
             Reply::OriginalSample(_)
             | Reply::Joined
@@ -577,6 +708,21 @@ impl Transport for Client {
     fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, CallResult> {
         Box::pin(async move {
             let network = self.network.clone();
+            if let Request::Chain { stream, from } = &request {
+                let anchor = crate::stream::wire::test_anchor();
+                let state = network.state.lock();
+                if *stream == anchor.stream() && !state.journal.is_empty() {
+                    return Ok(Reply::Chain {
+                        genesis: anchor.genesis().clone(),
+                        links: state
+                            .journal
+                            .iter()
+                            .filter(|link| link.link.index >= *from)
+                            .cloned()
+                            .collect(),
+                    });
+                }
+            }
             let (mut packet, delivery, response) = {
                 let mut state = network.state.lock();
                 state.sent += 1;

@@ -227,6 +227,15 @@ impl Certifying {
         }
     }
 
+    /// The links of `stream` this writer appended and certified.
+    pub(super) fn certified_links(&self, stream: StreamId) -> Vec<CertifiedLink> {
+        self.streams
+            .lock()
+            .get(&stream)
+            .map(|certify| certify.links.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn forget(&self, stream: StreamId) {
         self.streams.lock().remove(&stream);
     }

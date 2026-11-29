@@ -5,13 +5,13 @@ pub(super) mod driver;
 pub(super) mod head;
 pub(super) mod mutation;
 pub(super) mod read;
+pub(super) mod reconfigure;
 pub(super) mod recovery;
-pub(super) mod sweep;
 mod ticket;
 
 use std::time::Duration;
 
-use journal_contract::JournalError;
+use journal_contract::{Epoch, JournalError};
 
 use super::{
     wire::{KeeperId, Refusal, Reply, Request, TransportError},
@@ -234,19 +234,25 @@ pub(in crate::stream) fn map_refusal(refusal: Refusal) -> JournalError {
         // A stale or departed member no longer governs the stream. The
         // election follows a stale refusal's verified links, and the writer
         // locates the stream again after `Unavailable`.
-        Refusal::NotSynced
-        | Refusal::Unauthorized
-        | Refusal::WrongEnsemble { .. }
-        | Refusal::Stale { .. }
-        | Refusal::Departed => JournalError::Unavailable,
+        Refusal::NotSynced | Refusal::Unauthorized | Refusal::Stale { .. } | Refusal::Departed => {
+            JournalError::Unavailable
+        }
     }
 }
 
 pub(in crate::stream) fn refusal(errors: &[JournalError]) -> JournalError {
-    for error in [JournalError::Deleted, JournalError::NotFound] {
-        if errors.iter().filter(|seen| **seen == error).count() >= QUORUM {
-            return error;
-        }
+    // A keeper erases a stream only once its `Delete` link committed, and a
+    // tombstone is permanent, so one `Deleted` is definite.
+    if errors.contains(&JournalError::Deleted) {
+        return JournalError::Deleted;
+    }
+    if errors
+        .iter()
+        .filter(|seen| **seen == JournalError::NotFound)
+        .count()
+        >= QUORUM
+    {
+        return JournalError::NotFound;
     }
     if let Some(error) = errors.iter().find(|first| {
         !matches!(
@@ -260,14 +266,17 @@ pub(in crate::stream) fn refusal(errors: &[JournalError]) -> JournalError {
     }) {
         return error.clone();
     }
-    errors
+    // A fence is definite only when a majority refused: one fenced keeper
+    // beside a promise or a lost reply leaves the outcome open.
+    let fences: Vec<Epoch> = errors
         .iter()
         .filter_map(|error| match error {
             JournalError::Fenced { current } => Some(*current),
             _ => None,
         })
-        .max()
-        .map_or(JournalError::Unavailable, |current| JournalError::Fenced {
-            current,
-        })
+        .collect();
+    match fences.iter().max() {
+        Some(&current) if fences.len() >= QUORUM => JournalError::Fenced { current },
+        _ => JournalError::Unavailable,
+    }
 }

@@ -14,9 +14,8 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use journal_contract::{BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, StreamId};
 use logkeeper::stream::{
-    keeper::{Sweep, SweepError, sweep_idle},
     transport::{Credentials, TcpTransport},
-    wire::{EpochRun, KeeperId, LinkIndex, Reply, Request, Transport, TransportError, records_entries},
+    wire::{Entry, KeeperId, LinkIndex, Reply, Request, Transport, TransportError, records_entries},
     writer::Writer,
 };
 use serde_json::{Value, json};
@@ -591,7 +590,6 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
                     },
                     Request::Seal {
                         stream,
-                        ensemble: ENSEMBLE,
                         epoch: CURRENT,
                         proposal: 1,
                         chain_head: LinkIndex(0),
@@ -602,12 +600,11 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
                         epoch: CURRENT,
                         floor: Lsn(1),
                         from: Lsn(1),
-                        entries: records_entries(vec![record()]),
-                        runs: vec![EpochRun {
-                            epoch: CURRENT,
-                            first: Lsn(1),
-                            last: Lsn(1),
-                        }],
+                        // The record takes the epoch of the `Seal` link before it.
+                        entries: [Entry::Link(seal_link(id, CURRENT))]
+                            .into_iter()
+                            .chain(records_entries(vec![record()]))
+                            .collect(),
                         head: Lsn(1),
                         complete: true,
                         chain_head: LinkIndex(0),
@@ -632,6 +629,23 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Link 1 of stream `id`: a `Seal` of `epoch` before its first record.
+fn seal_link(id: u64, epoch: Epoch) -> logkeeper::stream::wire::Link {
+    use sha2::Digest as _;
+
+    logkeeper::stream::wire::Link {
+        stream: stream(id),
+        index: LinkIndex(1),
+        previous: sha2::Sha256::digest(genesis(id).as_bytes()).into(),
+        epoch,
+        at: Lsn(0),
+        kind: journal_history::LinkKind::Seal {
+            proposal: 1,
+            identity: Identity::from_static("urn:logkeeper:client:bench"),
+        },
+    }
 }
 
 pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
@@ -677,33 +691,30 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
         .buffer_unordered(PARALLEL)
         .try_collect::<Vec<_>>()
         .await?;
+    // The learner enrolls in the lost keeper's zone in the journal chain,
+    // which lives on the first ensemble.
+    let journal = anchor(ENSEMBLE);
+    writer.create(journal.genesis().clone()).await?;
+    writer.seal(journal.stream(), CURRENT).await?;
+    writer.enroll(member(LEARNER), "a".into()).await?;
     cluster.keepers[0].kill()?;
     cluster.add(binary, LEARNER, rtt, CAP).await?;
-    eprintln!("Installing a learner for {streams} streams");
+    eprintln!("Reconfiguring {streams} streams onto a learner");
     let transport = Measured::connect(&cluster, &cluster.successor)?;
-    let plan = |id: u64| {
-        Sweep::new(
-            stream(id),
-            ENSEMBLE,
-            [ENSEMBLE[1], ENSEMBLE[2]],
-            LEARNER,
-            NEXT,
-        )
-    };
+    let successor = transport.writer()?;
     let start = Instant::now();
+    // Seal each stream and reconfigure the lost keeper's slot onto the learner.
     let sweep = |id| {
-        let transport = &transport;
+        let successor = &successor;
         async move {
             let started = Instant::now();
-            let plan = plan(id);
             loop {
-                match sweep_idle(transport.as_ref(), [plan])
-                    .await
-                    .pop()
-                    .unwrap()
-                    .1
-                {
-                    Err(SweepError::Transport { .. }) if started.elapsed() < RETRY_LIMIT => {
+                let changed = async {
+                    successor.seal(stream(id), NEXT).await?;
+                    successor.reconfigure(stream(id), 0, LEARNER).await
+                };
+                match changed.await {
+                    Err(JournalError::Unavailable) if started.elapsed() < RETRY_LIMIT => {
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                     result => {
@@ -749,8 +760,8 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
         async move {
             let stream = stream(id);
             let reply = transport.call(LEARNER, Request::Check { stream, epoch:NEXT }).await;
-            assert!(matches!(reply, Ok(Reply::Checked(view)) if view.head == expected
-                && view.ensemble == [LEARNER, ENSEMBLE[1], ENSEMBLE[2]]), "unrestored learner on {stream:?}");
+            assert!(matches!(reply, Ok(Reply::Checked(view)) if view.head == expected),
+                "unrestored learner on {stream:?}");
             let data = transport.call(LEARNER, Request::Read {
                 stream, from: expected, max: 1, wait_ms: 0,
             }).await;

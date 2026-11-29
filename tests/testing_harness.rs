@@ -229,6 +229,7 @@ async fn h3_moving_a_stream_fences_its_active_writer_once() {
     assert_eq!(cluster.spares().len(), 1);
     let writer = cluster.journal(APP).unwrap();
     let stream = stream_with(&writer, 1).await;
+    let before = writer.ensemble(stream).await.unwrap();
     let epoch = cluster.move_stream(stream).await.unwrap();
     assert_eq!(epoch, Epoch(2));
     assert_eq!(
@@ -237,15 +238,31 @@ async fn h3_moving_a_stream_fences_its_active_writer_once() {
             .await,
         Err(JournalError::Fenced { current: epoch })
     );
-    // Interim (P6): one repairer pass needs writer reconfiguration.
-    assert_eq!(
-        cluster
-            .repair_now(cluster.keepers()[0])
-            .await
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::Unsupported
-    );
+    // The move reconfigured one member onto the roster keeper outside the
+    // ensemble: a successor that seals after it governs the stream with it.
+    let successor = cluster.journal(APP).unwrap();
+    successor
+        .seal(stream, Epoch(epoch.0 + 1))
+        .await
+        .unwrap();
+    let ensemble = successor.ensemble(stream).await.unwrap();
+    let outside: Vec<_> = cluster
+        .keepers()
+        .into_iter()
+        .filter(|keeper| !before.contains(keeper))
+        .collect();
+    assert_eq!(outside.len(), 1, "{outside:?}");
+    assert!(ensemble.contains(&outside[0]), "{ensemble:?}");
+    let moved: Vec<_> = before
+        .into_iter()
+        .filter(|member| !ensemble.contains(member))
+        .collect();
+    let [moved] = moved[..] else {
+        panic!("{before:?} became {ensemble:?}");
+    };
+    // A repairer pass finds nothing left on that member.
+    let report = cluster.repair_now(moved).await.unwrap();
+    assert_eq!(report.pending(), 0, "{report:?}");
 }
 
 fn timed_original(
@@ -400,12 +417,8 @@ async fn h6_fault_journal_injects_faults_at_chosen_calls() {
     assert_eq!(faults.calls(Call::Head), 3);
 }
 
-// H8. Ignored until the writer's equal-epoch seal race is fixed: over real
-// sockets two writers sealing one epoch can both get `Fenced` (seeded history
-// linearizability fails in about one run in six, and in every loaded full
-// run seen). Run it with `--ignored`; see AGENTS-COORDINATION.md, P10 notes.
+// H8
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "writer equal-epoch seal race: both seals report Fenced (P6 owns the proposer)"]
 async fn h8_conformance_passes_on_a_tls_cluster() {
     let cluster = Cluster::start(Options::conformance()).await.unwrap();
     cluster.conformance().await;

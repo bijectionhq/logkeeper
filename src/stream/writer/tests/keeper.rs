@@ -23,15 +23,16 @@ use crate::stream::{
     wire::{KeeperId, LinkIndex, Refusal, Reply, Request, StreamView, Transport, TransportError},
 };
 
-/// History keys of keepers 1 to 5: the keys the in-memory keepers sign with.
+/// History keys of keepers 1 to 6: the keys the in-memory keepers sign with.
 static SIGNERS: LazyLock<Vec<Signer>> = LazyLock::new(|| {
-    (1..=5)
+    (1..=6)
         .map(|id| crate::stream::keeper::test_signer(KeeperId(id)))
         .collect()
 });
 
-/// Zones of keepers 1 to 5: keeper 4 spares zone c and keeper 5 zone a.
-const ZONES: [&str; 5] = ["a", "b", "c", "c", "a"];
+/// Zones of keepers 1 to 6: keeper 4 spares zone c and keeper 5 zone a.
+/// Keeper 6, in zone c, enrolls only when a test enrolls it.
+const ZONES: [&str; 6] = ["a", "b", "c", "c", "a", "c"];
 
 pub(super) fn signer(keeper: KeeperId) -> &'static Signer {
     &SIGNERS[slot(keeper)]
@@ -99,7 +100,7 @@ pub(super) enum Kind {
     Seal,
     Sync,
     Recover,
-    Replace,
+    Join,
     Append,
     Publish,
     Trim,
@@ -113,11 +114,11 @@ pub(super) enum Kind {
 impl Kind {
     fn of(request: &Request) -> Self {
         match request {
-            Request::Create { .. } | Request::CreateCopy { .. } => Self::Create,
+            Request::Create { .. } => Self::Create,
             Request::Seal { .. } => Self::Seal,
             Request::Sync { .. } => Self::Sync,
             Request::Recover { .. } => Self::Recover,
-            Request::Replace { .. } => Self::Replace,
+            Request::Join { .. } => Self::Join,
             Request::Append { entries, .. } if entries.is_empty() => Self::Publish,
             Request::Append { .. } => Self::Append,
             Request::Trim { .. } => Self::Trim,
@@ -127,7 +128,6 @@ impl Kind {
             Request::List { .. } => Self::List,
             Request::Chain { .. } => Self::Chain,
             Request::StageOriginal { .. }
-            | Request::Join { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }
@@ -183,6 +183,8 @@ pub(super) struct Network {
 
 struct State {
     keepers: Vec<Memory>,
+    /// The journal chain served for the anchor, unless the keepers serve it.
+    journal: Option<Vec<CertifiedLink>>,
     down: Vec<bool>,
     faults: BTreeMap<(KeeperId, Kind), Fault>,
     calls: Vec<(KeeperId, Kind)>,
@@ -214,6 +216,7 @@ impl Network {
         Self {
             state: Mutex::new(State {
                 keepers: (0..keepers).map(|_| Memory::default()).collect(),
+                journal: Some(JOURNAL.clone()),
                 down: vec![false; keepers],
                 faults: BTreeMap::new(),
                 calls: Vec::new(),
@@ -267,6 +270,42 @@ impl Network {
         self
     }
 
+    /// Let the keepers serve the journal stream themselves.
+    pub(super) fn with_journal_stream(self) -> Self {
+        self.state.lock().journal = None;
+        self
+    }
+
+    /// Enroll `member` in `zone`, or rotate its key, in the served journal.
+    pub(super) fn enroll(&self, member: Member, zone: &str) {
+        let mut state = self.state.lock();
+        let journal = state.journal.as_mut().expect("the network serves the journal");
+        let mut chain = JournalChain::new(&ANCHOR);
+        for link in journal.iter() {
+            chain.extend(link).expect("the served journal verifies");
+        }
+        let link = next_link(
+            &chain.chain().checkpoint(),
+            journal_contract::Epoch(0),
+            journal_contract::Lsn(0),
+            LinkKind::Enroll {
+                member,
+                zone: zone.to_owned(),
+            },
+        );
+        journal.push(certify(link, [KeeperId(1), KeeperId(2)]));
+    }
+
+    /// Give `keeper` the newer history key `signer`, keeping its old one.
+    pub(super) fn rekey(&self, keeper: KeeperId, signer: Signer) {
+        let history = crate::stream::keeper::History::new(
+            vec![crate::stream::keeper::test_signer(keeper), signer],
+            None,
+        )
+        .expect("two history keys");
+        self.state.lock().keepers[slot(keeper)].set_history(history);
+    }
+
     /// Serve these certified links after the stream's genesis.
     pub(super) fn serve_links(
         &self,
@@ -290,6 +329,11 @@ impl Network {
         self.state.lock().keepers[slot(keeper)]
             .view(stream)
             .cloned()
+    }
+
+    /// The ensemble `keeper`'s copy of `stream` names after its chain tail.
+    pub(super) fn ensemble(&self, keeper: KeeperId, stream: StreamId) -> Option<[KeeperId; 3]> {
+        self.state.lock().keepers[slot(keeper)].ensemble(stream)
     }
 
     pub(super) async fn until(&self, predicate: impl Fn() -> bool) {
@@ -462,11 +506,15 @@ fn emulate(
                 .geneses
                 .insert((keeper, genesis.stream_id()), genesis.clone());
         }
-        (Request::Chain { stream, from }, _) if *stream == ANCHOR.stream() => {
+        (Request::Chain { stream, from }, _)
+            if *stream == ANCHOR.stream() && state.journal.is_some() =>
+        {
             return Reply::Chain {
                 genesis: ANCHOR.genesis().clone(),
-                links: JOURNAL
+                links: state
+                    .journal
                     .iter()
+                    .flatten()
                     .filter(|link| link.link.index >= *from)
                     .cloned()
                     .collect(),

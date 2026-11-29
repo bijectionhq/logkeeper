@@ -709,6 +709,13 @@ it judged idle, at most once per move.
   publication that commits it and piggybacks it at once. Own shares reach the
   checkpoint row with the chain; a keeper that restarts before that signs its committed
   links again.
+- A member can refuse a seal as stale for a `Reconfigure` whose certificate no one has
+  assembled yet: its writer stopped after that member committed it and before the
+  others did. The member committed it only after a majority of the ensemble before it
+  accepted it, so every seal adopts it. The proposer raises its `chain_head` past the
+  links that continue its own by digest and seals the same members again; that seal's
+  election names the new ensemble, and its sync and publication commit the link on the
+  rest, which then sign it. The proposer still takes no member from one keeper.
 - `Stale` or `NotFound` from a departed member triggers the same lookup. A keeper cannot
   redirect a client, because the links are verified.
 - `follow`, `rebind` and `FOLLOW_LIMIT` are deleted.
@@ -1032,6 +1039,9 @@ Writer::prove_timed_original(&self, original: TimedOriginal) -> Result<Inclusion
 Writer::with_lane_timeout(Duration) -> Writer
 Writer::with_certify_interval(Duration) -> Writer
 Writer::reconfigure(&self, stream: StreamId, slot: usize, spare: KeeperId) -> Result<()>
+Writer::reconfigure_lost(&self, stream: StreamId, lost: KeeperId) -> Result<Reconfiguration>  // Reconfigured | Degraded | Lost; spares from placement::spare
+Writer::enroll(&self, epoch: Epoch, member: Member, zone: String) -> Result<()>  // journal stream, under the writer's sealed epoch
+Writer::retire(&self, epoch: Epoch, keeper: KeeperId) -> Result<()>
 Writer::stats(&self) -> WriterStats
 ```
 

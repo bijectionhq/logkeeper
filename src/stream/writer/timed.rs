@@ -74,12 +74,9 @@ impl Writer {
                 active.published(previous).await?;
                 active.reserve_timed(original)?;
                 active.retry_lanes();
-                let ensemble = stream
-                    .chain
-                    .as_ref()
-                    .ok_or(JournalError::Unavailable)?
-                    .checkpoint()
-                    .ensemble;
+                // The first two members of the governing ensemble stage it.
+                let ensemble = super::reconfigure::members(&stream, &active)
+                    .ok_or(JournalError::Unavailable)?;
                 let staging = [ensemble[0].keeper, ensemble[1].keeper];
                 let sample = |keeper| stage(&self.io, keeper, original, payload.clone());
                 let (first, second) = tokio::try_join!(sample(staging[0]), sample(staging[1]))?;

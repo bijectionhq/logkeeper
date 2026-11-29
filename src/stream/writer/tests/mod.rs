@@ -4,7 +4,7 @@ mod certify;
 mod history;
 mod keeper;
 mod links;
-mod repair;
+mod reconfigure;
 
 use std::{
     sync::{Arc, LazyLock},
@@ -312,14 +312,12 @@ async fn head_and_reseal_accept_the_winning_identity_amid_a_split_promise() {
     use crate::stream::wire::{Reply, Request, Transport};
 
     let (network, _) = started().await;
-    let ensemble = KEEPERS[..3].try_into().unwrap();
     let losing = network
         .client(90)
         .call(
             KEEPERS[0],
             Request::Seal {
                 stream: *STREAM,
-                ensemble,
                 epoch: E2,
                 proposal: 1,
                 // The seal committed its `Seal` link, link 1.
@@ -797,23 +795,16 @@ async fn single_keeper_read_serves_committed_records_below_a_remote_floor() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stale_routes_can_read_committed_records_after_a_replacement_trim() {
-    use crate::stream::keeper::{Sweep, sweep_idle};
-
+async fn stale_routes_can_read_committed_records_after_a_reconfiguration_trim() {
     let (network, old_writer) = started().await;
     old_writer
         .append(*STREAM, E1, Lsn(1), vec![record("discard")])
         .await
         .unwrap();
     let [first, second, retired, learner] = KEEPERS;
-    let old = [first, second, retired];
-    let new = [first, second, learner];
-    let plan = Sweep::new(*STREAM, old, [first, second], learner, E2);
-    let result = sweep_idle(&*network.client(2), [plan]).await;
-    assert!(result[0].1.is_ok(), "{result:?}");
+    old_writer.reconfigure(*STREAM, 2, learner).await.unwrap();
 
     let new_writer = writer(&network, 3);
-    new_writer.bind_ensemble(*STREAM, new).unwrap();
     assert_eq!(new_writer.seal(*STREAM, E3).await, Ok(Lsn(1)));
     network
         .until(|| network.view(learner, *STREAM).unwrap().synced == Some(E3))
@@ -834,7 +825,6 @@ async fn stale_routes_can_read_committed_records_after_a_replacement_trim() {
         [(Lsn(1), record("discard"))],
     );
     let reader = writer(&network, 5);
-    reader.bind_ensemble(*STREAM, new).unwrap();
     assert_eq!(
         reader
             .read(*STREAM, Lsn(1), 1, Duration::ZERO)

@@ -382,7 +382,6 @@ the module named in each Verus area's README.
 | Rust source | Declaration | Lean counterpart | Coverage |
 |---|---|---|---|
 | `src/stream/keeper/rules.rs` | `seal_matches` | `Logkeeper.StreamIO.SealMatches` | Equivalence |
-| `src/stream/keeper/rules.rs` | `valid_epoch_run` | `Logkeeper.StreamIO.EpochRunValid` | Equivalence |
 | `src/stream/keeper/rules.rs` | `record_charge` | `Logkeeper.StreamIO.RecordCharge` | Equivalence |
 | `src/stream/keeper/rules.rs` | `live` | `Logkeeper.StreamJournal.Keeper.live` | Equivalence |
 | `src/stream/keeper/rules.rs` | `may_seal` | `Logkeeper.StreamJournal.SealAllowed` | Equivalence |
@@ -395,10 +394,6 @@ the module named in each Verus area's README.
 | `src/stream/keeper/rules.rs` | `sync_head_valid` | `Logkeeper.StreamIO.SyncHeadAdmitted` | Equivalence |
 | `src/stream/keeper/rules.rs` | `append_retry` | `Logkeeper.StreamJournal.appendAt` | Equivalence |
 | `src/stream/keeper/rules.rs` | `may_read` | `Logkeeper.StreamJournal.readPage` | Equivalence |
-| `src/stream/keeper/rules.rs` | `may_replace` | `Logkeeper.StreamReplacement.ReplaceAllowed` | Equivalence |
-| `src/stream/keeper/rules.rs` | `decide_replace` | `Logkeeper.StreamReplacement.replaceDecision` | Equivalence |
-| `src/stream/keeper/rules.rs` | `valid_ensemble_ids` | `Logkeeper.StreamReplacement.ValidEnsemble` | Equivalence |
-| `src/stream/keeper/rules.rs` | `install_ensemble` | `Logkeeper.StreamReplacement.installEnsemble` | Equivalence |
 | `src/stream/writer/decision.rs` | `covers` | `Logkeeper.StreamJournal.Covers` | Equivalence |
 | `src/stream/writer/decision.rs` | `acknowledged` | `Logkeeper.StreamJournal.QuorumAccepted` | Equivalence |
 | `src/stream/writer/decision.rs` | `outranks` | `Logkeeper.StreamJournal.RecoveryLE` | Equivalence |
@@ -421,7 +416,6 @@ the module named in each Verus area's README.
 | `verification/verus/stream_keeper/laws.rs` | `read_cannot_expose_the_accepted_tail` | See `read_head` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `read_cannot_cross_the_floor` | See `may_read` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `delete_is_terminal` | See `tombstone` | Verus checks the executable law. |
-| `verification/verus/stream_keeper/laws.rs` | `replace_requires_a_synced_current_ensemble_with_one_new_member` | See `may_replace` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `create_admits_only_a_named_member_under_a_held_key` | See `may_create` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `discard_needs_a_tip_without_this_keeper_covering_its_chain` | See `may_discard` | Verus checks the executable law. |
 | `verification/verus/stream_chain/laws.rs` | `a_link_continues_the_chain_tail_at_the_record_tail` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |

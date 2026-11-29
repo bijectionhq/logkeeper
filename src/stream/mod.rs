@@ -7,6 +7,7 @@ pub mod codec;
 pub mod consensus;
 pub mod journal;
 pub mod keeper;
+mod placement;
 mod proposer;
 pub mod repair;
 #[cfg(feature = "testing")]

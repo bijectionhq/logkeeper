@@ -6,13 +6,11 @@ async fn wire_guards() {
     let old = network.client(&OLD);
     let other = network.client(&NEW);
     let keeper = ENSEMBLE[0];
-    let create = Request::CreateCopy {
-        stream: *STREAM,
-        ensemble: ENSEMBLE,
+    let create = Request::Create {
+        genesis: STREAM_GENESIS.clone(),
     };
     let seal = |epoch| Request::Seal {
         stream: *STREAM,
-        ensemble: ENSEMBLE,
         epoch,
         proposal: 1,
         chain_head: LinkIndex(0),
@@ -27,16 +25,34 @@ async fn wire_guards() {
         chain_head: LinkIndex(0),
         certified: None,
     };
-    let sync = |epoch, from, records, runs, head, complete| Request::Sync {
+    // Synced records take the epoch of the `Seal` link before them.
+    let sync = |epoch, from: Lsn, records: Vec<Bytes>, sealed: Option<Epoch>, head: Lsn, complete| Request::Sync {
         stream: *STREAM,
         epoch,
         from,
-        entries: records_entries(records),
-        runs,
+        entries: sealed
+            .map(|sealed| {
+                use sha2::Digest as _;
+                Entry::Link(Link {
+                    stream: *STREAM,
+                    index: LinkIndex(1),
+                    previous: sha2::Sha256::digest(STREAM_GENESIS.as_bytes()).into(),
+                    epoch: sealed,
+                    at: Lsn(from.0 - 1),
+                    kind: journal_history::LinkKind::Seal {
+                        proposal: 1,
+                        identity: OLD.clone(),
+                    },
+                })
+            })
+            .into_iter()
+            .chain(records_entries(records))
+            .collect(),
         head,
         complete,
         floor: Lsn(1),
-        chain_head: LinkIndex(0),
+        // A cut past the `Seal` link includes it.
+        chain_head: LinkIndex(u64::from(sealed.is_some() && from.0 - 1 < head.0)),
         certified: None,
         leaves: Vec::new(),
     };
@@ -50,12 +66,6 @@ async fn wire_guards() {
         from,
         max,
         wait_ms: 0,
-    };
-    let replace = |epoch, to| Request::Replace {
-        stream: *STREAM,
-        epoch,
-        from: ENSEMBLE,
-        to,
     };
     let record = Bytes::from_static(b"record");
     let head0 = Lsn(0);
@@ -77,14 +87,14 @@ async fn wire_guards() {
     );
     assert_eq!(
         other
-            .call(keeper, sync(E1, head1, vec![], vec![], head0, true))
+            .call(keeper, sync(E1, head1, vec![], None, head0, true))
             .await
             .unwrap(),
         Reply::Refused(Refusal::Fenced { promised: E1 }),
         "sync ignored the promised identity",
     );
     assert!(matches!(
-        old.call(keeper, sync(E1, head1, vec![], vec![], head0, false))
+        old.call(keeper, sync(E1, head1, vec![], None, head0, false))
             .await
             .unwrap(),
         Reply::Synced { .. },
@@ -97,7 +107,7 @@ async fn wire_guards() {
         "incomplete sync enabled an append",
     );
     assert!(matches!(
-        old.call(keeper, sync(E1, head1, vec![], vec![], head0, true))
+        old.call(keeper, sync(E1, head1, vec![], None, head0, true))
             .await
             .unwrap(),
         Reply::Synced { .. },
@@ -185,15 +195,7 @@ async fn wire_guards() {
     );
     assert_eq!(
         other
-            .call(keeper, replace(E2, [keeper, ENSEMBLE[1], LEARNER]))
-            .await
-            .unwrap(),
-        Reply::Refused(Refusal::NotSynced),
-        "unsynced keeper installed a replacement",
-    );
-    assert_eq!(
-        other
-            .call(keeper, sync(E2, second, vec![], vec![], head0, true))
+            .call(keeper, sync(E2, second, vec![], None, head0, true))
             .await
             .unwrap(),
         Reply::Refused(Refusal::AboveHead { head: head1 }),
@@ -203,18 +205,7 @@ async fn wire_guards() {
         other
             .call(
                 keeper,
-                sync(
-                    E2,
-                    head1,
-                    vec![Bytes::from_static(b"wrong")],
-                    vec![EpochRun {
-                        epoch: E1,
-                        first: head1,
-                        last: head1
-                    }],
-                    head1,
-                    true,
-                )
+                sync(E2, head1, vec![Bytes::from_static(b"wrong")], Some(E1), head1, true)
             )
             .await
             .unwrap(),
@@ -223,7 +214,7 @@ async fn wire_guards() {
     );
     assert_eq!(
         bare(other
-            .call(keeper, sync(E2, second, vec![], vec![], head1, true))
+            .call(keeper, sync(E2, second, vec![], None, head1, true))
             .await
             .unwrap()),
         Reply::Synced { tail: head1, shares: Vec::new(), admission: None },
@@ -232,14 +223,6 @@ async fn wire_guards() {
         old.call(keeper, trim(E1, head1)).await.unwrap(),
         Reply::Refused(Refusal::Fenced { promised: E2 }),
         "stale epoch trimmed a record",
-    );
-    assert_eq!(
-        other
-            .call(keeper, replace(E2, [ENSEMBLE[1], keeper, LEARNER]))
-            .await
-            .unwrap(),
-        Reply::Refused(Refusal::Unauthorized),
-        "replacement changed multiple slots",
     );
     assert_eq!(
         other.call(keeper, trim(E2, head1)).await.unwrap(),
@@ -253,14 +236,31 @@ async fn wire_guards() {
     network.lose_disk(ENSEMBLE[2]);
     assert_eq!(
         old.call(LEARNER, create.clone()).await.unwrap(),
-        Reply::Created
+        Reply::Refused(Refusal::Unauthorized),
+        "a keeper outside the genesis created the stream",
+    );
+    assert_eq!(
+        old.call(
+            LEARNER,
+            Request::Join {
+                stream: *STREAM,
+                authority: journal_history::Authority {
+                    journal: Vec::new(),
+                    genesis: STREAM_GENESIS.clone(),
+                    links: Vec::new(),
+                },
+            }
+        )
+        .await
+        .unwrap(),
+        Reply::Joined
     );
     assert!(matches!(
         old.call(LEARNER, seal(E1)).await.unwrap(),
         Reply::Sealed { .. }
     ));
     assert_eq!(
-        bare(old.call(LEARNER, sync(E1, head1, vec![], vec![], head0, true))
+        bare(old.call(LEARNER, sync(E1, head1, vec![], None, head0, true))
             .await
             .unwrap()),
         Reply::Synced { tail: head0, shares: Vec::new(), admission: None },

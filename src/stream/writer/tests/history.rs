@@ -564,7 +564,6 @@ async fn proofs_cross_a_reconfiguration_and_a_key_rotation() {
         proposal: 7,
         chain_head: LinkIndex(chain_head),
         certified: None,
-        ensemble,
     };
     let sync = |entries: Vec<Entry>, head: u64, chain_head: u64| Request::Sync {
         stream,
@@ -577,7 +576,6 @@ async fn proofs_cross_a_reconfiguration_and_a_key_rotation() {
         chain_head: LinkIndex(chain_head),
         complete: true,
         certified: None,
-        runs: Vec::new(),
     };
     for &id in &ensemble {
         assert!(matches!(

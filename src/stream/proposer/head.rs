@@ -116,7 +116,7 @@ impl Observer {
     }
 
     fn observe(&mut self, response: Response, elapsed: Duration) -> Effects<Result<Lsn>> {
-        match journal_reply(response).and_then(|reply| checked_view(reply, self.ensemble)) {
+        match journal_reply(response).and_then(|reply| checked_view(reply)) {
             Ok(view) => self.views.push(view),
             Err(error) => self.errors.push(error),
         }
@@ -159,13 +159,10 @@ impl Operation for Observer {
     }
 }
 
-pub(in crate::stream) fn checked_view(reply: Reply, ensemble: [KeeperId; 3]) -> Result<StreamView> {
+pub(in crate::stream) fn checked_view(reply: Reply) -> Result<StreamView> {
     match reply {
         Reply::Checked(view)
-            if view.head <= view.tail
-                && view.floor.0 > 0
-                && view.floor.0 - 1 <= view.head.0
-                && view.ensemble == ensemble =>
+            if view.head <= view.tail && view.floor.0 > 0 && view.floor.0 - 1 <= view.head.0 =>
         {
             Ok(view)
         }

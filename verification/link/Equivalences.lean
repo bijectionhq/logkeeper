@@ -892,12 +892,6 @@ theorem link_seal_matches (sameOwner : Bool) (stored requested : Nat) :
     seal_matches sameOwner stored requested ↔ StreamIO.SealMatches sameOwner stored requested :=
   Iff.rfl
 
-theorem link_valid_epoch_run (epoch promised first last next tail : Nat) :
-    valid_epoch_run epoch promised first last next tail ↔
-      StreamIO.EpochRunValid epoch promised first last next tail := by
-  unfold valid_epoch_run StreamIO.EpochRunValid
-  omega
-
 theorem link_record_charge (len : Nat) (within : len < 2 ^ 64) :
     record_charge len = StreamIO.RecordCharge len := by
   unfold record_charge StreamIO.RecordCharge
@@ -967,25 +961,6 @@ theorem link_sync_head_valid (current head tail floor : Nat) :
     sync_head_valid current head tail floor ↔ StreamIO.SyncHeadAdmitted current head tail floor := by
   unfold sync_head_valid StreamIO.SyncHeadAdmitted
   omega
-
-theorem link_may_replace (current synced member : Bool) (changed : Nat) :
-    may_replace current synced member changed ↔
-      StreamReplacement.ReplaceAllowed current synced member changed := by
-  simp [may_replace, StreamReplacement.ReplaceAllowed, and_assoc]
-
-theorem link_decide_replace (promised synced installed current valid member : Bool) (changed : Nat) :
-    decide_replace promised synced installed current valid member changed =
-      StreamReplacement.replaceDecision promised synced installed current valid member changed := by
-  cases promised <;> cases synced <;> cases installed <;> cases current <;>
-    simp [decide_replace, StreamReplacement.replaceDecision, and_assoc]
-
-theorem link_valid_ensemble_ids (first second third : Nat) :
-    valid_ensemble_ids first second third ↔ StreamReplacement.ValidEnsemble first second third := by
-  simp [valid_ensemble_ids, StreamReplacement.ValidEnsemble, ne_comm, and_assoc]
-
-theorem link_install_ensemble {T : Type} [Nonempty T] (to : T) :
-    install_ensemble to = StreamReplacement.installEnsemble to := by
-  simp [install_ensemble, StreamReplacement.installEnsemble]
 
 end stream_keeper
 

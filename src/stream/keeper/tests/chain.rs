@@ -411,10 +411,10 @@ fn append_link_rules() {
             ..
         }
     ));
-    let Reply::Checked(view) = test.send(check(stream)) else {
-        panic!("missing stream");
-    };
-    assert_eq!(view.ensemble, [MEMBERS[0], MEMBERS[1], JOINER]);
+    assert_eq!(
+        test.engine.streams[&stream].ensemble(),
+        Some([MEMBERS[0], MEMBERS[1], JOINER])
+    );
     // An identical retry is accepted; a different entry at a held position is not.
     assert!(matches!(
         test.send(entries(stream, 1, 3, vec![Entry::Link(joined)], 2, 1)),
@@ -644,17 +644,15 @@ fn seal_refuses_a_chain_head_behind_a_committed_move() {
     let mut test = Harness::new(Limits::default());
     let stream = *A;
     committed(&mut test, stream);
-    // Interim: seals still name the ensemble they expect (`Seal.ensemble`).
-    let seal = |chain_head: u64, ensemble: [KeeperId; 3]| Request::Seal {
+    let seal = |chain_head: u64| Request::Seal {
         stream,
         epoch: Epoch(2),
         proposal: 2,
         chain_head: LinkIndex(chain_head),
         certified: None,
-        ensemble,
     };
     // Newer `Seal` links move no member: the seal's election adopts them.
-    assert!(matches!(test.send(seal(0, MEMBERS)), Reply::Sealed { .. }));
+    assert!(matches!(test.send(seal(0)), Reply::Sealed { .. }));
     let first = seal_link(stream);
     let moved = reconfigure(stream, 2, &first, 2, 2);
     let mut test = Harness::new(Limits::default());
@@ -668,8 +666,7 @@ fn seal_refuses_a_chain_head_behind_a_committed_move() {
         1,
     ));
     test.send(entries(stream, 1, 3, vec![], 2, 2));
-    let moved_to = [MEMBERS[0], MEMBERS[1], JOINER];
-    let stale = |test: &mut Harness, chain_head: u64| match test.send(seal(chain_head, moved_to)) {
+    let stale = |test: &mut Harness, chain_head: u64| match test.send(seal(chain_head)) {
         Reply::Refused(Refusal::Stale { links }) => links
             .into_iter()
             .map(|certified| certified.link)
@@ -678,7 +675,7 @@ fn seal_refuses_a_chain_head_behind_a_committed_move() {
     };
     assert_eq!(stale(&mut test, 0), vec![first, moved.clone()]);
     assert_eq!(stale(&mut test, 1), vec![moved]);
-    assert!(matches!(test.send(seal(2, moved_to)), Reply::Sealed { .. }));
+    assert!(matches!(test.send(seal(2)), Reply::Sealed { .. }));
 }
 
 /// The authority of a stream whose chain is `links`, certified by the first two members.
@@ -718,7 +715,11 @@ fn a_joined_learner_accepts_appends_and_admits_itself() {
     let Reply::Checked(view) = learner.send(check(stream)) else {
         panic!("missing learner copy");
     };
-    assert_eq!(view.ensemble, MEMBERS, "a learner is outside the ensemble");
+    assert_eq!(
+        learner.engine.streams[&stream].ensemble(),
+        Some(MEMBERS),
+        "a learner is outside the ensemble"
+    );
     assert_eq!(
         (view.chain_tail, view.chain_head),
         (LinkIndex(1), LinkIndex(1))
@@ -729,7 +730,6 @@ fn a_joined_learner_accepts_appends_and_admits_itself() {
         proposal: 1,
         chain_head: LinkIndex(1),
         certified: None,
-        ensemble: MEMBERS,
     };
     assert!(matches!(learner.send(seal), Reply::Sealed { .. }));
     // The writer syncs the learner from the floor with the committed history.
@@ -744,7 +744,6 @@ fn a_joined_learner_accepts_appends_and_admits_itself() {
         chain_head: LinkIndex(1),
         complete: true,
         certified: None,
-        runs: Vec::new(),
     }]);
     let Reply::Synced {
         tail: Lsn(2),
@@ -940,7 +939,6 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         proposal: 1,
         chain_head: LinkIndex(1),
         certified: None,
-        ensemble: MEMBERS,
     });
     let payloads: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
     let head = |root| Certified {
@@ -967,7 +965,6 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         chain_head: LinkIndex(1),
         complete: true,
         certified: Some(certified),
-        runs: Vec::new(),
     };
     let leaves = vec![leaf(stream, 1, b"a"), leaf(stream, 2, b"b")];
     let certified = head(root(stream, &payloads));
@@ -991,7 +988,6 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         proposal: 1,
         chain_head: LinkIndex(1),
         certified: None,
-        ensemble: MEMBERS,
     });
     let resync = |certified, leaves| match sync(certified, leaves) {
         Request::Sync {
@@ -1004,7 +1000,6 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
             chain_head,
             complete,
             certified,
-            runs,
             ..
         } => Request::Sync {
             stream,
@@ -1017,7 +1012,6 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
             chain_head,
             complete,
             certified,
-            runs,
         },
         _ => unreachable!(),
     };
@@ -1130,7 +1124,6 @@ fn sync_installs_adopted_links_after_checking_their_linkage() {
         chain_head: LinkIndex(0),
         complete: true,
         certified: None,
-        runs: Vec::new(),
     };
     let unlinked = link(stream, 2, [3; 32], 2, 2, LinkKind::Delete);
     assert_eq!(

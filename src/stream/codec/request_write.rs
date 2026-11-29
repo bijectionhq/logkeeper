@@ -152,7 +152,6 @@ async fn write_request(
             floor,
             from,
             entries,
-            runs,
             head,
             complete,
             leaves,
@@ -165,10 +164,6 @@ async fn write_request(
             encode_fixed64(2, *floor, control);
             encode_fixed64(3, *from, control);
             write_entries(channel, 4, entries, control).await?;
-            for run in runs {
-                flush_full_control(channel, control).await?;
-                encoding::message::encode(5, run, control);
-            }
             encode_fixed64(6, *head, control);
             if *complete {
                 encoding::bool::encode(7, complete, control);

@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 
 use journal_contract::{Epoch, JournalError, Lsn, Result};
+use journal_history::LinkKind;
 
 use super::refusal;
 use crate::stream::{
     timed::{Entry, TimedOriginal},
-    wire::KeeperId,
+    wire::{KeeperId, Link, LinkIndex},
     writer::decision::{
         QUORUM, accepted_tail, acknowledged, append_head, committed_across, reports_fenced,
+        seal_quorum,
     },
 };
 
@@ -32,25 +34,56 @@ pub(in crate::stream) struct State {
     /// Chosen payloads that some lane may still need. Bounded by `RETAIN_BYTES`.
     committed: BTreeMap<Lsn, Entry>,
     committed_bytes: usize,
-    /// One lane per keeper that receives this epoch's entries.
+    /// One lane per keeper that receives this epoch's entries: the members
+    /// of every ensemble this epoch names, and a learner while it joins.
     lanes: BTreeMap<KeeperId, Lane>,
     /// The ensemble governing the records after each position, in position
-    /// order. Each record commits on a quorum of its own ensemble.
-    governance: Vec<(Lsn, [KeeperId; 3])>,
+    /// order, with the link that installed it. Each record commits on a
+    /// quorum of its own ensemble.
+    governance: Vec<Governed>,
+    /// The links this epoch appended after its `Seal` link, in chain order.
+    /// Each sits after the record at its `at` and takes no LSN.
+    links: Vec<Link>,
+    /// The epoch's `Seal` link: the seal committed it and every link before it.
+    seal: LinkIndex,
+    /// The newest committed link.
+    chain_head: LinkIndex,
+    /// The barrier (section 5.3): new admissions wait until a link is appended
+    /// at the assigned tail.
+    holding: bool,
+    /// The joining keeper the barrier waits for, and how close to the
+    /// assigned tail it must be, in records, before the barrier rises.
+    joining: Option<(KeeperId, usize)>,
     revision: u64,
     serial: u64,
     next_waiter: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Governed {
+    /// The records after this position are governed by `ensemble`.
+    after: Lsn,
+    ensemble: [KeeperId; 3],
+    /// The link that installed `ensemble`: the `Seal` link for the first.
+    link: LinkIndex,
+}
+
 #[derive(Default)]
 struct Lane {
     accepted: Option<Lsn>,
+    /// The newest link this keeper holds: the seal's after its sync, then
+    /// each link an accepted Append carried.
+    chain: LinkIndex,
     published: Option<Lsn>,
+    /// The chain head the newest accepted publication carried.
+    published_chain: LinkIndex,
     floor: Option<Lsn>,
     failure: Option<Failure>,
     /// The last position of the Append in flight on this lane, while its reply is
     /// outstanding. Until it arrives the keeper may or may not hold those records.
     sending: Option<Lsn>,
+    /// A member that a committed reconfiguration removed: it gets no more entries.
+    retired: bool,
 }
 
 struct Failure {
@@ -65,17 +98,30 @@ struct Pending {
 }
 
 pub(in crate::stream) enum Work {
-    Sync(Lsn),
+    /// Sync a lane that holds nothing of this epoch from `floor`: a member to
+    /// the seal's chosen history, a learner to the committed history through
+    /// `head` with the committed links through `chain`.
+    Sync {
+        floor: Lsn,
+        head: Lsn,
+        chain: LinkIndex,
+    },
     InstallFloor(Lsn),
-    /// `payloads` is the contiguous known run from `at`, or `None` to fetch up to
-    /// `limit` committed records that this lane lacks.
+    /// `link`, when set, precedes the records. `payloads` is the contiguous
+    /// known run from `at`, or `None` to fetch up to `limit` committed records
+    /// that this lane lacks. `chain` is the committed link of the cut at `head`.
     Append {
         at: Lsn,
+        link: Option<Link>,
         payloads: Option<Vec<Entry>>,
         limit: usize,
         head: Lsn,
+        chain: LinkIndex,
     },
-    Publish(Lsn),
+    Publish {
+        head: Lsn,
+        chain: LinkIndex,
+    },
 }
 
 pub(in crate::stream) enum Admission {
@@ -89,16 +135,26 @@ pub(in crate::stream) enum Admission {
 /// lane position, advertised head and revision that produced it.
 pub(in crate::stream) struct Flight {
     at: Lsn,
-    /// The head this request publishes. A Sync publishes none: the seal's
-    /// own publication commits its `Seal` link, even at head 0.
-    published: Option<Lsn>,
+    /// The head this request publishes, with the chain head of its cut. A
+    /// Sync publishes none: the seal's own publication commits its `Seal`
+    /// link, even at head 0.
+    published: Option<(Lsn, LinkIndex)>,
     floor: Option<Lsn>,
     sent_through: Option<Lsn>,
+    /// The newest link the keeper holds once it accepts this request.
+    chain: Option<LinkIndex>,
     revision: u64,
 }
 
 impl State {
-    pub(in crate::stream) fn new(head: Lsn, floor: Lsn, ensemble: [KeeperId; 3]) -> Self {
+    /// The state after a seal that adopted a history through `head`, on
+    /// `ensemble`, and committed its `Seal` link `seal`.
+    pub(in crate::stream) fn new(
+        head: Lsn,
+        floor: Lsn,
+        ensemble: [KeeperId; 3],
+        seal: LinkIndex,
+    ) -> Self {
         Self {
             enabled: false,
             closed: None,
@@ -111,7 +167,16 @@ impl State {
             committed: BTreeMap::new(),
             committed_bytes: 0,
             lanes: ensemble.map(|keeper| (keeper, Lane::default())).into(),
-            governance: vec![(Lsn(0), ensemble)],
+            governance: vec![Governed {
+                after: Lsn(0),
+                ensemble,
+                link: seal,
+            }],
+            links: Vec::new(),
+            seal,
+            chain_head: seal,
+            holding: false,
+            joining: None,
             revision: 0,
             serial: 0,
             next_waiter: 0,
@@ -128,9 +193,17 @@ impl State {
         self.governance
             .iter()
             .rev()
-            .find(|(after, _)| *after < at)
+            .find(|governed| governed.after < at)
             .unwrap_or(&self.governance[0])
-            .1
+            .ensemble
+    }
+
+    /// The ensemble governing the next entry this epoch appends.
+    pub(in crate::stream) fn governing(&self) -> [KeeperId; 3] {
+        self.governance
+            .last()
+            .expect("a seal governs its epoch")
+            .ensemble
     }
 
     /// The lanes of the ensemble governing the record at `at`.
@@ -230,6 +303,11 @@ impl State {
             self.revision += 1;
             return Admission::Retry;
         }
+        self.raise();
+        if self.holding {
+            // The barrier holds new admissions until its link is appended.
+            return Admission::Waiting;
+        }
         if let Some(reservation) = self.timed_reservation
             && at >= reservation.at
             && !matches!(payload, Entry::Timed { evidence, .. } if evidence.origin.original == reservation)
@@ -270,6 +348,7 @@ impl State {
             return Err(error.clone());
         }
         if original.at.0 != self.head.0 + 1
+            || self.holding
             || !self.pending.is_empty()
             || self
                 .timed_reservation
@@ -366,18 +445,32 @@ impl State {
         records: usize,
     ) -> Option<(Work, Flight)> {
         let work = self.work(keeper, records)?;
-        let (at, published, floor) = match &work {
-            Work::Sync(floor) => (Lsn(0), None, Some(*floor)),
-            Work::InstallFloor(floor) => (*floor, Some(Lsn(floor.0 - 1)), Some(*floor)),
-            Work::Append { at, head, .. } => (*at, Some(*head), None),
-            Work::Publish(head) => (Lsn(head.0 + 1), Some(*head), None),
+        let (at, published, floor, chain) = match &work {
+            Work::Sync { floor, chain, .. } => (Lsn(0), None, Some(*floor), Some(*chain)),
+            Work::InstallFloor(floor) => {
+                let head = Lsn(floor.0 - 1);
+                (*floor, Some((head, LinkIndex(0))), Some(*floor), None)
+            }
+            Work::Append {
+                at,
+                link,
+                head,
+                chain,
+                ..
+            } => (
+                *at,
+                Some((*head, *chain)),
+                None,
+                link.as_ref().map(|link| link.index),
+            ),
+            Work::Publish { head, chain } => (Lsn(head.0 + 1), Some((*head, *chain)), None, None),
         };
         let sent_through = match &work {
             Work::Append {
                 at,
                 payloads: Some(payloads),
                 ..
-            } => Some(Lsn(at.0 + payloads.len() as u64 - 1)),
+            } if !payloads.is_empty() => Some(Lsn(at.0 + payloads.len() as u64 - 1)),
             _ => None,
         };
         self.lanes.get_mut(&keeper)?.sending = sent_through;
@@ -388,9 +481,208 @@ impl State {
                 published,
                 floor,
                 sent_through,
+                chain,
                 revision: self.revision,
             },
         ))
+    }
+
+    /// The newest link this epoch appended: its `Seal` link until a later one.
+    pub(in crate::stream) fn tip(&self) -> LinkIndex {
+        self.links.last().map_or(self.seal, |link| link.index)
+    }
+
+    /// The committed chain head of the publication cut at `head`: the newest
+    /// committed link at or before the record at `head`.
+    pub(in crate::stream) fn cut_link(&self, head: Lsn) -> LinkIndex {
+        self.links
+            .iter()
+            .filter(|link| link.index <= self.chain_head && link.at <= head)
+            .map(|link| link.index)
+            .fold(self.seal, LinkIndex::max)
+    }
+
+    /// The links this epoch appended, in chain order.
+    pub(in crate::stream) fn links(&self) -> &[Link] {
+        &self.links
+    }
+
+    /// The last assigned position: the newest pending record, or the head.
+    pub(in crate::stream) fn assigned(&self) -> Lsn {
+        self.last()
+    }
+
+    /// Add a lane for `keeper`, a learner that syncs from the floor and then
+    /// receives every new entry. Its acceptances count for no record until a
+    /// link names it.
+    pub(in crate::stream) fn add_learner(&mut self, keeper: KeeperId) {
+        let lane = self.lanes.entry(keeper).or_default();
+        if lane.retired {
+            *lane = Lane::default();
+        }
+        self.revision += 1;
+    }
+
+    /// Close a learner's lane that no link named, and lift the barrier.
+    pub(in crate::stream) fn drop_learner(&mut self, keeper: KeeperId) {
+        if !self.named(keeper) {
+            self.lanes.remove(&keeper);
+        }
+        self.release();
+    }
+
+    /// Whether some ensemble this epoch names includes `keeper`.
+    fn named(&self, keeper: KeeperId) -> bool {
+        self.governance
+            .iter()
+            .any(|governed| governed.ensemble.contains(&keeper))
+    }
+
+    /// Whether `keeper`'s lane holds the assigned tail and every link.
+    pub(in crate::stream) fn holds_tail(&self, keeper: KeeperId) -> bool {
+        self.lanes
+            .get(&keeper)
+            .is_some_and(|lane| lane.accepted == Some(self.last()) && lane.chain >= self.tip())
+    }
+
+    /// Wait for `keeper` to join: the barrier rises once its lane is within
+    /// `run` records of the assigned tail. Returns whether it holds.
+    pub(in crate::stream) fn hold(&mut self, keeper: KeeperId, run: usize) -> bool {
+        self.joining = Some((keeper, run));
+        self.raise();
+        self.holding
+    }
+
+    /// Raise the barrier when the joining keeper is near the assigned tail.
+    fn raise(&mut self) {
+        let Some((keeper, run)) = self.joining else {
+            return;
+        };
+        let near = self.lanes.get(&keeper).is_some_and(|lane| {
+            lane.accepted
+                .is_some_and(|tail| tail.0.saturating_add(run as u64) >= self.last().0)
+        });
+        self.holding |= near;
+    }
+
+    /// Lift the barrier without a link.
+    pub(in crate::stream) fn release(&mut self) {
+        self.holding = false;
+        self.joining = None;
+        self.revision += 1;
+    }
+
+    /// Whether the barrier may place a link at the assigned tail: it holds,
+    /// and no timed original keeps the next position reserved, since its
+    /// evidence names the ensemble the link would change.
+    pub(in crate::stream) fn may_link(&self) -> bool {
+        self.holding && self.timed_reservation.is_none() && self.closed.is_none()
+    }
+
+    /// Append `kind` as the next link at the assigned tail and lift the
+    /// barrier. A `Reconfigure` governs the records after it.
+    pub(in crate::stream) fn append_link(&mut self, link: Link) -> Result<()> {
+        if let Some(error) = &self.closed {
+            return Err(error.clone());
+        }
+        if link.at != self.last() || link.index.0 != self.tip().0 + 1 {
+            return Err(JournalError::Unavailable);
+        }
+        if let LinkKind::Reconfigure { slot, member, .. } = &link.kind {
+            let mut ensemble = self.governing();
+            let seat = ensemble
+                .get_mut(usize::from(*slot))
+                .ok_or(JournalError::Unavailable)?;
+            *seat = member.keeper;
+            self.lanes.entry(member.keeper).or_default();
+            self.governance.push(Governed {
+                after: link.at,
+                ensemble,
+                link: link.index,
+            });
+        }
+        self.links.push(link);
+        self.holding = false;
+        self.joining = None;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Whether link `index` committed and a publication covering it reached
+    /// a majority of the ensembles before and after it. `None` while that
+    /// can still happen.
+    pub(in crate::stream) fn link_settled(&self, index: LinkIndex) -> Option<Result<()>> {
+        if let Some(error) = &self.closed {
+            return Some(Err(error.clone()));
+        }
+        let (old, new) = self.around(index);
+        let covered = |keeper: KeeperId| {
+            self.lanes
+                .get(&keeper)
+                .is_some_and(|lane| lane.published_chain >= index)
+        };
+        let quorate = |ensemble: [KeeperId; 3]| {
+            let [a, b, c] = ensemble.map(covered);
+            seal_quorum(a, b, c)
+        };
+        if self.chain_head >= index && quorate(old) && quorate(new) {
+            return Some(Ok(()));
+        }
+        // A majority of either ensemble that failed without the link can no
+        // longer commit it in this revision.
+        let blocked = |ensemble: [KeeperId; 3]| {
+            ensemble
+                .iter()
+                .filter(|keeper| {
+                    self.lanes.get(keeper).is_some_and(|lane| {
+                        lane.chain < index
+                            && lane
+                                .failure
+                                .as_ref()
+                                .is_some_and(|failure| failure.revision == self.revision)
+                    })
+                })
+                .count()
+                >= QUORUM
+        };
+        (self.chain_head < index && (blocked(old) || blocked(new)))
+            .then_some(Err(JournalError::Unavailable))
+    }
+
+    /// Stop sending entries to members that the committed chain no longer names.
+    pub(in crate::stream) fn retire(&mut self) {
+        let last = *self.governance.last().expect("a seal governs its epoch");
+        if self.chain_head < last.link {
+            return;
+        }
+        for (keeper, lane) in self.lanes.iter_mut() {
+            if !last.ensemble.contains(keeper) {
+                lane.retired = true;
+            }
+        }
+    }
+
+    /// Whether `keeper`'s lane has entries or a publication it has not
+    /// acknowledged, and whether its newest refusal says it lost the stream.
+    pub(in crate::stream) fn lane_status(&self, keeper: KeeperId) -> Option<(bool, bool)> {
+        let lane = self.lanes.get(&keeper).filter(|lane| !lane.retired)?;
+        let behind = lane.accepted.is_none_or(|tail| tail < self.last())
+            || lane.published.is_none_or(|head| head < self.head)
+            || lane.chain < self.tip();
+        let lost = lane
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.error == JournalError::NotFound);
+        Some((behind, lost))
+    }
+
+    /// The failure in this revision of `keeper`'s lane, if any.
+    pub(in crate::stream) fn lane_failed(&self, keeper: KeeperId) -> bool {
+        self.lanes.get(&keeper).is_some_and(|lane| {
+            lane.failure
+                .as_ref()
+                .is_some_and(|failure| failure.revision == self.revision)
+        })
     }
 
     pub(in crate::stream) fn receive(
@@ -409,6 +701,7 @@ impl State {
             published,
             floor,
             sent_through,
+            chain,
             revision,
         } = flight;
         let Some(lane) = self.lanes.get_mut(&keeper) else {
@@ -420,10 +713,15 @@ impl State {
                 if let Some(tail) = accepted {
                     lane.accepted = Some(tail);
                 }
-                lane.published = lane.published.max(published);
+                if let Some((head, chain)) = published {
+                    lane.published = lane.published.max(Some(head));
+                    lane.published_chain = lane.published_chain.max(chain);
+                }
+                lane.chain = lane.chain.max(chain.unwrap_or_default());
                 lane.floor = lane.floor.max(floor);
                 lane.failure = None;
                 self.advance(epoch);
+                self.raise();
             }
             Err(error) => {
                 let uncertain = matches!(error, JournalError::Unavailable);
@@ -447,6 +745,7 @@ impl State {
     fn work(&self, keeper: KeeperId, records: usize) -> Option<Work> {
         let lane = self.lanes.get(&keeper)?;
         if self.closed.is_some()
+            || lane.retired
             || lane
                 .failure
                 .as_ref()
@@ -455,7 +754,11 @@ impl State {
             return None;
         }
         let Some(tail) = lane.accepted else {
-            return Some(Work::Sync(self.floor));
+            return Some(Work::Sync {
+                floor: self.floor,
+                head: self.head,
+                chain: self.chain_head,
+            });
         };
         if !self.enabled {
             return None;
@@ -473,24 +776,57 @@ impl State {
                 .failure
                 .as_ref()
                 .is_some_and(|failure| matches!(failure.error, JournalError::Fenced { .. }));
-        if (self.pending.contains_key(&at) && !withhold) || at <= self.head {
+        // The next link this lane lacks travels first once the lane holds
+        // the records before it. A run never crosses a later link.
+        let next = self.links.iter().find(|link| link.index > lane.chain);
+        let link = next.filter(|link| link.at == tail).cloned();
+        let bound = next
+            .filter(|link| link.at > tail)
+            .map(|link| (link.at.0 - tail.0) as usize);
+        if (self.pending.contains_key(&at) && !withhold) || at <= self.head || link.is_some() {
             // A retry after an uncertain outcome carries one record. The keeper verifies
             // it against its history instead of refusing a range that overlaps its tail.
             let mut limit = if lane.failure.is_some() { 1 } else { records };
             if withhold {
-                limit = limit.min((self.head.0 - at.0 + 1) as usize);
+                limit = limit.min((self.head.0 + 1).saturating_sub(at.0) as usize);
             }
-            let payloads = Some(self.run_from(at, limit)).filter(|run| !run.is_empty());
-            let last = Lsn(at.0 + payloads.as_ref().map_or(1, Vec::len) as u64 - 1);
+            if let Some(bound) = bound {
+                limit = limit.min(bound);
+            }
+            let run = if withhold && at > self.head {
+                Vec::new()
+            } else {
+                self.run_from(at, limit)
+            };
+            // A committed run that is no longer retained is fetched; a link
+            // alone carries no records and sits at the lane's tail.
+            let payloads = if !run.is_empty() {
+                Some(run)
+            } else if at <= self.head {
+                None
+            } else {
+                Some(Vec::new())
+            };
+            let count = payloads.as_ref().map_or(1, Vec::len) as u64;
+            let last = Lsn(at.0 + count - 1);
+            let head = Lsn(append_head(self.head.0, last.0));
             return Some(Work::Append {
                 at,
+                link,
                 payloads,
-                limit,
-                head: Lsn(append_head(self.head.0, last.0)),
+                limit: limit.max(1),
+                head,
+                chain: self.cut_link(head),
             });
         }
-        if lane.published.is_none_or(|published| published < self.head) {
-            return Some(Work::Publish(self.head));
+        let chain = self.cut_link(self.head);
+        if lane.published.is_none_or(|published| published < self.head)
+            || lane.published_chain < chain
+        {
+            return Some(Work::Publish {
+                head: self.head,
+                chain,
+            });
         }
         None
     }
@@ -529,6 +865,7 @@ impl State {
         let accepted = self
             .lanes
             .values()
+            .filter(|lane| !lane.retired)
             .map(|lane| lane.accepted.unwrap_or(Lsn(0)))
             .min()
             .unwrap_or(Lsn(0));
@@ -600,28 +937,69 @@ impl State {
         }
     }
 
-    /// Whether every ensemble change before `at` that is not yet committed
-    /// is held by a majority of both the outgoing and the incoming ensemble
-    /// (section 5.3). A lane past the change holds its link, because keepers
-    /// accept entries contiguously.
+    /// Whether every link before the record at `at` committed: commit is
+    /// prefix-closed over entries.
     fn changes_committed(&self, at: Lsn) -> bool {
-        self.governance.windows(2).all(|pair| {
-            let [(_, old), (change, new)] = [pair[0], pair[1]];
-            if change < self.head || change >= at {
-                return true;
+        self.links
+            .iter()
+            .all(|link| link.at >= at || link.index <= self.chain_head)
+    }
+
+    /// The ensembles before and after link `index`: equal unless it is a
+    /// `Reconfigure`.
+    fn around(&self, index: LinkIndex) -> ([KeeperId; 3], [KeeperId; 3]) {
+        let position = self
+            .governance
+            .iter()
+            .position(|governed| governed.link == index);
+        match position {
+            Some(position) if position > 0 => (
+                self.governance[position - 1].ensemble,
+                self.governance[position].ensemble,
+            ),
+            _ => {
+                let before = self
+                    .governance
+                    .iter()
+                    .rev()
+                    .find(|governed| governed.link < index)
+                    .unwrap_or(&self.governance[0])
+                    .ensemble;
+                (before, before)
             }
-            let past = |keeper: KeeperId| {
-                self.lanes[&keeper]
-                    .accepted
-                    .is_some_and(|tail| tail > change)
+        }
+    }
+
+    /// Commit the next links in order. A link commits once the records before
+    /// it committed and a majority of the ensemble before it and of the
+    /// ensemble after it hold it (section 5.3).
+    fn commit_links(&mut self) {
+        while let Some(link) = self
+            .links
+            .iter()
+            .find(|link| link.index.0 == self.chain_head.0 + 1)
+        {
+            let (index, at) = (link.index, link.at);
+            if at > self.head {
+                return;
+            }
+            let (old, new) = self.around(index);
+            let holds = |keeper: KeeperId| {
+                self.lanes
+                    .get(&keeper)
+                    .is_some_and(|lane| lane.chain >= index)
             };
-            let [old_a, old_b, old_c] = old.map(past);
-            let [new_a, new_b, new_c] = new.map(past);
-            committed_across(old_a, old_b, old_c, new_a, new_b, new_c)
-        })
+            let [old_a, old_b, old_c] = old.map(holds);
+            let [new_a, new_b, new_c] = new.map(holds);
+            if !committed_across(old_a, old_b, old_c, new_a, new_b, new_c) {
+                return;
+            }
+            self.chain_head = index;
+        }
     }
 
     fn advance(&mut self, epoch: Epoch) {
+        self.commit_links();
         while let Some((&at, _)) = self.pending.first_key_value() {
             let [a, b, c] = self
                 .members(at)
@@ -642,6 +1020,7 @@ impl State {
             }
             self.committed_bytes += pending.payload.len();
             self.committed.insert(at, pending.payload);
+            self.commit_links();
         }
         self.release_committed();
     }
@@ -788,7 +1167,7 @@ mod tests {
     const ENSEMBLE: [KeeperId; 3] = [KeeperId(1), KeeperId(2), KeeperId(3)];
 
     fn state(head: Lsn, floor: Lsn, lanes: [Lane; 3]) -> State {
-        let mut state = State::new(head, floor, ENSEMBLE);
+        let mut state = State::new(head, floor, ENSEMBLE, LinkIndex(1));
         state.lanes = ENSEMBLE.into_iter().zip(lanes).collect();
         state
     }
@@ -884,22 +1263,41 @@ mod tests {
     #[test]
     fn a_change_commits_only_on_a_majority_of_both_ensembles() {
         let joiner = KeeperId(4);
-        let incoming = [ENSEMBLE[0], ENSEMBLE[1], joiner];
-        let accepted = |tail: u64| Lane {
+        let mut state = State::new(Lsn(2), Lsn(1), ENSEMBLE, LinkIndex(1));
+        state.enabled = true;
+        let accepted = |tail: u64, chain: u64| Lane {
             accepted: Some(Lsn(tail)),
+            chain: LinkIndex(chain),
             ..Lane::default()
         };
-        let mut state = State::new(Lsn(2), Lsn(1), ENSEMBLE);
-        state.enabled = true;
-        // Records after position 2 are governed by the incoming ensemble.
-        state.governance.push((Lsn(2), incoming));
-        state.lanes = [
-            (ENSEMBLE[0], accepted(3)),
-            (ENSEMBLE[1], accepted(2)),
-            (ENSEMBLE[2], accepted(2)),
-            (joiner, accepted(3)),
-        ]
-        .into();
+        state.lanes = ENSEMBLE.map(|keeper| (keeper, accepted(2, 1))).into();
+        state.lanes.insert(joiner, accepted(2, 1));
+        // A `Reconfigure` link at position 2 puts the joiner in slot 2.
+        let link = Link {
+            stream: journal_contract::StreamId(7),
+            index: LinkIndex(2),
+            previous: [0; 32],
+            epoch: Epoch(1),
+            at: Lsn(2),
+            kind: LinkKind::Reconfigure {
+                slot: 2,
+                member: journal_history::Member {
+                    keeper: joiner,
+                    key: [4; 32],
+                    attestation: None,
+                },
+                admission: journal_history::Share {
+                    keeper: joiner,
+                    round_size: 1,
+                    index: 0,
+                    path: Vec::new(),
+                    signature: [0; 64],
+                },
+            },
+        };
+        assert!(state.hold(joiner, 1));
+        state.append_link(link).unwrap();
+        assert_eq!(state.governing(), [ENSEMBLE[0], ENSEMBLE[1], joiner]);
         state.pending.insert(
             Lsn(3),
             Pending {
@@ -907,13 +1305,47 @@ mod tests {
                 waiters: Vec::new(),
             },
         );
-        // The incoming majority {1, 4} holds the record, but only keeper 1 of
-        // the outgoing ensemble holds the change, so it has not committed.
+        // The incoming majority {1, 4} holds the link and the record, but only
+        // keeper 1 of the outgoing ensemble holds the link, so neither committed.
+        state.lanes.insert(ENSEMBLE[0], accepted(3, 2));
+        state.lanes.insert(joiner, accepted(3, 2));
         state.advance(Epoch(1));
-        assert_eq!(state.head, Lsn(2));
-        state.lanes.insert(ENSEMBLE[1], accepted(3));
+        assert_eq!((state.head, state.chain_head), (Lsn(2), LinkIndex(1)));
+        // Keeper 3 holding the link completes the outgoing majority. The
+        // record after it then commits on the incoming majority.
+        state.lanes.insert(ENSEMBLE[2], accepted(2, 2));
         state.advance(Epoch(1));
-        assert_eq!(state.head, Lsn(3));
+        assert_eq!((state.head, state.chain_head), (Lsn(3), LinkIndex(2)));
+        assert_eq!(state.cut_link(Lsn(2)), LinkIndex(2));
+        state.retire();
+        assert!(
+            state.lanes[&ENSEMBLE[2]].retired,
+            "the replaced member's lane closes"
+        );
+    }
+
+    #[test]
+    fn the_barrier_holds_admissions_until_its_link_is_appended() {
+        let learner = KeeperId(4);
+        let mut state = State::new(Lsn(0), Lsn(1), ENSEMBLE, LinkIndex(1));
+        state.enabled = true;
+        state.add_learner(learner);
+        let payload = Entry::Ordinary(bytes::Bytes::from_static(b"record"));
+        assert!(matches!(
+            state.append(Lsn(1), &payload),
+            Admission::Accepted(_)
+        ));
+        // The learner is far behind: no barrier yet.
+        assert!(!state.hold(learner, 0));
+        state.lanes.get_mut(&learner).unwrap().accepted = Some(Lsn(0));
+        assert!(state.hold(learner, 1));
+        assert!(matches!(state.append(Lsn(2), &payload), Admission::Waiting));
+        assert!(!state.holds_tail(learner));
+        state.release();
+        assert!(matches!(
+            state.append(Lsn(2), &payload),
+            Admission::Accepted(_)
+        ));
     }
 }
 

@@ -1,4 +1,5 @@
 //! `logkeeper repair`: declare lost keepers and repair their streams over mTLS.
+//! Interim until P9 rewrites the repairer around `List`, `idle_ms` and `Discard`.
 
 use std::{
     collections::BTreeMap,
@@ -10,11 +11,12 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Member, Outcome, Report, Roster, repair_lost};
+use super::{Outcome, Report, repair_lost};
 use crate::stream::{
     proposer::driver::RPC_TIMEOUT,
     transport::{Credentials, TcpTransport},
     wire::*,
+    writer::Writer,
 };
 
 pub const USAGE: &str = "Usage: logkeeper repair --config FILE [--lost UUID]";
@@ -33,6 +35,9 @@ pub struct Config {
     /// The interval between probes and repair passes.
     #[serde(default = "default_probe")]
     pub probe_secs: u64,
+    /// The journal's anchor file. The repairer's writer verifies the roster,
+    /// from which it chooses spares, against it.
+    pub anchor: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -69,14 +74,7 @@ impl Config {
         Ok(config)
     }
 
-    fn roster(&self) -> Roster {
-        Roster::new(self.keepers.iter().map(|keeper| Member {
-            id: KeeperId(keeper.id.as_u128()),
-            zone: keeper.zone.clone(),
-        }))
-    }
-
-    fn transport(&self) -> io::Result<TcpTransport> {
+    pub fn transport(&self) -> io::Result<TcpTransport> {
         TcpTransport::new(
             &self.tls,
             self.keepers
@@ -86,29 +84,41 @@ impl Config {
         )
     }
 
+    pub fn ids(&self) -> Vec<KeeperId> {
+        self.keepers
+            .iter()
+            .map(|keeper| KeeperId(keeper.id.as_u128()))
+            .collect()
+    }
+
+    /// The repairer's writer.
+    pub fn writer(&self, transport: Arc<TcpTransport>) -> io::Result<Writer> {
+        let anchor = journal_history::Anchor::read(&mut std::fs::File::open(&self.anchor)?)?;
+        Writer::new(transport, self.ids(), anchor)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+    }
+
     /// Repair the streams of an operator-declared lost keeper once.
     pub async fn repair_once(&self, lost: KeeperId) -> io::Result<Report> {
         let transport = Arc::new(self.transport()?);
-        Ok(repair_lost(&*transport, &self.roster(), lost, &[]).await)
+        let writer = self.writer(transport.clone())?;
+        Ok(repair_lost(&*transport, &writer, &self.ids(), lost, &[]).await)
     }
 
     /// Probe every keeper, declare a keeper lost after `repair_after_secs` without a
     /// reply, and repair its streams on every pass until none remain.
     pub async fn run(&self, stop: CancellationToken) -> io::Result<()> {
         let transport = Arc::new(self.transport()?);
-        let roster = self.roster();
+        let writer = self.writer(transport.clone())?;
+        let ids = self.ids();
         let repair_after = Duration::from_secs(self.repair_after_secs);
         let probe = Duration::from_secs(self.probe_secs);
         let start = Instant::now();
-        let mut seen: BTreeMap<KeeperId, Instant> = roster
-            .members()
-            .iter()
-            .map(|member| (member.id, start))
-            .collect();
+        let mut seen: BTreeMap<KeeperId, Instant> = ids.iter().map(|id| (*id, start)).collect();
         loop {
-            for member in roster.members() {
-                if reachable(&*transport, member.id).await {
-                    seen.insert(member.id, Instant::now());
+            for &id in &ids {
+                if reachable(&*transport, id).await {
+                    seen.insert(id, Instant::now());
                 }
             }
             let lost: Vec<_> = seen
@@ -117,7 +127,7 @@ impl Config {
                 .map(|(id, _)| *id)
                 .collect();
             for &keeper in &lost {
-                let report = repair_lost(&*transport, &roster, keeper, &lost).await;
+                let report = repair_lost(&*transport, &writer, &ids, keeper, &lost).await;
                 if report.listed > 0 {
                     log(keeper, &report);
                 }
@@ -147,13 +157,11 @@ fn log(lost: KeeperId, report: &Report) {
         let stream = uuid::Uuid::from_u128(stream.0);
         let lost = uuid::Uuid::from_u128(lost.0);
         match outcome {
-            Outcome::Repaired { learner, epoch, .. } => println!(
-                "repaired stream={stream} lost={lost} learner={} epoch={}",
-                uuid::Uuid::from_u128(learner.0),
-                epoch.0
-            ),
-            Outcome::AlreadyRepaired => {}
-            Outcome::NoSpare => eprintln!("no spare stream={stream} lost={lost}"),
+            Outcome::Reconfigured { epoch } => {
+                println!("reconfigured stream={stream} lost={lost} epoch={}", epoch.0)
+            }
+            Outcome::Degraded => eprintln!("no spare stream={stream} lost={lost}"),
+            Outcome::Lost => eprintln!("stream lost stream={stream} lost={lost}"),
             Outcome::Failed(reason) => {
                 eprintln!("repair failed stream={stream} lost={lost}: {reason}")
             }

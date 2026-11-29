@@ -1,119 +1,43 @@
 //! Automatic repair of writer-driven streams after a keeper is lost.
 //!
-//! The repairer is an ordinary proposer with its own writer identity. For each stream
-//! whose ensemble names the lost keeper, it runs the replacement protocol of
-//! `verification/target-journal.md` section 3 at a fresh epoch above every promise it
-//! observed. Safety rests on the keeper rules alone: epochs fence other proposers,
-//! including a live writer, and Replace changes one slot after both survivors hold the
-//! adopted history. Time only decides when to start, never what keepers accept.
-//! Design: `verification/writer-driven-repair.md`.
+//! Interim (P9 rewrites the repairer, `writer-driven-endgame.md` section 5.6):
+//! the repairer is an ordinary writer with its own identity. For each stream
+//! whose ensemble names the lost keeper, it seals at a fresh epoch above every
+//! promise it observed and then calls the same `Writer::reconfigure_lost` a
+//! live writer uses, which chooses a spare from the verified roster, catches
+//! it up and commits the `Reconfigure` link on both ensembles. Safety rests on
+//! the keeper rules alone: epochs fence other proposers, including a live
+//! writer, and time only decides when to start.
 
 use std::collections::BTreeMap;
 
-use crate::stream::{
-    proposer::{driver, sweep::Replacement},
-    wire::*,
-};
+use journal_contract::{Journal, JournalError};
 
-pub use crate::stream::proposer::sweep::{Sweep, SweepError};
+use crate::stream::{
+    proposer::driver,
+    wire::*,
+    writer::{Reconfiguration, Writer},
+};
 
 #[cfg(feature = "stream")]
 mod daemon;
 #[cfg(feature = "stream")]
 pub use daemon::{Config, KeeperEntry, USAGE, command};
 
-/// Fresh-epoch attempts per stream in one pass when another proposer fences the sweep.
+/// Fresh-epoch attempts per stream in one pass when another proposer fences the repairer.
 const ATTEMPTS: usize = 3;
-
-/// One keeper of the cluster and its failure domain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Member {
-    pub id: KeeperId,
-    pub zone: String,
-}
-
-/// Every keeper a stream can be placed on, including spares.
-#[derive(Clone, Debug, Default)]
-pub struct Roster {
-    members: Vec<Member>,
-}
-
-impl Roster {
-    pub fn new(members: impl IntoIterator<Item = Member>) -> Self {
-        let mut members: Vec<_> = members.into_iter().collect();
-        members.sort_by_key(|member| member.id);
-        members.dedup_by_key(|member| member.id);
-        Self { members }
-    }
-
-    pub fn members(&self) -> &[Member] {
-        &self.members
-    }
-
-    fn zone(&self, keeper: KeeperId) -> Option<&str> {
-        self.members
-            .iter()
-            .find(|member| member.id == keeper)
-            .map(|member| member.zone.as_str())
-    }
-
-    /// A spare for `lost` outside `ensemble`, preferring the lost keeper's zone and
-    /// otherwise a zone that neither survivor uses. The stream ID spreads streams over
-    /// equal candidates, and the choice is stable across retries of the same move.
-    fn spare(
-        &self,
-        stream: StreamId,
-        ensemble: [KeeperId; 3],
-        lost: KeeperId,
-        unavailable: &[KeeperId],
-    ) -> Option<KeeperId> {
-        let eligible = |member: &&Member| {
-            !ensemble.contains(&member.id) && member.id != lost && !unavailable.contains(&member.id)
-        };
-        let survivor_zones: Vec<_> = ensemble
-            .iter()
-            .filter(|&&id| id != lost)
-            .filter_map(|&id| self.zone(id))
-            .collect();
-        let same: Vec<_> = match self.zone(lost) {
-            Some(zone) => self
-                .members
-                .iter()
-                .filter(eligible)
-                .filter(|member| member.zone == zone)
-                .collect(),
-            None => Vec::new(),
-        };
-        let candidates = if same.is_empty() {
-            self.members
-                .iter()
-                .filter(eligible)
-                .filter(|member| !survivor_zones.contains(&member.zone.as_str()))
-                .collect()
-        } else {
-            same
-        };
-        let pick = (stream.0 % candidates.len().max(1) as u128) as usize;
-        candidates.get(pick).map(|member| member.id)
-    }
-}
 
 /// What happened to one stream.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The stream's ensemble is now `ensemble`, which names `learner` instead of the
-    /// lost keeper.
-    Repaired {
-        learner: KeeperId,
-        epoch: Epoch,
-        ensemble: [KeeperId; 3],
-    },
-    /// A previous pass or another repairer already completed the move.
-    AlreadyRepaired,
-    /// No eligible spare exists.
-    NoSpare,
-    /// The move did not complete. A later pass retries it; the protocol keeps every
-    /// partial state safe and resumable.
+    /// The stream no longer names the lost keeper. `epoch` is the repairer's seal.
+    Reconfigured { epoch: Epoch },
+    /// No roster keeper qualifies as a spare.
+    Degraded,
+    /// A second member of the stream's ensemble is lost too.
+    Lost,
+    /// The change did not complete. A later pass retries it; the protocol keeps
+    /// every partial state safe and resumable.
     Failed(String),
 }
 
@@ -129,43 +53,43 @@ impl Report {
     pub fn pending(&self) -> usize {
         self.outcomes
             .iter()
-            .filter(|(_, outcome)| matches!(outcome, Outcome::NoSpare | Outcome::Failed(_)))
+            .filter(|(_, outcome)| matches!(outcome, Outcome::Degraded | Outcome::Failed(_)))
             .count()
     }
 }
 
-/// Move every stream off `lost`. `unavailable` lists other keepers that must not be
-/// chosen as spares, such as keepers that are also declared lost.
+/// Move every stream off `lost`. `keepers` are the keepers to list streams
+/// on, and `unavailable` lists keepers that must not be asked, such as
+/// keepers that are also declared lost.
 pub async fn repair_lost(
     transport: &dyn Transport,
-    roster: &Roster,
+    writer: &Writer,
+    keepers: &[KeeperId],
     lost: KeeperId,
     unavailable: &[KeeperId],
 ) -> Report {
-    let streams = affected(transport, roster, lost, unavailable).await;
+    let streams = affected(transport, keepers, lost, unavailable).await;
     let mut report = Report {
         listed: streams.len(),
         outcomes: Vec::with_capacity(streams.len()),
     };
-    for (stream, ensemble) in streams {
-        let outcome = repair_stream(transport, roster, lost, unavailable, stream, ensemble).await;
+    for stream in streams.into_keys() {
+        let outcome = repair_stream(transport, writer, keepers, lost, stream).await;
         report.outcomes.push((stream, outcome));
     }
     report
 }
 
-/// The streams whose ensemble names `lost`, as listed by every reachable keeper. A
-/// learner lists its stream too, so a move interrupted after both survivors installed
-/// the new ensemble is still found through its learner.
+/// The streams whose ensemble names `lost`, as listed by every reachable keeper.
 pub async fn affected(
     transport: &dyn Transport,
-    roster: &Roster,
+    keepers: &[KeeperId],
     lost: KeeperId,
     unavailable: &[KeeperId],
 ) -> BTreeMap<StreamId, [KeeperId; 3]> {
     let mut found = BTreeMap::new();
-    for member in roster.members() {
-        if member.id == lost || unavailable.contains(&member.id) {
+    for &keeper in keepers {
+        if keeper == lost || unavailable.contains(&keeper) {
             continue;
         }
         let mut after = StreamId(0);
@@ -176,7 +100,7 @@ pub async fn affected(
                 max: LIST_MAX,
             };
             let reply =
-                tokio::time::timeout(driver::RPC_TIMEOUT, transport.call(member.id, request)).await;
+                tokio::time::timeout(driver::RPC_TIMEOUT, transport.call(keeper, request)).await;
             let Ok(Ok(Reply::Listed { streams })) = reply else {
                 break;
             };
@@ -196,81 +120,65 @@ pub async fn affected(
     found
 }
 
-/// Replace `lost` in one stream's ensemble.
+/// The highest epoch any reachable keeper of `keepers` promised for `stream`.
+async fn promised(transport: &dyn Transport, keepers: &[KeeperId], stream: StreamId) -> Epoch {
+    futures::future::join_all(
+        keepers
+            .iter()
+            .map(|&keeper| check(transport, keeper, stream)),
+    )
+    .await
+    .iter()
+    .flatten()
+    .filter_map(|view| view.promised.as_ref().map(|(epoch, ..)| *epoch))
+    .max()
+    .unwrap_or(Epoch(0))
+}
+
+/// Seal one stream above every promise a reachable keeper reports, then
+/// replace `lost`.
 pub async fn repair_stream(
     transport: &dyn Transport,
-    roster: &Roster,
+    writer: &Writer,
+    keepers: &[KeeperId],
     lost: KeeperId,
-    unavailable: &[KeeperId],
     stream: StreamId,
-    ensemble: [KeeperId; 3],
 ) -> Outcome {
-    let Ok(survivors) = <[KeeperId; 2]>::try_from(
-        ensemble
-            .iter()
-            .copied()
-            .filter(|&id| id != lost)
-            .collect::<Vec<_>>(),
-    ) else {
-        return Outcome::Failed(format!("ensemble {ensemble:?} does not name {lost:?}"));
-    };
-    let views = futures::future::join_all(
-        survivors.map(|keeper| async move { (keeper, check(transport, keeper, stream).await) }),
-    )
-    .await;
-    let members: Vec<_> = views
-        .iter()
-        .filter_map(|(keeper, view)| view.as_ref().filter(|view| view.ensemble.contains(keeper)))
-        .collect();
-    let views: Vec<_> = views.iter().filter_map(|(_, view)| view.as_ref()).collect();
-    let mut floor = views
-        .iter()
-        .filter_map(|view| view.promised.as_ref().map(|(epoch, ..)| *epoch))
-        .max()
-        .unwrap_or(Epoch(0));
-    // A move interrupted after a survivor installed it names its learner. Resume it.
-    let resumed = members
-        .iter()
-        .find_map(|view| learner_of(ensemble, lost, view.ensemble));
-    if views.len() == 2 && views.iter().all(|view| !view.ensemble.contains(&lost)) {
-        if let Some(learner) = resumed {
-            if check(transport, learner, stream)
-                .await
-                .is_some_and(|view| view.ensemble.contains(&learner) && view.ensemble == views[0].ensemble)
-            {
-                return Outcome::AlreadyRepaired;
-            }
-        }
-    }
-    let Some(learner) = resumed.or_else(|| roster.spare(stream, ensemble, lost, unavailable))
-    else {
-        return Outcome::NoSpare;
-    };
+    let mut floor = promised(transport, keepers, stream).await;
     let mut last = String::new();
     for _ in 0..ATTEMPTS {
         let Some(epoch) = floor.0.checked_add(1).map(Epoch) else {
             return Outcome::Failed("epoch space exhausted".into());
         };
-        let plan = Sweep::new(stream, ensemble, survivors, learner, epoch);
-        let operation = Replacement::new(plan, transport.identity().clone());
-        match driver::run(transport, operation, Some(driver::RPC_TIMEOUT)).await {
-            Ok(()) => {
-                return Outcome::Repaired {
-                    learner,
-                    epoch,
-                    ensemble: ensemble.map(|id| if id == lost { learner } else { id }),
-                };
-            }
-            Err(SweepError::Reply {
-                reply: Reply::Refused(Refusal::Fenced { promised }),
-                ..
-            }) if promised >= epoch => {
+        match writer.seal(stream, epoch).await {
+            Ok(_) => {}
+            Err(JournalError::Fenced { current }) if current >= epoch => {
                 // Another proposer holds a higher promise. Seal above it.
-                last = format!("fenced by epoch {}", promised.0);
-                floor = promised;
+                last = format!("fenced by epoch {}", current.0);
+                floor = current;
+                continue;
             }
-            Err(error) => return Outcome::Failed(error.to_string()),
+            Err(JournalError::Unavailable) => {
+                // A keeper of an ensemble the stream's history names may hold
+                // a higher promise; a fence reported by one keeper is no
+                // definite refusal. Seal above every promise seen again.
+                last = "seal: Unavailable".into();
+                floor = floor.max(promised(transport, keepers, stream).await);
+                continue;
+            }
+            Err(error) => return Outcome::Failed(format!("seal: {error}")),
         }
+        return match writer.reconfigure_lost(stream, lost).await {
+            Ok(Reconfiguration::Reconfigured) => Outcome::Reconfigured { epoch },
+            Ok(Reconfiguration::Degraded) => Outcome::Degraded,
+            Ok(Reconfiguration::Lost) => Outcome::Lost,
+            Err(JournalError::Fenced { current }) => {
+                last = format!("fenced by epoch {}", current.0);
+                floor = current;
+                continue;
+            }
+            Err(error) => Outcome::Failed(format!("reconfigure: {error}")),
+        };
     }
     Outcome::Failed(last)
 }
@@ -289,22 +197,3 @@ async fn check(
         _ => None,
     }
 }
-
-/// The keeper that `installed` puts in place of `lost`, if it differs from `old`
-/// exactly there.
-fn learner_of(old: [KeeperId; 3], lost: KeeperId, installed: [KeeperId; 3]) -> Option<KeeperId> {
-    let mut learner = None;
-    for (before, after) in old.into_iter().zip(installed) {
-        if before == after {
-            continue;
-        }
-        if before != lost || learner.is_some() || old.contains(&after) {
-            return None;
-        }
-        learner = Some(after);
-    }
-    learner
-}
-
-#[cfg(test)]
-mod tests;

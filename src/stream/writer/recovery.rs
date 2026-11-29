@@ -19,7 +19,7 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Cho
     let chain_head = stream.chain_head();
     let election = Election::new(
         stream.id,
-        stream.ensemble,
+        stream.ensemble(),
         epoch,
         io.transport.identity().clone(),
         io.proposal,
@@ -32,11 +32,11 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Cho
         };
     // Each pass promises a newly named ensemble, and names come from links,
     // so the loop ends.
-    let mut asked: Vec<KeeperId> = stream.ensemble.to_vec();
+    let mut asked: Vec<KeeperId> = stream.ensemble().to_vec();
     loop {
         let (links, tip) = adopted(io, &recovery, stream).await?;
         recovery.adopt(links, tip)?;
-        let named = recovery.named(stream.ensemble);
+        let named = recovery.named(stream.ensemble());
         if recovery.quorate(&named) {
             return Ok(Chosen::History(recovery));
         }
@@ -50,10 +50,9 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Cho
             return Err(JournalError::Unavailable);
         }
         let mut views = recovery.views().to_vec();
-        let tip_ensemble = *named.last().unwrap();
         for keeper in missing {
             asked.push(keeper);
-            let request = recovery.election().seal_request(tip_ensemble);
+            let request = recovery.election().seal_request();
             let reply =
                 tokio::time::timeout(driver::RPC_TIMEOUT, io.transport.call(keeper, request))
                     .await

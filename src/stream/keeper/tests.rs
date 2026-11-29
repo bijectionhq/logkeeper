@@ -4,7 +4,6 @@ use bytes::Buf;
 use futures::poll;
 use journal_contract::BoxFuture;
 use tempfile::{TempDir, tempdir};
-use tokio::sync::Notify;
 
 use super::*;
 
@@ -106,14 +105,10 @@ fn create(stream: StreamId) -> Request {
     }
 }
 fn seal(stream: StreamId, epoch: u64) -> Request {
-    seal_at(stream, epoch, MEMBERS)
-}
-fn seal_at(stream: StreamId, epoch: u64, ensemble: [KeeperId; 3]) -> Request {
     Request::Seal {
         stream,
         epoch: Epoch(epoch),
         proposal: 1,
-        ensemble,
         chain_head: LinkIndex(0),
         certified: None,
     }
@@ -163,30 +158,46 @@ fn sync(
     head: u64,
     complete: bool,
 ) -> Request {
-    let runs = if records.is_empty() {
-        Vec::new()
-    } else {
-        vec![EpochRun {
-            epoch: Epoch(epoch),
-            first: Lsn(from),
-            last: Lsn(from + records.len() as u64 - 1),
-        }]
-    };
+    // Synced records take the epoch of the `Seal` link before them: link 1
+    // of a stream whose chain holds only its genesis.
+    let mut entries = Vec::new();
+    if !records.is_empty() {
+        entries.push(Entry::Link(seal_link(stream, epoch, from - 1)));
+    }
+    entries.extend(records_entries(
+        records
+            .iter()
+            .map(|record| Bytes::from_static(record))
+            .collect(),
+    ));
     Request::Sync {
         stream,
         epoch: Epoch(epoch),
         floor: Lsn(1),
         from: Lsn(from),
-        entries: records_entries(records
-            .iter()
-            .map(|record| Bytes::from_static(record))
-            .collect()),
-        runs,
+        entries,
         head: Lsn(head),
         complete,
-        chain_head: LinkIndex(0),
+        // A cut past the `Seal` link includes it.
+        chain_head: LinkIndex(u64::from(!records.is_empty() && from - 1 < head)),
         certified: None,
         leaves: Vec::new(),
+    }
+}
+/// The `Seal` link of `epoch` as link 1 at `at`.
+fn seal_link(stream: StreamId, epoch: u64, at: u64) -> Link {
+    use sha2::Digest as _;
+
+    Link {
+        stream,
+        index: LinkIndex(1),
+        previous: sha2::Sha256::digest(genesis(stream).as_bytes()).into(),
+        epoch: Epoch(epoch),
+        at: Lsn(at),
+        kind: journal_history::LinkKind::Seal {
+            proposal: 1,
+            identity: Identity::from_static("urn:logkeeper:client:test"),
+        },
     }
 }
 fn append(stream: StreamId, epoch: u64, at: u64, records: &[&'static [u8]], head: u64) -> Request {
@@ -375,6 +386,30 @@ impl Harness {
         self.batch([request]).pop().unwrap()
     }
 
+    /// The records a `Recover` returns, without the links among them, which
+    /// take no LSN.
+    fn records(&mut self, request: Request) -> Reply {
+        let Request::Recover { from, .. } = request else {
+            unreachable!("records come from a Recover")
+        };
+        match self.send(request) {
+            Reply::Entries { floor, entries, head } => Reply::Records {
+                floor,
+                records: entries
+                    .into_iter()
+                    .flat_map(|entry| match entry {
+                        Entry::Records(records) => records,
+                        _ => Vec::new(),
+                    })
+                    .enumerate()
+                    .map(|(index, record)| (Lsn(from.0 + index as u64), record))
+                    .collect(),
+                head,
+            },
+            reply => reply,
+        }
+    }
+
     fn writer(&mut self, stream: StreamId) {
         self.batch([
             create(stream),
@@ -406,16 +441,9 @@ fn create_is_durable_and_idempotent() {
             view.tail,
             view.head,
             view.floor,
-            !view.ensemble.contains(&MEMBERS[0])
+            view.chain_tail,
         ),
-        (None, None, Lsn(0), Lsn(0), Lsn(1), false)
-    );
-    assert_eq!(
-        test.send(Request::CreateCopy {
-            stream: *B,
-            ensemble: [MEMBERS[0]; 3]
-        }),
-        Reply::Refused(Refusal::Unauthorized)
+        (None, None, Lsn(0), Lsn(0), Lsn(1), LinkIndex(0))
     );
 }
 
@@ -425,7 +453,6 @@ fn a_checkpoint_retains_the_seal_proposal() {
     assert_eq!(test.send(create(*A)), Reply::Created);
     let seal = |proposal| Request::Seal {
         stream: *A,
-        ensemble: MEMBERS,
         epoch: Epoch(1),
         proposal,
         chain_head: LinkIndex(0),
@@ -459,14 +486,6 @@ fn seal_fences_lower_epochs_and_equal_epochs_from_other_identities() {
     let Reply::Sealed { view, .. } = &accepted else {
         panic!("missing seal")
     };
-    assert_eq!(
-        view.runs,
-        [EpochRun {
-            epoch: Epoch(1),
-            first: Lsn(1),
-            last: Lsn(1)
-        }]
-    );
     assert_eq!(
         (view.tail, view.head, view.synced),
         (Lsn(1), Lsn(0), Some(Epoch(1)))
@@ -515,9 +534,15 @@ fn sync_preserves_head_and_completes_explicitly() {
         test.send(sync(*A, 2, 3, &[], 1, true)),
         synced(Lsn(2))
     );
+    // The synced history carries its `Seal` link, link 1.
     assert_eq!(
         test.send(append(*A, 2, 3, &[b"new"], 1)),
-        appended(Lsn(3))
+        Reply::Appended {
+            tail: Lsn(3),
+            chain_tail: LinkIndex(1),
+            shares: Vec::new(),
+            admission: None,
+        }
     );
     assert_eq!(
         test.send(sync(*A, 2, 3, &[], 1, true)),
@@ -528,7 +553,7 @@ fn sync_preserves_head_and_completes_explicitly() {
         Reply::Refused(Refusal::Conflict { head: Lsn(1) })
     );
     assert_eq!(
-        test.send(recover(*A, 2, 1)),
+        test.records(recover(*A, 2, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"replacement"), (3, b"new")])
     );
 }
@@ -550,7 +575,7 @@ fn incomplete_sync_is_invisible_until_complete() {
         "an incomplete Sync keeps the voted view"
     );
     assert_eq!(
-        test.send(recover(*A, 2, 1)),
+        test.records(recover(*A, 2, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"divergent")])
     );
 
@@ -585,12 +610,12 @@ fn incomplete_sync_is_invisible_until_complete() {
         synced(Lsn(3))
     );
     assert_eq!(
-        test.send(recover(*A, 2, 1)),
+        test.records(recover(*A, 2, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"staged"), (3, b"more")])
     );
     let mut test = reopen(test, true);
     assert_eq!(
-        test.send(recover(*A, 2, 1)),
+        test.records(recover(*A, 2, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"staged"), (3, b"more")])
     );
 
@@ -604,7 +629,7 @@ fn incomplete_sync_is_invisible_until_complete() {
         "a new promise discards the staged Sync"
     );
     assert_eq!(
-        test.send(recover(*A, 4, 1)),
+        test.records(recover(*A, 4, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"staged"), (3, b"more")])
     );
     let Reply::Checked(view) = voted else {
@@ -645,7 +670,7 @@ fn background_checkpoint_follows_staged_records_into_the_completed_history() {
     let engine = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
     let mut test = Harness { engine, dir };
     assert_eq!(
-        test.send(recover(*A, 2, 1)),
+        test.records(recover(*A, 2, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"staged")])
     );
 }
@@ -657,26 +682,24 @@ fn staged_floor_skips_the_retained_history_on_completion() {
     test.send(append(*A, 1, 1, &[b"old"], 1));
     test.send(seal(*A, 2));
     let voted = test.send(check(*A));
-    let skip = |from: u64, records: Vec<Bytes>, runs, complete| Request::Sync {
+    let skip = |from: u64, entries: Vec<Entry>, complete| Request::Sync {
         stream: *A,
         epoch: Epoch(2),
         floor: Lsn(5),
         from: Lsn(from),
-        entries: records_entries(records),
-        runs,
+        entries,
         head: Lsn(4),
         complete,
         chain_head: LinkIndex(0),
         certified: None,
         leaves: Vec::new(),
     };
-    let run = EpochRun {
-        epoch: Epoch(1),
-        first: Lsn(5),
-        last: Lsn(5),
-    };
+    let kept = vec![
+        Entry::Link(seal_link(*A, 1, 4)),
+        Entry::Records(vec![Bytes::from_static(b"kept")]),
+    ];
     assert_eq!(
-        test.send(skip(5, vec![Bytes::from_static(b"kept")], vec![run], false)),
+        test.send(skip(5, kept, false)),
         synced(Lsn(1))
     );
     assert_eq!(test.send(check(*A)), voted);
@@ -685,7 +708,7 @@ fn staged_floor_skips_the_retained_history_on_completion() {
         synced(Lsn(5)),
         "a later chunk keeps the staged floor"
     );
-    assert_eq!(test.send(recover(*A, 2, 5)), page(5, 4, &[(5, b"kept")]));
+    assert_eq!(test.records(recover(*A, 2, 5)), page(5, 4, &[(5, b"kept")]));
 }
 
 #[test]
@@ -713,7 +736,7 @@ fn sync_charges_only_the_retained_and_staged_prefixes_it_keeps() {
         "quota excludes the replaced staged suffix"
     );
     assert_eq!(
-        test.send(recover(*A, 2, 1)),
+        test.records(recover(*A, 2, 1)),
         page(1, 1, &[(1, b"a"), (2, b"c"), (3, b"ff")])
     );
 }
@@ -729,7 +752,6 @@ fn complete_sync_can_skip_past_an_empty_keeper() {
         floor: Lsn(2),
         from: Lsn(2),
         entries: records_entries(vec![]),
-        runs: vec![],
         head: Lsn(1),
         complete: true,
         chain_head: LinkIndex(0),
@@ -745,7 +767,6 @@ fn complete_sync_can_skip_past_an_empty_keeper() {
         panic!("missing stream");
     };
     assert_eq!((view.floor, view.head, view.tail), (Lsn(2), Lsn(1), Lsn(1)));
-    assert!(view.runs.is_empty());
 }
 
 #[test]
@@ -820,7 +841,7 @@ fn commit_only_append_preserves_a_later_accepted_record() {
     );
     assert_eq!(test.send(read(*A, 1)), page(1, 1, &[(1, b"first")]));
     assert_eq!(
-        test.send(recover(*A, 1, 1)),
+        test.records(recover(*A, 1, 1)),
         page(1, 1, &[(1, b"first"), (2, b"later")])
     );
     assert_eq!(
@@ -840,7 +861,6 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
         floor: Lsn(2),
         from: Lsn(2),
         entries: records_entries(vec![]),
-        runs: vec![],
         head: Lsn(1),
         complete: false,
         chain_head: LinkIndex(0),
@@ -858,7 +878,7 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
         "floor catch-up preserves accepted tail"
     );
     assert_eq!(
-        test.send(recover(*A, 1, 2)),
+        test.records(recover(*A, 1, 2)),
         page(2, 2, &[(2, b"committed"), (3, b"accepted")])
     );
     let Harness { engine, dir } = test;
@@ -866,7 +886,7 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
     let engine = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
     let mut test = Harness { engine, dir };
     assert_eq!(
-        test.send(recover(*A, 1, 2)),
+        test.records(recover(*A, 1, 2)),
         page(2, 2, &[(2, b"committed"), (3, b"accepted")]),
         "floor catch-up survives WAL replay"
     );
@@ -934,11 +954,11 @@ fn read_stops_at_head_and_recover_requires_the_writer() {
     let rounds = test.engine.wal.rounds.len();
     assert_eq!(test.send(read(*A, 1)), page(1, 1, &[(1, b"committed")]));
     assert_eq!(
-        test.send(recover(*A, 1, 1)),
+        test.records(recover(*A, 1, 1)),
         page(1, 1, &[(1, b"committed"), (2, b"accepted")])
     );
     assert_eq!(
-        test.send(recover(*A, 0, 1)),
+        test.records(recover(*A, 0, 1)),
         Reply::Refused(Refusal::Fenced { promised: Epoch(1) })
     );
     test.send(trim(*A, 1, 1));
@@ -1249,286 +1269,6 @@ impl Transport for Local {
     }
 }
 
-#[tokio::test]
-async fn sweeper_uses_two_survivors_and_activates_the_trimmed_learner() {
-    let replacement = KeeperId(4);
-    let directories: Vec<_> = (0..3).map(|_| tempdir().unwrap()).collect();
-    let mut transport = Local(
-        [MEMBERS[0], MEMBERS[1], replacement]
-            .into_iter()
-            .zip(&directories)
-            .map(|(id, dir)| (id, Keeper::open(dir.path(), id, Limits::default(), test_history(id)).unwrap()))
-            .collect(),
-    );
-    let [first, second, _] = MEMBERS;
-    for id in [first, second] {
-        for request in [
-            create(*A),
-            seal(*A, 1),
-            sync(*A, 1, 1, &[], 0, true),
-            append(*A, 1, 1, &[b"trim", b"chosen"], 1),
-            trim(*A, 1, 1),
-        ] {
-            transport.call(id, request).await.unwrap();
-        }
-    }
-    transport
-        .call(first, append(*A, 1, 3, &[b"stale", b"tail"], 1))
-        .await
-        .unwrap();
-    transport.call(second, seal(*A, 2)).await.unwrap();
-    assert_eq!(
-        transport
-            .call(second, sync(*A, 2, 3, &[], 1, true))
-            .await
-            .unwrap(),
-        synced(Lsn(2))
-    );
-
-    assert_eq!(
-        transport
-            .call(
-                replacement,
-                Request::CreateCopy {
-                    stream: *A,
-                    ensemble: MEMBERS
-                }
-            )
-            .await
-            .unwrap(),
-        Reply::Created
-    );
-    let Reply::Checked(view) = transport.call(replacement, check(*A)).await.unwrap() else {
-        panic!("bad check")
-    };
-    assert!(!view.ensemble.contains(&replacement));
-    let plan = Sweep::new(*A, MEMBERS, [first, second], replacement, Epoch(3));
-    let missing = transport.0.remove(&second).unwrap();
-    let outcome = sweep_idle(&transport, [plan]).await.pop().unwrap().1;
-    assert!(matches!(outcome, Err(SweepError::Transport { keeper, .. }) if keeper == second));
-    let Reply::Checked(view) = transport.call(replacement, check(*A)).await.unwrap() else {
-        panic!("bad check")
-    };
-    assert!(
-        !view.ensemble.contains(&replacement),
-        "one survivor activated the learner"
-    );
-
-    transport.0.insert(second, missing);
-    sweep_idle(&transport, [plan])
-        .await
-        .pop()
-        .unwrap()
-        .1
-        .unwrap();
-    for id in [first, second, replacement] {
-        let Reply::Checked(view) = transport.call(id, check(*A)).await.unwrap() else {
-            panic!("missing swept stream")
-        };
-        assert_eq!(
-            (!view.ensemble.contains(&id), view.synced, view.tail, view.floor, view.head),
-            (false, Some(Epoch(3)), Lsn(2), Lsn(2), Lsn(2))
-        );
-        assert_eq!(
-            transport.call(id, read(*A, 2)).await.unwrap(),
-            page(2, 2, &[(2, b"chosen")])
-        );
-    }
-    sweep_idle(&transport, [plan])
-        .await
-        .pop()
-        .unwrap()
-        .1
-        .unwrap();
-    let restarted = Sweep::new(*A, MEMBERS, [first, second], replacement, Epoch(3));
-    let [(_, outcome)] = sweep_idle(&transport, [restarted])
-        .await
-        .try_into()
-        .unwrap();
-    assert!(
-        matches!(
-            outcome,
-            Err(SweepError::Reply {
-                reply: Reply::Refused(Refusal::Fenced { promised: Epoch(3) }),
-                ..
-            })
-        ),
-        "another sweep plan re-elected the same epoch"
-    );
-}
-
-#[tokio::test]
-async fn sweeper_restores_an_absent_survivor_from_one_durable_copy() {
-    let learner = KeeperId(4);
-    let [source, absent, lost] = MEMBERS;
-    let next = [source, absent, learner];
-    let directories: Vec<_> = (0..4).map(|_| tempdir().unwrap()).collect();
-    let mut transport = Local(
-        MEMBERS
-            .into_iter()
-            .chain([learner])
-            .zip(&directories)
-            .map(|(id, dir)| (id, Keeper::open(dir.path(), id, Limits::default(), test_history(id)).unwrap()))
-            .collect(),
-    );
-    for keeper in [source, lost] {
-        for request in [create(*A), seal(*A, 1), sync(*A, 1, 1, &[], 0, true)] {
-            transport.call(keeper, request).await.unwrap();
-        }
-        assert_eq!(
-            bare(
-                transport
-                    .call(keeper, append(*A, 1, 1, &[b"chosen"], 1))
-                    .await
-                    .unwrap()
-            ),
-            appended(Lsn(1))
-        );
-    }
-    drop(transport.0.remove(&lost).unwrap());
-    assert_eq!(
-        transport.call(absent, check(*A)).await.unwrap(),
-        Reply::Refused(Refusal::NotFound)
-    );
-    let plan = Sweep::new(*A, MEMBERS, [source, absent], learner, Epoch(2));
-    let keeper = transport.0.remove(&source).unwrap();
-    let unreachable = Sweep::new(*A, MEMBERS, [absent, source], learner, Epoch(2));
-    let [(_, outcome)] = sweep_idle(&transport, [unreachable])
-        .await
-        .try_into()
-        .unwrap();
-    assert!(
-        matches!(outcome, Err(SweepError::Transport { keeper, .. }) if keeper == source),
-        "an absent survivor must not mask an unreachable source: {outcome:?}"
-    );
-    transport.0.insert(source, keeper);
-    let [(_, outcome)] = sweep_idle(&transport, [plan]).await.try_into().unwrap();
-    assert!(
-        outcome.is_ok(),
-        "replacement must restore the absent survivor: {outcome:?}"
-    );
-    for keeper in next {
-        assert_eq!(
-            transport.call(keeper, read(*A, 1)).await.unwrap(),
-            page(1, 1, &[(1, b"chosen")])
-        );
-    }
-    let unknown = Sweep::new(*B, MEMBERS, [source, absent], learner, Epoch(2));
-    let [(_, outcome)] = sweep_idle(&transport, [unknown]).await.try_into().unwrap();
-    assert!(
-        matches!(
-            outcome,
-            Err(SweepError::Reply {
-                reply: Reply::Refused(Refusal::NotFound),
-                ..
-            })
-        ),
-        "replacement requires an existing survivor"
-    );
-    for keeper in next {
-        assert_eq!(
-            transport.call(keeper, check(*B)).await.unwrap(),
-            Reply::Refused(Refusal::NotFound)
-        );
-    }
-}
-
-#[tokio::test]
-async fn sweeper_transfers_multiple_pages_across_successive_replacements() {
-    use crate::stream::writer::Writer;
-    use journal_contract::Journal;
-
-    let [source, lagging, lost] = MEMBERS;
-    let learner = KeeperId(4);
-    let successor = KeeperId(5);
-    let directories: Vec<_> = (0..5).map(|_| tempdir().unwrap()).collect();
-    let mut transport = Local(
-        MEMBERS
-            .into_iter()
-            .chain([learner, successor])
-            .zip(&directories)
-            .map(|(id, dir)| (id, Keeper::open(dir.path(), id, Limits::default(), test_history(id)).unwrap()))
-            .collect(),
-    );
-    let records = vec![b"before".as_slice(); 8193];
-    let end = Lsn(records.len() as u64);
-    for keeper in MEMBERS {
-        for request in [create(*A), seal(*A, 1), sync(*A, 1, 1, &[], 0, true)] {
-            transport.call(keeper, request).await.unwrap();
-        }
-    }
-    for keeper in [source, lost] {
-        assert_eq!(
-            bare(
-                transport
-                    .call(keeper, append(*A, 1, 1, &records, end.0))
-                    .await
-                    .unwrap()
-            ),
-            appended(end)
-        );
-    }
-    transport.0.remove(&lost).unwrap();
-    let transport = Arc::new(transport);
-    let stale = Writer::new(
-        transport.clone(),
-        MEMBERS,
-        crate::stream::wire::test_anchor(),
-    )
-    .unwrap();
-    let first = Sweep::new(*A, MEMBERS, [source, lagging], learner, Epoch(2));
-    let [(_, outcome)] = sweep_idle(&*transport, [first]).await.try_into().unwrap();
-    assert!(
-        outcome.is_ok(),
-        "sweep rejected its incomplete Sync reply: {outcome:?}"
-    );
-    let middle = [source, lagging, learner];
-    let writer = Writer::new(
-        transport.clone(),
-        middle,
-        crate::stream::wire::test_anchor(),
-    )
-    .unwrap();
-    assert_eq!(writer.head(*A).await, Ok(end));
-    // A writer bound to the old ensemble follows the move on `Unavailable`: a voting
-    // member reports the new ensemble, so the stale roster still reads the fresh head.
-    assert_eq!(
-        stale.head(*A).await,
-        Ok(end),
-        "stale roster did not follow the replacement"
-    );
-
-    let epoch = Epoch(3);
-    let last = Lsn(end.0 + 1);
-    assert_eq!(writer.seal(*A, epoch).await, Ok(end));
-    assert_eq!(
-        writer
-            .append(*A, epoch, last, vec![Bytes::from_static(b"after")])
-            .await,
-        Ok(last)
-    );
-    let mut transport = Local(transport.0.clone());
-    transport.0.remove(&source).unwrap();
-    let transport = Arc::new(transport);
-    let second = Sweep::new(*A, middle, [lagging, learner], successor, Epoch(4));
-    let [(_, outcome)] = sweep_idle(&*transport, [second]).await.try_into().unwrap();
-    assert!(
-        outcome.is_ok(),
-        "second replacement lost the recovered prefix: {outcome:?}"
-    );
-    let observer = Writer::new(
-        transport.clone(),
-        [successor, lagging, learner],
-        crate::stream::wire::test_anchor(),
-    )
-    .unwrap();
-    assert_eq!(observer.head(*A).await, Ok(last));
-    assert_eq!(
-        transport.call(successor, read(*A, end.0)).await.unwrap(),
-        page(1, last.0, &[(end.0, b"before"), (last.0, b"after")])
-    );
-}
-
 #[test]
 fn checkpoint_boundary_controls_wal_replay() {
     let mut test = Harness::new(Limits::default());
@@ -1695,152 +1435,6 @@ fn corrupt_extent_cannot_supply_a_read() {
     ));
 }
 
-struct SplitReplacement<'a> {
-    transport: &'a Local,
-    first_installed: Notify,
-}
-impl Transport for SplitReplacement<'_> {
-    fn identity(&self) -> &Identity {
-        &CLIENT
-    }
-
-    fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, CallResult> {
-        Box::pin(async move {
-            let replacing = matches!(request, Request::Replace { .. });
-            if keeper == MEMBERS[1] && replacing {
-                self.first_installed.notified().await;
-                return Err(TransportError::Unreachable);
-            }
-            let result = self.transport.call(keeper, request).await;
-            if keeper == MEMBERS[0] && replacing {
-                assert_eq!(result, Ok(Reply::Replaced));
-                self.first_installed.notify_one();
-            }
-            result
-        })
-    }
-}
-
-#[tokio::test]
-async fn replacement_fences_stale_routes_and_resumes_a_split_install() {
-    let learner = KeeperId(4);
-    let next = [MEMBERS[0], MEMBERS[1], learner];
-    let directories: Vec<_> = (0..4).map(|_| tempdir().unwrap()).collect();
-    let transport = Local(
-        MEMBERS
-            .into_iter()
-            .chain([learner])
-            .zip(&directories)
-            .map(|(id, dir)| (id, Keeper::open(dir.path(), id, Limits::default(), test_history(id)).unwrap()))
-            .collect(),
-    );
-    for id in MEMBERS {
-        for request in [create(*A), seal(*A, 1), sync(*A, 1, 1, &[], 0, true)] {
-            transport.call(id, request).await.unwrap();
-        }
-    }
-    let plan = Sweep::new(*A, MEMBERS, [MEMBERS[0], MEMBERS[1]], learner, Epoch(2));
-    let split = SplitReplacement {
-        transport: &transport,
-        first_installed: Notify::new(),
-    };
-    let [(stream, outcome)] = sweep_idle(&split, [plan]).await.try_into().unwrap();
-    assert_eq!(stream, *A);
-    assert!(matches!(outcome, Err(SweepError::Transport {
-        keeper,
-        error: TransportError::Unreachable,
-    }) if keeper == MEMBERS[1]));
-    let Reply::Checked(second) = transport.call(MEMBERS[1], check(*A)).await.unwrap() else {
-        panic!("missing second survivor")
-    };
-    assert_eq!(
-        second.ensemble, MEMBERS,
-        "the second survivor already moved"
-    );
-    let Reply::Checked(view) = transport.call(learner, check(*A)).await.unwrap() else {
-        panic!("missing learner")
-    };
-    assert_eq!(view.synced, Some(Epoch(2)));
-    assert!(
-        !view.ensemble.contains(&learner),
-        "sync alone activated a replacement"
-    );
-    // A synced learner accepts appends now (section 7); the proposer decides
-    // what counts, so the learner's acceptance is tested in `chain`.
-    assert_eq!(
-        transport.call(MEMBERS[0], seal(*A, 2)).await.unwrap(),
-        Reply::Refused(Refusal::WrongEnsemble { ensemble: next }),
-        "stale route gained a promise after one survivor moved"
-    );
-
-    sweep_idle(&transport, [plan])
-        .await
-        .pop()
-        .unwrap()
-        .1
-        .unwrap();
-    for id in next {
-        let Reply::Checked(view) = transport.call(id, check(*A)).await.unwrap() else {
-            panic!("missing replacement member")
-        };
-        assert!(view.ensemble.contains(&id));
-        assert_eq!(view.ensemble, next);
-        assert_eq!(
-            transport.call(id, seal(*A, 4)).await.unwrap(),
-            Reply::Refused(Refusal::WrongEnsemble { ensemble: next }),
-            "stale route gained a promise"
-        );
-        assert!(matches!(
-            transport.call(id, seal_at(*A, 3, next)).await.unwrap(),
-            Reply::Sealed { .. }
-        ));
-    }
-    assert!(matches!(
-        transport.call(MEMBERS[2], seal(*A, 4)).await.unwrap(),
-        Reply::Sealed { .. }
-    ));
-}
-
-#[test]
-fn replacement_ensemble_survives_wal_recovery() {
-    let mut test = Harness::new(Limits::default());
-    test.writer(*A);
-    let new = [MEMBERS[0], MEMBERS[1], KeeperId(4)];
-    assert_eq!(
-        test.send(Request::Replace {
-            stream: *A,
-            epoch: Epoch(1),
-            from: MEMBERS,
-            to: new,
-        }),
-        Reply::Replaced
-    );
-    let Harness { engine, dir } = test;
-    drop(engine);
-    let mut reopened = Harness {
-        engine: Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap(),
-        dir,
-    };
-    let Reply::Checked(view) = reopened.send(check(*A)) else {
-        panic!("the replaced stream did not replay");
-    };
-    assert_eq!(view.ensemble, new, "replay must preserve the new ensemble");
-    assert_eq!(
-        view.promised,
-        Some((Epoch(1), CLIENT.clone(), 1)),
-        "replay must preserve the authenticated certificate identity"
-    );
-    assert_eq!(
-        reopened.send(seal(*A, 2)),
-        Reply::Refused(Refusal::WrongEnsemble { ensemble: new })
-    );
-    assert!(matches!(
-        reopened.send(seal_at(*A, 2, new)),
-        Reply::Sealed { .. }
-    ));
-}
-
-/// Feed envelopes through the WAL thread's admission and count the synced rounds.
 fn rounds_for_envelopes(batched: bool) -> usize {
     const STREAMS: u128 = 10;
     let limits = Limits {

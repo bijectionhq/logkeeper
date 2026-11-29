@@ -78,11 +78,4 @@ pub fn delete_is_terminal(deleted: bool, deleting: bool) {
     assert(next == (deleted || deleting));
 }
 
-pub fn replace_requires_a_synced_current_ensemble_with_one_new_member(
-    current: bool, synced: bool, member: bool, changed: usize,
-) {
-    let allowed = may_replace(current, synced, member, changed);
-    assert(allowed == (current && synced && member && changed == 1));
-}
-
 }

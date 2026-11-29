@@ -13,7 +13,6 @@ mod metrics;
 mod round;
 mod rules;
 mod state;
-mod sweep;
 mod timed;
 
 mod wal;
@@ -24,7 +23,6 @@ pub use round::History;
 pub use rules::Limits;
 #[cfg(feature = "stream")]
 pub(super) use rules::record_charge;
-pub use sweep::{Sweep, SweepError, sweep_idle};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},

@@ -50,25 +50,6 @@ def controls():
         yield name, [keeper[name]["mutate"][0]], WIRE, check, 0
 
     yield (
-        "reuse-sweep-proposal",
-        [edit("src/stream/keeper/sweep.rs", "proposal: uuid::Uuid::new_v4().as_u128(),", "proposal: 1,")],
-        "stream::keeper::tests::sweeper_uses_two_survivors_and_activates_the_trimmed_learner",
-        "another sweep plan re-elected the same epoch", 0,
-    )
-    yield (
-        "expect-staged-tail-in-sweep",
-        [edit(PROPOSER + "sweep.rs", "let visible_tail = if complete {",
-              "let visible_tail = if complete || !complete {")],
-        "stream::keeper::tests::sweeper_transfers_multiple_pages_across_successive_replacements",
-        "sweep rejected its incomplete Sync reply", 0,
-    )
-    yield (
-        "count-stale-roster-head",
-        [edit(PROPOSER + "head.rs", "                && view.ensemble == ensemble\n", "")],
-        "stream::keeper::tests::sweeper_transfers_multiple_pages_across_successive_replacements",
-        "stale roster supplied a fresh head", 0,
-    )
-    yield (
         "send-unassigned-retry",
         [edit(WRITER + "append.rs", "                let retained =\n",
               "                if keeper.0 != 0 {\n"
@@ -224,17 +205,8 @@ def controls():
          "delete permitted stream reuse after restart"),
         ("learner-votes", RULES, "state.synced == Some(*epoch) && !state.learner,",
          "state.synced == Some(*epoch),", "synced learner voted before replacement"),
-        ("replace-without-sync", RULES,
-         "    } else if !synced {\n        ReplaceDecision::NotSynced",
-         "    } else if false {\n        ReplaceDecision::NotSynced",
-         "unsynced keeper installed a replacement"),
-        ("replace-multiple-slots", RULES, "current && synced && member && changed == 1\n",
-         "current && synced && member && changed > 0\n",
-         "replacement changed multiple slots"),
     ]:
         edits = [edit(file, old, new)]
-        if name == "replace-without-sync":
-            edits.append(keeper[name]["mutate"][0])
         yield name, edits, WIRE, check, 0
 
     yield (
@@ -274,18 +246,6 @@ def controls():
               "    let opened = active.open_round();")],
         SIM + "guards::head_covers_acknowledged_appends_with_a_lagging_keeper",
         "writer head used a stale epoch", 0,
-    )
-    yield (
-        "replacement-stale-route",
-        [edit(RULES, "if *ensemble != state.ensemble {\n                    return wrong_ensemble(state);\n                }\n                let current",
-              "if *ensemble != state.ensemble && false {\n                    return wrong_ensemble(state);\n                }\n                let current")],
-        SEEDED, "replacement: split install admitted a stale seal", 9,
-    )
-    yield (
-        "skip-survivor-repair",
-        [edit(PROPOSER + "sweep.rs", "        self.copy(other, target, head)",
-              "        self.copied(other)")],
-        SEEDED, "replacement did not repair both survivors", 9,
     )
     yield (
         "retry-fills-gaps",

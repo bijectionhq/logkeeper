@@ -12,19 +12,6 @@ pub use journal_history::{
     Authority, Certificate, CertifiedLink, Digest, KeeperId, Leaf, Link, LinkIndex, Share,
 };
 
-/// One contiguous run of records written under one epoch, used to rank histories at seal.
-///
-/// Interim (P6 and P9 delete `Replace` and the sweep): the sweep copies
-/// records with their runs, and a writer sends runs only to a replacement's
-/// copy that holds no chain. A Sync without runs takes each record's epoch
-/// from the last `Seal` link before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EpochRun {
-    pub epoch: Epoch,
-    pub first: Lsn,
-    pub last: Lsn,
-}
-
 /// Most entries in one `Reply::Listed`.
 pub const LIST_MAX: u32 = 4096;
 
@@ -112,23 +99,15 @@ pub enum Request {
     },
     /// Promise `epoch` to this proposer. Refused as stale when this keeper's
     /// committed chain head is newer than `chain_head`.
-    ///
-    /// Interim: `ensemble` stays until P6 and P9 delete `Replace`, which moves
-    /// a stream without a link; a keeper refuses another ensemble with
-    /// `WrongEnsemble`.
     Seal {
         stream: StreamId,
         epoch: Epoch,
         proposal: u128,
         chain_head: LinkIndex,
         certified: Option<Certified>,
-        ensemble: [KeeperId; 3],
     },
     /// Install a range of entries from the chosen history, and leaves from the
     /// first missing one. `floor` and `head` describe the prefix installed by this chunk.
-    ///
-    /// Interim (P6 and P9): `runs`, when not empty, covers exactly the records,
-    /// for the sweep and for a replacement's copy without a chain.
     Sync {
         stream: StreamId,
         epoch: Epoch,
@@ -140,7 +119,6 @@ pub enum Request {
         chain_head: LinkIndex,
         complete: bool,
         certified: Option<Certified>,
-        runs: Vec<EpochRun>,
     },
     Append {
         stream: StreamId,
@@ -222,20 +200,6 @@ pub enum Request {
     /// Node-level envelope: independent single-stream requests from one client process,
     /// decided in arrival order in one keeper round with one sync. Never nested or empty.
     Envelope(Vec<Request>),
-    /// Interim (deleted with the sweep in P6 and P9): create a replacement copy
-    /// with an explicit ensemble.
-    CreateCopy {
-        stream: StreamId,
-        ensemble: [KeeperId; 3],
-    },
-    /// Interim (deleted with the sweep in P6 and P9): install a one-keeper
-    /// replacement at a synced epoch.
-    Replace {
-        stream: StreamId,
-        epoch: Epoch,
-        from: [KeeperId; 3],
-        to: [KeeperId; 3],
-    },
 }
 
 /// A keeper's durable view of one stream.
@@ -255,12 +219,6 @@ pub struct StreamView {
     pub ledger_complete: bool,
     /// Time since the promised proposer's last mutation.
     pub idle_ms: u64,
-    /// Interim (P6 and P9 delete the sweep, which reads them).
-    pub runs: Vec<EpochRun>,
-    /// Interim (P6 and P9 reconfigure through verified chains):
-    /// the ensemble governing the next entry, from the chain or an interim
-    /// `Replace`. A keeper outside it holds a learner or departed copy.
-    pub ensemble: [KeeperId; 3],
 }
 
 /// The replies to `Seal`, `Sync` and `Append` carry `shares`: this keeper's
@@ -333,8 +291,6 @@ pub enum Reply {
     Refused(Refusal),
     /// One reply per request of a `Request::Envelope`, in request order.
     Envelope(Vec<Reply>),
-    /// Interim (P6 and P9).
-    Replaced,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,10 +326,6 @@ pub enum Refusal {
     },
     /// This keeper no longer serves the stream, except chain reads.
     Departed,
-    /// Interim, with `Seal.ensemble` and `StreamView.ensemble`.
-    WrongEnsemble {
-        ensemble: [KeeperId; 3],
-    },
 }
 
 /// A transport failure. The request may or may not have taken effect.

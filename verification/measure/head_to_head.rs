@@ -37,7 +37,6 @@ use journal_contract::{Epoch, Journal, JournalError, Lsn, StreamId};
 use journal_history::History as _;
 use logkeeper::stream::{
     consensus::{CLUSTER_VERSION_CURRENT, ConsensusJournal, JournalConfig},
-    keeper::{Sweep, SweepError, sweep_idle},
     transport::{Credentials, TcpTransport},
     wire::KeeperId,
     writer::Writer,
@@ -1541,9 +1540,17 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             )?);
             let ids: [KeeperId; 4] = std::array::from_fn(|i| cluster.nodes[i].id());
             let ensemble = [ids[0], ids[1], ids[2]];
-            // The sweep puts the learner in the lost keeper's slot.
-            let moved = [ids[3], ids[1], ids[2]];
-            // A signed run checks the moved streams' cuts after the sweep.
+            // The repairer's writer seals each stream and reconfigures the
+            // lost keeper's slot onto the spare, which the journal chain
+            // enrolls in the lost keeper's zone.
+            let repairer = Writer::new(transport.clone(), ids, anchor(ensemble))?;
+            let journal = anchor(ensemble);
+            retry(|| repairer.create(journal.genesis().clone())).await?;
+            retry(|| repairer.seal(journal.stream(), CURRENT)).await?;
+            repairer
+                .enroll(member(ids[3]), "a".into())
+                .await?;
+            // A signed run checks the reconfigured streams' cuts afterwards.
             let seeder = if cluster.signed {
                 Some(Writer::new(transport.clone(), ids, anchor(ensemble))?)
             } else {
@@ -1553,30 +1560,24 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             let killed = cluster.kill(0).await?;
             let completion: Vec<(Duration, Duration)> = stream::iter(1..=streams)
                 .map(|id| {
-                    let transport = &*transport;
-                    let seeder = &seeder;
+                    let repairer = &repairer;
                     async move {
-                        let plan = Sweep::new(
-                            stream(id),
-                            ensemble,
-                            [ensemble[1], ensemble[2]],
-                            ids[3],
-                            NEXT,
-                        );
                         loop {
-                            match sweep_idle(transport, [plan]).await.pop().unwrap().1 {
-                                Err(SweepError::Transport { .. })
+                            let changed = async {
+                                repairer.seal(stream(id), NEXT).await?;
+                                repairer.reconfigure(stream(id), 0, ids[3]).await
+                            };
+                            match changed.await {
+                                Err(JournalError::Unavailable)
                                     if start.elapsed() < RETRY_LIMIT * 10 =>
                                 {
                                     tokio::time::sleep(Duration::from_millis(2)).await;
                                 }
                                 result => {
                                     result.map_err(|error| format!("stream {id}: {error}"))?;
+                                    // The learner's catch-up carried its leaves.
                                     let swept = start.elapsed();
-                                    if let Some(seeder) = seeder {
-                                        let _ = seeder.bind_ensemble(stream(id), moved);
-                                    }
-                                    return Ok::<_, BenchError>((swept, start.elapsed()));
+                                    return Ok::<_, BenchError>((swept, swept));
                                 }
                             }
                         }

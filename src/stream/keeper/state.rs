@@ -342,9 +342,11 @@ pub(super) fn list<'a>(
     let mut found: Vec<_> = streams
         .into_iter()
         .filter(|(id, stream)| {
-            **id > after && !stream.deleted && stream.view.ensemble.contains(&member)
+            **id > after
+                && !stream.deleted
+                && stream.ensemble().is_some_and(|ensemble| ensemble.contains(&member))
         })
-        .map(|(id, stream)| (*id, stream.view.ensemble))
+        .filter_map(|(id, stream)| Some((*id, stream.ensemble()?)))
         .collect();
     if found.len() > max {
         if max > 0 {
@@ -358,7 +360,7 @@ pub(super) fn list<'a>(
 
 pub(super) struct Stream {
     pub view: wire::StreamView,
-    /// `None` only for an interim `CreateCopy` copy, which has no genesis.
+    /// `None` only before the `Create` or `Join` that makes the copy applies.
     pub chain: Option<Chain>,
     pub deleted: bool,
     /// A `Discard` dropped the records and leaves; only the chain remains.
@@ -403,7 +405,6 @@ pub(super) fn decide(
         _ => true,
     };
     let view = rules::StreamView {
-        keeper,
         durable: state.map(|state| &state.view),
         deleted: state.is_some_and(|state| state.deleted),
         staged: state
@@ -591,8 +592,6 @@ impl Default for Stream {
                 certified: None,
                 ledger_complete: true,
                 idle_ms: 0,
-                runs: Vec::new(),
-                ensemble: [KeeperId(0); 3],
             },
             chain: None,
             deleted: false,
@@ -608,9 +607,16 @@ impl Default for Stream {
 }
 
 impl Stream {
+    /// The ensemble governing the next entry: the one the chain names after
+    /// its tail.
+    pub fn ensemble(&self) -> Option<[KeeperId; 3]> {
+        let chain = self.chain.as_ref()?;
+        Some(chain.ensemble(chain.tail()).map(|member| member.keeper))
+    }
+
     /// A copy whose ensemble excludes this keeper.
     pub fn learner(&self, keeper: KeeperId) -> bool {
-        !self.view.ensemble.contains(&keeper)
+        !self.ensemble().is_some_and(|ensemble| ensemble.contains(&keeper))
     }
 
     /// A survivor copy `logkeeper keeper forget` reclaimed: its records are
@@ -880,7 +886,6 @@ impl Stream {
                 from,
                 floor,
                 entries,
-                runs,
                 head,
                 chain_head,
                 ..
@@ -897,7 +902,7 @@ impl Stream {
                     return Ok(Some(Err(conflict)));
                 };
                 self.plan_sync(
-                    *epoch, *from, *floor, last, &items, runs, *head, *chain_head, reader,
+                    *epoch, *from, *floor, last, &items, *head, *chain_head, reader,
                 )
                     .map(Some)
             }
@@ -920,11 +925,7 @@ impl Stream {
         let conflict = Refusal::Conflict { head: view.head };
         let gap = Refusal::Gap { head: view.head };
         let Some(base) = &self.chain else {
-            // An interim copy without a chain takes records only.
-            if items.iter().any(|item| matches!(item, Item::Link(_))) {
-                return Ok(Err(Refusal::Unauthorized));
-            }
-            return self.plan_records(epoch, last, items, head, reader);
+            return Ok(Err(Refusal::Unauthorized));
         };
         let promise = view.promised.as_ref().expect("promised append");
         let mut scratch: Option<Chain> = None;
@@ -1018,52 +1019,6 @@ impl Stream {
         }))
     }
 
-    /// Records only, for an interim copy without a chain.
-    fn plan_records(
-        &self,
-        epoch: Epoch,
-        last: Lsn,
-        items: &[Item],
-        head: Lsn,
-        reader: &mut ExtentReader,
-    ) -> io::Result<Result<Plan, Refusal>> {
-        let view = &self.view;
-        let mut lens = Vec::new();
-        let mut extends = false;
-        for item in items {
-            let Item::Record { at, stored, evidence } = item else {
-                unreachable!("checked by the caller");
-            };
-            if *at <= view.tail {
-                let same = self.same_record(*at, epoch, evidence.is_some(), stored, reader)?;
-                if extends || !rules::append_retry(true, at.0, view.tail.0, same) {
-                    return Ok(Err(Refusal::Conflict { head: view.head }));
-                }
-                continue;
-            }
-            if at.0 != view.tail.0 + 1 + lens.len() as u64 {
-                return Ok(Err(Refusal::Gap { head: view.head }));
-            }
-            // An interim copy without a chain cannot verify an appended
-            // original; P6 and P9 delete such copies.
-            if evidence.is_some() {
-                return Ok(Err(Refusal::Unauthorized));
-            }
-            extends = true;
-            lens.push(stored.len());
-        }
-        let tail = view.tail.max(last);
-        Ok(Ok(Plan {
-            tail,
-            chain_tail: LinkIndex(0),
-            extends,
-            lens,
-            identical: true,
-            cut: head <= tail,
-            synced_links: true,
-        }))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn plan_sync(
         &self,
@@ -1072,7 +1027,6 @@ impl Stream {
         floor: Lsn,
         last: Lsn,
         items: &[Item],
-        runs: &[EpochRun],
         head: Lsn,
         chain_head: LinkIndex,
         reader: &mut ExtentReader,
@@ -1086,16 +1040,12 @@ impl Stream {
                 Item::Record { .. } => None,
             })
             .collect();
-        let image = match &self.chain {
-            Some(chain) => {
-                let staged = self.kept_links(from, floor);
-                match merge(chain, view.chain_head, staged, &links, epoch) {
-                    Some(image) => Some(image),
-                    None => return Ok(Err(conflict)),
-                }
-            }
-            None if links.is_empty() => None,
-            None => return Ok(Err(Refusal::Unauthorized)),
+        let Some(chain) = &self.chain else {
+            return Ok(Err(Refusal::Unauthorized));
+        };
+        let staged = self.kept_links(from, floor);
+        let Some(image) = merge(chain, view.chain_head, staged, &links, epoch) else {
+            return Ok(Err(conflict));
         };
         // An already synced copy accepts only a retry of its own history.
         let synced_links = view.synced != Some(epoch)
@@ -1116,15 +1066,13 @@ impl Stream {
             let Item::Record { at, stored, evidence } = item else {
                 continue;
             };
-            let Some(record_epoch) = record_epoch(*at, runs, image.as_ref()) else {
+            let Some(record_epoch) = image.epoch_of(*at, image.tail()) else {
                 return Ok(Err(conflict));
             };
             if record_epoch > epoch {
                 return Ok(Err(conflict));
             }
-            // Interim (P6 and P9 delete `CreateCopy`): a copy without a
-            // chain installs the synced history's timed records as chosen.
-            if let (Some(evidence), Some(image)) = (evidence, image.as_ref()) {
+            if let Some(evidence) = evidence {
                 let ensemble = image.ensemble_at(*at);
                 if !timed_entry_valid(self.stream_id(), *at, record_epoch, stored, evidence, &ensemble) {
                     return Ok(Err(Refusal::Unauthorized));
@@ -1138,15 +1086,10 @@ impl Stream {
             }
             lens.push(stored.len());
         }
-        if !runs.is_empty() && !rules::valid_runs(epoch, from, last, runs) {
-            return Ok(Err(conflict));
-        }
-        let cut = image
-            .as_ref()
-            .map_or(true, |image| cut(image, head, chain_head, last.max(view.tail)));
+        let cut = cut(&image, head, chain_head, last.max(view.tail));
         Ok(Ok(Plan {
             tail: last,
-            chain_tail: image.as_ref().map_or(LinkIndex(0), Chain::tail),
+            chain_tail: image.tail(),
             extends: true,
             lens,
             identical,
@@ -1208,11 +1151,6 @@ impl Stream {
         for record in self.records.drain(..count) {
             self.bytes -= rules::record_charge(record.len());
         }
-        let count = self.view.runs.partition_point(|run| run.last < floor);
-        self.view.runs.drain(..count);
-        if let Some(first) = self.view.runs.first_mut() {
-            first.first = first.first.max(floor);
-        }
         self.view.floor = floor;
     }
 
@@ -1221,24 +1159,11 @@ impl Stream {
         for record in self.records.drain(keep..) {
             self.bytes -= rules::record_charge(record.len());
         }
-        let keep = self.view.runs.partition_point(|run| run.first < from);
-        self.view.runs.truncate(keep);
-        if let Some(last) = self.view.runs.last_mut() {
-            last.last = last.last.min(Lsn(from.0 - 1));
-        }
         self.view.tail = Lsn(from.0 - 1);
     }
 
     fn push(&mut self, record: Record) {
         let lsn = Lsn(self.view.tail.0 + 1);
-        match self.view.runs.last_mut() {
-            Some(run) if run.epoch == record.epoch => run.last = lsn,
-            _ => self.view.runs.push(EpochRun {
-                epoch: record.epoch,
-                first: lsn,
-                last: lsn,
-            }),
-        }
         self.bytes += rules::record_charge(record.len());
         self.records.push_back(record);
         self.view.tail = lsn;
@@ -1280,28 +1205,6 @@ impl Stream {
         }
     }
 
-    /// The ensemble the chain names after its tail.
-    fn chain_ensemble(&self) -> Option<[KeeperId; 3]> {
-        let chain = self.chain.as_ref()?;
-        Some(chain.ensemble(chain.tail()).map(|member| member.keeper))
-    }
-
-    /// Follow a link that changed the chain's ensemble. Interim (P6 and P9
-    /// delete `Replace`): a link that names the same ensemble, such as a
-    /// writer's `Seal`, keeps the ensemble a replacement installed.
-    fn govern_change(&mut self, before: Option<[KeeperId; 3]>) {
-        if self.chain_ensemble() != before {
-            self.govern();
-        }
-    }
-
-    /// The ensemble governing the next entry, from the chain.
-    fn govern(&mut self) {
-        if let Some(chain) = &self.chain {
-            self.view.ensemble = chain.ensemble(chain.tail()).map(|member| member.keeper);
-        }
-    }
-
     /// Commit through `(head, chain_head)` and keep newer certificates. A
     /// committed `Delete` erases the records and keeps the chain as a tombstone.
     fn publish(&mut self, head: Lsn, chain_head: LinkIndex, certified: Option<Certified>) {
@@ -1333,7 +1236,6 @@ impl Stream {
         self.records.clear();
         self.staging = None;
         self.bytes = 0;
-        self.view.runs.clear();
         self.view.floor = Lsn(self.view.tail.0 + 1);
     }
 
@@ -1347,10 +1249,8 @@ impl Stream {
         if !matches!(
             request,
             Request::Create { .. }
-                | Request::CreateCopy { .. }
                 | Request::Join { .. }
                 | Request::Discard { .. }
-                | Request::Replace { .. }
         ) {
             self.touched = Instant::now();
         }
@@ -1371,7 +1271,6 @@ impl Stream {
             Request::Create { genesis } => {
                 let chain = Chain::new(genesis).ok_or_else(|| invalid("invalid stream genesis"))?;
                 self.chain = Some(chain);
-                self.govern();
                 Ok(Reply::Created)
             }
             Request::Join { authority, .. } => {
@@ -1388,7 +1287,6 @@ impl Stream {
                 if joined {
                     self.touched = Instant::now();
                 }
-                self.govern();
                 Ok(Reply::Joined)
             }
             Request::Discard { authority, .. } => {
@@ -1396,20 +1294,14 @@ impl Stream {
                 adopt(chain, self.view.chain_head, stream_links(authority));
                 self.view.chain_tail = chain.tail();
                 self.view.chain_head = chain.tail();
-                self.govern();
                 self.departed = true;
                 self.records.clear();
                 self.staging = None;
                 self.bytes = 0;
-                self.view.runs.clear();
                 self.view.promised = None;
                 self.view.synced = None;
                 self.view.floor = Lsn(self.view.tail.0 + 1);
                 Ok(Reply::Discarded)
-            }
-            Request::CreateCopy { ensemble, .. } => {
-                self.view.ensemble = ensemble;
-                Ok(Reply::Created)
             }
             Request::Seal {
                 epoch,
@@ -1434,7 +1326,6 @@ impl Stream {
                 from,
                 floor,
                 entries,
-                runs,
                 head,
                 chain_head,
                 complete,
@@ -1485,7 +1376,9 @@ impl Stream {
                     let Item::Record { at, stored, evidence } = item else {
                         continue;
                     };
-                    let epoch = record_epoch(at, &runs, image.as_ref())
+                    let epoch = image
+                        .as_ref()
+                        .and_then(|image| image.epoch_of(at, image.tail()))
                         .ok_or_else(|| invalid("a synced record without an epoch"))?;
                     if at < start {
                         continue;
@@ -1496,11 +1389,9 @@ impl Stream {
                     );
                 }
                 if complete {
-                    let before = self.chain_ensemble();
                     self.install(staging, head);
                     self.view.synced = Some(epoch);
                     self.publish(head, chain_head, certified);
-                    self.govern_change(before);
                 } else {
                     self.staging = Some(staging);
                     self.publish(self.view.head, self.view.chain_head, certified);
@@ -1517,7 +1408,6 @@ impl Stream {
                 ..
             } => {
                 let items = items(&entries, at).ok_or_else(|| invalid("invalid Append entries"))?;
-                let before = self.chain_ensemble();
                 for item in items {
                     match item {
                         Item::Record { at, stored, evidence } if at > self.view.tail => {
@@ -1537,7 +1427,6 @@ impl Stream {
                         _ => {}
                     }
                 }
-                self.govern_change(before);
                 self.publish(head, chain_head, certified);
                 Ok(Reply::Appended {
                     tail: self.view.tail,
@@ -1552,24 +1441,9 @@ impl Stream {
                     floor: self.view.floor,
                 })
             }
-            Request::Replace { to, .. } => {
-                (self.view.ensemble, _) = rules::install_ensemble(to);
-                Ok(Reply::Replaced)
-            }
             _ => Err(invalid("nonmutation in stream WAL")),
         }
     }
-}
-
-/// The writer epoch of a synced record: from the Sync's runs while the
-/// interim proposer sends them, otherwise from the last `Seal` link before it.
-fn record_epoch(at: Lsn, runs: &[EpochRun], image: Option<&Chain>) -> Option<Epoch> {
-    if runs.is_empty() {
-        return image.and_then(|image| image.epoch_of(at, image.tail()));
-    }
-    runs.iter()
-        .find(|run| rules::epoch_run_contains(run.first.0, run.last.0, at.0))
-        .map(|run| run.epoch)
 }
 
 /// A `Synced` reply before the round adds its shares.

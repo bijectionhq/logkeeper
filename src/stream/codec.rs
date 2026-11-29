@@ -53,8 +53,6 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Path { stream, .. }
         | Request::Consistency { stream, .. }
         | Request::Discard { stream, .. }
-        | Request::CreateCopy { stream, .. }
-        | Request::Replace { stream, .. }
         | Request::StageOriginal { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
         Request::Envelope(_) => StreamId(0),
@@ -239,26 +237,6 @@ fn decode_ensemble(ensemble: Vec<Bytes>) -> io::Result<[KeeperId; 3]> {
     ])
 }
 
-fn encode_runs(runs: &[EpochRun]) -> Vec<Run> {
-    runs.iter()
-        .map(|run| Run {
-            epoch: run.epoch.0,
-            first: run.first.0,
-            last: run.last.0,
-        })
-        .collect()
-}
-
-fn decode_runs(runs: Vec<Run>) -> Vec<EpochRun> {
-    runs.into_iter()
-        .map(|run| EpochRun {
-            epoch: Epoch(run.epoch),
-            first: Lsn(run.first),
-            last: Lsn(run.last),
-        })
-        .collect()
-}
-
 fn encode_view(view: &StreamView) -> View {
     View {
         promised: view
@@ -273,8 +251,6 @@ fn encode_view(view: &StreamView) -> View {
         tail: view.tail.0,
         head: view.head.0,
         floor: view.floor.0,
-        runs: encode_runs(&view.runs),
-        ensemble: encode_ensemble(&view.ensemble),
         chain_tail: view.chain_tail.0,
         chain_head: view.chain_head.0,
         certified: view.certified.as_ref().map(encode_certificate),
@@ -306,8 +282,6 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         certified: view.certified.map(decode_certificate).transpose()?,
         ledger_complete: view.ledger_complete,
         idle_ms: view.idle_ms,
-        runs: decode_runs(view.runs),
-        ensemble: decode_ensemble(view.ensemble)?,
     })
 }
 
@@ -543,16 +517,6 @@ fn decode_entries(entries: Vec<EntryFrame>) -> io::Result<Vec<Entry>> {
 struct Empty {}
 
 #[derive(Clone, Message)]
-struct Run {
-    #[prost(fixed64, tag = "1")]
-    epoch: u64,
-    #[prost(fixed64, tag = "2")]
-    first: u64,
-    #[prost(fixed64, tag = "3")]
-    last: u64,
-}
-
-#[derive(Clone, Message)]
 struct Record {
     #[prost(fixed64, tag = "1")]
     lsn: u64,
@@ -582,10 +546,6 @@ struct View {
     head: u64,
     #[prost(fixed64, tag = "5")]
     floor: u64,
-    #[prost(message, repeated, tag = "6")]
-    runs: Vec<Run>,
-    #[prost(bytes = "bytes", repeated, tag = "7")]
-    ensemble: Vec<Bytes>,
     #[prost(fixed64, tag = "9")]
     chain_tail: u64,
     #[prost(fixed64, tag = "10")]
@@ -705,7 +665,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -834,17 +794,11 @@ macro_rules! request_field {
     (encode link_index, $value:expr) => {
         $value.0
     };
-    (encode ensemble, $value:expr) => {
-        encode_ensemble($value)
-    };
     (encode id, $value:expr) => {
         encode_id(*$value)
     };
     (encode keeper, $value:expr) => {
         encode_id($value.0)
-    };
-    (encode runs, $value:expr) => {
-        encode_runs($value)
     };
     (encode entries, $value:expr) => {
         encode_entries($value)
@@ -879,12 +833,6 @@ macro_rules! request_field {
     (decode link_index, $value:expr) => {
         LinkIndex($value)
     };
-    (decode ensemble, $value:expr) => {
-        decode_ensemble($value)?
-    };
-    (decode runs, $value:expr) => {
-        decode_runs($value)
-    };
     (decode entries, $value:expr) => {
         decode_entries($value)?
     };
@@ -901,8 +849,6 @@ macro_rules! request_field {
 
 request_messages! {
     Seal [stream] = "3" {
-        #[prost(bytes = "bytes", repeated, tag = "1")]
-        ensemble: Vec<Bytes> => ensemble,
         #[prost(fixed64, tag = "2")]
         epoch: u64 => epoch,
         #[prost(bytes = "bytes", tag = "3")]
@@ -921,8 +867,6 @@ request_messages! {
         from: u64 => position,
         #[prost(message, repeated, tag = "4")]
         entries: Vec<EntryFrame> => entries,
-        #[prost(message, repeated, tag = "5")]
-        runs: Vec<Run> => runs,
         #[prost(fixed64, tag = "6")]
         head: u64 => position,
         #[prost(bool, tag = "7")]
@@ -974,14 +918,6 @@ request_messages! {
         #[prost(uint32, tag = "3")]
         wait_ms: u32 => copy,
     },
-    Replace [stream] = "11" {
-        #[prost(fixed64, tag = "1")]
-        epoch: u64 => epoch,
-        #[prost(bytes = "bytes", repeated, tag = "2")]
-        from: Vec<Bytes> => ensemble,
-        #[prost(bytes = "bytes", repeated, tag = "3")]
-        to: Vec<Bytes> => ensemble,
-    },
     StageOriginal [stream] = "13" {
         #[prost(bytes = "bytes", tag = "1")]
         original: Bytes => original,
@@ -1024,17 +960,13 @@ request_messages! {
         #[prost(message, optional, tag = "1")]
         authority: Option<AuthorityFrame> => authority,
     },
-    CreateCopy [stream] = "25" {
-        #[prost(bytes = "bytes", repeated, tag = "1")]
-        ensemble: Vec<Bytes> => ensemble,
-    },
 }
 
 #[derive(Clone, Message)]
 struct ReplyFrame {
     #[prost(
         oneof = "ReplyBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     body: Option<ReplyBody>,
     /// A `Reply::Envelope`. Exclusive with `body`.
@@ -1058,8 +990,6 @@ enum ReplyBody {
     Checked(View),
     #[prost(message, tag = "7")]
     Records(ReplyRecords),
-    #[prost(message, tag = "9")]
-    Replaced(Empty),
     #[prost(message, tag = "10")]
     Refused(RefusalFrame),
     #[prost(message, tag = "12")]
@@ -1214,7 +1144,7 @@ struct ReplyRecords {
 struct RefusalFrame {
     #[prost(
         oneof = "RefusalBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14"
     )]
     body: Option<RefusalBody>,
 }
@@ -1243,8 +1173,6 @@ enum RefusalBody {
     Deleted(Empty),
     #[prost(message, tag = "11")]
     Unauthorized(Empty),
-    #[prost(message, tag = "12")]
-    WrongEnsemble(RefusalWrongEnsemble),
     #[prost(message, tag = "13")]
     Stale(RefusalStale),
     #[prost(message, tag = "14")]
@@ -1255,12 +1183,6 @@ enum RefusalBody {
 struct RefusalTooLarge {
     #[prost(uint32, tag = "1")]
     max: u32,
-}
-
-#[derive(Clone, Message)]
-struct RefusalWrongEnsemble {
-    #[prost(bytes = "bytes", repeated, tag = "1")]
-    ensemble: Vec<Bytes>,
 }
 
 #[derive(Clone, Message)]
@@ -1343,7 +1265,6 @@ impl From<&Reply> for ReplyFrame {
                 evidence: Bytes::copy_from_slice(&sample.encode()),
                 payload: Bytes::new(),
             }),
-            Reply::Replaced => ReplyBody::Replaced(Empty {}),
             Reply::Discarded => ReplyBody::Discarded(Empty {}),
             Reply::Enrollment {
                 enrolled,
@@ -1464,7 +1385,6 @@ impl TryFrom<ReplyFrame> for Reply {
                 ReplyBody::OriginalSample(_) => {
                     return Err(invalid("unexpected timed sample payload"));
                 }
-                ReplyBody::Replaced(_) => Self::Replaced,
                 ReplyBody::Discarded(_) => Self::Discarded,
                 ReplyBody::Enrollment(body) => {
                     let key = |bytes: &[u8]| -> io::Result<[u8; 32]> {
@@ -1527,11 +1447,6 @@ impl From<&Refusal> for RefusalFrame {
                 links: encode_links(links),
             }),
             Refusal::Departed => RefusalBody::Departed(Empty {}),
-            Refusal::WrongEnsemble { ensemble } => {
-                RefusalBody::WrongEnsemble(RefusalWrongEnsemble {
-                    ensemble: encode_ensemble(ensemble),
-                })
-            }
         };
         Self { body: Some(body) }
     }
@@ -1573,9 +1488,6 @@ impl TryFrom<RefusalFrame> for Refusal {
                     links: decode_links(body.links)?,
                 },
                 RefusalBody::Departed(_) => Self::Departed,
-                RefusalBody::WrongEnsemble(body) => Self::WrongEnsemble {
-                    ensemble: decode_ensemble(body.ensemble)?,
-                },
             },
         )
     }
@@ -1705,18 +1617,11 @@ mod tests {
             certified: Some(certificate(stream)),
             ledger_complete: true,
             idle_ms: 1500,
-            runs: vec![EpochRun {
-                epoch: Epoch(2),
-                first: Lsn(1),
-                last: Lsn(2),
-            }],
-            ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
         }
     }
 
     fn requests(stream: StreamId) -> Vec<Request> {
         let epoch = Epoch(2);
-        let ensemble = [KeeperId(1), KeeperId(2), KeeperId(3)];
         let entries = vec![
             Entry::Records(vec![Bytes::new(), Bytes::from_static(b"record")]),
             Entry::Link(link(stream)),
@@ -1742,7 +1647,6 @@ mod tests {
                 proposal: 17,
                 chain_head: LinkIndex(2),
                 certified: certified.clone(),
-                ensemble,
             },
             Request::Seal {
                 stream,
@@ -1750,7 +1654,6 @@ mod tests {
                 proposal: 17,
                 chain_head: LinkIndex(0),
                 certified: None,
-                ensemble,
             },
             Request::Sync {
                 stream,
@@ -1763,7 +1666,6 @@ mod tests {
                 chain_head: LinkIndex(1),
                 complete: true,
                 certified: certified.clone(),
-                runs: view(stream).runs,
             },
             Request::Append {
                 stream,
@@ -1835,13 +1737,6 @@ mod tests {
                 authority: authority(stream),
             },
             Request::Enrollment,
-            Request::CreateCopy { stream, ensemble },
-            Request::Replace {
-                stream,
-                epoch,
-                from: ensemble,
-                to: [KeeperId(1), KeeperId(2), KeeperId(4)],
-            },
         ]
     }
 
@@ -1915,7 +1810,6 @@ mod tests {
                 },
                 admission: share(4),
             },
-            Reply::Replaced,
         ]
     }
 
@@ -1936,9 +1830,6 @@ mod tests {
                 links: vec![certified_link(stream)],
             },
             Refusal::Departed,
-            Refusal::WrongEnsemble {
-                ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
-            },
         ]
     }
 
@@ -2055,12 +1946,10 @@ mod tests {
 
     #[test]
     fn requires_a_proposal_id_on_seal_and_in_a_promise() {
-        let ensemble = [KeeperId(1), KeeperId(2), KeeperId(3)];
         for proposal in [Bytes::new(), Bytes::from_static(b"short")] {
             let frame = RequestFrame {
                 stream: encode_id(6),
                 body: Some(RequestBody::Seal(request::Seal {
-                    ensemble: encode_ensemble(&ensemble),
                     epoch: 2,
                     proposal: proposal.clone(),
                     chain_head: 0,
@@ -2075,7 +1964,6 @@ mod tests {
                     proposal,
                 }),
                 floor: 1,
-                ensemble: encode_ensemble(&ensemble),
                 ..View::default()
             };
             assert!(

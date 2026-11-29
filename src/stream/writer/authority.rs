@@ -5,13 +5,11 @@ use std::sync::Arc;
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Genesis, JournalError, Result, StreamId};
-use journal_history::{
-    Anchor, Chain, Ensemble, JournalChain, Link, LinkIndex, Roster, StreamGenesis, genesis,
-};
-use sha2::{Digest as _, Sha256};
+use journal_history::{Anchor, Chain, JournalChain, Link, LinkIndex, StreamGenesis, genesis};
 
-use super::{KeeperId, Reply, Request, Writer, decision::QUORUM};
+use super::{KeeperId, Reply, Request, Writer};
 use crate::stream::{
+    placement,
     proposer::refusal,
     wire::{CertifiedLink, Transport as _},
 };
@@ -63,24 +61,7 @@ impl Known {
         let mut certified: Vec<CertifiedLink> = Vec::new();
         loop {
             let next = LinkIndex(chain.checkpoint().index.0 + 1);
-            let mut candidates: Vec<CertifiedLink> = Vec::new();
-            for link in reports
-                .iter()
-                .flatten()
-                .filter(|link| link.link.index == next)
-            {
-                match candidates.iter_mut().find(|held| held.link == link.link) {
-                    Some(held) => {
-                        for share in &link.shares {
-                            if !held.shares.iter().any(|seen| seen.keeper == share.keeper) {
-                                held.shares.push(share.clone());
-                            }
-                        }
-                    }
-                    None => candidates.push(link.clone()),
-                }
-            }
-            let Some(link) = candidates
+            let Some(link) = candidates(reports, next)
                 .into_iter()
                 .filter_map(|link| certify(&chain, link))
                 .find(|link| chain.clone().extend(link).is_ok())
@@ -103,6 +84,29 @@ impl Known {
     }
 }
 
+/// The links at `index` that keepers served, each with the shares every
+/// keeper served for it.
+fn candidates(reports: &[Vec<CertifiedLink>], index: LinkIndex) -> Vec<CertifiedLink> {
+    let mut candidates: Vec<CertifiedLink> = Vec::new();
+    for link in reports
+        .iter()
+        .flatten()
+        .filter(|link| link.link.index == index)
+    {
+        match candidates.iter_mut().find(|held| held.link == link.link) {
+            Some(held) => {
+                for share in &link.shares {
+                    if !held.shares.iter().any(|seen| seen.keeper == share.keeper) {
+                        held.shares.push(share.clone());
+                    }
+                }
+            }
+            None => candidates.push(link.clone()),
+        }
+    }
+    candidates
+}
+
 /// `link` with only the shares that verify under the ensemble before it,
 /// one per member, or `None` when fewer than a certificate's worth remain.
 /// A keeper serving a bad share cannot spoil the others'.
@@ -118,14 +122,6 @@ fn certify(chain: &Chain, mut link: CertifiedLink) -> Option<CertifiedLink> {
     (link.shares.len() >= journal_history::CERTIFICATE_SIGNERS).then_some(link)
 }
 
-/// Where a stream lives.
-pub(super) enum Located {
-    Chain(Known),
-    /// Interim (P2 serves `Chain`; P6 and P9 delete `Replace`): an ensemble a
-    /// member reports in its view.
-    Ensemble([KeeperId; 3]),
-}
-
 impl Writer {
     /// A fresh genesis for a new stream: this writer's journal and identity,
     /// a random nonce, and one keeper per zone of the newest verified roster,
@@ -138,7 +134,7 @@ impl Writer {
             (journal.chain.roster_tip().clone(), link)
         };
         let nonce = uuid::Uuid::new_v4().as_u128();
-        let ensemble = place(&roster, nonce).ok_or(JournalError::Unavailable)?;
+        let ensemble = placement::place(roster.iter(), nonce).ok_or(JournalError::Unavailable)?;
         Ok(genesis(
             self.anchor.journal(),
             self.io.transport.identity(),
@@ -154,15 +150,16 @@ impl Writer {
         let (keepers, from) = {
             let journal = self.journal.lock();
             let tip = journal.chain.chain().checkpoint();
-            (
-                tip.ensemble.map(|member| member.keeper),
-                LinkIndex(tip.index.0 + 1),
-            )
+            // A keeper serves the links after `from`.
+            (tip.ensemble.map(|member| member.keeper), tip.index)
         };
         let stream = self.anchor.stream();
         let mut calls = FuturesUnordered::from_iter(
             keepers.map(|keeper| self.io.call(keeper, Request::Chain { stream, from })),
         );
+        // Each keeper serves its own share of a link it committed: merge the
+        // shares every journal member served before verifying.
+        let mut reports: Vec<Vec<CertifiedLink>> = Vec::new();
         while let Some(reply) = calls.next().await {
             let Ok(Reply::Chain { genesis, links }) = reply else {
                 continue;
@@ -170,18 +167,26 @@ impl Writer {
             if &genesis != self.anchor.genesis() {
                 continue;
             }
-            let mut journal = self.journal.lock();
-            journal.served = true;
-            for link in &links {
-                let next = journal.chain.chain().checkpoint().index.0 + 1;
-                if link.link.index.0 < next {
-                    continue;
-                }
-                if journal.chain.extend(link).is_err() {
-                    break;
-                }
-                journal.links.push(link.clone());
-            }
+            reports.push(links);
+        }
+        if reports.is_empty() {
+            return;
+        }
+        let mut journal = self.journal.lock();
+        journal.served = true;
+        loop {
+            let next = LinkIndex(journal.chain.chain().checkpoint().index.0 + 1);
+            let candidates = candidates(&reports, next);
+            let chain = journal.chain.chain().clone();
+            let Some(link) = candidates
+                .into_iter()
+                .filter_map(|link| certify(&chain, link))
+                .find(|link| journal.chain.clone().extend(link).is_ok())
+            else {
+                break;
+            };
+            journal.chain.extend(&link).expect("the link verified");
+            journal.links.push(link);
         }
     }
 
@@ -204,6 +209,14 @@ impl Writer {
         stream: StreamId,
         genesis: &Genesis,
     ) -> Result<Chain> {
+        // The journal stream's genesis is the anchor.
+        if stream == self.anchor.stream() {
+            return if genesis == self.anchor.genesis() {
+                Ok(JournalChain::new(&self.anchor).chain().clone())
+            } else {
+                Err(JournalError::Unavailable)
+            };
+        }
         let fields = StreamGenesis::parse(genesis).map_err(|_| JournalError::Unavailable)?;
         if genesis.stream_id() != stream || fields.journal != self.anchor.journal() {
             return Err(JournalError::Unavailable);
@@ -228,16 +241,10 @@ impl Writer {
     /// Find a stream this writer has not seen, or find where it moved: ask
     /// every roster keeper for its chain and keep the longest that verifies.
     /// A keeper cannot redirect the writer, because every link is verified.
-    pub(super) async fn locate(&self, stream: StreamId) -> Result<Located> {
+    pub(super) async fn locate(&self, stream: StreamId) -> Result<Known> {
         match self.chain_of(stream).await {
             Ok(known) if known.deleted => Err(JournalError::Deleted),
-            Ok(known) => Ok(Located::Chain(known)),
-            Err(error) => {
-                if let Some(ensemble) = self.reported_ensemble(stream).await {
-                    return Ok(Located::Ensemble(ensemble));
-                }
-                Err(error)
-            }
+            result => result,
         }
     }
 
@@ -255,6 +262,25 @@ impl Writer {
         mut reports: Vec<Vec<CertifiedLink>>,
     ) -> Result<Known> {
         self.refresh_journal().await;
+        // The journal stream's chain is the verified journal chain, whose
+        // links verify against the roster.
+        if stream == self.anchor.stream() {
+            let journal = self.journal.lock();
+            if !journal.served {
+                return Err(JournalError::NotFound);
+            }
+            let chain = journal.chain.chain().clone();
+            let state = chain.checkpoint();
+            return Ok(Known {
+                genesis: self.anchor.genesis().clone(),
+                head: state.index,
+                ensemble: keepers(&chain),
+                deleted: state.deleted,
+                links: journal.links.iter().map(|link| link.link.clone()).collect(),
+                certified: journal.links.clone(),
+                chain,
+            });
+        }
         let keepers = self.candidates();
         let mut calls = FuturesUnordered::from_iter(keepers.iter().map(|&keeper| {
             self.io.call(
@@ -293,39 +319,6 @@ impl Writer {
         }
     }
 
-    /// Interim (P2 serves `Chain`; P6 and P9 delete `Replace`): the ensemble
-    /// a member reports in its view. A member's ensemble contains itself.
-    pub(super) async fn reported_ensemble(&self, stream: StreamId) -> Option<[KeeperId; 3]> {
-        let keepers = self.candidates();
-        let mut calls = FuturesUnordered::from_iter(keepers.iter().map(|&keeper| async move {
-            let check = Request::Check {
-                stream,
-                epoch: journal_contract::Epoch(0),
-            };
-            (keeper, self.io.call(keeper, check).await)
-        }));
-        let mut reports: Vec<[KeeperId; 3]> = Vec::new();
-        while let Some((keeper, reply)) = calls.next().await {
-            let Ok(Reply::Checked(view)) = reply else {
-                continue;
-            };
-            let ensemble = view.ensemble;
-            let distinct = ensemble
-                .iter()
-                .enumerate()
-                .all(|(i, id)| id.0 != 0 && !ensemble[..i].contains(id));
-            if !ensemble.contains(&keeper) || !distinct {
-                continue;
-            }
-            reports.push(ensemble);
-            // Members of the current ensemble agree on it once a quorum holds it.
-            if reports.iter().filter(|seen| **seen == ensemble).count() >= QUORUM {
-                return Some(ensemble);
-            }
-        }
-        reports.into_iter().next()
-    }
-
     /// Every keeper that may hold a copy: the roster and the configured keepers.
     pub(super) fn candidates(&self) -> Vec<KeeperId> {
         let journal = self.journal.lock();
@@ -346,50 +339,23 @@ impl Writer {
     pub fn anchor(&self) -> &Anchor {
         &self.anchor
     }
-}
 
-/// One roster keeper per zone, by a rendezvous hash of the nonce: each zone
-/// contributes its highest-scoring keeper, and the three highest-scoring zone
-/// winners form the ensemble. With fewer than three zones, the next keepers
-/// by score fill it. Placement has no role in safety.
-pub(super) fn place(roster: &Roster, nonce: u128) -> Option<Ensemble> {
-    let score = |keeper: KeeperId| {
-        let digest = Sha256::new()
-            .chain_update(nonce.to_be_bytes())
-            .chain_update(keeper.0.to_be_bytes())
-            .finalize();
-        u64::from_be_bytes(
-            digest[..8]
-                .try_into()
-                .expect("a SHA-256 digest has 32 bytes"),
-        )
-    };
-    let mut ranked: Vec<_> = roster
-        .iter()
-        .map(|enrolled| (score(enrolled.member.keeper), enrolled))
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.member.keeper.cmp(&b.1.member.keeper))
-    });
-    let mut chosen: Vec<&journal_history::Enrolled> = Vec::with_capacity(3);
-    for (_, enrolled) in &ranked {
-        if chosen.len() < 3 && chosen.iter().all(|seen| seen.zone != enrolled.zone) {
-            chosen.push(enrolled);
-        }
+    /// The journal ensemble at the newest verified journal link.
+    #[cfg(test)]
+    pub(super) fn journal_ensemble(&self) -> [KeeperId; 3] {
+        self.journal
+            .lock()
+            .chain
+            .chain()
+            .checkpoint()
+            .ensemble
+            .map(|member| member.keeper)
     }
-    for (_, enrolled) in &ranked {
-        if chosen.len() < 3
-            && chosen
-                .iter()
-                .all(|seen| seen.member.keeper != enrolled.member.keeper)
-        {
-            chosen.push(enrolled);
-        }
+
+    /// The roster at the newest verified journal link.
+    pub(super) fn roster(&self) -> journal_history::Roster {
+        self.journal.lock().chain.roster_tip().clone()
     }
-    let ensemble: Ensemble =
-        [chosen.first()?, chosen.get(1)?, chosen.get(2)?].map(|enrolled| enrolled.member);
-    journal_history::valid_ensemble(&ensemble).then_some(ensemble)
 }
 
 /// The keeper IDs of a verified chain's newest ensemble.
