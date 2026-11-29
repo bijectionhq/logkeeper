@@ -1,24 +1,37 @@
 //! Portable proofs for authenticated consensus streams.
-//!
-//! The Merkle tree, its proof checks and the archive framing are shared with the
-//! writer-driven journal in `stream::authenticated`.
 
 mod archive;
 mod authority;
+mod tree;
 
 use journal_contract::{Epoch, Lsn, StreamId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::stream::authenticated::merkle::{self, MerkleLeaf};
-pub use crate::stream::authenticated::{Hash, ProofError};
 pub use authority::{
-    CatalogAuthority, CatalogHistory, CatalogRoot, QuorumSignature, SignedAuthority, VoterKeys,
+    CatalogAuthority, CatalogHistory, CatalogRoot, QuorumSignature, SignedAuthority,
+    SignedStreamAuthority, StreamAuthority, VoterKeys,
 };
+pub use tree::{PAGE, ReadError, StoredPage, Tree};
 
-/// The consensus Merkle tree over consensus leaves.
-pub type Tree = merkle::Tree<Leaf>;
+pub type Hash = [u8; 32];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ProofError {
+    #[error("invalid authenticated leaf")]
+    Leaf,
+    #[error("invalid authenticated stream position or size")]
+    Position,
+    #[error("invalid authenticated catalog history")]
+    CatalogHistory,
+    #[error("invalid authenticated quorum signature")]
+    Signature,
+    #[error("invalid authenticated tree head")]
+    Head,
+    #[error("invalid authenticated Merkle path")]
+    Path,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Timing {
@@ -69,24 +82,6 @@ impl Leaf {
     }
 }
 
-impl MerkleLeaf for Leaf {
-    fn stream(&self) -> StreamId {
-        self.stream
-    }
-
-    fn at(&self) -> Lsn {
-        self.at
-    }
-
-    fn valid(&self) -> bool {
-        Leaf::valid(self)
-    }
-
-    fn hash(&self) -> Hash {
-        Leaf::hash(self)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Head {
     pub catalog: Uuid,
@@ -123,9 +118,17 @@ pub struct SignedHead {
     pub signatures: Vec<QuorumSignature>,
 }
 
+/// The signing authority behind one stream's heads: the catalog history and
+/// the stream's own roster chain, empty for the catalog stream.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Certification {
+    pub history: CatalogHistory,
+    pub stream: Vec<SignedStreamAuthority>,
+}
+
 impl SignedHead {
-    pub fn verify(&self, root: CatalogRoot, history: &CatalogHistory) -> Result<(), ProofError> {
-        history.verify_head(root, self)
+    pub fn verify(&self, root: CatalogRoot, certification: &Certification) -> Result<(), ProofError> {
+        certification.history.verify_head(root, self, &certification.stream)
     }
 }
 
@@ -134,17 +137,17 @@ pub struct Inclusion {
     pub leaf: Leaf,
     pub path: Vec<Hash>,
     pub signed_head: SignedHead,
-    pub history: CatalogHistory,
+    pub certification: Certification,
 }
 
 impl Inclusion {
     pub fn verify(&self, root: CatalogRoot) -> Result<&Leaf, ProofError> {
-        self.signed_head.verify(root, &self.history)?;
+        self.signed_head.verify(root, &self.certification)?;
         let head = self.signed_head.head;
         if self.leaf.stream != head.stream || !self.leaf.valid() {
             return Err(ProofError::Leaf);
         }
-        merkle::verify_inclusion(
+        tree::verify_inclusion(
             self.leaf.at,
             self.leaf.hash(),
             head.size,
@@ -160,19 +163,21 @@ pub struct Consistency {
     pub earlier: SignedHead,
     pub later: SignedHead,
     pub path: Vec<Hash>,
-    pub history: CatalogHistory,
+    pub certification: Certification,
 }
 
 impl Consistency {
     pub fn verify(&self, root: CatalogRoot) -> Result<(), ProofError> {
-        self.earlier.verify(root, &self.history)?;
-        self.later.verify(root, &self.history)?;
+        self.certification
+            .history
+            .verify_earlier_head(root, &self.earlier, &self.certification.stream)?;
+        self.later.verify(root, &self.certification)?;
         let earlier = self.earlier.head;
         let later = self.later.head;
         if earlier.stream != later.stream || earlier.catalog != later.catalog {
             return Err(ProofError::Head);
         }
-        merkle::verify_consistency(
+        tree::verify_consistency(
             earlier.size,
             later.size,
             earlier.root,
@@ -187,12 +192,12 @@ impl Consistency {
 pub struct Archive {
     pub tree: Tree,
     pub signed_head: SignedHead,
-    pub history: CatalogHistory,
+    pub certification: Certification,
 }
 
 impl Archive {
     pub fn verify(&self, root: CatalogRoot) -> Result<(), ProofError> {
-        self.signed_head.verify(root, &self.history)?;
+        self.signed_head.verify(root, &self.certification)?;
         let head = self.signed_head.head;
         if self.tree.size() != head.size
             || self.tree.root() != head.root
@@ -206,13 +211,13 @@ impl Archive {
         Ok(())
     }
 
-    pub fn inclusion(&self, at: Lsn) -> Result<Inclusion, ProofError> {
-        let leaf = self.tree.leaf(at).ok_or(ProofError::Position)?;
+    pub fn inclusion(&self, at: Lsn) -> Result<Inclusion, ReadError> {
+        let leaf = self.tree.leaf(at)?.ok_or(ProofError::Position)?;
         Ok(Inclusion {
-            leaf: *leaf,
+            leaf,
             path: self.tree.inclusion(at, self.signed_head.head.size)?,
             signed_head: self.signed_head.clone(),
-            history: self.history.clone(),
+            certification: self.certification.clone(),
         })
     }
 }

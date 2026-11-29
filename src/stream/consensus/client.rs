@@ -27,7 +27,10 @@ use super::{
 };
 use crate::stream::consensus::{
     CATALOG_STREAM, CLUSTER_VERSION_AUTHENTICATED, Voters,
-    authenticated::{Archive, CatalogHistory, Consistency, Inclusion, SignedHead, Tree},
+    authenticated::{
+        Archive, CatalogHistory, CatalogRoot, Certification, Consistency, Inclusion,
+        SignedHead, SignedStreamAuthority, Tree,
+    },
     decode,
     keeper::authenticated::{AuthenticationRequest, HistoryPage, Included, authentication_value},
 };
@@ -54,6 +57,8 @@ pub struct Client {
     /// Retired keeper identities that may still appear in historical stream
     /// genesis or pre-repair configurations.
     retired: Arc<BTreeSet<uuid::Uuid>>,
+    /// The authenticated catalog root this client trusts, from outside the cluster.
+    catalog_root: Option<CatalogRoot>,
 }
 
 #[derive(Clone)]
@@ -84,7 +89,19 @@ impl Client {
             routes: Arc::default(),
             local: Arc::default(),
             retired: Arc::default(),
+            catalog_root: None,
         })
+    }
+
+    /// Verifies every authenticated head and proof against `root`. Without a
+    /// pinned root the client refuses authenticated history.
+    pub fn with_catalog_root(mut self, root: CatalogRoot) -> Self {
+        self.catalog_root = Some(root);
+        self
+    }
+
+    fn pinned_root(&self) -> Result<CatalogRoot> {
+        self.catalog_root.ok_or(JournalError::Unsupported)
     }
 
     /// Uses the replicated catalog on `voters` instead of the single catalog
@@ -259,6 +276,7 @@ impl Client {
     }
 
     pub async fn catalog_history(&self) -> Result<CatalogHistory> {
+        let root = self.pinned_root()?;
         if self.cluster_version().await? < CLUSTER_VERSION_AUTHENTICATED {
             return Err(JournalError::Unsupported);
         }
@@ -291,9 +309,7 @@ impl Client {
                     genesis: genesis.unwrap(),
                     transitions,
                 };
-                history
-                    .verify(history.genesis.root())
-                    .map_err(|_| JournalError::Corrupted)?;
+                history.verify(root).map_err(|_| JournalError::Corrupted)?;
                 return Ok(history);
             }
             if from == transitions.len() {
@@ -302,21 +318,46 @@ impl Client {
         }
     }
 
+    /// The verified catalog history and `stream`'s roster chain, which
+    /// together certify the stream's heads.
+    pub async fn certification(&self, stream: StreamId) -> Result<Certification> {
+        let history = self.catalog_history().await?;
+        let chain: Vec<SignedStreamAuthority> = if stream == CATALOG_STREAM {
+            Vec::new()
+        } else {
+            let reply = self
+                .ask_catalog(
+                    Request::Authentication {
+                        stream: CATALOG_STREAM,
+                        request: AuthenticationRequest::StreamAuthority { stream },
+                    },
+                    Instant::now() + self.deadline,
+                    ATTEMPT,
+                )
+                .await?;
+            authentication_value(reply)?
+        };
+        history
+            .verify_stream(stream, &chain)
+            .map_err(|_| JournalError::Corrupted)?;
+        Ok(Certification { history, stream: chain })
+    }
+
     pub async fn authenticated_head(
         &self,
         stream: StreamId,
         size: Option<u64>,
-    ) -> Result<(SignedHead, CatalogHistory)> {
+    ) -> Result<(SignedHead, Certification)> {
         let head: SignedHead = self
             .authentication(stream, AuthenticationRequest::Head { size })
             .await?;
         if head.head.stream != stream || size.is_some_and(|size| size != head.head.size) {
             return Err(JournalError::Corrupted);
         }
-        let history = self.catalog_history().await?;
-        head.verify(history.genesis.root(), &history)
+        let certification = self.certification(stream).await?;
+        head.verify(self.pinned_root()?, &certification)
             .map_err(|_| JournalError::Corrupted)?;
-        Ok((head, history))
+        Ok((head, certification))
     }
 
     pub async fn inclusion(
@@ -334,15 +375,14 @@ impl Client {
         {
             return Err(JournalError::Corrupted);
         }
-        let history = self.catalog_history().await?;
         let proof = Inclusion {
             leaf: included.leaf,
             path: included.path,
             signed_head: included.signed_head,
-            history,
+            certification: self.certification(stream).await?,
         };
         proof
-            .verify(proof.history.genesis.root())
+            .verify(self.pinned_root()?)
             .map_err(|_| JournalError::Corrupted)?;
         Ok(proof)
     }
@@ -363,15 +403,14 @@ impl Client {
                 },
             )
             .await?;
-        let history = self.catalog_history().await?;
         let proof = Consistency {
             earlier,
             later,
             path,
-            history,
+            certification: self.certification(stream).await?,
         };
         proof
-            .verify(proof.history.genesis.root())
+            .verify(self.pinned_root()?)
             .map_err(|_| JournalError::Corrupted)?;
         Ok(proof)
     }
@@ -381,7 +420,7 @@ impl Client {
         stream: StreamId,
         size: Option<u64>,
     ) -> Result<Archive> {
-        let (signed_head, history) = self.authenticated_head(stream, size).await?;
+        let (signed_head, certification) = self.authenticated_head(stream, size).await?;
         let through = signed_head.head.size;
         let mut tree = Tree::default();
         while tree.size() < through {
@@ -402,10 +441,10 @@ impl Client {
         let archive = Archive {
             tree,
             signed_head,
-            history,
+            certification,
         };
         archive
-            .verify(archive.history.genesis.root())
+            .verify(self.pinned_root()?)
             .map_err(|_| JournalError::Corrupted)?;
         Ok(archive)
     }

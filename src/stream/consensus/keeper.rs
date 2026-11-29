@@ -649,7 +649,9 @@ impl Config {
         };
         let authentication = self
             .authenticated_log
-            .map(|config| authenticated::Authentication::open(config, &self.data, &public_key))
+            .map(|config| {
+                authenticated::Authentication::open(config, self.catalog, &self.data, &public_key)
+            })
             .transpose()?
             .map(Arc::new);
         let engine = Arc::new(Engine {
@@ -1719,7 +1721,9 @@ impl Engine {
                         | Request::PreferLeader { .. }
                         | Request::ClusterVersion
                         | Request::Authentication {
-                            request: AuthenticationRequest::History { .. },
+                            request:
+                                AuthenticationRequest::History { .. }
+                                | AuthenticationRequest::StreamAuthority { .. },
                             ..
                         }
                         | Request::AuthenticationPeer(_)
@@ -1847,7 +1851,8 @@ impl Engine {
         match request {
             Request::AuthenticationPeer(request) => self.authentication_peer(request).await,
             Request::Authentication {
-                request: AuthenticationRequest::History { .. },
+                request:
+                    AuthenticationRequest::History { .. } | AuthenticationRequest::StreamAuthority { .. },
                 ..
             } if stream == super::CATALOG_STREAM => {
                 if self.catalog_stream.is_some() {

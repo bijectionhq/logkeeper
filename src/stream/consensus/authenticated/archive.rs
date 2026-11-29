@@ -1,12 +1,12 @@
 use std::io::{self, Read, Write};
 
-use super::{Archive, CatalogHistory, SignedHead};
-use crate::stream::{
-    authenticated::{ArchiveReader, ArchiveWriter},
-    consensus::{MAX_MESSAGE, invalid},
-};
+use bincode::Options;
+use serde::de::DeserializeOwned;
 
-const MAGIC: &[u8; 8] = b"LKAARCH1";
+use super::{Archive, CatalogHistory, Certification, Leaf, SignedHead, Tree};
+use crate::stream::consensus::{MAX_MESSAGE, invalid, options};
+
+const MAGIC: &[u8; 8] = b"LKAARCH2";
 const MAX_LEAF_BYTES: u64 = 128;
 
 impl Archive {
@@ -15,41 +15,85 @@ impl Archive {
         if self.tree.size() != self.signed_head.head.size {
             return Err(invalid("archive size differs from signed head"));
         }
-        let mut writer = ArchiveWriter::start(file, MAGIC)?;
-        writer.item(&(
-            &self.signed_head,
-            &self.history.genesis,
-            self.history.transitions.len() as u64,
-        ))?;
-        for transition in &self.history.transitions {
-            writer.item(transition)?;
+        file.write_all(MAGIC)?;
+        options()
+            .serialize_into(
+                &mut *file,
+                &(
+                    &self.signed_head,
+                    &self.certification.history.genesis,
+                    self.certification.history.transitions.len() as u64,
+                ),
+            )
+            .map_err(io::Error::other)?;
+        for transition in &self.certification.history.transitions {
+            options()
+                .serialize_into(&mut *file, transition)
+                .map_err(io::Error::other)?;
         }
-        writer.leaves(&self.tree)
+        options()
+            .serialize_into(&mut *file, &(self.certification.stream.len() as u64))
+            .map_err(io::Error::other)?;
+        for authority in &self.certification.stream {
+            options()
+                .serialize_into(&mut *file, authority)
+                .map_err(io::Error::other)?;
+        }
+        for leaf in self.tree.leaves() {
+            options()
+                .serialize_into(&mut *file, &leaf?)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
     }
 
     /// Reads the full archive. Verify it against a pinned catalog root before using its proofs.
     pub fn read_from(file: &mut impl Read) -> io::Result<Self> {
-        let mut reader = ArchiveReader::start(file, MAGIC, "invalid authenticated archive format")?;
-        let signed_head: SignedHead = reader.item(MAX_MESSAGE)?;
+        let mut magic = [0; MAGIC.len()];
+        file.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(invalid("invalid authenticated archive format"));
+        }
+
+        let signed_head: SignedHead = read_item(file, MAX_MESSAGE)?;
         if !signed_head.head.valid() {
             return Err(invalid("invalid authenticated archive head"));
         }
-        let genesis = reader.item(MAX_MESSAGE)?;
-        let transition_count: u64 = reader.item(8)?;
+        let genesis = read_item(file, MAX_MESSAGE)?;
+        let transition_count: u64 = read_item(file, 8)?;
         let mut transitions = Vec::new();
         for _ in 0..transition_count {
-            transitions.push(reader.item(MAX_MESSAGE)?);
+            transitions.push(read_item(file, MAX_MESSAGE)?);
         }
         let history = CatalogHistory {
             genesis,
             transitions,
         };
-        let tree = reader.tree(signed_head.head.size, MAX_LEAF_BYTES)?;
-        reader.finish()?;
+        let authority_count: u64 = read_item(file, 8)?;
+        let mut stream = Vec::new();
+        for _ in 0..authority_count {
+            stream.push(read_item(file, MAX_MESSAGE)?);
+        }
+
+        let mut tree = Tree::default();
+        for _ in 0..signed_head.head.size {
+            let leaf: Leaf = read_item(file, MAX_LEAF_BYTES)?;
+            tree.append(leaf).map_err(io::Error::other)?;
+        }
+        if file.read(&mut [0])? != 0 {
+            return Err(invalid("unexpected bytes after authenticated archive"));
+        }
         Ok(Self {
             tree,
             signed_head,
-            history,
+            certification: Certification { history, stream },
         })
     }
+}
+
+fn read_item<T: DeserializeOwned>(file: &mut impl Read, limit: u64) -> io::Result<T> {
+    options()
+        .with_limit(limit)
+        .deserialize_from(file)
+        .map_err(io::Error::other)
 }

@@ -91,10 +91,11 @@ A keeper without the feature answers `Unsupported`. Stream refusals (`NotFound`,
 `Consistency`, `Archive`, `Tree`, `ProofError` and the `AuthenticatedJournal`
 trait. Every `verify` takes `&KeeperKeys`. `Archive { tree, signed_head }` is
 written as magic `LKSARCH1`, the bincode `SignedHead`, then each leaf. The consensus
-archive keeps magic `LKAARCH1` and its exact bytes. Both use the shared framing
-(`authenticated/archive.rs`) and the shared generic Merkle tree
-(`authenticated/merkle.rs`, moved from `consensus/authenticated/tree.rs`);
-`consensus::authenticated::Tree` is now `merkle::Tree<consensus Leaf>`.
+archive keeps magic `LKAARCH1` and its exact bytes. The writer-driven journal
+has its own framing (`authenticated/archive.rs`) and generic Merkle tree
+(`authenticated/merkle.rs`, derived from `consensus/authenticated/tree.rs`). The
+consensus keeper keeps its own tree, which now stores snapshot-held leaf pages on
+demand, so the two trees are separate code with the same hashing rules.
 `Archive::recertify` swaps in a newer head over the same prefix.
 
 ## Ensemble changes and keeper replacement

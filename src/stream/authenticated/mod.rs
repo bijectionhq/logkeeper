@@ -6,8 +6,8 @@
 //! is the trust root: there is no catalog, single signer, lease or clock.
 //! Design: `verification/writer-driven-authenticated.md`.
 //!
-//! The Merkle tree and archive framing in [`merkle`] and `archive` are shared
-//! with the consensus keeper's `consensus::authenticated` proofs.
+//! The Merkle tree in [`merkle`] follows the same hashing rules as the consensus
+//! keeper's tree in `consensus::authenticated`, which is separate code.
 
 mod archive;
 mod keys;
