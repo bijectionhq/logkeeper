@@ -104,7 +104,7 @@ impl Network {
     }
 
     fn open(&self, keeper: KeeperId) -> Engine {
-        Engine::open(
+        Engine::open_test(
             &self.root.path().join(keeper.0.to_string()),
             keeper,
             self.limits,
@@ -140,7 +140,7 @@ impl Network {
         );
         let lost = state.nodes[slot(keeper)].take().expect("lost keeper was running");
         if let Some(trace) = &mut state.trace {
-            let absent = trace_image(None, &mut Vec::new());
+            let absent = trace_image(None, KeeperId(0), &mut Vec::new());
             for before in trace.images(&lost).values() {
                 trace.rows.push(format!("lose 0 {} 0 {before} {absent}", keeper.0));
             }
@@ -170,7 +170,7 @@ impl Network {
                 let after = trace.images(&engine);
                 for stream in before.keys().chain(after.keys()).collect::<std::collections::BTreeSet<_>>() {
                     let image = |images: &BTreeMap<StreamId, String>| {
-                        images.get(stream).cloned().unwrap_or_else(|| trace_image(None, &mut Vec::new()))
+                        images.get(stream).cloned().unwrap_or_else(|| trace_image(None, KeeperId(0), &mut Vec::new()))
                     };
                     let row = format!("reopen 0 {} 0 {} {}", keeper.0, image(&before), image(&after));
                     trace.rows.push(row);
@@ -292,7 +292,7 @@ impl Network {
             if let (Some(trace), Some((caller, before))) = (&mut state.trace, &before) {
                 let after = trace.images(engine);
                 let image = |images: &BTreeMap<StreamId, String>| {
-                    images.get(&stream).cloned().unwrap_or_else(|| trace_image(None, &mut Vec::new()))
+                    images.get(&stream).cloned().unwrap_or_else(|| trace_image(None, KeeperId(0), &mut Vec::new()))
                 };
                 let (before, after) = (image(before), image(&after));
                 let row = trace_row(packet, *caller, &before, &after, request, reply, &mut trace.identities);
@@ -374,7 +374,7 @@ impl Trace {
         engine
             .streams
             .iter()
-            .map(|(id, stream)| (*id, trace_image(Some(stream), &mut self.identities)))
+            .map(|(id, stream)| (*id, trace_image(Some(stream), engine.keeper, &mut self.identities)))
             .collect()
     }
 }
@@ -387,7 +387,7 @@ fn trace_runs(row: &mut String, runs: &[EpochRun]) {
     }
 }
 
-fn trace_view(row: &mut String, view: &StreamView, identities: &mut Vec<Identity>) {
+fn trace_view(row: &mut String, view: &StreamView, keeper: KeeperId, identities: &mut Vec<Identity>) {
     use std::fmt::Write;
     let (promised, owner) = view.promised.as_ref().map_or((0, 0), |(epoch, owner, _)| {
         let index = match identities.iter().position(|known| known == owner) {
@@ -406,7 +406,7 @@ fn trace_view(row: &mut String, view: &StreamView, identities: &mut Vec<Identity
         view.floor.0,
         view.tail.0,
         view.head.0,
-        u8::from(view.learner),
+        u8::from(!view.ensemble.contains(&keeper)),
         view.ensemble[0].0,
         view.ensemble[1].0,
         view.ensemble[2].0,
@@ -416,13 +416,17 @@ fn trace_view(row: &mut String, view: &StreamView, identities: &mut Vec<Identity
 }
 
 /// `exists deleted` then the view, then `0` or `1 floor from tail runs` for a staged Sync.
-fn trace_image(stream: Option<&super::super::state::Stream>, identities: &mut Vec<Identity>) -> String {
+fn trace_image(
+    stream: Option<&super::super::state::Stream>,
+    keeper: KeeperId,
+    identities: &mut Vec<Identity>,
+) -> String {
     use std::fmt::Write;
     let Some(stream) = stream else {
         return "0 0 0 0 0 1 0 0 1 0 0 0 0 0".into();
     };
     let mut row = format!("1 {}", u8::from(stream.deleted));
-    trace_view(&mut row, &stream.view, identities);
+    trace_view(&mut row, &stream.view, keeper, identities);
     match &stream.staging {
         None => row.push_str(" 0"),
         Some(staging) => {
@@ -470,10 +474,10 @@ fn trace_row(
         Request::CreateCopy { ensemble: e, .. } => ("create", ensemble(e)),
         Request::Seal { epoch, ensemble: e, .. } => ("seal", format!("{} {}", epoch.0, ensemble(e))),
         Request::Sync { epoch, floor, from, entries, runs, head, complete, .. } => {
-            let records = interim_records(entries).expect("the simulator syncs records only");
+            let records = super::super::state::record_count(entries);
             let mut fields = format!(
                 "{} {} {} {} {} {}",
-                epoch.0, floor.0, from.0, records.len(), head.0, u8::from(*complete)
+                epoch.0, floor.0, from.0, records, head.0, u8::from(*complete)
             );
             trace_runs(&mut fields, runs);
             ("sync", fields)
@@ -484,7 +488,7 @@ fn trace_row(
                 "{} {} {} {}",
                 epoch.0,
                 at.0,
-                interim_records(entries).expect("the simulator appends records only").len(),
+                super::super::state::record_count(entries),
                 head.0
             ),
         ),
@@ -530,14 +534,14 @@ fn trace_row(
             Reply::Created => row.push_str(" 1"),
             Reply::Sealed { view, .. } => {
                 row.push_str(" 2");
-                trace_view(&mut row, view, identities);
+                trace_view(&mut row, view, packet.keeper, identities);
             }
             Reply::Synced { tail, .. } => write!(row, " 3 {}", tail.0).unwrap(),
             Reply::Appended { tail, .. } => write!(row, " 4 {}", tail.0).unwrap(),
             Reply::Trimmed { floor } => write!(row, " 5 {}", floor.0).unwrap(),
             Reply::Checked(view) => {
                 row.push_str(" 6");
-                trace_view(&mut row, view, identities);
+                trace_view(&mut row, view, packet.keeper, identities);
             }
             Reply::Records { floor, records, head } => {
                 write!(row, " 7 {} {} {}", floor.0, head.0, records.len()).unwrap();
@@ -549,7 +553,6 @@ fn trace_row(
             Reply::Replaced => row.push_str(" 9"),
             Reply::Listed { .. } => unreachable!("listings are not traced"),
             Reply::OriginalSample(_)
-            | Reply::OriginalRecord { .. }
             | Reply::OriginalEvidence(_)
             | Reply::Authenticated(_)
             | Reply::Joined

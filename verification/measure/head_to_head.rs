@@ -796,6 +796,17 @@ impl Cluster {
                                    "round_bytes_per_stream": 4194304, "round_requests": 64},
                         "sync_mode": "full",
                     });
+                    let history = history_pkcs8(KeeperId(node.uuid.as_u128()))
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    opts.call(
+                        node.host,
+                        json!({"op": "write", "path": format!("{}/history/key.pk8", node.dir),
+                            "hex": history, "mode": 0o600}),
+                    )
+                    .await?;
+                    config["history"] = json!({"keys": [format!("{}/history/key.pk8", node.path)]});
                     if let Some(keys) = &keys {
                         let hex = signing[node.name]
                             .iter()
@@ -1739,20 +1750,36 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
     }
 }
 
-/// Interim: keepers check genesis keys only from P2, so the keys are derived
-/// from the keeper IDs.
+/// The benchmark keeper's history key: a fixed seed from its ID, so the
+/// writer can name it in geneses without asking the keeper.
+fn history_seed(keeper: KeeperId) -> [u8; 32] {
+    let mut seed = [0; 32];
+    seed[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    seed[16..].copy_from_slice(b"logkeeper/bench\0");
+    seed
+}
+
+/// [`history_seed`] as the PKCS#8 v1 file a keeper's `history.keys` names.
+#[allow(dead_code)]
+fn history_pkcs8(keeper: KeeperId) -> Vec<u8> {
+    const PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    [&PREFIX[..], &history_seed(keeper)].concat()
+}
+
+/// A benchmark member, under the keeper's history key.
 fn member(keeper: KeeperId) -> journal_history::Member {
-    let mut key = [0; 32];
-    key[..16].copy_from_slice(&keeper.0.to_be_bytes());
     journal_history::Member {
         keeper,
-        key,
+        key: journal_history::Signer::from_seed(&history_seed(keeper)).public_key(),
         attestation: None,
     }
 }
 
-/// The benchmark journal's anchor on `ensemble`. Interim: keepers serve no
-/// journal chain before P2, so writers leave geneses unchecked against it.
+/// The benchmark journal's anchor on `ensemble`. The keepers hold no journal
+/// stream, so writers leave geneses unchecked against it.
 fn anchor(ensemble: [KeeperId; 3]) -> journal_history::Anchor {
     let zones = ["a", "b", "c"];
     journal_history::Anchor::new(

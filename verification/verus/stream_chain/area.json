@@ -1,0 +1,243 @@
+{
+  "summary": "Verify the keeper's chain rules: link acceptance, the publication cut, signing only committed facts, admission and staleness.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 19,
+  "controls": {
+    "link-after-delete": {
+      "defect": "A link may follow a Delete.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    !deleted && chain_tail < u64::MAX && index == chain_tail + 1 && previous_matches && at == tail\n",
+          "replace": "    let _ = deleted;\n    chain_tail < u64::MAX && index == chain_tail + 1 && previous_matches && at == tail\n"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    !deleted && index as int == chain_tail as int + 1 && previous_matches && at == tail\n",
+          "replace": "    index as int == chain_tail as int + 1 && previous_matches && at == tail\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "no_link_follows_a_delete",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "link-off-the-record-tail": {
+      "defect": "A link may sit away from the record tail.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    !deleted && chain_tail < u64::MAX && index == chain_tail + 1 && previous_matches && at == tail\n",
+          "replace": "    let _ = (at, tail);\n    !deleted && chain_tail < u64::MAX && index == chain_tail + 1 && previous_matches\n"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    !deleted && index as int == chain_tail as int + 1 && previous_matches && at == tail\n",
+          "replace": "    !deleted && index as int == chain_tail as int + 1 && previous_matches\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_link_continues_the_chain_tail_at_the_record_tail",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "append-link-ignores-epoch": {
+      "defect": "An Append link may carry another epoch.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    epoch == promised && (!seal || (same_identity && same_proposal))\n}",
+          "replace": "    let _ = (epoch, promised);\n    !seal || (same_identity && same_proposal)\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    epoch == promised && (!seal || (same_identity && same_proposal))\n)))]",
+          "replace": "    !seal || (same_identity && same_proposal)\n)))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "an_append_link_carries_the_promise",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "cut-ignores-later-links": {
+      "defect": "A publication may leave a link below its head above the chain head.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    chain_head <= chain_tail && at_head_link <= head && (!has_next || next_at >= head)\n}",
+          "replace": "    let _ = (has_next, next_at);\n    chain_head <= chain_tail && at_head_link <= head\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    chain_head <= chain_tail && at_head_link <= head && (!has_next || next_at >= head)\n)))]",
+          "replace": "    chain_head <= chain_tail && at_head_link <= head\n)))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_publication_cut_holds_the_links_below_its_head",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "sign-the-accepted-tail": {
+      "defect": "A keeper signs its accepted tail.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "pub(crate) fn signed_size(head: u64, _tail: u64) -> u64 {\n    head\n}",
+          "replace": "pub(crate) fn signed_size(head: u64, _tail: u64) -> u64 {\n    let _ = head;\n    _tail\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "verus_spec(out => ensures out == head))]\npub(crate) fn signed_size",
+          "replace": "verus_spec(out => ensures out == _tail))]\npub(crate) fn signed_size"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_keeper_signs_the_committed_head_not_the_accepted_tail",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "sign-head-as-outsider": {
+      "defect": "A keeper outside the ensemble signs a head.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    changed && member && cut && ledger_through_head\n}",
+          "replace": "    let _ = member;\n    changed && cut && ledger_through_head\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    changed && member && cut && ledger_through_head\n)))]",
+          "replace": "    changed && cut && ledger_through_head\n)))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_head_is_signed_only_by_a_member_holding_its_leaves",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "sign-uncommitted-link": {
+      "defect": "A keeper signs a link above its chain head.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    signed < index && index <= chain_head && member_before\n}",
+          "replace": "    let _ = chain_head;\n    signed < index && member_before\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    signed < index && index <= chain_head && member_before\n)))]",
+          "replace": "    signed < index && member_before\n)))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_link_is_signed_once_after_it_commits",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "admit-short-tail": {
+      "defect": "A learner admits itself before holding the assigned tail.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    learner && ledger_complete && tail == assigned\n}",
+          "replace": "    let _ = (tail, assigned);\n    learner && ledger_complete\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    learner && ledger_complete && tail == assigned\n)))]",
+          "replace": "    learner && ledger_complete\n)))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_learner_admits_itself_only_with_the_whole_assigned_tail",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "seal-ignores-chain-head": {
+      "defect": "A seal behind the committed chain is accepted.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    requested < chain_head\n}",
+          "replace": "    let _ = (requested, chain_head);\n    false\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "ensures out == (requested < chain_head)))]",
+          "replace": "ensures out == false))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_seal_behind_the_committed_chain_is_stale",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    },
+    "replace-committed-link": {
+      "defect": "A Sync replaces a committed link.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "    index > chain_head || identical\n}",
+          "replace": "    let _ = (index, chain_head, identical);\n    true\n}"
+        },
+        {
+          "file": "src/stream/keeper/chain.rs",
+          "find": "ensures out == (index > chain_head || identical)))]",
+          "replace": "ensures out))]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_committed_link_is_never_replaced",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 18
+    }
+  }
+}

@@ -819,11 +819,11 @@ removed.
 | Request | Rule |
 | --- | --- |
 | `Create { genesis }` | This keeper is a genesis member, and the keys match its enrolled keys. Derives the ID and persists chain `[genesis]`. Idempotent. Refused for a tombstoned or departed copy. |
-| `Join { stream, authority }` | Verifies the authority. Persists a learner. Replies `Joined` or `Stale { links }`. |
+| `Join { stream, authority }` | Verifies the authority: the genesis digest against the stream ID and each link certificate along the chain from the genesis. A keeper holds no anchor, so the journal links and the genesis keys against the roster are the verifier's to check. Persists a learner. Replies `Joined` or `Stale { links }`. |
 | `Seal { stream, epoch, proposal, chain_head, certified? }` | As today, without `ensemble`. Refuses `Stale { links }` when this keeper's committed chain head is newer. Learners accept. |
-| `Sync { stream, epoch, floor, from, entries, leaves, head, chain_head, complete, certified? }` | As today, over entries. `leaves` fills the ledger from its first missing leaf and is checked against the newest certified head. A learner's complete reply includes its admission share. |
+| `Sync { stream, epoch, floor, from, entries, leaves, head, chain_head, complete, certified? }` | As today, over entries. Its links are the chosen history's from an index at or below the keeper's `chain_head + 1`; links before the first record may sit below `from`. The keeper keeps its committed links, checks that any it repeats are identical, and replaces its uncommitted ones; a Sync with no link drops them. A record takes the epoch of the last `Seal` link before it. `leaves` fills the ledger from its first missing leaf and installs once the root over them and the keeper's own records equals the stored certified head's; leaves are not written to the WAL. A learner's complete reply includes its admission share. |
 | `Append { stream, epoch, at, entries, head, chain_head, certified? }` | Requires the promise and `synced`. A synced learner accepts, and the proposer decides what counts. Applies section 4.5. The publication that commits a `Delete` is answered after the stream's files are durably retired. |
-| `Trim`, `Check`, `Recover`, `Read` | As today. `Recover` returns entries. |
+| `Trim`, `Check`, `Recover`, `Read` | As today. `Recover` returns entries: the records from `from` and the links after record `from - 1`; a page that stops before the tail leaves the links after its last record to the next page. |
 | `Chain { stream, from }`, `Leaves`, `Path`, `Consistency` | Proof reads. Client authorization. Served by any holder, including a lone survivor. |
 | `StageOriginal` | Unchanged. |
 | `List { cursor, member, max }` | Also lists learner and departed copies. |
@@ -865,9 +865,10 @@ removed.
 - **Ledger** (`DATA/history/<stream>.leaves`): the framing is unchanged, and it is always
   on. It holds committed leaves only, so no rollback is needed. Departed and deleted
   streams remove it.
-- **Chain cache** (`DATA/history/<stream>.chain`): certified links, derived from the WAL
-  and checkpoint. It is kept forever for tombstones and departed copies, at about
-  300 bytes per link.
+- **Chain**: the genesis and every link with the shares held for it live in the stream's
+  checkpoint row, beside its view, and in the WAL frames that carried them. A tombstone
+  or departed copy keeps its row, so the chain is kept forever at about 300 bytes per
+  link with no separate cache file.
 - **Round signing** needs no storage. A round's signature is computed after its sync and
   before its replies.
 

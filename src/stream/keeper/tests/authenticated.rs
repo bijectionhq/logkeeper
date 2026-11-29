@@ -32,24 +32,27 @@ fn installed() -> Installed {
 }
 
 fn open(dir: &std::path::Path, keeper: KeeperId) -> Engine {
-    let mut engine = Engine::open(dir, keeper, Limits::default(), Arc::new(Allow)).unwrap();
+    let mut engine = Engine::open_test(dir, keeper, Limits::default(), Arc::new(Allow)).unwrap();
     let authentication = Authentication {
         signer: Signer::new(keeper, JOURNAL, pair(keeper)),
         keys: Arc::new(installed()),
     };
-    engine.ledger = Some(ledger::Ledger::open(dir, authentication).unwrap());
+    engine.ledger = ledger::Ledger::open(dir)
+        .unwrap()
+        .with_legacy(authentication)
+        .unwrap();
     engine
 }
 
 fn send(engine: &mut Engine, request: Request) -> Reply {
     let (work, mut result) = work(&CLIENT, request);
     engine.process(VecDeque::from([work])).unwrap();
-    result.try_recv().unwrap().0.unwrap()
+    bare(result.try_recv().unwrap().0.unwrap())
 }
 
 fn ask(engine: &mut Engine, request: AuthRequest) -> Result<AuthReply, Refusal> {
     let request = Request::Authenticated {
-        stream: A,
+        stream: *A,
         request: encode(&request).unwrap(),
     };
     match send(engine, request) {
@@ -61,7 +64,7 @@ fn ask(engine: &mut Engine, request: AuthRequest) -> Result<AuthReply, Refusal> 
 
 fn leaf(at: u64) -> Leaf {
     Leaf {
-        stream: A,
+        stream: *A,
         at: Lsn(at),
         writer_epoch: Epoch(1),
         payload_sha256: Sha256::digest(RECORDS[at as usize - 1]).into(),
@@ -70,7 +73,7 @@ fn leaf(at: u64) -> Leaf {
 }
 
 fn expected(size: u64) -> Tree {
-    expected_of(A, size)
+    expected_of(*A, size)
 }
 
 fn expected_of(stream: StreamId, size: u64) -> Tree {
@@ -80,25 +83,25 @@ fn expected_of(stream: StreamId, size: u64) -> Tree {
     tree
 }
 
-/// A voting member of `MEMBERS` that committed all four records and trimmed two.
+/// *A voting member of `MEMBERS` that committed all four records and trimmed two.
 fn member(dir: &std::path::Path, keeper: KeeperId) -> Engine {
     let mut engine = open(dir, keeper);
-    assert_eq!(send(&mut engine, create(A)), Reply::Created);
-    assert!(matches!(send(&mut engine, seal(A, 1)), Reply::Sealed { .. }));
+    assert_eq!(send(&mut engine, create(*A)), Reply::Created);
+    assert!(matches!(send(&mut engine, seal(*A, 1)), Reply::Sealed { .. }));
     assert!(matches!(
-        send(&mut engine, sync(A, 1, 1, &[], 0, true)),
+        send(&mut engine, sync(*A, 1, 1, &[], 0, true)),
         Reply::Synced { .. }
     ));
     assert_eq!(
-        send(&mut engine, append(A, 1, 1, &RECORDS, 0)),
-        Reply::appended(Lsn(4))
+        send(&mut engine, append(*A, 1, 1, &RECORDS, 0)),
+        appended(Lsn(4))
     );
     assert_eq!(
-        send(&mut engine, append(A, 1, 5, &[], 4)),
-        Reply::appended(Lsn(4))
+        send(&mut engine, append(*A, 1, 5, &[], 4)),
+        appended(Lsn(4))
     );
     assert_eq!(
-        send(&mut engine, trim(A, 1, 2)),
+        send(&mut engine, trim(*A, 1, 2)),
         Reply::Trimmed { floor: Lsn(3) }
     );
     engine
@@ -134,7 +137,7 @@ fn two_members_certify_the_committed_prefix_after_trim_and_restart() {
         };
         assert!(alone.verify(&installed()).is_err());
     }
-    // A keeper never signs beyond its head.
+    // *A keeper never signs beyond its head.
     assert_eq!(
         ask(&mut first, AuthRequest::Sign { size: 5 }),
         Err(Refusal::AboveHead { head: Lsn(4) })
@@ -181,7 +184,7 @@ fn two_members_certify_the_committed_prefix_after_trim_and_restart() {
 
 /// Keeper 3 is replaced by keeper 4, which receives only the retained records
 /// 3 and 4. It cannot sign until seeded with leaves 1 and 2 and a head the two
-/// survivors signed. A tampered seed is refused.
+/// survivors signed. *A tampered seed is refused.
 #[test]
 fn a_replacement_keeper_signs_after_a_verified_seed() {
     let dirs = [tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap()];
@@ -193,10 +196,19 @@ fn a_replacement_keeper_signs_after_a_verified_seed() {
     // The repairer installs the retained suffix on the learner at epoch 2,
     // then moves it into the new ensemble.
     let mut learner = open(dirs[2].path(), replacement);
-    assert_eq!(send(&mut learner, create(A)), Reply::Created);
-    assert!(matches!(send(&mut learner, seal(A, 2)), Reply::Sealed { .. }));
+    assert_eq!(
+        send(
+            &mut learner,
+            Request::CreateCopy {
+                stream: *A,
+                ensemble: MEMBERS
+            }
+        ),
+        Reply::Created
+    );
+    assert!(matches!(send(&mut learner, seal(*A, 2)), Reply::Sealed { .. }));
     let installed_suffix = Request::Sync {
-        stream: A,
+        stream: *A,
         epoch: Epoch(2),
         floor: Lsn(3),
         from: Lsn(3),
@@ -223,7 +235,7 @@ fn a_replacement_keeper_signs_after_a_verified_seed() {
         send(
             &mut learner,
             Request::Replace {
-                stream: A,
+                stream: *A,
                 epoch: Epoch(2),
                 from: MEMBERS,
                 to: moved,
@@ -256,7 +268,7 @@ fn a_replacement_keeper_signs_after_a_verified_seed() {
         panic!("no leaves");
     };
 
-    // A forged leaf, or a head with only one signature, is refused.
+    // *A forged leaf, or a head with only one signature, is refused.
     let mut forged = leaves.clone();
     forged[1].payload_sha256 = [9; 32];
     assert_eq!(
@@ -397,6 +409,7 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
                 dir.path(),
                 id,
                 Limits::default(),
+                test_history(id),
                 Arc::new(Allow),
                 None,
                 authentication,
@@ -494,7 +507,7 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
     assert_eq!(signers, [second, spare]);
 }
 
-/// A spare that lacks more than one leaf page is seeded while a certify started
+/// *A spare that lacks more than one leaf page is seeded while a certify started
 /// the same seed in the background. The two seeds take turns, so their pages
 /// never interleave in the spare's single staging file.
 #[tokio::test]
@@ -527,6 +540,7 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
                 dir.path(),
                 id,
                 Limits::default(),
+                test_history(id),
                 Arc::new(Allow),
                 None,
                 authentication,

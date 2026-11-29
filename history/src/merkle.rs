@@ -398,6 +398,47 @@ impl<'a, L: MerkleLeaf> Reader<'a, L> {
     }
 }
 
+/// The right edge of an append-only tree: the root of every maximal aligned
+/// subtree, enough to extend the tree and compute its root without its leaves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frontier {
+    size: u64,
+    // (height, root) of each maximal aligned subtree, in decreasing height.
+    peaks: Vec<(u32, Digest)>,
+}
+
+impl Frontier {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Appends one leaf hash.
+    pub fn push(&mut self, leaf: Digest) {
+        let mut node = (0, leaf);
+        while let Some(&(height, left)) = self.peaks.last() {
+            if height != node.0 {
+                break;
+            }
+            self.peaks.pop();
+            node = (height + 1, parent(left, node.1));
+        }
+        self.peaks.push(node);
+        self.size += 1;
+    }
+
+    /// The root of the tree so far, by the same split rule as [`root`].
+    pub fn root(&self) -> Digest {
+        let mut peaks = self.peaks.iter().rev();
+        let Some(&(_, mut root)) = peaks.next() else {
+            return empty_root();
+        };
+        for &(_, left) in peaks {
+            root = parent(left, root);
+        }
+        root
+    }
+}
+
 /// The root of the empty tree.
 pub fn empty_root() -> Digest {
     Sha256::digest([]).into()

@@ -422,6 +422,18 @@ the module named in each Verus area's README.
 | `verification/verus/stream_keeper/laws.rs` | `read_cannot_cross_the_floor` | See `may_read` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `delete_is_terminal` | See `tombstone` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `replace_requires_a_synced_current_ensemble_with_one_new_member` | See `may_replace` | Verus checks the executable law. |
+| `verification/verus/stream_keeper/laws.rs` | `create_admits_only_a_named_member_under_a_held_key` | See `may_create` | Verus checks the executable law. |
+| `verification/verus/stream_keeper/laws.rs` | `discard_needs_a_tip_without_this_keeper_covering_its_chain` | See `may_discard` | Verus checks the executable law. |
+| `verification/verus/stream_chain/laws.rs` | `a_link_continues_the_chain_tail_at_the_record_tail` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `no_link_follows_a_delete` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `an_append_link_carries_the_promise` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_publication_cut_holds_the_links_below_its_head` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_keeper_signs_the_committed_head_not_the_accepted_tail` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_head_is_signed_only_by_a_member_holding_its_leaves` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_link_is_signed_once_after_it_commits` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_learner_admits_itself_only_with_the_whole_assigned_tail` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_seal_behind_the_committed_chain_is_stale` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_committed_link_is_never_replaced` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
 | `verification/verus/stream_writer/laws.rs` | `one_keeper_cannot_head` | See `acknowledged` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `an_ack_in_another_epoch_cannot_head` | See `covers` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `an_ack_for_a_shorter_prefix_cannot_head` | See `covers` | Verus checks the executable law. |

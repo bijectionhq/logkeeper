@@ -100,6 +100,12 @@ impl Replacement {
         }
     }
 
+    /// Whether the keeper in `slot` reports a view whose ensemble names it,
+    /// not a learner copy.
+    fn member(&self, slot: Slot, view: &StreamView) -> bool {
+        view.ensemble.contains(&self.keeper(slot))
+    }
+
     fn keeper(&self, slot: Slot) -> KeeperId {
         match slot {
             Slot::First => self.plan.survivors[0],
@@ -174,9 +180,15 @@ impl Replacement {
         })
     }
 
+    /// Compare a reply with `expected`, ignoring the round's shares.
     fn expect(&self, slot: Slot, response: Response, expected: Reply) -> Result<()> {
         let reply = self.reply(slot, response)?;
-        if reply != expected {
+        let bare = match &reply {
+            Reply::Synced { tail, .. } => synced(*tail),
+            Reply::Appended { tail, .. } => appended(*tail),
+            other => other.clone(),
+        };
+        if bare != expected {
             return Err(SweepError::Reply {
                 keeper: self.keeper(slot),
                 reply,
@@ -219,8 +231,12 @@ impl Replacement {
         right: Result<StreamView>,
     ) -> Result<Effects<Result<()>>> {
         let (slot, other) = match (left, right) {
-            (Ok(left), Err(error)) if !left.learner && error.not_found() => (Slot::Second, left),
-            (Err(error), Ok(right)) if !right.learner && error.not_found() => (Slot::First, right),
+            (Ok(left), Err(error)) if self.member(Slot::First, &left) && error.not_found() => {
+                (Slot::Second, left)
+            }
+            (Err(error), Ok(right)) if self.member(Slot::Second, &right) && error.not_found() => {
+                (Slot::First, right)
+            }
             (Err(left), Err(right)) if left.not_found() => return Err(right),
             (left, right) => return self.select(left?, right?),
         };
@@ -230,7 +246,7 @@ impl Replacement {
     }
 
     fn select(&mut self, left: StreamView, right: StreamView) -> Result<Effects<Result<()>>> {
-        if left.learner || right.learner {
+        if !self.member(Slot::First, &left) || !self.member(Slot::Second, &right) {
             return Err(SweepError::History);
         }
         let head = left.head.max(right.head);
@@ -304,12 +320,22 @@ impl Replacement {
     ) -> Result<Effects<Result<()>>> {
         let selected = self.selected()?;
         let reply = self.reply(source, response)?;
-        let Reply::Records { records, .. } = reply else {
+        let Reply::Entries { entries, .. } = reply else {
             return Err(SweepError::Reply {
                 keeper: self.keeper(source),
                 reply,
             });
         };
+        // Interim (P6 reconfigures through links): the sweep copies plain records.
+        let mut records = Vec::new();
+        for entry in entries {
+            let Entry::Records(run) = entry else {
+                return Err(SweepError::History);
+            };
+            for payload in run {
+                records.push((Lsn(copy.from.0 + records.len() as u64), payload));
+            }
+        }
         let mut used = 128usize;
         let mut last = Lsn(copy.from.0 - 1);
         let mut chunk = Vec::new();
@@ -476,7 +502,7 @@ impl Replacement {
                 last,
                 visible_tail,
             } if slot == copy.target => {
-                self.expect(slot, response, Reply::synced(visible_tail))?;
+                self.expect(slot, response, synced(visible_tail))?;
                 if last == self.selected()?.history.tail {
                     self.copied(slot)
                 } else {
@@ -488,7 +514,7 @@ impl Replacement {
                 self.expect(
                     slot,
                     response,
-                    Reply::synced(self.selected()?.history.tail),
+                    synced(self.selected()?.history.tail),
                 )?;
                 self.publish_survivors()
             }
@@ -496,7 +522,7 @@ impl Replacement {
                 self.expect(
                     slot,
                     response,
-                    Reply::appended(self.selected()?.history.tail),
+                    appended(self.selected()?.history.tail),
                 )?;
                 if first.is_some_and(|other| other != slot) {
                     self.phase = Phase::CreateLearner;
@@ -513,7 +539,7 @@ impl Replacement {
             }
             Phase::SealLearner if slot == Slot::Third => {
                 let learner = self.sealed(slot, response)?;
-                if !learner.learner && learner.ensemble != self.next {
+                if self.member(slot, &learner) && learner.ensemble != self.next {
                     return Err(SweepError::History);
                 }
                 self.copy(slot, learner, self.selected()?.history.tail)
@@ -581,5 +607,22 @@ impl SweepError {
                 ..
             }
         )
+    }
+}
+
+fn synced(tail: Lsn) -> Reply {
+    Reply::Synced {
+        tail,
+        shares: Vec::new(),
+        admission: None,
+    }
+}
+
+fn appended(tail: Lsn) -> Reply {
+    Reply::Appended {
+        tail,
+        chain_tail: LinkIndex(0),
+        shares: Vec::new(),
+        admission: None,
     }
 }

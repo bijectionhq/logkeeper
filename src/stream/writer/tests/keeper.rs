@@ -12,11 +12,10 @@ use std::{
 
 use journal_contract::{BoxFuture, Genesis, Identity, StreamId};
 use journal_history::{
-    Anchor, Certificate, CertifiedLink, Enrolled, JournalChain, JournalId, LinkKind, Member,
-    Signer, Statement, TreeHead, next_link, sign_round,
+    Anchor, CertifiedLink, Enrolled, JournalChain, JournalId, LinkKind, Member,
+    Signer, TreeHead, next_link, sign_round,
 };
 use parking_lot::Mutex;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, watch};
 
 use crate::stream::{
@@ -24,9 +23,12 @@ use crate::stream::{
     wire::{KeeperId, LinkIndex, Refusal, Reply, Request, StreamView, Transport, TransportError},
 };
 
-/// History keys of keepers 1 to 5.
-static SIGNERS: LazyLock<Vec<Signer>> =
-    LazyLock::new(|| (0..5).map(|_| Signer::generate().0).collect());
+/// History keys of keepers 1 to 5: the keys the in-memory keepers sign with.
+static SIGNERS: LazyLock<Vec<Signer>> = LazyLock::new(|| {
+    (1..=5)
+        .map(|id| crate::stream::keeper::test_signer(KeeperId(id)))
+        .collect()
+});
 
 /// Zones of keepers 1 to 5: keeper 4 spares zone c and keeper 5 zone a.
 const ZONES: [&str; 5] = ["a", "b", "c", "c", "a"];
@@ -445,25 +447,8 @@ fn record_piggyback(state: &mut State, keeper: KeeperId, request: &Request) {
     }
 }
 
-/// The head statement of a committed prefix. The fixture's root stands in for
-/// the leaf tree's: writers group statements without recomputing them.
-fn head_statement(stream: StreamId, size: u64) -> Statement {
-    let root = Sha256::new()
-        .chain_update(stream.0.to_be_bytes())
-        .chain_update(size.to_be_bytes())
-        .finalize()
-        .into();
-    Statement::Head(TreeHead {
-        stream,
-        size,
-        root,
-        link: LinkIndex(0),
-        digest: [0; 32],
-    })
-}
-
-/// Add what the endgame keeper serves: chains, and the share of a committed
-/// head that the request's round moved.
+/// Add what the test serves beyond the keepers: the journal chain, injected
+/// links, and keepers that send no shares.
 fn emulate(
     state: &mut State,
     keeper: KeeperId,
@@ -487,7 +472,8 @@ fn emulate(
                     .collect(),
             };
         }
-        (Request::Chain { stream, from }, Reply::Refused(Refusal::Unauthorized)) => {
+        // Links a test serves in place of the keeper's own chain.
+        (Request::Chain { stream, from }, _) if state.links.contains_key(stream) => {
             if let Some(genesis) = state.geneses.get(&(keeper, *stream)) {
                 return Reply::Chain {
                     genesis: genesis.clone(),
@@ -504,25 +490,15 @@ fn emulate(
         }
         _ => {}
     }
-    let Some(stream) = stream_of(request) else {
-        return reply;
-    };
-    let after = state.keepers[slot(keeper)]
-        .view(stream)
-        .map(|view| view.head);
-    if !state.shares || after.is_none() || after == before {
-        return reply;
-    }
-    if let Reply::Sealed { shares, .. }
-    | Reply::Synced { shares, .. }
-    | Reply::Appended { shares, .. } = &mut reply
+    // The keepers sign their committed heads; a network without shares
+    // stands for keepers that send none.
+    if !state.shares
+        && let Reply::Sealed { shares, .. }
+        | Reply::Synced { shares, .. }
+        | Reply::Appended { shares, .. } = &mut reply
     {
-        let statement = head_statement(stream, after.unwrap().0);
-        let share = sign_round(signer(keeper), keeper, &[statement.clone()]).remove(0);
-        shares.push(Certificate {
-            statement,
-            shares: vec![share],
-        });
+        shares.clear();
     }
+    let _ = before;
     reply
 }

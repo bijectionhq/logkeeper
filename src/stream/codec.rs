@@ -146,12 +146,48 @@ pub fn decode_reply(body: Bytes) -> io::Result<Reply> {
     decode::<ReplyFrame>(body)?.try_into()
 }
 
-pub(super) fn encode_checkpoint_view(view: &StreamView) -> io::Result<Bytes> {
-    encode(&encode_view(view), u32::MAX as usize)
+/// A stream's checkpoint row: its view, its chain with the shares held for
+/// each link, the links an incomplete Sync staged, and whether it departed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CheckpointStream {
+    pub view: StreamView,
+    pub chain: Option<(Genesis, Vec<CertifiedLink>)>,
+    pub staged: Vec<CertifiedLink>,
+    pub departed: bool,
 }
 
-pub(super) fn decode_checkpoint_view(body: Bytes) -> io::Result<StreamView> {
-    decode_view(View::decode(body).map_err(io::Error::other)?)
+pub(super) fn encode_checkpoint_stream(stream: &CheckpointStream) -> io::Result<Bytes> {
+    let frame = CheckpointFrame {
+        view: Some(encode_view(&stream.view)),
+        genesis: stream
+            .chain
+            .as_ref()
+            .map(|(genesis, _)| genesis.as_bytes().clone()),
+        links: stream
+            .chain
+            .as_ref()
+            .map_or_else(Vec::new, |(_, links)| encode_links(links)),
+        staged: encode_links(&stream.staged),
+        departed: stream.departed,
+    };
+    encode(&frame, u32::MAX as usize)
+}
+
+pub(super) fn decode_checkpoint_stream(body: Bytes) -> io::Result<CheckpointStream> {
+    let frame = CheckpointFrame::decode(body).map_err(io::Error::other)?;
+    let view = decode_view(frame.view.ok_or_else(|| invalid("checkpoint row without a view"))?)?;
+    let links = decode_links(frame.links)?;
+    let chain = match frame.genesis {
+        Some(genesis) => Some((Genesis::new(genesis), links)),
+        None if links.is_empty() => None,
+        None => return Err(invalid("checkpoint links without a genesis")),
+    };
+    Ok(CheckpointStream {
+        view,
+        chain,
+        staged: decode_links(frame.staged)?,
+        departed: frame.departed,
+    })
 }
 
 fn encode(message: &impl Message, limit: usize) -> io::Result<Bytes> {
@@ -238,7 +274,6 @@ fn encode_view(view: &StreamView) -> View {
         floor: view.floor.0,
         runs: encode_runs(&view.runs),
         ensemble: encode_ensemble(&view.ensemble),
-        learner: view.learner,
         chain_tail: view.chain_tail.0,
         chain_head: view.chain_head.0,
         certified: view.certified.as_ref().map(encode_certificate),
@@ -272,7 +307,6 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         idle_ms: view.idle_ms,
         runs: decode_runs(view.runs),
         ensemble: decode_ensemble(view.ensemble)?,
-        learner: view.learner,
     })
 }
 
@@ -551,8 +585,6 @@ struct View {
     runs: Vec<Run>,
     #[prost(bytes = "bytes", repeated, tag = "7")]
     ensemble: Vec<Bytes>,
-    #[prost(bool, tag = "8")]
-    learner: bool,
     #[prost(fixed64, tag = "9")]
     chain_tail: u64,
     #[prost(fixed64, tag = "10")]
@@ -563,6 +595,20 @@ struct View {
     ledger_complete: bool,
     #[prost(uint64, tag = "13")]
     idle_ms: u64,
+}
+
+#[derive(Clone, Message)]
+struct CheckpointFrame {
+    #[prost(message, optional, tag = "1")]
+    view: Option<View>,
+    #[prost(bytes = "bytes", optional, tag = "2")]
+    genesis: Option<Bytes>,
+    #[prost(message, repeated, tag = "3")]
+    links: Vec<CertifiedLinkFrame>,
+    #[prost(message, repeated, tag = "4")]
+    staged: Vec<CertifiedLinkFrame>,
+    #[prost(bool, tag = "5")]
+    departed: bool,
 }
 
 #[derive(Clone, Message)]
@@ -1050,8 +1096,6 @@ enum ReplyBody {
     Refused(RefusalFrame),
     #[prost(message, tag = "12")]
     OriginalSample(TimedReply),
-    #[prost(message, tag = "13")]
-    OriginalRecord(TimedReply),
     #[prost(message, tag = "14")]
     OriginalEvidence(TimedReply),
     #[prost(message, tag = "15")]
@@ -1324,10 +1368,6 @@ impl From<&Reply> for ReplyFrame {
                 evidence: Bytes::copy_from_slice(&sample.encode()),
                 payload: Bytes::new(),
             }),
-            Reply::OriginalRecord { evidence, payload } => ReplyBody::OriginalRecord(TimedReply {
-                evidence: Bytes::copy_from_slice(&evidence.encode()),
-                payload: payload.clone(),
-            }),
             Reply::OriginalEvidence(evidence) => ReplyBody::OriginalEvidence(TimedReply {
                 evidence: Bytes::copy_from_slice(&evidence.encode()),
                 payload: Bytes::new(),
@@ -1439,13 +1479,6 @@ impl TryFrom<ReplyFrame> for Reply {
                     TimedSample::decode(&body.evidence)
                         .ok_or_else(|| invalid("invalid timed sample"))?,
                 ),
-                ReplyBody::OriginalRecord(body) => Self::OriginalRecord {
-                    evidence: Arc::new(
-                        TimedEvidence::decode(&body.evidence)
-                            .ok_or_else(|| invalid("invalid timed evidence"))?,
-                    ),
-                    payload: body.payload,
-                },
                 ReplyBody::OriginalEvidence(body) if body.payload.is_empty() => {
                     Self::OriginalEvidence(Arc::new(
                         TimedEvidence::decode(&body.evidence)
@@ -1680,7 +1713,6 @@ mod tests {
                 last: Lsn(2),
             }],
             ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
-            learner: true,
         }
     }
 
@@ -1893,10 +1925,6 @@ mod tests {
                 streams: vec![(stream, [KeeperId(1), KeeperId(2), KeeperId(3)])],
             },
             Reply::Discarded,
-            Reply::OriginalRecord {
-                evidence: evidence(stream),
-                payload: Bytes::from_static(b"timed"),
-            },
             Reply::OriginalEvidence(evidence(stream)),
             Reply::Deleted,
             Reply::Replaced,
@@ -1949,10 +1977,15 @@ mod tests {
                 "decoded a truncated {reply:?}"
             );
         }
-        let view = view(stream);
+        let stored = CheckpointStream {
+            view: view(stream),
+            chain: Some((Genesis::new(Bytes::from_static(b"genesis bytes")), vec![certified_link(stream)])),
+            staged: vec![certified_link(stream)],
+            departed: true,
+        };
         assert_eq!(
-            decode_checkpoint_view(encode_checkpoint_view(&view).unwrap()).unwrap(),
-            view
+            decode_checkpoint_stream(encode_checkpoint_stream(&stored).unwrap()).unwrap(),
+            stored
         );
         assert!(
             decode_reply(Bytes::from_static(&[0, 0])).is_err(),
@@ -2067,8 +2100,12 @@ mod tests {
                 decode_reply(encode(&reply, MAX_FRAME_BYTES).unwrap()).is_err(),
                 "decoded a reply promise without a valid proposal ID"
             );
+            let row = CheckpointFrame {
+                view: Some(view),
+                ..CheckpointFrame::default()
+            };
             assert!(
-                decode_checkpoint_view(encode(&view, MAX_FRAME_BYTES).unwrap()).is_err(),
+                decode_checkpoint_stream(encode(&row, MAX_FRAME_BYTES).unwrap()).is_err(),
                 "decoded a checkpoint promise without a valid proposal ID"
             );
         }

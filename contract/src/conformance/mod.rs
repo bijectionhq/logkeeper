@@ -280,16 +280,21 @@ async fn fencing(clients: &Clients<'_>) {
         (Err(Fenced { current: Epoch(2) }), Ok(Value::Position(_))) => 2,
         _ => panic!("{EQUAL_EPOCH}: {replies:?}"),
     };
-    let head = match replies[2] {
-        Ok(Value::Position(Lsn(2))) => Lsn(2),
-        Err(Fenced { current: Epoch(2) }) => Lsn(1),
-        _ => panic!("{STALE_EPOCH}: {replies:?}"),
+    // The winning seal's head says whether record 2 committed. The stale
+    // append may report it, report `Fenced` only if it did not commit, or
+    // report `Unavailable`: an append a successor's seal may adopt has an
+    // unknown outcome (writer-driven endgame, section 5.4).
+    let head = match &replies[winner - 1] {
+        Ok(Value::Position(head)) if *head == Lsn(1) || *head == Lsn(2) => *head,
+        _ => panic!("{SEAL_HEAD}: {replies:?}"),
     };
-    expect(
-        SEAL_HEAD,
-        replies[winner - 1].clone(),
-        Ok(Value::Position(head)),
-    );
+    let consistent = match replies[2] {
+        Ok(Value::Position(Lsn(2))) => head == Lsn(2),
+        Err(Fenced { current: Epoch(2) }) => head == Lsn(1),
+        Err(Unavailable) => true,
+        _ => false,
+    };
+    assert!(consistent, "{STALE_EPOCH}: {replies:?}");
     let loser = &clients.journals[3 - winner];
     let owner = &clients.journals[winner];
     expect(SAME_SEAL, owner.seal(stream, Epoch(2)).await, Ok(head));

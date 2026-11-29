@@ -61,7 +61,7 @@ impl Transport for LoseProofReplies {
 /// The timed stream: a genesis on the members, so the writer can create it.
 static GENESIS: std::sync::LazyLock<journal_contract::Genesis> =
     std::sync::LazyLock::new(|| crate::stream::wire::test_genesis(10, MEMBERS));
-static A: std::sync::LazyLock<StreamId> = std::sync::LazyLock::new(|| GENESIS.stream_id());
+static A: std::sync::LazyLock<StreamId> = std::sync::LazyLock::new(|| super::stream(10));
 
 fn original(epoch: Epoch, at: Lsn, payload: &[u8], cutoff: i64) -> TimedOriginal {
     TimedOriginal {
@@ -92,7 +92,7 @@ async fn wait_for_original_keepers(live: &Local, epoch: Epoch) {
 }
 
 #[test]
-fn packed_plain_recovery_stops_before_the_timed_original() {
+fn recovery_returns_the_timed_original_as_its_own_entry() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
     test.send(append(*A, 1, 1, &[b"first", b"second"], 2));
@@ -126,13 +126,25 @@ fn packed_plain_recovery_stops_before_the_timed_original() {
         .unwrap();
     test.engine.wal.rotate(&test.engine.streams).unwrap();
 
+    let timed = Entry::Timed { evidence, payload };
     assert_eq!(
         test.send(recover(*A, 1, 1)),
-        page(1, 3, &[(1, b"first"), (2, b"second")]),
+        Reply::Entries {
+            floor: Lsn(1),
+            entries: vec![
+                Entry::Records(vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")]),
+                timed.clone(),
+            ],
+            head: Lsn(3),
+        },
     );
     assert_eq!(
         test.send(recover(*A, 1, 3)),
-        Reply::OriginalRecord { evidence, payload },
+        Reply::Entries {
+            floor: Lsn(1),
+            entries: vec![timed],
+            head: Lsn(3),
+        },
     );
     assert_eq!(
         test.send(read(*A, 1)),
@@ -170,6 +182,7 @@ async fn timed_original_proof_survives_reply_loss_and_takeover_but_an_equal_cuto
                         directory.path(),
                         id,
                         Limits::default(),
+                        test_history(id),
                         Arc::new(Allow),
                         keys.clone(),
                         Some(clock),

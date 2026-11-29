@@ -12,7 +12,7 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use tokio::runtime::Handle;
 
-use super::{Epoch, Identity, Keeper, KeeperId, Limits, SealPolicy, StreamId, invalid};
+use super::{Epoch, History, Identity, Keeper, KeeperId, Limits, SealPolicy, StreamId, invalid};
 use crate::stream::timed::{TimedOriginalClock, TimedOriginalVerifier};
 
 #[cfg(unix)]
@@ -125,6 +125,7 @@ impl TimedOriginalConfig {
         data: &Path,
         id: KeeperId,
         limits: Limits,
+        history: History,
         policy: Option<Arc<dyn SealPolicy>>,
         tls_public_key: &[u8],
         runtime: Handle,
@@ -135,7 +136,7 @@ impl TimedOriginalConfig {
             .map(|original| load_clock(original, id, &trust, tls_public_key, runtime))
             .transpose()?;
         let policy = policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
-        Keeper::open_with_timed_original(data, id, limits, policy, Arc::new(trust), clock)
+        Keeper::open_with_timed_original(data, id, limits, history, policy, Arc::new(trust), clock)
     }
 }
 

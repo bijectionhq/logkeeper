@@ -5,13 +5,13 @@ use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 
 use crate::stream::proposer::{
     driver,
-    recovery::{Election, SyncLane, floor_reply, floor_request, recover_request, single_record},
+    recovery::{Election, SyncLane, floor_reply, floor_request, recover_request},
 };
 
 pub(super) use crate::stream::proposer::recovery::{Chosen, Recovery};
 
 use super::{Io, KeeperId, LinkIndex, Reply, Stream};
-use crate::stream::timed::Entry;
+use crate::stream::{timed::Entry, wire};
 
 pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Chosen> {
     let chain_head = stream
@@ -68,21 +68,30 @@ pub(super) async fn fetch_run(
         .call(keeper, recover_request(stream, epoch, from, max))
         .await?
     {
-        Reply::Records { records, .. }
-            if !records.is_empty()
-                && records.len() <= max as usize
-                && records
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (lsn, _))| from.0.checked_add(i as u64) == Some(lsn.0)) =>
-        {
-            Ok(records
-                .into_iter()
-                .map(|(_, payload)| Entry::Ordinary(payload))
-                .collect())
-        }
-        reply @ Reply::OriginalRecord { .. } if max != 0 => {
-            Ok(vec![single_record(Ok(reply), from)?])
+        // Interim (P3 adopts links): a page of records, or one timed record.
+        Reply::Entries { entries, .. } if max != 0 => {
+            let mut records = Vec::new();
+            for entry in entries {
+                match entry {
+                    wire::Entry::Records(run) => {
+                        records.extend(run.into_iter().map(Entry::Ordinary));
+                    }
+                    wire::Entry::Timed { evidence, payload } if records.is_empty() => {
+                        if evidence.origin.original.at != from
+                            || !evidence.origin.original.matches(&payload)
+                        {
+                            return Err(JournalError::Unavailable);
+                        }
+                        return Ok(vec![Entry::Timed { evidence, payload }]);
+                    }
+                    wire::Entry::Timed { .. } => break,
+                    wire::Entry::Link(_) => {}
+                }
+            }
+            if records.is_empty() || records.len() > max as usize {
+                return Err(JournalError::Unavailable);
+            }
+            Ok(records)
         }
         _ => Err(JournalError::Unavailable),
     }

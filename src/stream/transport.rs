@@ -41,7 +41,7 @@ use super::{
         PreparedReply, decode_reply, decode_request, invalid, read_frame,
         request_write::{MeasuredRequest, RequestWrite},
     },
-    keeper::{Keeper, Limits, SealPolicy},
+    keeper::{History, Keeper, Limits, SealPolicy},
     wire::*,
 };
 
@@ -80,6 +80,8 @@ pub struct Config {
     pub clients: Vec<String>,
     pub writers: Vec<String>,
     pub limits: Limits,
+    /// The keeper's history keys. Every keeper signs its committed heads.
+    pub history: HistoryConfig,
     pub timed_original: Option<TimedOriginalConfig>,
     /// Keep authenticated history and sign stream heads. See
     /// `verification/writer-driven-authenticated.md`.
@@ -90,6 +92,33 @@ pub struct Config {
     /// `F_FULLFSYNC`, survives power loss; elsewhere both flush alike.
     #[serde(default)]
     pub sync_mode: SyncMode,
+}
+
+/// The keeper's Ed25519 history keys as PKCS#8 files, newest last. Older keys
+/// stay while a chain still names them (section 4.10).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryConfig {
+    pub keys: Vec<PathBuf>,
+}
+
+impl HistoryConfig {
+    fn load(&self, tls_public_key: &[u8]) -> io::Result<History> {
+        let mut signers = Vec::new();
+        for path in &self.keys {
+            let metadata = std::fs::metadata(path)?;
+            if !metadata.is_file() || metadata.len() > 256 {
+                return Err(invalid("invalid history key file"));
+            }
+            let signer = journal_history::Signer::from_pkcs8(&std::fs::read(path)?)
+                .map_err(|_| invalid("invalid history Ed25519 key"))?;
+            if signer.public_key().as_slice() == tls_public_key {
+                return Err(invalid("history and TLS keys must be independent"));
+            }
+            signers.push(signer);
+        }
+        History::new(signers, None)
+    }
 }
 
 /// The keeper's history signing key and the fleet's installed key set.
@@ -162,6 +191,7 @@ impl Config {
         let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
         let runtime = tokio::runtime::Handle::current();
         let keeper = tokio::task::spawn_blocking(move || {
+            let history = self.history.load(&tls_public_key)?;
             if let Some(authenticated) = &self.authenticated {
                 let authentication = authenticated.load(id, &tls_public_key)?;
                 let timed = self
@@ -175,6 +205,7 @@ impl Config {
                     &self.data,
                     id,
                     self.limits,
+                    history,
                     policy,
                     timed,
                     authentication,
@@ -185,14 +216,17 @@ impl Config {
                     &self.data,
                     id,
                     self.limits,
+                    history,
                     policy,
                     &tls_public_key,
                     runtime,
                 );
             }
             match policy {
-                Some(policy) => Keeper::open_with_policy(&self.data, id, self.limits, policy),
-                None => Keeper::open(&self.data, id, self.limits),
+                Some(policy) => {
+                    Keeper::open_with_policy(&self.data, id, self.limits, history, policy)
+                }
+                None => Keeper::open(&self.data, id, self.limits, history),
             }
         })
         .await??;

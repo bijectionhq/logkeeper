@@ -8,6 +8,22 @@ pub fn create_cannot_reuse_a_stream_id(deleted: bool) {
     assert(eligible == !deleted);
 }
 
+pub fn create_admits_only_a_named_member_under_a_held_key(
+    named: bool, key_held: bool, deleted: bool, departed: bool,
+) {
+    let allowed = may_create(named, key_held, deleted, departed);
+    assert(allowed ==> named && key_held);
+    assert(allowed ==> !deleted && !departed);
+}
+
+pub fn discard_needs_a_tip_without_this_keeper_covering_its_chain(
+    member_of_tip: bool, authority_links: u64, committed: u64,
+) {
+    let allowed = may_discard(member_of_tip, authority_links, committed);
+    assert(allowed ==> !member_of_tip);
+    assert(allowed ==> committed <= authority_links);
+}
+
 pub fn seal_requires_a_higher_epoch_or_same_identity(
     has_promise: bool, current: u64, epoch: u64, same_identity: bool,
 ) {

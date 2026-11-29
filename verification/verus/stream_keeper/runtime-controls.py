@@ -37,8 +37,8 @@ CONTROLS = [
     ),
     (
         "ignore-failed-sync", "keeper/mod.rs",
-        "        self.wal.write_round(&buffer)?;\n        for id in changed {",
-        "        let covering_sync = self.wal.write_round(&buffer);\n        for id in changed {",
+        "        self.wal.write_round(&buffer)?;\n        for &id in &changed {",
+        "        let covering_sync = self.wal.write_round(&buffer);\n        for &id in &changed {",
         KEEPER_TEST + "sync_failure_publishes_neither_the_ack_nor_a_read_of_staged_data",
         "reply escaped a failed sync",
     ),
@@ -144,8 +144,8 @@ CONTROLS = [
     ),
     (
         "early-delete-ack", "keeper/mod.rs",
-        "            if reply == Reply::Deleted {\n                self.deletions.entry(id).or_default().push(work.done);",
-        "            if reply == Reply::Deleted {\n                replies.push((work.done, (Ok(Reply::Deleted), None)));",
+        "            let erased = (state.deleted && !deleted).then_some(id);",
+        "            let erased = None;",
         KEEPER_TEST + "delete_joins_its_compaction_without_blocking_other_rounds",
         "delete replied before the tombstone and erasure checkpoint",
     ),
@@ -258,8 +258,8 @@ CONTROLS = [
     ),
     (
         "stale-seal", "keeper/rules.rs",
-        "if *ensemble != state.ensemble {\n                    return wrong_ensemble(state);\n                }\n                let current",
-        "if *ensemble != state.ensemble && false {\n                    return wrong_ensemble(state);\n                }\n                let current",
+        "if *ensemble != state.ensemble {\n                    return wrong_ensemble(state);\n                }\n                if let Some(links)",
+        "if *ensemble != state.ensemble && false {\n                    return wrong_ensemble(state);\n                }\n                if let Some(links)",
         KEEPER_TEST + "replacement_fences_stale_routes_and_resumes_a_split_install", "stale route gained a promise",
     ),
     (
@@ -294,10 +294,14 @@ def run(control, source, evidence):
         raise ValueError(f"{path}: expected one mutation site for {name}")
     mutated = original.replace(old, new.encode(), 1)
     if name == "ignore-failed-sync":
-        old_return = b"            let _ = done.send(reply);\n        }\n        Ok(())"
+        old_return = b"                let _ = pending.done.send(pending.response);\n            }\n        }\n        Ok(())"
         if mutated.count(old_return) != 1:
             raise ValueError(f"{path}: expected one return site for {name}")
-        mutated = mutated.replace(old_return, b"            let _ = done.send(reply);\n        }\n        covering_sync", 1)
+        mutated = mutated.replace(
+            old_return,
+            b"                let _ = pending.done.send(pending.response);\n            }\n        }\n        covering_sync",
+            1,
+        )
     try:
         path.write_bytes(mutated)
         command = [

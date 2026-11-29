@@ -112,8 +112,8 @@ async fn wire_guards() {
     let write = append(E1, head1, vec![record], head0);
     for _ in 0..2 {
         assert_eq!(
-            old.call(keeper, write.clone()).await.unwrap(),
-            Reply::appended(head1),
+            bare(old.call(keeper, write.clone()).await.unwrap()),
+            Reply::Appended { tail: head1, chain_tail: LinkIndex(0), shares: Vec::new(), admission: None },
             "identical append retry was refused"
         );
     }
@@ -162,10 +162,10 @@ async fn wire_guards() {
         "head publication exceeded the tail",
     );
     assert_eq!(
-        old.call(keeper, append(E1, second, vec![], head1))
+        bare(old.call(keeper, append(E1, second, vec![], head1))
             .await
-            .unwrap(),
-        Reply::appended(head1),
+            .unwrap()),
+        Reply::Appended { tail: head1, chain_tail: LinkIndex(0), shares: Vec::new(), admission: None },
     );
     assert!(matches!(
         other.call(keeper, seal(E2)).await.unwrap(),
@@ -222,11 +222,11 @@ async fn wire_guards() {
         "sync replaced a committed record",
     );
     assert_eq!(
-        other
+        bare(other
             .call(keeper, sync(E2, second, vec![], vec![], head1, true))
             .await
-            .unwrap(),
-        Reply::synced(head1),
+            .unwrap()),
+        Reply::Synced { tail: head1, shares: Vec::new(), admission: None },
     );
     assert_eq!(
         old.call(keeper, trim(E1, head1)).await.unwrap(),
@@ -260,17 +260,21 @@ async fn wire_guards() {
         Reply::Sealed { .. }
     ));
     assert_eq!(
-        old.call(LEARNER, sync(E1, head1, vec![], vec![], head0, true))
+        bare(old.call(LEARNER, sync(E1, head1, vec![], vec![], head0, true))
             .await
-            .unwrap(),
-        Reply::synced(head0),
+            .unwrap()),
+        Reply::Synced { tail: head0, shares: Vec::new(), admission: None },
     );
-    assert_eq!(
-        old.call(LEARNER, append(E1, head1, vec![Bytes::new()], head0))
-            .await
-            .unwrap(),
-        Reply::Refused(Refusal::NotSynced),
-        "synced learner voted before replacement",
+    // A synced learner accepts appends (section 7): it votes only once the
+    // proposer counts it, so its acceptance is no vote.
+    assert!(
+        matches!(
+            old.call(LEARNER, append(E1, head1, vec![Bytes::new()], head0))
+                .await
+                .unwrap(),
+            Reply::Appended { tail, .. } if tail == head1
+        ),
+        "a synced learner refused an append",
     );
 
     let delete = Request::Delete {
@@ -305,7 +309,7 @@ async fn recovery_prefers_newer_synced_history() {
     sleep(45).await;
     // An old writer can leave an accepted suffix on just one keeper.
     assert_eq!(
-        network
+        bare(network
             .client(&OLD)
             .call(
                 lagging,
@@ -320,8 +324,8 @@ async fn recovery_prefers_newer_synced_history() {
                 }
             )
             .await
-            .unwrap(),
-        Reply::appended(Lsn(2)),
+            .unwrap()),
+        Reply::Appended { tail: Lsn(2), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None },
     );
     network.isolate(Some(lagging));
     assert_eq!(
@@ -555,4 +559,24 @@ async fn capacity_reply_is_uncertain_while_a_duplicate_can_arrive() {
     );
     sleep(20).await;
     assert_eq!(network.coverage().get("duplicate delivered"), Some(&1));
+}
+
+/// A reply without the round's shares.
+fn bare(reply: Reply) -> Reply {
+    match reply {
+        Reply::Synced { tail, .. } => Reply::Synced {
+            tail,
+            shares: Vec::new(),
+            admission: None,
+        },
+        Reply::Appended {
+            tail, chain_tail, ..
+        } => Reply::Appended {
+            tail,
+            chain_tail,
+            shares: Vec::new(),
+            admission: None,
+        },
+        reply => reply,
+    }
 }

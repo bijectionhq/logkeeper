@@ -19,8 +19,9 @@ use super::{
     wal_bytes::{self, FRAME_HEADER_BYTES},
     wal_layout::{checksum_matches, extent_fits, stored_length},
 };
+use super::chain::Chain;
 use crate::stream::{
-    codec::{self, MAX_FRAME_BYTES, invalid},
+    codec::{self, CheckpointStream, MAX_FRAME_BYTES, invalid},
     wire::{Epoch, Lsn, StreamId},
 };
 
@@ -110,7 +111,7 @@ impl Indexed {
 
     fn encode(&self, pack: &mut Pack) -> io::Result<EncodedIndex> {
         let snapshot = &self.snapshot;
-        let view = codec::encode_checkpoint_view(&snapshot.view)?;
+        let view = codec::encode_checkpoint_stream(&snapshot.row)?;
         let retained = stored_length(snapshot.records.len())
             .ok_or_else(|| invalid("too many indexed records"))?;
         let staged = match &snapshot.staged {
@@ -156,7 +157,7 @@ impl Indexed {
 
 pub(super) struct Snapshot {
     stream: StreamId,
-    view: crate::stream::wire::StreamView,
+    row: CheckpointStream,
     deleted: bool,
     records: VecDeque<Record>,
     staged: Option<(Lsn, Lsn, VecDeque<Record>)>,
@@ -166,7 +167,18 @@ impl Snapshot {
     pub fn of(stream: StreamId, state: &Stream) -> Self {
         Self {
             stream,
-            view: state.view.clone(),
+            row: CheckpointStream {
+                view: state.view.clone(),
+                chain: state
+                    .chain
+                    .as_ref()
+                    .map(|chain| (chain.genesis().clone(), chain.links().to_vec())),
+                staged: state
+                    .staging
+                    .as_ref()
+                    .map_or_else(Vec::new, |staging| staging.links.clone()),
+                departed: state.departed,
+            },
             deleted: state.deleted,
             records: state.records.clone(),
             staged: state
@@ -498,7 +510,18 @@ impl Checkpoint {
                 .ok_or_else(|| invalid("invalid keeper index stream"))?;
             let stream = StreamId(row.stream);
             let deleted = row.deleted;
-            let view = codec::decode_checkpoint_view(body.slice_ref(row.view))?;
+            let CheckpointStream {
+                view,
+                chain,
+                staged: staged_links,
+                departed,
+            } = codec::decode_checkpoint_stream(body.slice_ref(row.view))?;
+            let chain = chain
+                .map(|(genesis, links)| {
+                    Chain::restore(genesis, links)
+                        .ok_or_else(|| invalid("invalid chain in keeper index"))
+                })
+                .transpose()?;
             let mut live = HashSet::new();
             let mut records = PackReader {
                 root,
@@ -514,6 +537,7 @@ impl Checkpoint {
                         from: Lsn(staged.from),
                         floor: Lsn(staged.floor),
                         records: records.read(staged.rows)?,
+                        links: staged_links.clone(),
                     })
                 })
                 .transpose()?;
@@ -523,7 +547,7 @@ impl Checkpoint {
                 .checked_add(1)
                 .and_then(|end| end.checked_sub(view.floor.0))
                 != Some(retained.len() as u64)
-                || (deleted && (!retained.is_empty() || staging.is_some()))
+                || ((deleted || departed) && (!retained.is_empty() || staging.is_some()))
             {
                 return Err(invalid("invalid retained range in keeper index"));
             }
@@ -533,7 +557,9 @@ impl Checkpoint {
                 .sum();
             let state = Stream {
                 view,
+                chain,
                 deleted,
+                departed,
                 records: retained,
                 staging,
                 bytes,

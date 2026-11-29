@@ -1,11 +1,13 @@
-//! A durable keeper for many streams. The keeper serializes decisions and WAL rounds.
+//! A durable keeper for many streams. The keeper serializes decisions and WAL
+//! rounds, and signs each round's committed statements once.
+mod chain;
 mod checkpoint;
 mod checkpoint_bytes;
-pub(super) mod durability;
-#[cfg(feature = "stream")]
+pub mod durability;
 mod ledger;
 #[cfg(test)]
 pub(super) mod memory;
+mod round;
 mod rules;
 mod state;
 mod sweep;
@@ -16,7 +18,8 @@ mod wal_bytes;
 mod wal_layout;
 
 #[cfg(feature = "stream")]
-pub use ledger::Authentication;
+pub use ledger::legacy::Authentication;
+pub use round::History;
 pub use rules::Limits;
 #[cfg(feature = "stream")]
 pub(super) use rules::record_charge;
@@ -38,6 +41,9 @@ use self::{
     state::Stream,
     wal::{FRAME_OVERHEAD, MAX_IDENTITY_BYTES, Round, Wal},
 };
+use journal_history::Leaf;
+#[cfg(test)]
+use journal_history::Signer;
 use super::{
     codec,
     timed::{TimedOriginalClock, TimedOriginalVerifier},
@@ -74,17 +80,18 @@ pub struct Keeper {
 }
 
 impl Keeper {
-    pub fn open(path: &Path, keeper: KeeperId, limits: Limits) -> io::Result<Self> {
-        Self::open_with_policy(path, keeper, limits, Arc::new(Allow))
+    pub fn open(path: &Path, keeper: KeeperId, limits: Limits, history: History) -> io::Result<Self> {
+        Self::open_with_policy(path, keeper, limits, history, Arc::new(Allow))
     }
 
     pub fn open_with_policy(
         path: &Path,
         keeper: KeeperId,
         limits: Limits,
+        history: History,
         policy: Arc<dyn SealPolicy>,
     ) -> io::Result<Self> {
-        Self::start(Engine::open(path, keeper, limits, policy)?, limits)
+        Self::start(Engine::open(path, keeper, limits, history, policy, None)?, limits)
     }
 
     /// Mount historical verification keys, and optionally the trusted local
@@ -93,23 +100,26 @@ impl Keeper {
         path: &Path,
         keeper: KeeperId,
         limits: Limits,
+        history: History,
         policy: Arc<dyn SealPolicy>,
         verifier: Arc<dyn TimedOriginalVerifier>,
         clock: Option<Arc<dyn TimedOriginalClock>>,
     ) -> io::Result<Self> {
         let authority = timed::Authority { verifier, clock };
-        let engine = Engine::open_with_authority(path, keeper, limits, policy, Some(authority))?;
+        let engine = Engine::open(path, keeper, limits, history, policy, Some(authority))?;
         Self::start(engine, limits)
     }
 
-    /// Open a keeper that keeps authenticated history for its streams and signs
-    /// their heads. `timed_original` optionally mounts timed-original authority as in
+    /// Interim (P5 serves history through the proof reads): also answer
+    /// `Request::Authenticated` with the operator's legacy key set.
+    /// `timed_original` optionally mounts timed-original authority as in
     /// `open_with_timed_original`.
     #[cfg(feature = "stream")]
     pub fn open_authenticated(
         path: &Path,
         keeper: KeeperId,
         limits: Limits,
+        history: History,
         policy: Arc<dyn SealPolicy>,
         timed_original: Option<(
             Arc<dyn TimedOriginalVerifier>,
@@ -125,8 +135,8 @@ impl Keeper {
         }
         let authority =
             timed_original.map(|(verifier, clock)| timed::Authority { verifier, clock });
-        let mut engine = Engine::open_with_authority(path, keeper, limits, policy, authority)?;
-        engine.ledger = Some(ledger::Ledger::open(path, authentication)?);
+        let mut engine = Engine::open(path, keeper, limits, history, policy, authority)?;
+        engine.ledger = engine.ledger.with_legacy(authentication)?;
         Self::start(engine, limits)
     }
 
@@ -277,21 +287,93 @@ impl Work {
                 | Request::Authenticated { .. }
         )
     }
+
+    /// The tail a learner must hold to admit itself with this request's reply.
+    fn assigned(&self) -> Option<Lsn> {
+        match &self.request {
+            Request::Append { at, entries, .. } => rules::last(*at, state::record_count(entries)),
+            Request::Sync {
+                from,
+                entries,
+                complete: true,
+                ..
+            } => rules::last(*from, state::record_count(entries)),
+            _ => None,
+        }
+    }
+}
+
+/// A reply waiting for its round's sync and signature.
+struct Pending {
+    done: Done,
+    response: Response,
+    /// The stream whose shares the reply carries.
+    stream: Option<StreamId>,
+    assigned: Option<Lsn>,
+    /// Answer only after this stream's erased files are durably retired.
+    erased: Option<StreamId>,
+}
+
+/// The request as the WAL keeps it: a Sync's leaves fill the ledger and are
+/// not replayed.
+fn logged(request: &Request) -> std::borrow::Cow<'_, Request> {
+    match request {
+        Request::Sync { leaves, .. } if !leaves.is_empty() => {
+            let mut request = request.clone();
+            if let Request::Sync { leaves, .. } = &mut request {
+                leaves.clear();
+            }
+            std::borrow::Cow::Owned(request)
+        }
+        _ => std::borrow::Cow::Borrowed(request),
+    }
+}
+
+/// A deterministic history key for keeper `keeper` in tests.
+#[cfg(test)]
+pub(crate) fn test_signer(keeper: KeeperId) -> Signer {
+    let mut seed = [0; 32];
+    seed[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    seed[16..].copy_from_slice(b"logkeeper/test\0\0");
+    Signer::from_seed(&seed)
+}
+
+/// Write [`test_signer`]'s key for `keeper` as a PKCS#8 v1 file under `dir`.
+#[cfg(test)]
+pub(crate) fn test_history_key(dir: &Path, keeper: KeeperId) -> std::path::PathBuf {
+    const PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let mut seed = [0; 32];
+    seed[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    seed[16..].copy_from_slice(b"logkeeper/test\0\0");
+    let path = dir.join(format!("history-{:032x}.pk8", keeper.0));
+    std::fs::write(&path, [&PREFIX[..], &seed].concat()).expect("write a test history key");
+    path
+}
+
+/// The history of [`test_signer`].
+#[cfg(test)]
+pub(crate) fn test_history(keeper: KeeperId) -> History {
+    History::new(vec![test_signer(keeper)], None).expect("a test history key")
 }
 
 struct Engine {
     keeper: KeeperId,
     limits: Limits,
     policy: Arc<dyn SealPolicy>,
+    history: History,
     wal: Wal,
     streams: HashMap<StreamId, Stream>,
-    deletions: HashMap<StreamId, Vec<Done>>,
-    rotating_deletions: HashMap<StreamId, Vec<Done>>,
+    /// Replies waiting for an erasing checkpoint: an interim `Delete`, or the
+    /// publication that commits a `Delete` link.
+    deletions: HashMap<StreamId, Vec<(Done, Response)>>,
+    rotating_deletions: HashMap<StreamId, Vec<(Done, Response)>>,
     recovering: bool,
     timed_authority: Option<timed::Authority>,
     stages: timed::Stages,
-    #[cfg(feature = "stream")]
-    ledger: Option<ledger::Ledger>,
+    ledger: ledger::Ledger,
 }
 
 impl Engine {
@@ -299,15 +381,7 @@ impl Engine {
         path: &Path,
         keeper: KeeperId,
         limits: Limits,
-        policy: Arc<dyn SealPolicy>,
-    ) -> io::Result<Self> {
-        Self::open_with_authority(path, keeper, limits, policy, None)
-    }
-
-    fn open_with_authority(
-        path: &Path,
-        keeper: KeeperId,
-        limits: Limits,
+        history: History,
         policy: Arc<dyn SealPolicy>,
         timed_authority: Option<timed::Authority>,
     ) -> io::Result<Self> {
@@ -321,7 +395,10 @@ impl Engine {
                 "invalid keeper identity or byte limits",
             ));
         }
-        let (mut wal, streams) = Wal::open(path, keeper)?;
+        let (mut wal, mut streams) = Wal::open(path, keeper)?;
+        for stream in streams.values_mut() {
+            stream.signed = (stream.view.head, stream.view.chain_head);
+        }
         timed::verify_retained(&streams, timed_authority.as_ref(), &mut wal.reader)?;
         let stages = timed::Stages::open(
             path,
@@ -334,6 +411,7 @@ impl Engine {
             keeper,
             limits,
             policy,
+            history,
             wal,
             streams,
             deletions: HashMap::new(),
@@ -341,9 +419,19 @@ impl Engine {
             recovering: false,
             timed_authority,
             stages,
-            #[cfg(feature = "stream")]
-            ledger: None,
+            ledger: ledger::Ledger::open(path)?,
         })
+    }
+
+    /// Open with [`test_history`] and no timed authority, for simulations.
+    #[cfg(test)]
+    fn open_test(
+        path: &Path,
+        keeper: KeeperId,
+        limits: Limits,
+        policy: Arc<dyn SealPolicy>,
+    ) -> io::Result<Self> {
+        Self::open(path, keeper, limits, test_history(keeper), policy, None)
     }
 
     fn run(mut self, mut incoming: mpsc::Receiver<Vec<Work>>) -> io::Result<()> {
@@ -375,11 +463,11 @@ impl Engine {
     fn complete_rotation(&mut self) -> io::Result<()> {
         self.wal.finish_rotation()?;
         self.recovering = false;
-        for done in std::mem::take(&mut self.rotating_deletions)
+        for (done, response) in std::mem::take(&mut self.rotating_deletions)
             .into_values()
             .flatten()
         {
-            let _ = done.send((Ok(Reply::Deleted), None));
+            let _ = done.send(response);
         }
         Ok(())
     }
@@ -460,8 +548,16 @@ impl Engine {
         let mut charged = HashMap::<StreamId, usize>::new();
         let mut blocked = HashSet::new();
         let mut changed = HashSet::new();
-        let mut replies = Vec::new();
+        let mut replies: Vec<Pending> = Vec::new();
+        let mut fills: Vec<(StreamId, Vec<Leaf>)> = Vec::new();
         let mut admitted = std::mem::take(pending);
+        let reply = |done, response| Pending {
+            done,
+            response,
+            stream: None,
+            assigned: None,
+            erased: None,
+        };
         while let Some(mut work) = admitted.pop_front() {
             // Finish the preceding WAL work before sampling any original stage.
             if matches!(work.request, Request::StageOriginal { .. }) {
@@ -475,13 +571,24 @@ impl Engine {
                 max,
             } = work.request
             {
-                let reply = state::list(&self.streams, cursor, member, max);
-                replies.push((work.done, (Ok(reply), None)));
+                let listed = state::list(&self.streams, cursor, member, max);
+                replies.push(reply(work.done, (Ok(listed), None)));
                 continue;
             }
             if let Request::Authenticated { stream, request } = &work.request {
-                let reply = self.authenticated(*stream, request);
-                replies.push((work.done, (reply, None)));
+                let answer = self.authenticated(*stream, request);
+                replies.push(reply(work.done, (answer, None)));
+                continue;
+            }
+            if let Request::Leaves { stream, .. }
+            | Request::Path { stream, .. }
+            | Request::Consistency { stream, .. } = work.request
+            {
+                let answer = self
+                    .ledger
+                    .read(stream, self.streams.get(&stream), &work.request, &mut self.wal.reader)
+                    .map_err(|_| TransportError::TimedOut);
+                replies.push(reply(work.done, (answer, None)));
                 continue;
             }
             let id = codec::stream(&work.request);
@@ -489,6 +596,14 @@ impl Engine {
                 pending.push_back(work);
                 continue;
             }
+            let shared = matches!(
+                work.request,
+                Request::Seal { .. }
+                    | Request::Sync { .. }
+                    | Request::Append { .. }
+                    | Request::Check { .. }
+            )
+            .then_some(id);
             if work.pending.is_none() {
                 let state = self.streams.get(&id);
                 let seal_allowed = match work.request {
@@ -499,6 +614,7 @@ impl Engine {
                     Some(Decision::Reply(Reply::Refused(Refusal::Unauthorized)))
                 } else {
                     timed::check(
+                        self.keeper,
                         self.timed_authority.as_ref(),
                         state,
                         &work.request,
@@ -511,6 +627,7 @@ impl Engine {
                     None => state::decide(
                         state,
                         self.keeper,
+                        self.history.public(),
                         &work.request,
                         &work.identity,
                         seal_allowed,
@@ -520,20 +637,31 @@ impl Engine {
                 };
                 match decision {
                     Decision::Reply(Reply::Deleted) => {
+                        let response = (Ok(Reply::Deleted), None);
                         if let Some(waiting) = self.deletions.get_mut(&id) {
-                            waiting.push(work.done);
+                            waiting.push((work.done, response));
                         } else if self.recovering || self.rotating_deletions.contains_key(&id) {
                             self.rotating_deletions
                                 .entry(id)
                                 .or_default()
-                                .push(work.done);
+                                .push((work.done, response));
                         } else {
-                            replies.push((work.done, (Ok(Reply::Deleted), None)));
+                            replies.push(reply(work.done, response));
                         }
                         continue;
                     }
-                    Decision::Reply(reply) => {
-                        replies.push((work.done, (Ok(reply), None)));
+                    Decision::Reply(answer) => {
+                        if let (Request::Sync { leaves, .. }, Reply::Synced { .. }) =
+                            (&work.request, &answer)
+                            && !leaves.is_empty()
+                        {
+                            fills.push((id, leaves.clone()));
+                        }
+                        replies.push(Pending {
+                            stream: shared,
+                            assigned: work.assigned(),
+                            ..reply(work.done, (Ok(answer), None))
+                        });
                         continue;
                     }
                     Decision::Page { through } => {
@@ -547,28 +675,27 @@ impl Engine {
                         };
                         let changed =
                             (wait && max != 0 && from > through).then(|| state.changed.subscribe());
-                        let reply = if recover {
+                        let page = if recover {
                             state.recover(id, from, max, through, &mut self.wal.reader)?
                         } else {
                             state.page(from, max, through, &mut self.wal.reader)?
                         };
-                        replies.push((work.done, (Ok(reply), changed)));
+                        replies.push(reply(work.done, (Ok(page), changed)));
                         continue;
                     }
                     Decision::Persist if backlogged => {
-                        replies.push((work.done, (Err(TransportError::TimedOut), None)));
+                        replies.push(reply(work.done, (Err(TransportError::TimedOut), None)));
                         continue;
                     }
                     Decision::Persist => {
                         // The leaves a trim discards are durable before the trim is.
-                        #[cfg(feature = "stream")]
-                        if let (Request::Trim { through, .. }, Some(ledger), Some(state)) =
-                            (&work.request, self.ledger.as_mut(), state)
-                            && ledger
+                        if let (Request::Trim { through, .. }, Some(state)) = (&work.request, state)
+                            && self
+                                .ledger
                                 .prepare_trim(id, state, *through, &mut self.wal.reader)
                                 .is_err()
                         {
-                            replies.push((work.done, (Err(TransportError::TimedOut), None)));
+                            replies.push(reply(work.done, (Err(TransportError::TimedOut), None)));
                             continue;
                         }
                     }
@@ -585,10 +712,10 @@ impl Engine {
             }
             if work.pending.is_none() {
                 let identity = work.seal_identity();
-                match wal::entry(&work.request, identity) {
+                match wal::entry(&logged(&work.request), identity) {
                     Ok(entry) => work.pending = Some((entry, 0)),
                     Err(error) => {
-                        replies.push((
+                        replies.push(reply(
                             work.done,
                             (Err(TransportError::Protocol(error.to_string())), None),
                         ));
@@ -609,38 +736,133 @@ impl Engine {
             }
 
             let identity = work.seal_identity().cloned();
-            let reply =
-                self.streams
-                    .entry(id)
-                    .or_default()
-                    .apply(self.keeper, work.request, identity)?;
+            let assigned = work.assigned();
+            if let Request::Sync { leaves, .. } = &mut work.request
+                && !leaves.is_empty()
+            {
+                fills.push((id, std::mem::take(leaves)));
+            }
+            let state = self.streams.entry(id).or_default();
+            let deleted = state.deleted;
+            let answer = state.apply(self.keeper, work.request, identity)?;
+            let erased = (state.deleted && !deleted).then_some(id);
             self.wal.dirty.insert(id);
             changed.insert(id);
-            if reply == Reply::Deleted {
-                self.deletions.entry(id).or_default().push(work.done);
-            } else {
-                replies.push((work.done, (Ok(reply), None)));
-            }
+            replies.push(Pending {
+                stream: shared,
+                assigned,
+                erased,
+                ..reply(work.done, (Ok(answer), None))
+            });
         }
         self.wal.write_round(&buffer)?;
-        for id in changed {
+        for &id in &changed {
             let state = &self.streams[&id];
             self.stages.retire(id, Some(state))?;
             // Leaves of retained records can be recomputed, so a failure here only
-            // defers ingestion to the next round, trim or authenticated request.
-            // A durable tombstone retires the stream's ledger.
-            #[cfg(feature = "stream")]
-            if let Some(ledger) = self.ledger.as_mut() {
-                if state.deleted {
-                    ledger.remove(id);
+            // defers ingestion to the next round, trim or proof read. A durable
+            // tombstone or departure retires the stream's ledger.
+            if state.deleted || state.departed {
+                self.ledger.remove(id);
+            } else {
+                let _ = self.ledger.ingest(id, state, &mut self.wal.reader, u64::MAX);
+            }
+        }
+        for (id, leaves) in fills {
+            if let Some(state) = self.streams.get(&id) {
+                // A gap the leaves do not close leaves the ledger incomplete;
+                // the writer syncs them again.
+                let _ = self.ledger.fill(id, state, &mut self.wal.reader, &leaves);
+            }
+        }
+        self.sign(&changed, &mut replies)?;
+        for id in changed {
+            self.streams[&id].changed.send_replace(());
+        }
+        for pending in replies {
+            if let Some(stream) = pending.erased {
+                self.deletions
+                    .entry(stream)
+                    .or_default()
+                    .push((pending.done, pending.response));
+            } else {
+                let _ = pending.done.send(pending.response);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sign the round's statements once and give each reply its stream's
+    /// shares and its own admission. Views also report the ledger and idle time.
+    fn sign(&mut self, changed: &HashSet<StreamId>, replies: &mut [Pending]) -> io::Result<()> {
+        let mut streams: Vec<StreamId> = changed
+            .iter()
+            .copied()
+            .chain(replies.iter().filter_map(|pending| pending.stream))
+            .collect();
+        streams.sort_unstable();
+        streams.dedup();
+        let mut items = Vec::new();
+        let mut admissions = Vec::new();
+        for &id in &streams {
+            let Some(state) = self.streams.get(&id) else {
+                continue;
+            };
+            if changed.contains(&id) {
+                let root = if state.deleted || state.departed {
+                    None
                 } else {
-                    let _ = ledger.ingest(id, state, &mut self.wal.reader, u64::MAX);
+                    self.ledger.root(id, state, state.view.head.0)?
+                };
+                items.extend(round::statements(
+                    self.keeper,
+                    &self.history,
+                    id,
+                    state,
+                    state.signed,
+                    root,
+                ));
+            }
+            let complete = self.ledger.complete(id, state)?;
+            for (index, pending) in replies.iter().enumerate() {
+                if pending.stream == Some(id)
+                    && let Some(assigned) = pending.assigned
+                    && let Some(item) =
+                        round::admission(self.keeper, &self.history, id, state, assigned, complete)
+                {
+                    admissions.push((index, items.len()));
+                    items.push(item);
                 }
             }
-            state.changed.send_replace(());
         }
-        for (done, reply) in replies {
-            let _ = done.send(reply);
+        let shares = if items.is_empty() {
+            Vec::new()
+        } else {
+            round::sign(self.keeper, &self.history, &items)
+        };
+        for &id in changed {
+            if let Some(state) = self.streams.get_mut(&id) {
+                state.signed = (state.view.head, state.view.chain_head);
+            }
+        }
+        for (index, pending) in replies.iter_mut().enumerate() {
+            let Some(id) = pending.stream else {
+                continue;
+            };
+            let stream_shares = round::certificates(id, &items, &shares);
+            let admission = admissions
+                .iter()
+                .find(|(reply, _)| *reply == index)
+                .map(|(_, item)| shares[*item].clone());
+            if let (Ok(answer), _) = &mut pending.response {
+                round::attach(answer, &stream_shares, admission);
+                if let Reply::Sealed { view, .. } | Reply::Checked(view) = answer
+                    && let Some(state) = self.streams.get(&id)
+                {
+                    view.ledger_complete = self.ledger.complete(id, state)?;
+                    view.idle_ms = state.idle_ms();
+                }
+            }
         }
         Ok(())
     }
@@ -650,13 +872,7 @@ impl Engine {
     /// Answer an authenticated-history request without touching the WAL.
     #[cfg(feature = "stream")]
     fn authenticated(&mut self, id: StreamId, body: &Bytes) -> CallResult {
-        let Some(ledger) = self.ledger.as_mut() else {
-            use crate::stream::authenticated::protocol::{AuthReply, encode};
-            return encode(&AuthReply::Unsupported)
-                .map(Reply::Authenticated)
-                .map_err(|error| TransportError::Protocol(error.to_string()));
-        };
-        ledger
+        self.ledger
             .answer(id, self.streams.get(&id), body, &mut self.wal.reader)
             .map_err(|_| TransportError::TimedOut)
     }

@@ -27,6 +27,20 @@ use crate::stream::{
     wire::*,
 };
 
+/// Verifies stage samples with the attestation keys a stream's chain names
+/// for its ensemble (section 6.3).
+pub(super) struct ChainKeys(pub journal_history::Ensemble);
+
+impl TimedOriginalVerifier for ChainKeys {
+    fn verify(&self, keeper: KeeperId, statement: &[u8], signature: &[u8; 64]) -> bool {
+        self.0
+            .iter()
+            .find(|member| member.keeper == keeper)
+            .and_then(|member| member.attestation)
+            .is_some_and(|key| journal_history::verify_signature(&key, statement, signature))
+    }
+}
+
 pub(super) struct Authority {
     pub verifier: Arc<dyn TimedOriginalVerifier>,
     pub clock: Option<Arc<dyn TimedOriginalClock>>,
@@ -114,11 +128,11 @@ impl Stages {
         else {
             return false;
         };
-        let records = interim_records(entries).unwrap_or(&[]);
+        let records = super::state::record_count(entries);
         self.originals.get(stream).is_some_and(|original| {
             original.epoch == *epoch
                 && *at <= original.at
-                && rules::last(*at, records.len()).is_some_and(|last| last >= original.at)
+                && rules::last(*at, records).is_some_and(|last| last >= original.at)
         })
     }
 
@@ -217,7 +231,7 @@ pub(super) fn stage(
     if *epoch != original.epoch || owner != identity {
         return refused(Refusal::Fenced { promised: *epoch });
     }
-    if view.synced != Some(*epoch) || view.learner || !view.ensemble[..2].contains(&keeper) {
+    if view.synced != Some(*epoch) || !view.ensemble[..2].contains(&keeper) {
         return refused(Refusal::NotSynced);
     }
     if original.at < view.floor {
@@ -251,6 +265,7 @@ pub(super) fn stage(
 }
 
 pub(super) fn check(
+    keeper: KeeperId,
     authority: Option<&Authority>,
     state: Option<&Stream>,
     request: &Request,
@@ -302,7 +317,7 @@ pub(super) fn check(
                 Some(state) if *at > state.view.head => Reply::Refused(Refusal::AboveHead {
                     head: state.view.head,
                 }),
-                Some(state) if !state.view.learner => {
+                Some(state) if !state.learner(keeper) => {
                     if let Some(record) = state.record(*at).filter(|record| record.timed) {
                         let (evidence, _) = record.original(reader, *stream, *at)?;
                         if authority
@@ -345,10 +360,15 @@ pub(super) fn verify_retained(
                 .enumerate()
                 .map(move |(i, record)| (Lsn(stage.from.0 + i as u64), record))
         });
+        let keys = stream
+            .chain
+            .as_ref()
+            .map(|chain| ChainKeys(chain.ensemble(chain.tail())));
         for (at, record) in retained.chain(staged).filter(|(_, record)| record.timed) {
             let (evidence, _) = record.original(reader, id, at)?;
             if authority
                 .and_then(|a| evidence.proof(&*a.verifier))
+                .or_else(|| keys.as_ref().and_then(|keys| evidence.proof(keys)))
                 .is_none()
             {
                 return Err(invalid("missing authority for retained timed evidence"));

@@ -94,7 +94,6 @@ impl Election {
                     && view.floor.0 != 0
                     && view.floor.0 - 1 <= view.head.0
                     && view.ensemble == self.ensemble
-                    && !view.learner
                     && view.synced.is_none_or(|synced| synced <= self.epoch) =>
             {
                 Ok(view)
@@ -486,17 +485,26 @@ pub(in crate::stream) fn recover_request(
     }
 }
 
+/// The one record at `from` that a `Recover` with `max = 1` returned.
+/// Interim (P3 adopts links): links in the reply are ignored.
 pub(in crate::stream) fn single_record(reply: Result<Reply>, from: Lsn) -> Result<Entry> {
-    match reply? {
-        Reply::Records { mut records, .. } if records.len() == 1 && records[0].0 == from => {
-            Ok(Entry::Ordinary(records.pop().unwrap().1))
+    let Reply::Entries { entries, .. } = reply? else {
+        return Err(JournalError::Unavailable);
+    };
+    let mut records = entries.into_iter().filter_map(|entry| match entry {
+        crate::stream::wire::Entry::Records(mut run) if run.len() == 1 => {
+            Some(Entry::Ordinary(run.pop().expect("one record")))
         }
-        Reply::OriginalRecord { evidence, payload }
+        crate::stream::wire::Entry::Timed { evidence, payload }
             if evidence.origin.original.at == from
                 && evidence.origin.original.matches(&payload) =>
         {
-            Ok(Entry::Timed { evidence, payload })
+            Some(Entry::Timed { evidence, payload })
         }
+        _ => None,
+    });
+    match (records.next(), records.next()) {
+        (Some(record), None) => Ok(record),
         _ => Err(JournalError::Unavailable),
     }
 }

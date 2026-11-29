@@ -130,6 +130,8 @@ impl Keeper {
         let reserved = TcpListener::bind("127.0.0.1:0").await?;
         let address = reserved.local_addr()?;
         let config = dir.join(format!("keeper-{}.json", id.0));
+        let history = dir.join(format!("history-{}.pk8", id.0));
+        fs::write(&history, crate::workload::history_pkcs8(id))?;
         let data = dir.join(format!("wal-{}", id.0));
         fs::write(
             &config,
@@ -138,7 +140,8 @@ impl Keeper {
                 "tls": { "certificate": tls.certificate, "private_key": tls.private_key, "ca": tls.ca },
                 "clients": [WRITER, SUCCESSOR, OBSERVER], "writers": [WRITER, SUCCESSOR],
                 "limits": { "stream_quota_bytes": 8589934592_u64, "max_record_bytes": 33554432,
-                            "round_bytes_per_stream": cap, "round_requests": 64 }
+                            "round_bytes_per_stream": cap, "round_requests": 64 },
+                "history": { "keys": [history] }
             }))?,
         )?;
         drop(reserved);

@@ -1539,7 +1539,7 @@ async fn observer_head_while_tails_lead(
     for keeper in &KEEPERS[..2] {
         assert_eq!(
             raw.call(*keeper, append(1, 0)).await,
-            Ok(Reply::appended(Lsn(1)))
+            Ok(Reply::Appended { tail: Lsn(1), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None })
         );
     }
     let gate = Gate::new();
@@ -1555,7 +1555,7 @@ async fn observer_head_while_tails_lead(
     for keeper in &KEEPERS[..2] {
         assert_eq!(
             raw.call(*keeper, append(2, 1)).await,
-            Ok(Reply::appended(Lsn(2)))
+            Ok(Reply::Appended { tail: Lsn(2), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None })
         );
     }
     gate.release();
@@ -1589,22 +1589,27 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
         .until(|| network.view(lost, *STREAM).unwrap().tail == Lsn(4))
         .await;
 
-    // Negative control: the keeper refuses a retry that overlaps its tail and extends it.
+    // Negative control: the keeper verifies the overlap of a retry with its
+    // tail. It appends the rest of an identical batch (section 6.1), so a lane
+    // that resent 1..=8 with different records would be refused.
     let raw = network.client(1);
-    let retry = |records: usize| Request::Append {
+    let retry = |value: &'static str, records: usize| Request::Append {
         stream: *STREAM,
         epoch: E1,
         at: Lsn(1),
-        entries: records_entries(vec![record("one"); records]),
+        entries: records_entries(vec![record(value); records]),
         head: Lsn(0),
         chain_head: LinkIndex(0),
         certified: None,
     };
     assert!(matches!(
-        raw.call(lost, retry(8)).await,
+        raw.call(lost, retry("two", 8)).await,
         Ok(Reply::Refused(Refusal::Conflict { .. }))
     ));
-    assert_eq!(raw.call(lost, retry(1)).await, Ok(Reply::appended(Lsn(4))));
+    assert_eq!(
+        raw.call(lost, retry("one", 1)).await,
+        Ok(Reply::Appended { tail: Lsn(4), chain_tail: LinkIndex(0), shares: Vec::new(), admission: None })
+    );
 
     // The lost keeper is now needed for a quorum. Its lane must not resend 1..=8.
     network.down(down, true);

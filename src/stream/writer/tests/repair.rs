@@ -95,7 +95,7 @@ fn installed(network: &Network, stream: StreamId, ensemble: [KeeperId; 3]) -> bo
     ensemble.iter().all(|&id| {
         network
             .view(id, stream)
-            .is_some_and(|view| view.ensemble == ensemble && !view.learner)
+            .is_some_and(|view| view.ensemble == ensemble)
     })
 }
 

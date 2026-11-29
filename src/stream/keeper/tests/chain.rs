@@ -1,0 +1,1172 @@
+//! Entries, links, round signing and the chain requests (sections 3, 4.4,
+//! 4.5, 5.7 and 7): one test per request rule and per link rule.
+
+use journal_history::{
+    Certificate, LinkKind, Member, Statement, TreeHead, merkle, sign_round, stream_id,
+};
+use sha2::{Digest as _, Sha256};
+
+use super::*;
+
+const JOINER: KeeperId = KeeperId(4);
+
+fn harness(keeper: KeeperId) -> Harness {
+    let dir = tempdir().unwrap();
+    let engine = Engine::open_test(dir.path(), keeper, Limits::default(), Arc::new(Allow)).unwrap();
+    Harness { engine, dir }
+}
+
+fn reopen(test: Harness) -> Harness {
+    let Harness { engine, dir } = test;
+    let keeper = engine.keeper;
+    drop(engine);
+    let engine = Engine::open_test(dir.path(), keeper, Limits::default(), Arc::new(Allow)).unwrap();
+    Harness { engine, dir }
+}
+
+fn member(keeper: KeeperId) -> Member {
+    Member {
+        keeper,
+        key: test_signer(keeper).public_key(),
+        attestation: None,
+    }
+}
+
+fn genesis_digest(stream: StreamId) -> Digest {
+    Sha256::digest(genesis(stream).as_bytes()).into()
+}
+
+fn link(
+    stream: StreamId,
+    index: u64,
+    previous: Digest,
+    epoch: u64,
+    at: u64,
+    kind: LinkKind,
+) -> Link {
+    Link {
+        stream,
+        index: LinkIndex(index),
+        previous,
+        epoch: Epoch(epoch),
+        at: Lsn(at),
+        kind,
+    }
+}
+
+fn seal_kind() -> LinkKind {
+    LinkKind::Seal {
+        proposal: 1,
+        identity: CLIENT.clone(),
+    }
+}
+
+/// Link 1 of `stream`: the writer's seal at epoch 1, before any record.
+fn seal_link(stream: StreamId) -> Link {
+    link(stream, 1, genesis_digest(stream), 1, 0, seal_kind())
+}
+
+/// A `Reconfigure` after `previous` that puts `JOINER` in `slot`, with its admission.
+fn reconfigure(stream: StreamId, index: u64, previous: &Link, slot: u8, at: u64) -> Link {
+    let joiner = member(JOINER);
+    let statement = Statement::Admission {
+        previous: previous.digest(),
+        member: joiner,
+    };
+    let admission = sign_round(&test_signer(JOINER), JOINER, &[statement])
+        .pop()
+        .unwrap();
+    link(
+        stream,
+        index,
+        previous.digest(),
+        1,
+        at,
+        LinkKind::Reconfigure {
+            slot,
+            member: joiner,
+            admission,
+        },
+    )
+}
+
+fn certify(link: &Link, signers: &[KeeperId]) -> CertifiedLink {
+    CertifiedLink {
+        link: link.clone(),
+        shares: signers
+            .iter()
+            .map(|keeper| {
+                sign_round(&test_signer(*keeper), *keeper, &[link.commit()])
+                    .pop()
+                    .unwrap()
+            })
+            .collect(),
+    }
+}
+
+fn entries(
+    stream: StreamId,
+    epoch: u64,
+    at: u64,
+    entries: Vec<Entry>,
+    head: u64,
+    chain_head: u64,
+) -> Request {
+    Request::Append {
+        stream,
+        epoch: Epoch(epoch),
+        at: Lsn(at),
+        entries,
+        head: Lsn(head),
+        chain_head: LinkIndex(chain_head),
+        certified: None,
+    }
+}
+
+fn records(payloads: &[&'static [u8]]) -> Entry {
+    Entry::Records(
+        payloads
+            .iter()
+            .map(|payload| Bytes::from_static(payload))
+            .collect(),
+    )
+}
+
+fn leaf(stream: StreamId, at: u64, payload: &[u8]) -> Leaf {
+    Leaf {
+        stream,
+        at: Lsn(at),
+        writer_epoch: Epoch(1),
+        payload_sha256: Sha256::digest(payload).into(),
+        timing: None,
+    }
+}
+
+fn root(stream: StreamId, payloads: &[&[u8]]) -> Digest {
+    let hashes: Vec<Digest> = payloads
+        .iter()
+        .enumerate()
+        .map(|(index, payload)| leaf(stream, index as u64 + 1, payload).hash())
+        .collect();
+    merkle::root(&hashes)
+}
+
+/// The reply's shares; each travels with the statement it signs.
+fn shares(reply: &Reply) -> Vec<Share> {
+    match reply {
+        Reply::Sealed { shares, .. }
+        | Reply::Synced { shares, .. }
+        | Reply::Appended { shares, .. } => shares
+            .iter()
+            .map(|certificate| {
+                assert_eq!(certificate.shares.len(), 1);
+                certificate.shares[0].clone()
+            })
+            .collect(),
+        other => panic!("no shares in {other:?}"),
+    }
+}
+
+fn statements(reply: &Reply) -> Vec<Statement> {
+    match reply {
+        Reply::Sealed { shares, .. }
+        | Reply::Synced { shares, .. }
+        | Reply::Appended { shares, .. } => shares
+            .iter()
+            .map(|certificate| certificate.statement.clone())
+            .collect(),
+        other => panic!("no shares in {other:?}"),
+    }
+}
+
+/// A stream sealed at epoch 1 whose writer appended its `Seal` link and two
+/// records, and committed them all.
+fn committed(test: &mut Harness, stream: StreamId) -> Vec<Reply> {
+    test.writer(stream);
+    [
+        entries(
+            stream,
+            1,
+            1,
+            vec![Entry::Link(seal_link(stream)), records(&[b"a", b"b"])],
+            0,
+            0,
+        ),
+        entries(stream, 1, 3, vec![], 2, 1),
+    ]
+    .into_iter()
+    .map(|request| test.signed([request]).pop().unwrap())
+    .collect()
+}
+
+#[test]
+fn links_take_no_lsn_and_commit_with_records() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    let replies = committed(&mut test, stream);
+    assert!(matches!(
+        &replies[0],
+        Reply::Appended {
+            tail: Lsn(2),
+            chain_tail: LinkIndex(1),
+            ..
+        }
+    ));
+    let Reply::Checked(view) = test.send(check(stream)) else {
+        panic!("missing stream");
+    };
+    assert_eq!(
+        (view.tail, view.head, view.chain_tail, view.chain_head),
+        (Lsn(2), Lsn(2), LinkIndex(1), LinkIndex(1))
+    );
+    assert_eq!(
+        test.send(read(stream, 1)),
+        page(1, 2, &[(1, b"a"), (2, b"b")]),
+        "a read returns records only"
+    );
+    assert_eq!(
+        test.send(recover(stream, 1, 1)),
+        Reply::Entries {
+            floor: Lsn(1),
+            entries: vec![Entry::Link(seal_link(stream)), records(&[b"a", b"b"])],
+            head: Lsn(2),
+        },
+        "recovery returns the links among the records"
+    );
+}
+
+#[test]
+fn a_round_signs_the_committed_head_and_link_once() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    let replies = committed(&mut test, stream);
+    let key = test_signer(MEMBERS[0]).public_key();
+    assert!(
+        shares(&replies[0]).is_empty(),
+        "accepting entries commits nothing, so nothing is signed"
+    );
+    let published = shares(&replies[1]);
+    let head = Statement::Head(TreeHead {
+        stream,
+        size: 2,
+        root: root(stream, &[b"a", b"b"]),
+        link: LinkIndex(1),
+        digest: seal_link(stream).digest(),
+    });
+    let committed_link = seal_link(stream).commit();
+    assert_eq!(published.len(), 2, "one head and one link statement");
+    assert_eq!(
+        statements(&replies[1]),
+        vec![head.clone(), committed_link.clone()]
+    );
+    assert_eq!(published[0].verify(&head, &key), Ok(()));
+    assert_eq!(published[1].verify(&committed_link, &key), Ok(()));
+    assert_eq!(
+        published[0].signature, published[1].signature,
+        "one signature covers the round"
+    );
+    assert_eq!(published[0].round_size, 2);
+    assert!(
+        published[0].verify(&committed_link, &key).is_err(),
+        "a statement's path matches only its own position in the round"
+    );
+    // Two members' shares over the same head form a certificate.
+    let mut second = harness(MEMBERS[1]);
+    let other = shares(&committed(&mut second, stream)[1]);
+    let certificate = Certificate {
+        statement: head,
+        shares: vec![published[0].clone(), other[0].clone()],
+    };
+    let ensemble = test_genesis(10, MEMBERS);
+    let ensemble = journal_history::StreamGenesis::parse(&ensemble)
+        .unwrap()
+        .ensemble;
+    assert_eq!(certificate.verify(&ensemble), Ok(()));
+}
+
+#[test]
+fn a_keeper_never_signs_an_uncommitted_head() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let key = test_signer(MEMBERS[0]).public_key();
+    // Accept two more records without committing them.
+    let accepted = test.signed([entries(stream, 1, 3, vec![records(&[b"c", b"d"])], 2, 1)]);
+    assert!(shares(&accepted[0]).is_empty());
+    let tail = Statement::Head(TreeHead {
+        stream,
+        size: 4,
+        root: root(stream, &[b"a", b"b", b"c", b"d"]),
+        link: LinkIndex(1),
+        digest: seal_link(stream).digest(),
+    });
+    let published = test.signed([entries(stream, 1, 5, vec![], 3, 1)]);
+    let published = shares(&published[0]);
+    assert_eq!(published.len(), 1);
+    assert!(published[0].verify(&tail, &key).is_err());
+    let head = Statement::Head(TreeHead {
+        stream,
+        size: 3,
+        root: root(stream, &[b"a", b"b", b"c"]),
+        link: LinkIndex(1),
+        digest: seal_link(stream).digest(),
+    });
+    assert_eq!(published[0].verify(&head, &key), Ok(()));
+}
+
+#[test]
+fn append_link_rules() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let first = seal_link(stream);
+    let conflict = Reply::Refused(Refusal::Conflict { head: Lsn(2) });
+    let unauthorized = Reply::Refused(Refusal::Unauthorized);
+    let cases = [
+        // index = chain_tail + 1
+        (
+            link(stream, 3, first.digest(), 1, 2, LinkKind::Delete),
+            conflict.clone(),
+        ),
+        // previous = digest(chain_tail)
+        (
+            link(stream, 2, [9; 32], 1, 2, LinkKind::Delete),
+            conflict.clone(),
+        ),
+        // at = the tail
+        (
+            link(stream, 2, first.digest(), 1, 1, LinkKind::Delete),
+            conflict.clone(),
+        ),
+        // the promised epoch
+        (
+            link(stream, 2, first.digest(), 2, 2, LinkKind::Delete),
+            unauthorized.clone(),
+        ),
+        // a Seal link names the promise exactly
+        (
+            link(
+                stream,
+                2,
+                first.digest(),
+                1,
+                2,
+                LinkKind::Seal {
+                    proposal: 1,
+                    identity: OTHER.clone(),
+                },
+            ),
+            unauthorized.clone(),
+        ),
+        // roster kinds belong to the journal stream
+        (
+            link(
+                stream,
+                2,
+                first.digest(),
+                1,
+                2,
+                LinkKind::Retire { keeper: MEMBERS[2] },
+            ),
+            conflict.clone(),
+        ),
+    ];
+    for (link, refusal) in cases {
+        assert_eq!(
+            test.send(entries(stream, 1, 3, vec![Entry::Link(link.clone())], 2, 1)),
+            refusal,
+            "accepted {link:?}"
+        );
+    }
+    // A Reconfigure changes one slot and carries the joiner's admission.
+    let joined = reconfigure(stream, 2, &first, 2, 2);
+    let mut forged = joined.clone();
+    if let LinkKind::Reconfigure { admission, .. } = &mut forged.kind {
+        admission.signature[0] ^= 1;
+    }
+    assert_eq!(
+        test.send(entries(stream, 1, 3, vec![Entry::Link(forged)], 2, 1)),
+        unauthorized
+    );
+    let mut duplicate = joined.clone();
+    if let LinkKind::Reconfigure { member, .. } = &mut duplicate.kind {
+        *member = self::member(MEMBERS[1]);
+    }
+    assert_eq!(
+        test.send(entries(stream, 1, 3, vec![Entry::Link(duplicate)], 2, 1)),
+        unauthorized,
+        "a Reconfigure may not repeat a member"
+    );
+    assert!(matches!(
+        test.send(entries(
+            stream,
+            1,
+            3,
+            vec![Entry::Link(joined.clone())],
+            2,
+            1
+        )),
+        Reply::Appended {
+            chain_tail: LinkIndex(2),
+            ..
+        }
+    ));
+    let Reply::Checked(view) = test.send(check(stream)) else {
+        panic!("missing stream");
+    };
+    assert_eq!(view.ensemble, [MEMBERS[0], MEMBERS[1], JOINER]);
+    // An identical retry is accepted; a different entry at a held position is not.
+    assert!(matches!(
+        test.send(entries(stream, 1, 3, vec![Entry::Link(joined)], 2, 1)),
+        Reply::Appended {
+            chain_tail: LinkIndex(2),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_publication_cut_holds_its_links() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    test.writer(stream);
+    test.send(entries(
+        stream,
+        1,
+        1,
+        vec![Entry::Link(seal_link(stream)), records(&[b"a", b"b"])],
+        0,
+        0,
+    ));
+    // Link 1 sits at 0, below head 2, but above chain head 0.
+    assert_eq!(
+        test.send(entries(stream, 1, 3, vec![], 2, 0)),
+        Reply::Refused(Refusal::AboveHead { head: Lsn(0) })
+    );
+    // The link at the chain head must lie at or below the head.
+    assert_eq!(
+        test.send(entries(stream, 1, 3, vec![], 2, 2)),
+        Reply::Refused(Refusal::AboveHead { head: Lsn(0) })
+    );
+    assert!(matches!(
+        test.send(entries(stream, 1, 3, vec![], 0, 1)),
+        Reply::Appended { .. }
+    ));
+}
+
+#[test]
+fn a_committed_delete_erases_the_records_and_keeps_a_tombstone() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let delete = link(
+        stream,
+        2,
+        seal_link(stream).digest(),
+        1,
+        2,
+        LinkKind::Delete,
+    );
+    test.send(entries(
+        stream,
+        1,
+        3,
+        vec![Entry::Link(delete.clone())],
+        2,
+        1,
+    ));
+    assert_eq!(
+        test.send(entries(stream, 1, 3, vec![records(&[b"late"])], 2, 1)),
+        Reply::Refused(Refusal::Deleted),
+        "no record follows a Delete"
+    );
+    let ledger = test
+        .dir
+        .path()
+        .join("history")
+        .join(format!("{:032x}.leaves", stream.0));
+    assert!(ledger.exists());
+    // The publication that commits the Delete is answered after the erasure.
+    assert!(matches!(
+        test.send(entries(stream, 1, 3, vec![], 2, 2)),
+        Reply::Appended { .. }
+    ));
+    assert!(!ledger.exists(), "the ledger is retired with the stream");
+    assert_eq!(test.send(check(stream)), Reply::Refused(Refusal::Deleted));
+    assert_eq!(test.send(create(stream)), Reply::Refused(Refusal::Deleted));
+    let mut test = reopen(test);
+    assert_eq!(test.send(create(stream)), Reply::Refused(Refusal::Deleted));
+    assert_eq!(
+        test.send(Request::Chain {
+            stream,
+            from: LinkIndex(0)
+        }),
+        Reply::Chain {
+            genesis: genesis(stream),
+            links: vec![
+                CertifiedLink {
+                    link: seal_link(stream),
+                    shares: Vec::new()
+                },
+                CertifiedLink {
+                    link: delete,
+                    shares: Vec::new()
+                },
+            ],
+        },
+        "the tombstone keeps the chain"
+    );
+}
+
+#[test]
+fn create_checks_the_genesis_keys_and_derives_the_id() {
+    let mut test = Harness::new(Limits::default());
+    let genesis = test_genesis(77, MEMBERS);
+    let id = stream_id(&genesis);
+    assert_eq!(id, genesis.stream_id());
+    assert_eq!(
+        test.send(Request::Create {
+            genesis: genesis.clone()
+        }),
+        Reply::Created
+    );
+    assert!(matches!(test.send(check(id)), Reply::Checked(_)));
+    assert_eq!(
+        test.send(Request::Create { genesis }),
+        Reply::Created,
+        "an identical genesis creates the same stream"
+    );
+    let mut wrong = [member(MEMBERS[0]), member(MEMBERS[1]), member(MEMBERS[2])];
+    wrong[0].key = test_signer(KeeperId(9)).public_key();
+    let wrong = journal_history::genesis(
+        journal_history::JournalId(1),
+        &CLIENT,
+        78,
+        LinkIndex(0),
+        &wrong,
+    );
+    assert_eq!(
+        test.send(Request::Create { genesis: wrong }),
+        Reply::Refused(Refusal::Unauthorized),
+        "a genesis naming this keeper under a key it does not hold"
+    );
+    let outside = test_genesis(79, [MEMBERS[1], MEMBERS[2], JOINER]);
+    assert_eq!(
+        test.send(Request::Create { genesis: outside }),
+        Reply::Refused(Refusal::Unauthorized),
+        "a genesis that does not name this keeper"
+    );
+}
+
+#[test]
+fn seal_refuses_a_stale_chain_head_and_learners_accept() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let stale = Request::Seal {
+        stream,
+        epoch: Epoch(2),
+        proposal: 2,
+        chain_head: LinkIndex(0),
+        certified: None,
+        ensemble: MEMBERS,
+    };
+    assert_eq!(
+        test.send(stale),
+        Reply::Refused(Refusal::Stale {
+            links: vec![CertifiedLink {
+                link: seal_link(stream),
+                shares: Vec::new()
+            }]
+        })
+    );
+    let current = Request::Seal {
+        stream,
+        epoch: Epoch(2),
+        proposal: 2,
+        chain_head: LinkIndex(1),
+        certified: None,
+        ensemble: MEMBERS,
+    };
+    assert!(matches!(test.send(current), Reply::Sealed { .. }));
+}
+
+/// The authority of a stream whose chain is `links`, certified by the first two members.
+fn authority(stream: StreamId, links: &[Link]) -> Authority {
+    Authority {
+        journal: Vec::new(),
+        genesis: genesis(stream),
+        links: links
+            .iter()
+            .map(|link| certify(link, &MEMBERS[..2]))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_joined_learner_accepts_appends_and_admits_itself() {
+    let mut learner = harness(JOINER);
+    let stream = *A;
+    let first = seal_link(stream);
+    let mut tampered = authority(stream, std::slice::from_ref(&first));
+    tampered.links[0].shares.pop();
+    assert_eq!(
+        learner.send(Request::Join {
+            stream,
+            authority: tampered
+        }),
+        Reply::Refused(Refusal::Unauthorized),
+        "an authority whose link lacks a certificate"
+    );
+    assert_eq!(
+        learner.send(Request::Join {
+            stream,
+            authority: authority(stream, std::slice::from_ref(&first)),
+        }),
+        Reply::Joined
+    );
+    let Reply::Checked(view) = learner.send(check(stream)) else {
+        panic!("missing learner copy");
+    };
+    assert_eq!(view.ensemble, MEMBERS, "a learner is outside the ensemble");
+    assert_eq!(
+        (view.chain_tail, view.chain_head),
+        (LinkIndex(1), LinkIndex(1))
+    );
+    let seal = Request::Seal {
+        stream,
+        epoch: Epoch(1),
+        proposal: 1,
+        chain_head: LinkIndex(1),
+        certified: None,
+        ensemble: MEMBERS,
+    };
+    assert!(matches!(learner.send(seal), Reply::Sealed { .. }));
+    // The writer syncs the learner from the floor with the committed history.
+    let synced = learner.signed([Request::Sync {
+        stream,
+        epoch: Epoch(1),
+        floor: Lsn(1),
+        from: Lsn(1),
+        entries: vec![records(&[b"a", b"b"])],
+        leaves: Vec::new(),
+        head: Lsn(2),
+        chain_head: LinkIndex(1),
+        complete: true,
+        certified: None,
+        runs: Vec::new(),
+    }]);
+    let Reply::Synced {
+        tail: Lsn(2),
+        admission: Some(admission),
+        ..
+    } = &synced[0]
+    else {
+        panic!("a complete learner did not admit itself: {synced:?}");
+    };
+    let statement = Statement::Admission {
+        previous: first.digest(),
+        member: member(JOINER),
+    };
+    assert_eq!(admission.verify(&statement, &member(JOINER).key), Ok(()));
+    let appended = learner.signed([entries(stream, 1, 3, vec![records(&[b"c"])], 2, 1)]);
+    assert!(
+        matches!(
+            &appended[0],
+            Reply::Appended {
+                tail: Lsn(3),
+                admission: Some(_),
+                ..
+            }
+        ),
+        "a learner accepts appends: {appended:?}"
+    );
+    // A learner signs no head: it is not a member.
+    let published = learner.signed([entries(stream, 1, 4, vec![], 3, 1)]);
+    assert!(shares(&published[0]).is_empty());
+}
+
+#[test]
+fn join_and_discard_refuse_an_authority_shorter_than_the_committed_chain() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let stale = Reply::Refused(Refusal::Stale {
+        links: vec![CertifiedLink {
+            link: seal_link(stream),
+            shares: Vec::new(),
+        }],
+    });
+    assert_eq!(
+        test.send(Request::Join {
+            stream,
+            authority: authority(stream, &[])
+        }),
+        stale
+    );
+    assert_eq!(
+        test.send(Request::Discard {
+            stream,
+            authority: authority(stream, &[])
+        }),
+        stale
+    );
+}
+
+#[test]
+fn a_departed_copy_refuses_everything_except_chain_reads() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let first = seal_link(stream);
+    // MEMBERS[0] still governs: it may not discard its own copy.
+    assert_eq!(
+        test.send(Request::Discard {
+            stream,
+            authority: authority(stream, std::slice::from_ref(&first)),
+        }),
+        Reply::Refused(Refusal::Unauthorized)
+    );
+    let moved = reconfigure(stream, 2, &first, 0, 2);
+    let tip = authority(stream, &[first, moved]);
+    assert_eq!(
+        test.send(Request::Discard {
+            stream,
+            authority: tip.clone()
+        }),
+        Reply::Discarded
+    );
+    let departed = Reply::Refused(Refusal::Departed);
+    for request in [
+        check(stream),
+        read(stream, 1),
+        seal(stream, 3),
+        create(stream),
+        Request::Join {
+            stream,
+            authority: tip.clone(),
+        },
+        Request::Leaves {
+            stream,
+            from: Lsn(1),
+            max: 10,
+        },
+    ] {
+        assert_eq!(test.send(request.clone()), departed, "served {request:?}");
+    }
+    let mut test = reopen(test);
+    assert_eq!(test.send(check(stream)), departed);
+    assert_eq!(
+        test.send(Request::Chain {
+            stream,
+            from: LinkIndex(0)
+        }),
+        Reply::Chain {
+            genesis: genesis(stream),
+            links: tip.links,
+        }
+    );
+    assert_eq!(
+        test.send(Request::List {
+            cursor: StreamId(0),
+            member: JOINER,
+            max: 10,
+        }),
+        Reply::Listed {
+            streams: vec![(stream, [JOINER, MEMBERS[1], MEMBERS[2]])]
+        },
+        "a departed copy is listed under the ensemble that excludes it"
+    );
+}
+
+#[test]
+fn proof_reads_serve_leaves_paths_and_consistency() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let payloads: [&[u8]; 2] = [b"a", b"b"];
+    assert_eq!(
+        test.send(Request::Leaves {
+            stream,
+            from: Lsn(1),
+            max: 10
+        }),
+        Reply::Leaves {
+            leaves: vec![leaf(stream, 1, b"a"), leaf(stream, 2, b"b")]
+        }
+    );
+    let Reply::Path { leaf: proved, path } = test.send(Request::Path {
+        stream,
+        at: Lsn(1),
+        size: Lsn(2),
+    }) else {
+        panic!("no path");
+    };
+    assert_eq!(proved, leaf(stream, 1, b"a"));
+    assert_eq!(
+        merkle::verify_inclusion(1, proved.hash(), 2, root(stream, &payloads), &path),
+        Ok(())
+    );
+    let Reply::Consistency {
+        root: earlier,
+        path,
+    } = test.send(Request::Consistency {
+        stream,
+        earlier: Lsn(1),
+        later: Lsn(2),
+    })
+    else {
+        panic!("no consistency path");
+    };
+    assert_eq!(earlier, root(stream, &payloads[..1]));
+    assert_eq!(
+        merkle::verify_consistency(1, 2, earlier, root(stream, &payloads), &path),
+        Ok(())
+    );
+    assert_eq!(
+        test.send(Request::Path {
+            stream,
+            at: Lsn(1),
+            size: Lsn(3)
+        }),
+        Reply::Refused(Refusal::AboveHead { head: Lsn(2) }),
+        "proofs stop at the committed head"
+    );
+}
+
+#[test]
+fn sync_leaves_fill_the_ledger_against_the_certified_head() {
+    let mut learner = harness(JOINER);
+    let stream = *A;
+    let first = seal_link(stream);
+    learner.send(Request::Join {
+        stream,
+        authority: authority(stream, std::slice::from_ref(&first)),
+    });
+    learner.send(Request::Seal {
+        stream,
+        epoch: Epoch(1),
+        proposal: 1,
+        chain_head: LinkIndex(1),
+        certified: None,
+        ensemble: MEMBERS,
+    });
+    let payloads: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    let head = |root| Certified {
+        head: Certificate {
+            statement: Statement::Head(TreeHead {
+                stream,
+                size: 4,
+                root,
+                link: LinkIndex(1),
+                digest: first.digest(),
+            }),
+            shares: Vec::new(),
+        },
+        links: Vec::new(),
+    };
+    let sync = |certified, leaves: Vec<Leaf>| Request::Sync {
+        stream,
+        epoch: Epoch(1),
+        floor: Lsn(3),
+        from: Lsn(3),
+        entries: vec![records(&[b"c", b"d"])],
+        leaves,
+        head: Lsn(4),
+        chain_head: LinkIndex(1),
+        complete: true,
+        certified: Some(certified),
+        runs: Vec::new(),
+    };
+    let leaves = vec![leaf(stream, 1, b"a"), leaf(stream, 2, b"b")];
+    let certified = head(root(stream, &payloads));
+    // Leaves that disagree with the certified root stay out of the ledger.
+    learner.send(sync(
+        certified.clone(),
+        vec![leaf(stream, 1, b"a"), leaf(stream, 2, b"forged")],
+    ));
+    assert_eq!(
+        learner.send(Request::Leaves {
+            stream,
+            from: Lsn(1),
+            max: 10
+        }),
+        Reply::Refused(Refusal::Gap { head: Lsn(0) })
+    );
+    let mut learner = reopen(learner);
+    learner.send(Request::Seal {
+        stream,
+        epoch: Epoch(2),
+        proposal: 1,
+        chain_head: LinkIndex(1),
+        certified: None,
+        ensemble: MEMBERS,
+    });
+    let resync = |certified, leaves| match sync(certified, leaves) {
+        Request::Sync {
+            stream,
+            floor,
+            from,
+            entries,
+            leaves,
+            head,
+            chain_head,
+            complete,
+            certified,
+            runs,
+            ..
+        } => Request::Sync {
+            stream,
+            epoch: Epoch(2),
+            floor,
+            from,
+            entries,
+            leaves,
+            head,
+            chain_head,
+            complete,
+            certified,
+            runs,
+        },
+        _ => unreachable!(),
+    };
+    learner.send(resync(certified, leaves.clone()));
+    assert_eq!(
+        learner.send(Request::Leaves {
+            stream,
+            from: Lsn(1),
+            max: 10
+        }),
+        Reply::Leaves {
+            leaves: payloads
+                .iter()
+                .enumerate()
+                .map(|(index, payload)| leaf(stream, index as u64 + 1, payload))
+                .collect()
+        }
+    );
+    let Reply::Checked(view) = learner.send(check(stream)) else {
+        panic!("missing learner copy");
+    };
+    assert!(view.ledger_complete);
+}
+
+#[test]
+fn link_frames_and_certified_heads_survive_replay_and_checkpoints() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let first = seal_link(stream);
+    let head = Certificate {
+        statement: Statement::Head(TreeHead {
+            stream,
+            size: 2,
+            root: root(stream, &[b"a", b"b"]),
+            link: LinkIndex(1),
+            digest: first.digest(),
+        }),
+        shares: Vec::new(),
+    };
+    let certified_link = certify(&first, &MEMBERS[..2]);
+    let piggyback = Request::Append {
+        stream,
+        epoch: Epoch(1),
+        at: Lsn(3),
+        entries: Vec::new(),
+        head: Lsn(2),
+        chain_head: LinkIndex(1),
+        certified: Some(Certified {
+            head: head.clone(),
+            links: vec![certified_link.clone()],
+        }),
+    };
+    assert!(matches!(test.send(piggyback), Reply::Appended { .. }));
+    let expect = |test: &mut Harness| {
+        let Reply::Checked(view) = test.send(check(stream)) else {
+            panic!("missing stream");
+        };
+        assert_eq!(view.certified.as_ref(), Some(&head));
+        assert_eq!(
+            (view.chain_tail, view.chain_head),
+            (LinkIndex(1), LinkIndex(1))
+        );
+        assert_eq!(
+            test.send(Request::Chain {
+                stream,
+                from: LinkIndex(0)
+            }),
+            Reply::Chain {
+                genesis: genesis(stream),
+                links: vec![certified_link.clone()],
+            }
+        );
+    };
+    expect(&mut test);
+    // Replay from the WAL.
+    let mut test = reopen(test);
+    expect(&mut test);
+    // Replay from a checkpoint.
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    test.engine.drain_checkpoints().unwrap();
+    let mut test = reopen(test);
+    expect(&mut test);
+}
+
+#[test]
+fn sync_installs_adopted_links_after_checking_their_linkage() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    test.batch([create(stream), seal(stream, 2)]);
+    let first = seal_link(stream);
+    let second = link(
+        stream,
+        2,
+        first.digest(),
+        2,
+        2,
+        LinkKind::Seal {
+            proposal: 1,
+            identity: CLIENT.clone(),
+        },
+    );
+    let sync = |links: Vec<Link>| Request::Sync {
+        stream,
+        epoch: Epoch(2),
+        floor: Lsn(1),
+        from: Lsn(1),
+        entries: [
+            vec![Entry::Link(links[0].clone()), records(&[b"a", b"b"])],
+            links[1..].iter().cloned().map(Entry::Link).collect(),
+        ]
+        .concat(),
+        leaves: Vec::new(),
+        head: Lsn(0),
+        chain_head: LinkIndex(0),
+        complete: true,
+        certified: None,
+        runs: Vec::new(),
+    };
+    let unlinked = link(stream, 2, [3; 32], 2, 2, LinkKind::Delete);
+    assert_eq!(
+        test.send(sync(vec![first.clone(), unlinked])),
+        Reply::Refused(Refusal::Conflict { head: Lsn(0) })
+    );
+    assert_eq!(test.send(sync(vec![first.clone(), second])), synced(Lsn(2)));
+    let Reply::Checked(view) = test.send(check(stream)) else {
+        panic!("missing stream");
+    };
+    assert_eq!(view.chain_tail, LinkIndex(2));
+    // Records after the first Seal link take its epoch.
+    assert_eq!(
+        test.send(recover(stream, 2, 1)),
+        Reply::Entries {
+            floor: Lsn(1),
+            entries: vec![
+                Entry::Link(first),
+                records(&[b"a", b"b"]),
+                Entry::Link(test_link(&test, stream, 2)),
+            ],
+            head: Lsn(0),
+        }
+    );
+    let record = test.engine.streams[&stream].record(Lsn(1)).unwrap();
+    assert_eq!(record.epoch, Epoch(1));
+}
+
+fn test_link(test: &Harness, stream: StreamId, index: u64) -> Link {
+    test.engine.streams[&stream]
+        .chain
+        .as_ref()
+        .unwrap()
+        .link(LinkIndex(index))
+        .unwrap()
+        .link
+        .clone()
+}
+
+#[test]
+fn idle_time_counts_from_the_last_change() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    test.writer(stream);
+    test.engine
+        .streams
+        .get_mut(&stream)
+        .unwrap()
+        .age(Duration::from_secs(5));
+    let Reply::Checked(view) = test.signed([check(stream)]).pop().unwrap() else {
+        panic!("missing stream");
+    };
+    assert!(view.idle_ms >= 5000, "idle for {} ms", view.idle_ms);
+    test.send(append(stream, 1, 1, &[b"record"], 0));
+    let Reply::Checked(view) = test.signed([check(stream)]).pop().unwrap() else {
+        panic!("missing stream");
+    };
+    assert!(view.idle_ms < 5000, "an append resets the idle time");
+}
+
+#[test]
+fn a_timed_entry_needs_samples_under_the_chain_attestation_keys() {
+    use crate::stream::timed::{TimedEvidence, TimedOrigin, TimedOriginal, TimedSample};
+    let attestation = |keeper: KeeperId| test_signer(KeeperId(keeper.0 + 100));
+    let members = MEMBERS.map(|keeper| Member {
+        attestation: Some(attestation(keeper).public_key()),
+        ..member(keeper)
+    });
+    let genesis = journal_history::genesis(
+        journal_history::JournalId(1),
+        &CLIENT,
+        90,
+        LinkIndex(0),
+        &members,
+    );
+    let stream = genesis.stream_id();
+    GENESES.lock().insert(stream, genesis);
+    let mut test = Harness::new(Limits::default());
+    test.writer(stream);
+    let payload = Bytes::from_static(b"timed");
+    let original = TimedOriginal {
+        stream,
+        epoch: Epoch(1),
+        at: Lsn(1),
+        payload_sha256: Sha256::digest(&payload).into(),
+        exclusive_journal_cutoff_micros: 1000,
+        original_receiver_certificate_sha256: [7; 32],
+    };
+    let origin = TimedOrigin {
+        original,
+        ensemble: MEMBERS,
+        proposal: 1,
+    };
+    let evidence = |sign: &dyn Fn(KeeperId) -> Signer| {
+        Arc::new(TimedEvidence {
+            origin,
+            samples: [MEMBERS[0], MEMBERS[1]].map(|keeper| TimedSample {
+                upper_micros: 100,
+                signature: sign(keeper).sign(&origin.statement(keeper, 100)),
+            }),
+        })
+    };
+    let timed = |evidence| {
+        entries(
+            stream,
+            1,
+            1,
+            vec![Entry::Timed {
+                evidence,
+                payload: payload.clone(),
+            }],
+            0,
+            0,
+        )
+    };
+    assert_eq!(
+        test.send(timed(evidence(&test_signer))),
+        Reply::Refused(Refusal::Unauthorized),
+        "samples under the history keys, not the attestation keys"
+    );
+    assert!(matches!(
+        test.send(timed(evidence(&attestation))),
+        Reply::Appended { tail: Lsn(1), .. }
+    ));
+}

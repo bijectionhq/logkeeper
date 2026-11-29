@@ -214,24 +214,29 @@ pub async fn repair_stream(
     ) else {
         return Outcome::Failed(format!("ensemble {ensemble:?} does not name {lost:?}"));
     };
-    let views =
-        futures::future::join_all(survivors.map(|keeper| check(transport, keeper, stream))).await;
-    let views: Vec<_> = views.into_iter().flatten().collect();
+    let views = futures::future::join_all(
+        survivors.map(|keeper| async move { (keeper, check(transport, keeper, stream).await) }),
+    )
+    .await;
+    let members: Vec<_> = views
+        .iter()
+        .filter_map(|(keeper, view)| view.as_ref().filter(|view| view.ensemble.contains(keeper)))
+        .collect();
+    let views: Vec<_> = views.iter().filter_map(|(_, view)| view.as_ref()).collect();
     let mut floor = views
         .iter()
         .filter_map(|view| view.promised.as_ref().map(|(epoch, ..)| *epoch))
         .max()
         .unwrap_or(Epoch(0));
     // A move interrupted after a survivor installed it names its learner. Resume it.
-    let resumed = views
+    let resumed = members
         .iter()
-        .filter(|view| !view.learner)
         .find_map(|view| learner_of(ensemble, lost, view.ensemble));
     if views.len() == 2 && views.iter().all(|view| !view.ensemble.contains(&lost)) {
         if let Some(learner) = resumed {
             if check(transport, learner, stream)
                 .await
-                .is_some_and(|view| !view.learner && view.ensemble == views[0].ensemble)
+                .is_some_and(|view| view.ensemble.contains(&learner) && view.ensemble == views[0].ensemble)
             {
                 return Outcome::AlreadyRepaired;
             }

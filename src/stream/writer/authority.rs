@@ -215,7 +215,7 @@ impl Writer {
                 .iter()
                 .enumerate()
                 .all(|(i, id)| id.0 != 0 && !ensemble[..i].contains(id));
-            if view.learner || !ensemble.contains(&keeper) || !distinct {
+            if !ensemble.contains(&keeper) || !distinct {
                 continue;
             }
             reports.push(ensemble);

@@ -72,6 +72,8 @@ The area READMEs describe the checked production functions and Lean mappings.
 - [Ordered trim](ordered_trim/README.md)
 - [Ordered writer](ordered_writer/README.md)
 - [Prefix agreement](prefix_agreement/README.md)
+- [Stream chain rules](stream_chain/README.md)
+- [Stream keeper rules](stream_keeper/README.md)
 - [Receipt signatures and repair keys](receipt_signatures/README.md)
 - [Rotation slot evidence](rotation_slot_evidence/README.md)
 - [Voter slot header](voter_slot_header/README.md)

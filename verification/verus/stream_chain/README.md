@@ -1,0 +1,36 @@
+# Stream chain verification
+
+`proof.rs` imports the shipped `src/stream/keeper/chain.rs`. The harness verifies
+the keeper's chain rules from `verification/writer-driven-endgame.md`, sections
+3.1, 4.4 and 4.5:
+
+- **Accept rule.** A link continues the chain tail with the previous digest, sits at
+  the record tail and follows no `Delete` (`link_follows`); an `Append` link carries
+  the promised epoch, and a `Seal` link names the promise exactly
+  (`link_under_promise`).
+- **Publication cut.** A publication `(head, chain_head)` holds the link at its
+  chain head, and no link above the chain head lies below the head
+  (`publication_cut`).
+- **Sign only committed facts.** The signed size is the committed head
+  (`signed_size`); a head statement needs membership in the ensemble at the chain
+  head, a valid cut and the leaves through the head (`may_sign_head`); a link
+  statement enters the round in which the link commits, from a member of the
+  ensemble before it (`may_sign_link`).
+- **Admission and staleness.** A learner admits itself only with a complete ledger
+  and the whole assigned tail (`may_admit`); a seal behind the committed chain head
+  is stale (`stale`); a committed link is never replaced (`may_replace_link`).
+
+`laws.rs` states the independent checks. Each control changes one shipped
+function and its contract together, so production still verifies and the
+matching law fails. The Lean model of reconfiguration is P4's
+(`StreamReconfiguration`); until it lands the laws have no Lean counterpart.
+
+The Rust tests in `src/stream/keeper/tests/chain.rs` exercise the full rules:
+link acceptance, round shares, the tombstone, join, discard, proof reads and
+replay.
+
+Run from the repository root:
+
+```sh
+python3 verification/verus/run.py --verus /Users/sachaichbiah/code/codesign-agents/tools/verus stream_chain
+```

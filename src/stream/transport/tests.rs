@@ -120,7 +120,8 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         "tls": { "certificate": server.certificate, "private_key": server.private_key, "ca": server.ca },
         "clients": [CLIENT, READ_ONLY],
         "writers": [CLIENT],
-        "limits": { "stream_quota_bytes": 1024, "max_record_bytes": 128, "round_bytes_per_stream": 256, "round_requests": 64 }
+        "limits": { "stream_quota_bytes": 1024, "max_record_bytes": 128, "round_bytes_per_stream": 256, "round_requests": 64 },
+        "history": { "keys": [crate::stream::keeper::test_history_key(dir, id)] }
     })).unwrap()).unwrap();
     let config = Config::read(&path).unwrap();
     assert_eq!(config.listen, address);
@@ -175,7 +176,11 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
             )
             .await
             .unwrap(),
-        Reply::synced(Lsn(0))
+        Reply::Synced {
+            tail: Lsn(0),
+            shares: Vec::new(),
+            admission: None,
+        }
     );
     assert_eq!(
         transport
@@ -193,7 +198,12 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
             )
             .await
             .unwrap(),
-        Reply::appended(Lsn(1))
+        Reply::Appended {
+            tail: Lsn(1),
+            chain_tail: LinkIndex(0),
+            shares: Vec::new(),
+            admission: None,
+        }
     );
     let read = Request::Read {
         stream,
@@ -322,6 +332,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
             clients: vec![CLIENT.into(), successor_uri.into(), READ_ONLY.into()],
             writers: vec![CLIENT.into(), successor_uri.into()],
             limits: Limits::default(),
+            history: test_history(dir, keeper),
             timed_original: None,
             sync_mode: SyncMode::Fsync,
             authenticated: None,
@@ -464,6 +475,7 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
         clients: vec![CLIENT.into(), READ_ONLY.into()],
         writers: vec![CLIENT.into()],
         limits,
+        history: test_history(dir, keeper),
         timed_original: None,
         sync_mode: SyncMode::Fsync,
         authenticated: None,
@@ -513,8 +525,18 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
 
     let stream = StreamId(1000);
     let observer = TcpTransport::new(&reader, [(id, proxy.to_string())], deadline).unwrap();
+    // The idle time is a clock reading; compare the rest of the view.
+    let idle = |reply: Reply| match reply {
+        Reply::Envelope(mut replies) => {
+            if let Some(Reply::Checked(view)) = replies.first_mut() {
+                view.idle_ms = 0;
+            }
+            Reply::Envelope(replies)
+        }
+        reply => reply,
+    };
     assert_eq!(
-        observer
+        idle(observer
             .call(
                 id,
                 Request::Envelope(vec![
@@ -539,7 +561,7 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
                 ])
             )
             .await
-            .unwrap(),
+            .unwrap()),
         Reply::Envelope(vec![
             Reply::Checked(StreamView {
                 promised: None,
@@ -550,11 +572,10 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
                 chain_tail: LinkIndex(0),
                 chain_head: LinkIndex(0),
                 certified: None,
-                ledger_complete: false,
+                ledger_complete: true,
                 idle_ms: 0,
                 runs: Vec::new(),
                 ensemble,
-                learner: false,
             }),
             Reply::Refused(Refusal::Unauthorized),
             Reply::Records {
@@ -625,6 +646,7 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
             clients: vec![CLIENT.into(), repairer_uri.into()],
             writers: vec![CLIENT.into(), repairer_uri.into()],
             limits: Limits::default(),
+            history: test_history(dir, keeper),
             timed_original: None,
             sync_mode: SyncMode::Fsync,
             authenticated: None,
@@ -754,5 +776,14 @@ fn journal_urls_accept_named_entries_and_spares() {
         "logkeeper+tls://a:1/x,b:2,c:3",
     ] {
         assert!(journal_url(invalid).is_err(), "accepted {invalid}");
+    }
+}
+
+fn test_history(dir: &Path, keeper: uuid::Uuid) -> HistoryConfig {
+    HistoryConfig {
+        keys: vec![crate::stream::keeper::test_history_key(
+            dir,
+            KeeperId(keeper.as_u128()),
+        )],
     }
 }

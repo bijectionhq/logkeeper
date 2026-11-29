@@ -7,7 +7,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 39,
+  "min_verified_functions": 43,
   "controls": {
     "reuse-deleted-stream": {
       "defect": "Create passes a tombstone.",
@@ -698,6 +698,52 @@
         }
       ],
       "min_verified_functions": 38
+    },
+    "create-without-a-held-key": {
+      "defect": "Create admits a member under a key the keeper does not hold.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/rules.rs",
+          "find": "    named && key_held && !deleted && !departed\n}",
+          "replace": "    let _ = key_held;\n    named && !deleted && !departed\n}"
+        },
+        {
+          "file": "src/stream/keeper/rules.rs",
+          "find": "    ensures out == (named && key_held && !deleted && !departed)\n",
+          "replace": "    ensures out == (named && !deleted && !departed)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_keeper/laws.rs",
+          "function": "create_admits_only_a_named_member_under_a_held_key",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 42
+    },
+    "discard-with-a-short-authority": {
+      "defect": "Discard accepts an authority shorter than the committed chain.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/rules.rs",
+          "find": "    !member_of_tip && authority_links >= committed\n}",
+          "replace": "    let _ = (authority_links, committed);\n    !member_of_tip\n}"
+        },
+        {
+          "file": "src/stream/keeper/rules.rs",
+          "find": "    ensures out == (!member_of_tip && authority_links >= committed)\n",
+          "replace": "    ensures out == !member_of_tip\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_keeper/laws.rs",
+          "function": "discard_needs_a_tip_without_this_keeper_covering_its_chain",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 42
     }
   }
 }

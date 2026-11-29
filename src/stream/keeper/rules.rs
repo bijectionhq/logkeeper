@@ -7,6 +7,24 @@ pub(crate) fn live(deleted: bool) -> bool {
     !deleted
 }
 
+/// Create admits a genesis member under a history key it holds, and never
+/// over a tombstone or a departed copy (section 4.2).
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (named && key_held && !deleted && !departed)
+))]
+pub(crate) fn may_create(named: bool, key_held: bool, deleted: bool, departed: bool) -> bool {
+    named && key_held && !deleted && !departed
+}
+
+/// Discard drops a copy only when the verified tip excludes this keeper and
+/// covers its committed chain (section 5.7).
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (!member_of_tip && authority_links >= committed)
+))]
+pub(crate) fn may_discard(member_of_tip: bool, authority_links: u64, committed: u64) -> bool {
+    !member_of_tip && authority_links >= committed
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (!has_promise || current < epoch || (current == epoch && same_identity))
 ))]
@@ -223,7 +241,7 @@ pub(crate) fn decide_replace(
 pub use implementation::Limits;
 #[cfg(not(verus_keep_ghost))]
 pub(super) use implementation::{
-    Decision, StreamView, decide, installs_floor, last, promised, valid_limits,
+    Decision, Plan, StreamView, decide, installs_floor, last, promised, valid_limits, valid_runs,
 };
 
 #[cfg(verus_keep_ghost)]
@@ -289,8 +307,6 @@ mod implementation {
         codec::PAGE_BYTES,
         wire::{self, *},
     };
-    use bytes::Bytes;
-    use journal_history::StreamGenesis;
 
     /// Byte limits are per stream. The request limit bounds each round queue.
     #[derive(Clone, Copy, Debug)]
@@ -317,6 +333,27 @@ mod implementation {
         }
     }
 
+    /// What an Append's or Sync's entries do to the held history, found by
+    /// comparing them with the retained records and the chain.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Plan {
+        /// The record tail after an Append, or the last record of a Sync.
+        pub tail: Lsn,
+        /// The chain tail after the request.
+        pub chain_tail: LinkIndex,
+        /// Whether an Append extends the held entries.
+        pub extends: bool,
+        /// The stored lengths of the new records of an Append, or of every
+        /// record of a Sync.
+        pub lens: Vec<usize>,
+        /// Whether a Sync's records at or below the compared bound equal the held ones.
+        pub identical: bool,
+        /// Whether the request's `(head, chain_head)` is a publication cut.
+        pub cut: bool,
+        /// Whether a Sync's links are all held, for a retry at the synced epoch.
+        pub synced_links: bool,
+    }
+
     /// A projection of the stream plus facts obtained by comparing retained payloads.
     pub(crate) struct StreamView<'a> {
         pub keeper: KeeperId,
@@ -328,6 +365,12 @@ mod implementation {
         pub seal_allowed: bool,
         pub identical: bool,
         pub retained_bytes: u64,
+        /// An Append's or Sync's entries checked against the held history.
+        pub plan: Option<Result<Plan, Refusal>>,
+        /// For a Seal, the links this keeper committed after the caller's chain head.
+        pub stale: Option<Vec<CertifiedLink>>,
+        /// The request carries a certificate this keeper does not hold.
+        pub certified: bool,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -361,6 +404,23 @@ mod implementation {
         valid_ensemble_ids(first, second, third)
     }
 
+    fn synced(tail: Lsn) -> Decision {
+        Decision::Reply(Reply::Synced {
+            tail,
+            shares: Vec::new(),
+            admission: None,
+        })
+    }
+
+    fn appended(state: &wire::StreamView) -> Decision {
+        Decision::Reply(Reply::Appended {
+            tail: state.tail,
+            chain_tail: state.chain_tail,
+            shares: Vec::new(),
+            admission: None,
+        })
+    }
+
     // Reserve one LSN to represent the floor of a fully trimmed stream.
     pub(crate) fn last(from: Lsn, count: usize) -> Option<Lsn> {
         from.0
@@ -370,20 +430,17 @@ mod implementation {
             .map(Lsn)
     }
 
-    fn capacity(records: &[Bytes], retained: u64, floor: Lsn, limits: &Limits) -> Option<Decision> {
-        if records
-            .iter()
-            .any(|record| record.len() > limits.max_record_bytes as usize)
-        {
+    fn capacity(lens: &[usize], retained: u64, floor: Lsn, limits: &Limits) -> Option<Decision> {
+        if lens.iter().any(|len| *len > limits.max_record_bytes as usize) {
             return Some(refuse(Refusal::TooLarge {
                 max: limits.max_record_bytes,
             }));
         }
-        let bytes = add_charge(retained, quota_charge(records.len(), |i| records[i].len()));
+        let bytes = add_charge(retained, quota_charge(lens.len(), |i| lens[i]));
         (bytes > limits.stream_quota_bytes).then(|| refuse(Refusal::Full { floor }))
     }
 
-    fn valid_runs(epoch: Epoch, from: Lsn, tail: Lsn, runs: &[EpochRun]) -> bool {
+    pub(crate) fn valid_runs(epoch: Epoch, from: Lsn, tail: Lsn, runs: &[EpochRun]) -> bool {
         let mut next = from.0;
         for run in runs {
             if !valid_epoch_run(run.epoch.0, epoch.0, run.first.0, run.last.0, next, tail.0) {
@@ -409,13 +466,16 @@ mod implementation {
             .is_some_and(|(current, owner, _)| *current == epoch && owner == identity)
     }
 
-    pub(crate) fn decide(view: &StreamView<'_>, request: &Request, limits: &Limits) -> Decision {
-        // Interim (P2 accepts every entry): only one run of records is accepted.
-        if let Request::Append { entries, .. } | Request::Sync { entries, .. } = request
-            && interim_records(entries).is_none()
-        {
-            return refuse(Refusal::Unauthorized);
+    /// The checked entries of an Append or Sync whose promise and floor passed.
+    fn plan<'a>(view: &'a StreamView<'_>, state: &wire::StreamView) -> Result<&'a Plan, Decision> {
+        match &view.plan {
+            Some(Ok(plan)) => Ok(plan),
+            Some(Err(refusal)) => Err(refuse(refusal.clone())),
+            None => Err(refuse(Refusal::Conflict { head: state.head })),
         }
+    }
+
+    pub(crate) fn decide(view: &StreamView<'_>, request: &Request, limits: &Limits) -> Decision {
         if let Request::Delete { ensemble, .. } = request {
             if let Some(state) = view.durable {
                 if *ensemble != state.ensemble {
@@ -436,21 +496,6 @@ mod implementation {
         }
         if !live(view.deleted) {
             return refuse(Refusal::Deleted);
-        }
-        // Interim (P2 checks the genesis keys against the keeper's own and
-        // persists the chain): a genesis member creates the stream it names.
-        if let Request::Create { genesis } = request {
-            if view.durable.is_some() {
-                return Decision::Reply(Reply::Created);
-            }
-            let member = StreamGenesis::parse(genesis)
-                .map(|genesis| genesis.ensemble.map(|member| member.keeper))
-                .is_ok_and(|ensemble| valid_ensemble(&ensemble) && ensemble.contains(&view.keeper));
-            return if member {
-                Decision::Persist
-            } else {
-                refuse(Refusal::Unauthorized)
-            };
         }
         if let Request::CreateCopy { ensemble, .. } = request {
             if view.durable.is_some() {
@@ -479,6 +524,11 @@ mod implementation {
                 if *ensemble != state.ensemble {
                     return wrong_ensemble(state);
                 }
+                if let Some(links) = &view.stale {
+                    return refuse(Refusal::Stale {
+                        links: links.clone(),
+                    });
+                }
                 let current = state.promised.as_ref().map_or(0, |(current, ..)| current.0);
                 let identical = state.promised.as_ref().is_some_and(|(current, owner, id)| {
                     seal_matches(current == epoch && owner == view.identity, *id, *proposal)
@@ -486,8 +536,11 @@ mod implementation {
                 if !may_seal(state.promised.is_some(), current, epoch.0, identical) {
                     return fenced(state);
                 }
-                if identical {
-                    Decision::Reply(Reply::sealed(state.clone()))
+                if identical && !view.certified {
+                    Decision::Reply(Reply::Sealed {
+                        view: state.clone(),
+                        shares: Vec::new(),
+                    })
                 } else {
                     Decision::Persist
                 }
@@ -496,28 +549,22 @@ mod implementation {
                 epoch,
                 floor,
                 from,
-                entries,
-                runs,
                 head,
                 complete,
                 ..
             } => {
-                let records = interim_records(entries).unwrap_or(&[]);
                 if !promised(*epoch) {
                     return fenced(state);
                 }
                 // A synced replica can skip a prefix that the writer has already trimmed.
                 // This Sync form never replaces the retained suffix or lowers the head.
                 if installs_floor(state, request) {
-                    return if *floor > state.floor {
+                    return if *floor > state.floor || view.certified {
                         Decision::Persist
                     } else {
-                        Decision::Reply(Reply::synced(state.tail))
+                        synced(state.tail)
                     };
                 }
-                let Some(tail) = last(*from, records.len()) else {
-                    return refuse(Refusal::Gap { head: state.head });
-                };
                 let (floor, image_tail) =
                     view.staged.map_or((*floor, state.tail), |(staged, tail)| {
                         (staged.max(*floor), tail)
@@ -525,46 +572,47 @@ mod implementation {
                 if floor.0 == 0 || floor > *from || *from < state.floor {
                     return refuse(Refusal::BelowFloor { floor: state.floor });
                 }
-                if !sync_head_valid(state.head.0, head.0, tail.0, floor.0) {
+                let plan = match plan(view, state) {
+                    Ok(plan) => plan,
+                    Err(refusal) => return refusal,
+                };
+                let tail = plan.tail;
+                if !sync_head_valid(state.head.0, head.0, tail.0, floor.0) || !plan.cut {
                     return refuse(Refusal::AboveHead { head: state.head });
                 }
                 if *from > Lsn(image_tail.0 + 1) && *from != floor {
                     return refuse(Refusal::Gap { head: state.head });
                 }
-                if !valid_runs(*epoch, *from, tail, runs)
-                    || !preserves_head(from.0, state.head.0, view.identical)
-                {
+                if !preserves_head(from.0, state.head.0, view.identical) {
                     return refuse(Refusal::Conflict { head: state.head });
                 }
                 if state.synced == Some(*epoch) {
                     return if *complete
                         && view.identical
+                        && plan.synced_links
                         && tail <= state.tail
                         && *head == state.head
                         && floor <= state.floor
                     {
-                        Decision::Reply(Reply::synced(state.tail))
+                        synced(state.tail)
                     } else {
                         refuse(Refusal::Conflict { head: state.head })
                     };
                 }
                 let start = sync_start(from.0, floor.0, state.floor.0, state.head.0);
-                let skip = retained_offset(from.0, records.len(), start);
-                capacity(&records[skip..], view.retained_bytes, state.floor, limits)
+                let skip = retained_offset(from.0, plan.lens.len(), start);
+                capacity(&plan.lens[skip..], view.retained_bytes, state.floor, limits)
                     .unwrap_or(Decision::Persist)
             }
             Request::Append {
                 epoch,
                 at,
-                entries,
                 head,
+                chain_head,
                 ..
             } => {
-                let records = interim_records(entries).unwrap_or(&[]);
-                if !may_append(
-                    promised(*epoch),
-                    state.synced == Some(*epoch) && !state.learner,
-                ) {
+                // A synced learner accepts; the proposer decides what counts.
+                if !may_append(promised(*epoch), state.synced == Some(*epoch)) {
                     return if promised(*epoch) {
                         refuse(Refusal::NotSynced)
                     } else {
@@ -574,38 +622,29 @@ mod implementation {
                 if *at < state.floor {
                     return refuse(Refusal::BelowFloor { floor: state.floor });
                 }
-                let Some(last) = last(*at, records.len()) else {
-                    return refuse(Refusal::Gap { head: state.head });
+                let plan = match plan(view, state) {
+                    Ok(plan) => plan,
+                    Err(refusal) => return refusal,
                 };
-                let next = Lsn(state.tail.0 + 1);
-                if *at > next {
-                    return refuse(Refusal::Gap { head: state.head });
-                }
-                if *at < next
-                    && !records.is_empty()
-                    && !append_retry(!records.is_empty(), last.0, state.tail.0, view.identical)
-                {
-                    return refuse(Refusal::Conflict { head: state.head });
-                }
-                let tail = state.tail.max(last);
-                if *head > tail {
+                if *head > plan.tail || !plan.cut {
                     return refuse(Refusal::AboveHead { head: state.head });
                 }
-                if *at < next || records.is_empty() {
-                    return if *head > state.head {
+                if !plan.extends {
+                    return if *head > state.head || *chain_head > state.chain_head || view.certified
+                    {
                         Decision::Persist
                     } else {
-                        Decision::Reply(Reply::appended(state.tail))
+                        appended(state)
                     };
                 }
-                capacity(records, view.retained_bytes, state.floor, limits)
+                capacity(&plan.lens, view.retained_bytes, state.floor, limits)
                     .unwrap_or(Decision::Persist)
             }
             Request::Trim { epoch, through, .. } => {
                 if !promised(*epoch) {
                     return fenced(state);
                 }
-                if state.synced != Some(*epoch) || state.learner {
+                if state.synced != Some(*epoch) {
                     return refuse(Refusal::NotSynced);
                 }
                 if !may_trim(through.0, state.head.0) {
@@ -660,24 +699,24 @@ mod implementation {
                     ReplaceDecision::Persist => Decision::Persist,
                 }
             }
-            // `Keeper::call` splits envelopes and answers listings before any per-stream decision.
-            // Interim: P2 serves `Join`, `Discard` and the proof reads.
+            // The keeper decides the chain requests from the chain, serves the
+            // proof reads from its ledger, and splits envelopes and answers
+            // listings before any per-stream decision.
             Request::Envelope(_)
+            | Request::Create { .. }
             | Request::Join { .. }
+            | Request::Discard { .. }
             | Request::Chain { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }
-            | Request::Discard { .. }
             | Request::List { .. }
             | Request::Authenticated { .. }
             | Request::StageOriginal { .. }
             | Request::AppendOriginal { .. }
             | Request::SyncOriginal { .. }
             | Request::ProveOriginal { .. } => refuse(Refusal::Unauthorized),
-            Request::Create { .. } | Request::CreateCopy { .. } | Request::Delete { .. } => {
-                unreachable!()
-            }
+            Request::CreateCopy { .. } | Request::Delete { .. } => unreachable!(),
         }
     }
 

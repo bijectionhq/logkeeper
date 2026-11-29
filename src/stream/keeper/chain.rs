@@ -1,0 +1,336 @@
+//! A stream's chain on its keeper: the genesis and the links accepted into
+//! the keeper log, with the certificates writers piggybacked. Links take no
+//! LSN; each records `at`, the LSN of the record before it. Design:
+//! `verification/writer-driven-endgame.md`, sections 3, 4.4 and 4.5.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// Accept rule (section 4.5, rule 1): a link continues the chain tail, sits
+/// at the record tail and follows no `Delete`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    !deleted && index as int == chain_tail as int + 1 && previous_matches && at == tail
+)))]
+pub(crate) fn link_follows(
+    index: u64,
+    chain_tail: u64,
+    previous_matches: bool,
+    at: u64,
+    tail: u64,
+    deleted: bool,
+) -> bool {
+    !deleted && chain_tail < u64::MAX && index == chain_tail + 1 && previous_matches && at == tail
+}
+
+/// An `Append` link carries the promised epoch, and a `Seal` link names the
+/// promise exactly.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    epoch == promised && (!seal || (same_identity && same_proposal))
+)))]
+pub(crate) fn link_under_promise(
+    epoch: u64,
+    promised: u64,
+    seal: bool,
+    same_identity: bool,
+    same_proposal: bool,
+) -> bool {
+    epoch == promised && (!seal || (same_identity && same_proposal))
+}
+
+/// Publication rule (section 3.1): the cut `(head, chain_head)` holds the link
+/// at `chain_head` (`at_head_link <= head`), and no link above it lies below
+/// `head` (`next_at >= head` when that link exists).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    chain_head <= chain_tail && at_head_link <= head && (!has_next || next_at >= head)
+)))]
+pub(crate) fn publication_cut(
+    head: u64,
+    chain_head: u64,
+    chain_tail: u64,
+    at_head_link: u64,
+    has_next: bool,
+    next_at: u64,
+) -> bool {
+    chain_head <= chain_tail && at_head_link <= head && (!has_next || next_at >= head)
+}
+
+/// Sign only committed facts (section 4.5, rule 2): the signed size is the
+/// committed head, never the accepted tail.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == head))]
+pub(crate) fn signed_size(head: u64, _tail: u64) -> u64 {
+    head
+}
+
+/// A head statement enters a round only for a member of the ensemble at the
+/// committed chain head, over a valid committed cut whose leaves it holds.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    changed && member && cut && ledger_through_head
+)))]
+pub(crate) fn may_sign_head(
+    changed: bool,
+    member: bool,
+    cut: bool,
+    ledger_through_head: bool,
+) -> bool {
+    changed && member && cut && ledger_through_head
+}
+
+/// A link statement enters a round only when the link committed in it and
+/// this keeper belongs to the ensemble before the link.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    signed < index && index <= chain_head && member_before
+)))]
+pub(crate) fn may_sign_link(index: u64, signed: u64, chain_head: u64, member_before: bool) -> bool {
+    signed < index && index <= chain_head && member_before
+}
+
+/// A learner admits itself only while its ledger is complete and it holds the
+/// whole assigned tail (section 5.3).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    learner && ledger_complete && tail == assigned
+)))]
+pub(crate) fn may_admit(learner: bool, ledger_complete: bool, tail: u64, assigned: u64) -> bool {
+    learner && ledger_complete && tail == assigned
+}
+
+/// A seal from a proposer whose chain head is older than this keeper's
+/// committed one is refused as stale (section 5.5).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (requested < chain_head)))]
+pub(crate) fn stale(requested: u64, chain_head: u64) -> bool {
+    requested < chain_head
+}
+
+/// A committed link is never replaced (section 4.5, rule 3).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (index > chain_head || identical)))]
+pub(crate) fn may_replace_link(index: u64, chain_head: u64, identical: bool) -> bool {
+    index > chain_head || identical
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) use implementation::*;
+
+#[cfg(not(verus_keep_ghost))]
+mod implementation {
+    use sha2::{Digest as _, Sha256};
+
+    use journal_history::{
+        Anchor, Ensemble, Epoch, Genesis, LinkKind, Lsn, Member, Statement, StreamGenesis,
+    };
+
+    use crate::stream::wire::{CertifiedLink, Digest, KeeperId, Link, LinkIndex, StreamId};
+
+    /// A stream's genesis and the links its keeper accepted, with any shares
+    /// writers piggybacked for them. `links[i]` is link `i + 1`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Chain {
+        genesis: Genesis,
+        genesis_digest: Digest,
+        first: Ensemble,
+        journal: bool,
+        links: Vec<CertifiedLink>,
+        digests: Vec<Digest>,
+    }
+
+    impl Chain {
+        /// The chain `[genesis]` of a stream or journal genesis.
+        pub(crate) fn new(genesis: Genesis) -> Option<Self> {
+            let (first, journal) = match StreamGenesis::parse(&genesis) {
+                Ok(fields) => (fields.ensemble, false),
+                Err(_) => (
+                    Anchor::from_bytes(genesis.as_bytes()).ok()?.ensemble(),
+                    true,
+                ),
+            };
+            Some(Self {
+                genesis_digest: Sha256::digest(genesis.as_bytes()).into(),
+                genesis,
+                first,
+                journal,
+                links: Vec::new(),
+                digests: Vec::new(),
+            })
+        }
+
+        /// A chain from stored parts. The links are trusted: they were
+        /// checked before they were persisted.
+        pub(crate) fn restore(genesis: Genesis, links: Vec<CertifiedLink>) -> Option<Self> {
+            let mut chain = Self::new(genesis)?;
+            for link in links {
+                chain.push(link);
+            }
+            Some(chain)
+        }
+
+        pub(crate) fn stream(&self) -> StreamId {
+            self.genesis.stream_id()
+        }
+
+        pub(crate) fn genesis(&self) -> &Genesis {
+            &self.genesis
+        }
+
+        /// Whether this is the journal stream, the only one with roster links.
+        pub(crate) fn journal(&self) -> bool {
+            self.journal
+        }
+
+        pub(crate) fn links(&self) -> &[CertifiedLink] {
+            &self.links
+        }
+
+        pub(crate) fn tail(&self) -> LinkIndex {
+            LinkIndex(self.links.len() as u64)
+        }
+
+        pub(crate) fn link(&self, index: LinkIndex) -> Option<&CertifiedLink> {
+            self.links
+                .get(usize::try_from(index.0.checked_sub(1)?).ok()?)
+        }
+
+        /// The digest of link `index`; link 0 is the genesis.
+        pub(crate) fn digest(&self, index: LinkIndex) -> Option<Digest> {
+            match index.0 {
+                0 => Some(self.genesis_digest),
+                n => self.digests.get(usize::try_from(n - 1).ok()?).copied(),
+            }
+        }
+
+        /// The `at` of link `index`; the genesis sits at 0.
+        pub(crate) fn at(&self, index: LinkIndex) -> Option<Lsn> {
+            match index.0 {
+                0 => Some(Lsn(0)),
+                _ => self.link(index).map(|link| link.link.at),
+            }
+        }
+
+        /// The ensemble governing the entries after link `index`.
+        pub(crate) fn ensemble(&self, index: LinkIndex) -> Ensemble {
+            let mut ensemble = self.first;
+            for link in self.links.iter().take(index.0 as usize) {
+                if let LinkKind::Reconfigure { slot, member, .. } = &link.link.kind {
+                    ensemble[usize::from(*slot)] = *member;
+                }
+            }
+            ensemble
+        }
+
+        /// This keeper's member entry in the ensemble after link `index`.
+        pub(crate) fn member(&self, index: LinkIndex, keeper: KeeperId) -> Option<Member> {
+            self.ensemble(index)
+                .into_iter()
+                .find(|member| member.keeper == keeper)
+        }
+
+        /// The index of the first `Delete` link, if any.
+        pub(crate) fn delete(&self) -> Option<LinkIndex> {
+            self.links
+                .iter()
+                .position(|link| link.link.kind == LinkKind::Delete)
+                .map(|offset| LinkIndex(offset as u64 + 1))
+        }
+
+        /// The epoch of the record at `at`: that of the last `Seal` link through
+        /// `through` positioned before it.
+        pub(crate) fn epoch_of(&self, at: Lsn, through: LinkIndex) -> Option<Epoch> {
+            self.links
+                .iter()
+                .take(through.0 as usize)
+                .rev()
+                .find(|link| link.link.at < at && matches!(link.link.kind, LinkKind::Seal { .. }))
+                .map(|link| link.link.epoch)
+        }
+
+        /// The first link above `index` whose position is at or below `at`
+        /// would break the publication rule for a cut at `at`.
+        pub(crate) fn next_at(&self, index: LinkIndex) -> Option<Lsn> {
+            self.at(LinkIndex(index.0 + 1))
+                .filter(|_| index < self.tail())
+        }
+
+        pub(crate) fn push(&mut self, link: CertifiedLink) {
+            self.digests.push(link.link.digest());
+            self.links.push(link);
+        }
+
+        /// Keep links `1..=index`.
+        pub(crate) fn truncate(&mut self, index: LinkIndex) {
+            self.links.truncate(index.0 as usize);
+            self.digests.truncate(index.0 as usize);
+        }
+
+        /// Record shares that certify link `index` once they are known.
+        pub(crate) fn certify(&mut self, link: &CertifiedLink) -> bool {
+            let index = link.link.index;
+            match index
+                .0
+                .checked_sub(1)
+                .and_then(|offset| self.links.get_mut(offset as usize))
+            {
+                Some(held) if held.link == link.link && held.shares.len() < link.shares.len() => {
+                    held.shares = link.shares.clone();
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// The links after `index` through `through`, as held.
+        pub(crate) fn after(&self, index: LinkIndex, through: LinkIndex) -> Vec<CertifiedLink> {
+            self.links
+                .iter()
+                .skip(index.0 as usize)
+                .take(through.0.saturating_sub(index.0) as usize)
+                .cloned()
+                .collect()
+        }
+
+        /// The admission statement this keeper signs to join after link `index`.
+        pub(crate) fn admission(&self, index: LinkIndex, member: Member) -> Option<Statement> {
+            Some(Statement::Admission {
+                previous: self.digest(index)?,
+                member,
+            })
+        }
+    }
+
+    /// Whether `link` continues `chain` at the record tail `tail`: index,
+    /// previous digest and position, with no `Delete` before it, and roster
+    /// kinds only in the journal stream.
+    pub(crate) fn follows(chain: &Chain, link: &Link, tail: Lsn) -> bool {
+        let previous = chain.digest(chain.tail());
+        super::link_follows(
+            link.index.0,
+            chain.tail().0,
+            previous == Some(link.previous),
+            link.at.0,
+            tail.0,
+            chain.delete().is_some(),
+        ) && link.stream == chain.stream()
+            && (chain.journal()
+                || !matches!(link.kind, LinkKind::Enroll { .. } | LinkKind::Retire { .. }))
+    }
+
+    /// The `Reconfigure` checks a keeper makes at acceptance: one slot changes,
+    /// the result is a valid ensemble, and the admission verifies under the
+    /// incoming key over the link before it.
+    pub(crate) fn valid_reconfigure(chain: &Chain, link: &Link) -> bool {
+        let LinkKind::Reconfigure {
+            slot,
+            member,
+            admission,
+        } = &link.kind
+        else {
+            return true;
+        };
+        let slot = usize::from(*slot);
+        let mut ensemble = chain.ensemble(chain.tail());
+        if slot >= ensemble.len() || ensemble[slot] == *member || admission.keeper != member.keeper
+        {
+            return false;
+        }
+        ensemble[slot] = *member;
+        journal_history::valid_ensemble(&ensemble)
+            && chain
+                .admission(chain.tail(), *member)
+                .is_some_and(|statement| admission.verify(&statement, &member.key).is_ok())
+    }
+}

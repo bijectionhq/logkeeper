@@ -276,7 +276,7 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
                 .await
             {
                 Ok(Reply::Checked(view)) => assert!(
-                    view.ensemble == next && !view.learner,
+                    view.ensemble == next && view.ensemble.contains(&keeper),
                     "seed {seed}: {keeper:?} holds {:?} for {stream:?}",
                     view.ensemble
                 ),

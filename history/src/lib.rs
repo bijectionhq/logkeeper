@@ -26,7 +26,10 @@ pub use genesis::{
     Anchor, Enrolled, Ensemble, Member, Roster, StreamGenesis, genesis, valid_ensemble,
 };
 pub use proof::{Archive, Authority, Consistency, Cut, Inclusion, Leaf, Timing};
-pub use share::{CERTIFICATE_SIGNERS, Certificate, Share, Signer, Statement, TreeHead, sign_round};
+pub use share::{
+    CERTIFICATE_SIGNERS, Certificate, Share, Signer, Statement, TreeHead, sign_round,
+    verify_signature,
+};
 
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];

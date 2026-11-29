@@ -165,8 +165,7 @@ pub(in crate::stream) fn checked_view(reply: Reply, ensemble: [KeeperId; 3]) -> 
             if view.head <= view.tail
                 && view.floor.0 > 0
                 && view.floor.0 - 1 <= view.head.0
-                && view.ensemble == ensemble
-                && !view.learner =>
+                && view.ensemble == ensemble =>
         {
             Ok(view)
         }

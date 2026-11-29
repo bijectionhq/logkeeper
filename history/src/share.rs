@@ -252,14 +252,27 @@ pub(crate) fn take_shares(input: &mut Take<'_>) -> Result<Vec<Share>, ProofError
     (0..len).map(|_| Share::take(input)).collect()
 }
 
+/// Whether `signature` is `key`'s Ed25519 signature of `message`.
+pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(message, signature)
+        .is_ok()
+}
+
 /// A keeper's private history key.
 pub struct Signer(Ed25519KeyPair);
 
 impl Signer {
+    /// Parses a PKCS#8 v1 or v2 Ed25519 private key.
     pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, ProofError> {
-        Ed25519KeyPair::from_pkcs8(pkcs8)
+        Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
             .map(Self)
             .map_err(|_| ProofError::Encoding)
+    }
+
+    /// The key of a 32-byte Ed25519 seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(Ed25519KeyPair::from_seed_unchecked(seed).expect("any 32-byte seed is a key"))
     }
 
     /// A fresh key and its PKCS#8 document.

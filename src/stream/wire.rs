@@ -14,7 +14,9 @@ pub use journal_history::{
 
 /// One contiguous run of records written under one epoch, used to rank histories at seal.
 ///
-/// Interim: P2 and P3 replace runs with `Seal` links and delete this type.
+/// Interim: P3 part 2 deletes this type once seals append their `Seal` links.
+/// Until then a Sync without runs takes each record's epoch from the last
+/// `Seal` link before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochRun {
     pub epoch: Epoch,
@@ -47,26 +49,6 @@ pub struct Certified {
     pub links: Vec<CertifiedLink>,
 }
 
-/// The records of entries that hold one run of records or nothing.
-///
-/// Interim adapter for the keeper and proposer, which still handle records
-/// only. P2 and P3 delete it when they handle every entry.
-pub fn interim_records(entries: &[Entry]) -> Option<&[Bytes]> {
-    match entries {
-        [] => Some(&[]),
-        [Entry::Records(records)] if !records.is_empty() => Some(records),
-        _ => None,
-    }
-}
-
-/// Interim (P2 and P3): the records of entries that [`interim_records`] accepts.
-pub fn interim_into_records(entries: Vec<Entry>) -> Vec<Bytes> {
-    match entries.into_iter().next() {
-        Some(Entry::Records(records)) => records,
-        _ => Vec::new(),
-    }
-}
-
 /// Entries holding `records`: none for an empty batch.
 pub fn records_entries(records: Vec<Bytes>) -> Vec<Entry> {
     if records.is_empty() {
@@ -76,21 +58,19 @@ pub fn records_entries(records: Vec<Bytes>) -> Vec<Entry> {
     }
 }
 
-/// A member whose key is derived from its keeper ID, for tests whose keepers
-/// hold no history keys.
+/// A member whose key is [`super::keeper::test_signer`]'s, so test keepers
+/// hold it.
 #[cfg(test)]
-fn test_member(keeper: KeeperId) -> journal_history::Member {
-    let mut key = [0; 32];
-    key[..16].copy_from_slice(&keeper.0.to_be_bytes());
+pub(crate) fn test_member(keeper: KeeperId) -> journal_history::Member {
     journal_history::Member {
         keeper,
-        key,
+        key: super::keeper::test_signer(keeper).public_key(),
         attestation: None,
     }
 }
 
-/// Interim test helper (P2 keepers check genesis keys): a genesis of `nonce`
-/// on `ensemble`, with keys derived from the keeper IDs.
+/// Test helper (P3 builds geneses from the verified roster): a genesis of
+/// `nonce` on `ensemble`, with each member's key from [`test_member`].
 #[cfg(test)]
 pub(crate) fn test_genesis(nonce: u128, ensemble: [KeeperId; 3]) -> Genesis {
     let members = ensemble.map(test_member);
@@ -132,7 +112,9 @@ pub enum Request {
     /// Promise `epoch` to this proposer. Refused as stale when this keeper's
     /// committed chain head is newer than `chain_head`.
     ///
-    /// Interim: `ensemble` stays until P2 checks `chain_head` instead.
+    /// Interim: `ensemble` stays until P6 and P9 delete `Replace`, which moves
+    /// a stream without a link; a keeper refuses another ensemble with
+    /// `WrongEnsemble`.
     Seal {
         stream: StreamId,
         epoch: Epoch,
@@ -144,7 +126,8 @@ pub enum Request {
     /// Install a range of entries from the chosen history, and leaves from the
     /// first missing one. `floor` and `head` describe the prefix installed by this chunk.
     ///
-    /// Interim: `runs` covers exactly the records until P2 and P3 rank by links.
+    /// Interim: `runs`, when not empty, covers exactly the records until P3 part 2
+    /// ranks by links.
     Sync {
         stream: StreamId,
         epoch: Epoch,
@@ -240,7 +223,8 @@ pub enum Request {
         stream: StreamId,
         ensemble: [KeeperId; 3],
     },
-    /// Interim (P2 replaces it with the `Delete` link).
+    /// Interim (P3 appends the `Delete` link instead): tombstone the stream
+    /// without a link.
     Delete {
         stream: StreamId,
         ensemble: [KeeperId; 3],
@@ -300,12 +284,12 @@ pub struct StreamView {
     pub ledger_complete: bool,
     /// Time since the promised proposer's last mutation.
     pub idle_ms: u64,
-    /// Interim (P2 and P3 rank by links).
+    /// Interim (P3 part 2 deletes runs).
     pub runs: Vec<EpochRun>,
-    /// Interim (P2 derives the ensemble from the chain).
+    /// Interim (P6 and P9 reconfigure through verified chains):
+    /// the ensemble governing the next entry, from the chain or an interim
+    /// `Replace`. A keeper outside it holds a learner or departed copy.
     pub ensemble: [KeeperId; 3],
-    /// Interim (P2 derives it from the chain).
-    pub learner: bool,
 }
 
 /// The replies to `Seal`, `Sync` and `Append` carry `shares`: this keeper's
@@ -372,47 +356,13 @@ pub enum Reply {
     /// One reply per request of a `Request::Envelope`, in request order.
     Envelope(Vec<Reply>),
     /// Interim (P7).
-    OriginalRecord {
-        evidence: Arc<TimedEvidence>,
-        payload: Bytes,
-    },
-    /// Interim (P7).
     OriginalEvidence(Arc<TimedEvidence>),
-    /// Interim (P2).
+    /// Interim (P3): answers `Request::Delete`.
     Deleted,
     /// Interim (P6 and P9).
     Replaced,
     /// Interim (P5): an `AuthReply` body answering `Request::Authenticated`.
     Authenticated(Bytes),
-}
-
-impl Reply {
-    /// Interim (P2 replies with the round's shares): a `Sealed` reply without shares.
-    pub fn sealed(view: StreamView) -> Self {
-        Self::Sealed {
-            view,
-            shares: Vec::new(),
-        }
-    }
-
-    /// Interim (P2): a `Synced` reply without shares or admission.
-    pub fn synced(tail: Lsn) -> Self {
-        Self::Synced {
-            tail,
-            shares: Vec::new(),
-            admission: None,
-        }
-    }
-
-    /// Interim (P2): an `Appended` reply without links, shares or admission.
-    pub fn appended(tail: Lsn) -> Self {
-        Self::Appended {
-            tail,
-            chain_tail: LinkIndex(0),
-            shares: Vec::new(),
-            admission: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,7 +398,7 @@ pub enum Refusal {
     },
     /// This keeper no longer serves the stream, except chain reads.
     Departed,
-    /// Interim (P2 refuses with `Stale` instead).
+    /// Interim, with `Seal.ensemble` and `StreamView.ensemble`.
     WrongEnsemble {
         ensemble: [KeeperId; 3],
     },

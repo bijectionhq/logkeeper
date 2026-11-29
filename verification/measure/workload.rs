@@ -749,7 +749,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
         async move {
             let stream = stream(id);
             let reply = transport.call(LEARNER, Request::Check { stream, epoch:NEXT }).await;
-            assert!(matches!(reply, Ok(Reply::Checked(view)) if !view.learner && view.head == expected
+            assert!(matches!(reply, Ok(Reply::Checked(view)) if view.head == expected
                 && view.ensemble == [LEARNER, ENSEMBLE[1], ENSEMBLE[2]]), "unrestored learner on {stream:?}");
             let data = transport.call(LEARNER, Request::Read {
                 stream, from: expected, max: 1, wait_ms: 0,
@@ -856,20 +856,35 @@ pub async fn pool(binary: &Path, rtt: Duration, check: bool) -> Result<()> {
     Ok(())
 }
 
-/// Interim: keepers check genesis keys only from P2, so the keys are derived
-/// from the keeper IDs.
+/// The benchmark keeper's history key: a fixed seed from its ID, so the
+/// writer can name it in geneses without asking the keeper.
+fn history_seed(keeper: KeeperId) -> [u8; 32] {
+    let mut seed = [0; 32];
+    seed[..16].copy_from_slice(&keeper.0.to_be_bytes());
+    seed[16..].copy_from_slice(b"logkeeper/bench\0");
+    seed
+}
+
+/// [`history_seed`] as the PKCS#8 v1 file a keeper's `history.keys` names.
+pub(crate) fn history_pkcs8(keeper: KeeperId) -> Vec<u8> {
+    const PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    [&PREFIX[..], &history_seed(keeper)].concat()
+}
+
+/// A benchmark member, under the keeper's history key.
 fn member(keeper: KeeperId) -> journal_history::Member {
-    let mut key = [0; 32];
-    key[..16].copy_from_slice(&keeper.0.to_be_bytes());
     journal_history::Member {
         keeper,
-        key,
+        key: journal_history::Signer::from_seed(&history_seed(keeper)).public_key(),
         attestation: None,
     }
 }
 
-/// The benchmark journal's anchor on `ensemble`. Interim: keepers serve no
-/// journal chain before P2, so writers leave geneses unchecked against it.
+/// The benchmark journal's anchor on `ensemble`. The keepers hold no journal
+/// stream, so writers leave geneses unchecked against it.
 fn anchor(ensemble: [KeeperId; 3]) -> journal_history::Anchor {
     let zones = ["a", "b", "c"];
     journal_history::Anchor::new(
