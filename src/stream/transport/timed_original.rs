@@ -1,7 +1,9 @@
-//! Installed original-write authority for the private stream daemon.
+//! The keeper's timed-original clock mount: the receiver certificate, the
+//! private clock service and the attestation key that signs stage samples.
+//! Readers verify those samples against the attestation key the journal chain
+//! names for this keeper, so there is no trust file.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -12,24 +14,16 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use tokio::runtime::Handle;
 
-use super::{Epoch, History, Identity, Keeper, KeeperId, Limits, SealPolicy, StreamId, invalid};
-use crate::stream::timed::{TimedOriginalClock, TimedOriginalVerifier};
+use super::{KeeperId, StreamId, invalid};
+use crate::stream::timed::TimedOriginalClock;
 
 #[cfg(unix)]
 mod clock;
 
-const MAX_TRUST_BYTES: u64 = 64 * 1024;
-
+/// The `clock` section of a keeper configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TimedOriginalConfig {
-    trust_file: PathBuf,
-    original: Option<OriginalConfig>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OriginalConfig {
+pub struct ClockConfig {
     signer_pkcs8_file: PathBuf,
     receiver_certificate_file: PathBuf,
     receiver_issuer_key: [u8; 32],
@@ -43,141 +37,55 @@ struct OriginalConfig {
     clock_timeout_ms: u64,
 }
 
-// Keep the registry compatible with RTDB_TIMED_ORIGINAL_TRUST_FILE on the
-// paired RTDB adapter. The optional writer limit never grants keeper authority.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustConfiguration {
-    keepers: Vec<TrustedKeeper>,
-    maximum_payload_bytes: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedKeeper {
-    identity: uuid::Uuid,
-    verification_key: [u8; 32],
-}
-
-struct Trust(BTreeMap<u128, [u8; 32]>);
-
-impl Trust {
-    fn read(path: &Path, tls_public_key: &[u8]) -> io::Result<Self> {
-        let bytes = read_mount(path, MAX_TRUST_BYTES, false)?;
-        let config: TrustConfiguration = serde_json::from_slice(&bytes)
-            .map_err(|_| invalid("invalid timed-original keeper trust registry"))?;
-        let mut keys = BTreeMap::new();
-        let mut public_keys = BTreeSet::new();
-        for keeper in config.keepers {
-            if keeper.identity.is_nil()
-                || keeper.verification_key == [0; 32]
-                || keeper.verification_key.as_slice() == tls_public_key
-                || !public_keys.insert(keeper.verification_key)
-                || keys
-                    .insert(keeper.identity.as_u128(), keeper.verification_key)
-                    .is_some()
-            {
-                return Err(invalid(
-                    "invalid or reused timed-original keeper verification key",
-                ));
-            }
-        }
-        if keys.len() < 2 || config.maximum_payload_bytes == Some(0) {
-            return Err(invalid("invalid timed-original keeper trust registry"));
-        }
-        Ok(Self(keys))
-    }
-}
-
-impl TimedOriginalVerifier for Trust {
-    fn verify(&self, keeper: KeeperId, statement: &[u8], signature: &[u8; 64]) -> bool {
-        self.0
-            .get(&keeper.0)
-            .is_some_and(|key| verify_signature(key, statement, signature))
-    }
-}
-
-impl TimedOriginalConfig {
-    pub(crate) fn check_tls_key(&self, tls_public_key: &[u8]) -> io::Result<()> {
-        Trust::read(&self.trust_file, tls_public_key).map(|_| ())
-    }
-
-    /// Loads the installed trust and, when configured, the signing clock.
-    pub(crate) fn authority(
+impl ClockConfig {
+    /// Loads the clock and returns it with its attestation public key. The
+    /// receiver issuer and clock verification keys must be independent of the
+    /// TLS key, of the attestation key and of every key in `reserved`.
+    pub(crate) fn load(
         self,
-        id: KeeperId,
+        keeper: KeeperId,
         tls_public_key: &[u8],
+        reserved: &[[u8; 32]],
         runtime: Handle,
-    ) -> io::Result<crate::stream::consensus::TimedAuthority> {
-        let trust = Trust::read(&self.trust_file, tls_public_key)?;
-        let clock = self
-            .original
-            .map(|original| load_clock(original, id, &trust, tls_public_key, runtime))
-            .transpose()?;
-        Ok(crate::stream::consensus::TimedAuthority {
-            verifier: Arc::new(trust),
-            clock,
-        })
-    }
-
-    pub(super) fn open(
-        self,
-        data: &Path,
-        id: KeeperId,
-        limits: Limits,
-        history: History,
-        policy: Option<Arc<dyn SealPolicy>>,
-        tls_public_key: &[u8],
-        runtime: Handle,
-    ) -> io::Result<Keeper> {
-        let trust = Trust::read(&self.trust_file, tls_public_key)?;
-        let clock = self
-            .original
-            .map(|original| load_clock(original, id, &trust, tls_public_key, runtime))
-            .transpose()?;
-        let policy = policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
-        Keeper::open_with_timed_original(data, id, limits, history, policy, Arc::new(trust), clock)
+    ) -> io::Result<(Arc<dyn TimedOriginalClock>, [u8; 32])> {
+        load_clock(self, keeper, tls_public_key, reserved, runtime)
     }
 }
 
 #[cfg(unix)]
 fn load_clock(
-    original: OriginalConfig,
+    config: ClockConfig,
     keeper: KeeperId,
-    trust: &Trust,
     tls_public_key: &[u8],
+    reserved: &[[u8; 32]],
     runtime: Handle,
-) -> io::Result<Arc<dyn TimedOriginalClock>> {
-    Ok(Arc::new(clock::Clock::load(
-        original,
-        keeper,
-        trust,
-        tls_public_key,
-        runtime,
-    )?))
+) -> io::Result<(Arc<dyn TimedOriginalClock>, [u8; 32])> {
+    let clock = clock::Clock::load(config, keeper, tls_public_key, reserved, runtime)?;
+    let key = clock.public_key();
+    Ok((Arc::new(clock), key))
 }
 
 #[cfg(not(unix))]
 fn load_clock(
-    _: OriginalConfig,
+    _: ClockConfig,
     _: KeeperId,
-    _: &Trust,
     _: &[u8],
+    _: &[[u8; 32]],
     _: Handle,
-) -> io::Result<Arc<dyn TimedOriginalClock>> {
+) -> io::Result<(Arc<dyn TimedOriginalClock>, [u8; 32])> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "timed-original signing requires a private Unix clock socket",
     ))
 }
 
-fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+pub(crate) fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     UnparsedPublicKey::new(&ED25519, key)
         .verify(message, signature)
         .is_ok()
 }
 
-fn read_mount(path: &Path, limit: u64, private_key: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn read_mount(path: &Path, limit: u64, private_key: bool) -> io::Result<Vec<u8>> {
     if !path.is_absolute() {
         return Err(invalid("timed-original mount path must be absolute"));
     }

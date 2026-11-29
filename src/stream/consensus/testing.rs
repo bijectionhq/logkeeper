@@ -35,7 +35,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::stream::{
-    timed::{TimedOriginal, TimedOriginalClock, TimedOriginalVerifier},
+    consensus::original::{TimedOriginal, TimedOriginalClock, TimedOriginalVerifier},
     wire::KeeperId,
 };
 

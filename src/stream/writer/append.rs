@@ -23,7 +23,7 @@ pub(super) use crate::stream::proposer::append::APPEND_RECORDS;
 use crate::stream::{
     proposer::append::{Admission, Completions, State, Work},
     timed::{Entry, TimedOriginal},
-    wire::{Link, LinkIndex, records_entries},
+    wire::{self, Link, LinkIndex, records_entries},
 };
 type Observation = watch::Receiver<Option<Result<Lsn>>>;
 
@@ -480,7 +480,8 @@ impl Active {
         head: Lsn,
     ) -> Result<Lsn> {
         let last = Lsn(at.0 + entries.len() as u64 - 1);
-        let request = match entries.as_slice() {
+        let entries = match entries.as_slice() {
+            // A timed original is always its own entry.
             [Entry::Timed { evidence, payload }] => {
                 let original = evidence.origin.original;
                 if original.stream != self.stream
@@ -489,30 +490,29 @@ impl Active {
                 {
                     return Err(JournalError::Unavailable);
                 }
-                Request::AppendOriginal {
-                    stream: self.stream,
+                vec![wire::Entry::Timed {
                     evidence: evidence.clone(),
                     payload: payload.clone(),
-                    head,
-                }
+                }]
             }
-            _ => Request::Append {
-                stream: self.stream,
-                epoch: self.epoch,
-                at,
-                entries: records_entries(
-                    entries
-                        .into_iter()
-                        .map(|entry| match entry {
-                            Entry::Ordinary(bytes) => Ok(bytes),
-                            _ => Err(JournalError::Unavailable),
-                        })
-                        .collect::<Result<_>>()?,
-                ),
-                head,
-                chain_head: self.chain_head(),
-                certified: None,
-            },
+            _ => records_entries(
+                entries
+                    .into_iter()
+                    .map(|entry| match entry {
+                        Entry::Ordinary(bytes) => Ok(bytes),
+                        _ => Err(JournalError::Unavailable),
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+        };
+        let request = Request::Append {
+            stream: self.stream,
+            epoch: self.epoch,
+            at,
+            entries,
+            head,
+            chain_head: self.chain_head(),
+            certified: None,
         };
         match self.io.call(keeper, request).await? {
             Reply::Appended { tail, .. } if tail >= last => Ok(tail),

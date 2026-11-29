@@ -47,7 +47,8 @@ use super::{
 
 mod timed_original;
 pub use crate::server::durability::SyncMode;
-pub use timed_original::TimedOriginalConfig;
+pub use timed_original::ClockConfig;
+pub(crate) use timed_original::{read_mount, verify_signature};
 
 const ALPN: &[u8] = b"logkeeper-stream/2";
 const KEEPER_URI: &str = "urn:logkeeper:keeper:";
@@ -82,7 +83,8 @@ pub struct Config {
     pub limits: Limits,
     /// The keeper's history keys. Every keeper signs its committed heads.
     pub history: HistoryConfig,
-    pub timed_original: Option<TimedOriginalConfig>,
+    /// The timed-original clock mount, on a keeper that stages originals.
+    pub clock: Option<ClockConfig>,
     /// Keep authenticated history and sign stream heads. See
     /// `verification/writer-driven-authenticated.md`.
     #[serde(default)]
@@ -103,7 +105,7 @@ pub struct HistoryConfig {
 }
 
 impl HistoryConfig {
-    fn load(&self, tls_public_key: &[u8]) -> io::Result<History> {
+    fn signers(&self, tls_public_key: &[u8]) -> io::Result<Vec<journal_history::Signer>> {
         let mut signers = Vec::new();
         for path in &self.keys {
             let metadata = std::fs::metadata(path)?;
@@ -117,7 +119,7 @@ impl HistoryConfig {
             }
             signers.push(signer);
         }
-        History::new(signers, None)
+        Ok(signers)
     }
 }
 
@@ -191,42 +193,38 @@ impl Config {
         let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
         let runtime = tokio::runtime::Handle::current();
         let keeper = tokio::task::spawn_blocking(move || {
-            let history = self.history.load(&tls_public_key)?;
+            let signers = self.history.signers(&tls_public_key)?;
+            let history_keys: Vec<[u8; 32]> =
+                signers.iter().map(journal_history::Signer::public_key).collect();
+            let (clock, attestation) = match self.clock {
+                Some(clock) => {
+                    let (clock, attestation) =
+                        clock.load(id, &tls_public_key, &history_keys, runtime)?;
+                    (Some(clock), Some(attestation))
+                }
+                None => (None, None),
+            };
+            // History refuses an attestation key equal to a history key.
+            let history = History::new(signers, attestation)?;
+            let policy =
+                policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
             if let Some(authenticated) = &self.authenticated {
                 let authentication = authenticated.load(id, &tls_public_key)?;
-                let timed = self
-                    .timed_original
-                    .map(|timed| timed.authority(id, &tls_public_key, runtime))
-                    .transpose()?
-                    .map(|authority| (authority.verifier, authority.clock));
-                let policy =
-                    policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
                 return Keeper::open_authenticated(
                     &self.data,
                     id,
                     self.limits,
                     history,
                     policy,
-                    timed,
+                    clock,
                     authentication,
                 );
             }
-            if let Some(timed) = self.timed_original {
-                return timed.open(
-                    &self.data,
-                    id,
-                    self.limits,
-                    history,
-                    policy,
-                    &tls_public_key,
-                    runtime,
-                );
-            }
-            match policy {
-                Some(policy) => {
-                    Keeper::open_with_policy(&self.data, id, self.limits, history, policy)
+            match clock {
+                Some(clock) => {
+                    Keeper::open_with_clock(&self.data, id, self.limits, history, policy, clock)
                 }
-                None => Keeper::open(&self.data, id, self.limits, history),
+                None => Keeper::open_with_policy(&self.data, id, self.limits, history, policy),
             }
         })
         .await??;
@@ -326,7 +324,6 @@ impl Access {
         match request {
             Request::Read { .. }
             | Request::Check { .. }
-            | Request::ProveOriginal { .. }
             | Request::Chain { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }

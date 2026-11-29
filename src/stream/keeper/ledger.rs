@@ -540,12 +540,7 @@ pub(super) fn leaf_of(
             at,
             writer_epoch: record.epoch,
             payload_sha256: original.payload_sha256,
-            timing: Some(Timing {
-                exclusive_cutoff_micros: original.exclusive_journal_cutoff_micros,
-                receiver_certificate_sha256: original.original_receiver_certificate_sha256,
-                quorum_sync_upper_micros: evidence.quorum_upper_micros(),
-                evidence_sha256: evidence.digest(),
-            }),
+            timing: Some(evidence.timing()),
         });
     }
     let payload: Bytes = record.read(reader)?;

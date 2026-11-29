@@ -24,6 +24,7 @@ mod state;
 mod storage;
 #[cfg(feature = "consensus-testing")]
 pub mod testing;
+pub mod original;
 mod timed;
 #[cfg(test)]
 mod trace;

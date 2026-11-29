@@ -1130,23 +1130,20 @@ fn a_timed_entry_needs_samples_under_the_chain_attestation_keys() {
         epoch: Epoch(1),
         at: Lsn(1),
         payload_sha256: Sha256::digest(&payload).into(),
-        exclusive_journal_cutoff_micros: 1000,
-        original_receiver_certificate_sha256: [7; 32],
+        exclusive_cutoff_micros: 1000,
+        receiver_certificate_sha256: [7; 32],
     };
-    let origin = TimedOrigin {
-        original,
-        ensemble: MEMBERS,
-        proposal: 1,
-    };
-    let evidence = |sign: &dyn Fn(KeeperId) -> Signer| {
+    let staged = |staging: [KeeperId; 2], sign: &dyn Fn(KeeperId) -> Signer| {
+        let origin = TimedOrigin { original, staging };
         Arc::new(TimedEvidence {
             origin,
-            samples: [MEMBERS[0], MEMBERS[1]].map(|keeper| TimedSample {
+            samples: staging.map(|keeper| TimedSample {
                 upper_micros: 100,
                 signature: sign(keeper).sign(&origin.statement(keeper, 100)),
             }),
         })
     };
+    let evidence = |sign: &dyn Fn(KeeperId) -> Signer| staged([MEMBERS[0], MEMBERS[1]], sign);
     let timed = |evidence| {
         entries(
             stream,
@@ -1164,6 +1161,11 @@ fn a_timed_entry_needs_samples_under_the_chain_attestation_keys() {
         test.send(timed(evidence(&test_signer))),
         Reply::Refused(Refusal::Unauthorized),
         "samples under the history keys, not the attestation keys"
+    );
+    assert_eq!(
+        test.send(timed(staged([MEMBERS[0], KeeperId(9)], &attestation))),
+        Reply::Refused(Refusal::Unauthorized),
+        "a staging member outside the governing ensemble"
     );
     assert!(matches!(
         test.send(timed(evidence(&attestation))),

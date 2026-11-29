@@ -1,12 +1,16 @@
+//! Timed originals as entries (section 6.3), from the keeper's staging area
+//! to a writer's inclusion proof.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use journal_contract::{Journal, JournalError};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use journal_history::{Anchor, Enrolled, JournalId};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::stream::{
-    timed::{
-        TimedEvidence, TimedOrigin, TimedOriginal, TimedOriginalClock, TimedOriginalVerifier,
-        TimedSample,
-    },
+    timed::{TimedEvidence, TimedOrigin, TimedOriginal, TimedOriginalClock, TimedSample},
     writer::Writer,
 };
 
@@ -15,23 +19,14 @@ use super::*;
 const CERTIFICATE: [u8; 32] = [7; 32];
 const SAMPLE_UPPER_MICROS: i64 = 100;
 
-struct KeeperKeys(HashMap<KeeperId, [u8; 32]>);
-
-impl TimedOriginalVerifier for KeeperKeys {
-    fn verify(&self, keeper: KeeperId, statement: &[u8], signature: &[u8; 64]) -> bool {
-        self.0.get(&keeper).is_some_and(|key| {
-            UnparsedPublicKey::new(&ED25519, key)
-                .verify(statement, signature)
-                .is_ok()
-        })
-    }
+struct Clock {
+    pair: Ed25519KeyPair,
+    stream: StreamId,
 }
-
-struct Clock(Ed25519KeyPair);
 
 impl TimedOriginalClock for Clock {
     fn authorize(&self, original: &TimedOriginal) -> bool {
-        original.stream == *A && original.original_receiver_certificate_sha256 == CERTIFICATE
+        original.stream == self.stream && original.receiver_certificate_sha256 == CERTIFICATE
     }
 
     fn sync_upper_micros(&self, _: &TimedOriginal) -> Option<i64> {
@@ -39,56 +34,195 @@ impl TimedOriginalClock for Clock {
     }
 
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> {
-        self.0.sign(statement).as_ref().try_into().ok()
+        self.pair.sign(statement).as_ref().try_into().ok()
     }
 }
 
-struct LoseProofReplies(Arc<Local>);
+fn attestation_pair(seed: u8) -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+}
 
-impl Transport for LoseProofReplies {
+fn attestation_key(seed: u8) -> [u8; 32] {
+    attestation_pair(seed).public_key().as_ref().try_into().unwrap()
+}
+
+/// Members whose attestation keys are those of seeds 1, 2 and 3.
+fn attesting_members() -> [journal_history::Member; 3] {
+    [1, 2, 3].map(|seed| journal_history::Member {
+        attestation: Some(attestation_key(seed)),
+        ..crate::stream::wire::test_member(KeeperId(u128::from(seed)))
+    })
+}
+
+/// The anchor whose roster enrolls [`attesting_members`].
+fn attesting_anchor() -> Anchor {
+    let zones = ["a", "b", "c"];
+    let members = attesting_members();
+    Anchor::new(
+        JournalId(1),
+        [0, 1, 2].map(|slot| Enrolled {
+            member: members[slot],
+            zone: zones[slot].to_owned(),
+        }),
+    )
+    .unwrap()
+}
+
+/// Gates on the in-process keepers: lost proof reads, an unreachable
+/// keeper, held stages, and a record of every append.
+struct Gates {
+    lose_paths: AtomicBool,
+    down: parking_lot::Mutex<Option<KeeperId>>,
+    /// Permits that release held stages, when stages are held.
+    stages: Option<Arc<Semaphore>>,
+    /// One permit per stage that arrived.
+    staged: Semaphore,
+    appends: parking_lot::Mutex<Vec<(KeeperId, Vec<Entry>)>>,
+}
+
+impl Default for Gates {
+    fn default() -> Self {
+        Self {
+            lose_paths: AtomicBool::new(false),
+            down: parking_lot::Mutex::new(None),
+            stages: None,
+            staged: Semaphore::new(0),
+            appends: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct Gated(Arc<Local>, Arc<Gates>);
+
+impl Transport for Gated {
     fn identity(&self) -> &Identity {
         self.0.identity()
     }
 
     fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, CallResult> {
-        if matches!(&request, Request::ProveOriginal { .. }) {
-            return Box::pin(async { Err(TransportError::Unreachable) });
-        }
-        self.0.call(keeper, request)
+        Box::pin(async move {
+            let gates = &self.1;
+            match &request {
+                Request::Path { .. } if gates.lose_paths.load(Ordering::SeqCst) => {
+                    return Err(TransportError::Unreachable);
+                }
+                Request::Append { .. } | Request::Sync { .. }
+                    if *gates.down.lock() == Some(keeper) =>
+                {
+                    return Err(TransportError::Unreachable);
+                }
+                Request::Append { entries, .. } => {
+                    gates.appends.lock().push((keeper, entries.clone()));
+                }
+                Request::StageOriginal { .. } => {
+                    gates.staged.add_permits(1);
+                    if let Some(held) = &gates.stages {
+                        held.acquire().await.unwrap().forget();
+                    }
+                }
+                _ => {}
+            }
+            self.0.call(keeper, request).await
+        })
     }
 }
 
-/// The timed stream: a genesis on the members, so the writer can create it.
-static GENESIS: std::sync::LazyLock<journal_contract::Genesis> =
-    std::sync::LazyLock::new(|| crate::stream::wire::test_genesis(10, MEMBERS));
-static A: std::sync::LazyLock<StreamId> = std::sync::LazyLock::new(|| super::stream(10));
-
-fn original(epoch: Epoch, at: Lsn, payload: &[u8], cutoff: i64) -> TimedOriginal {
-    TimedOriginal {
-        stream: *A,
-        epoch,
-        at,
-        payload_sha256: Sha256::digest(payload).into(),
-        exclusive_journal_cutoff_micros: cutoff,
-        original_receiver_certificate_sha256: CERTIFICATE,
-    }
+/// Three keepers whose clocks sign with the keys of `seeds`, and the stream
+/// whose genesis names [`attesting_members`].
+struct Fixture {
+    live: Arc<Local>,
+    genesis: Genesis,
+    stream: StreamId,
+    _directories: Vec<TempDir>,
 }
 
-async fn wait_for_original_keepers(live: &Local, epoch: Epoch) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let mut ready = true;
-            for keeper in &MEMBERS[..2] {
-                ready &= matches!(live.call(*keeper, check(*A)).await, Ok(Reply::Checked(view)) if view.synced == Some(epoch));
-            }
-            if ready {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+impl Fixture {
+    fn new(nonce: u128, seeds: [u8; 3]) -> Self {
+        let genesis = journal_history::genesis(
+            JournalId(1),
+            &CLIENT,
+            nonce,
+            LinkIndex(0),
+            &attesting_members(),
+        );
+        let stream = genesis.stream_id();
+        let directories: Vec<TempDir> = MEMBERS.iter().map(|_| tempdir().unwrap()).collect();
+        let live = Arc::new(Local(
+            MEMBERS
+                .into_iter()
+                .zip(&directories)
+                .zip(seeds)
+                .map(|((id, directory), seed)| {
+                    let clock = Arc::new(Clock {
+                        pair: attestation_pair(seed),
+                        stream,
+                    });
+                    let keeper = Keeper::open_with_clock(
+                        directory.path(),
+                        id,
+                        Limits::default(),
+                        test_history(id),
+                        Arc::new(Allow),
+                        clock,
+                    )
+                    .unwrap();
+                    (id, keeper)
+                })
+                .collect(),
+        ));
+        Self {
+            live,
+            genesis,
+            stream,
+            _directories: directories,
         }
-    })
-    .await
-    .expect("the original write quorum did not sync");
+    }
+
+    fn writer(&self, gates: &Arc<Gates>) -> Writer {
+        Writer::new(
+            Arc::new(Gated(self.live.clone(), gates.clone())),
+            MEMBERS,
+            attesting_anchor(),
+        )
+        .unwrap()
+        .with_timed_original(1024)
+    }
+
+    fn original(&self, epoch: u64, at: u64, payload: &[u8], cutoff: i64) -> TimedOriginal {
+        TimedOriginal {
+            stream: self.stream,
+            epoch: Epoch(epoch),
+            at: Lsn(at),
+            payload_sha256: Sha256::digest(payload).into(),
+            exclusive_cutoff_micros: cutoff,
+            receiver_certificate_sha256: CERTIFICATE,
+        }
+    }
+
+    async fn wait_synced(&self, keepers: &[KeeperId], epoch: u64) {
+        self.wait(keepers, |view| view.synced == Some(Epoch(epoch)))
+            .await
+    }
+
+    async fn wait(&self, keepers: &[KeeperId], ready: impl Fn(&StreamView) -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut all = true;
+                for keeper in keepers {
+                    all &= matches!(
+                        self.live.call(*keeper, check(self.stream)).await,
+                        Ok(Reply::Checked(view)) if ready(&view)
+                    );
+                }
+                if all {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the keepers did not reach the expected state");
+    }
 }
 
 #[test]
@@ -99,15 +233,22 @@ fn recovery_returns_the_timed_original_as_its_own_entry() {
     let payload = Bytes::from_static(b"timed");
     let evidence = Arc::new(TimedEvidence {
         origin: TimedOrigin {
-            original: original(Epoch(1), Lsn(3), &payload, SAMPLE_UPPER_MICROS + 1),
-            ensemble: MEMBERS,
-            proposal: 1,
+            original: TimedOriginal {
+                stream: *A,
+                epoch: Epoch(1),
+                at: Lsn(3),
+                payload_sha256: Sha256::digest(&payload).into(),
+                exclusive_cutoff_micros: SAMPLE_UPPER_MICROS + 1,
+                receiver_certificate_sha256: CERTIFICATE,
+            },
+            staging: [MEMBERS[0], MEMBERS[1]],
         },
         samples: [TimedSample {
             upper_micros: SAMPLE_UPPER_MICROS,
             signature: [0; 64],
         }; 2],
     });
+    let timed = Entry::Timed { evidence, payload };
     // Apply an admitted entry directly to exercise the checkpoint/page transition.
     test.engine
         .streams
@@ -115,18 +256,20 @@ fn recovery_returns_the_timed_original_as_its_own_entry() {
         .unwrap()
         .apply(
             MEMBERS[0],
-            Request::AppendOriginal {
+            Request::Append {
                 stream: *A,
-                evidence: evidence.clone(),
-                payload: payload.clone(),
+                epoch: Epoch(1),
+                at: Lsn(3),
+                entries: vec![timed.clone()],
                 head: Lsn(3),
+                chain_head: LinkIndex(0),
+                certified: None,
             },
             None,
         )
         .unwrap();
     test.engine.wal.rotate(&test.engine.streams).unwrap();
 
-    let timed = Entry::Timed { evidence, payload };
     assert_eq!(
         test.send(recover(*A, 1, 1)),
         Reply::Entries {
@@ -153,88 +296,180 @@ fn recovery_returns_the_timed_original_as_its_own_entry() {
 }
 
 #[tokio::test]
-async fn timed_original_proof_survives_reply_loss_and_takeover_but_an_equal_cutoff_does_not() {
-    let directories = MEMBERS.map(|_| tempdir().unwrap());
-    let clocks = [1, 2, 3].map(|seed| {
-        Arc::new(Clock(
-            Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap(),
-        ))
-    });
-    let keys = Arc::new(KeeperKeys(
-        MEMBERS
-            .into_iter()
-            .zip(
-                clocks
-                    .iter()
-                    .map(|clock| clock.0.public_key().as_ref().try_into().unwrap()),
-            )
-            .collect(),
-    ));
-    let live = Arc::new(Local(
-        MEMBERS
-            .into_iter()
-            .zip(&directories)
-            .zip(clocks)
-            .map(|((id, directory), clock)| {
-                (
-                    id,
-                    Keeper::open_with_timed_original(
-                        directory.path(),
-                        id,
-                        Limits::default(),
-                        test_history(id),
-                        Arc::new(Allow),
-                        keys.clone(),
-                        Some(clock),
-                    )
-                    .unwrap(),
-                )
-            })
-            .collect(),
-    ));
-    let writer = |transport: Arc<dyn Transport>| {
-        let writer = Writer::new(transport, MEMBERS, crate::stream::wire::test_anchor())
-            .unwrap()
-            .with_timed_original(keys.clone(), Some(1024));
-        writer.bind_ensemble(*A, MEMBERS).unwrap();
-        writer
-    };
-    let old = writer(Arc::new(LoseProofReplies(live.clone())));
-    old.create(GENESIS.clone()).await.unwrap();
-    assert_eq!(old.seal(*A, Epoch(1)).await, Ok(Lsn(0)));
-    wait_for_original_keepers(&live, Epoch(1)).await;
+async fn prove_timed_original_works_after_writer_replacement_but_an_equal_cutoff_never_commits() {
+    let fixture = Fixture::new(40, [1, 2, 3]);
+    let gates = Arc::new(Gates::default());
+    let old = fixture.writer(&gates);
+    let stream = old.create(fixture.genesis.clone()).await.unwrap();
+    assert_eq!(stream, fixture.stream);
+    assert_eq!(old.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
+    fixture.wait_synced(&MEMBERS[..2], 1).await;
 
+    // The original commits, but the writer never learns its proof.
+    gates.lose_paths.store(true, Ordering::SeqCst);
     let payload = Bytes::from_static(b"timely original");
-    let accepted = original(Epoch(1), Lsn(1), &payload, SAMPLE_UPPER_MICROS + 1);
+    let accepted = fixture.original(1, 1, &payload, SAMPLE_UPPER_MICROS + 1);
     assert_eq!(
         old.append_timed_original(accepted, payload).await,
         Err(JournalError::Unavailable)
     );
+    gates.lose_paths.store(false, Ordering::SeqCst);
 
-    let successor = writer(live.clone());
-    assert_eq!(successor.head(*A).await, Ok(Lsn(1)));
-    let proof = successor.prove_timed_original(accepted).await.unwrap();
-    assert_eq!(proof.original_quorum_sync_upper_micros, SAMPLE_UPPER_MICROS);
-    assert_ne!(proof.verified_evidence_sha256, [0; 32]);
-    assert_eq!(successor.seal(*A, Epoch(2)).await, Ok(Lsn(1)));
-    wait_for_original_keepers(&live, Epoch(2)).await;
-    assert_eq!(successor.prove_timed_original(accepted).await, Ok(proof));
+    // A successor proves it under the anchor alone.
+    let successor = fixture.writer(&Arc::new(Gates::default()));
+    assert_eq!(successor.seal(stream, Epoch(2)).await, Ok(Lsn(1)));
+    let inclusion = successor.prove_timed_original(accepted).await.unwrap();
+    let leaf = *inclusion.verify(&attesting_anchor()).unwrap();
+    assert_eq!(leaf.at, Lsn(1));
+    assert_eq!(leaf.payload_sha256, accepted.payload_sha256);
+    let timing = leaf.timing.unwrap();
+    assert_eq!(timing.quorum_sync_upper_micros, SAMPLE_UPPER_MICROS);
+    assert_eq!(timing.exclusive_cutoff_micros, accepted.exclusive_cutoff_micros);
+    assert_ne!(timing.evidence_sha256, [0; 32]);
 
+    fixture.wait_synced(&MEMBERS[..2], 2).await;
     let refused_payload = Bytes::from_static(b"at the cutoff");
-    let refused = original(Epoch(2), Lsn(2), &refused_payload, SAMPLE_UPPER_MICROS);
+    let refused = fixture.original(2, 2, &refused_payload, SAMPLE_UPPER_MICROS);
     assert!(
         successor
             .append_timed_original(refused, refused_payload)
             .await
             .is_err()
     );
-    let next = writer(live);
-    assert_eq!(next.seal(*A, Epoch(3)).await, Ok(Lsn(1)));
+    let next = fixture.writer(&Arc::new(Gates::default()));
+    assert_eq!(next.seal(stream, Epoch(3)).await, Ok(Lsn(1)));
     assert_eq!(
-        next.append(*A, Epoch(3), Lsn(2), vec![Bytes::from_static(b"settled slot")])
+        next.append(stream, Epoch(3), Lsn(2), vec![Bytes::from_static(b"settled slot")])
             .await,
         Ok(Lsn(2))
     );
     assert!(next.prove_timed_original(refused).await.is_err());
-    assert_eq!(next.prove_timed_original(accepted).await, Ok(proof));
+    assert_eq!(
+        next.prove_timed_original(accepted).await.map(|i| i.leaf),
+        Ok(leaf)
+    );
+}
+
+#[tokio::test]
+async fn a_timed_entry_is_never_coalesced_with_a_batch() {
+    let fixture = Fixture::new(41, [1, 2, 3]);
+    let gates = Arc::new(Gates::default());
+    let writer = fixture.writer(&gates);
+    let stream = writer.create(fixture.genesis.clone()).await.unwrap();
+    writer.seal(stream, Epoch(1)).await.unwrap();
+    fixture.wait_synced(&MEMBERS, 1).await;
+
+    // The third member misses every entry, then catches up from the
+    // writer's retained history in as few appends as its lane allows.
+    let lagging = MEMBERS[2];
+    *gates.down.lock() = Some(lagging);
+    let record = || Bytes::from_static(b"record");
+    assert_eq!(
+        writer
+            .append(stream, Epoch(1), Lsn(1), vec![record(), record(), record()])
+            .await,
+        Ok(Lsn(3))
+    );
+    let payload = Bytes::from_static(b"timed");
+    let original = fixture.original(1, 4, &payload, SAMPLE_UPPER_MICROS + 1);
+    writer.append_timed_original(original, payload).await.unwrap();
+    assert_eq!(
+        writer
+            .append(stream, Epoch(1), Lsn(5), vec![record(), record(), record()])
+            .await,
+        Ok(Lsn(7))
+    );
+    *gates.down.lock() = None;
+    writer
+        .append(stream, Epoch(1), Lsn(8), vec![record()])
+        .await
+        .unwrap();
+    fixture.wait(&[lagging], |view| view.tail >= Lsn(8)).await;
+
+    let appends = gates.appends.lock();
+    let timed = |entry: &Entry| matches!(entry, Entry::Timed { .. });
+    assert!(
+        appends
+            .iter()
+            .filter(|(keeper, _)| *keeper == lagging)
+            .any(|(_, entries)| entries.iter().any(timed)),
+        "the lagging member received the timed entry by append"
+    );
+    for (keeper, entries) in appends.iter() {
+        if entries.iter().any(timed) {
+            assert_eq!(entries.len(), 1, "a timed entry shared an append to {keeper:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stage_is_signed_only_under_the_chain_attestation_key() {
+    // The first staging member's clock signs with a key its chain does not name.
+    let fixture = Fixture::new(42, [9, 2, 3]);
+    let gates = Arc::new(Gates::default());
+    let writer = fixture.writer(&gates);
+    let stream = writer.create(fixture.genesis.clone()).await.unwrap();
+    writer.seal(stream, Epoch(1)).await.unwrap();
+    fixture.wait_synced(&MEMBERS[..2], 1).await;
+    let payload = Bytes::from_static(b"timed");
+    let original = fixture.original(1, 1, &payload, SAMPLE_UPPER_MICROS + 1);
+    assert_eq!(
+        fixture
+            .live
+            .call(
+                MEMBERS[0],
+                Request::StageOriginal {
+                    stream,
+                    original,
+                    payload: payload.clone(),
+                },
+            )
+            .await,
+        Ok(Reply::Refused(Refusal::Unauthorized))
+    );
+    assert!(writer.append_timed_original(original, payload).await.is_err());
+    assert_eq!(writer.head(stream).await, Ok(Lsn(0)));
+}
+
+/// Written against the reservation, which is all that exists before P6.
+/// P6 completes it: start a `reconfigure` while the stage is held and assert
+/// that its `Reconfigure` link waits until the reservation resolves.
+#[tokio::test]
+async fn the_barrier_waits_for_an_outstanding_reservation() {
+    let fixture = Fixture::new(43, [1, 2, 3]);
+    let held = Arc::new(Semaphore::new(0));
+    let gates = Arc::new(Gates {
+        stages: Some(held.clone()),
+        ..Gates::default()
+    });
+    let writer = fixture.writer(&gates);
+    let stream = writer.create(fixture.genesis.clone()).await.unwrap();
+    writer.seal(stream, Epoch(1)).await.unwrap();
+    fixture.wait_synced(&MEMBERS[..2], 1).await;
+
+    let payload = Bytes::from_static(b"timed");
+    let original = fixture.original(1, 1, &payload, SAMPLE_UPPER_MICROS + 1);
+    let timed = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.append_timed_original(original, payload).await }
+    });
+    // Both stages are outstanding, so the position is reserved.
+    gates.staged.acquire_many(2).await.unwrap().forget();
+    assert_eq!(
+        writer
+            .append(stream, Epoch(1), Lsn(1), vec![Bytes::from_static(b"other")])
+            .await,
+        Err(JournalError::Unavailable),
+        "an outstanding reservation holds its position"
+    );
+    held.add_permits(2);
+    let inclusion = timed.await.unwrap().unwrap();
+    assert_eq!(inclusion.leaf.at, Lsn(1));
+    // The resolved reservation releases the stream.
+    assert_eq!(
+        writer
+            .append(stream, Epoch(1), Lsn(2), vec![Bytes::from_static(b"after")])
+            .await,
+        Ok(Lsn(2))
+    );
 }

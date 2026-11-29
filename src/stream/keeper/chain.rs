@@ -213,6 +213,17 @@ mod implementation {
             ensemble
         }
 
+        /// The ensemble governing the record at `at`: the one after the last
+        /// link positioned before it.
+        pub(crate) fn ensemble_at(&self, at: Lsn) -> Ensemble {
+            let governing = self
+                .links
+                .iter()
+                .take_while(|link| link.link.at < at)
+                .count();
+            self.ensemble(LinkIndex(governing as u64))
+        }
+
         /// This keeper's member entry in the ensemble after link `index`.
         pub(crate) fn member(&self, index: LinkIndex, keeper: KeeperId) -> Option<Member> {
             self.ensemble(index)

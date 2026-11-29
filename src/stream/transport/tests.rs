@@ -332,7 +332,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
             writers: vec![CLIENT.into(), successor_uri.into()],
             limits: Limits::default(),
             history: test_history(dir, keeper),
-            timed_original: None,
+            clock: None,
             sync_mode: SyncMode::Fsync,
             authenticated: None,
         };
@@ -471,7 +471,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
         writers: vec![CLIENT.into()],
         limits,
         history: test_history(dir, keeper),
-        timed_original: None,
+        clock: None,
         sync_mode: SyncMode::Fsync,
         authenticated: None,
     };
@@ -642,7 +642,7 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
             writers: vec![CLIENT.into(), repairer_uri.into()],
             limits: Limits::default(),
             history: test_history(dir, keeper),
-            timed_original: None,
+            clock: None,
             sync_mode: SyncMode::Fsync,
             authenticated: None,
         };
@@ -817,7 +817,7 @@ async fn a_client_starts_with_one_keeper_unreachable() {
             writers: vec![CLIENT.into()],
             limits: Limits::default(),
             history: test_history(dir, keeper),
-            timed_original: None,
+            clock: None,
             sync_mode: SyncMode::Fsync,
             authenticated: None,
         };

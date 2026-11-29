@@ -694,10 +694,7 @@ mod implementation {
             | Request::Consistency { .. }
             | Request::List { .. }
             | Request::Authenticated { .. }
-            | Request::StageOriginal { .. }
-            | Request::AppendOriginal { .. }
-            | Request::SyncOriginal { .. }
-            | Request::ProveOriginal { .. } => refuse(Refusal::Unauthorized),
+            | Request::StageOriginal { .. } => refuse(Refusal::Unauthorized),
             Request::CreateCopy { .. } => unreachable!(),
         }
     }

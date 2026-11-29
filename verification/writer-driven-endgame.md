@@ -805,16 +805,20 @@ conflict rules and grow the contract.
 - The writer reserves the position as today. Typically that position is `companion + 1`,
   and the companion is an ordinary append.
 - The two staging members are named in the evidence. Both must belong to the governing
-  ensemble.
+  ensemble. They are its first two members, so a keeper derives them from its own chain
+  and `StageOriginal` stays unchanged.
 - Keepers verify samples against the staging members' `attestation` keys taken from
-  their own chain.
+  their own chain. A keeper signs its own sample only under the attestation key its chain
+  names for it, and its configured `clock` mount supplies that key.
 - A staged original never becomes visible without timely evidence. This rule is
   unchanged.
 - The leaf's `timing` carries `exclusive_cutoff_micros`, `receiver_certificate_sha256`,
   `quorum_sync_upper_micros` and `evidence_sha256`. Its inclusion under a cut is the
   proof.
 - The following are deleted: `TimedOriginalVerifier`, the trust file, `TimedCommitment`,
-  `TimedOriginalProof`, `AppendOriginal`, `SyncOriginal` and `ProveOriginal`.
+  `TimedOriginalProof`, `AppendOriginal`, `SyncOriginal` and `ProveOriginal`. Until the
+  consensus keeper is deleted, its own copies of the first four live in
+  `stream::consensus::original`.
 - A `Reconfigure` barrier waits until no timed reservation is outstanding. A reservation
   whose staging member is lost fails `Unavailable` under the existing supersession
   rules.
@@ -1138,8 +1142,10 @@ The Grafana dashboard is rebuilt on these series.
 
 - `src/server/durability.rs` (`SyncMode`, the process mode, `sync_file`) merges into
   `src/stream/keeper/durability.rs` before the classic server goes.
-- `TimedOriginalConfig::authority()` and `consensus::TimedAuthority` are dropped. The
-  attestation keys come from chains.
+- The keeper's timed-original mount is `ClockConfig` (the `clock` section), with no trust
+  file: the attestation keys come from chains. The trust-file `TimedOriginalConfig` and
+  its `authority()` survive only in `stream::consensus::original`, for the consensus
+  keeper's `TimedAuthority`, and go with it.
 
 ### 12.5 CI for the surviving proofs
 

@@ -206,7 +206,6 @@ impl Certifying {
     }
 
     /// The newest certified head of `stream`.
-    #[cfg(test)]
     pub(super) fn head(&self, stream: StreamId) -> Option<Certificate> {
         self.streams.lock().get(&stream)?.head.clone()
     }

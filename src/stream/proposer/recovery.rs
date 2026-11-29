@@ -515,7 +515,7 @@ impl<'a> SyncLane<'a> {
             (None, false) => recovery.links_before(copy.committed, Lsn(u64::MAX)),
         };
         if self.chainless
-            && let (Some(Entry::Ordinary(_)), Some(epoch)) = (&record, recovery.epoch_of(copy.from))
+            && let (Some(_), Some(epoch)) = (&record, recovery.epoch_of(copy.from))
         {
             runs.push(wire::EpochRun {
                 epoch,
@@ -524,21 +524,7 @@ impl<'a> SyncLane<'a> {
             });
         }
         match record {
-            Some(Entry::Timed { evidence, payload }) if entries.is_empty() => {
-                // Interim (P7 makes timed originals entries).
-                return self.send(
-                    self.target,
-                    target,
-                    Request::SyncOriginal {
-                        stream: election.stream,
-                        epoch: election.epoch,
-                        floor: copy.floor,
-                        evidence,
-                        payload,
-                        head: copy.head,
-                    },
-                );
-            }
+            // A timed original is always its own entry.
             Some(Entry::Timed { evidence, payload }) => {
                 entries.push(wire::Entry::Timed { evidence, payload });
             }

@@ -56,9 +56,6 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::CreateCopy { stream, .. }
         | Request::Replace { stream, .. }
         | Request::StageOriginal { stream, .. }
-        | Request::AppendOriginal { stream, .. }
-        | Request::SyncOriginal { stream, .. }
-        | Request::ProveOriginal { stream, .. }
         | Request::Authenticated { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
         Request::Envelope(_) => StreamId(0),
@@ -810,12 +807,6 @@ macro_rules! request_field {
     (decode original, $value:expr) => {
         TimedOriginal::decode(&$value).ok_or_else(|| invalid("invalid timed original"))?
     };
-    (encode evidence, $value:expr) => {
-        Bytes::copy_from_slice(&$value.encode())
-    };
-    (decode evidence, $value:expr) => {
-        Arc::new(TimedEvidence::decode(&$value).ok_or_else(|| invalid("invalid timed evidence"))?)
-    };
     (encode copy, $value:expr) => {
         *$value
     };
@@ -985,30 +976,6 @@ request_messages! {
         #[prost(bytes = "bytes", tag = "2")]
         payload: Bytes => clone,
     },
-    AppendOriginal [stream] = "14" {
-        #[prost(bytes = "bytes", tag = "1")]
-        evidence: Bytes => evidence,
-        #[prost(bytes = "bytes", tag = "2")]
-        payload: Bytes => clone,
-        #[prost(fixed64, tag = "3")]
-        head: u64 => position,
-    },
-    SyncOriginal [stream] = "15" {
-        #[prost(fixed64, tag = "1")]
-        epoch: u64 => epoch,
-        #[prost(fixed64, tag = "2")]
-        floor: u64 => position,
-        #[prost(bytes = "bytes", tag = "3")]
-        evidence: Bytes => evidence,
-        #[prost(bytes = "bytes", tag = "4")]
-        payload: Bytes => clone,
-        #[prost(fixed64, tag = "5")]
-        head: u64 => position,
-    },
-    ProveOriginal [stream] = "16" {
-        #[prost(fixed64, tag = "1")]
-        at: u64 => position,
-    },
     List [cursor] = "17" {
         #[prost(bytes = "bytes", tag = "1")]
         member: Bytes => keeper,
@@ -1089,8 +1056,6 @@ enum ReplyBody {
     Refused(RefusalFrame),
     #[prost(message, tag = "12")]
     OriginalSample(TimedReply),
-    #[prost(message, tag = "14")]
-    OriginalEvidence(TimedReply),
     #[prost(message, tag = "15")]
     Listed(Listing),
     #[prost(message, tag = "16")]
@@ -1361,10 +1326,6 @@ impl From<&Reply> for ReplyFrame {
                 evidence: Bytes::copy_from_slice(&sample.encode()),
                 payload: Bytes::new(),
             }),
-            Reply::OriginalEvidence(evidence) => ReplyBody::OriginalEvidence(TimedReply {
-                evidence: Bytes::copy_from_slice(&evidence.encode()),
-                payload: Bytes::new(),
-            }),
             Reply::Replaced => ReplyBody::Replaced(Empty {}),
             Reply::Discarded => ReplyBody::Discarded(Empty {}),
             Reply::Listed { streams } => ReplyBody::Listed(Listing {
@@ -1471,14 +1432,8 @@ impl TryFrom<ReplyFrame> for Reply {
                     TimedSample::decode(&body.evidence)
                         .ok_or_else(|| invalid("invalid timed sample"))?,
                 ),
-                ReplyBody::OriginalEvidence(body) if body.payload.is_empty() => {
-                    Self::OriginalEvidence(Arc::new(
-                        TimedEvidence::decode(&body.evidence)
-                            .ok_or_else(|| invalid("invalid timed evidence"))?,
-                    ))
-                }
-                ReplyBody::OriginalSample(_) | ReplyBody::OriginalEvidence(_) => {
-                    return Err(invalid("unexpected timed proof payload"));
+                ReplyBody::OriginalSample(_) => {
+                    return Err(invalid("unexpected timed sample payload"));
                 }
                 ReplyBody::Replaced(_) => Self::Replaced,
                 ReplyBody::Discarded(_) => Self::Discarded,
@@ -1672,11 +1627,10 @@ mod tests {
                     epoch: Epoch(2),
                     at: Lsn(4),
                     payload_sha256: [2; 32],
-                    exclusive_journal_cutoff_micros: 20,
-                    original_receiver_certificate_sha256: [3; 32],
+                    exclusive_cutoff_micros: 20,
+                    receiver_certificate_sha256: [3; 32],
                 },
-                ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
-                proposal: 17,
+                staging: [KeeperId(1), KeeperId(2)],
             },
             samples: [sample, sample],
         })
@@ -1834,21 +1788,6 @@ mod tests {
                 from: ensemble,
                 to: [KeeperId(1), KeeperId(2), KeeperId(4)],
             },
-            Request::AppendOriginal {
-                stream,
-                evidence: evidence(stream),
-                payload: Bytes::from_static(b"timed"),
-                head: Lsn(3),
-            },
-            Request::SyncOriginal {
-                stream,
-                epoch,
-                floor: Lsn(1),
-                evidence: evidence(stream),
-                payload: Bytes::from_static(b"timed"),
-                head: Lsn(3),
-            },
-            Request::ProveOriginal { stream, at: Lsn(4) },
             Request::Authenticated {
                 stream,
                 request: Bytes::from_static(b"\x01\x02"),
@@ -1915,7 +1854,6 @@ mod tests {
                 streams: vec![(stream, [KeeperId(1), KeeperId(2), KeeperId(3)])],
             },
             Reply::Discarded,
-            Reply::OriginalEvidence(evidence(stream)),
             Reply::Replaced,
             Reply::Authenticated(Bytes::from_static(b"\x03")),
         ]

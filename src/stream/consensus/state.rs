@@ -42,7 +42,7 @@ use super::{
     authority::RecoveryRecord,
 };
 use crate::stream::keeper::record_charge;
-use crate::stream::timed::{EVIDENCE_BYTES, TimedEvidence};
+use crate::stream::consensus::original::{EVIDENCE_BYTES, TimedEvidence};
 
 mod checkpoint;
 

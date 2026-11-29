@@ -42,8 +42,8 @@ use crate::stream::{
         offload::{LineageRecord, OffloadConfig, Record, Store},
         state::{Command, Outcome, RecordKind, Remote},
     },
-    timed::{EVIDENCE_BYTES, TimedEvidence},
 };
+use crate::stream::consensus::original::{EVIDENCE_BYTES, TimedEvidence};
 
 const TICK: Duration = Duration::from_millis(100);
 /// How often the loop checks whether retention could drop records without

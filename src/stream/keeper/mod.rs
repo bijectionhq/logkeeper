@@ -46,7 +46,7 @@ use journal_history::Leaf;
 use journal_history::Signer;
 use super::{
     codec,
-    timed::{TimedOriginalClock, TimedOriginalVerifier},
+    timed::TimedOriginalClock,
     wire::*,
 };
 
@@ -94,26 +94,24 @@ impl Keeper {
         Self::start(Engine::open(path, keeper, limits, history, policy, None)?, limits)
     }
 
-    /// Mount historical verification keys, and optionally the trusted local
-    /// receiver clock and signing key for this keeper's original writes.
-    pub fn open_with_timed_original(
+    /// Mount the receiver clock and attestation key that sign this keeper's
+    /// stage samples. Readers verify them against the attestation key its
+    /// chains name.
+    pub fn open_with_clock(
         path: &Path,
         keeper: KeeperId,
         limits: Limits,
         history: History,
         policy: Arc<dyn SealPolicy>,
-        verifier: Arc<dyn TimedOriginalVerifier>,
-        clock: Option<Arc<dyn TimedOriginalClock>>,
+        clock: Arc<dyn TimedOriginalClock>,
     ) -> io::Result<Self> {
-        let authority = timed::Authority { verifier, clock };
-        let engine = Engine::open(path, keeper, limits, history, policy, Some(authority))?;
+        let engine = Engine::open(path, keeper, limits, history, policy, Some(clock))?;
         Self::start(engine, limits)
     }
 
     /// Interim (P5 serves history through the proof reads): also answer
     /// `Request::Authenticated` with the operator's legacy key set.
-    /// `timed_original` optionally mounts timed-original authority as in
-    /// `open_with_timed_original`.
+    /// `clock` optionally mounts a clock as in `open_with_clock`.
     #[cfg(feature = "stream")]
     pub fn open_authenticated(
         path: &Path,
@@ -121,10 +119,7 @@ impl Keeper {
         limits: Limits,
         history: History,
         policy: Arc<dyn SealPolicy>,
-        timed_original: Option<(
-            Arc<dyn TimedOriginalVerifier>,
-            Option<Arc<dyn TimedOriginalClock>>,
-        )>,
+        clock: Option<Arc<dyn TimedOriginalClock>>,
         authentication: Authentication,
     ) -> io::Result<Self> {
         if authentication.signer.keeper() != keeper {
@@ -133,9 +128,7 @@ impl Keeper {
                 "the history signer belongs to another keeper",
             ));
         }
-        let authority =
-            timed_original.map(|(verifier, clock)| timed::Authority { verifier, clock });
-        let mut engine = Engine::open(path, keeper, limits, history, policy, authority)?;
+        let mut engine = Engine::open(path, keeper, limits, history, policy, clock)?;
         engine.ledger = engine.ledger.with_legacy(authentication)?;
         Self::start(engine, limits)
     }
@@ -278,7 +271,6 @@ impl Work {
             Request::Check { .. }
                 | Request::Read { .. }
                 | Request::Recover { .. }
-                | Request::ProveOriginal { .. }
                 | Request::List { .. }
                 | Request::Chain { .. }
                 | Request::Leaves { .. }
@@ -371,7 +363,7 @@ struct Engine {
     deletions: HashMap<StreamId, Vec<(Done, Response)>>,
     rotating_deletions: HashMap<StreamId, Vec<(Done, Response)>>,
     recovering: bool,
-    timed_authority: Option<timed::Authority>,
+    clock: Option<Arc<dyn TimedOriginalClock>>,
     stages: timed::Stages,
     ledger: ledger::Ledger,
 }
@@ -383,7 +375,7 @@ impl Engine {
         limits: Limits,
         history: History,
         policy: Arc<dyn SealPolicy>,
-        timed_authority: Option<timed::Authority>,
+        clock: Option<Arc<dyn TimedOriginalClock>>,
     ) -> io::Result<Self> {
         if keeper.0 == 0
             || limits.round_bytes_per_stream <= FRAME_OVERHEAD
@@ -399,14 +391,8 @@ impl Engine {
         for stream in streams.values_mut() {
             stream.signed = (stream.view.head, stream.view.chain_head);
         }
-        timed::verify_retained(&streams, timed_authority.as_ref(), &mut wal.reader)?;
-        let stages = timed::Stages::open(
-            path,
-            &streams,
-            timed_authority
-                .as_ref()
-                .is_some_and(|authority| authority.clock.is_some()),
-        )?;
+        timed::verify_retained(&streams, &mut wal.reader)?;
+        let stages = timed::Stages::open(path, &streams, clock.is_some())?;
         Ok(Self {
             keeper,
             limits,
@@ -417,7 +403,7 @@ impl Engine {
             deletions: HashMap::new(),
             rotating_deletions: HashMap::new(),
             recovering: false,
-            timed_authority,
+            clock,
             stages,
             ledger: ledger::Ledger::open(path)?,
         })
@@ -521,7 +507,7 @@ impl Engine {
                 } else {
                     Ok(timed::stage(
                         &mut self.stages,
-                        self.timed_authority.as_ref(),
+                        self.clock.as_deref(),
                         self.keeper,
                         self.streams.get(&stream),
                         &work.identity,
@@ -610,21 +596,10 @@ impl Engine {
                     Request::Seal { epoch, .. } => self.policy.allow(&work.identity, id, epoch),
                     _ => true,
                 };
-                let timed_decision = if self.stages.blocks(&work.request) {
-                    Some(Decision::Reply(Reply::Refused(Refusal::Unauthorized)))
+                let decision = if self.stages.blocks(&work.request) {
+                    Decision::Reply(Reply::Refused(Refusal::Unauthorized))
                 } else {
-                    timed::check(
-                        self.keeper,
-                        self.timed_authority.as_ref(),
-                        state,
-                        &work.request,
-                        &work.identity,
-                        &mut self.wal.reader,
-                    )?
-                };
-                let decision = match timed_decision {
-                    Some(decision) => decision,
-                    None => state::decide(
+                    state::decide(
                         state,
                         self.keeper,
                         self.history.public(),
@@ -633,7 +608,7 @@ impl Engine {
                         seal_allowed,
                         &self.limits,
                         &mut self.wal.reader,
-                    )?,
+                    )?
                 };
                 match decision {
                     // A repeated publication of a stream whose erasure is still

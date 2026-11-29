@@ -223,7 +223,7 @@ impl Image {
                 _ => unreachable!(),
             }
         } else if let Command::AppendOriginal { record, .. } = &command {
-            use crate::stream::timed::{EVIDENCE_BYTES, TimedEvidence};
+            use crate::stream::consensus::original::{EVIDENCE_BYTES, TimedEvidence};
 
             let Some(evidence) = record.get(..EVIDENCE_BYTES).and_then(TimedEvidence::decode)
             else {
@@ -251,8 +251,8 @@ impl Image {
                     .upper_micros
                     .max(evidence.samples[1].upper_micros),
                 timing: Some(Timing {
-                    exclusive_cutoff_micros: original.exclusive_journal_cutoff_micros,
-                    receiver_certificate_sha256: original.original_receiver_certificate_sha256,
+                    exclusive_cutoff_micros: original.exclusive_cutoff_micros,
+                    receiver_certificate_sha256: original.receiver_certificate_sha256,
                 }),
             }]
         } else {

@@ -254,7 +254,7 @@ pub struct Config {
     /// Installed timed-original trust and, on a signing keeper, its clock
     /// and attestation key, in the stream keeper's mount format.
     #[serde(default)]
-    pub timed_original: Option<crate::stream::transport::TimedOriginalConfig>,
+    pub timed_original: Option<super::original::TimedOriginalConfig>,
     #[serde(default)]
     pub authenticated_log: Option<AuthenticatedConfig>,
     /// How durable writes reach stable storage: `"full"` (the default) or
@@ -2524,7 +2524,7 @@ impl Engine {
         at: Lsn,
         bytes: &[u8],
     ) -> Result<Outcome, JournalError> {
-        use crate::stream::timed::{TimedCommitment, TimedEvidence};
+        use crate::stream::consensus::original::{TimedCommitment, TimedEvidence};
 
         let evidence = TimedEvidence::decode(bytes).ok_or(JournalError::Corrupted)?;
         if evidence.origin.original.stream != stream || evidence.origin.original.at != at {
@@ -2564,7 +2564,7 @@ impl Engine {
             TimedRecord::Local(record) => {
                 let loaded = tokio::task::spawn_blocking(move || record.load()).await;
                 match loaded {
-                    Ok(Ok(bytes)) => Ok(bytes[..crate::stream::timed::EVIDENCE_BYTES].to_vec()),
+                    Ok(Ok(bytes)) => Ok(bytes[..crate::stream::consensus::original::EVIDENCE_BYTES].to_vec()),
                     Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
                         group.state.quarantine_corrupt(&error.to_string());
                         self.quarantined.write().insert(stream);
@@ -2585,7 +2585,7 @@ impl Engine {
         payload: Bytes,
         session: Option<crate::stream::consensus::legacy::WriterFence>,
     ) -> io::Result<Reply> {
-        use crate::stream::timed::{EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, TimedOriginal};
+        use crate::stream::consensus::original::{EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, TimedOriginal};
         let refused = |error| Ok(Reply::Decision(Outcome::Refused(error)));
         if group.genesis.immutable != session.is_some() {
             return refused(JournalError::Unsupported);
@@ -2669,7 +2669,7 @@ impl Engine {
         evidence: &[u8],
         payload: Bytes,
     ) -> io::Result<Reply> {
-        use crate::stream::timed::{EVIDENCE_BYTES, TimedEvidence};
+        use crate::stream::consensus::original::{EVIDENCE_BYTES, TimedEvidence};
         let refused = |error| Ok(Reply::Decision(Outcome::Refused(error)));
         let Some(timed) = self.timed.clone() else {
             return refused(JournalError::Unavailable);

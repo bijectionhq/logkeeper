@@ -11,7 +11,7 @@ mod read;
 mod recovery;
 mod timed;
 
-pub use super::timed::{TimedOriginal, TimedOriginalProof};
+pub use super::timed::TimedOriginal;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 

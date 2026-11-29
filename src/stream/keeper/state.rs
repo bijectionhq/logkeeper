@@ -326,10 +326,7 @@ fn timed_entry_valid(
         && original.epoch == epoch
         && payload.len() <= MAX_TIMED_PAYLOAD
         && original.matches(payload)
-        && evidence.origin.ensemble[..2]
-            .iter()
-            .all(|keeper| ensemble.iter().any(|member| member.keeper == *keeper))
-        && evidence.proof(&super::timed::ChainKeys(*ensemble)).is_some()
+        && evidence.verify(ensemble)
 }
 
 /// Answer `Request::List`: copies whose current ensemble contains `member`, in
@@ -394,11 +391,9 @@ pub(super) fn decide(
     if let Some(decision) = decide_chain(state, keeper, keys, request) {
         return Ok(decision);
     }
-    let normalized = normalize_original(request)?;
-    let request = normalized.as_ref().unwrap_or(request);
     let (plan, retained_bytes) = match state {
         Some(state) => (
-            state.plan(keeper, request, normalized.is_none(), identity, reader)?,
+            state.plan(keeper, request, identity, reader)?,
             state.retained_charge(request),
         ),
         None => (None, 0),
@@ -832,13 +827,10 @@ impl Stream {
     }
 
     /// Check an Append's or Sync's entries against the held history and chain.
-    /// `check_timed` is false for an interim timed request whose evidence the
-    /// configured verifier already checked.
     fn plan(
         &self,
         keeper: KeeperId,
         request: &Request,
-        check_timed: bool,
         identity: &Identity,
         reader: &mut ExtentReader,
     ) -> io::Result<Option<Result<Plan, Refusal>>> {
@@ -867,7 +859,7 @@ impl Stream {
                 let Some(items) = items(entries, *at) else {
                     return Ok(Some(Err(conflict)));
                 };
-                self.plan_append(keeper, *epoch, last, &items, *head, *chain_head, check_timed, reader)
+                self.plan_append(keeper, *epoch, last, &items, *head, *chain_head, reader)
                     .map(Some)
             }
             Request::Sync {
@@ -892,7 +884,7 @@ impl Stream {
                     return Ok(Some(Err(conflict)));
                 };
                 self.plan_sync(
-                    *epoch, *from, *floor, last, &items, runs, *head, *chain_head, check_timed, reader,
+                    *epoch, *from, *floor, last, &items, runs, *head, *chain_head, reader,
                 )
                     .map(Some)
             }
@@ -909,7 +901,6 @@ impl Stream {
         items: &[Item],
         head: Lsn,
         chain_head: LinkIndex,
-        check_timed: bool,
         reader: &mut ExtentReader,
     ) -> io::Result<Result<Plan, Refusal>> {
         let view = &self.view;
@@ -920,7 +911,7 @@ impl Stream {
             if items.iter().any(|item| matches!(item, Item::Link(_))) {
                 return Ok(Err(Refusal::Unauthorized));
             }
-            return self.plan_records(epoch, last, items, head, check_timed, reader);
+            return self.plan_records(epoch, last, items, head, reader);
         };
         let promise = view.promised.as_ref().expect("promised append");
         let mut scratch: Option<Chain> = None;
@@ -945,7 +936,6 @@ impl Stream {
                         return Ok(Err(Refusal::Deleted));
                     }
                     if let Some(evidence) = evidence
-                        && check_timed
                         && !timed_entry_valid(
                             chain.stream(),
                             *at,
@@ -1022,7 +1012,6 @@ impl Stream {
         last: Lsn,
         items: &[Item],
         head: Lsn,
-        check_timed: bool,
         reader: &mut ExtentReader,
     ) -> io::Result<Result<Plan, Refusal>> {
         let view = &self.view;
@@ -1042,7 +1031,9 @@ impl Stream {
             if at.0 != view.tail.0 + 1 + lens.len() as u64 {
                 return Ok(Err(Refusal::Gap { head: view.head }));
             }
-            if evidence.is_some() && check_timed {
+            // An interim copy without a chain cannot verify an appended
+            // original; P6 and P9 delete such copies.
+            if evidence.is_some() {
                 return Ok(Err(Refusal::Unauthorized));
             }
             extends = true;
@@ -1071,7 +1062,6 @@ impl Stream {
         runs: &[EpochRun],
         head: Lsn,
         chain_head: LinkIndex,
-        check_timed: bool,
         reader: &mut ExtentReader,
     ) -> io::Result<Result<Plan, Refusal>> {
         let view = &self.view;
@@ -1119,11 +1109,10 @@ impl Stream {
             if record_epoch > epoch {
                 return Ok(Err(conflict));
             }
-            if let (Some(evidence), true) = (evidence, check_timed) {
-                let ensemble = match image.as_ref() {
-                    Some(image) => image.ensemble(image.tail()),
-                    None => return Ok(Err(Refusal::Unauthorized)),
-                };
+            // Interim (P6 and P9 delete `CreateCopy`): a copy without a
+            // chain installs the synced history's timed records as chosen.
+            if let (Some(evidence), Some(image)) = (evidence, image.as_ref()) {
+                let ensemble = image.ensemble_at(*at);
                 if !timed_entry_valid(self.stream_id(), *at, record_epoch, stored, evidence, &ensemble) {
                     return Ok(Err(Refusal::Unauthorized));
                 }
@@ -1342,8 +1331,6 @@ impl Stream {
         request: Request,
         identity: Option<Identity>,
     ) -> io::Result<Reply> {
-        let normalized = normalize_original(&request)?;
-        let request = normalized.unwrap_or(request);
         if !matches!(
             request,
             Request::Create { .. }
@@ -1690,63 +1677,6 @@ fn merge(
 
 /// Use the singleton append and staged Sync reducer for the interim timed
 /// requests (P7 removes them): each carries one timed entry.
-fn normalize_original(request: &Request) -> io::Result<Option<Request>> {
-    let (stream, evidence, payload) = match request {
-        Request::AppendOriginal {
-            stream,
-            evidence,
-            payload,
-            ..
-        }
-        | Request::SyncOriginal {
-            stream,
-            evidence,
-            payload,
-            ..
-        } => (*stream, evidence, payload),
-        _ => return Ok(None),
-    };
-    let original = evidence.origin.original;
-    if original.stream != stream || !original.valid() || payload.len() > MAX_TIMED_PAYLOAD {
-        return Err(invalid("invalid timed keeper record"));
-    }
-    let entries = vec![Entry::Timed {
-        evidence: evidence.clone(),
-        payload: payload.clone(),
-    }];
-    Ok(Some(match request {
-        Request::AppendOriginal { head, .. } => Request::Append {
-            stream,
-            epoch: original.epoch,
-            at: original.at,
-            entries,
-            head: *head,
-            chain_head: LinkIndex(0),
-            certified: None,
-        },
-        Request::SyncOriginal {
-            epoch, floor, head, ..
-        } => Request::Sync {
-            stream,
-            epoch: *epoch,
-            floor: *floor,
-            from: original.at,
-            entries,
-            leaves: Vec::new(),
-            head: *head,
-            chain_head: LinkIndex(0),
-            complete: false,
-            certified: None,
-            runs: vec![EpochRun {
-                epoch: original.epoch,
-                first: original.at,
-                last: original.at,
-            }],
-        },
-        _ => unreachable!(),
-    }))
-}
-
 fn range_charge(records: &VecDeque<Record>, from: Lsn, first: Lsn, end: Lsn) -> u64 {
     let offset = |at: Lsn| rules::retained_offset(from.0, records.len(), at.0);
     let end = offset(end);

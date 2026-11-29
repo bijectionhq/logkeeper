@@ -795,7 +795,7 @@ impl Engine {
                         payload.len() <= MAX_RECORD && fence.head.0.checked_add(1) == Some(at.0)
                     }
                     Command::AppendOriginal { record, .. } => {
-                        record.len() > crate::stream::timed::EVIDENCE_BYTES
+                        record.len() > crate::stream::consensus::original::EVIDENCE_BYTES
                             && record.len() <= MAX_RECORD
                     }
                     Command::AppendBatch { payloads, .. } => {

@@ -509,9 +509,6 @@ fn trace_row(
         ),
         Request::List { .. } => unreachable!("listings observe no stream and are not traced"),
         Request::StageOriginal { .. }
-        | Request::AppendOriginal { .. }
-        | Request::SyncOriginal { .. }
-        | Request::ProveOriginal { .. }
         | Request::Authenticated { .. }
         | Request::Join { .. }
         | Request::Chain { .. }
@@ -556,7 +553,6 @@ fn trace_row(
             Reply::Replaced => row.push_str(" 9"),
             Reply::Listed { .. } => unreachable!("listings are not traced"),
             Reply::OriginalSample(_)
-            | Reply::OriginalEvidence(_)
             | Reply::Authenticated(_)
             | Reply::Joined
             | Reply::Entries { .. }

@@ -22,11 +22,11 @@ use parking_lot::Mutex;
 
 use crate::stream::consensus::Voters;
 use crate::stream::{
-    keeper::durability::{sync_directory, sync_file},
-    timed::{
+    consensus::original::{
         ORIGINAL_BYTES, SAMPLE_BYTES, TimedOrigin, TimedOriginal, TimedOriginalClock,
         TimedOriginalVerifier, TimedSample,
     },
+    keeper::durability::{sync_directory, sync_file},
     wire::KeeperId,
 };
 

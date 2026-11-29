@@ -232,7 +232,7 @@ mod tests {
                 let (kind, bytes) = match lsn % 3 {
                     0 => (
                         RecordKind::Timed,
-                        Bytes::from(vec![lsn as u8; crate::stream::timed::EVIDENCE_BYTES + 1]),
+                        Bytes::from(vec![lsn as u8; crate::stream::consensus::original::EVIDENCE_BYTES + 1]),
                     ),
                     1 => (
                         RecordKind::Recovery,

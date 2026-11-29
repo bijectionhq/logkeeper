@@ -602,8 +602,8 @@ async fn timed_originals_prove_quorum_sync_before_their_cutoff() {
         epoch: Epoch(1),
         at: Lsn(at),
         payload_sha256: Sha256::digest(payload).into(),
-        exclusive_journal_cutoff_micros: cutoff,
-        original_receiver_certificate_sha256: [7; 32],
+        exclusive_cutoff_micros: cutoff,
+        receiver_certificate_sha256: [7; 32],
     };
     let cutoff = now_micros() + 60_000_000;
     let timed = original(2, &payload, cutoff);
@@ -803,8 +803,8 @@ async fn timed_staging_and_retries_require_the_immutable_writer_session() {
         epoch: Epoch(1),
         at: Lsn(1),
         payload_sha256: Sha256::digest(payload).into(),
-        exclusive_journal_cutoff_micros: cutoff,
-        original_receiver_certificate_sha256: [7; 32],
+        exclusive_cutoff_micros: cutoff,
+        receiver_certificate_sha256: [7; 32],
     };
     // A seal can commit before both selected signers have applied it.
     let stage = |fence: WriterFence, payload: Bytes| {
@@ -878,7 +878,7 @@ async fn timed_original_proof_survives_local_eviction_until_checkpoint_trim() {
         CheckpointInstallation, Epoch, JournalError, Lsn, StreamId, WriterSessionId,
     };
     use logkeeper::stream::{
-        timed::{TimedCommitment, TimedOriginal, TimedOriginalVerifier},
+        consensus::original::{TimedCommitment, TimedOriginal, TimedOriginalVerifier},
         wire::KeeperId,
     };
     use sha2::{Digest, Sha256};
@@ -913,8 +913,8 @@ async fn timed_original_proof_survives_local_eviction_until_checkpoint_trim() {
         at: Lsn(1),
         epoch: writer.fence.writer_epoch,
         payload_sha256: Sha256::digest(&payload).into(),
-        exclusive_journal_cutoff_micros: now_micros() + 60_000_000,
-        original_receiver_certificate_sha256: [9; 32],
+        exclusive_cutoff_micros: now_micros() + 60_000_000,
+        receiver_certificate_sha256: [9; 32],
     };
     struct StopBeforeCommit {
         verifier: Arc<dyn TimedOriginalVerifier>,

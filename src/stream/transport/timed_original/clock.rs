@@ -21,7 +21,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{KeeperId, OriginalConfig, StreamId, Trust, invalid, read_mount, verify_signature};
+use super::{ClockConfig, KeeperId, StreamId, invalid, read_mount, verify_signature};
 use crate::stream::timed::{TimedOriginal, TimedOriginalClock};
 
 const RECEIVER_PURPOSE: &str = "bijection.rtdb.durable-acceptance-clock.v4";
@@ -63,7 +63,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn load(config: &OriginalConfig) -> io::Result<Self> {
+    fn load(config: &ClockConfig) -> io::Result<Self> {
         let invalid_receiver = || invalid("invalid timed-original receiver certificate or binding");
         let bytes = read_mount(
             &config.receiver_certificate_file,
@@ -112,8 +112,8 @@ impl Receiver {
     fn allows(&self, original: &TimedOriginal) -> bool {
         let max_cutoff = (self.expires_ns - self.max_error_ns) / NANOS_PER_MICRO;
         original.stream == self.stream
-            && original.original_receiver_certificate_sha256 == self.certificate_sha256
-            && u64::try_from(original.exclusive_journal_cutoff_micros)
+            && original.receiver_certificate_sha256 == self.certificate_sha256
+            && u64::try_from(original.exclusive_cutoff_micros)
                 .is_ok_and(|cutoff| (1..=max_cutoff).contains(&cutoff))
     }
 }
@@ -130,16 +130,24 @@ pub(super) struct Clock {
 
 impl Clock {
     pub(super) fn load(
-        config: OriginalConfig,
+        config: ClockConfig,
         keeper: KeeperId,
-        trust: &Trust,
         tls_public_key: &[u8],
+        reserved: &[[u8; 32]],
         runtime: Handle,
     ) -> io::Result<Self> {
+        let bytes = read_mount(&config.signer_pkcs8_file, MAX_SIGNER_BYTES, true)?;
+        let signer = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&bytes)
+            .map_err(|_| invalid("invalid timed-original keeper PKCS#8 signer"))?;
+        let attestation = signer.public_key().as_ref();
+        if attestation == tls_public_key {
+            return Err(invalid("the attestation and TLS keys must be independent"));
+        }
         let independent = |key: &[u8; 32]| {
             *key != [0; 32]
                 && key.as_slice() != tls_public_key
-                && !trust.0.values().any(|keeper_key| keeper_key == key)
+                && key.as_slice() != attestation
+                && !reserved.contains(key)
         };
         if config.receiver_issuer_key == config.clock_verification_key
             || !independent(&config.receiver_issuer_key)
@@ -150,14 +158,6 @@ impl Clock {
             ));
         }
         let receiver = Receiver::load(&config)?;
-        let bytes = read_mount(&config.signer_pkcs8_file, MAX_SIGNER_BYTES, true)?;
-        let signer = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&bytes)
-            .map_err(|_| invalid("invalid timed-original keeper PKCS#8 signer"))?;
-        if trust.0.get(&keeper.0).map(|key| key.as_slice()) != Some(signer.public_key().as_ref()) {
-            return Err(invalid(
-                "timed-original signer does not match this keeper's installed key",
-            ));
-        }
         if !config.clock_socket.is_absolute()
             || !fs::metadata(&config.clock_socket).is_ok_and(|meta| {
                 meta.file_type().is_socket() && meta.permissions().mode() & 0o007 == 0
@@ -177,6 +177,15 @@ impl Clock {
             timeout: Duration::from_millis(config.clock_timeout_ms),
             runtime,
         })
+    }
+
+    /// The attestation key that signs this keeper's stage samples.
+    pub(super) fn public_key(&self) -> [u8; 32] {
+        self.signer
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("an Ed25519 public key has 32 bytes")
     }
 
     fn clock_upper(&self, original: &TimedOriginal) -> Option<i64> {
@@ -218,7 +227,7 @@ impl Clock {
         }
         let upper_ns = sampled_ns.checked_add(error_ns)?;
         let upper = i64::try_from(upper_ns.div_ceil(NANOS_PER_MICRO)).ok()?;
-        (upper_ns < self.receiver.expires_ns && upper < original.exclusive_journal_cutoff_micros)
+        (upper_ns < self.receiver.expires_ns && upper < original.exclusive_cutoff_micros)
             .then_some(upper)
     }
 }

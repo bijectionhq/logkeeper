@@ -13,7 +13,7 @@ use crate::stream::consensus::legacy::{
 };
 use parking_lot::RwLock;
 
-use crate::stream::timed::{
+use crate::stream::consensus::original::{
     EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, TimedCommitment, TimedEvidence, TimedOriginal,
     TimedOriginalProof, TimedOriginalVerifier,
 };

@@ -53,8 +53,8 @@ async fn authenticated_consensus_survives_trim_replacement_rotation_and_shutdown
         epoch: writer.fence.writer_epoch,
         at: Lsn(2),
         payload_sha256: Sha256::digest(&payload).into(),
-        exclusive_journal_cutoff_micros: now_micros() + 60_000_000,
-        original_receiver_certificate_sha256: [7; 32],
+        exclusive_cutoff_micros: now_micros() + 60_000_000,
+        receiver_certificate_sha256: [7; 32],
     };
     let [first, second, third] =
         <[_; 3]>::try_from(cluster.voters().into_sorted().to_vec()).unwrap();

@@ -843,10 +843,10 @@ impl Client {
         &self,
         keeper: uuid::Uuid,
         revision: u64,
-        original: crate::stream::timed::TimedOriginal,
+        original: crate::stream::consensus::original::TimedOriginal,
         payload: Bytes,
         session: Option<WriterFence>,
-    ) -> Result<crate::stream::timed::TimedSample> {
+    ) -> Result<crate::stream::consensus::original::TimedSample> {
         let encoded = original.encode().to_vec();
         let request = match session {
             Some(fence) => Request::StageSessionOriginal {
@@ -865,7 +865,7 @@ impl Client {
         match self.keeper_operation(keeper, request).await? {
             Reply::Decision(outcome) => match decision(outcome)? {
                 Outcome::OriginalSample(sample) => {
-                    crate::stream::timed::TimedSample::decode(&sample)
+                    crate::stream::consensus::original::TimedSample::decode(&sample)
                         .ok_or(JournalError::Unavailable)
                 }
                 _ => Err(JournalError::Unavailable),
@@ -879,7 +879,7 @@ impl Client {
         &self,
         stream: StreamId,
         fence: Fence,
-        evidence: &crate::stream::timed::TimedEvidence,
+        evidence: &crate::stream::consensus::original::TimedEvidence,
         payload: Bytes,
     ) -> Result<Lsn> {
         position(
@@ -898,13 +898,13 @@ impl Client {
         &self,
         stream: StreamId,
         at: Lsn,
-    ) -> Result<crate::stream::timed::TimedEvidence> {
+    ) -> Result<crate::stream::consensus::original::TimedEvidence> {
         match self
             .operation(Request::ProveOriginal { stream, at })
             .await?
         {
             Outcome::OriginalEvidence(evidence) => {
-                crate::stream::timed::TimedEvidence::decode(&evidence)
+                crate::stream::consensus::original::TimedEvidence::decode(&evidence)
                     .ok_or(JournalError::Unavailable)
             }
             _ => Err(JournalError::Unavailable),
@@ -913,10 +913,10 @@ impl Client {
 
     pub(super) async fn attest_original(
         &self,
-        original: crate::stream::timed::TimedOriginal,
-        verifier: &dyn crate::stream::timed::TimedOriginalVerifier,
-    ) -> Result<crate::stream::timed::TimedCommitment> {
-        use crate::stream::timed::TimedCommitment;
+        original: crate::stream::consensus::original::TimedOriginal,
+        verifier: &dyn crate::stream::consensus::original::TimedOriginalVerifier,
+    ) -> Result<crate::stream::consensus::original::TimedCommitment> {
+        use crate::stream::consensus::original::TimedCommitment;
 
         if self.cluster_version().await? < super::CLUSTER_VERSION_TIMED_COMMITMENT {
             return Err(JournalError::Unsupported);

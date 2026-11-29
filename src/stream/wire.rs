@@ -232,28 +232,6 @@ pub enum Request {
         from: [KeeperId; 3],
         to: [KeeperId; 3],
     },
-    /// Interim (P7 makes timed originals entries): admit a singleton at its
-    /// original position with its original write quorum.
-    AppendOriginal {
-        stream: StreamId,
-        evidence: Arc<TimedEvidence>,
-        payload: Bytes,
-        head: Lsn,
-    },
-    /// Interim (P7): stage one certified record while installing a successor's history.
-    SyncOriginal {
-        stream: StreamId,
-        epoch: Epoch,
-        floor: Lsn,
-        evidence: Arc<TimedEvidence>,
-        payload: Bytes,
-        head: Lsn,
-    },
-    /// Interim (P7 serves it as `Path`): read retained evidence for a committed position.
-    ProveOriginal {
-        stream: StreamId,
-        at: Lsn,
-    },
     /// Interim (P5 serves history through `Chain`, `Leaves`, `Path` and
     /// `Consistency`): a `stream::authenticated::protocol::AuthRequest` body.
     Authenticated {
@@ -350,8 +328,6 @@ pub enum Reply {
     Refused(Refusal),
     /// One reply per request of a `Request::Envelope`, in request order.
     Envelope(Vec<Reply>),
-    /// Interim (P7).
-    OriginalEvidence(Arc<TimedEvidence>),
     /// Interim (P6 and P9).
     Replaced,
     /// Interim (P5): an `AuthReply` body answering `Request::Authenticated`.
