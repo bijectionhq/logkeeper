@@ -231,6 +231,17 @@ Signing overhead:
   (`keeper/ledger.rs`, staging file and chain append) on the mini under
   `F_FULLFSYNC`. The flat 0.5 s is not explained by these numbers. It is worth a
   profile before RTDB relies on mass reseeding.
+  - *Follow-up profile (after this run).* We found no sleep, backoff or poll
+    interval on the seed path. The cost is the keeper side of `Seed`: each install
+    ran two full syncs (staging file, then chain) on the spare's single engine
+    thread, so the 64 concurrent seeds queued behind each other's syncs, and
+    the spare's other requests queued behind them. In-process on the M4 (real
+    keepers and disks, 100 trimmed streams, 64 seeds at a time), seeding took
+    1.58 s in total, p50 0.77 s per stream. Dropping the redundant staging-file
+    sync brought that to 0.58 s, p50 0.25 s; one uncontended seed went from
+    29 ms to 11 ms. This multi-host run was not repeated with the fix. A
+    certify that found the spare missing also started a second seed of the
+    same spare; the writer now runs those one at a time.
 - **The sweep itself is 2.7–3.9× slower with signing** (p50 0.19 → 0.51 s
   trimmed, 0.18 → 0.71 s untrimmed). That cost lands before any seed call, so it
   comes from the authenticated keepers handling the sweep's requests. The likely
