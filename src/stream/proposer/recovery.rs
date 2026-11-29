@@ -124,6 +124,13 @@ impl Recovery {
     pub(in crate::stream) fn tail(&self) -> Lsn {
         self.history.tail
     }
+
+    /// Whether the selected history holds a record that `epoch` appended at `at`.
+    /// Sync keeps each record's original epoch, and only one proposer appends at an
+    /// epoch, so a record of `epoch` at `at` is that proposer's record.
+    pub(in crate::stream) fn holds(&self, epoch: Epoch, at: Lsn) -> bool {
+        at <= self.history.tail && epoch_at(&self.history, at) == Some(epoch)
+    }
 }
 
 impl Operation for Election {

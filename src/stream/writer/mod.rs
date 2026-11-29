@@ -180,7 +180,9 @@ impl Writer {
         let head = selected.tail();
         active.published(head).await?;
         if let Some(previous) = stream.active.lock().replace(active) {
-            previous.close(JournalError::Fenced { current: epoch });
+            // The new epoch adopted and published some of the old epoch's pending
+            // appends. Those committed, so they must not report a fence.
+            previous.close_resealed(epoch, selected);
         }
         Ok(head)
     }

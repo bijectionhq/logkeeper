@@ -41,6 +41,9 @@ struct Lane {
     published: Option<Lsn>,
     floor: Option<Lsn>,
     failure: Option<Failure>,
+    /// The last position of the Append in flight on this lane, while its reply is
+    /// outstanding. Until it arrives the keeper may or may not hold those records.
+    sending: Option<Lsn>,
 }
 
 struct Failure {
@@ -139,6 +142,43 @@ impl State {
             complete(&mut completions, pending, Err(error.clone()));
         }
         self.finish_publications(&mut completions);
+        completions
+    }
+
+    /// Close this epoch after the same writer sealed `current` and published `tail`.
+    /// That seal adopted a history and synced it to a quorum, so an appended record
+    /// commits exactly when the adopted history holds it: `adopted(at)` reports
+    /// whether the history holds this epoch's record at `at`. A pending record past
+    /// `tail` is fenced for good, since the synced quorum outranks any copy of it.
+    pub(in crate::stream) fn close_resealed(
+        &mut self,
+        current: Epoch,
+        tail: Lsn,
+        adopted: impl Fn(Lsn) -> bool,
+    ) -> Completions {
+        let fenced = JournalError::Fenced { current };
+        self.closed = Some(fenced.clone());
+        let mut completions = Vec::new();
+        for (&at, pending) in self.pending.iter_mut() {
+            let result = if at > tail {
+                Err(fenced.clone())
+            } else if adopted(at) {
+                Ok(at)
+            } else {
+                Err(JournalError::Unavailable)
+            };
+            complete(&mut completions, pending, result);
+        }
+        // A record awaiting publication was acknowledged by a quorum, so the seal
+        // adopted it and published it with its head.
+        for (at, waiters) in std::mem::take(&mut self.publishing) {
+            let result = if at <= tail {
+                Ok(at)
+            } else {
+                Err(JournalError::Unavailable)
+            };
+            completions.extend(waiters.into_iter().map(|waiter| (waiter, result.clone())));
+        }
         completions
     }
 
@@ -278,7 +318,7 @@ impl State {
     }
 
     pub(in crate::stream) fn dispatch(
-        &self,
+        &mut self,
         index: usize,
         records: usize,
     ) -> Option<(Work, Flight)> {
@@ -297,6 +337,7 @@ impl State {
             } => Some(Lsn(at.0 + payloads.len() as u64 - 1)),
             _ => None,
         };
+        self.lanes[index].sending = sent_through;
         Some((
             work,
             Flight {
@@ -328,6 +369,7 @@ impl State {
             revision,
         } = flight;
         let lane = &mut self.lanes[index];
+        lane.sending = None;
         match result {
             Ok(accepted) => {
                 if let Some(tail) = accepted {
@@ -377,10 +419,22 @@ impl State {
         if lane.floor.is_none_or(|floor| floor < self.floor) {
             return Some(Work::InstallFloor(self.floor));
         }
-        if self.pending.contains_key(&at) || at <= self.head {
+        // Once a quorum of lanes is fenced no pending record can commit at this epoch.
+        // A lane that is not itself fenced may still accept one, and a later sealer
+        // could adopt that copy, so it receives no pending record it does not have.
+        // That keeps a quorum fence definite for every record no lane was sent.
+        let withhold = self.fenced().is_some()
+            && !lane
+                .failure
+                .as_ref()
+                .is_some_and(|failure| matches!(failure.error, JournalError::Fenced { .. }));
+        if (self.pending.contains_key(&at) && !withhold) || at <= self.head {
             // A retry after an uncertain outcome carries one record. The keeper verifies
             // it against its history instead of refusing a range that overlaps its tail.
-            let limit = if lane.failure.is_some() { 1 } else { records };
+            let mut limit = if lane.failure.is_some() { 1 } else { records };
+            if withhold {
+                limit = limit.min((self.head.0 - at.0 + 1) as usize);
+            }
             let payloads = Some(self.run_from(at, limit)).filter(|run| !run.is_empty());
             let last = Lsn(at.0 + payloads.as_ref().map_or(1, Vec::len) as u64 - 1);
             return Some(Work::Append {
@@ -609,12 +663,26 @@ impl State {
                             })
                         })
                         .count();
-                    let held = self
-                        .lanes
-                        .iter()
-                        .any(|lane| lane.accepted.is_some_and(|tail| tail >= at));
+                    // A lane may hold the record when it accepted it, or when an Append
+                    // carrying it went unanswered: a lost reply leaves the keeper's
+                    // acceptance unknown, and a fence on a later retry does not undo
+                    // an acceptance that came before it.
+                    let held = at <= self.uncertain_through
+                        || self
+                            .lanes
+                            .iter()
+                            .any(|lane| lane.accepted.is_some_and(|tail| tail >= at));
                     if held {
                         return Some((at, JournalError::Unavailable));
+                    }
+                    if self
+                        .lanes
+                        .iter()
+                        .any(|lane| lane.sending.is_some_and(|last| last >= at))
+                    {
+                        // An Append carrying the record is still in flight. Its reply
+                        // decides whether that keeper holds it.
+                        return None;
                     }
                     if fences < QUORUM {
                         // A third reply can still make the fence a quorum.

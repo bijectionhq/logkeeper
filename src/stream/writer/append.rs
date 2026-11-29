@@ -123,6 +123,19 @@ impl Active {
         self.wake();
     }
 
+    /// Close after this writer sealed `current`. `selected` is the history that seal
+    /// adopted and published through its tail.
+    pub(super) fn close_resealed(&self, current: Epoch, selected: &Recovery) {
+        let mut state = self.state.lock();
+        let completions = state
+            .proposer
+            .close_resealed(current, selected.tail(), |at| {
+                selected.holds(self.epoch, at)
+            });
+        state.complete(completions);
+        self.wake();
+    }
+
     pub(super) async fn append(&self, at: Lsn, payload: Entry) -> Result<Lsn> {
         let mut change = self.change.subscribe();
         let wait = loop {

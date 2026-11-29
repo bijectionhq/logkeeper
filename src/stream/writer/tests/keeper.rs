@@ -63,6 +63,8 @@ pub(super) enum Fault {
     LoseReply,
     DelayRequest(Arc<Gate>),
     HoldReply(Arc<Gate>),
+    /// Hold the request before the keeper applies it, then deliver it and its reply.
+    HoldRequest(Arc<Gate>),
 }
 
 pub(super) struct Gate {
@@ -188,6 +190,22 @@ impl Transport for Client {
         Box::pin(async move {
             let network = &self.network;
             let kind = Kind::of(&request);
+            let held = {
+                let mut state = network.state.lock();
+                let hold = matches!(
+                    state.faults.get(&(keeper, kind)),
+                    Some(Fault::HoldRequest(_))
+                ) && !state.down[slot(keeper)];
+                if hold {
+                    state.faults.remove(&(keeper, kind))
+                } else {
+                    None
+                }
+            };
+            if let Some(Fault::HoldRequest(gate)) = held {
+                gate.reached.add_permits(1);
+                gate.released.acquire().await.unwrap().forget();
+            }
             let mut change = network.change.subscribe();
             let apply = |state: &mut State| {
                 state.keepers[slot(keeper)].call(
@@ -246,6 +264,7 @@ impl Transport for Client {
             match fault {
                 Some(Fault::LoseReply) => Err(TransportError::TimedOut),
                 Some(Fault::DelayRequest(_)) => unreachable!("delayed before delivery"),
+                Some(Fault::HoldRequest(_)) => unreachable!("held before delivery"),
                 Some(Fault::HoldReply(gate)) => {
                     gate.reached.add_permits(1);
                     gate.released.acquire().await.unwrap().forget();

@@ -888,6 +888,151 @@ async fn a_fenced_publication_leaves_a_chosen_append_outcome_unknown() {
     );
 }
 
+/// Let the writer's lane tasks process the replies that are ready.
+async fn settle() {
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_append_fenced_on_retry_after_a_lost_reply_is_unavailable() {
+    let (network, writer) = started().await;
+    let [first, second, third] = KEEPERS[..3].try_into().unwrap();
+    let gates = [Gate::new(), Gate::new()];
+    network.fault(first, Kind::Append, Fault::LoseReply);
+    network.fault(second, Kind::Append, Fault::HoldRequest(gates[0].clone()));
+    network.fault(third, Kind::Append, Fault::HoldRequest(gates[1].clone()));
+    let append = writer.append(STREAM, E1, Lsn(1), record("lost reply"));
+    tokio::pin!(append);
+    assert!(poll!(&mut append).is_pending());
+    for gate in &gates {
+        gate.reached().await;
+    }
+    // The first keeper accepted the record, but its reply was lost.
+    assert_eq!(network.view(first, STREAM).unwrap().tail, Lsn(1));
+    // The successor's quorum is the first two keepers, so it adopts that copy.
+    network.fault(third, Kind::Seal, Fault::LoseReply);
+    let successor = self::writer(&network, 2);
+    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(1)));
+    // The retry reaches the first keeper after the successor's promise: fenced.
+    let retry = writer.append(STREAM, E1, Lsn(1), record("lost reply"));
+    tokio::pin!(retry);
+    assert!(poll!(&mut retry).is_pending());
+    settle().await;
+    for gate in &gates {
+        gate.release();
+    }
+    assert_eq!(
+        append.await,
+        Err(JournalError::Unavailable),
+        "a fence after a lost reply does not rule out the earlier acceptance"
+    );
+    assert_eq!(retry.await, Err(JournalError::Unavailable));
+    assert_eq!(
+        successor
+            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        [(Lsn(1), record("lost reply"))]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quorum_fence_waits_for_a_lane_still_sending_the_record() {
+    let (network, writer) = started().await;
+    let [first, second, third] = KEEPERS[..3].try_into().unwrap();
+    let reply = Gate::new();
+    let requests = [Gate::new(), Gate::new()];
+    network.fault(first, Kind::Append, Fault::HoldReply(reply.clone()));
+    network.fault(
+        second,
+        Kind::Append,
+        Fault::HoldRequest(requests[0].clone()),
+    );
+    network.fault(third, Kind::Append, Fault::HoldRequest(requests[1].clone()));
+    let append = writer.append(STREAM, E1, Lsn(1), record("in flight"));
+    tokio::pin!(append);
+    assert!(poll!(&mut append).is_pending());
+    reply.reached().await;
+    for gate in &requests {
+        gate.reached().await;
+    }
+    network.fault(third, Kind::Seal, Fault::LoseReply);
+    let successor = self::writer(&network, 2);
+    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(1)));
+    for gate in &requests {
+        gate.release();
+    }
+    settle().await;
+    assert!(
+        poll!(&mut append).is_pending(),
+        "two fences decided the outcome while the accepting keeper's reply was in flight"
+    );
+    reply.release();
+    assert_eq!(append.await, Err(JournalError::Unavailable));
+    assert_eq!(
+        successor
+            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        [(Lsn(1), record("in flight"))]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
+    let (network, writer) = started().await;
+    let [first, second, third] = KEEPERS[..3].try_into().unwrap();
+    let reply = Gate::new();
+    let requests = [Gate::new(), Gate::new()];
+    network.fault(first, Kind::Append, Fault::HoldReply(reply.clone()));
+    network.fault(
+        second,
+        Kind::Append,
+        Fault::HoldRequest(requests[0].clone()),
+    );
+    network.fault(third, Kind::Append, Fault::HoldRequest(requests[1].clone()));
+    let adopted = writer.append(STREAM, E1, Lsn(1), record("adopted"));
+    tokio::pin!(adopted);
+    assert!(poll!(&mut adopted).is_pending());
+    reply.reached().await;
+    for gate in &requests {
+        gate.reached().await;
+    }
+    // Every lane is busy with the first record, so no keeper receives the second.
+    let unsent = writer.append(STREAM, E1, Lsn(2), record("never sent"));
+    tokio::pin!(unsent);
+    assert!(poll!(&mut unsent).is_pending());
+    // The reseal's quorum is the first two keepers, so it adopts the first record.
+    network.fault(third, Kind::Seal, Fault::LoseReply);
+    assert_eq!(writer.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(
+        adopted.await,
+        Ok(Lsn(1)),
+        "a reseal reported an append it adopted and published as fenced"
+    );
+    assert_eq!(unsent.await, Err(JournalError::Fenced { current: E2 }));
+    assert_eq!(
+        writer
+            .read(STREAM, Lsn(1), 2, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        [(Lsn(1), record("adopted"))]
+    );
+    reply.release();
+    for gate in &requests {
+        gate.release();
+    }
+    assert_eq!(
+        writer.append(STREAM, E2, Lsn(2), record("next")).await,
+        Ok(Lsn(2))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn create_uses_url_order_or_explicit_ensemble_and_delete_is_terminal() {
     let network = Arc::new(Network::default());
