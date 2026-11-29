@@ -61,8 +61,14 @@ reach a spare.
    consumer re-seals at a higher epoch and the seal follows the move. An append in
    flight when the repair seals returns `Unavailable` instead if a survivor already
    accepted it, because the repair adopts that survivor's copy. An append reports a
-   definite `Fenced` only when a quorum of lanes was fenced and none accepted it;
-   with one keeper lost, it waits for the second survivor's reply to decide. Pending
+   definite `Fenced` only when a quorum of lanes was fenced and no keeper holds
+   or may hold it: an Append whose reply was lost counts as possibly accepted
+   even if a retry is fenced later, an Append still in flight is waited for, and
+   once a quorum is fenced no unfenced lane is sent a pending record. With one
+   keeper lost, it waits for the second survivor's reply to decide. When the
+   same writer reseals at a higher epoch, its old pending appends resolve
+   against the adopted history: committed if that history holds them, `Fenced`
+   past the published tail, `Unavailable` otherwise. Pending
    appends that a follow closes also fail as `Unavailable`.
 7. **Journal URL.** `logkeeper+tls://` now accepts three or more entries. An
    entry is either `HOST:PORT`, whose identity comes from the certificate and which
