@@ -1,6 +1,6 @@
 //! One long-lived multiplexed connection per keeper route, shared by every stream of the
 //! process. Requests queued while a frame is being written are coalesced into the next
-//! `Request::Batch`, which the keeper decides in one round with one sync.
+//! `Request::Envelope`, which the keeper decides in one round with one sync.
 
 use std::{
     sync::{
@@ -87,7 +87,7 @@ impl Mux {
     }
 
     pub(super) async fn call(&self, mut request: MeasuredRequest) -> Result<Reply, TransportError> {
-        let size = request.batched_len();
+        let size = request.enveloped_len();
         // A request is resent only if the connection closed before writing it.
         loop {
             let (reply, answer) = oneshot::channel();
@@ -225,7 +225,7 @@ async fn send(
         let request = match requests.len() {
             0 => continue,
             1 => RequestWrite::single(requests.into_iter().next().unwrap()),
-            _ => RequestWrite::batch(requests),
+            _ => RequestWrite::envelope(requests),
         };
         let request = match request {
             Ok(request) => request,
@@ -281,12 +281,12 @@ async fn receive(
         };
         let replies_len = replies.len();
         match (reply, replies_len) {
-            (Reply::Batch(batch), count) if count > 1 && batch.len() == count => {
+            (Reply::Envelope(batch), count) if count > 1 && batch.len() == count => {
                 for (sender, reply) in replies.into_iter().zip(batch) {
                     let _ = sender.send(Ok(reply));
                 }
             }
-            (reply, 1) if !matches!(reply, Reply::Batch(_)) => {
+            (reply, 1) if !matches!(reply, Reply::Envelope(_)) => {
                 let _ = replies.into_iter().next().unwrap().send(Ok(reply));
             }
             _ => {

@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
-use journal_contract::{JournalError, Lsn, StreamId};
+use crate::stream::consensus::legacy::{JournalError, Lsn, StreamId};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -233,7 +233,7 @@ pub(super) fn authentication_reply(value: &impl Serialize) -> Reply {
 
 pub(in crate::stream::consensus) fn authentication_value<T: DeserializeOwned>(
     reply: Reply,
-) -> journal_contract::Result<T> {
+) -> crate::stream::consensus::legacy::Result<T> {
     match reply {
         Reply::Decision(Outcome::Authentication(bytes)) => {
             decode(&bytes).map_err(|_| JournalError::Corrupted)

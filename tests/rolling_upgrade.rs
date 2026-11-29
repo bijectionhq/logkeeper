@@ -20,7 +20,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Journal as _, JournalError, Lsn, StreamId};
+use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 use logkeeper::stream::consensus::{ConsensusJournal, testing::LocalCluster};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

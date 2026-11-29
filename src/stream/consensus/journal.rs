@@ -6,9 +6,9 @@
 use std::{collections::BTreeSet, io, path::Path, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     BoxFuture, CheckpointAnchor, CheckpointCustody, CheckpointHold, CheckpointInstallation,
-    CheckpointReceipt, Epoch, Journal, JournalError, Lsn, Page, RecoveryFence, Result, SealReceipt,
+    CheckpointReceipt, Epoch, JournalError, Lsn, Page, RecoveryFence, Result, SealReceipt,
     StreamId, WriterFence, WriterSessionId,
 };
 use parking_lot::RwLock;
@@ -751,16 +751,14 @@ impl ConsensusJournal {
     }
 }
 
-impl Journal for ConsensusJournal {
-    fn acknowledge_recovery(&self, stream: StreamId) -> BoxFuture<'_, Result<Lsn>> {
-        Box::pin(self.client.acknowledge_recovery(stream))
-    }
-
-    fn recovery_fence(&self, stream: StreamId) -> BoxFuture<'_, Result<Option<RecoveryFence>>> {
+/// The consensus keeper's own surface: the old contract's methods and error
+/// type, kept as inherent methods until the consensus keeper is deleted.
+impl ConsensusJournal {
+    pub fn recovery_fence(&self, stream: StreamId) -> BoxFuture<'_, Result<Option<RecoveryFence>>> {
         Box::pin(self.client.recovery_fence(stream))
     }
 
-    fn acknowledge_recovery_with_marker(
+    pub fn acknowledge_recovery_with_marker(
         &self,
         stream: StreamId,
         fence: RecoveryFence,
@@ -776,19 +774,19 @@ impl Journal for ConsensusJournal {
         )
     }
 
-    fn create(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
+    pub fn create(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.create_stream(stream, false))
     }
 
-    fn create_immutable(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
+    pub fn create_immutable(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.create_stream(stream, true))
     }
 
-    fn require_immutable(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
+    pub fn require_immutable(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.client.require_immutable(stream))
     }
 
-    fn seal_session(
+    pub fn seal_session(
         &self,
         stream: StreamId,
         expected_writer_epoch: Epoch,
@@ -804,7 +802,7 @@ impl Journal for ConsensusJournal {
         })
     }
 
-    fn append_session_batch(
+    pub fn append_session_batch(
         &self,
         fence: WriterFence,
         first_lsn: Lsn,
@@ -833,7 +831,7 @@ impl Journal for ConsensusJournal {
         })
     }
 
-    fn trim_session(&self, fence: WriterFence, through: Lsn) -> BoxFuture<'_, Result<()>> {
+    pub fn trim_session(&self, fence: WriterFence, through: Lsn) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.client.require_immutable(fence.stream).await?;
             self.client
@@ -842,7 +840,7 @@ impl Journal for ConsensusJournal {
         })
     }
 
-    fn trim_checkpoint(
+    pub fn trim_checkpoint(
         &self,
         fence: WriterFence,
         anchor: CheckpointAnchor,
@@ -853,7 +851,7 @@ impl Journal for ConsensusJournal {
         )
     }
 
-    fn install_checkpoint(
+    pub fn install_checkpoint(
         &self,
         fence: WriterFence,
         checkpoint: CheckpointInstallation,
@@ -870,14 +868,14 @@ impl Journal for ConsensusJournal {
         })
     }
 
-    fn selected_checkpoint(
+    pub fn selected_checkpoint(
         &self,
         stream: StreamId,
     ) -> BoxFuture<'_, Result<Option<CheckpointReceipt>>> {
         Box::pin(self.client.selected_checkpoint(stream))
     }
 
-    fn retain_checkpoint(
+    pub fn retain_checkpoint(
         &self,
         stream: StreamId,
         hold: CheckpointHold,
@@ -885,14 +883,14 @@ impl Journal for ConsensusJournal {
         Box::pin(self.client.retain_checkpoint(stream, hold))
     }
 
-    fn checkpoint_custody(
+    pub fn checkpoint_custody(
         &self,
         stream: StreamId,
     ) -> BoxFuture<'_, Result<Option<CheckpointCustody>>> {
         Box::pin(self.client.checkpoint_custody(stream))
     }
 
-    fn release_checkpoint(
+    pub fn release_checkpoint(
         &self,
         stream: StreamId,
         hold: CheckpointHold,
@@ -900,7 +898,7 @@ impl Journal for ConsensusJournal {
         Box::pin(self.client.release_checkpoint(stream, hold))
     }
 
-    fn read_page(
+    pub fn read_page(
         &self,
         stream: StreamId,
         from: Lsn,
@@ -914,7 +912,7 @@ impl Journal for ConsensusJournal {
         )
     }
 
-    fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>> {
+    pub fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             let head = self.seal_epoch(stream, epoch).await?;
             self.prefer_local_leader(stream).await;
@@ -922,7 +920,7 @@ impl Journal for ConsensusJournal {
         })
     }
 
-    fn append(
+    pub fn append(
         &self,
         stream: StreamId,
         epoch: Epoch,
@@ -943,7 +941,7 @@ impl Journal for ConsensusJournal {
         })
     }
 
-    fn read(
+    pub fn read(
         &self,
         stream: StreamId,
         from: Lsn,
@@ -953,15 +951,102 @@ impl Journal for ConsensusJournal {
         Box::pin(self.client.read(stream, from, max, wait))
     }
 
-    fn head(&self, stream: StreamId) -> BoxFuture<'_, Result<Lsn>> {
+    pub fn head(&self, stream: StreamId) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(self.client.head(stream))
     }
 
-    fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>> {
+    pub fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.client.trim(stream, Self::fence(epoch), through))
     }
 
-    fn delete(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
+    pub fn delete(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.client.delete(stream))
+    }
+}
+
+/// The seven-verb contract over the inherent consensus surface.
+impl journal_contract::Journal for ConsensusJournal {
+    fn create(
+        &self,
+        genesis: journal_contract::Genesis,
+    ) -> BoxFuture<'_, journal_contract::Result<StreamId>> {
+        Box::pin(async move {
+            let stream = genesis.stream_id();
+            ConsensusJournal::create(self, stream).await?;
+            Ok(stream)
+        })
+    }
+
+    fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, journal_contract::Result<Lsn>> {
+        Box::pin(async move { Ok(ConsensusJournal::seal(self, stream, epoch).await?) })
+    }
+
+    /// Appends the batch one record at a time. Every record is checked
+    /// first, so a definite refusal commits nothing; a failure after a
+    /// committed prefix reports `Unavailable`.
+    fn append(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        at: Lsn,
+        records: Vec<Bytes>,
+    ) -> BoxFuture<'_, journal_contract::Result<Lsn>> {
+        Box::pin(async move {
+            if records.is_empty() {
+                let head = ConsensusJournal::head(self, stream).await?;
+                return Err(journal_contract::JournalError::Conflict { head });
+            }
+            if records.len() > journal_contract::MAX_APPEND_RECORDS {
+                return Err(journal_contract::JournalError::TooLarge {
+                    max: journal_contract::MAX_APPEND_RECORDS,
+                });
+            }
+            if records.iter().any(|record| record.len() > self.max_record_bytes) {
+                return Err(journal_contract::JournalError::TooLarge {
+                    max: self.max_record_bytes,
+                });
+            }
+            let mut last = at;
+            for (offset, record) in records.into_iter().enumerate() {
+                let position = Lsn(at.0 + offset as u64);
+                last = match ConsensusJournal::append(self, stream, epoch, position, record).await {
+                    Ok(last) => last,
+                    Err(error) if offset == 0 => return Err(error.into()),
+                    Err(_) => return Err(journal_contract::JournalError::Unavailable),
+                };
+            }
+            Ok(last)
+        })
+    }
+
+    fn read(
+        &self,
+        stream: StreamId,
+        from: Lsn,
+        max: usize,
+        wait: Duration,
+    ) -> BoxFuture<'_, journal_contract::Result<journal_contract::Page>> {
+        Box::pin(async move {
+            Ok(ConsensusJournal::read(self, stream, from, max, wait)
+                .await?
+                .into())
+        })
+    }
+
+    fn head(&self, stream: StreamId) -> BoxFuture<'_, journal_contract::Result<Lsn>> {
+        Box::pin(async move { Ok(ConsensusJournal::head(self, stream).await?) })
+    }
+
+    fn trim(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        through: Lsn,
+    ) -> BoxFuture<'_, journal_contract::Result<()>> {
+        Box::pin(async move { Ok(ConsensusJournal::trim(self, stream, epoch, through).await?) })
+    }
+
+    fn delete(&self, stream: StreamId) -> BoxFuture<'_, journal_contract::Result<()>> {
+        Box::pin(async move { Ok(ConsensusJournal::delete(self, stream).await?) })
     }
 }

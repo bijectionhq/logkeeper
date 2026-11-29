@@ -32,7 +32,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Journal as _, JournalError, Lsn, StreamId};
+use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 use logkeeper::stream::consensus::{ConsensusJournal, SyncMode, testing::LocalCluster};
 use uuid::Uuid;
 

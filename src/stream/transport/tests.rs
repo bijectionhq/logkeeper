@@ -133,7 +133,7 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
     let stream = StreamId(11);
     let epoch = Epoch(1);
     let ensemble = [id, KeeperId(2), KeeperId(3)];
-    let create = transport.call(id, Request::Create { stream, ensemble });
+    let create = transport.call(id, Request::CreateCopy { stream, ensemble });
     let created = tokio::select! {
         reply = create => reply.unwrap(),
         server = &mut task => panic!("keeper stopped before serving create: {server:?}"),
@@ -144,8 +144,10 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         epoch,
         proposal: 1,
         ensemble,
+        chain_head: LinkIndex(0),
+        certified: None,
     };
-    let Reply::Sealed(view) = transport.call(id, seal).await.unwrap() else {
+    let Reply::Sealed { view, .. } = transport.call(id, seal).await.unwrap() else {
         panic!("TLS writer did not seal");
     };
     assert_eq!(
@@ -162,15 +164,18 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
                     epoch,
                     floor: Lsn(1),
                     from: Lsn(1),
-                    records: vec![],
+                    entries: records_entries(vec![]),
                     runs: vec![],
                     head: Lsn(0),
                     complete: true,
+                    chain_head: LinkIndex(0),
+                    certified: None,
+                    leaves: Vec::new(),
                 }
             )
             .await
             .unwrap(),
-        Reply::Synced { tail: Lsn(0) }
+        Reply::synced(Lsn(0))
     );
     assert_eq!(
         transport
@@ -180,13 +185,15 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
                     stream,
                     epoch,
                     at: Lsn(1),
-                    records: vec![Bytes::from_static(b"record")],
+                    entries: records_entries(vec![Bytes::from_static(b"record")]),
                     head: Lsn(1),
+                    chain_head: LinkIndex(0),
+                    certified: None,
                 }
             )
             .await
             .unwrap(),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
     let read = Request::Read {
         stream,
@@ -200,12 +207,14 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
         Reply::Records { .. }
     ));
     for request in [
-        Request::Create { stream, ensemble },
+        Request::CreateCopy { stream, ensemble },
         Request::Seal {
             stream,
             epoch: Epoch(2),
             proposal: 1,
             ensemble,
+            chain_head: LinkIndex(0),
+            certified: None,
         },
         Request::Delete { stream, ensemble },
     ] {
@@ -331,13 +340,16 @@ async fn writer_round_trips_through_three_tls_keepers() {
     let writer = open(&writer_credentials).await;
     let successor = open(&successor_credentials).await;
     let reader = open(&reader_credentials).await;
-    let stream = StreamId(12);
-    writer.create(stream).await.unwrap();
+    let (_, ensemble) = TcpTransport::discover(&url, &writer_credentials, Duration::MAX)
+        .await
+        .unwrap();
+    let genesis = crate::stream::wire::test_genesis(12, ensemble);
+    let stream = writer.create(genesis).await.unwrap();
     assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
     let payload = Bytes::from_static(b"over TLS");
     assert_eq!(
         writer
-            .append(stream, Epoch(1), Lsn(1), payload.clone())
+            .append(stream, Epoch(1), Lsn(1), vec![payload.clone()])
             .await,
         Ok(Lsn(1))
     );
@@ -367,7 +379,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
         Err(JournalError::Unavailable)
     );
     assert_eq!(
-        writer.append(stream, Epoch(1), Lsn(2), Bytes::new()).await,
+        writer.append(stream, Epoch(1), Lsn(2), vec![Bytes::new()]).await,
         Err(JournalError::Fenced { current: Epoch(2) })
     );
     successor.trim(stream, Epoch(2), Lsn(1)).await.unwrap();
@@ -465,7 +477,7 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
 
     let replies = futures::future::join_all((0..CALLS).map(|n| {
         let stream = StreamId(1000 + n as u128);
-        transport.call(id, Request::Create { stream, ensemble })
+        transport.call(id, Request::CreateCopy { stream, ensemble })
     }))
     .await;
     assert!(replies.iter().all(|reply| reply == &Ok(Reply::Created)));
@@ -485,8 +497,10 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
                 stream: StreamId(1000 + n),
                 epoch: Epoch(1),
                 at: Lsn(1),
-                records: vec![large.clone()],
+                entries: records_entries(vec![large.clone()]),
                 head: Lsn(0),
+                chain_head: LinkIndex(0),
+                certified: None,
             },
         )
     }))
@@ -503,7 +517,7 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
         observer
             .call(
                 id,
-                Request::Batch(vec![
+                Request::Envelope(vec![
                     Request::Check {
                         stream,
                         epoch: Epoch(0)
@@ -513,6 +527,8 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
                         ensemble,
                         epoch: Epoch(1),
                         proposal: 1,
+                        chain_head: LinkIndex(0),
+                        certified: None,
                     },
                     Request::Read {
                         stream,
@@ -524,13 +540,18 @@ async fn concurrent_calls_share_one_connection_and_batches_authorize_each_reques
             )
             .await
             .unwrap(),
-        Reply::Batch(vec![
+        Reply::Envelope(vec![
             Reply::Checked(StreamView {
                 promised: None,
                 synced: None,
                 tail: Lsn(0),
                 head: Lsn(0),
                 floor: Lsn(1),
+                chain_tail: LinkIndex(0),
+                chain_head: LinkIndex(0),
+                certified: None,
+                ledger_complete: false,
+                idle_ms: 0,
                 runs: Vec::new(),
                 ensemble,
                 learner: false,
@@ -629,12 +650,14 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
             .unwrap();
     assert_eq!(ensemble, [ids[0], ids[1], ids[2]]);
     let writer = Writer::new(Arc::new(transport), ensemble).unwrap();
-    let stream = StreamId(31);
-    writer.create(stream).await.unwrap();
+    let stream = writer
+        .create(crate::stream::wire::test_genesis(31, ensemble))
+        .await
+        .unwrap();
     writer.seal(stream, Epoch(1)).await.unwrap();
     let payload = Bytes::from_static(b"before the loss");
     writer
-        .append(stream, Epoch(1), Lsn(1), payload.clone())
+        .append(stream, Epoch(1), Lsn(1), vec![payload.clone()])
         .await
         .unwrap();
     drop(writer);

@@ -1,6 +1,6 @@
 use std::{any::Any, fmt, io, sync::Arc};
 
-use journal_contract::{Lsn, StreamId};
+use crate::stream::consensus::legacy::{Lsn, StreamId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 

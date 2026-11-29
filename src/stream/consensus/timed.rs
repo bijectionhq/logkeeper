@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use parking_lot::Mutex;
 
 use crate::stream::consensus::Voters;

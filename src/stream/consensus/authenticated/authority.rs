@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

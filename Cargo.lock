@@ -832,7 +832,18 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "serde",
+ "sha2",
  "tokio",
+]
+
+[[package]]
+name = "journal-history"
+version = "0.1.0"
+dependencies = [
+ "journal-contract",
+ "ring",
+ "serde",
+ "sha2",
 ]
 
 [[package]]
@@ -895,6 +906,7 @@ dependencies = [
  "fs2",
  "futures",
  "journal-contract",
+ "journal-history",
  "libc",
  "object_store",
  "openraft",

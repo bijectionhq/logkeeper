@@ -16,7 +16,7 @@ use journal_contract::{BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, S
 use logkeeper::stream::{
     keeper::{Sweep, SweepError, sweep_idle},
     transport::{Credentials, TcpTransport},
-    wire::{EpochRun, KeeperId, Reply, Request, Transport, TransportError},
+    wire::{EpochRun, KeeperId, LinkIndex, Reply, Request, Transport, TransportError, records_entries},
     writer::Writer,
 };
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ impl Transport for Measured {
                 Request::Check { .. } => {
                     self.count.checks.fetch_add(1, Relaxed);
                 }
-                Request::Append { records, .. } if records.is_empty() => {
+                Request::Append { entries, .. } if entries.is_empty() => {
                     self.count.publishes.fetch_add(1, Relaxed);
                 }
                 Request::Append { .. } => {
@@ -190,8 +190,8 @@ where
 }
 
 async fn init(writer: &Writer, id: u64) -> Result<()> {
-    let stream = StreamId(id.into());
-    retry(|| writer.create(stream)).await?;
+    let stream = stream(id);
+    retry(|| writer.create(genesis(id))).await?;
     let head = retry(|| writer.seal(stream, CURRENT)).await?;
     assert_eq!(head, Lsn(0));
     Ok(())
@@ -215,7 +215,7 @@ async fn append(
     payload: Bytes,
 ) -> Result<Duration> {
     let start = Instant::now();
-    let lsn = retry(|| writer.append(StreamId(id.into()), epoch, Lsn(at), payload.clone())).await?;
+    let lsn = retry(|| writer.append(stream(id), epoch, Lsn(at), vec![payload.clone()])).await?;
     assert_eq!(lsn, Lsn(at));
     Ok(start.elapsed())
 }
@@ -433,7 +433,7 @@ pub async fn head(binary: &Path, rtt: Duration, streams: u64) -> Result<Vec<Valu
                     let mut errors = 0u64;
                     for _ in 0..1000u64.div_ceil(streams).max(32) {
                         let start = Instant::now();
-                        match handle.head(StreamId(id.into())).await {
+                        match handle.head(stream(id)).await {
                             Ok(_) => times.push(start.elapsed()),
                             Err(JournalError::Unavailable) => errors += 1,
                             Err(error) => return Err(error),
@@ -555,7 +555,7 @@ pub async fn partition(binary: &Path, rtt: Duration, streams: u64) -> Result<()>
             .map(|(id, before)| {
                 let successor = &successor;
                 async move {
-                    let stream = StreamId(id.into());
+                    let stream = stream(id);
                     let head = retry(|| successor.seal(stream, NEXT)).await?;
                     assert_eq!(head, Lsn(1));
                     // Apply the adopted record before issuing the first write as successor.
@@ -577,7 +577,7 @@ pub async fn partition(binary: &Path, rtt: Duration, streams: u64) -> Result<()>
 }
 
 async fn park(io: &Measured, id: u64) -> Result<()> {
-    let stream = StreamId(id.into());
+    let stream = stream(id);
     // Seed exactly two durable copies, including one on the keeper we will lose.
     // Alternate survivors so both positions in the sweep see missing metadata.
     let survivor = ENSEMBLE[1 + id as usize % 2];
@@ -587,21 +587,22 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
             .map(|keeper| async move {
                 let requests = [
                     Request::Create {
-                        stream,
-                        ensemble: ENSEMBLE,
+                        genesis: genesis(id),
                     },
                     Request::Seal {
                         stream,
                         ensemble: ENSEMBLE,
                         epoch: CURRENT,
                         proposal: 1,
+                        chain_head: LinkIndex(0),
+                        certified: None,
                     },
                     Request::Sync {
                         stream,
                         epoch: CURRENT,
                         floor: Lsn(1),
                         from: Lsn(1),
-                        records: vec![record()],
+                        entries: records_entries(vec![record()]),
                         runs: vec![EpochRun {
                             epoch: CURRENT,
                             first: Lsn(1),
@@ -609,6 +610,9 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
                         }],
                         head: Lsn(1),
                         complete: true,
+                        chain_head: LinkIndex(0),
+                        certified: None,
+                        leaves: Vec::new(),
                     },
                 ];
                 for (step, request) in requests.into_iter().enumerate() {
@@ -616,8 +620,8 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
                         let reply = io.call(keeper, request.clone()).await;
                         match (step, reply) {
                             (0, Ok(Reply::Created))
-                            | (1, Ok(Reply::Sealed(_)))
-                            | (2, Ok(Reply::Synced { tail: Lsn(1) })) => Ok(()),
+                            | (1, Ok(Reply::Sealed { .. }))
+                            | (2, Ok(Reply::Synced { tail: Lsn(1), .. })) => Ok(()),
                             _ => Err(JournalError::Unavailable),
                         }
                     })
@@ -649,8 +653,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
                             .call(
                                 keeper,
                                 Request::Create {
-                                    stream: StreamId(id.into()),
-                                    ensemble: ENSEMBLE,
+                                    genesis: genesis(id),
                                 },
                             )
                             .await
@@ -680,7 +683,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
     let transport = Measured::connect(&cluster, &cluster.successor)?;
     let plan = |id: u64| {
         Sweep::new(
-            StreamId(id.into()),
+            stream(id),
             ENSEMBLE,
             [ENSEMBLE[1], ENSEMBLE[2]],
             LEARNER,
@@ -744,7 +747,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
         let transport = &transport;
         let expected = heads.get(&id).copied().unwrap_or(Lsn(1));
         async move {
-            let stream = StreamId(id.into());
+            let stream = stream(id);
             let reply = transport.call(LEARNER, Request::Check { stream, epoch:NEXT }).await;
             assert!(matches!(reply, Ok(Reply::Checked(view)) if !view.learner && view.head == expected
                 && view.ensemble == [LEARNER, ENSEMBLE[1], ENSEMBLE[2]]), "unrestored learner on {stream:?}");
@@ -851,4 +854,34 @@ pub async fn pool(binary: &Path, rtt: Duration, check: bool) -> Result<()> {
         return Err(format!("warm 64-channel route reopened {new} connections").into());
     }
     Ok(())
+}
+
+/// A stream's genesis on `ensemble`, keyed by the benchmark's stream number.
+/// Interim: keepers check genesis keys only from P2, so the keys are derived
+/// from the keeper IDs.
+fn genesis_on(id: u64, ensemble: [KeeperId; 3]) -> journal_contract::Genesis {
+    let members = ensemble.map(|keeper| {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(&keeper.0.to_be_bytes());
+        journal_history::Member {
+            keeper,
+            key,
+            attestation: None,
+        }
+    });
+    journal_history::genesis(
+        journal_history::JournalId(1),
+        &journal_contract::Identity::from_static("urn:logkeeper:client:bench"),
+        id.into(),
+        journal_history::LinkIndex(0),
+        &members,
+    )
+}
+
+fn genesis(id: u64) -> journal_contract::Genesis {
+    genesis_on(id, ENSEMBLE)
+}
+
+fn stream(id: u64) -> StreamId {
+    genesis(id).stream_id()
 }

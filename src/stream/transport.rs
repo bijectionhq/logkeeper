@@ -290,9 +290,13 @@ struct Access {
 impl Access {
     fn allowed(&self, request: &Request) -> bool {
         match request {
-            Request::Read { .. } | Request::Check { .. } | Request::ProveOriginal { .. } => {
-                self.can_read
-            }
+            Request::Read { .. }
+            | Request::Check { .. }
+            | Request::ProveOriginal { .. }
+            | Request::Chain { .. }
+            | Request::Leaves { .. }
+            | Request::Path { .. }
+            | Request::Consistency { .. } => self.can_read,
             // Proof reads only observe; a seed writes the keeper's leaf ledger.
             Request::Authenticated { request, .. } => {
                 use super::authenticated::protocol::{AuthRequest, decode};
@@ -304,7 +308,7 @@ impl Access {
             }
             // Listing exposes every stream ID on the keeper, so only writers may enumerate.
             Request::List { .. } => self.can_write,
-            Request::Batch(_) => false,
+            Request::Envelope(_) => false,
             _ => self.can_write,
         }
     }
@@ -312,7 +316,7 @@ impl Access {
     /// Authorize each request of a batch separately and submit the admitted ones together.
     async fn answer(&self, request: Request) -> io::Result<Reply> {
         let failed = |error| io::Error::other(format!("{error:?}"));
-        let Request::Batch(requests) = request else {
+        let Request::Envelope(requests) = request else {
             return if self.allowed(&request) {
                 self.keeper
                     .call(&self.identity, request)
@@ -329,9 +333,9 @@ impl Access {
             .filter(|(_, request)| self.allowed(request))
             .unzip();
         if !admitted.is_empty() {
-            let Reply::Batch(decided) = self
+            let Reply::Envelope(decided) = self
                 .keeper
-                .call(&self.identity, Request::Batch(admitted))
+                .call(&self.identity, Request::Envelope(admitted))
                 .await
                 .map_err(failed)?
             else {
@@ -344,7 +348,7 @@ impl Access {
                 replies[position] = Some(reply);
             }
         }
-        Ok(Reply::Batch(replies.into_iter().flatten().collect()))
+        Ok(Reply::Envelope(replies.into_iter().flatten().collect()))
     }
 }
 
@@ -506,12 +510,12 @@ impl TcpTransport {
             Request::Read { wait_ms: 1.., .. }
                 | Request::Delete { .. }
                 | Request::StageOriginal { .. }
-                | Request::Batch(_)
+                | Request::Envelope(_)
         ) {
             None
         } else {
             let measured = MeasuredRequest::new(&request);
-            if measured.batched_len() < SHARED_REQUEST_BYTES {
+            if measured.enveloped_len() < SHARED_REQUEST_BYTES {
                 drop(request);
                 return route.shared.call(measured).await;
             }

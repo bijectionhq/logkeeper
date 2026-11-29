@@ -6,23 +6,26 @@ use bytes::{BufMut, Bytes};
 use prost::{Message, encoding};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::{MAX_FRAME_BYTES, Request, RequestBody, RequestFrame, invalid, request, well_formed_batch};
+use super::{
+    EntryFrame, MAX_FRAME_BYTES, Request, RequestBody, RequestFrame, invalid, request,
+    well_formed_envelope,
+};
 
 const CONTROL_BYTES: usize = 4096;
 const RECORDS_PER_WRITE: usize = 16;
-// Append and Sync record keys each occupy one byte.
+// Record keys inside an entry each occupy one byte.
 const RECORD_HEADER_BYTES: usize = 1 + encoding::encoded_len_varint(MAX_FRAME_BYTES as u64);
 
 pub(in crate::stream) struct MeasuredRequest {
     frame: RequestFrame,
     len: usize,
     record_body_len: usize,
-    batched_len: usize,
+    enveloped_len: usize,
 }
 
 impl MeasuredRequest {
     pub(in crate::stream) fn new(request: &Request) -> Self {
-        debug_assert!(!matches!(request, Request::Batch(_)));
+        debug_assert!(!matches!(request, Request::Envelope(_)));
         let frame = RequestFrame::from(request);
         let record_body_len = match &frame.body {
             Some(RequestBody::Append(body)) => body.encoded_len(),
@@ -40,28 +43,28 @@ impl MeasuredRequest {
             frame,
             len,
             record_body_len,
-            batched_len: delimited_len(len),
+            enveloped_len: delimited_len(len),
         }
     }
 
-    pub(in crate::stream) fn batched_len(&self) -> usize {
-        self.batched_len
+    pub(in crate::stream) fn enveloped_len(&self) -> usize {
+        self.enveloped_len
     }
 }
 
 pub(in crate::stream) enum RequestWrite {
     Single(MeasuredRequest),
-    Batch(Vec<MeasuredRequest>, usize),
+    Envelope(Vec<MeasuredRequest>, usize),
 }
 
 impl RequestWrite {
     pub(in crate::stream) fn preflight(request: Request) -> io::Result<Self> {
-        if !well_formed_batch(&request) {
-            return Err(invalid("empty or nested keeper batch"));
+        if !well_formed_envelope(&request) {
+            return Err(invalid("empty or nested keeper envelope"));
         }
         match request {
-            Request::Batch(requests) => {
-                Self::batch(requests.iter().map(MeasuredRequest::new).collect())
+            Request::Envelope(requests) => {
+                Self::envelope(requests.iter().map(MeasuredRequest::new).collect())
             }
             request => Self::single(MeasuredRequest::new(&request)),
         }
@@ -72,11 +75,11 @@ impl RequestWrite {
         Ok(Self::Single(request))
     }
 
-    pub(in crate::stream) fn batch(requests: Vec<MeasuredRequest>) -> io::Result<Self> {
+    pub(in crate::stream) fn envelope(requests: Vec<MeasuredRequest>) -> io::Result<Self> {
         let len = check_length(requests.iter().try_fold(0usize, |len, request| {
-            len.checked_add(request.batched_len())
+            len.checked_add(request.enveloped_len())
         }))?;
-        Ok(Self::Batch(requests, len))
+        Ok(Self::Envelope(requests, len))
     }
 
     pub(in crate::stream) async fn write(
@@ -89,7 +92,7 @@ impl RequestWrite {
                 control.extend_from_slice(&(request.len as u32).to_be_bytes());
                 write_request(channel, request, false, &mut control).await?;
             }
-            Self::Batch(requests, len) => {
+            Self::Envelope(requests, len) => {
                 control.extend_from_slice(&(*len as u32).to_be_bytes());
                 for request in requests {
                     write_request(channel, request, true, &mut control).await?;
@@ -114,49 +117,54 @@ fn delimited_len(len: usize) -> usize {
 async fn write_request(
     channel: &mut (impl AsyncWrite + Unpin),
     request: &MeasuredRequest,
-    in_batch: bool,
+    in_envelope: bool,
     control: &mut Vec<u8>,
 ) -> io::Result<()> {
     flush_full_control(channel, control).await?;
-    if in_batch {
+    if in_envelope {
         encode_delimited_header(12, request.len, control);
     }
     let frame = &request.frame;
     // Match Prost's tag order and omit default singular scalars. Repeated record
     // fields still get a header for a zero-length entry.
     match &frame.body {
-        Some(RequestBody::Append(
-            request::Append {
-                epoch,
-                at,
-                records,
-                head,
-            },
-        )) => {
+        Some(RequestBody::Append(request::Append {
+            epoch,
+            at,
+            entries,
+            head,
+            chain_head,
+            certified,
+        })) => {
             encoding::bytes::encode(1, &frame.stream, control);
             encode_delimited_header(5, request.record_body_len, control);
             encode_fixed64(1, *epoch, control);
             encode_fixed64(2, *at, control);
-            write_records(channel, 3, records, control).await?;
+            write_entries(channel, 3, entries, control).await?;
             encode_fixed64(4, *head, control);
+            encode_fixed64(5, *chain_head, control);
+            if let Some(certified) = certified {
+                encoding::message::encode(6, certified, control);
+            }
         }
-        Some(RequestBody::Sync(
-            request::Sync {
-                epoch,
-                floor,
-                from,
-                records,
-                runs,
-                head,
-                complete,
-            },
-        )) => {
+        Some(RequestBody::Sync(request::Sync {
+            epoch,
+            floor,
+            from,
+            entries,
+            runs,
+            head,
+            complete,
+            leaves,
+            chain_head,
+            certified,
+        })) => {
             encoding::bytes::encode(1, &frame.stream, control);
             encode_delimited_header(4, request.record_body_len, control);
             encode_fixed64(1, *epoch, control);
             encode_fixed64(2, *floor, control);
             encode_fixed64(3, *from, control);
-            write_records(channel, 4, records, control).await?;
+            write_entries(channel, 4, entries, control).await?;
             for run in runs {
                 flush_full_control(channel, control).await?;
                 encoding::message::encode(5, run, control);
@@ -164,6 +172,14 @@ async fn write_request(
             encode_fixed64(6, *head, control);
             if *complete {
                 encoding::bool::encode(7, complete, control);
+            }
+            for leaf in leaves {
+                flush_full_control(channel, control).await?;
+                encoding::message::encode(8, leaf, control);
+            }
+            encode_fixed64(9, *chain_head, control);
+            if let Some(certified) = certified {
+                encoding::message::encode(10, certified, control);
             }
         }
         _ => frame.encode(control).map_err(io::Error::other)?,
@@ -189,6 +205,25 @@ async fn flush_full_control(
     if control.len() >= CONTROL_BYTES {
         channel.write_all(control).await?;
         control.clear();
+    }
+    Ok(())
+}
+
+/// Entries in tag order. A run of records streams its payloads without copying them.
+async fn write_entries(
+    channel: &mut (impl AsyncWrite + Unpin),
+    tag: u32,
+    entries: &[EntryFrame],
+    control: &mut Vec<u8>,
+) -> io::Result<()> {
+    for entry in entries {
+        flush_full_control(channel, control).await?;
+        if entry.records.is_empty() {
+            encoding::message::encode(tag, entry, control);
+        } else {
+            encode_delimited_header(tag, entry.encoded_len(), control);
+            write_records(channel, 1, &entry.records, control).await?;
+        }
     }
     Ok(())
 }

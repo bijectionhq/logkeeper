@@ -25,8 +25,10 @@ fn wal_request_is_encoded_after_the_identity_in_the_final_owner() {
         stream: A,
         epoch: Epoch(2),
         at: Lsn(3),
-        records: vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")],
+        entries: records_entries(vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")]),
         head: Lsn(4),
+        chain_head: LinkIndex(0),
+        certified: None,
     };
     let request_bytes = codec::encode_request(&request).unwrap();
     for identity in [None, Some(&CLIENT)] {
@@ -84,7 +86,7 @@ fn wal_round_keeps_exact_frame_bytes_across_short_vectored_writes() {
 }
 
 fn create(stream: StreamId) -> Request {
-    Request::Create {
+    Request::CreateCopy {
         stream,
         ensemble: MEMBERS,
     }
@@ -98,6 +100,8 @@ fn seal_at(stream: StreamId, epoch: u64, ensemble: [KeeperId; 3]) -> Request {
         epoch: Epoch(epoch),
         proposal: 1,
         ensemble,
+        chain_head: LinkIndex(0),
+        certified: None,
     }
 }
 fn delete(stream: StreamId) -> Request {
@@ -128,13 +132,16 @@ fn sync(
         epoch: Epoch(epoch),
         floor: Lsn(1),
         from: Lsn(from),
-        records: records
+        entries: records_entries(records
             .iter()
             .map(|record| Bytes::from_static(record))
-            .collect(),
+            .collect()),
         runs,
         head: Lsn(head),
         complete,
+        chain_head: LinkIndex(0),
+        certified: None,
+        leaves: Vec::new(),
     }
 }
 fn append(stream: StreamId, epoch: u64, at: u64, records: &[&'static [u8]], head: u64) -> Request {
@@ -143,10 +150,12 @@ fn append(stream: StreamId, epoch: u64, at: u64, records: &[&'static [u8]], head
         epoch: Epoch(epoch),
         at: Lsn(at),
         head: Lsn(head),
-        records: records
+        entries: records_entries(records
             .iter()
             .map(|record| Bytes::from_static(record))
-            .collect(),
+            .collect()),
+        chain_head: LinkIndex(0),
+        certified: None,
     }
 }
 fn trim(stream: StreamId, epoch: u64, through: u64) -> Request {
@@ -273,7 +282,7 @@ fn create_is_durable_and_idempotent() {
         (None, None, Lsn(0), Lsn(0), Lsn(1), false)
     );
     assert_eq!(
-        test.send(Request::Create {
+        test.send(Request::CreateCopy {
             stream: B,
             ensemble: [MEMBERS[0]; 3]
         }),
@@ -290,10 +299,12 @@ fn a_checkpoint_retains_the_seal_proposal() {
         ensemble: MEMBERS,
         epoch: Epoch(1),
         proposal,
+        chain_head: LinkIndex(0),
+        certified: None,
     };
     let promised = test.send(seal(1));
     assert!(
-        matches!(&promised, Reply::Sealed(view) if view.promised == Some((Epoch(1), CLIENT.clone(), 1)))
+        matches!(&promised, Reply::Sealed { view, .. } if view.promised == Some((Epoch(1), CLIENT.clone(), 1)))
     );
     let Harness { mut engine, dir } = test;
     engine.wal.rotate(&engine.streams).unwrap();
@@ -316,7 +327,7 @@ fn seal_fences_lower_epochs_and_equal_epochs_from_other_identities() {
     test.writer(A);
     test.send(append(A, 1, 1, &[b"accepted"], 0));
     let accepted = test.send(seal(A, 2));
-    let Reply::Sealed(view) = &accepted else {
+    let Reply::Sealed { view, .. } = &accepted else {
         panic!("missing seal")
     };
     assert_eq!(
@@ -365,7 +376,7 @@ fn sync_preserves_head_and_completes_explicitly() {
     );
     assert_eq!(
         test.send(sync(A, 2, 2, &[b"replacement"], 1, false)),
-        Reply::Synced { tail: Lsn(2) }
+        Reply::synced(Lsn(2))
     );
     assert_eq!(
         test.send(append(A, 2, 3, &[b"early"], 1)),
@@ -373,15 +384,15 @@ fn sync_preserves_head_and_completes_explicitly() {
     );
     assert_eq!(
         test.send(sync(A, 2, 3, &[], 1, true)),
-        Reply::Synced { tail: Lsn(2) }
+        Reply::synced(Lsn(2))
     );
     assert_eq!(
         test.send(append(A, 2, 3, &[b"new"], 1)),
-        Reply::Appended { tail: Lsn(3) }
+        Reply::appended(Lsn(3))
     );
     assert_eq!(
         test.send(sync(A, 2, 3, &[], 1, true)),
-        Reply::Synced { tail: Lsn(3) }
+        Reply::synced(Lsn(3))
     );
     assert_eq!(
         test.send(sync(A, 2, 3, &[], 1, false)),
@@ -402,7 +413,7 @@ fn incomplete_sync_is_invisible_until_complete() {
     let voted = test.send(check(A));
     assert_eq!(
         test.send(sync(A, 2, 2, &[b"staged"], 1, false)),
-        Reply::Synced { tail: Lsn(2) }
+        Reply::synced(Lsn(2))
     );
     assert_eq!(
         test.send(check(A)),
@@ -432,7 +443,7 @@ fn incomplete_sync_is_invisible_until_complete() {
     );
     assert_eq!(
         test.send(sync(A, 2, 3, &[b"more"], 1, false)),
-        Reply::Synced { tail: Lsn(2) }
+        Reply::synced(Lsn(2))
     );
     let mut test = reopen(test, true);
     assert_eq!(
@@ -442,7 +453,7 @@ fn incomplete_sync_is_invisible_until_complete() {
     );
     assert_eq!(
         test.send(sync(A, 2, 4, &[], 1, true)),
-        Reply::Synced { tail: Lsn(3) }
+        Reply::synced(Lsn(3))
     );
     assert_eq!(
         test.send(recover(A, 2, 1)),
@@ -460,7 +471,7 @@ fn incomplete_sync_is_invisible_until_complete() {
     test.send(seal(A, 4));
     assert_eq!(
         test.send(sync(A, 4, 4, &[], 1, true)),
-        Reply::Synced { tail: Lsn(3) },
+        Reply::synced(Lsn(3)),
         "a new promise discards the staged Sync"
     );
     assert_eq!(
@@ -489,7 +500,7 @@ fn background_checkpoint_follows_staged_records_into_the_completed_history() {
     // The Sync completes while the checkpoint of its staged record is being written.
     assert_eq!(
         test.send(sync(A, 2, 3, &[], 1, true)),
-        Reply::Synced { tail: Lsn(2) }
+        Reply::synced(Lsn(2))
     );
     drop(gate);
     test.engine.wal.finish_rotation().unwrap();
@@ -522,10 +533,13 @@ fn staged_floor_skips_the_retained_history_on_completion() {
         epoch: Epoch(2),
         floor: Lsn(5),
         from: Lsn(from),
-        records,
+        entries: records_entries(records),
         runs,
         head: Lsn(4),
         complete,
+        chain_head: LinkIndex(0),
+        certified: None,
+        leaves: Vec::new(),
     };
     let run = EpochRun {
         epoch: Epoch(1),
@@ -534,12 +548,12 @@ fn staged_floor_skips_the_retained_history_on_completion() {
     };
     assert_eq!(
         test.send(skip(5, vec![Bytes::from_static(b"kept")], vec![run], false)),
-        Reply::Synced { tail: Lsn(1) }
+        Reply::synced(Lsn(1))
     );
     assert_eq!(test.send(check(A)), voted);
     assert_eq!(
         test.send(sync(A, 2, 6, &[], 4, true)),
-        Reply::Synced { tail: Lsn(5) },
+        Reply::synced(Lsn(5)),
         "a later chunk keeps the staged floor"
     );
     assert_eq!(test.send(recover(A, 2, 5)), page(5, 4, &[(5, b"kept")]));
@@ -556,7 +570,7 @@ fn sync_charges_only_the_retained_and_staged_prefixes_it_keeps() {
     test.send(seal(A, 2));
     assert_eq!(
         test.send(sync(A, 2, 2, &[b"c", b"dd"], 1, false)),
-        Reply::Synced { tail: Lsn(2) },
+        Reply::synced(Lsn(2)),
         "Sync replaces the uncommitted retained suffix"
     );
     assert_eq!(
@@ -566,7 +580,7 @@ fn sync_charges_only_the_retained_and_staged_prefixes_it_keeps() {
     );
     assert_eq!(
         test.send(sync(A, 2, 3, &[b"ff"], 1, true)),
-        Reply::Synced { tail: Lsn(3) },
+        Reply::synced(Lsn(3)),
         "quota excludes the replaced staged suffix"
     );
     assert_eq!(
@@ -579,20 +593,23 @@ fn sync_charges_only_the_retained_and_staged_prefixes_it_keeps() {
 fn complete_sync_can_skip_past_an_empty_keeper() {
     let mut test = Harness::new(Limits::default());
     assert_eq!(test.send(create(A)), Reply::Created);
-    assert!(matches!(test.send(seal(A, 1)), Reply::Sealed(_)));
+    assert!(matches!(test.send(seal(A, 1)), Reply::Sealed { .. }));
     let request = Request::Sync {
         stream: A,
         epoch: Epoch(1),
         floor: Lsn(2),
         from: Lsn(2),
-        records: vec![],
+        entries: records_entries(vec![]),
         runs: vec![],
         head: Lsn(1),
         complete: true,
+        chain_head: LinkIndex(0),
+        certified: None,
+        leaves: Vec::new(),
     };
     assert_eq!(
         test.send(request),
-        Reply::Synced { tail: Lsn(1) },
+        Reply::synced(Lsn(1)),
         "the skipped prefix is absent from the request and local history"
     );
     let Reply::Checked(view) = test.send(check(A)) else {
@@ -635,16 +652,16 @@ fn append_requires_current_sync_next_position_or_an_identical_retry() {
     );
     assert_eq!(
         test.send(append(A, 1, 1, &[b"abc"], 0)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
     assert_eq!(
         test.send(append(A, 1, 1, &[b"abc"], 1)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
     let rounds = test.engine.wal.rounds.len();
     assert_eq!(
         test.send(append(A, 1, 1, &[b"abc"], 0)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
     assert_eq!(
         test.send(append(A, 1, 1, &[b"abd"], 0)),
@@ -656,7 +673,7 @@ fn append_requires_current_sync_next_position_or_an_identical_retry() {
     );
     assert_eq!(
         test.send(append(A, 1, 1, &[b"abc"], 1)),
-        Reply::Appended { tail: Lsn(1) },
+        Reply::appended(Lsn(1)),
         "a retained identical retry charged quota"
     );
     assert_eq!(test.engine.wal.rounds.len(), rounds);
@@ -669,7 +686,7 @@ fn commit_only_append_preserves_a_later_accepted_record() {
     test.send(append(A, 1, 1, &[b"first", b"later"], 0));
     assert_eq!(
         test.send(append(A, 1, 2, &[], 1)),
-        Reply::Appended { tail: Lsn(2) },
+        Reply::appended(Lsn(2)),
         "head publication inside the accepted prefix"
     );
     assert_eq!(test.send(read(A, 1)), page(1, 1, &[(1, b"first")]));
@@ -693,10 +710,13 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
         epoch: Epoch(epoch),
         floor: Lsn(2),
         from: Lsn(2),
-        records: vec![],
+        entries: records_entries(vec![]),
         runs: vec![],
         head: Lsn(1),
         complete: false,
+        chain_head: LinkIndex(0),
+        certified: None,
+        leaves: Vec::new(),
     };
     assert_eq!(
         test.send(floor(0)),
@@ -705,7 +725,7 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
     );
     assert_eq!(
         test.send(floor(1)),
-        Reply::Synced { tail: Lsn(3) },
+        Reply::synced(Lsn(3)),
         "floor catch-up preserves accepted tail"
     );
     assert_eq!(
@@ -741,7 +761,7 @@ fn trim_is_monotone_committed_and_frees_quota() {
     );
     assert_eq!(
         test.send(append(A, 1, 2, &[], 1)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
     assert_eq!(test.send(trim(A, 1, 1)), Reply::Trimmed { floor: Lsn(2) });
     assert_eq!(test.send(trim(A, 1, 0)), Reply::Trimmed { floor: Lsn(2) });
@@ -751,7 +771,7 @@ fn trim_is_monotone_committed_and_frees_quota() {
     );
     assert_eq!(
         test.send(append(A, 1, 2, &[b"y"], 2)),
-        Reply::Appended { tail: Lsn(2) }
+        Reply::appended(Lsn(2))
     );
     assert_eq!(test.send(read(A, 2)), page(2, 2, &[(2, b"y")]));
 }
@@ -854,8 +874,8 @@ fn group_commit_covers_multiple_streams_in_one_sync() {
             check(A)
         ]),
         [
-            Reply::Appended { tail: Lsn(1) },
-            Reply::Appended { tail: Lsn(1) },
+            Reply::appended(Lsn(1)),
+            Reply::appended(Lsn(1)),
             Reply::Checked(test.engine.streams[&A].view.clone())
         ]
     );
@@ -901,14 +921,14 @@ fn round_cap_is_enforced_even_for_a_record_larger_than_the_cap() {
     test.writer(B);
     let baseline = test.engine.wal.rounds.len();
     let mut request = append(A, 1, 1, &[], 1);
-    if let Request::Append { records, .. } = &mut request {
-        records.push(Bytes::from(large));
+    if let Request::Append { entries, .. } = &mut request {
+        *entries = records_entries(vec![Bytes::from(large)]);
     }
     assert_eq!(
         test.batch([request, append(B, 1, 1, &[b"small"], 1)]),
         [
-            Reply::Appended { tail: Lsn(1) },
-            Reply::Appended { tail: Lsn(1) }
+            Reply::appended(Lsn(1)),
+            Reply::appended(Lsn(1))
         ]
     );
     let file = fs::read(test.segment()).unwrap();
@@ -1046,7 +1066,7 @@ async fn read_waits_for_commit_and_times_out_at_the_end() {
     );
     assert_eq!(
         test.send(append(A, 1, 2, &[], 1)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
     assert!(poll!(waiting.as_mut()).is_pending());
     process_read(
@@ -1081,7 +1101,7 @@ fn nomination_policy_can_refuse_a_seal() {
     test.engine.policy = Arc::new(|_: &Identity, stream, epoch| stream == A && epoch == Epoch(2));
     test.send(create(A));
     assert_eq!(test.send(seal(A, 1)), Reply::Refused(Refusal::Unauthorized));
-    assert!(matches!(test.send(seal(A, 2)), Reply::Sealed(_)));
+    assert!(matches!(test.send(seal(A, 2)), Reply::Sealed { .. }));
 }
 
 struct Local(HashMap<KeeperId, Keeper>);
@@ -1134,7 +1154,7 @@ async fn sweeper_uses_two_survivors_and_activates_the_trimmed_learner() {
             .call(second, sync(A, 2, 3, &[], 1, true))
             .await
             .unwrap(),
-        Reply::Synced { tail: Lsn(2) }
+        Reply::synced(Lsn(2))
     );
 
     assert_eq!(
@@ -1220,7 +1240,7 @@ async fn sweeper_restores_an_absent_survivor_from_one_durable_copy() {
                 .call(keeper, append(A, 1, 1, &[b"chosen"], 1))
                 .await
                 .unwrap(),
-            Reply::Appended { tail: Lsn(1) }
+            Reply::appended(Lsn(1))
         );
     }
     drop(transport.0.remove(&lost).unwrap());
@@ -1301,7 +1321,7 @@ async fn sweeper_transfers_multiple_pages_across_successive_replacements() {
                 .call(keeper, append(A, 1, 1, &records, end.0))
                 .await
                 .unwrap(),
-            Reply::Appended { tail: end }
+            Reply::appended(end)
         );
     }
     transport.0.remove(&lost).unwrap();
@@ -1329,7 +1349,7 @@ async fn sweeper_transfers_multiple_pages_across_successive_replacements() {
     assert_eq!(writer.seal(A, epoch).await, Ok(end));
     assert_eq!(
         writer
-            .append(A, epoch, last, Bytes::from_static(b"after"))
+            .append(A, epoch, last, vec![Bytes::from_static(b"after")])
             .await,
         Ok(last)
     );
@@ -1614,12 +1634,12 @@ async fn replacement_fences_stale_routes_and_resumes_a_split_install() {
         );
         assert!(matches!(
             transport.call(id, seal_at(A, 3, next)).await.unwrap(),
-            Reply::Sealed(_)
+            Reply::Sealed { .. }
         ));
     }
     assert!(matches!(
         transport.call(MEMBERS[2], seal(A, 4)).await.unwrap(),
-        Reply::Sealed(_)
+        Reply::Sealed { .. }
     ));
     for id in [MEMBERS[0], MEMBERS[1]] {
         assert_eq!(
@@ -1665,7 +1685,7 @@ fn replacement_ensemble_survives_wal_recovery() {
     );
     assert!(matches!(
         reopened.send(seal_at(A, 2, new)),
-        Reply::Sealed(_)
+        Reply::Sealed { .. }
     ));
     assert_eq!(
         reopened.send(Request::Delete {
@@ -1712,7 +1732,7 @@ fn rounds_for_envelopes(batched: bool) -> usize {
     for result in &mut results {
         assert_eq!(
             result.try_recv().unwrap().0,
-            Ok(Reply::Appended { tail: Lsn(1) })
+            Ok(Reply::appended(Lsn(1)))
         );
     }
     test.engine.wal.rounds.len() - before
@@ -1733,7 +1753,7 @@ async fn keeper_answers_a_batch_in_request_order_with_per_request_refusals() {
     let reply = keeper
         .call(
             &CLIENT,
-            Request::Batch(vec![
+            Request::Envelope(vec![
                 create(A),
                 seal(A, 1),
                 append(A, 1, 1, &[b"early"], 0),
@@ -1744,19 +1764,19 @@ async fn keeper_answers_a_batch_in_request_order_with_per_request_refusals() {
         )
         .await
         .unwrap();
-    let Reply::Batch(replies) = reply else {
+    let Reply::Envelope(replies) = reply else {
         panic!("batch answered with {reply:?}");
     };
     assert_eq!(replies.len(), 6);
     assert_eq!(replies[0], Reply::Created);
-    assert!(matches!(replies[1], Reply::Sealed(_)));
+    assert!(matches!(replies[1], Reply::Sealed { .. }));
     assert_eq!(replies[2], Reply::Refused(Refusal::NotSynced));
-    assert_eq!(replies[3], Reply::Synced { tail: Lsn(0) });
-    assert_eq!(replies[4], Reply::Appended { tail: Lsn(2) });
+    assert_eq!(replies[3], Reply::synced(Lsn(0)));
+    assert_eq!(replies[4], Reply::appended(Lsn(2)));
     assert_eq!(replies[5], Reply::Refused(Refusal::NotFound));
     for malformed in [
-        Request::Batch(Vec::new()),
-        Request::Batch(vec![Request::Batch(vec![check(A)])]),
+        Request::Envelope(Vec::new()),
+        Request::Envelope(vec![Request::Envelope(vec![check(A)])]),
     ] {
         assert_eq!(
             keeper.call(&CLIENT, malformed).await,
@@ -1791,7 +1811,7 @@ fn background_rotation_keeps_deciding_rounds_until_its_checkpoints_are_durable()
     assert_eq!(
         test.batch([append(A, 1, 3, &[b"a3"], 3), trim(B, 1, 1)]),
         [
-            Reply::Appended { tail: Lsn(3) },
+            Reply::appended(Lsn(3)),
             Reply::Trimmed { floor: Lsn(2) }
         ]
     );
@@ -1914,7 +1934,7 @@ fn delete_joins_its_compaction_without_blocking_other_rounds() {
     assert_eq!(test.send(read(B, 1)), Reply::Refused(Refusal::Deleted));
     assert_eq!(
         test.send(append(A, 1, 1, &[b"other stream"], 1)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
 
     drop(gate);
@@ -1941,7 +1961,7 @@ fn replay_and_new_rounds_do_not_wait_for_startup_compaction() {
     assert_eq!(test.send(read(A, 1)), page(1, 1, &[(1, b"one")]));
     assert_eq!(
         test.send(append(A, 1, 2, &[b"two"], 2)),
-        Reply::Appended { tail: Lsn(2) }
+        Reply::appended(Lsn(2))
     );
     assert!(old.exists(), "startup ran compaction on the round thread");
     drop(gate);
@@ -1964,15 +1984,15 @@ fn segment_rollover_caps_files_and_keeps_interleaved_fragments() {
     test.writer(B);
     let mut large = append(A, 1, 1, &[], 1);
     let data = Bytes::from(vec![7; 720]);
-    let Request::Append { records, .. } = &mut large else {
+    let Request::Append { entries, .. } = &mut large else {
         unreachable!()
     };
-    records.push(data.clone());
+    *entries = records_entries(vec![data.clone()]);
     assert_eq!(
         test.batch([large, append(B, 1, 1, &[b"small"], 1)]),
         [
-            Reply::Appended { tail: Lsn(1) },
-            Reply::Appended { tail: Lsn(1) }
+            Reply::appended(Lsn(1)),
+            Reply::appended(Lsn(1))
         ]
     );
     for path in fs::read_dir(test.dir.path().join("segments")).unwrap() {
@@ -2079,7 +2099,7 @@ fn wal_backlog_keeps_observations_running_without_growing_replay() {
     test.engine.drain_checkpoints().unwrap();
     assert_eq!(
         test.send(append(A, 1, 1, &[b"later"], 1)),
-        Reply::Appended { tail: Lsn(1) }
+        Reply::appended(Lsn(1))
     );
 }
 
@@ -2191,6 +2211,6 @@ async fn writers_on_durable_keepers_conform_to_the_journal_contract() {
             )
             .unwrap(),
         )
-    })
+    }, |nonce| crate::stream::wire::test_genesis(nonce, MEMBERS))
     .await;
 }

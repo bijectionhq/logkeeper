@@ -2,7 +2,7 @@
 
 use std::{fs, io, path::Path, sync::Arc};
 
-use journal_contract::{JournalError, StreamId};
+use crate::stream::consensus::legacy::{JournalError, StreamId};
 use openraft::async_runtime::WatchReceiver;
 use tokio::time::Instant;
 use uuid::Uuid;

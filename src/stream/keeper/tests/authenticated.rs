@@ -70,8 +70,13 @@ fn leaf(at: u64) -> Leaf {
 }
 
 fn expected(size: u64) -> Tree {
+    expected_of(A, size)
+}
+
+fn expected_of(stream: StreamId, size: u64) -> Tree {
     let mut tree = Tree::default();
-    tree.extend((1..=size).map(leaf)).unwrap();
+    tree.extend((1..=size).map(|at| Leaf { stream, ..leaf(at) }))
+        .unwrap();
     tree
 }
 
@@ -79,18 +84,18 @@ fn expected(size: u64) -> Tree {
 fn member(dir: &std::path::Path, keeper: KeeperId) -> Engine {
     let mut engine = open(dir, keeper);
     assert_eq!(send(&mut engine, create(A)), Reply::Created);
-    assert!(matches!(send(&mut engine, seal(A, 1)), Reply::Sealed(_)));
+    assert!(matches!(send(&mut engine, seal(A, 1)), Reply::Sealed { .. }));
     assert!(matches!(
         send(&mut engine, sync(A, 1, 1, &[], 0, true)),
         Reply::Synced { .. }
     ));
     assert_eq!(
         send(&mut engine, append(A, 1, 1, &RECORDS, 0)),
-        Reply::Appended { tail: Lsn(4) }
+        Reply::appended(Lsn(4))
     );
     assert_eq!(
         send(&mut engine, append(A, 1, 5, &[], 4)),
-        Reply::Appended { tail: Lsn(4) }
+        Reply::appended(Lsn(4))
     );
     assert_eq!(
         send(&mut engine, trim(A, 1, 2)),
@@ -189,16 +194,16 @@ fn a_replacement_keeper_signs_after_a_verified_seed() {
     // then moves it into the new ensemble.
     let mut learner = open(dirs[2].path(), replacement);
     assert_eq!(send(&mut learner, create(A)), Reply::Created);
-    assert!(matches!(send(&mut learner, seal(A, 2)), Reply::Sealed(_)));
+    assert!(matches!(send(&mut learner, seal(A, 2)), Reply::Sealed { .. }));
     let installed_suffix = Request::Sync {
         stream: A,
         epoch: Epoch(2),
         floor: Lsn(3),
         from: Lsn(3),
-        records: RECORDS[2..]
+        entries: records_entries(RECORDS[2..]
             .iter()
             .map(|record| Bytes::from_static(record))
-            .collect(),
+            .collect()),
         runs: vec![EpochRun {
             epoch: Epoch(1),
             first: Lsn(3),
@@ -206,6 +211,9 @@ fn a_replacement_keeper_signs_after_a_verified_seed() {
         }],
         head: Lsn(4),
         complete: true,
+        chain_head: LinkIndex(0),
+        certified: None,
+        leaves: Vec::new(),
     };
     assert!(matches!(
         send(&mut learner, installed_suffix),
@@ -313,6 +321,7 @@ fn a_replacement_keeper_signs_after_a_verified_seed() {
 struct Fleet {
     keepers: HashMap<KeeperId, Keeper>,
     down: parking_lot::Mutex<Vec<KeeperId>>,
+    stream: StreamId,
 }
 
 impl Transport for Fleet {
@@ -337,7 +346,7 @@ impl Transport for Fleet {
 impl Fleet {
     async fn status(&self, keeper: KeeperId) -> AuthReply {
         let request = Request::Authenticated {
-            stream: A,
+            stream: self.stream,
             request: encode(&AuthRequest::Status).unwrap(),
         };
         match self.call(keeper, request).await.unwrap() {
@@ -348,7 +357,7 @@ impl Fleet {
 
     async fn until(&self, keeper: KeeperId, done: impl Fn(&StreamView) -> bool) {
         for _ in 0..500 {
-            if let Ok(Reply::Checked(view)) = self.call(keeper, check(A)).await
+            if let Ok(Reply::Checked(view)) = self.call(keeper, check(self.stream)).await
                 && done(&view)
             {
                 return;
@@ -373,6 +382,8 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
 
     let ids = [1, 2, 3, 4].map(KeeperId);
     let [first, second, lost, spare] = ids;
+    let genesis = crate::stream::wire::test_genesis(10, [first, second, lost]);
+    let stream = genesis.stream_id();
     let directories: Vec<_> = ids.iter().map(|_| tempdir().unwrap()).collect();
     let keepers = ids
         .iter()
@@ -397,6 +408,7 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
     let fleet = Arc::new(Fleet {
         keepers,
         down: parking_lot::Mutex::default(),
+        stream,
     });
     let client = || {
         Writer::new(fleet.clone(), ids)
@@ -407,25 +419,25 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
 
     // Commit four records on the first three keepers and trim two on the survivors.
     let writer = client();
-    writer.create(A).await.unwrap();
+    writer.create(genesis.clone()).await.unwrap();
     for id in [first, second, lost] {
         fleet.until(id, |_| true).await;
     }
-    assert_eq!(writer.seal(A, Epoch(1)).await, Ok(Lsn(0)));
+    assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
     for (index, record) in RECORDS.iter().enumerate() {
         let at = Lsn(index as u64 + 1);
         assert_eq!(
             writer
-                .append(A, Epoch(1), at, Bytes::from_static(record))
+                .append(stream, Epoch(1), at, vec![Bytes::from_static(record)])
                 .await,
             Ok(at)
         );
     }
-    writer.trim(A, Epoch(1), Lsn(2)).await.unwrap();
+    writer.trim(stream, Epoch(1), Lsn(2)).await.unwrap();
     for id in [first, second] {
         fleet.until(id, |view| view.floor == Lsn(3)).await;
     }
-    writer.require_authenticated(A).await.unwrap();
+    writer.require_authenticated(stream).await.unwrap();
 
     // Zone c loses its keeper for good; the repairer moves the stream to the spare.
     fleet.down.lock().push(lost);
@@ -439,7 +451,7 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
     );
     let report = repair_lost(&*fleet, &roster, lost, &[]).await;
     let moved = match report.outcomes[..] {
-        [(stream, Outcome::Repaired { ensemble, .. })] if stream == A => ensemble,
+        [(stream, Outcome::Repaired { ensemble, .. })] if stream == stream => ensemble,
         _ => panic!("{report:?}"),
     };
     assert_eq!(moved, [first, second, spare]);
@@ -456,7 +468,7 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
     let repairer = client();
     fleet.down.lock().push(first);
     assert_eq!(
-        repairer.authenticated_head(A, None).await,
+        repairer.authenticated_head(stream, None).await,
         Err(JournalError::Unavailable)
     );
     fleet.down.lock().retain(|&id| id != first);
@@ -473,10 +485,10 @@ async fn the_repairer_seeds_the_spares_ledger_after_moving_a_trimmed_stream() {
 
     // With one survivor down, the other survivor and the spare certify the stream.
     fleet.down.lock().push(first);
-    let signed = repairer.authenticated_head(A, None).await.unwrap();
+    let signed = repairer.authenticated_head(stream, None).await.unwrap();
     signed.verify(&installed()).unwrap();
     assert_eq!(signed.head.size, 4);
-    assert_eq!(signed.head.root, expected(4).root_at(4).unwrap());
+    assert_eq!(signed.head.root, expected_of(stream, 4).root_at(4).unwrap());
     assert_eq!(signed.head.ensemble, moved);
     let signers: Vec<_> = signed.signatures.iter().map(|s| s.keeper).collect();
     assert_eq!(signers, [second, spare]);
@@ -500,6 +512,8 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
     const RECORDS: u64 = LEAF_PAGE as u64 * 2 + 100;
     let ids = [1, 2, 3, 4].map(KeeperId);
     let [first, second, lost, spare] = ids;
+    let genesis = crate::stream::wire::test_genesis(10, [first, second, lost]);
+    let stream = genesis.stream_id();
     let directories: Vec<_> = ids.iter().map(|_| tempdir().unwrap()).collect();
     let keepers = ids
         .iter()
@@ -524,6 +538,7 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
     let fleet = Arc::new(Fleet {
         keepers,
         down: parking_lot::Mutex::default(),
+        stream,
     });
     let client = || {
         Writer::new(fleet.clone(), ids)
@@ -533,15 +548,15 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
     };
 
     let writer = client();
-    writer.create(A).await.unwrap();
+    writer.create(genesis.clone()).await.unwrap();
     for id in [first, second, lost] {
         fleet.until(id, |_| true).await;
     }
-    assert_eq!(writer.seal(A, Epoch(1)).await, Ok(Lsn(0)));
+    assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
     for chunk in (1..=RECORDS).collect::<Vec<_>>().chunks(256) {
         let appended =
             join_all(chunk.iter().map(|&at| {
-                writer.append(A, Epoch(1), Lsn(at), Bytes::from(format!("record-{at}")))
+                writer.append(stream, Epoch(1), Lsn(at), vec![Bytes::from(format!("record-{at}"))])
             }))
             .await;
         for (&at, result) in chunk.iter().zip(appended) {
@@ -549,7 +564,7 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
         }
     }
     // Keep one record so the spare can check the seeded leaves against it.
-    writer.trim(A, Epoch(1), Lsn(RECORDS - 1)).await.unwrap();
+    writer.trim(stream, Epoch(1), Lsn(RECORDS - 1)).await.unwrap();
     for id in [first, second] {
         fleet.until(id, |view| view.floor == Lsn(RECORDS)).await;
     }
@@ -565,7 +580,7 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
     );
     let report = repair_lost(&*fleet, &roster, lost, &[]).await;
     let moved = match report.outcomes[..] {
-        [(stream, Outcome::Repaired { ensemble, .. })] if stream == A => ensemble,
+        [(stream, Outcome::Repaired { ensemble, .. })] if stream == stream => ensemble,
         _ => panic!("{report:?}"),
     };
     assert!(matches!(
@@ -578,12 +593,12 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
     ));
 
     let repairer = client();
-    repairer.bind_ensemble(A, moved).unwrap();
+    repairer.bind_ensemble(stream, moved).unwrap();
     // The certify finds the spare missing and seeds it in the background, while
     // the explicit seed starts on the same spare.
     let (head, seeded) = tokio::join!(
-        repairer.authenticated_head(A, None),
-        repairer.seed_authenticated(A),
+        repairer.authenticated_head(stream, None),
+        repairer.seed_authenticated(stream),
     );
     head.unwrap();
     assert_eq!(seeded, Ok(()));
@@ -596,7 +611,7 @@ async fn concurrent_seeds_of_more_than_one_leaf_page_take_turns() {
         }
     ));
     fleet.down.lock().push(first);
-    let signed = repairer.authenticated_head(A, None).await.unwrap();
+    let signed = repairer.authenticated_head(stream, None).await.unwrap();
     signed.verify(&installed()).unwrap();
     assert_eq!(signed.head.size, RECORDS);
     let signers: Vec<_> = signed.signatures.iter().map(|s| s.keeper).collect();

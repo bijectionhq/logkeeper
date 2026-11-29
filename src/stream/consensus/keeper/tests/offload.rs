@@ -111,7 +111,7 @@ fn objects(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trim_checkpoint_verifies_an_announcement_below_the_local_floor() {
-    use journal_contract::{CheckpointAnchor, CheckpointReceipt, WriterSessionId};
+    use crate::stream::consensus::legacy::{CheckpointAnchor, CheckpointReceipt, WriterSessionId};
     use sha2::{Digest, Sha256};
 
     let store = tempfile::tempdir().unwrap();
@@ -507,7 +507,7 @@ async fn recovery_from_one_survivor_restores_the_longer_object_store_history() {
         .await
         .unwrap();
     let entry = page.recovery(Lsn(51)).cloned().expect("the recovery entry");
-    assert_eq!(entry.source, journal_contract::RecoverySource::ObjectStore);
+    assert_eq!(entry.source, crate::stream::consensus::legacy::RecoverySource::ObjectStore);
     assert_eq!(entry.loss_point, Lsn(50));
     assert_eq!(entry.loss_point, offload.kept_through);
     assert!(entry.exact);
@@ -1090,7 +1090,7 @@ async fn an_immutable_stream_offloads_and_reads_below_its_local_floor_but_refuse
         .create_immutable(stream, Voters::from([a, b, c]), 1 << 24)
         .await
         .unwrap();
-    let session = journal_contract::WriterSessionId(77);
+    let session = crate::stream::consensus::legacy::WriterSessionId(77);
     let seal = journal
         .seal_session(stream, Epoch(0), session)
         .await
@@ -1143,7 +1143,7 @@ async fn an_immutable_stream_restores_and_imports_as_immutable() {
         .create_immutable(source, Voters::from([a, b, c]), 1 << 24)
         .await
         .unwrap();
-    let session = journal_contract::WriterSessionId(78);
+    let session = crate::stream::consensus::legacy::WriterSessionId(78);
     let seal = journal
         .seal_session(source, Epoch(0), session)
         .await
@@ -1232,7 +1232,7 @@ async fn an_immutable_stream_restores_and_imports_as_immutable() {
             Some(JournalError::Unsupported)
         );
         let sealed = journal
-            .seal_session(stream, old.epoch, journal_contract::WriterSessionId(next))
+            .seal_session(stream, old.epoch, crate::stream::consensus::legacy::WriterSessionId(next))
             .await
             .unwrap();
         assert!(sealed.fence.writer_epoch > old.epoch);

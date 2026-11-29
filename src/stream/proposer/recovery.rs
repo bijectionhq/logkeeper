@@ -7,7 +7,7 @@ use journal_contract::{Epoch, Identity, JournalError, Lsn, Result, StreamId};
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
 use crate::stream::{
     timed::Entry,
-    wire::{EpochRun, KeeperId, Reply, Request, StreamView},
+    wire::{EpochRun, KeeperId, LinkIndex, Reply, Request, StreamView, records_entries},
     writer::decision::{can_sync_from, matches_epoch, outranks},
 };
 
@@ -50,16 +50,18 @@ impl Election {
             slot,
             Request::Seal {
                 stream: self.stream,
-                ensemble: self.ensemble,
                 epoch: self.epoch,
                 proposal: self.proposal,
+                chain_head: LinkIndex(0),
+                certified: None,
+                ensemble: self.ensemble,
             },
         )
     }
 
     fn sealed(&self, response: Response) -> Result<StreamView> {
         match journal_reply(response)? {
-            Reply::Sealed(view)
+            Reply::Sealed { view, .. }
                 if view
                     .promised
                     .as_ref()
@@ -303,10 +305,13 @@ impl<'a> SyncLane<'a> {
                 epoch: election.epoch,
                 floor: copy.floor,
                 from: copy.from,
-                records,
-                runs,
+                entries: records_entries(records),
+                leaves: Vec::new(),
                 head: copy.head,
+                chain_head: LinkIndex(0),
                 complete,
+                certified: None,
+                runs,
             },
         )
     }
@@ -464,7 +469,7 @@ pub(in crate::stream) fn single_record(reply: Result<Reply>, from: Lsn) -> Resul
 
 fn sync_tail(reply: Reply) -> Result<Lsn> {
     match reply {
-        Reply::Synced { tail } => Ok(tail),
+        Reply::Synced { tail, .. } => Ok(tail),
         _ => Err(JournalError::Unavailable),
     }
 }
@@ -475,10 +480,13 @@ pub(in crate::stream) fn floor_request(stream: StreamId, epoch: Epoch, floor: Ls
         epoch,
         floor,
         from: floor,
-        records: Vec::new(),
-        runs: Vec::new(),
+        entries: Vec::new(),
+        leaves: Vec::new(),
         head: Lsn(floor.0.saturating_sub(1)),
+        chain_head: LinkIndex(0),
         complete: false,
+        certified: None,
+        runs: Vec::new(),
     }
 }
 

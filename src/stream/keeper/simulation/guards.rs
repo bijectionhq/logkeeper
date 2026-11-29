@@ -6,46 +6,53 @@ async fn wire_guards() {
     let old = network.client(&OLD);
     let other = network.client(&NEW);
     let keeper = ENSEMBLE[0];
-    let create = Request::Create {
-        stream: STREAM,
+    let create = Request::CreateCopy {
+        stream: *STREAM,
         ensemble: ENSEMBLE,
     };
     let seal = |epoch| Request::Seal {
-        stream: STREAM,
+        stream: *STREAM,
         ensemble: ENSEMBLE,
         epoch,
         proposal: 1,
+        chain_head: LinkIndex(0),
+        certified: None,
     };
     let append = |epoch, at, records, head| Request::Append {
-        stream: STREAM,
+        stream: *STREAM,
         epoch,
         at,
-        records,
+        entries: records_entries(records),
         head,
+        chain_head: LinkIndex(0),
+        certified: None,
     };
     let sync = |epoch, from, records, runs, head, complete| Request::Sync {
-        stream: STREAM,
+        stream: *STREAM,
         epoch,
         from,
-        records,
+        entries: records_entries(records),
         runs,
         head,
         complete,
         floor: Lsn(1),
+        chain_head: LinkIndex(0),
+        certified: None,
+        leaves: Vec::new(),
     };
     let trim = |epoch, through| Request::Trim {
-        stream: STREAM,
+        stream: *STREAM,
         epoch,
         through,
     };
     let read = |from, max| Request::Read {
-        stream: STREAM,
+        stream: *STREAM,
         from,
         max,
         wait_ms: 0,
     };
     let replace = |epoch, to| Request::Replace {
-        stream: STREAM,
+        stream: *STREAM,
         epoch,
         from: ENSEMBLE,
         to,
@@ -61,7 +68,7 @@ async fn wire_guards() {
     );
     assert!(matches!(
         old.call(keeper, seal(E1)).await.unwrap(),
-        Reply::Sealed(_)
+        Reply::Sealed { .. }
     ));
     assert_eq!(
         other.call(keeper, seal(E1)).await.unwrap(),
@@ -106,7 +113,7 @@ async fn wire_guards() {
     for _ in 0..2 {
         assert_eq!(
             old.call(keeper, write.clone()).await.unwrap(),
-            Reply::Appended { tail: head1 },
+            Reply::appended(head1),
             "identical append retry was refused"
         );
     }
@@ -130,7 +137,7 @@ async fn wire_guards() {
         "read exposed an uncommitted record",
     );
     let check = Request::Check {
-        stream: STREAM,
+        stream: *STREAM,
         epoch: Epoch(42),
     };
     for _ in 0..2 {
@@ -158,11 +165,11 @@ async fn wire_guards() {
         old.call(keeper, append(E1, second, vec![], head1))
             .await
             .unwrap(),
-        Reply::Appended { tail: head1 },
+        Reply::appended(head1),
     );
     assert!(matches!(
         other.call(keeper, seal(E2)).await.unwrap(),
-        Reply::Sealed(_)
+        Reply::Sealed { .. }
     ));
     assert_eq!(
         old.call(keeper, seal(E1)).await.unwrap(),
@@ -219,7 +226,7 @@ async fn wire_guards() {
             .call(keeper, sync(E2, second, vec![], vec![], head1, true))
             .await
             .unwrap(),
-        Reply::Synced { tail: head1 },
+        Reply::synced(head1),
     );
     assert_eq!(
         old.call(keeper, trim(E1, head1)).await.unwrap(),
@@ -250,13 +257,13 @@ async fn wire_guards() {
     );
     assert!(matches!(
         old.call(LEARNER, seal(E1)).await.unwrap(),
-        Reply::Sealed(_)
+        Reply::Sealed { .. }
     ));
     assert_eq!(
         old.call(LEARNER, sync(E1, head1, vec![], vec![], head0, true))
             .await
             .unwrap(),
-        Reply::Synced { tail: head0 },
+        Reply::synced(head0),
     );
     assert_eq!(
         old.call(LEARNER, append(E1, head1, vec![Bytes::new()], head0))
@@ -267,7 +274,7 @@ async fn wire_guards() {
     );
 
     let delete = Request::Delete {
-        stream: STREAM,
+        stream: *STREAM,
         ensemble: ENSEMBLE,
     };
     assert_eq!(
@@ -292,7 +299,7 @@ async fn recovery_prefers_newer_synced_history() {
     let history = History::new(&network);
     let [lagging, _, other] = ENSEMBLE;
 
-    history.call(&old, &OLD, Op::Create).await.unwrap();
+    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
     sleep(20).await;
     history.call(&old, &OLD, Op::Seal(E1)).await.unwrap();
     sleep(45).await;
@@ -303,16 +310,18 @@ async fn recovery_prefers_newer_synced_history() {
             .call(
                 lagging,
                 Request::Append {
-                    stream: STREAM,
+                    stream: *STREAM,
                     epoch: E1,
                     at: Lsn(1),
-                    records: vec![Bytes::from_static(b"old"), Bytes::from_static(b"old")],
+                    entries: records_entries(vec![Bytes::from_static(b"old"), Bytes::from_static(b"old")]),
                     head: Lsn(0),
+                    chain_head: LinkIndex(0),
+                    certified: None,
                 }
             )
             .await
             .unwrap(),
-        Reply::Appended { tail: Lsn(2) },
+        Reply::appended(Lsn(2)),
     );
     network.isolate(Some(lagging));
     assert_eq!(
@@ -323,7 +332,7 @@ async fn recovery_prefers_newer_synced_history() {
         .call(
             &next,
             &NEW,
-            Op::Append(E2, Lsn(1), Bytes::from_static(b"new")),
+            Op::Append(E2, Lsn(1), vec![Bytes::from_static(b"new")]),
         )
         .await
         .unwrap();
@@ -347,13 +356,13 @@ async fn head_covers_acknowledged_appends_with_a_lagging_keeper() {
         let history = History::new(&network);
         let lagging = ENSEMBLE[seed as usize % ENSEMBLE.len()];
 
-        history.call(&old, &OLD, Op::Create).await.unwrap();
+        history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
         sleep(20).await;
         history.call(&old, &OLD, Op::Seal(E1)).await.unwrap();
         sleep(45).await;
         network.isolate(Some(lagging));
         history
-            .call(&old, &OLD, Op::Append(E1, Lsn(1), Bytes::from_static(b"a")))
+            .call(&old, &OLD, Op::Append(E1, Lsn(1), vec![Bytes::from_static(b"a")]))
             .await
             .unwrap();
         sleep(30).await;
@@ -372,7 +381,7 @@ async fn head_covers_acknowledged_appends_with_a_lagging_keeper() {
             .call(
                 &next,
                 &NEW,
-                Op::Append(E2, Lsn(2), Bytes::from_static(b"b")),
+                Op::Append(E2, Lsn(2), vec![Bytes::from_static(b"b")]),
             )
             .await
             .unwrap();
@@ -394,7 +403,7 @@ async fn one_acceptance_cannot_publish_a_head() {
         let network = Network::new(seed, Limits::default());
         let old = writer(&network, &OLD, ENSEMBLE);
         let history = History::new(&network);
-        history.call(&old, &OLD, Op::Create).await.unwrap();
+        history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
         sleep(20).await;
         history.call(&old, &OLD, Op::Seal(E1)).await.unwrap();
         sleep(45).await;
@@ -405,7 +414,7 @@ async fn one_acceptance_cannot_publish_a_head() {
                 .call(
                     &old,
                     &OLD,
-                    Op::Append(E1, Lsn(1), Bytes::from_static(b"only"))
+                    Op::Append(E1, Lsn(1), vec![Bytes::from_static(b"only")])
                 )
                 .await,
             Err(JournalError::Unavailable),
@@ -424,7 +433,7 @@ async fn failed_sync_never_replies() {
     let network = Network::new(0, Limits::default());
     let old = writer(&network, &OLD, ENSEMBLE);
     let history = History::new(&network);
-    history.call(&old, &OLD, Op::Create).await.unwrap();
+    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
     sleep(20).await;
     history.call(&old, &OLD, Op::Seal(E1)).await.unwrap();
     sleep(45).await;
@@ -436,11 +445,13 @@ async fn failed_sync_never_replies() {
             .call(
                 target,
                 Request::Append {
-                    stream: STREAM,
+                    stream: *STREAM,
                     epoch: E1,
                     at: Lsn(1),
                     head: Lsn(0),
-                    records: vec![Bytes::from_static(b"missing")],
+                    entries: records_entries(vec![Bytes::from_static(b"missing")]),
+                    chain_head: LinkIndex(0),
+                    certified: None,
                 }
             )
             .await,
@@ -450,7 +461,7 @@ async fn failed_sync_never_replies() {
     assert_eq!(
         network.copies(
             &ENSEMBLE,
-            STREAM,
+            *STREAM,
             Lsn(1),
             &Bytes::from_static(b"missing"),
             false
@@ -466,7 +477,7 @@ async fn conflicting_retry_cannot_publish_on_a_lagging_keeper() {
     let old = writer(&network, &OLD, ENSEMBLE);
     let reader = writer(&network, &READER, ENSEMBLE);
     let history = History::new(&network);
-    history.call(&old, &OLD, Op::Create).await.unwrap();
+    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
     sleep(20).await;
     history.call(&old, &OLD, Op::Seal(E1)).await.unwrap();
     sleep(45).await;
@@ -476,18 +487,18 @@ async fn conflicting_retry_cannot_publish_on_a_lagging_keeper() {
     let lagging = ENSEMBLE[0];
     network.arm(lagging, Fault::Delay(100));
     history
-        .call(&old, &OLD, Op::Append(E1, at, chosen.clone()))
+        .call(&old, &OLD, Op::Append(E1, at, vec![chosen.clone()]))
         .await
         .unwrap();
-    assert_eq!(network.copies(&[lagging], STREAM, at, &chosen, false), 0);
+    assert_eq!(network.copies(&[lagging], *STREAM, at, &chosen, false), 0);
     assert_eq!(
         history
-            .call(&old, &OLD, Op::Append(E1, at, Bytes::from_static(b"other")))
+            .call(&old, &OLD, Op::Append(E1, at, vec![Bytes::from_static(b"other")]))
             .await,
         Err(JournalError::Conflict { head: at }),
     );
     assert_eq!(
-        network.copies(&[lagging], STREAM, at, &Bytes::from_static(b"other"), false),
+        network.copies(&[lagging], *STREAM, at, &Bytes::from_static(b"other"), false),
         0,
         "conflicting retry installed bytes on a lagging keeper"
     );
@@ -510,12 +521,12 @@ async fn capacity_reply_is_uncertain_while_a_duplicate_can_arrive() {
     );
     let old = writer(&network, &OLD, ENSEMBLE);
     let history = History::new(&network);
-    history.call(&old, &OLD, Op::Create).await.unwrap();
+    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
     sleep(20).await;
     history.call(&old, &OLD, Op::Seal(E1)).await.unwrap();
     sleep(45).await;
     history
-        .call(&old, &OLD, Op::Append(E1, Lsn(1), Bytes::from_static(b"x")))
+        .call(&old, &OLD, Op::Append(E1, Lsn(1), vec![Bytes::from_static(b"x")]))
         .await
         .unwrap();
     sleep(45).await;
@@ -527,11 +538,13 @@ async fn capacity_reply_is_uncertain_while_a_duplicate_can_arrive() {
         .call(
             keeper,
             Request::Append {
-                stream: STREAM,
+                stream: *STREAM,
                 epoch: E1,
                 at: Lsn(2),
-                records: vec![Bytes::from_static(b"y")],
+                entries: records_entries(vec![Bytes::from_static(b"y")]),
                 head: Lsn(1),
+                chain_head: LinkIndex(0),
+                certified: None,
             },
         )
         .await;

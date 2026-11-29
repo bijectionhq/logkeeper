@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::stream::consensus::Voters;
-use journal_contract::{Epoch, Lsn, StreamId};
+use crate::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{

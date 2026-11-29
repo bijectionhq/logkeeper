@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use serde::{Deserialize, Serialize};
 
 use super::{LogId, Stage, decisions};

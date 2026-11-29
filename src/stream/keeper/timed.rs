@@ -108,12 +108,13 @@ impl Stages {
             stream,
             epoch,
             at,
-            records,
+            entries,
             ..
         } = request
         else {
             return false;
         };
+        let records = interim_records(entries).unwrap_or(&[]);
         self.originals.get(stream).is_some_and(|original| {
             original.epoch == *epoch
                 && *at <= original.at

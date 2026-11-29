@@ -3,7 +3,12 @@
 
 use std::sync::Arc;
 
-use journal_contract::{Journal, conformance};
+use journal_contract::{Genesis, Journal, conformance};
+
+/// A consensus stream accepts any genesis bytes; its ID is their digest.
+fn genesis(nonce: u128) -> Genesis {
+    Genesis::new(bytes::Bytes::copy_from_slice(&nonce.to_be_bytes()))
+}
 use logkeeper::stream::consensus::{Voters, testing::LocalCluster};
 
 const PRINCIPALS: [&str; 3] = [
@@ -17,7 +22,7 @@ async fn immutable_trim_checks_the_exact_checkpoint_and_current_writer() {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use journal_contract::{CheckpointAnchor, Epoch, JournalError, Lsn, StreamId, WriterSessionId};
+    use logkeeper::stream::consensus::legacy::{CheckpointAnchor, Epoch, JournalError, Lsn, StreamId, WriterSessionId};
     use logkeeper::stream::consensus::CLUSTER_VERSION_V4;
     use sha2::{Digest, Sha256};
 
@@ -122,7 +127,7 @@ async fn consensus_journal_satisfies_the_contract() {
             .position(|principal| identity.as_str() == *principal)
             .expect("conformance identity has a principal");
         Arc::new(journals[index].clone()) as Arc<dyn Journal>
-    })
+    }, genesis)
     .await;
     cluster.shutdown().await.unwrap();
 }
@@ -144,7 +149,7 @@ async fn consensus_journal_with_a_replicated_catalog_satisfies_the_contract() {
             .position(|principal| identity.as_str() == *principal)
             .expect("conformance identity has a principal");
         Arc::new(journals[index].clone()) as Arc<dyn Journal>
-    })
+    }, genesis)
     .await;
     cluster.shutdown().await.unwrap();
 }
@@ -152,7 +157,7 @@ async fn consensus_journal_with_a_replicated_catalog_satisfies_the_contract() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replicated_catalog_creates_without_its_seeding_keeper_and_survives_restart() {
     use bytes::Bytes;
-    use journal_contract::{Epoch, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 
     let mut cluster = LocalCluster::start_replicated_catalog(&PRINCIPALS)
         .await
@@ -184,7 +189,7 @@ async fn a_replicated_catalog_creates_without_its_seeding_keeper_and_survives_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn contract_state_survives_a_full_keeper_restart() {
     use bytes::Bytes;
-    use journal_contract::{Epoch, JournalError, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 
     let mut cluster = LocalCluster::start(&PRINCIPALS).await.unwrap();
     let config = cluster.journal_config(1 << 20, 4096);
@@ -263,7 +268,7 @@ async fn read_all(
 /// snapshots. Snapshots must still succeed, or the stream's Raft group stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_batches_snapshot_across_many_index_pages_and_survive_restart() {
-    use journal_contract::{Epoch, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 
     let mut cluster = LocalCluster::start(&PRINCIPALS).await.unwrap();
     let config = cluster.journal_config(64 << 20, 4096);
@@ -312,7 +317,7 @@ async fn full_batches_snapshot_across_many_index_pages_and_survive_restart() {
 /// records, and refuses one more record as full.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_fills_to_its_retained_record_limit_and_survives_restart() {
-    use journal_contract::{Epoch, JournalError, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 
     const LIMIT: u64 = 262_144;
     const PER: u64 = 256;
@@ -365,7 +370,7 @@ async fn a_stream_fills_to_its_retained_record_limit_and_survives_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batches_commit_atomically_and_survive_restart_and_replacement() {
-    use journal_contract::{Epoch, JournalError, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 
     let mut cluster = LocalCluster::start(&PRINCIPALS).await.unwrap();
     let config = cluster.journal_config(1 << 20, 4096);
@@ -470,7 +475,7 @@ async fn batches_commit_atomically_and_survive_restart_and_replacement() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn placement_spreads_streams_and_drains_a_keeper() {
-    use journal_contract::{Epoch, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, Lsn, StreamId};
     use std::collections::BTreeSet;
 
     let mut cluster = LocalCluster::start(&PRINCIPALS).await.unwrap();
@@ -567,7 +572,7 @@ fn now_micros() -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timed_originals_prove_quorum_sync_before_their_cutoff() {
-    use journal_contract::{Epoch, JournalError, Lsn, StreamId};
+    use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
     use logkeeper::stream::timed::TimedOriginal;
     use sha2::{Digest, Sha256};
 
@@ -757,7 +762,7 @@ async fn timed_staging_and_retries_require_the_immutable_writer_session() {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use journal_contract::{Epoch, JournalError, Lsn, StreamId, WriterFence, WriterSessionId};
+    use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId, WriterFence, WriterSessionId};
     use logkeeper::stream::consensus::CLUSTER_VERSION_V4;
     use logkeeper::stream::timed::TimedOriginal;
     use sha2::{Digest, Sha256};
@@ -869,7 +874,7 @@ async fn timed_original_proof_survives_local_eviction_until_checkpoint_trim() {
     };
 
     use bytes::Bytes;
-    use journal_contract::{
+    use logkeeper::stream::consensus::legacy::{
         CheckpointInstallation, Epoch, JournalError, Lsn, StreamId, WriterSessionId,
     };
     use logkeeper::stream::{

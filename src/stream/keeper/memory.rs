@@ -27,12 +27,12 @@ impl Memory {
         limits: &Limits,
     ) -> Reply {
         if let Request::List {
-            stream,
+            cursor,
             member,
             max,
         } = request
         {
-            return state::list(&self.streams, stream, member, max);
+            return state::list(&self.streams, cursor, member, max);
         }
         let id = codec::stream(&request);
         let stream = self.streams.get(&id);

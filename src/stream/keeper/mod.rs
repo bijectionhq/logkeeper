@@ -148,7 +148,7 @@ impl Keeper {
         if identity.as_str().is_empty() || identity.as_str().len() > MAX_IDENTITY_BYTES {
             return Ok(Reply::Refused(Refusal::Unauthorized));
         }
-        let Request::Batch(requests) = request else {
+        let Request::Envelope(requests) = request else {
             let (work, result) = Work::new(identity, request.clone());
             self.work
                 .send(vec![work])
@@ -159,7 +159,7 @@ impl Keeper {
         if requests.is_empty()
             || requests
                 .iter()
-                .any(|r| matches!(r, Request::Batch(_) | Request::StageOriginal { .. }))
+                .any(|r| matches!(r, Request::Envelope(_) | Request::StageOriginal { .. }))
         {
             return Ok(Reply::Refused(Refusal::Unauthorized));
         }
@@ -178,7 +178,7 @@ impl Keeper {
                 .map(|(request, result)| self.finish(identity, request, result)),
         )
         .await;
-        Ok(Reply::Batch(replies.into_iter().collect::<Result<_, _>>()?))
+        Ok(Reply::Envelope(replies.into_iter().collect::<Result<_, _>>()?))
     }
 
     /// Wait for a request's first decision. A waiting read resubmits itself alone.
@@ -270,6 +270,10 @@ impl Work {
                 | Request::Recover { .. }
                 | Request::ProveOriginal { .. }
                 | Request::List { .. }
+                | Request::Chain { .. }
+                | Request::Leaves { .. }
+                | Request::Path { .. }
+                | Request::Consistency { .. }
                 | Request::Authenticated { .. }
         )
     }
@@ -466,12 +470,12 @@ impl Engine {
                 break;
             }
             if let Request::List {
-                stream,
+                cursor,
                 member,
                 max,
             } = work.request
             {
-                let reply = state::list(&self.streams, stream, member, max);
+                let reply = state::list(&self.streams, cursor, member, max);
                 replies.push((work.done, (Ok(reply), None)));
                 continue;
             }

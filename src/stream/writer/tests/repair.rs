@@ -1,19 +1,22 @@
 //! Automatic repair after keeper loss, against the real keeper reducer.
 
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicUsize, Ordering},
 };
 
 use bytes::Bytes;
-use journal_contract::{BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, StreamId};
+use journal_contract::{BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, StreamId};
 
 use tokio::sync::Semaphore;
 
-use super::keeper::{Kind, Network};
+use super::{
+    genesis,
+    keeper::{Kind, Network},
+};
 use crate::stream::{
     repair::{Member, Outcome, Roster, repair_lost},
-    wire::{KeeperId, Refusal, Reply, Request, Transport, TransportError},
+    wire::{KeeperId, LinkIndex, Refusal, Reply, Request, Transport, TransportError},
     writer::Writer,
 };
 
@@ -28,7 +31,21 @@ const OLD: [KeeperId; 3] = [K[0], K[1], K[2]];
 /// The spare in the lost keeper's zone.
 const NEW: [KeeperId; 3] = [K[0], K[1], K[3]];
 const REPAIRER: u128 = 99;
-const STREAMS: [StreamId; 3] = [StreamId(7), StreamId(8), StreamId(9)];
+static GENESES: LazyLock<[Genesis; 3]> = LazyLock::new(|| [7, 8, 9].map(|nonce| genesis(nonce, OLD)));
+/// In ascending order, as listings page them.
+static STREAMS: LazyLock<[StreamId; 3]> = LazyLock::new(|| {
+    let mut streams = GENESES.clone().map(|genesis| genesis.stream_id());
+    streams.sort();
+    streams
+});
+
+fn genesis_of(stream: StreamId) -> Genesis {
+    GENESES
+        .iter()
+        .find(|genesis| genesis.stream_id() == stream)
+        .expect("a test stream")
+        .clone()
+}
 
 /// Zones a, b, c for the initial ensemble; keeper 4 spares zone c and keeper 5 zone a.
 fn roster() -> Roster {
@@ -57,14 +74,14 @@ fn record(index: u64) -> Bytes {
 async fn parked(network: &Arc<Network>, streams: &[StreamId], records: u64) {
     let writer = writer(network, 1);
     for &stream in streams {
-        writer.create(stream).await.unwrap();
+        writer.create(genesis_of(stream)).await.unwrap();
         network
             .until(|| OLD.iter().all(|&id| network.view(id, stream).is_some()))
             .await;
         assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
         for at in 1..=records {
             assert_eq!(
-                writer.append(stream, Epoch(1), Lsn(at), record(at)).await,
+                writer.append(stream, Epoch(1), Lsn(at), vec![record(at)]).await,
                 Ok(Lsn(at))
             );
         }
@@ -92,7 +109,7 @@ async fn reopen(network: &Arc<Network>, stream: StreamId, epoch: Epoch, records:
     assert_eq!(page.records, expected);
     let next = Lsn(records + 1);
     assert_eq!(
-        successor.append(stream, epoch, next, record(next.0)).await,
+        successor.append(stream, epoch, next, vec![record(next.0)]).await,
         Ok(next)
     );
     assert_eq!(successor.head(stream).await, Ok(next));
@@ -104,13 +121,15 @@ fn stale_seal(stream: StreamId, ensemble: [KeeperId; 3]) -> Request {
         ensemble,
         epoch: Epoch(1000),
         proposal: 1,
+        chain_head: LinkIndex(0),
+        certified: None,
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn parked_streams_move_to_a_spare_in_the_lost_keepers_zone() {
     let network = network();
-    parked(&network, &STREAMS, 3).await;
+    parked(&network, &STREAMS[..], 3).await;
     network.down(K[2], true);
 
     let report = repair_lost(&*network.client(REPAIRER), &roster(), K[2], &[]).await;
@@ -129,7 +148,7 @@ async fn parked_streams_move_to_a_spare_in_the_lost_keepers_zone() {
         client.call(K[0], stale_seal(STREAMS[0], OLD)).await,
         Ok(Reply::Refused(Refusal::WrongEnsemble { ensemble: NEW }))
     );
-    for stream in STREAMS {
+    for stream in *STREAMS {
         reopen(&network, stream, Epoch(5), 3).await;
     }
     // Nothing is left to repair, so a second pass changes nothing.
@@ -142,19 +161,19 @@ async fn a_live_writer_is_fenced_by_repair_and_follows_the_new_ensemble() {
     let network = network();
     let active = writer(&network, 1);
     let stream = STREAMS[0];
-    active.create(stream).await.unwrap();
+    active.create(genesis_of(stream)).await.unwrap();
     network
         .until(|| OLD.iter().all(|&id| network.view(id, stream).is_some()))
         .await;
     active.seal(stream, Epoch(1)).await.unwrap();
     active
-        .append(stream, Epoch(1), Lsn(1), record(1))
+        .append(stream, Epoch(1), Lsn(1), vec![record(1)])
         .await
         .unwrap();
     network.down(K[2], true);
     // The writer keeps committing on the two survivors.
     active
-        .append(stream, Epoch(1), Lsn(2), record(2))
+        .append(stream, Epoch(1), Lsn(2), vec![record(2)])
         .await
         .unwrap();
 
@@ -173,13 +192,13 @@ async fn a_live_writer_is_fenced_by_repair_and_follows_the_new_ensemble() {
         "{report:?}"
     );
     assert_eq!(
-        active.append(stream, Epoch(1), Lsn(3), record(3)).await,
+        active.append(stream, Epoch(1), Lsn(3), vec![record(3)]).await,
         Err(JournalError::Fenced { current: Epoch(2) })
     );
     // The consumer takes the stream back at a higher epoch; the writer follows.
     assert_eq!(active.seal(stream, Epoch(3)).await, Ok(Lsn(2)));
     assert_eq!(
-        active.append(stream, Epoch(3), Lsn(3), record(3)).await,
+        active.append(stream, Epoch(3), Lsn(3), vec![record(3)]).await,
         Ok(Lsn(3))
     );
     assert!(installed(&network, stream, NEW));
@@ -222,7 +241,7 @@ async fn a_writer_sealing_mid_replacement_cannot_split_the_stream() {
                     .client(3)
                     .call(keeper, stale_seal(stream, ensemble))
                     .await,
-                Ok(Reply::Sealed(_))
+                Ok(Reply::Sealed { .. })
             ),
             "{keeper:?} accepted a seal for {ensemble:?}"
         );
@@ -417,10 +436,10 @@ async fn a_second_loss_after_repair_moves_the_stream_again() {
 #[tokio::test(start_paused = true)]
 async fn listing_pages_streams_by_member_after_the_cursor() {
     let network = network();
-    parked(&network, &STREAMS, 0).await;
+    parked(&network, &STREAMS[..], 0).await;
     let client = network.client(REPAIRER);
-    let list = |stream, member, max| Request::List {
-        stream,
+    let list = |cursor, member, max| Request::List {
+        cursor,
         member,
         max,
     };

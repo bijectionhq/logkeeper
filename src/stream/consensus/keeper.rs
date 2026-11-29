@@ -35,7 +35,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{Epoch, JournalError, Lsn, RecoveryEntry, RecoveryFence, StreamId};
+use crate::stream::consensus::legacy::{Epoch, JournalError, Lsn, RecoveryEntry, RecoveryFence, StreamId};
 use openraft::{
     BasicNode, ReadPolicy, SnapshotPolicy,
     async_runtime::WatchReceiver,
@@ -871,7 +871,7 @@ impl Closed {
 
 enum Identity {
     Keeper(NodeId),
-    Client(journal_contract::Identity),
+    Client(crate::stream::consensus::legacy::Identity),
 }
 
 impl Engine {
@@ -2583,7 +2583,7 @@ impl Engine {
         revision: u64,
         original: &[u8],
         payload: Bytes,
-        session: Option<journal_contract::WriterFence>,
+        session: Option<crate::stream::consensus::legacy::WriterFence>,
     ) -> io::Result<Reply> {
         use crate::stream::timed::{EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, TimedOriginal};
         let refused = |error| Ok(Reply::Decision(Outcome::Refused(error)));
@@ -3196,9 +3196,9 @@ impl Group {
         offload: &offload::Offloader,
         from: Lsn,
         limit: usize,
-    ) -> journal_contract::Result<Outcome> {
+    ) -> crate::stream::consensus::legacy::Result<Outcome> {
         let limit = limit.min(super::MAX_RECORDS_PER_PAGE);
-        let mut page: Option<journal_contract::Page> = None;
+        let mut page: Option<crate::stream::consensus::legacy::Page> = None;
         let mut next = from;
         let mut bytes = 0usize;
         loop {
@@ -3248,7 +3248,7 @@ impl Group {
                 break;
             }
         }
-        Ok(Outcome::Page(page.unwrap_or(journal_contract::Page::new(
+        Ok(Outcome::Page(page.unwrap_or(crate::stream::consensus::legacy::Page::new(
             from,
             Vec::new(),
             Lsn(0),

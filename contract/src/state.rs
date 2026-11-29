@@ -1,4 +1,7 @@
-use crate::{Epoch, Identity, JournalError, Lsn, Page, Result, StreamId, reference::Limits};
+use crate::{
+    Epoch, Identity, JournalError, Lsn, MAX_APPEND_RECORDS, Page, Result, StreamId,
+    reference::Limits,
+};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 
@@ -9,11 +12,12 @@ pub(crate) enum Mutation {
         epoch: Epoch,
         identity: Identity,
     },
+    /// After [`State::decide`], only the records the batch adds, from `at`.
     Append {
         epoch: Epoch,
         identity: Identity,
         at: Lsn,
-        payload: Bytes,
+        records: Vec<Bytes>,
     },
     Trim {
         epoch: Epoch,
@@ -68,7 +72,9 @@ impl State {
         }
     }
 
-    pub(crate) fn decide(&self, stream: StreamId, mutation: &Mutation) -> Result<Decision> {
+    /// Decides `mutation` without applying it. An append that overlaps
+    /// retained records becomes the suffix it adds.
+    pub(crate) fn decide(&self, stream: StreamId, mutation: &mut Mutation) -> Result<Decision> {
         if matches!(mutation, Mutation::Create) {
             return match self.live(stream) {
                 Ok(live) => Ok(Decision {
@@ -83,9 +89,20 @@ impl State {
             };
         }
 
+        if let Mutation::Append {
+            epoch,
+            identity,
+            at,
+            records,
+        } = mutation
+        {
+            return self
+                .live(stream)?
+                .decide_append(*epoch, identity, at, records, self.limits);
+        }
         let live = self.live(stream)?;
-        let mut head = live.head;
-        let changed = match mutation {
+        let head = live.head;
+        let changed = match &*mutation {
             Mutation::Create => unreachable!(),
             Mutation::Seal { epoch, identity } => match live.sealed.as_ref() {
                 Some((current, owner)) if current == epoch && owner == identity => false,
@@ -94,41 +111,7 @@ impl State {
                 }
                 _ => true,
             },
-            Mutation::Append {
-                epoch,
-                identity,
-                at,
-                payload,
-            } => {
-                live.check_seal(*epoch, identity)?;
-                if *at < live.floor {
-                    return Err(JournalError::Trimmed { floor: live.floor });
-                }
-                if *at <= live.head {
-                    let index = (at.0 - live.floor.0) as usize;
-                    let (record_epoch, record) = &live.records[index];
-                    if record_epoch == epoch && record == payload {
-                        return Ok(Decision {
-                            position: *at,
-                            changed: false,
-                        });
-                    }
-                    return Err(live.conflict());
-                }
-                if head.0.checked_add(1) != Some(at.0) {
-                    return Err(live.conflict());
-                }
-                if payload.len() > self.limits.max_record_bytes {
-                    return Err(JournalError::TooLarge {
-                        max: self.limits.max_record_bytes,
-                    });
-                }
-                if payload.len() as u64 > self.limits.stream_quota_bytes - live.bytes {
-                    return Err(JournalError::Full { floor: live.floor });
-                }
-                head = *at;
-                true
-            }
+            Mutation::Append { .. } => unreachable!(),
             Mutation::Trim {
                 epoch,
                 identity,
@@ -175,12 +158,12 @@ impl State {
                 };
                 match mutation {
                     Mutation::Seal { epoch, identity } => live.sealed = Some((epoch, identity)),
-                    Mutation::Append {
-                        epoch, at, payload, ..
-                    } => {
-                        live.bytes += payload.len() as u64;
-                        live.records.push_back((epoch, payload));
-                        live.head = at;
+                    Mutation::Append { epoch, records, .. } => {
+                        for record in records {
+                            live.bytes += record.len() as u64;
+                            live.records.push_back((epoch, record));
+                            live.head = Lsn(live.head.0 + 1);
+                        }
                     }
                     Mutation::Trim { through, .. } => {
                         let count = (through.0 - live.floor.0 + 1) as usize;
@@ -197,6 +180,64 @@ impl State {
 }
 
 impl Live {
+    /// Decides a batch append. The batch becomes the suffix it adds beyond
+    /// the retained overlap, which must match exactly.
+    fn decide_append(
+        &self,
+        epoch: Epoch,
+        identity: &Identity,
+        at: &mut Lsn,
+        records: &mut Vec<Bytes>,
+        limits: Limits,
+    ) -> Result<Decision> {
+        self.check_seal(epoch, identity)?;
+        if records.is_empty() {
+            return Err(self.conflict());
+        }
+        if *at < self.floor {
+            return Err(JournalError::Trimmed { floor: self.floor });
+        }
+        if at.0 > self.head.0.saturating_add(1) {
+            return Err(self.conflict());
+        }
+        let max = limits.max_record_bytes;
+        if records.iter().any(|record| record.len() > max) {
+            return Err(JournalError::TooLarge { max });
+        }
+        if records.len() > MAX_APPEND_RECORDS {
+            return Err(JournalError::TooLarge {
+                max: MAX_APPEND_RECORDS,
+            });
+        }
+        let bytes: u64 = records.iter().map(|record| record.len() as u64).sum();
+        if bytes > limits.max_append_bytes as u64 {
+            return Err(JournalError::TooLarge {
+                max: limits.max_append_bytes,
+            });
+        }
+        let Some(last) = at.0.checked_add(records.len() as u64 - 1) else {
+            return Err(self.conflict());
+        };
+        // The retained overlap must be this batch, under this epoch.
+        let retained = (self.head.0 + 1 - at.0).min(records.len() as u64) as usize;
+        let offset = (at.0 - self.floor.0) as usize;
+        for (index, record) in records[..retained].iter().enumerate() {
+            let (record_epoch, committed) = &self.records[offset + index];
+            if *record_epoch != epoch || committed != record {
+                return Err(self.conflict());
+            }
+        }
+        records.drain(..retained);
+        *at = Lsn(at.0 + retained as u64);
+        let added: u64 = records.iter().map(|record| record.len() as u64).sum();
+        if added > limits.stream_quota_bytes - self.bytes {
+            return Err(JournalError::Full { floor: self.floor });
+        }
+        Ok(Decision {
+            position: Lsn(last),
+            changed: !records.is_empty(),
+        })
+    }
     fn check_seal(&self, epoch: Epoch, identity: &Identity) -> Result<()> {
         if self
             .sealed
@@ -227,6 +268,10 @@ impl Live {
                 .map(|(index, (_, payload))| (Lsn(from.0 + index as u64), payload.clone()))
                 .collect()
         };
-        Page::new(self.floor, records, self.head)
+        Page {
+            floor: self.floor,
+            records,
+            head: self.head,
+        }
     }
 }

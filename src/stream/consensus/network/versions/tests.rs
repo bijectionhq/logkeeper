@@ -3,7 +3,7 @@
 //! variants of the release that is now N-1.
 
 use bytes::Bytes;
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     CheckpointAnchor, CheckpointCustody, CheckpointHold, CheckpointInstallation, CheckpointReceipt,
     Epoch, JournalError, Lsn, Page, RecoveryFence, StreamId, WriterFence, WriterSessionId,
 };
@@ -542,7 +542,7 @@ fn outcome(tag: usize) -> Option<Outcome> {
 
 /// A page holding one typed recovery entry after one client record.
 fn recovery_page() -> Page {
-    let entry = journal_contract::RecoveryEntry {
+    let entry = crate::stream::consensus::legacy::RecoveryEntry {
         fence: RecoveryFence {
             epoch: Epoch(2),
             head: Lsn(1),
@@ -550,7 +550,7 @@ fn recovery_page() -> Page {
         configuration_epoch: 2,
         loss_point: Lsn(1),
         exact: true,
-        source: journal_contract::RecoverySource::Survivor,
+        source: crate::stream::consensus::legacy::RecoverySource::Survivor,
         time_unix_ms: 7,
         marker: Some(Bytes::from_static(b"marker")),
     };

@@ -1,4 +1,4 @@
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     CheckpointAnchor, CheckpointCustody, CheckpointInstallation, JournalError, Lsn,
 };
 use sha2::{Digest, Sha256};
@@ -10,12 +10,12 @@ use crate::stream::consensus::{
 };
 
 impl Engine {
-    async fn checkpoint_install_enabled(&self) -> journal_contract::Result<bool> {
+    async fn checkpoint_install_enabled(&self) -> crate::stream::consensus::legacy::Result<bool> {
         self.checkpoint_feature_finalized(CLUSTER_VERSION_CHECKPOINT_INSTALL)
             .await
     }
 
-    async fn checkpoint_feature_finalized(&self, feature: u32) -> journal_contract::Result<bool> {
+    async fn checkpoint_feature_finalized(&self, feature: u32) -> crate::stream::consensus::legacy::Result<bool> {
         if self.disk.write_version_allows(feature) {
             return Ok(true);
         }

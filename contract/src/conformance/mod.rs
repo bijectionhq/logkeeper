@@ -1,8 +1,9 @@
 //! Reusable conformance suite for a healthy journal with three caller identities.
 //!
-//! Configure the journal with [LIMITS] and give each run a fresh stream
-//! namespace. The factory must return handles to the same journal. The suite is
-//! async and uses the caller's executor. It panics with the failed check's name.
+//! Configure the journal with [LIMITS]. The factory must return handles to the
+//! same journal, and `genesis(nonce)` must return a genesis the journal accepts,
+//! distinct for each nonce and fresh for each run. The suite is async and uses
+//! the caller's executor. It panics with the failed check's name.
 //!
 //! A consumer taking over a stream must apply records through the head returned
 //! by seal before it serves requests.
@@ -10,7 +11,8 @@
 pub mod history;
 
 use crate::{
-    Epoch, Identity, Journal, JournalError::*, Lsn, Page, StreamId, reference::Limits, timer::Sleep,
+    Epoch, Genesis, Identity, Journal, JournalError::*, Lsn, Page, StreamId, reference::Limits,
+    timer::Sleep,
 };
 use bytes::Bytes;
 use history::{History, Op, Value};
@@ -30,6 +32,7 @@ use std::{
 pub const LIMITS: Limits = Limits {
     max_record_bytes: 8,
     stream_quota_bytes: 16,
+    max_append_bytes: 4 * 1024 * 1024,
 };
 
 const SEQUENCE: &str = "committed sequence";
@@ -55,13 +58,23 @@ const FULL: &str = "stream byte quota";
 const TRIM_SPACE: &str = "trim frees quota";
 const TOMBSTONE: &str = "permanent deletion";
 const RANDOM: &str = "seeded history linearizability";
+const CREATE_ID: &str = "create returns the genesis digest";
+const CREATE_AGAIN: &str = "idempotent create";
+const DISTINCT: &str = "distinct geneses create distinct streams";
+const BATCH: &str = "batch append";
+const BATCH_RETRY: &str = "identical batch retry completes the batch";
+const OVERLAP: &str = "overlapping batch conflict";
+const EMPTY: &str = "empty batch";
+const BATCH_LIMIT: &str = "batch limits refuse the whole batch";
 
-const SEQUENCE_STREAM: StreamId = StreamId(1);
-const FENCING_STREAM: StreamId = StreamId(2);
-const RETRY_STREAM: StreamId = StreamId(3);
-const TRIM_STREAM: StreamId = StreamId(4);
-const POLL_STREAM: StreamId = StreamId(5);
-const LIMITS_STREAM: StreamId = StreamId(6);
+// Genesis nonces, one stream per check.
+const SEQUENCE_STREAM: u128 = 1;
+const FENCING_STREAM: u128 = 2;
+const RETRY_STREAM: u128 = 3;
+const TRIM_STREAM: u128 = 4;
+const POLL_STREAM: u128 = 5;
+const LIMITS_STREAM: u128 = 6;
+const BATCH_STREAM: u128 = 7;
 const FIRST_SEED_STREAM: u128 = 100;
 const SEEDS: u64 = 24;
 const PHASES: u64 = 3;
@@ -75,22 +88,31 @@ const SUITE_DEADLINE: Duration = Duration::from_secs(90);
 ///
 /// The factory is called once per identity. Use an isolated test fixture with
 /// [LIMITS], since the suite creates streams and permanently deletes one.
-pub async fn run<F: Fn(Identity) -> Arc<dyn Journal>>(make: F) {
+pub async fn run<F, G>(make: F, genesis: G)
+where
+    F: Fn(Identity) -> Arc<dyn Journal>,
+    G: Fn(u128) -> Genesis,
+{
     let start = Instant::now();
-    run_with_clock(make, || start.elapsed(), Sleep::new).await;
+    run_with_clock(make, genesis, || start.elapsed(), Sleep::new).await;
 }
 
 /// Runs conformance with the fixture's clock. `now` returns time since an
 /// arbitrary origin, and `sleep` waits on that same clock.
-pub async fn run_with_clock<F, Timer>(
+pub async fn run_with_clock<F, G, Timer>(
     make: F,
+    genesis: G,
     now: impl Fn() -> Duration,
     sleep: impl Fn(Duration) -> Timer,
 ) where
     F: Fn(Identity) -> Arc<dyn Journal>,
+    G: Fn(u128) -> Genesis,
     Timer: Future<Output = ()>,
 {
-    let clients = Clients([0, 1, 2].map(|index| make(Clients::identity(index))));
+    let clients = Clients {
+        journals: [0, 1, 2].map(|index| make(Clients::identity(index))),
+        genesis: &genesis,
+    };
     within("suite deadline", SUITE_DEADLINE, &sleep, async {
         sequence(&clients, &sleep).await;
         fencing(&clients).await;
@@ -98,6 +120,7 @@ pub async fn run_with_clock<F, Timer>(
         trimming(&clients).await;
         long_polls(&clients, &now, &sleep).await;
         limits_and_lifecycle(&clients).await;
+        batches(&clients).await;
         for seed in 0..SEEDS {
             seeded(&clients, seed)
                 .await
@@ -107,11 +130,22 @@ pub async fn run_with_clock<F, Timer>(
     .await;
 }
 
-struct Clients([Arc<dyn Journal>; 3]);
+struct Clients<'a> {
+    journals: [Arc<dyn Journal>; 3],
+    genesis: &'a dyn Fn(u128) -> Genesis,
+}
 
-impl Clients {
+impl Clients<'_> {
     fn identity(index: usize) -> Identity {
         Identity::from(format!("urn:logkeeper:client:{}", index + 1))
+    }
+
+    /// Creates the stream of `nonce` through the first client.
+    async fn create(&self, nonce: u128) -> StreamId {
+        let genesis = (self.genesis)(nonce);
+        let stream = self.journals[0].create(genesis.clone()).await;
+        expect(CREATE_ID, stream, Ok(genesis.stream_id()));
+        genesis.stream_id()
     }
 }
 
@@ -140,17 +174,19 @@ async fn within<F: Future, Timer: Future<Output = ()>>(
     .await
 }
 
-// Every expected page holds client data only: no append yields a typed
-// recovery entry, so each compared read also checks `Page::recoveries`.
 fn page(floor: u64, head: u64, entries: &[(u64, &'static [u8])]) -> crate::Result<Page> {
-    Ok(Page::new(
-        Lsn(floor),
-        entries
+    Ok(Page {
+        floor: Lsn(floor),
+        records: entries
             .iter()
             .map(|&(at, bytes)| (Lsn(at), Bytes::from_static(bytes)))
             .collect(),
-        Lsn(head),
-    ))
+        head: Lsn(head),
+    })
+}
+
+fn one(bytes: &'static [u8]) -> Vec<Bytes> {
+    vec![Bytes::from_static(bytes)]
 }
 
 // The healthy fixture must eventually make each append visible on the read path.
@@ -176,12 +212,12 @@ async fn read_through<Timer: Future<Output = ()>>(
 }
 
 async fn sequence<Timer: Future<Output = ()>>(
-    clients: &Clients,
+    clients: &Clients<'_>,
     sleep: &impl Fn(Duration) -> Timer,
 ) {
-    let [a, b, _] = &clients.0;
-    let stream = SEQUENCE_STREAM;
-    expect(SEQUENCE, a.create(stream).await, Ok(()));
+    let [a, b, _] = &clients.journals;
+    let genesis = (clients.genesis)(SEQUENCE_STREAM);
+    let stream = clients.create(SEQUENCE_STREAM).await;
     expect(
         SEQUENCE,
         b.read(stream, Lsn(1), 2, Duration::ZERO).await,
@@ -190,15 +226,13 @@ async fn sequence<Timer: Future<Output = ()>>(
     expect(SEQUENCE, a.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
     expect(
         SEQUENCE,
-        a.append(stream, Epoch(1), Lsn(1), Bytes::from_static(b"one"))
-            .await,
+        a.append(stream, Epoch(1), Lsn(1), one(b"one")).await,
         Ok(Lsn(1)),
     );
-    expect(SEQUENCE, b.create(stream).await, Ok(()));
+    expect(CREATE_AGAIN, b.create(genesis).await, Ok(stream));
     expect(
         SEQUENCE,
-        a.append(stream, Epoch(1), Lsn(2), Bytes::from_static(b"two"))
-            .await,
+        a.append(stream, Epoch(1), Lsn(2), one(b"two")).await,
         Ok(Lsn(2)),
     );
     expect(
@@ -224,25 +258,19 @@ async fn sequence<Timer: Future<Output = ()>>(
     expect(HEAD, b.head(stream).await, Ok(Lsn(2)));
 }
 
-async fn fencing(clients: &Clients) {
-    let stream = FENCING_STREAM;
-    let [a, _, _] = &clients.0;
-    a.create(stream).await.unwrap();
+async fn fencing(clients: &Clients<'_>) {
+    let stream = clients.create(FENCING_STREAM).await;
+    let [a, _, _] = &clients.journals;
     a.seal(stream, Epoch(1)).await.unwrap();
-    a.append(stream, Epoch(1), Lsn(1), Bytes::from_static(b"a"))
-        .await
-        .unwrap();
+    a.append(stream, Epoch(1), Lsn(1), one(b"a")).await.unwrap();
 
-    let replies = History::new(stream)
+    let replies = History::new((clients.genesis)(FENCING_STREAM))
         .round(
             clients,
             [
                 (1, Op::Seal(Epoch(2))),
                 (2, Op::Seal(Epoch(2))),
-                (
-                    0,
-                    Op::Append(Epoch(1), Lsn(2), Bytes::from_static(b"before")),
-                ),
+                (0, Op::Append(Epoch(1), Lsn(2), one(b"before"))),
             ],
             &mut Schedule(1),
         )
@@ -262,8 +290,8 @@ async fn fencing(clients: &Clients) {
         replies[winner - 1].clone(),
         Ok(Value::Position(head)),
     );
-    let loser = &clients.0[3 - winner];
-    let owner = &clients.0[winner];
+    let loser = &clients.journals[3 - winner];
+    let owner = &clients.journals[winner];
     expect(SAME_SEAL, owner.seal(stream, Epoch(2)).await, Ok(head));
     expect(
         EQUAL_EPOCH,
@@ -278,25 +306,21 @@ async fn fencing(clients: &Clients) {
     let next = Lsn(head.0 + 1);
     expect(
         STALE_EPOCH,
-        a.append(stream, Epoch(1), next, Bytes::from_static(b"stale"))
-            .await,
+        a.append(stream, Epoch(1), next, one(b"stale")).await,
         Err(Fenced { current: Epoch(2) }),
     );
     expect(
         APPEND_IDENTITY,
-        loser
-            .append(stream, Epoch(2), next, Bytes::from_static(b"wrong"))
-            .await,
+        loser.append(stream, Epoch(2), next, one(b"wrong")).await,
         Err(Fenced { current: Epoch(2) }),
     );
     expect(HEAD, owner.head(stream).await, Ok(head));
 }
 
-async fn retries(clients: &Clients) {
-    let a = &clients.0[0];
-    let stream = RETRY_STREAM;
-    let payload = Bytes::from_static(b"original");
-    a.create(stream).await.unwrap();
+async fn retries(clients: &Clients<'_>) {
+    let a = &clients.journals[0];
+    let stream = clients.create(RETRY_STREAM).await;
+    let payload = one(b"original");
     a.seal(stream, Epoch(1)).await.unwrap();
     a.append(stream, Epoch(1), Lsn(1), payload.clone())
         .await
@@ -312,13 +336,12 @@ async fn retries(clients: &Clients) {
     let conflict = Err(Conflict { head: Lsn(2) });
     expect(
         CONFLICT,
-        a.append(stream, Epoch(1), Lsn(1), Bytes::from_static(b"other"))
-            .await,
+        a.append(stream, Epoch(1), Lsn(1), one(b"other")).await,
         conflict.clone(),
     );
     expect(
         GAP,
-        a.append(stream, Epoch(1), Lsn(4), Bytes::new()).await,
+        a.append(stream, Epoch(1), Lsn(4), one(b"")).await,
         conflict,
     );
     expect(
@@ -328,17 +351,18 @@ async fn retries(clients: &Clients) {
     );
 }
 
-async fn trimming(clients: &Clients) {
-    let [a, b, _] = &clients.0;
-    let stream = TRIM_STREAM;
-    let mut history = History::new(stream);
+async fn trimming(clients: &Clients<'_>) {
+    let [a, b, _] = &clients.journals;
+    let genesis = (clients.genesis)(TRIM_STREAM);
+    let stream = genesis.stream_id();
+    let mut history = History::new(genesis.clone());
     let mut schedule = Schedule(2);
     for operation in [
-        Op::Create,
+        Op::Create(genesis),
         Op::Seal(Epoch(1)),
-        Op::Append(Epoch(1), Lsn(1), Bytes::from_static(b"a")),
-        Op::Append(Epoch(1), Lsn(2), Bytes::from_static(b"b")),
-        Op::Append(Epoch(1), Lsn(3), Bytes::from_static(b"c")),
+        Op::Append(Epoch(1), Lsn(1), one(b"a")),
+        Op::Append(Epoch(1), Lsn(2), one(b"b")),
+        Op::Append(Epoch(1), Lsn(3), one(b"c")),
     ] {
         history
             .round(clients, [(0, operation)], &mut schedule)
@@ -381,7 +405,7 @@ async fn trimming(clients: &Clients) {
     history
         .round(
             clients,
-            [(0, Op::Append(Epoch(1), Lsn(2), Bytes::from_static(b"b")))],
+            [(0, Op::Append(Epoch(1), Lsn(2), one(b"b")))],
             &mut schedule,
         )
         .await;
@@ -389,17 +413,14 @@ async fn trimming(clients: &Clients) {
 }
 
 async fn long_polls<Timer: Future<Output = ()>>(
-    clients: &Clients,
+    clients: &Clients<'_>,
     now: &impl Fn() -> Duration,
     sleep: &impl Fn(Duration) -> Timer,
 ) {
-    let [a, b, c] = &clients.0;
-    let stream = POLL_STREAM;
-    a.create(stream).await.unwrap();
+    let [a, b, c] = &clients.journals;
+    let stream = clients.create(POLL_STREAM).await;
     a.seal(stream, Epoch(1)).await.unwrap();
-    a.append(stream, Epoch(1), Lsn(1), Bytes::from_static(b"a"))
-        .await
-        .unwrap();
+    a.append(stream, Epoch(1), Lsn(1), one(b"a")).await.unwrap();
 
     let mut waiting =
         [b, c].map(|journal| Box::pin(on_wake(journal.read(stream, Lsn(2), 2, LONG_WAIT))));
@@ -411,7 +432,7 @@ async fn long_polls<Timer: Future<Output = ()>>(
     })
     .await;
 
-    a.append(stream, Epoch(1), Lsn(2), Bytes::from_static(b"wake"))
+    a.append(stream, Epoch(1), Lsn(2), one(b"wake"))
         .await
         .unwrap();
     within(POLL_WAKE, WAKE_DEADLINE, sleep, async {
@@ -481,22 +502,22 @@ impl Wake for Readiness {
     }
 }
 
-async fn limits_and_lifecycle(clients: &Clients) {
-    let [a, b, _] = &clients.0;
-    let stream = LIMITS_STREAM;
-    let payload = Bytes::from_static(b"12345678");
+async fn limits_and_lifecycle(clients: &Clients<'_>) {
+    let [a, b, _] = &clients.journals;
+    let genesis = (clients.genesis)(LIMITS_STREAM);
+    let stream = genesis.stream_id();
+    let payload = vec![Bytes::from_static(b"12345678")];
     expect(MISSING, a.head(stream).await, Err(NotFound));
     expect(
         MISSING,
         b.read(stream, Lsn(1), 1, Duration::ZERO).await,
         Err(NotFound),
     );
-    a.create(stream).await.unwrap();
+    clients.create(LIMITS_STREAM).await;
     a.seal(stream, Epoch(1)).await.unwrap();
     expect(
         TOO_LARGE,
-        a.append(stream, Epoch(1), Lsn(1), Bytes::from_static(b"123456789"))
-            .await,
+        a.append(stream, Epoch(1), Lsn(1), one(b"123456789")).await,
         Err(TooLarge {
             max: LIMITS.max_record_bytes,
         }),
@@ -520,12 +541,11 @@ async fn limits_and_lifecycle(clients: &Clients) {
     );
     expect(
         FULL,
-        a.append(stream, Epoch(1), Lsn(4), Bytes::from_static(b"x"))
-            .await,
+        a.append(stream, Epoch(1), Lsn(4), one(b"x")).await,
         Err(Full { floor: Lsn(2) }),
     );
     expect(TOMBSTONE, b.delete(stream).await, Ok(()));
-    expect(TOMBSTONE, a.create(stream).await, Err(Deleted));
+    expect(TOMBSTONE, a.create(genesis).await, Err(Deleted));
     expect(TOMBSTONE, a.head(stream).await, Err(Deleted));
     expect(
         TOMBSTONE,
@@ -535,7 +555,7 @@ async fn limits_and_lifecycle(clients: &Clients) {
     expect(TOMBSTONE, a.seal(stream, Epoch(2)).await, Err(Deleted));
     expect(
         TOMBSTONE,
-        a.append(stream, Epoch(1), Lsn(4), Bytes::new()).await,
+        a.append(stream, Epoch(1), Lsn(4), one(b"")).await,
         Err(Deleted),
     );
     expect(
@@ -545,15 +565,104 @@ async fn limits_and_lifecycle(clients: &Clients) {
     );
 }
 
-async fn seeded(clients: &Clients, seed: u64) -> History {
-    let mut history = History::new(StreamId(FIRST_SEED_STREAM + u128::from(seed)));
+async fn batches(clients: &Clients<'_>) {
+    let a = &clients.journals[0];
+    let stream = clients.create(BATCH_STREAM).await;
+    let other = clients.create(BATCH_STREAM + 1).await;
+    a.seal(stream, Epoch(1)).await.unwrap();
+    let records = |texts: &[&'static str]| -> Vec<Bytes> {
+        texts
+            .iter()
+            .map(|text| Bytes::from_static(text.as_bytes()))
+            .collect()
+    };
+    expect(
+        BATCH,
+        a.append(stream, Epoch(1), Lsn(1), records(&["a", "b", "c"]))
+            .await,
+        Ok(Lsn(3)),
+    );
+    expect(
+        BATCH,
+        a.read(stream, Lsn(1), 4, Duration::ZERO).await,
+        page(1, 3, &[(1, b"a"), (2, b"b"), (3, b"c")]),
+    );
+    expect(
+        BATCH_RETRY,
+        a.append(stream, Epoch(1), Lsn(1), records(&["a", "b", "c"]))
+            .await,
+        Ok(Lsn(3)),
+    );
+    // A retry after a committed prefix appends the rest.
+    expect(
+        BATCH_RETRY,
+        a.append(stream, Epoch(1), Lsn(2), records(&["b", "c", "d"]))
+            .await,
+        Ok(Lsn(4)),
+    );
+    expect(
+        OVERLAP,
+        a.append(stream, Epoch(1), Lsn(3), records(&["x", "d", "e"]))
+            .await,
+        Err(Conflict { head: Lsn(4) }),
+    );
+    expect(
+        OVERLAP,
+        a.append(stream, Epoch(1), Lsn(4), records(&["x", "e"]))
+            .await,
+        Err(Conflict { head: Lsn(4) }),
+    );
+    expect(
+        EMPTY,
+        a.append(stream, Epoch(1), Lsn(5), Vec::new()).await,
+        Err(Conflict { head: Lsn(4) }),
+    );
+    expect(
+        GAP,
+        a.append(stream, Epoch(1), Lsn(6), records(&["f"])).await,
+        Err(Conflict { head: Lsn(4) }),
+    );
+    expect(
+        BATCH_LIMIT,
+        a.append(stream, Epoch(1), Lsn(5), records(&["e", "123456789"]))
+            .await,
+        Err(TooLarge {
+            max: LIMITS.max_record_bytes,
+        }),
+    );
+    expect(BATCH_LIMIT, a.head(stream).await, Ok(Lsn(4)));
+    expect(
+        BATCH,
+        a.append(stream, Epoch(1), Lsn(4), records(&["d", "e"]))
+            .await,
+        Ok(Lsn(5)),
+    );
+    expect(
+        BATCH,
+        a.read(stream, Lsn(1), 8, Duration::ZERO).await,
+        page(
+            1,
+            5,
+            &[(1, b"a"), (2, b"b"), (3, b"c"), (4, b"d"), (5, b"e")],
+        ),
+    );
+    expect(
+        DISTINCT,
+        a.read(other, Lsn(1), 1, Duration::ZERO).await,
+        page(1, 0, &[]),
+    );
+}
+
+async fn seeded(clients: &Clients<'_>, seed: u64) -> History {
+    let genesis = (clients.genesis)(FIRST_SEED_STREAM + u128::from(seed));
+    let mut history = History::new(genesis.clone());
     let mut schedule = Schedule(seed);
     let mut owner = 0;
     let mut head = Lsn(1);
     for operation in [
-        Op::Create,
+        Op::Create(genesis),
         Op::Seal(Epoch(1)),
-        Op::Append(Epoch(1), head, Bytes::from_static(b"start")),
+        Op::Append(Epoch(1), head, one(b"start")),
     ] {
         history
             .round(clients, [(owner, operation)], &mut schedule)
@@ -571,10 +680,7 @@ async fn seeded(clients: &Clients, seed: u64) -> History {
                 [
                     (first, Op::Seal(epoch)),
                     (second, Op::Seal(epoch)),
-                    (
-                        owner,
-                        Op::Append(Epoch(phase), next, Bytes::from_static(b"old")),
-                    ),
+                    (owner, Op::Append(Epoch(phase), next, one(b"old"))),
                     (first, Op::Head),
                     (second, Op::Read(head, 2)),
                 ],
@@ -591,11 +697,15 @@ async fn seeded(clients: &Clients, seed: u64) -> History {
             head = next;
         }
         let next = Lsn(head.0 + 1);
-        let payload = Bytes::from(vec![seed as u8, phase as u8]);
+        // A one- or two-record batch, retried identically or with other bytes.
+        let mut payload = vec![Bytes::from(vec![seed as u8, phase as u8])];
+        if schedule.next() % 2 == 0 {
+            payload.push(Bytes::from(vec![phase as u8]));
+        }
         let retry = if schedule.next() % 2 == 0 {
             payload.clone()
         } else {
-            Bytes::from_static(b"other")
+            one(b"other")
         };
         let from = Lsn(1 + schedule.next() % head.0);
         let max = (schedule.next() % 3) as usize + 1;
@@ -614,8 +724,11 @@ async fn seeded(clients: &Clients, seed: u64) -> History {
                 &mut schedule,
             )
             .await;
-        if appended[..2].contains(&Ok(Value::Position(next))) {
-            head = next;
+        // The batch or its retry, which may be shorter, may have committed.
+        for result in &appended[..2] {
+            if let Ok(Value::Position(last)) = result {
+                head = head.max(*last);
+            }
         }
     }
     history

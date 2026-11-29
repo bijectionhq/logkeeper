@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::{JournalError, StreamId};
+use crate::stream::consensus::legacy::{JournalError, StreamId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -781,7 +781,7 @@ impl Operator {
                     let mut loaded = super::offload::transfer::read_store(
                         &store,
                         StreamId(source.as_u128()),
-                        journal_contract::Lsn(floor),
+                        crate::stream::consensus::legacy::Lsn(floor),
                     )
                     .await?;
                     loaded.immutable = super::offload::transfer::immutable(

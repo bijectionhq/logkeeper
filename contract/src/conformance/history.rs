@@ -2,8 +2,8 @@
 
 use super::{Clients, LIMITS, Schedule};
 use crate::{
-    BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, Page, Result, StreamId,
-    reference::Limits,
+    BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, MAX_APPEND_RECORDS, Page,
+    Result, StreamId, reference::Limits,
 };
 use bytes::Bytes;
 use std::{
@@ -15,9 +15,10 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum Op {
-    Create,
+    Create(Genesis),
     Seal(Epoch),
-    Append(Epoch, Lsn, Bytes),
+    /// A batch: an unavailable one may have committed any prefix.
+    Append(Epoch, Lsn, Vec<Bytes>),
     Read(Lsn, usize),
     Head,
     Trim(Epoch, Lsn),
@@ -27,12 +28,13 @@ pub enum Op {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Unit,
+    Stream(StreamId),
     Position(Lsn),
     Page(Page),
 }
 
-#[derive(Debug)]
 /// One journal operation with invocation and response in a common event order.
+#[derive(Clone, Debug)]
 pub struct Call {
     pub identity: Identity,
     pub op: Op,
@@ -48,10 +50,13 @@ impl Op {
         stream: StreamId,
     ) -> BoxFuture<'a, Result<Value>> {
         match *self {
-            Op::Create => unit(journal.create(stream)),
+            Op::Create(ref genesis) => {
+                let call = journal.create(genesis.clone());
+                Box::pin(async move { call.await.map(Value::Stream) })
+            }
             Op::Seal(epoch) => position(journal.seal(stream, epoch)),
-            Op::Append(epoch, at, ref payload) => {
-                position(journal.append(stream, epoch, at, payload.clone()))
+            Op::Append(epoch, at, ref records) => {
+                position(journal.append(stream, epoch, at, records.clone()))
             }
             Op::Read(from, max) => {
                 let call = journal.read(stream, from, max, Duration::ZERO);
@@ -79,9 +84,9 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn new(stream: StreamId) -> Self {
+    pub(super) fn new(genesis: Genesis) -> Self {
         Self {
-            stream,
+            stream: genesis.stream_id(),
             calls: Vec::new(),
             clock: 0,
         }
@@ -89,7 +94,7 @@ impl History {
 
     pub(super) async fn round(
         &mut self,
-        clients: &Clients,
+        clients: &Clients<'_>,
         operations: impl IntoIterator<Item = (usize, Op)>,
         schedule: &mut Schedule,
     ) -> Vec<Result<Value>> {
@@ -99,7 +104,7 @@ impl History {
             let identity = Clients::identity(client);
             let invocation = self.clock;
             self.clock += 1;
-            let future = op.call(&*clients.0[client], stream);
+            let future = op.call(&*clients.journals[client], stream);
             future_calls.push((identity, op, invocation, future, None));
         }
 
@@ -155,14 +160,21 @@ impl History {
 // operation whose real-time predecessors are placed, step the independent
 // sequential model, and backtrack when its response disagrees. Memoize dead
 // ends by the placed set and model state, not by the order used to reach them.
-/// Checks a single stream's history of at most 63 calls.
+/// Checks a single stream's history. A batch that succeeded or is unavailable
+/// counts as one call per record, at most 63 in all.
+///
 /// An unavailable mutation may have no effect or may complete after its reply.
+/// The records of a batch take effect in order, each at its own point within
+/// the call, so an unavailable batch commits a prefix of its records.
 pub fn linearizable(calls: &[Call], limits: Limits) -> bool {
+    let (calls, previous) = per_record(calls);
     assert!(calls.len() < 64);
     let predecessors: Vec<u64> = calls
         .iter()
-        .map(|call| {
-            calls.iter().enumerate().fold(0, |mask, (index, other)| {
+        .zip(&previous)
+        .map(|(call, previous)| {
+            let mask = previous.map_or(0, |index| 1 << index);
+            calls.iter().enumerate().fold(mask, |mask, (index, other)| {
                 if other.result != Err(JournalError::Unavailable)
                     && other.response < call.invocation
                 {
@@ -174,13 +186,49 @@ pub fn linearizable(calls: &[Call], limits: Limits) -> bool {
         })
         .collect();
     let mut search = Search {
-        calls,
-        predecessors,
         all: (1 << calls.len()) - 1,
+        calls: &calls,
+        predecessors,
         rejected: HashSet::new(),
         limits,
     };
     search.visit(0, Model::Absent)
+}
+
+/// Splits each succeeded or unavailable batch into one call per record, and
+/// names the record call each one follows. A refused batch commits nothing,
+/// so it stays one call.
+fn per_record(calls: &[Call]) -> (Vec<Call>, Vec<Option<usize>>) {
+    let mut split = Vec::new();
+    let mut previous = Vec::new();
+    for call in calls {
+        let Op::Append(epoch, at, records) = &call.op else {
+            split.push(call.clone());
+            previous.push(None);
+            continue;
+        };
+        let last = Lsn(at.0.saturating_add(records.len() as u64).saturating_sub(1));
+        let splits = records.len() > 1
+            && (call.result == Err(JournalError::Unavailable)
+                || call.result == Ok(Value::Position(last)));
+        if !splits {
+            split.push(call.clone());
+            previous.push(None);
+            continue;
+        }
+        for (offset, record) in records.iter().enumerate() {
+            let position = Lsn(at.0 + offset as u64);
+            previous.push((offset > 0).then(|| split.len() - 1));
+            split.push(Call {
+                identity: call.identity.clone(),
+                op: Op::Append(*epoch, position, vec![record.clone()]),
+                invocation: call.invocation,
+                response: call.response,
+                result: call.result.clone().map(|_| Value::Position(position)),
+            });
+        }
+    }
+    (split, previous)
 }
 
 struct Search<'a> {
@@ -205,18 +253,24 @@ impl Search<'_> {
             if placed & bit != 0 || self.predecessors[index] & !placed != 0 {
                 continue;
             }
-            let mut next = key.1.clone();
             if call.result == Err(JournalError::Unavailable) {
-                if self.visit(placed | bit, next.clone()) {
+                if self.visit(placed | bit, key.1.clone()) {
                     return true;
                 }
+                let mut next = key.1.clone();
                 if matches!(call.op, Op::Read(..) | Op::Head)
                     || next.step(&call.identity, &call.op, self.limits).is_err()
                     || next == key.1
                 {
                     continue;
                 }
-            } else if !next.matches(call, self.limits) {
+                if self.visit(placed | bit, next) {
+                    return true;
+                }
+                continue;
+            }
+            let mut next = key.1.clone();
+            if !next.matches(call, self.limits) {
                 continue;
             }
             if self.visit(placed | bit, next) {
@@ -287,7 +341,7 @@ impl Model {
                 Err(Deleted)
             };
         }
-        if matches!(op, Op::Create) {
+        if let Op::Create(genesis) = op {
             if matches!(self, Self::Absent) {
                 *self = Self::Created {
                     deleted: false,
@@ -297,7 +351,7 @@ impl Model {
                     committed: BTreeMap::new(),
                 };
             }
-            return Ok(Value::Unit);
+            return Ok(Value::Stream(genesis.stream_id()));
         }
         let Self::Created {
             deleted,
@@ -314,7 +368,7 @@ impl Model {
         };
         let conflict = Conflict { head: *head };
         match op {
-            Op::Create => unreachable!(),
+            Op::Create(_) => unreachable!(),
             Op::Delete => {
                 *deleted = true;
                 Ok(Value::Unit)
@@ -328,35 +382,60 @@ impl Model {
                 *sealed = Some((*epoch, caller.clone()));
                 Ok(Value::Position(*head))
             }
-            Op::Append(epoch, at, payload) => {
+            Op::Append(epoch, at, records) => {
                 if !sealed
                     .as_ref()
                     .is_some_and(|(current, owner)| current == epoch && owner == caller)
                 {
                     return Err(fence);
                 }
+                if records.is_empty() {
+                    return Err(conflict);
+                }
                 if at < floor {
                     return Err(Trimmed { floor: *floor });
                 }
-                if at.0 == head.0 + 1 {
-                    if payload.len() > limits.max_record_bytes {
-                        return Err(TooLarge {
-                            max: limits.max_record_bytes,
-                        });
-                    }
-                    let bytes = committed
-                        .range(*floor..)
-                        .map(|(_, (_, record))| record.len() as u64)
-                        .sum::<u64>();
-                    if bytes + payload.len() as u64 > limits.stream_quota_bytes {
-                        return Err(Full { floor: *floor });
-                    }
-                    committed.insert(*at, (*epoch, payload.clone()));
-                    *head = *at;
-                } else if committed.get(at) != Some(&(*epoch, payload.clone())) {
+                if at.0 > head.0 + 1 {
                     return Err(conflict);
                 }
-                Ok(Value::Position(*at))
+                let max = limits.max_record_bytes;
+                if records.iter().any(|record| record.len() > max) {
+                    return Err(TooLarge { max });
+                }
+                if records.len() > MAX_APPEND_RECORDS {
+                    return Err(TooLarge {
+                        max: MAX_APPEND_RECORDS,
+                    });
+                }
+                if records.iter().map(Bytes::len).sum::<usize>() > limits.max_append_bytes {
+                    return Err(TooLarge {
+                        max: limits.max_append_bytes,
+                    });
+                }
+                let retained = (head.0 + 1 - at.0).min(records.len() as u64) as usize;
+                for (offset, record) in records[..retained].iter().enumerate() {
+                    if committed.get(&Lsn(at.0 + offset as u64)) != Some(&(*epoch, record.clone()))
+                    {
+                        return Err(conflict);
+                    }
+                }
+                let bytes = committed
+                    .range(*floor..)
+                    .map(|(_, (_, record))| record.len() as u64)
+                    .sum::<u64>();
+                let added = records[retained..]
+                    .iter()
+                    .map(|record| record.len() as u64)
+                    .sum::<u64>();
+                if bytes + added > limits.stream_quota_bytes {
+                    return Err(Full { floor: *floor });
+                }
+                for (offset, record) in records.iter().enumerate().skip(retained) {
+                    let lsn = Lsn(at.0 + offset as u64);
+                    committed.insert(lsn, (*epoch, record.clone()));
+                    *head = lsn;
+                }
+                Ok(Value::Position(Lsn(at.0 + records.len() as u64 - 1)))
             }
             Op::Read(..) => unreachable!("reads use a keeper snapshot"),
             Op::Head => Ok(Value::Position(*head)),
@@ -388,11 +467,15 @@ mod tests {
         let identity = Identity::from_static("urn:logkeeper:client:1");
         let chosen = Bytes::from_static(b"chosen");
         let at = Lsn(1);
+        let genesis = Genesis::new(Bytes::from_static(b"genesis"));
         let mut calls: Vec<_> = [
-            (Op::Create, Ok(Value::Unit)),
+            (
+                Op::Create(genesis.clone()),
+                Ok(Value::Stream(genesis.stream_id())),
+            ),
             (Op::Seal(Epoch(1)), Ok(Value::Position(Lsn(0)))),
             (
-                Op::Append(Epoch(1), at, chosen.clone()),
+                Op::Append(Epoch(1), at, vec![chosen.clone()]),
                 Err(JournalError::Unavailable),
             ),
             (Op::Head, Ok(Value::Position(Lsn(0)))),
@@ -403,7 +486,6 @@ mod tests {
                     floor: at,
                     head: at,
                     records: vec![(at, chosen)],
-                    recoveries: Vec::new(),
                 })),
             ),
         ]
@@ -432,8 +514,15 @@ mod tests {
     fn witnesses_append_on_either_side_of_a_seal() {
         let old = Identity::from_static("urn:logkeeper:client:1");
         let new = Identity::from_static("urn:logkeeper:client:2");
+        let genesis = Genesis::new(Bytes::from_static(b"genesis"));
         let mut calls: Vec<_> = [
-            (old.clone(), Op::Create, 0, 1, Ok(Value::Unit)),
+            (
+                old.clone(),
+                Op::Create(genesis.clone()),
+                0,
+                1,
+                Ok(Value::Stream(genesis.stream_id())),
+            ),
             (
                 old.clone(),
                 Op::Seal(Epoch(1)),
@@ -450,7 +539,7 @@ mod tests {
             ),
             (
                 old,
-                Op::Append(Epoch(1), Lsn(1), Bytes::from_static(b"a")),
+                Op::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
                 5,
                 6,
                 Ok(Value::Position(Lsn(1))),
@@ -482,5 +571,62 @@ mod tests {
         calls[3].result = Err(JournalError::Fenced { current: Epoch(2) });
         calls[4].result = Ok(Value::Position(Lsn(0)));
         assert!(linearizable(&calls, LIMITS));
+    }
+
+    #[test]
+    fn an_unavailable_batch_may_commit_any_prefix_and_nothing_else() {
+        let identity = Identity::from_static("urn:logkeeper:client:1");
+        let genesis = Genesis::new(Bytes::from_static(b"genesis"));
+        let records: Vec<_> = [b"a", b"b", b"c"]
+            .map(|record| Bytes::from_static(record))
+            .into();
+        let calls = |observed: Lsn| -> Vec<Call> {
+            [
+                (
+                    Op::Create(genesis.clone()),
+                    Ok(Value::Stream(genesis.stream_id())),
+                ),
+                (Op::Seal(Epoch(1)), Ok(Value::Position(Lsn(0)))),
+                (
+                    Op::Append(Epoch(1), Lsn(1), records.clone()),
+                    Err(JournalError::Unavailable),
+                ),
+                (Op::Head, Ok(Value::Position(observed))),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (op, result))| Call {
+                identity: identity.clone(),
+                op,
+                invocation: 2 * index,
+                response: 2 * index + 1,
+                result,
+            })
+            .collect()
+        };
+        for head in 0..=3 {
+            assert!(linearizable(&calls(Lsn(head)), LIMITS), "prefix of {head}");
+        }
+        assert!(!linearizable(&calls(Lsn(4)), LIMITS));
+        // A retry of the identical batch completes it from any prefix.
+        let mut retried = calls(Lsn(1));
+        retried.push(Call {
+            identity: identity.clone(),
+            op: Op::Append(Epoch(1), Lsn(1), records.clone()),
+            invocation: 8,
+            response: 9,
+            result: Ok(Value::Position(Lsn(3))),
+        });
+        assert!(linearizable(&retried, LIMITS));
+        // Once record 2 is observed, another record there cannot commit.
+        let mut overlapping = calls(Lsn(2));
+        overlapping.push(Call {
+            identity,
+            op: Op::Append(Epoch(1), Lsn(2), vec![Bytes::from_static(b"x")]),
+            invocation: 8,
+            response: 9,
+            result: Ok(Value::Position(Lsn(2))),
+        });
+        assert!(!linearizable(&overlapping, LIMITS), "an overlap must match");
     }
 }

@@ -21,7 +21,7 @@
 use std::io;
 
 use bytes::{Bytes, BytesMut};
-use journal_contract::{Epoch, Lsn, StreamId};
+use crate::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -236,15 +236,15 @@ mod tests {
                     ),
                     1 => (
                         RecordKind::Recovery,
-                        journal_contract::RecoveryEntry {
-                            fence: journal_contract::RecoveryFence {
+                        crate::stream::consensus::legacy::RecoveryEntry {
+                            fence: crate::stream::consensus::legacy::RecoveryFence {
                                 epoch: Epoch(4),
                                 head: Lsn(lsn - 1),
                             },
                             configuration_epoch: 2,
                             loss_point: Lsn(lsn - 1),
                             exact: true,
-                            source: journal_contract::RecoverySource::Survivor,
+                            source: crate::stream::consensus::legacy::RecoverySource::Survivor,
                             time_unix_ms: lsn,
                             marker: Some(Bytes::from(format!("marker {lsn}"))),
                         }

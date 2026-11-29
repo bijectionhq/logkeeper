@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "contract"]
+members = [".", "contract", "history"]
 
 [package]
 name = "logkeeper"
@@ -14,11 +14,12 @@ description = "Epoch-fenced durable journals and a Rust quorum client"
 [features]
 simulation = []
 ordered-daemon = ["dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "uuid/serde"]
-stream = ["dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:tracing", "dep:x509-parser", "uuid/serde", "journal-contract/serde", "dep:bincode", "dep:openraft", "tokio/fs", "dep:object_store"]
+stream = ["dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:tracing", "dep:x509-parser", "uuid/serde", "journal-contract/serde", "journal-history/serde", "dep:bincode", "dep:openraft", "tokio/fs", "dep:object_store"]
 consensus-testing = ["stream", "dep:rcgen", "dep:tempfile"]
 
 [dependencies]
 journal-contract = { path = "contract" }
+journal-history = { path = "history" }
 bytes = "1"
 bincode = { version = "1.3", optional = true }
 crc32fast = "1.5"

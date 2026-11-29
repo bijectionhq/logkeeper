@@ -123,7 +123,7 @@ async fn configured(journal: &Client, stream: StreamId, voters: Voters) -> Confi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_survivor_recovers_only_after_retiring_the_partitioned_voters() {
-    use journal_contract::{Journal, RecoveryFence};
+    use crate::stream::consensus::legacy::{RecoveryFence};
 
     let mut cluster = Cluster::start().await;
     // Before leases are finalized, only retirement deposes the partitioned
@@ -278,7 +278,7 @@ async fn a_survivor_recovers_only_after_retiring_the_partitioned_voters() {
     // A writer appends the recovery marker and acknowledges the exact fence
     // together. An obsolete acknowledgement must leave that fence in place.
     let other = contract_journal(&cluster, &cluster.other, report.voters);
-    let generic: &dyn journal_contract::Journal = &other;
+    let generic = &other;
     let active = RecoveryFence {
         epoch: Epoch(2),
         head: Lsn(5),

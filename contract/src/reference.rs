@@ -1,5 +1,5 @@
 use crate::{
-    BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, Page, Result, StreamId,
+    BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, Page, Result, StreamId,
     file::Storage,
     state::{Mutation, State},
 };
@@ -22,6 +22,8 @@ pub struct Limits {
     pub max_record_bytes: usize,
     /// Maximum total payload bytes retained by a stream.
     pub stream_quota_bytes: u64,
+    /// Maximum total payload bytes of one `append`.
+    pub max_append_bytes: usize,
 }
 
 impl Default for Limits {
@@ -29,6 +31,7 @@ impl Default for Limits {
         Self {
             max_record_bytes: 32 * 1024 * 1024,
             stream_quota_bytes: 8 * 1024 * 1024 * 1024,
+            max_append_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -92,10 +95,10 @@ impl Engine {
         }
     }
 
-    fn mutate(&self, stream: StreamId, mutation: Mutation) -> Result<Lsn> {
+    fn mutate(&self, stream: StreamId, mut mutation: Mutation) -> Result<Lsn> {
         let mut inner = self.0.lock().unwrap();
         inner.available()?;
-        let decision = inner.state.decide(stream, &mutation)?;
+        let decision = inner.state.decide(stream, &mut mutation)?;
         if !decision.changed {
             return Ok(decision.position);
         }
@@ -193,8 +196,11 @@ struct Handle {
 }
 
 impl Journal for Handle {
-    fn create(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { self.engine.mutate(stream, Mutation::Create).map(drop) })
+    fn create(&self, genesis: Genesis) -> BoxFuture<'_, Result<StreamId>> {
+        Box::pin(async move {
+            let stream = genesis.stream_id();
+            self.engine.mutate(stream, Mutation::Create).map(|_| stream)
+        })
     }
 
     fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>> {
@@ -214,7 +220,7 @@ impl Journal for Handle {
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        payload: Bytes,
+        records: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             self.engine.mutate(
@@ -223,7 +229,7 @@ impl Journal for Handle {
                     epoch,
                     identity: self.identity.clone(),
                     at,
-                    payload,
+                    records,
                 },
             )
         })

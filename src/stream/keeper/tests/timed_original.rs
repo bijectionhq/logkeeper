@@ -31,7 +31,7 @@ struct Clock(Ed25519KeyPair);
 
 impl TimedOriginalClock for Clock {
     fn authorize(&self, original: &TimedOriginal) -> bool {
-        original.stream == A && original.original_receiver_certificate_sha256 == CERTIFICATE
+        original.stream == *A && original.original_receiver_certificate_sha256 == CERTIFICATE
     }
 
     fn sync_upper_micros(&self, _: &TimedOriginal) -> Option<i64> {
@@ -58,9 +58,14 @@ impl Transport for LoseProofReplies {
     }
 }
 
+/// The timed stream: a genesis on the members, so the writer can create it.
+static GENESIS: std::sync::LazyLock<journal_contract::Genesis> =
+    std::sync::LazyLock::new(|| crate::stream::wire::test_genesis(10, MEMBERS));
+static A: std::sync::LazyLock<StreamId> = std::sync::LazyLock::new(|| GENESIS.stream_id());
+
 fn original(epoch: Epoch, at: Lsn, payload: &[u8], cutoff: i64) -> TimedOriginal {
     TimedOriginal {
-        stream: A,
+        stream: *A,
         epoch,
         at,
         payload_sha256: Sha256::digest(payload).into(),
@@ -74,7 +79,7 @@ async fn wait_for_original_keepers(live: &Local, epoch: Epoch) {
         loop {
             let mut ready = true;
             for keeper in &MEMBERS[..2] {
-                ready &= matches!(live.call(*keeper, check(A)).await, Ok(Reply::Checked(view)) if view.synced == Some(epoch));
+                ready &= matches!(live.call(*keeper, check(*A)).await, Ok(Reply::Checked(view)) if view.synced == Some(epoch));
             }
             if ready {
                 return;
@@ -89,8 +94,8 @@ async fn wait_for_original_keepers(live: &Local, epoch: Epoch) {
 #[test]
 fn packed_plain_recovery_stops_before_the_timed_original() {
     let mut test = Harness::new(Limits::default());
-    test.writer(A);
-    test.send(append(A, 1, 1, &[b"first", b"second"], 2));
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"first", b"second"], 2));
     let payload = Bytes::from_static(b"timed");
     let evidence = Arc::new(TimedEvidence {
         origin: TimedOrigin {
@@ -106,12 +111,12 @@ fn packed_plain_recovery_stops_before_the_timed_original() {
     // Apply an admitted entry directly to exercise the checkpoint/page transition.
     test.engine
         .streams
-        .get_mut(&A)
+        .get_mut(&*A)
         .unwrap()
         .apply(
             MEMBERS[0],
             Request::AppendOriginal {
-                stream: A,
+                stream: *A,
                 evidence: evidence.clone(),
                 payload: payload.clone(),
                 head: Lsn(3),
@@ -122,15 +127,15 @@ fn packed_plain_recovery_stops_before_the_timed_original() {
     test.engine.wal.rotate(&test.engine.streams).unwrap();
 
     assert_eq!(
-        test.send(recover(A, 1, 1)),
+        test.send(recover(*A, 1, 1)),
         page(1, 3, &[(1, b"first"), (2, b"second")]),
     );
     assert_eq!(
-        test.send(recover(A, 1, 3)),
+        test.send(recover(*A, 1, 3)),
         Reply::OriginalRecord { evidence, payload },
     );
     assert_eq!(
-        test.send(read(A, 1)),
+        test.send(read(*A, 1)),
         page(1, 3, &[(1, b"first"), (2, b"second"), (3, b"timed")]),
     );
 }
@@ -178,12 +183,12 @@ async fn timed_original_proof_survives_reply_loss_and_takeover_but_an_equal_cuto
         let writer = Writer::new(transport, MEMBERS)
             .unwrap()
             .with_timed_original(keys.clone(), Some(1024));
-        writer.bind_ensemble(A, MEMBERS).unwrap();
+        writer.bind_ensemble(*A, MEMBERS).unwrap();
         writer
     };
     let old = writer(Arc::new(LoseProofReplies(live.clone())));
-    old.create(A).await.unwrap();
-    assert_eq!(old.seal(A, Epoch(1)).await, Ok(Lsn(0)));
+    old.create(GENESIS.clone()).await.unwrap();
+    assert_eq!(old.seal(*A, Epoch(1)).await, Ok(Lsn(0)));
     wait_for_original_keepers(&live, Epoch(1)).await;
 
     let payload = Bytes::from_static(b"timely original");
@@ -194,11 +199,11 @@ async fn timed_original_proof_survives_reply_loss_and_takeover_but_an_equal_cuto
     );
 
     let successor = writer(live.clone());
-    assert_eq!(successor.head(A).await, Ok(Lsn(1)));
+    assert_eq!(successor.head(*A).await, Ok(Lsn(1)));
     let proof = successor.prove_timed_original(accepted).await.unwrap();
     assert_eq!(proof.original_quorum_sync_upper_micros, SAMPLE_UPPER_MICROS);
     assert_ne!(proof.verified_evidence_sha256, [0; 32]);
-    assert_eq!(successor.seal(A, Epoch(2)).await, Ok(Lsn(1)));
+    assert_eq!(successor.seal(*A, Epoch(2)).await, Ok(Lsn(1)));
     wait_for_original_keepers(&live, Epoch(2)).await;
     assert_eq!(successor.prove_timed_original(accepted).await, Ok(proof));
 
@@ -211,9 +216,9 @@ async fn timed_original_proof_survives_reply_loss_and_takeover_but_an_equal_cuto
             .is_err()
     );
     let next = writer(live);
-    assert_eq!(next.seal(A, Epoch(3)).await, Ok(Lsn(1)));
+    assert_eq!(next.seal(*A, Epoch(3)).await, Ok(Lsn(1)));
     assert_eq!(
-        next.append(A, Epoch(3), Lsn(2), Bytes::from_static(b"settled slot"))
+        next.append(*A, Epoch(3), Lsn(2), vec![Bytes::from_static(b"settled slot")])
             .await,
         Ok(Lsn(2))
     );

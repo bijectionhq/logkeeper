@@ -3,7 +3,7 @@
 use std::{fs, path::Path, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Lsn};
+use crate::stream::consensus::legacy::{Epoch, Lsn};
 use openraft::{
     EntryPayload, Membership,
     storage::{RaftLogStorage as _, RaftSnapshotBuilder as _, RaftStateMachine as _},

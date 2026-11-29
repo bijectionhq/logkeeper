@@ -27,7 +27,8 @@ mod trace_validation;
 use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Identity, Journal, JournalError, Lsn, StreamId, reference::Limits};
+use crate::stream::consensus::legacy::{Epoch, Identity, JournalError, Lsn, StreamId};
+use journal_contract::reference::Limits;
 use parking_lot::Mutex;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -1026,6 +1027,7 @@ async fn execute_plan_traced(
     let limits = Limits {
         max_record_bytes: plan.options.max_record_bytes,
         stream_quota_bytes: plan.options.quota_bytes,
+        max_append_bytes: usize::MAX,
     };
     let history = Arc::new(History::new(limits));
     let mut rng = Rng::new(plan.seed ^ 0x243f_6a88_85a3_08d3);
@@ -2441,6 +2443,7 @@ async fn consensus_fault_harness_large_batches() {
     let limits = Limits {
         max_record_bytes: options.max_record_bytes,
         stream_quota_bytes: options.quota_bytes,
+        max_append_bytes: usize::MAX,
     };
     let history = Arc::new(History::new(limits));
     let voters = [

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use journal_contract::{Epoch, Lsn};
+use crate::stream::consensus::legacy::{Epoch, Lsn};
 use openraft::EntryPayload;
 use std::{
     fs::{self, File, OpenOptions},

@@ -38,7 +38,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{Lsn, StreamId};
+use crate::stream::consensus::legacy::{Lsn, StreamId};
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, aws::AmazonS3Builder,
     local::LocalFileSystem, path::Path,
@@ -467,7 +467,7 @@ impl Store {
         stream: StreamId,
         lineage: u64,
         records: &[Record],
-        epochs: Vec<(Lsn, journal_contract::Epoch)>,
+        epochs: Vec<(Lsn, crate::stream::consensus::legacy::Epoch)>,
     ) -> io::Result<(bool, usize)> {
         let bytes = format::encode_segment(stream, lineage, records, epochs)?;
         let size = bytes.len();
@@ -734,7 +734,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use journal_contract::Epoch;
+    use crate::stream::consensus::legacy::Epoch;
 
     fn records(first: u64, last: u64) -> Vec<Record> {
         (first..=last)

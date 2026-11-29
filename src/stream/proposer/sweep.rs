@@ -115,7 +115,7 @@ impl Replacement {
     fn create(&self, slot: Slot) -> Send {
         self.send(
             slot,
-            Request::Create {
+            Request::CreateCopy {
                 stream: self.plan.stream,
                 ensemble: self.plan.ensemble,
             },
@@ -127,13 +127,15 @@ impl Replacement {
             slot,
             Request::Seal {
                 stream: self.plan.stream,
+                epoch: self.plan.epoch,
+                proposal: self.plan.proposal,
+                chain_head: LinkIndex(0),
+                certified: None,
                 ensemble: if self.retried_seal[slot as usize] {
                     self.next
                 } else {
                     self.plan.ensemble
                 },
-                epoch: self.plan.epoch,
-                proposal: self.plan.proposal,
             },
         )
     }
@@ -157,8 +159,10 @@ impl Replacement {
                 stream: self.plan.stream,
                 epoch: self.plan.epoch,
                 at: Lsn(tail.0 + 1),
-                records: Vec::new(),
+                entries: Vec::new(),
                 head: tail,
+                chain_head: LinkIndex(0),
+                certified: None,
             },
         )
     }
@@ -183,7 +187,7 @@ impl Replacement {
 
     fn sealed(&self, slot: Slot, response: Response) -> Result<StreamView> {
         match self.reply(slot, response)? {
-            Reply::Sealed(view)
+            Reply::Sealed { view, .. }
                 if view
                     .promised
                     .as_ref()
@@ -355,10 +359,13 @@ impl Replacement {
                 epoch: self.plan.epoch,
                 floor: self.selected()?.floor,
                 from: copy.from,
+                entries: records_entries(records),
+                leaves: Vec::new(),
                 head: copy.head.min(last),
-                records,
-                runs,
+                chain_head: LinkIndex(0),
                 complete,
+                certified: None,
+                runs,
             },
         );
         // Staging acknowledges the unchanged visible tail until complete Sync.
@@ -390,10 +397,13 @@ impl Replacement {
                 epoch: self.plan.epoch,
                 floor: selected.floor,
                 from: Lsn(selected.history.tail.0 + 1),
-                records: Vec::new(),
-                runs: Vec::new(),
+                entries: Vec::new(),
+                leaves: Vec::new(),
                 head: selected.head,
+                chain_head: LinkIndex(0),
                 complete: true,
+                certified: None,
+                runs: Vec::new(),
             },
         );
         self.phase = Phase::SyncSource;
@@ -466,7 +476,7 @@ impl Replacement {
                 last,
                 visible_tail,
             } if slot == copy.target => {
-                self.expect(slot, response, Reply::Synced { tail: visible_tail })?;
+                self.expect(slot, response, Reply::synced(visible_tail))?;
                 if last == self.selected()?.history.tail {
                     self.copied(slot)
                 } else {
@@ -478,9 +488,7 @@ impl Replacement {
                 self.expect(
                     slot,
                     response,
-                    Reply::Synced {
-                        tail: self.selected()?.history.tail,
-                    },
+                    Reply::synced(self.selected()?.history.tail),
                 )?;
                 self.publish_survivors()
             }
@@ -488,9 +496,7 @@ impl Replacement {
                 self.expect(
                     slot,
                     response,
-                    Reply::Appended {
-                        tail: self.selected()?.history.tail,
-                    },
+                    Reply::appended(self.selected()?.history.tail),
                 )?;
                 if first.is_some_and(|other| other != slot) {
                     self.phase = Phase::CreateLearner;

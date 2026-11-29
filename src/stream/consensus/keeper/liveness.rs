@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::async_runtime::WatchReceiver;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
@@ -343,8 +343,8 @@ impl Engine {
     pub(super) async fn all_keepers_support_version(
         &self,
         target: u32,
-    ) -> Result<(), journal_contract::JournalError> {
-        use journal_contract::JournalError;
+    ) -> Result<(), crate::stream::consensus::legacy::JournalError> {
+        use crate::stream::consensus::legacy::JournalError;
         if target > CLUSTER_VERSION_CURRENT {
             return Err(JournalError::Unsupported);
         }

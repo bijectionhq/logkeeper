@@ -13,7 +13,7 @@
 
 use std::sync::LazyLock;
 
-use journal_contract::JournalError;
+use crate::stream::consensus::legacy::JournalError;
 use serde::{
     Deserializer,
     de::{self, DeserializeOwned, Visitor},

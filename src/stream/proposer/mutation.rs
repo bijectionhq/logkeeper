@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
+use journal_contract::{Epoch, Genesis, JournalError, Lsn, Result, StreamId};
 
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
 use crate::stream::wire::{KeeperId, Reply, Request};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::stream) enum Kind {
-    Create,
+    Create(Genesis),
     Trim { epoch: Epoch, through: Lsn },
     Delete,
 }
@@ -36,10 +36,12 @@ impl Mutation {
     fn send(&self, slot: Slot) -> Send {
         let stream = self.stream;
         let ensemble = self.ensemble;
-        let request = match self.kind {
-            Kind::Create => Request::Create { stream, ensemble },
+        let request = match &self.kind {
+            Kind::Create(genesis) => Request::Create {
+                genesis: genesis.clone(),
+            },
             Kind::Delete => Request::Delete { stream, ensemble },
-            Kind::Trim { epoch, through } => Request::Trim {
+            &Kind::Trim { epoch, through } => Request::Trim {
                 stream,
                 epoch,
                 through,
@@ -49,9 +51,9 @@ impl Mutation {
     }
 
     fn receive(&mut self, response: Response) -> Effects<Result<Lsn>> {
-        let reply = journal_reply(response).and_then(|reply| match (self.kind, reply) {
-            (Kind::Create, Reply::Created) | (Kind::Delete, Reply::Deleted) => Ok(Lsn(0)),
-            (Kind::Trim { through, .. }, Reply::Trimmed { floor }) if floor > through => Ok(floor),
+        let reply = journal_reply(response).and_then(|reply| match (&self.kind, reply) {
+            (Kind::Create(_), Reply::Created) | (Kind::Delete, Reply::Deleted) => Ok(Lsn(0)),
+            (Kind::Trim { through, .. }, Reply::Trimmed { floor }) if floor > *through => Ok(floor),
             _ => Err(JournalError::Unavailable),
         });
         match reply {

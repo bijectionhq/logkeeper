@@ -26,7 +26,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::async_runtime::WatchReceiver;
 
 use super::{Engine, Group, Outcome, Reply, Request, catalog_stream};

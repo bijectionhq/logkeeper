@@ -1,0 +1,17 @@
+[package]
+name = "journal-history"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MPL-2.0"
+publish = false
+description = "Chained authority and signed history for writer-driven journals: pure types, proofs and verification"
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+journal-contract = { path = "../contract" }
+ring = "0.17"
+serde = { version = "1", features = ["derive"], optional = true }
+sha2 = "0.10"

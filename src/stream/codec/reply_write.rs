@@ -6,13 +6,13 @@ use bytes::Bytes;
 use prost::encoding::{self, WireType};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::{MAX_FRAME_BYTES, ReplyFrame, encode, invalid, validate_reply_batch};
+use super::{MAX_FRAME_BYTES, ReplyFrame, encode, invalid, validate_reply_envelope};
 use crate::stream::wire::{Lsn, Reply};
 
 const RECORDS_PER_WRITE: usize = 32;
 
 // Tags from ReplyFrame, ReplyBody, ReplyRecords, and Record in the stream codec.
-const BATCH_TAG: u32 = 11;
+const ENVELOPE_TAG: u32 = 11;
 const RECORDS_TAG: u32 = 7;
 const FLOOR_TAG: u32 = 1;
 const RECORD_TAG: u32 = 2;
@@ -27,7 +27,7 @@ pub(in crate::stream) struct PreparedReply<'a> {
 
 enum Body<'a> {
     Single(Part<'a>),
-    Batch(Vec<Part<'a>>),
+    Envelope(Vec<Part<'a>>),
 }
 
 enum Part<'a> {
@@ -45,13 +45,13 @@ struct Records<'a> {
 impl<'a> PreparedReply<'a> {
     /// Validate the complete body, including batch envelopes, before any socket write.
     pub(in crate::stream) fn new(reply: &'a Reply) -> io::Result<Self> {
-        if let Reply::Batch(replies) = reply {
-            validate_reply_batch(replies)?;
+        if let Reply::Envelope(replies) = reply {
+            validate_reply_envelope(replies)?;
             if replies
                 .iter()
                 .any(|reply| matches!(reply, Reply::Records { .. }))
             {
-                return Self::batch(replies);
+                return Self::envelope(replies);
             }
         }
         let part = Part::new(reply, MAX_FRAME_BYTES)?;
@@ -61,18 +61,18 @@ impl<'a> PreparedReply<'a> {
         })
     }
 
-    fn batch(replies: &'a [Reply]) -> io::Result<Self> {
+    fn envelope(replies: &'a [Reply]) -> io::Result<Self> {
         let mut body_len = 0;
         let mut parts = Vec::new();
         for reply in replies {
             let remaining = MAX_FRAME_BYTES - body_len;
             let part = Part::new(reply, remaining)?;
-            body_len += capped_len(delimited_len(BATCH_TAG, part.encoded_len()), remaining)?;
+            body_len += capped_len(delimited_len(ENVELOPE_TAG, part.encoded_len()), remaining)?;
             parts.push(part);
         }
         Ok(Self {
             body_len,
-            body: Body::Batch(parts),
+            body: Body::Envelope(parts),
         })
     }
 
@@ -84,10 +84,10 @@ impl<'a> PreparedReply<'a> {
         let mut control = Vec::new();
         match &self.body {
             Body::Single(part) => part.write(channel, &mut control).await?,
-            Body::Batch(parts) => {
+            Body::Envelope(parts) => {
                 for part in parts {
                     control.clear();
-                    encode_delimited_header(BATCH_TAG, part.encoded_len(), &mut control);
+                    encode_delimited_header(ENVELOPE_TAG, part.encoded_len(), &mut control);
                     part.write(channel, &mut control).await?;
                 }
             }

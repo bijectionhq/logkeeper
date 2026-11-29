@@ -1,6 +1,6 @@
 use super::*;
 use crate::stream::consensus::{ConsensusJournal, JournalConfig};
-use journal_contract::{CheckpointInstallation, CheckpointReceipt, Journal, WriterSessionId};
+use crate::stream::consensus::legacy::{CheckpointInstallation, CheckpointReceipt, WriterSessionId};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn immutable_streams_keep_exact_seal_receipts_across_snapshots_and_restart() {

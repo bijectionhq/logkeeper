@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     CheckpointAnchor, CheckpointCustody, CheckpointHold, CheckpointInstallation, CheckpointReceipt,
     Epoch, JournalError, Lsn, RecoveryFence, Result, SealReceipt, StreamId, WriterFence,
     WriterSessionId,
@@ -820,7 +820,7 @@ impl Client {
         stream: StreamId,
         floor: Lsn,
         head: Lsn,
-        epoch: journal_contract::Epoch,
+        epoch: crate::stream::consensus::legacy::Epoch,
     ) -> Result<Lsn> {
         position(
             self.operation(Request::Restore {

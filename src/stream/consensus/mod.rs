@@ -10,6 +10,7 @@ mod client;
 mod decisions;
 mod journal;
 mod keeper;
+pub mod legacy;
 pub mod logging;
 mod metrics;
 mod network;
@@ -31,7 +32,7 @@ mod voters;
 use std::{collections::BTreeMap, io, net::SocketAddr};
 
 use bincode::Options;
-use journal_contract::{Epoch, Lsn, StreamId};
+use crate::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, SeqAccess, Visitor},

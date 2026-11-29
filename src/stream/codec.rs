@@ -6,6 +6,8 @@ use prost::Message;
 #[cfg(any(test, feature = "stream"))]
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use journal_history::{Statement, Timing};
+
 use super::{
     timed::{TimedEvidence, TimedOriginal, TimedSample},
     wire::*,
@@ -36,24 +38,31 @@ pub(super) async fn read_frame(channel: &mut (impl AsyncRead + Unpin)) -> io::Re
 
 pub(super) fn stream(request: &Request) -> StreamId {
     match *request {
-        Request::Create { stream, .. }
-        | Request::Seal { stream, .. }
+        Request::Create { ref genesis } => genesis.stream_id(),
+        Request::List { cursor, .. } => cursor,
+        Request::Seal { stream, .. }
         | Request::Sync { stream, .. }
         | Request::Append { stream, .. }
         | Request::Trim { stream, .. }
         | Request::Check { stream, .. }
         | Request::Recover { stream, .. }
         | Request::Read { stream, .. }
+        | Request::Join { stream, .. }
+        | Request::Chain { stream, .. }
+        | Request::Leaves { stream, .. }
+        | Request::Path { stream, .. }
+        | Request::Consistency { stream, .. }
+        | Request::Discard { stream, .. }
+        | Request::CreateCopy { stream, .. }
         | Request::Replace { stream, .. }
         | Request::Delete { stream, .. }
         | Request::StageOriginal { stream, .. }
         | Request::AppendOriginal { stream, .. }
         | Request::SyncOriginal { stream, .. }
         | Request::ProveOriginal { stream, .. }
-        | Request::List { stream, .. }
         | Request::Authenticated { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
-        Request::Batch(_) => StreamId(0),
+        Request::Envelope(_) => StreamId(0),
     }
 }
 
@@ -72,8 +81,8 @@ pub(super) fn encode_request_after(
 }
 
 fn checked_request_frame(request: &Request) -> io::Result<(RequestFrame, usize)> {
-    if !well_formed_batch(request) {
-        return Err(invalid("empty or nested keeper batch"));
+    if !well_formed_envelope(request) {
+        return Err(invalid("empty or nested keeper envelope"));
     }
     let message = RequestFrame::from(request);
     let len = message.encoded_len();
@@ -83,21 +92,21 @@ fn checked_request_frame(request: &Request) -> io::Result<(RequestFrame, usize)>
     Ok((message, len))
 }
 
-/// A batch carries at least one request and never another batch.
-fn well_formed_batch(request: &Request) -> bool {
+/// An envelope carries at least one request and never another envelope.
+fn well_formed_envelope(request: &Request) -> bool {
     match request {
-        Request::Batch(requests) => {
+        Request::Envelope(requests) => {
             !requests.is_empty()
                 && !requests
                     .iter()
-                    .any(|request| matches!(request, Request::Batch(_)))
+                    .any(|request| matches!(request, Request::Envelope(_)))
         }
         _ => true,
     }
 }
 
-/// Encoded size of one request inside a batch frame, including its field header.
-pub fn batched_request_len(request: &Request) -> usize {
+/// Encoded size of one request inside an envelope frame, including its field header.
+pub fn enveloped_request_len(request: &Request) -> usize {
     let len = RequestFrame::from(request).encoded_len();
     1 + prost::encoding::encoded_len_varint(len as u64) + len
 }
@@ -116,15 +125,19 @@ pub(super) fn decode_request_buf(body: impl Buf) -> io::Result<Request> {
 }
 
 pub fn encode_reply(reply: &Reply) -> io::Result<Bytes> {
-    if let Reply::Batch(replies) = reply {
-        validate_reply_batch(replies)?;
+    if let Reply::Envelope(replies) = reply {
+        validate_reply_envelope(replies)?;
     }
     encode(&ReplyFrame::from(reply), MAX_FRAME_BYTES)
 }
 
-fn validate_reply_batch(replies: &[Reply]) -> io::Result<()> {
-    if replies.is_empty() || replies.iter().any(|reply| matches!(reply, Reply::Batch(_))) {
-        return Err(invalid("empty or nested keeper batch"));
+fn validate_reply_envelope(replies: &[Reply]) -> io::Result<()> {
+    if replies.is_empty()
+        || replies
+            .iter()
+            .any(|reply| matches!(reply, Reply::Envelope(_)))
+    {
+        return Err(invalid("empty or nested keeper envelope"));
     }
     Ok(())
 }
@@ -160,6 +173,12 @@ fn decode<M: Message + Default>(body: Bytes) -> io::Result<M> {
 
 fn encode_id(id: u128) -> Bytes {
     Bytes::copy_from_slice(&id.to_be_bytes())
+}
+
+fn decode_digest(digest: &[u8]) -> io::Result<Digest> {
+    digest
+        .try_into()
+        .map_err(|_| invalid("invalid digest length"))
 }
 
 fn decode_id(id: &[u8]) -> io::Result<u128> {
@@ -220,6 +239,11 @@ fn encode_view(view: &StreamView) -> View {
         runs: encode_runs(&view.runs),
         ensemble: encode_ensemble(&view.ensemble),
         learner: view.learner,
+        chain_tail: view.chain_tail.0,
+        chain_head: view.chain_head.0,
+        certified: view.certified.as_ref().map(encode_certificate),
+        ledger_complete: view.ledger_complete,
+        idle_ms: view.idle_ms,
     }
 }
 
@@ -241,10 +265,239 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         tail: Lsn(view.tail),
         head: Lsn(view.head),
         floor: Lsn(view.floor),
+        chain_tail: LinkIndex(view.chain_tail),
+        chain_head: LinkIndex(view.chain_head),
+        certified: view.certified.map(decode_certificate).transpose()?,
+        ledger_complete: view.ledger_complete,
+        idle_ms: view.idle_ms,
         runs: decode_runs(view.runs),
         ensemble: decode_ensemble(view.ensemble)?,
         learner: view.learner,
     })
+}
+
+fn encode_share(share: &Share) -> ShareFrame {
+    ShareFrame {
+        keeper: encode_id(share.keeper.0),
+        round_size: share.round_size,
+        index: share.index,
+        path: share
+            .path
+            .iter()
+            .map(|hash| Bytes::copy_from_slice(hash))
+            .collect(),
+        signature: Bytes::copy_from_slice(&share.signature),
+    }
+}
+
+fn decode_share(share: ShareFrame) -> io::Result<Share> {
+    Ok(Share {
+        keeper: KeeperId(decode_id(&share.keeper)?),
+        round_size: share.round_size,
+        index: share.index,
+        path: decode_path(share.path)?,
+        signature: share.signature[..]
+            .try_into()
+            .map_err(|_| invalid("invalid share signature length"))?,
+    })
+}
+
+fn encode_shares(shares: &[Share]) -> Vec<ShareFrame> {
+    shares.iter().map(encode_share).collect()
+}
+
+fn decode_shares(shares: Vec<ShareFrame>) -> io::Result<Vec<Share>> {
+    shares.into_iter().map(decode_share).collect()
+}
+
+fn encode_path(path: &[Digest]) -> Vec<Bytes> {
+    path.iter()
+        .map(|hash| Bytes::copy_from_slice(hash))
+        .collect()
+}
+
+fn decode_path(path: Vec<Bytes>) -> io::Result<Vec<Digest>> {
+    path.iter().map(|hash| decode_digest(hash)).collect()
+}
+
+fn encode_certificate(certificate: &Certificate) -> CertificateFrame {
+    CertificateFrame {
+        statement: Bytes::from(certificate.statement.bytes()),
+        shares: encode_shares(&certificate.shares),
+    }
+}
+
+fn decode_certificate(certificate: CertificateFrame) -> io::Result<Certificate> {
+    Ok(Certificate {
+        statement: Statement::decode(&certificate.statement)
+            .map_err(|_| invalid("invalid certificate statement"))?,
+        shares: decode_shares(certificate.shares)?,
+    })
+}
+
+fn encode_link(link: &CertifiedLink) -> CertifiedLinkFrame {
+    CertifiedLinkFrame {
+        link: Bytes::from(link.link.bytes()),
+        shares: encode_shares(&link.shares),
+    }
+}
+
+fn decode_link(link: CertifiedLinkFrame) -> io::Result<CertifiedLink> {
+    Ok(CertifiedLink {
+        link: Link::decode(&link.link).map_err(|_| invalid("invalid link"))?,
+        shares: decode_shares(link.shares)?,
+    })
+}
+
+fn encode_links(links: &[CertifiedLink]) -> Vec<CertifiedLinkFrame> {
+    links.iter().map(encode_link).collect()
+}
+
+fn decode_links(links: Vec<CertifiedLinkFrame>) -> io::Result<Vec<CertifiedLink>> {
+    links.into_iter().map(decode_link).collect()
+}
+
+fn encode_certified(certified: &Option<Certified>) -> Option<CertifiedFrame> {
+    certified.as_ref().map(|certified| CertifiedFrame {
+        head: Some(encode_certificate(&certified.head)),
+        links: encode_links(&certified.links),
+    })
+}
+
+fn decode_certified(certified: Option<CertifiedFrame>) -> io::Result<Option<Certified>> {
+    certified
+        .map(|certified| {
+            Ok(Certified {
+                head: decode_certificate(
+                    certified
+                        .head
+                        .ok_or_else(|| invalid("missing certified head"))?,
+                )?,
+                links: decode_links(certified.links)?,
+            })
+        })
+        .transpose()
+}
+
+fn encode_authority(authority: &Authority) -> Option<AuthorityFrame> {
+    Some(AuthorityFrame {
+        journal: encode_links(&authority.journal),
+        genesis: authority.genesis.as_bytes().clone(),
+        links: encode_links(&authority.links),
+    })
+}
+
+fn decode_authority(authority: Option<AuthorityFrame>) -> io::Result<Authority> {
+    let authority = authority.ok_or_else(|| invalid("missing authority"))?;
+    Ok(Authority {
+        journal: decode_links(authority.journal)?,
+        genesis: Genesis::new(authority.genesis),
+        links: decode_links(authority.links)?,
+    })
+}
+
+fn encode_leaf(leaf: &Leaf) -> LeafFrame {
+    LeafFrame {
+        stream: encode_id(leaf.stream.0),
+        at: leaf.at.0,
+        writer_epoch: leaf.writer_epoch.0,
+        payload_sha256: Bytes::copy_from_slice(&leaf.payload_sha256),
+        timing: leaf.timing.map(|timing| TimingFrame {
+            exclusive_cutoff_micros: timing.exclusive_cutoff_micros,
+            receiver_certificate_sha256: Bytes::copy_from_slice(
+                &timing.receiver_certificate_sha256,
+            ),
+            quorum_sync_upper_micros: timing.quorum_sync_upper_micros,
+            evidence_sha256: Bytes::copy_from_slice(&timing.evidence_sha256),
+        }),
+    }
+}
+
+fn decode_leaf(leaf: LeafFrame) -> io::Result<Leaf> {
+    Ok(Leaf {
+        stream: StreamId(decode_id(&leaf.stream)?),
+        at: Lsn(leaf.at),
+        writer_epoch: Epoch(leaf.writer_epoch),
+        payload_sha256: decode_digest(&leaf.payload_sha256)?,
+        timing: leaf
+            .timing
+            .map(|timing| {
+                Ok::<_, io::Error>(Timing {
+                    exclusive_cutoff_micros: timing.exclusive_cutoff_micros,
+                    receiver_certificate_sha256: decode_digest(
+                        &timing.receiver_certificate_sha256,
+                    )?,
+                    quorum_sync_upper_micros: timing.quorum_sync_upper_micros,
+                    evidence_sha256: decode_digest(&timing.evidence_sha256)?,
+                })
+            })
+            .transpose()?,
+    })
+}
+
+fn encode_leaves(leaves: &[Leaf]) -> Vec<LeafFrame> {
+    leaves.iter().map(encode_leaf).collect()
+}
+
+fn decode_leaves(leaves: Vec<LeafFrame>) -> io::Result<Vec<Leaf>> {
+    leaves.into_iter().map(decode_leaf).collect()
+}
+
+fn encode_entry(entry: &Entry) -> EntryFrame {
+    match entry {
+        Entry::Records(records) => EntryFrame {
+            records: records.clone(),
+            ..EntryFrame::default()
+        },
+        Entry::Timed { evidence, payload } => EntryFrame {
+            timed: Some(TimedReply {
+                evidence: Bytes::copy_from_slice(&evidence.encode()),
+                payload: payload.clone(),
+            }),
+            ..EntryFrame::default()
+        },
+        Entry::Link(link) => EntryFrame {
+            link: Some(Bytes::from(link.bytes())),
+            ..EntryFrame::default()
+        },
+    }
+}
+
+fn decode_entry(entry: EntryFrame) -> io::Result<Entry> {
+    match entry {
+        EntryFrame {
+            records,
+            timed: None,
+            link: None,
+        } if !records.is_empty() => Ok(Entry::Records(records)),
+        EntryFrame {
+            records,
+            timed: Some(timed),
+            link: None,
+        } if records.is_empty() => Ok(Entry::Timed {
+            evidence: Arc::new(
+                TimedEvidence::decode(&timed.evidence)
+                    .ok_or_else(|| invalid("invalid timed evidence"))?,
+            ),
+            payload: timed.payload,
+        }),
+        EntryFrame {
+            records,
+            timed: None,
+            link: Some(link),
+        } if records.is_empty() => Ok(Entry::Link(
+            Link::decode(&link).map_err(|_| invalid("invalid link"))?,
+        )),
+        _ => Err(invalid("an entry holds exactly one kind")),
+    }
+}
+
+fn encode_entries(entries: &[Entry]) -> Vec<EntryFrame> {
+    entries.iter().map(encode_entry).collect()
+}
+
+fn decode_entries(entries: Vec<EntryFrame>) -> io::Result<Vec<Entry>> {
+    entries.into_iter().map(decode_entry).collect()
 }
 
 #[derive(Clone, Message)]
@@ -296,6 +549,103 @@ struct View {
     ensemble: Vec<Bytes>,
     #[prost(bool, tag = "8")]
     learner: bool,
+    #[prost(fixed64, tag = "9")]
+    chain_tail: u64,
+    #[prost(fixed64, tag = "10")]
+    chain_head: u64,
+    #[prost(message, optional, tag = "11")]
+    certified: Option<CertificateFrame>,
+    #[prost(bool, tag = "12")]
+    ledger_complete: bool,
+    #[prost(uint64, tag = "13")]
+    idle_ms: u64,
+}
+
+#[derive(Clone, Message)]
+struct ShareFrame {
+    #[prost(bytes = "bytes", tag = "1")]
+    keeper: Bytes,
+    #[prost(uint32, tag = "2")]
+    round_size: u32,
+    #[prost(uint32, tag = "3")]
+    index: u32,
+    #[prost(bytes = "bytes", repeated, tag = "4")]
+    path: Vec<Bytes>,
+    #[prost(bytes = "bytes", tag = "5")]
+    signature: Bytes,
+}
+
+#[derive(Clone, Message)]
+struct CertificateFrame {
+    /// The statement's canonical bytes, as signed.
+    #[prost(bytes = "bytes", tag = "1")]
+    statement: Bytes,
+    #[prost(message, repeated, tag = "2")]
+    shares: Vec<ShareFrame>,
+}
+
+#[derive(Clone, Message)]
+struct CertifiedLinkFrame {
+    /// The link's canonical bytes, as hashed.
+    #[prost(bytes = "bytes", tag = "1")]
+    link: Bytes,
+    #[prost(message, repeated, tag = "2")]
+    shares: Vec<ShareFrame>,
+}
+
+#[derive(Clone, Message)]
+struct CertifiedFrame {
+    #[prost(message, optional, tag = "1")]
+    head: Option<CertificateFrame>,
+    #[prost(message, repeated, tag = "2")]
+    links: Vec<CertifiedLinkFrame>,
+}
+
+#[derive(Clone, Message)]
+struct AuthorityFrame {
+    #[prost(message, repeated, tag = "1")]
+    journal: Vec<CertifiedLinkFrame>,
+    #[prost(bytes = "bytes", tag = "2")]
+    genesis: Bytes,
+    #[prost(message, repeated, tag = "3")]
+    links: Vec<CertifiedLinkFrame>,
+}
+
+#[derive(Clone, Message)]
+struct TimingFrame {
+    #[prost(sfixed64, tag = "1")]
+    exclusive_cutoff_micros: i64,
+    #[prost(bytes = "bytes", tag = "2")]
+    receiver_certificate_sha256: Bytes,
+    #[prost(sfixed64, tag = "3")]
+    quorum_sync_upper_micros: i64,
+    #[prost(bytes = "bytes", tag = "4")]
+    evidence_sha256: Bytes,
+}
+
+#[derive(Clone, Message)]
+struct LeafFrame {
+    #[prost(bytes = "bytes", tag = "1")]
+    stream: Bytes,
+    #[prost(fixed64, tag = "2")]
+    at: u64,
+    #[prost(fixed64, tag = "3")]
+    writer_epoch: u64,
+    #[prost(bytes = "bytes", tag = "4")]
+    payload_sha256: Bytes,
+    #[prost(message, optional, tag = "5")]
+    timing: Option<TimingFrame>,
+}
+
+/// Exactly one of the three kinds is set.
+#[derive(Clone, Message)]
+struct EntryFrame {
+    #[prost(bytes = "bytes", repeated, tag = "1")]
+    records: Vec<Bytes>,
+    #[prost(message, optional, tag = "2")]
+    timed: Option<TimedReply>,
+    #[prost(bytes = "bytes", optional, tag = "3")]
+    link: Option<Bytes>,
 }
 
 #[derive(Clone, Message)]
@@ -304,54 +654,66 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25"
     )]
     body: Option<RequestBody>,
-    /// A `Request::Batch` envelope. Exclusive with `stream` and `body`.
+    /// A `Request::Envelope`. Exclusive with `stream` and `body`.
     #[prost(message, repeated, tag = "12")]
-    batch: Vec<RequestFrame>,
+    envelope: Vec<RequestFrame>,
 }
 
 #[cfg(feature = "stream")]
 pub(super) mod request_write;
 
-// Each request schema declares its protobuf fields and their domain conversion together.
+// Each request schema declares its protobuf fields and their domain conversion
+// together. `key` names the request field the frame's stream ID carries.
 macro_rules! request_messages {
-    ($($variant:ident = $tag:literal {
-        $($(#[$field_encoding:meta])* $field:ident: $wire_type:ty => $conversion:ident),+ $(,)?
+    ($($variant:ident [$key:ident] = $tag:literal {
+        $($(#[$field_encoding:meta])* $field:ident: $wire_type:ty => $conversion:ident),* $(,)?
     }),+ $(,)?) => {
         mod request {
             use super::*;
 
+            #[derive(Clone, Message)]
+            pub(super) struct Create {
+                #[prost(bytes = "bytes", tag = "1")]
+                pub(super) genesis: Bytes,
+            }
+
             $(
                 #[derive(Clone, Message)]
                 pub(super) struct $variant {
-                    $($(#[$field_encoding])* pub(super) $field: $wire_type,)+
+                    $($(#[$field_encoding])* pub(super) $field: $wire_type,)*
                 }
             )+
         }
 
         #[derive(Clone, prost::Oneof)]
         enum RequestBody {
+            #[prost(message, tag = "2")]
+            Create(request::Create),
             $(#[prost(message, tag = $tag)] $variant(request::$variant),)+
         }
 
         impl From<&Request> for RequestFrame {
             fn from(value: &Request) -> Self {
                 let body = match value {
-                    Request::Batch(requests) => {
+                    Request::Envelope(requests) => {
                         return Self {
                             stream: Bytes::new(),
                             body: None,
-                            batch: requests.iter().map(Self::from).collect(),
+                            envelope: requests.iter().map(Self::from).collect(),
                         };
                     }
-                    $(Request::$variant { stream: _, $($field),+ } =>
+                    Request::Create { genesis } => RequestBody::Create(request::Create {
+                        genesis: genesis.as_bytes().clone(),
+                    }),
+                    $(Request::$variant { $key: _, $($field),* } =>
                         RequestBody::$variant(request::$variant {
-                            $($field: request_field!(encode $conversion, $field),)+
+                            $($field: request_field!(encode $conversion, $field),)*
                         }),)+
                 };
-                Self { stream: encode_id(stream(value).0), body: Some(body), batch: Vec::new() }
+                Self { stream: encode_id(stream(value).0), body: Some(body), envelope: Vec::new() }
             }
         }
 
@@ -359,20 +721,32 @@ macro_rules! request_messages {
             type Error = io::Error;
 
             fn try_from(frame: RequestFrame) -> io::Result<Self> {
-                if !frame.batch.is_empty() {
+                if !frame.envelope.is_empty() {
                     if frame.body.is_some()
                         || !frame.stream.is_empty()
-                        || frame.batch.iter().any(|request| !request.batch.is_empty())
+                        || frame.envelope.iter().any(|request| !request.envelope.is_empty())
                     {
-                        return Err(invalid("malformed keeper batch"));
+                        return Err(invalid("malformed keeper envelope"));
                     }
-                    return frame.batch.into_iter().map(Self::try_from).collect::<io::Result<_>>().map(Self::Batch);
+                    return frame
+                        .envelope
+                        .into_iter()
+                        .map(Self::try_from)
+                        .collect::<io::Result<_>>()
+                        .map(Self::Envelope);
                 }
                 let stream = StreamId(decode_id(&frame.stream)?);
                 Ok(match frame.body.ok_or_else(|| invalid("missing keeper request variant"))? {
+                    RequestBody::Create(body) => {
+                        let genesis = Genesis::new(body.genesis);
+                        if genesis.stream_id() != stream {
+                            return Err(invalid("create names another stream"));
+                        }
+                        Self::Create { genesis }
+                    }
                     $(RequestBody::$variant(body) => Self::$variant {
-                        stream,
-                        $($field: request_field!(decode $conversion, body.$field),)+
+                        $key: stream,
+                        $($field: request_field!(decode $conversion, body.$field),)*
                     },)+
                 })
             }
@@ -405,6 +779,9 @@ macro_rules! request_field {
     (encode epoch, $value:expr) => {
         $value.0
     };
+    (encode link_index, $value:expr) => {
+        $value.0
+    };
     (encode ensemble, $value:expr) => {
         encode_ensemble($value)
     };
@@ -414,14 +791,26 @@ macro_rules! request_field {
     (encode keeper, $value:expr) => {
         encode_id($value.0)
     };
+    (encode runs, $value:expr) => {
+        encode_runs($value)
+    };
+    (encode entries, $value:expr) => {
+        encode_entries($value)
+    };
+    (encode leaves, $value:expr) => {
+        encode_leaves($value)
+    };
+    (encode certified, $value:expr) => {
+        encode_certified($value)
+    };
+    (encode authority, $value:expr) => {
+        encode_authority($value)
+    };
     (decode keeper, $value:expr) => {
         KeeperId(decode_id(&$value)?)
     };
     (decode id, $value:expr) => {
         decode_id(&$value)?
-    };
-    (encode runs, $value:expr) => {
-        encode_runs($value)
     };
     (decode copy, $value:expr) => {
         $value
@@ -435,64 +824,89 @@ macro_rules! request_field {
     (decode epoch, $value:expr) => {
         Epoch($value)
     };
+    (decode link_index, $value:expr) => {
+        LinkIndex($value)
+    };
     (decode ensemble, $value:expr) => {
         decode_ensemble($value)?
     };
     (decode runs, $value:expr) => {
         decode_runs($value)
     };
+    (decode entries, $value:expr) => {
+        decode_entries($value)?
+    };
+    (decode leaves, $value:expr) => {
+        decode_leaves($value)?
+    };
+    (decode certified, $value:expr) => {
+        decode_certified($value)?
+    };
+    (decode authority, $value:expr) => {
+        decode_authority($value)?
+    };
 }
 
 request_messages! {
-    Create = "2" {
-        #[prost(bytes = "bytes", repeated, tag = "1")]
-        ensemble: Vec<Bytes> => ensemble,
-    },
-    Seal = "3" {
+    Seal [stream] = "3" {
         #[prost(bytes = "bytes", repeated, tag = "1")]
         ensemble: Vec<Bytes> => ensemble,
         #[prost(fixed64, tag = "2")]
         epoch: u64 => epoch,
         #[prost(bytes = "bytes", tag = "3")]
         proposal: Bytes => id,
+        #[prost(fixed64, tag = "4")]
+        chain_head: u64 => link_index,
+        #[prost(message, optional, tag = "5")]
+        certified: Option<CertifiedFrame> => certified,
     },
-    Sync = "4" {
+    Sync [stream] = "4" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
         #[prost(fixed64, tag = "2")]
         floor: u64 => position,
         #[prost(fixed64, tag = "3")]
         from: u64 => position,
-        #[prost(bytes = "bytes", repeated, tag = "4")]
-        records: Vec<Bytes> => clone,
+        #[prost(message, repeated, tag = "4")]
+        entries: Vec<EntryFrame> => entries,
         #[prost(message, repeated, tag = "5")]
         runs: Vec<Run> => runs,
         #[prost(fixed64, tag = "6")]
         head: u64 => position,
         #[prost(bool, tag = "7")]
         complete: bool => copy,
+        #[prost(message, repeated, tag = "8")]
+        leaves: Vec<LeafFrame> => leaves,
+        #[prost(fixed64, tag = "9")]
+        chain_head: u64 => link_index,
+        #[prost(message, optional, tag = "10")]
+        certified: Option<CertifiedFrame> => certified,
     },
-    Append = "5" {
+    Append [stream] = "5" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
         #[prost(fixed64, tag = "2")]
         at: u64 => position,
-        #[prost(bytes = "bytes", repeated, tag = "3")]
-        records: Vec<Bytes> => clone,
+        #[prost(message, repeated, tag = "3")]
+        entries: Vec<EntryFrame> => entries,
         #[prost(fixed64, tag = "4")]
         head: u64 => position,
+        #[prost(fixed64, tag = "5")]
+        chain_head: u64 => link_index,
+        #[prost(message, optional, tag = "6")]
+        certified: Option<CertifiedFrame> => certified,
     },
-    Trim = "6" {
+    Trim [stream] = "6" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
         #[prost(fixed64, tag = "2")]
         through: u64 => position,
     },
-    Check = "7" {
+    Check [stream] = "7" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
     },
-    Recover = "8" {
+    Recover [stream] = "8" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
         #[prost(fixed64, tag = "2")]
@@ -500,7 +914,7 @@ request_messages! {
         #[prost(uint32, tag = "3")]
         max: u32 => copy,
     },
-    Read = "9" {
+    Read [stream] = "9" {
         #[prost(fixed64, tag = "1")]
         from: u64 => position,
         #[prost(uint32, tag = "2")]
@@ -508,11 +922,11 @@ request_messages! {
         #[prost(uint32, tag = "3")]
         wait_ms: u32 => copy,
     },
-    Delete = "10" {
+    Delete [stream] = "10" {
         #[prost(bytes = "bytes", repeated, tag = "1")]
         ensemble: Vec<Bytes> => ensemble,
     },
-    Replace = "11" {
+    Replace [stream] = "11" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
         #[prost(bytes = "bytes", repeated, tag = "2")]
@@ -520,13 +934,13 @@ request_messages! {
         #[prost(bytes = "bytes", repeated, tag = "3")]
         to: Vec<Bytes> => ensemble,
     },
-    StageOriginal = "13" {
+    StageOriginal [stream] = "13" {
         #[prost(bytes = "bytes", tag = "1")]
         original: Bytes => original,
         #[prost(bytes = "bytes", tag = "2")]
         payload: Bytes => clone,
     },
-    AppendOriginal = "14" {
+    AppendOriginal [stream] = "14" {
         #[prost(bytes = "bytes", tag = "1")]
         evidence: Bytes => evidence,
         #[prost(bytes = "bytes", tag = "2")]
@@ -534,7 +948,7 @@ request_messages! {
         #[prost(fixed64, tag = "3")]
         head: u64 => position,
     },
-    SyncOriginal = "15" {
+    SyncOriginal [stream] = "15" {
         #[prost(fixed64, tag = "1")]
         epoch: u64 => epoch,
         #[prost(fixed64, tag = "2")]
@@ -546,19 +960,53 @@ request_messages! {
         #[prost(fixed64, tag = "5")]
         head: u64 => position,
     },
-    ProveOriginal = "16" {
+    ProveOriginal [stream] = "16" {
         #[prost(fixed64, tag = "1")]
         at: u64 => position,
     },
-    List = "17" {
+    List [cursor] = "17" {
         #[prost(bytes = "bytes", tag = "1")]
         member: Bytes => keeper,
         #[prost(uint32, tag = "2")]
         max: u32 => copy,
     },
-    Authenticated = "18" {
+    Authenticated [stream] = "18" {
         #[prost(bytes = "bytes", tag = "1")]
         request: Bytes => clone,
+    },
+    Join [stream] = "19" {
+        #[prost(message, optional, tag = "1")]
+        authority: Option<AuthorityFrame> => authority,
+    },
+    Chain [stream] = "20" {
+        #[prost(fixed64, tag = "1")]
+        from: u64 => link_index,
+    },
+    Leaves [stream] = "21" {
+        #[prost(fixed64, tag = "1")]
+        from: u64 => position,
+        #[prost(uint32, tag = "2")]
+        max: u32 => copy,
+    },
+    Path [stream] = "22" {
+        #[prost(fixed64, tag = "1")]
+        at: u64 => position,
+        #[prost(fixed64, tag = "2")]
+        size: u64 => position,
+    },
+    Consistency [stream] = "23" {
+        #[prost(fixed64, tag = "1")]
+        earlier: u64 => position,
+        #[prost(fixed64, tag = "2")]
+        later: u64 => position,
+    },
+    Discard [stream] = "24" {
+        #[prost(message, optional, tag = "1")]
+        authority: Option<AuthorityFrame> => authority,
+    },
+    CreateCopy [stream] = "25" {
+        #[prost(bytes = "bytes", repeated, tag = "1")]
+        ensemble: Vec<Bytes> => ensemble,
     },
 }
 
@@ -566,12 +1014,12 @@ request_messages! {
 struct ReplyFrame {
     #[prost(
         oneof = "ReplyBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
     )]
     body: Option<ReplyBody>,
-    /// A `Reply::Batch` envelope. Exclusive with `body`.
+    /// A `Reply::Envelope`. Exclusive with `body`.
     #[prost(message, repeated, tag = "11")]
-    batch: Vec<ReplyFrame>,
+    envelope: Vec<ReplyFrame>,
 }
 
 #[derive(Clone, prost::Oneof)]
@@ -579,11 +1027,11 @@ enum ReplyBody {
     #[prost(message, tag = "1")]
     Created(Empty),
     #[prost(message, tag = "2")]
-    Sealed(View),
+    Sealed(SealedFrame),
     #[prost(message, tag = "3")]
-    Synced(Position),
+    Synced(SyncedFrame),
     #[prost(message, tag = "4")]
-    Appended(Position),
+    Appended(AppendedFrame),
     #[prost(message, tag = "5")]
     Trimmed(Position),
     #[prost(message, tag = "6")]
@@ -606,6 +1054,90 @@ enum ReplyBody {
     Listed(Listing),
     #[prost(message, tag = "16")]
     Authenticated(Opaque),
+    #[prost(message, tag = "17")]
+    Joined(Empty),
+    #[prost(message, tag = "18")]
+    Entries(EntriesFrame),
+    #[prost(message, tag = "19")]
+    Chain(ChainFrame),
+    #[prost(message, tag = "20")]
+    Leaves(LeavesFrame),
+    #[prost(message, tag = "21")]
+    Path(PathFrame),
+    #[prost(message, tag = "22")]
+    Consistency(ConsistencyFrame),
+    #[prost(message, tag = "23")]
+    Discarded(Empty),
+}
+
+#[derive(Clone, Message)]
+struct SealedFrame {
+    #[prost(message, optional, tag = "1")]
+    view: Option<View>,
+    #[prost(message, repeated, tag = "2")]
+    shares: Vec<ShareFrame>,
+}
+
+#[derive(Clone, Message)]
+struct SyncedFrame {
+    #[prost(fixed64, tag = "1")]
+    tail: u64,
+    #[prost(message, repeated, tag = "2")]
+    shares: Vec<ShareFrame>,
+    #[prost(message, optional, tag = "3")]
+    admission: Option<ShareFrame>,
+}
+
+#[derive(Clone, Message)]
+struct AppendedFrame {
+    #[prost(fixed64, tag = "1")]
+    tail: u64,
+    #[prost(fixed64, tag = "2")]
+    chain_tail: u64,
+    #[prost(message, repeated, tag = "3")]
+    shares: Vec<ShareFrame>,
+    #[prost(message, optional, tag = "4")]
+    admission: Option<ShareFrame>,
+}
+
+#[derive(Clone, Message)]
+struct EntriesFrame {
+    #[prost(fixed64, tag = "1")]
+    floor: u64,
+    #[prost(message, repeated, tag = "2")]
+    entries: Vec<EntryFrame>,
+    #[prost(fixed64, tag = "3")]
+    head: u64,
+}
+
+#[derive(Clone, Message)]
+struct ChainFrame {
+    #[prost(bytes = "bytes", tag = "1")]
+    genesis: Bytes,
+    #[prost(message, repeated, tag = "2")]
+    links: Vec<CertifiedLinkFrame>,
+}
+
+#[derive(Clone, Message)]
+struct LeavesFrame {
+    #[prost(message, repeated, tag = "1")]
+    leaves: Vec<LeafFrame>,
+}
+
+#[derive(Clone, Message)]
+struct PathFrame {
+    #[prost(message, optional, tag = "1")]
+    leaf: Option<LeafFrame>,
+    #[prost(bytes = "bytes", repeated, tag = "2")]
+    path: Vec<Bytes>,
+}
+
+#[derive(Clone, Message)]
+struct ConsistencyFrame {
+    #[prost(bytes = "bytes", tag = "1")]
+    root: Bytes,
+    #[prost(bytes = "bytes", repeated, tag = "2")]
+    path: Vec<Bytes>,
 }
 
 #[derive(Clone, Message)]
@@ -654,7 +1186,10 @@ struct ReplyRecords {
 
 #[derive(Clone, Message)]
 struct RefusalFrame {
-    #[prost(oneof = "RefusalBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "RefusalBody",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+    )]
     body: Option<RefusalBody>,
 }
 
@@ -684,6 +1219,10 @@ enum RefusalBody {
     Unauthorized(Empty),
     #[prost(message, tag = "12")]
     WrongEnsemble(RefusalWrongEnsemble),
+    #[prost(message, tag = "13")]
+    Stale(RefusalStale),
+    #[prost(message, tag = "14")]
+    Departed(Empty),
 }
 
 #[derive(Clone, Message)]
@@ -698,13 +1237,41 @@ struct RefusalWrongEnsemble {
     ensemble: Vec<Bytes>,
 }
 
+#[derive(Clone, Message)]
+struct RefusalStale {
+    #[prost(message, repeated, tag = "1")]
+    links: Vec<CertifiedLinkFrame>,
+}
+
 impl From<&Reply> for ReplyFrame {
     fn from(value: &Reply) -> Self {
         let body = match value {
             Reply::Created => ReplyBody::Created(Empty {}),
-            Reply::Sealed(view) => ReplyBody::Sealed(encode_view(view)),
-            Reply::Synced { tail } => ReplyBody::Synced(Position { lsn: tail.0 }),
-            Reply::Appended { tail } => ReplyBody::Appended(Position { lsn: tail.0 }),
+            Reply::Joined => ReplyBody::Joined(Empty {}),
+            Reply::Sealed { view, shares } => ReplyBody::Sealed(SealedFrame {
+                view: Some(encode_view(view)),
+                shares: encode_shares(shares),
+            }),
+            Reply::Synced {
+                tail,
+                shares,
+                admission,
+            } => ReplyBody::Synced(SyncedFrame {
+                tail: tail.0,
+                shares: encode_shares(shares),
+                admission: admission.as_ref().map(encode_share),
+            }),
+            Reply::Appended {
+                tail,
+                chain_tail,
+                shares,
+                admission,
+            } => ReplyBody::Appended(AppendedFrame {
+                tail: tail.0,
+                chain_tail: chain_tail.0,
+                shares: encode_shares(shares),
+                admission: admission.as_ref().map(encode_share),
+            }),
             Reply::Trimmed { floor } => ReplyBody::Trimmed(Position { lsn: floor.0 }),
             Reply::Checked(view) => ReplyBody::Checked(encode_view(view)),
             Reply::Records {
@@ -722,6 +1289,30 @@ impl From<&Reply> for ReplyFrame {
                     .collect(),
                 head: head.0,
             }),
+            Reply::Entries {
+                floor,
+                entries,
+                head,
+            } => ReplyBody::Entries(EntriesFrame {
+                floor: floor.0,
+                entries: encode_entries(entries),
+                head: head.0,
+            }),
+            Reply::Chain { genesis, links } => ReplyBody::Chain(ChainFrame {
+                genesis: genesis.as_bytes().clone(),
+                links: encode_links(links),
+            }),
+            Reply::Leaves { leaves } => ReplyBody::Leaves(LeavesFrame {
+                leaves: encode_leaves(leaves),
+            }),
+            Reply::Path { leaf, path } => ReplyBody::Path(PathFrame {
+                leaf: Some(encode_leaf(leaf)),
+                path: encode_path(path),
+            }),
+            Reply::Consistency { root, path } => ReplyBody::Consistency(ConsistencyFrame {
+                root: Bytes::copy_from_slice(root),
+                path: encode_path(path),
+            }),
             Reply::OriginalSample(sample) => ReplyBody::OriginalSample(TimedReply {
                 evidence: Bytes::copy_from_slice(&sample.encode()),
                 payload: Bytes::new(),
@@ -736,6 +1327,7 @@ impl From<&Reply> for ReplyFrame {
             }),
             Reply::Deleted => ReplyBody::Deleted(Empty {}),
             Reply::Replaced => ReplyBody::Replaced(Empty {}),
+            Reply::Discarded => ReplyBody::Discarded(Empty {}),
             Reply::Listed { streams } => ReplyBody::Listed(Listing {
                 streams: streams
                     .iter()
@@ -747,16 +1339,16 @@ impl From<&Reply> for ReplyFrame {
             }),
             Reply::Authenticated(body) => ReplyBody::Authenticated(Opaque { body: body.clone() }),
             Reply::Refused(refusal) => ReplyBody::Refused(RefusalFrame::from(refusal)),
-            Reply::Batch(replies) => {
+            Reply::Envelope(replies) => {
                 return Self {
                     body: None,
-                    batch: replies.iter().map(Self::from).collect(),
+                    envelope: replies.iter().map(Self::from).collect(),
                 };
             }
         };
         Self {
             body: Some(body),
-            batch: Vec::new(),
+            envelope: Vec::new(),
         }
     }
 }
@@ -765,16 +1357,21 @@ impl TryFrom<ReplyFrame> for Reply {
     type Error = io::Error;
 
     fn try_from(frame: ReplyFrame) -> io::Result<Self> {
-        if !frame.batch.is_empty() {
-            if frame.body.is_some() || frame.batch.iter().any(|reply| !reply.batch.is_empty()) {
-                return Err(invalid("malformed keeper batch"));
+        if !frame.envelope.is_empty() {
+            if frame.body.is_some()
+                || frame
+                    .envelope
+                    .iter()
+                    .any(|reply| !reply.envelope.is_empty())
+            {
+                return Err(invalid("malformed keeper envelope"));
             }
             return frame
-                .batch
+                .envelope
                 .into_iter()
                 .map(Self::try_from)
                 .collect::<io::Result<_>>()
-                .map(Self::Batch);
+                .map(Self::Envelope);
         }
         Ok(
             match frame
@@ -782,12 +1379,21 @@ impl TryFrom<ReplyFrame> for Reply {
                 .ok_or_else(|| invalid("missing keeper message variant"))?
             {
                 ReplyBody::Created(_) => Self::Created,
-                ReplyBody::Sealed(body) => Self::Sealed(decode_view(body)?),
+                ReplyBody::Joined(_) => Self::Joined,
+                ReplyBody::Sealed(body) => Self::Sealed {
+                    view: decode_view(body.view.ok_or_else(|| invalid("missing sealed view"))?)?,
+                    shares: decode_shares(body.shares)?,
+                },
                 ReplyBody::Synced(body) => Self::Synced {
-                    tail: Lsn(body.lsn),
+                    tail: Lsn(body.tail),
+                    shares: decode_shares(body.shares)?,
+                    admission: body.admission.map(decode_share).transpose()?,
                 },
                 ReplyBody::Appended(body) => Self::Appended {
-                    tail: Lsn(body.lsn),
+                    tail: Lsn(body.tail),
+                    chain_tail: LinkIndex(body.chain_tail),
+                    shares: decode_shares(body.shares)?,
+                    admission: body.admission.map(decode_share).transpose()?,
                 },
                 ReplyBody::Trimmed(body) => Self::Trimmed {
                     floor: Lsn(body.lsn),
@@ -801,6 +1407,26 @@ impl TryFrom<ReplyFrame> for Reply {
                         .map(|record| (Lsn(record.lsn), record.payload))
                         .collect(),
                     head: Lsn(body.head),
+                },
+                ReplyBody::Entries(body) => Self::Entries {
+                    floor: Lsn(body.floor),
+                    entries: decode_entries(body.entries)?,
+                    head: Lsn(body.head),
+                },
+                ReplyBody::Chain(body) => Self::Chain {
+                    genesis: Genesis::new(body.genesis),
+                    links: decode_links(body.links)?,
+                },
+                ReplyBody::Leaves(body) => Self::Leaves {
+                    leaves: decode_leaves(body.leaves)?,
+                },
+                ReplyBody::Path(body) => Self::Path {
+                    leaf: decode_leaf(body.leaf.ok_or_else(|| invalid("missing path leaf"))?)?,
+                    path: decode_path(body.path)?,
+                },
+                ReplyBody::Consistency(body) => Self::Consistency {
+                    root: decode_digest(&body.root)?,
+                    path: decode_path(body.path)?,
                 },
                 ReplyBody::OriginalSample(body) if body.payload.is_empty() => Self::OriginalSample(
                     TimedSample::decode(&body.evidence)
@@ -824,6 +1450,7 @@ impl TryFrom<ReplyFrame> for Reply {
                 }
                 ReplyBody::Deleted(_) => Self::Deleted,
                 ReplyBody::Replaced(_) => Self::Replaced,
+                ReplyBody::Discarded(_) => Self::Discarded,
                 ReplyBody::Listed(body) => Self::Listed {
                     streams: body
                         .streams
@@ -857,6 +1484,10 @@ impl From<&Refusal> for RefusalFrame {
             Refusal::NotFound => RefusalBody::NotFound(Empty {}),
             Refusal::Deleted => RefusalBody::Deleted(Empty {}),
             Refusal::Unauthorized => RefusalBody::Unauthorized(Empty {}),
+            Refusal::Stale { links } => RefusalBody::Stale(RefusalStale {
+                links: encode_links(links),
+            }),
+            Refusal::Departed => RefusalBody::Departed(Empty {}),
             Refusal::WrongEnsemble { ensemble } => {
                 RefusalBody::WrongEnsemble(RefusalWrongEnsemble {
                     ensemble: encode_ensemble(ensemble),
@@ -899,6 +1530,10 @@ impl TryFrom<RefusalFrame> for Refusal {
                 RefusalBody::NotFound(_) => Self::NotFound,
                 RefusalBody::Deleted(_) => Self::Deleted,
                 RefusalBody::Unauthorized(_) => Self::Unauthorized,
+                RefusalBody::Stale(body) => Self::Stale {
+                    links: decode_links(body.links)?,
+                },
+                RefusalBody::Departed(_) => Self::Departed,
                 RefusalBody::WrongEnsemble(body) => Self::WrongEnsemble {
                     ensemble: decode_ensemble(body.ensemble)?,
                 },
@@ -909,25 +1544,167 @@ impl TryFrom<RefusalFrame> for Refusal {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use journal_history::{LinkKind, Member, TreeHead};
 
-    #[test]
-    fn round_trips_every_keeper_message() {
-        let stream = StreamId(6);
+    use super::*;
+    use crate::stream::timed::TimedOrigin;
+
+    fn share(keeper: u128) -> Share {
+        Share {
+            keeper: KeeperId(keeper),
+            round_size: 3,
+            index: 1,
+            path: vec![[1; 32], [2; 32]],
+            signature: [keeper as u8; 64],
+        }
+    }
+
+    fn link(stream: StreamId) -> Link {
+        Link {
+            stream,
+            index: LinkIndex(2),
+            previous: [3; 32],
+            epoch: Epoch(4),
+            at: Lsn(5),
+            kind: LinkKind::Reconfigure {
+                slot: 1,
+                member: Member {
+                    keeper: KeeperId(9),
+                    key: [9; 32],
+                    attestation: Some([8; 32]),
+                },
+                admission: share(9),
+            },
+        }
+    }
+
+    fn certified_link(stream: StreamId) -> CertifiedLink {
+        CertifiedLink {
+            link: link(stream),
+            shares: vec![share(1), share(2)],
+        }
+    }
+
+    fn certificate(stream: StreamId) -> Certificate {
+        Certificate {
+            statement: Statement::Head(TreeHead {
+                stream,
+                size: 5,
+                root: [4; 32],
+                link: LinkIndex(2),
+                digest: [5; 32],
+            }),
+            shares: vec![share(1), share(3)],
+        }
+    }
+
+    fn authority(stream: StreamId) -> Authority {
+        Authority {
+            journal: vec![certified_link(StreamId(1))],
+            genesis: Genesis::new(Bytes::from_static(b"genesis")),
+            links: vec![certified_link(stream)],
+        }
+    }
+
+    fn leaf(stream: StreamId, timed: bool) -> Leaf {
+        Leaf {
+            stream,
+            at: Lsn(3),
+            writer_epoch: Epoch(2),
+            payload_sha256: [6; 32],
+            timing: timed.then_some(Timing {
+                exclusive_cutoff_micros: 20,
+                receiver_certificate_sha256: [7; 32],
+                quorum_sync_upper_micros: -1,
+                evidence_sha256: [8; 32],
+            }),
+        }
+    }
+
+    fn evidence(stream: StreamId) -> Arc<TimedEvidence> {
+        let sample = TimedSample {
+            upper_micros: 10,
+            signature: [1; 64],
+        };
+        Arc::new(TimedEvidence {
+            origin: TimedOrigin {
+                original: TimedOriginal {
+                    stream,
+                    epoch: Epoch(2),
+                    at: Lsn(4),
+                    payload_sha256: [2; 32],
+                    exclusive_journal_cutoff_micros: 20,
+                    original_receiver_certificate_sha256: [3; 32],
+                },
+                ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
+                proposal: 17,
+            },
+            samples: [sample, sample],
+        })
+    }
+
+    fn view(stream: StreamId) -> StreamView {
+        StreamView {
+            promised: Some((
+                Epoch(2),
+                Identity::from_static("urn:logkeeper:client:1"),
+                17,
+            )),
+            synced: Some(Epoch(2)),
+            tail: Lsn(2),
+            floor: Lsn(1),
+            head: Lsn(1),
+            chain_tail: LinkIndex(3),
+            chain_head: LinkIndex(2),
+            certified: Some(certificate(stream)),
+            ledger_complete: true,
+            idle_ms: 1500,
+            runs: vec![EpochRun {
+                epoch: Epoch(2),
+                first: Lsn(1),
+                last: Lsn(2),
+            }],
+            ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
+            learner: true,
+        }
+    }
+
+    fn requests(stream: StreamId) -> Vec<Request> {
         let epoch = Epoch(2);
         let ensemble = [KeeperId(1), KeeperId(2), KeeperId(3)];
-        let records = vec![Bytes::new(), Bytes::from_static(b"record")];
-        let runs = vec![EpochRun {
-            epoch,
-            first: Lsn(1),
-            last: Lsn(2),
-        }];
-        for request in [
-            Request::Create { stream, ensemble },
+        let entries = vec![
+            Entry::Records(vec![Bytes::new(), Bytes::from_static(b"record")]),
+            Entry::Link(link(stream)),
+            Entry::Timed {
+                evidence: evidence(stream),
+                payload: Bytes::from_static(b"timed"),
+            },
+        ];
+        let certified = Some(Certified {
+            head: certificate(stream),
+            links: vec![certified_link(stream)],
+        });
+        let genesis = Genesis::new(Bytes::from_static(b"genesis bytes"));
+        vec![
+            Request::Create { genesis },
+            Request::Join {
+                stream,
+                authority: authority(stream),
+            },
             Request::Seal {
                 stream,
                 epoch,
                 proposal: 17,
+                chain_head: LinkIndex(2),
+                certified: certified.clone(),
+                ensemble,
+            },
+            Request::Seal {
+                stream,
+                epoch,
+                proposal: 17,
+                chain_head: LinkIndex(0),
+                certified: None,
                 ensemble,
             },
             Request::Sync {
@@ -935,17 +1712,31 @@ mod tests {
                 epoch,
                 from: Lsn(1),
                 floor: Lsn(1),
-                records: records.clone(),
-                runs: runs.clone(),
+                entries: entries.clone(),
+                leaves: vec![leaf(stream, false), leaf(stream, true)],
                 head: Lsn(2),
+                chain_head: LinkIndex(1),
                 complete: true,
+                certified: certified.clone(),
+                runs: view(stream).runs,
             },
             Request::Append {
                 stream,
                 epoch,
                 at: Lsn(1),
-                records,
+                entries,
                 head: Lsn(1),
+                chain_head: LinkIndex(1),
+                certified,
+            },
+            Request::Append {
+                stream,
+                epoch,
+                at: Lsn(3),
+                entries: Vec::new(),
+                head: Lsn(2),
+                chain_head: LinkIndex(0),
+                certified: None,
             },
             Request::Trim {
                 stream,
@@ -965,6 +1756,40 @@ mod tests {
                 max: 5,
                 wait_ms: 10,
             },
+            Request::Chain {
+                stream,
+                from: LinkIndex(1),
+            },
+            Request::Leaves {
+                stream,
+                from: Lsn(1),
+                max: 64,
+            },
+            Request::Path {
+                stream,
+                at: Lsn(2),
+                size: Lsn(5),
+            },
+            Request::Consistency {
+                stream,
+                earlier: Lsn(2),
+                later: Lsn(5),
+            },
+            Request::StageOriginal {
+                stream,
+                original: evidence(stream).origin.original,
+                payload: Bytes::from_static(b"timed"),
+            },
+            Request::List {
+                cursor: stream,
+                member: KeeperId(3),
+                max: 64,
+            },
+            Request::Discard {
+                stream,
+                authority: authority(stream),
+            },
+            Request::CreateCopy { stream, ensemble },
             Request::Delete { stream, ensemble },
             Request::Replace {
                 stream,
@@ -972,33 +1797,101 @@ mod tests {
                 from: ensemble,
                 to: [KeeperId(1), KeeperId(2), KeeperId(4)],
             },
-            Request::List {
+            Request::AppendOriginal {
                 stream,
-                member: KeeperId(3),
-                max: 64,
+                evidence: evidence(stream),
+                payload: Bytes::from_static(b"timed"),
+                head: Lsn(3),
             },
+            Request::SyncOriginal {
+                stream,
+                epoch,
+                floor: Lsn(1),
+                evidence: evidence(stream),
+                payload: Bytes::from_static(b"timed"),
+                head: Lsn(3),
+            },
+            Request::ProveOriginal { stream, at: Lsn(4) },
             Request::Authenticated {
                 stream,
                 request: Bytes::from_static(b"\x01\x02"),
             },
-        ] {
-            let body = encode_request(&request).unwrap();
-            assert_eq!(decode_request(body.clone()).unwrap(), request);
-            assert!(decode_request(body.slice(..body.len() - 1)).is_err());
-        }
+        ]
+    }
 
-        let view = StreamView {
-            promised: Some((epoch, Identity::from_static("urn:logkeeper:client:1"), 17)),
-            synced: Some(epoch),
-            tail: Lsn(2),
-            floor: Lsn(1),
-            head: Lsn(1),
-            runs,
-            ensemble,
-            learner: true,
-        };
-        let refusals = [
-            Refusal::Fenced { promised: epoch },
+    fn replies(stream: StreamId) -> Vec<Reply> {
+        vec![
+            Reply::Created,
+            Reply::Joined,
+            Reply::Sealed {
+                view: view(stream),
+                shares: vec![share(1)],
+            },
+            Reply::Synced {
+                tail: Lsn(2),
+                shares: vec![share(1), share(2)],
+                admission: Some(share(4)),
+            },
+            Reply::Synced {
+                tail: Lsn(2),
+                shares: Vec::new(),
+                admission: None,
+            },
+            Reply::Appended {
+                tail: Lsn(2),
+                chain_tail: LinkIndex(1),
+                shares: vec![share(2)],
+                admission: Some(share(4)),
+            },
+            Reply::Trimmed { floor: Lsn(1) },
+            Reply::Checked(view(stream)),
+            Reply::Records {
+                floor: Lsn(1),
+                records: vec![(Lsn(1), Bytes::from_static(b"record"))],
+                head: Lsn(1),
+            },
+            Reply::Entries {
+                floor: Lsn(1),
+                entries: vec![
+                    Entry::Records(vec![Bytes::from_static(b"record")]),
+                    Entry::Link(link(stream)),
+                ],
+                head: Lsn(1),
+            },
+            Reply::Chain {
+                genesis: Genesis::new(Bytes::from_static(b"genesis")),
+                links: vec![certified_link(stream)],
+            },
+            Reply::Leaves {
+                leaves: vec![leaf(stream, true)],
+            },
+            Reply::Path {
+                leaf: leaf(stream, false),
+                path: vec![[1; 32]],
+            },
+            Reply::Consistency {
+                root: [2; 32],
+                path: vec![[3; 32], [4; 32]],
+            },
+            Reply::OriginalSample(evidence(stream).samples[0]),
+            Reply::Listed {
+                streams: vec![(stream, [KeeperId(1), KeeperId(2), KeeperId(3)])],
+            },
+            Reply::Discarded,
+            Reply::OriginalRecord {
+                evidence: evidence(stream),
+                payload: Bytes::from_static(b"timed"),
+            },
+            Reply::OriginalEvidence(evidence(stream)),
+            Reply::Deleted,
+            Reply::Replaced,
+            Reply::Authenticated(Bytes::from_static(b"\x03")),
+        ]
+    }
+
+    fn refusals(stream: StreamId) -> Vec<Refusal> {
+        vec![
+            Refusal::Fenced { promised: Epoch(2) },
             Refusal::NotSynced,
             Refusal::Gap { head: Lsn(2) },
             Refusal::Conflict { head: Lsn(2) },
@@ -1009,39 +1902,117 @@ mod tests {
             Refusal::NotFound,
             Refusal::Deleted,
             Refusal::Unauthorized,
-            Refusal::WrongEnsemble { ensemble },
-        ];
-        let replies = [
-            Reply::Created,
-            Reply::Sealed(view.clone()),
-            Reply::Synced { tail: Lsn(2) },
-            Reply::Appended { tail: Lsn(2) },
-            Reply::Trimmed { floor: Lsn(1) },
-            Reply::Checked(view),
-            Reply::Records {
-                floor: Lsn(1),
-                records: vec![(Lsn(1), Bytes::from_static(b"record"))],
-                head: Lsn(1),
+            Refusal::Stale {
+                links: vec![certified_link(stream)],
             },
-            Reply::Deleted,
-            Reply::Replaced,
-            Reply::Listed {
-                streams: vec![(stream, ensemble), (StreamId(9), ensemble)],
+            Refusal::Departed,
+            Refusal::WrongEnsemble {
+                ensemble: [KeeperId(1), KeeperId(2), KeeperId(3)],
             },
-            Reply::Authenticated(Bytes::from_static(b"\x03")),
-        ];
-        for reply in replies
+        ]
+    }
+
+    #[test]
+    fn round_trips_every_keeper_message() {
+        let stream = StreamId(6);
+        for request in requests(stream) {
+            let body = encode_request(&request).unwrap();
+            assert_eq!(decode_request(body.clone()).unwrap(), request);
+            assert!(
+                decode_request(body.slice(..body.len() - 1)).is_err(),
+                "decoded a truncated {request:?}"
+            );
+        }
+        for reply in replies(stream)
             .into_iter()
-            .chain(refusals.into_iter().map(Reply::Refused))
+            .chain(refusals(stream).into_iter().map(Reply::Refused))
         {
             let body = encode_reply(&reply).unwrap();
             assert_eq!(decode_reply(body.clone()).unwrap(), reply);
-            assert!(decode_reply(body.slice(..body.len() - 1)).is_err());
+            assert!(
+                decode_reply(body.slice(..body.len() - 1)).is_err(),
+                "decoded a truncated {reply:?}"
+            );
         }
+        let view = view(stream);
+        assert_eq!(
+            decode_checkpoint_view(encode_checkpoint_view(&view).unwrap()).unwrap(),
+            view
+        );
         assert!(
             decode_reply(Bytes::from_static(&[0, 0])).is_err(),
             "accepted trailing reply bytes"
         );
+    }
+
+    #[test]
+    fn a_create_names_its_genesis_stream() {
+        let genesis = Genesis::new(Bytes::from_static(b"genesis bytes"));
+        let request = Request::Create {
+            genesis: genesis.clone(),
+        };
+        assert_eq!(stream(&request), genesis.stream_id());
+        let mut frame = RequestFrame::from(&request);
+        frame.stream = encode_id(genesis.stream_id().0 ^ 1);
+        assert!(
+            decode_request(encode(&frame, MAX_FRAME_BYTES).unwrap()).is_err(),
+            "decoded a create whose frame names another stream"
+        );
+    }
+
+    #[test]
+    fn an_entry_holds_exactly_one_kind() {
+        let stream = StreamId(6);
+        let link = Bytes::from(link(stream).bytes());
+        for entry in [
+            EntryFrame::default(),
+            EntryFrame {
+                records: vec![Bytes::from_static(b"r")],
+                link: Some(link.clone()),
+                ..EntryFrame::default()
+            },
+            EntryFrame {
+                link: Some(link.slice(1..)),
+                ..EntryFrame::default()
+            },
+        ] {
+            let frame = RequestFrame::from(&Request::Append {
+                stream,
+                epoch: Epoch(1),
+                at: Lsn(1),
+                entries: Vec::new(),
+                head: Lsn(0),
+                chain_head: LinkIndex(0),
+                certified: None,
+            });
+            let Some(RequestBody::Append(mut body)) = frame.body.clone() else {
+                unreachable!()
+            };
+            body.entries = vec![entry];
+            let frame = RequestFrame {
+                body: Some(RequestBody::Append(body)),
+                ..frame
+            };
+            assert!(decode_request(encode(&frame, MAX_FRAME_BYTES).unwrap()).is_err());
+        }
+        // Wrong-length digests, signatures and IDs never decode.
+        let mut reply = ReplyFrame::from(&Reply::Synced {
+            tail: Lsn(1),
+            shares: vec![share(1)],
+            admission: None,
+        });
+        if let Some(ReplyBody::Synced(body)) = &mut reply.body {
+            body.shares[0].signature = Bytes::from_static(&[0; 63]);
+        }
+        assert!(decode_reply(encode(&reply, MAX_FRAME_BYTES).unwrap()).is_err());
+        let mut reply = ReplyFrame::from(&Reply::Consistency {
+            root: [0; 32],
+            path: Vec::new(),
+        });
+        if let Some(ReplyBody::Consistency(body)) = &mut reply.body {
+            body.root = Bytes::from_static(&[0; 31]);
+        }
+        assert!(decode_reply(encode(&reply, MAX_FRAME_BYTES).unwrap()).is_err());
     }
 
     #[test]
@@ -1054,8 +2025,10 @@ mod tests {
                     ensemble: encode_ensemble(&ensemble),
                     epoch: 2,
                     proposal: proposal.clone(),
+                    chain_head: 0,
+                    certified: None,
                 })),
-                batch: Vec::new(),
+                envelope: Vec::new(),
             };
             let view = View {
                 promised: Some(Promise {
@@ -1072,8 +2045,8 @@ mod tests {
                 "decoded a Seal without a valid proposal ID"
             );
             let reply = ReplyFrame {
-                body: Some(ReplyBody::Sealed(view.clone())),
-                batch: Vec::new(),
+                body: Some(ReplyBody::Checked(view.clone())),
+                envelope: Vec::new(),
             };
             assert!(
                 decode_reply(encode(&reply, MAX_FRAME_BYTES).unwrap()).is_err(),
@@ -1087,7 +2060,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_envelopes_round_trip_and_reject_nesting() {
+    fn envelopes_round_trip_and_reject_empty_or_nested() {
         let stream = StreamId(6);
         let check = Request::Check {
             stream,
@@ -1097,14 +2070,21 @@ mod tests {
             stream: StreamId(7),
             epoch: Epoch(1),
             at: Lsn(1),
-            records: vec![Bytes::from_static(b"record")],
+            entries: records_entries(vec![Bytes::from_static(b"record")]),
             head: Lsn(0),
+            chain_head: LinkIndex(0),
+            certified: None,
         };
-        let batch = Request::Batch(vec![check.clone(), append]);
-        let body = encode_request(&batch).unwrap();
-        assert_eq!(decode_request(body).unwrap(), batch);
-        let replies = Reply::Batch(vec![
-            Reply::Appended { tail: Lsn(1) },
+        let envelope = Request::Envelope(vec![check.clone(), append]);
+        let body = encode_request(&envelope).unwrap();
+        assert_eq!(decode_request(body).unwrap(), envelope);
+        let replies = Reply::Envelope(vec![
+            Reply::Appended {
+                tail: Lsn(1),
+                chain_tail: LinkIndex(0),
+                shares: Vec::new(),
+                admission: None,
+            },
             Reply::Refused(Refusal::NotFound),
         ]);
         assert_eq!(
@@ -1112,21 +2092,21 @@ mod tests {
             replies
         );
         for malformed in [
-            Request::Batch(Vec::new()),
-            Request::Batch(vec![Request::Batch(vec![check.clone()])]),
+            Request::Envelope(Vec::new()),
+            Request::Envelope(vec![Request::Envelope(vec![check.clone()])]),
         ] {
             assert!(encode_request(&malformed).is_err(), "encoded {malformed:?}");
         }
-        assert!(encode_reply(&Reply::Batch(Vec::new())).is_err());
-        assert!(encode_reply(&Reply::Batch(vec![replies.clone()])).is_err());
+        assert!(encode_reply(&Reply::Envelope(Vec::new())).is_err());
+        assert!(encode_reply(&Reply::Envelope(vec![replies.clone()])).is_err());
         // Hand-built frames that the encoder refuses must not decode either.
         let nested = RequestFrame {
             stream: Bytes::new(),
             body: None,
-            batch: vec![RequestFrame::from(&Request::Batch(vec![check.clone()]))],
+            envelope: vec![RequestFrame::from(&Request::Envelope(vec![check.clone()]))],
         };
         let mixed = RequestFrame {
-            batch: vec![RequestFrame::from(&check)],
+            envelope: vec![RequestFrame::from(&check)],
             ..RequestFrame::from(&check)
         };
         for frame in [nested, mixed] {
@@ -1134,15 +2114,39 @@ mod tests {
         }
         let nested = ReplyFrame {
             body: None,
-            batch: vec![ReplyFrame::from(&replies)],
+            envelope: vec![ReplyFrame::from(&replies)],
         };
         assert!(decode_reply(encode(&nested, MAX_FRAME_BYTES).unwrap()).is_err());
         assert_eq!(
-            batched_request_len(&check),
-            encode_request(&Request::Batch(vec![check.clone()]))
+            enveloped_request_len(&check),
+            encode_request(&Request::Envelope(vec![check.clone()]))
                 .unwrap()
                 .len()
         );
+    }
+
+    #[test]
+    fn frames_are_limited() {
+        let stream = StreamId(6);
+        let oversized = Request::Append {
+            stream,
+            epoch: Epoch(1),
+            at: Lsn(1),
+            entries: records_entries(vec![Bytes::from(vec![0; MAX_FRAME_BYTES])]),
+            head: Lsn(0),
+            chain_head: LinkIndex(0),
+            certified: None,
+        };
+        assert!(encode_request(&oversized).is_err());
+        let oversized = Reply::Records {
+            floor: Lsn(1),
+            records: vec![(Lsn(1), Bytes::from(vec![0; MAX_FRAME_BYTES]))],
+            head: Lsn(1),
+        };
+        assert!(encode_reply(&oversized).is_err());
+        assert!(decode_request(Bytes::new()).is_err());
+        assert!(decode_request(Bytes::from(vec![0; MAX_FRAME_BYTES + 1])).is_err());
+        assert!(decode_reply(Bytes::new()).is_err());
     }
 
     #[tokio::test]

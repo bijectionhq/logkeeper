@@ -1,6 +1,6 @@
 use super::*;
 use bytes::Bytes;
-use journal_contract::Epoch;
+use crate::stream::consensus::legacy::Epoch;
 use openraft::{EntryPayload, async_runtime::WatchReceiver, raft::AppendEntriesRequest};
 use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
 use uuid::Uuid;
@@ -1153,7 +1153,7 @@ async fn damaged_snapshot_is_scoped_and_only_the_selected_bytes_repair_it() {
     };
     flip();
     let engine = &cluster.running[&victim].engine;
-    let identity = Identity::Client(journal_contract::Identity::from(OWNER));
+    let identity = Identity::Client(crate::stream::consensus::legacy::Identity::from(OWNER));
     let read = |stream| Request::Read {
         stream,
         from: Lsn(1),

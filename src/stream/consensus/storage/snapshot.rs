@@ -16,7 +16,7 @@ use std::{
 
 use bincode::Options;
 use futures::TryStreamExt;
-use journal_contract::{Epoch, JournalError, Lsn, Page, RecoveryFence, StreamId};
+use crate::stream::consensus::legacy::{Epoch, JournalError, Lsn, Page, RecoveryFence, StreamId};
 use openraft::{
     EntryPayload, OptionalSend, RaftSnapshotBuilder,
     storage::{EntryResponder, RaftStateMachine},
@@ -691,13 +691,13 @@ impl StateMachine {
 
     pub fn selected_checkpoint(
         &self,
-    ) -> journal_contract::Result<Option<journal_contract::CheckpointReceipt>> {
+    ) -> crate::stream::consensus::legacy::Result<Option<crate::stream::consensus::legacy::CheckpointReceipt>> {
         self.inner.applied.read().state.selected_checkpoint()
     }
 
     pub fn checkpoint_custody(
         &self,
-    ) -> journal_contract::Result<Option<journal_contract::CheckpointCustody>> {
+    ) -> crate::stream::consensus::legacy::Result<Option<crate::stream::consensus::legacy::CheckpointCustody>> {
         self.inner.applied.read().state.checkpoint_custody()
     }
 
@@ -970,7 +970,7 @@ impl StateMachine {
         Some(result)
     }
 
-    pub fn head(&self) -> journal_contract::Result<Lsn> {
+    pub fn head(&self) -> crate::stream::consensus::legacy::Result<Lsn> {
         if !self.healthy() {
             return Err(if self.is_quarantined() {
                 JournalError::Corrupted
@@ -981,7 +981,7 @@ impl StateMachine {
         self.inner.applied.read().state.head()
     }
 
-    pub fn recovery_fence(&self) -> journal_contract::Result<Option<RecoveryFence>> {
+    pub fn recovery_fence(&self) -> crate::stream::consensus::legacy::Result<Option<RecoveryFence>> {
         self.head()?;
         self.inner.applied.read().state.recovery_fence()
     }
@@ -990,7 +990,7 @@ impl StateMachine {
     /// of it, from the applied image.
     pub fn recorded_recovery(
         &self,
-    ) -> journal_contract::Result<Option<(RecoveryFence, crate::stream::consensus::state::Recorded)>>
+    ) -> crate::stream::consensus::legacy::Result<Option<(RecoveryFence, crate::stream::consensus::state::Recorded)>>
     {
         self.head()?;
         Ok(self.inner.applied.read().state.recorded_recovery())
@@ -1003,7 +1003,7 @@ impl StateMachine {
         self.inner.applied.read().state.recoveries()
     }
 
-    pub async fn page(&self, from: Lsn, limit: usize) -> journal_contract::Result<Page> {
+    pub async fn page(&self, from: Lsn, limit: usize) -> crate::stream::consensus::legacy::Result<Page> {
         if self.is_quarantined() {
             return Err(JournalError::Corrupted);
         }
@@ -1147,20 +1147,20 @@ impl StateMachine {
 
     pub fn placement(
         &self,
-    ) -> journal_contract::Result<(Lsn, Configuration, Option<u64>, Membership)> {
+    ) -> crate::stream::consensus::legacy::Result<(Lsn, Configuration, Option<u64>, Membership)> {
         let image = self.inner.applied.read();
         Ok((
             image.state.head()?,
             image
                 .configuration
-                .ok_or(journal_contract::JournalError::Unavailable)?,
+                .ok_or(crate::stream::consensus::legacy::JournalError::Unavailable)?,
             image.previous_revision,
             image.membership.clone(),
         ))
     }
 
     /// What a timed original stage checks, read from one applied image.
-    pub fn timed_view(&self, payload_len: usize) -> journal_contract::Result<TimedView> {
+    pub fn timed_view(&self, payload_len: usize) -> crate::stream::consensus::legacy::Result<TimedView> {
         if !self.healthy() {
             return Err(JournalError::Unavailable);
         }
@@ -1191,10 +1191,10 @@ impl StateMachine {
     /// (`decisions::written_step`).
     pub async fn written(
         &self,
-        epoch: journal_contract::Epoch,
+        epoch: crate::stream::consensus::legacy::Epoch,
         at: Lsn,
         payloads: Vec<bytes::Bytes>,
-    ) -> journal_contract::Result<Lsn> {
+    ) -> crate::stream::consensus::legacy::Result<Lsn> {
         if !self.healthy() {
             return Err(JournalError::Unavailable);
         }
@@ -1245,7 +1245,7 @@ impl StateMachine {
             let retained = entries
                 .iter()
                 .map(|record| {
-                    journal_contract::RecoveryEntry::decode(&record.load()?)
+                    crate::stream::consensus::legacy::RecoveryEntry::decode(&record.load()?)
                         .ok_or_else(|| invalid("retained recovery entry does not decode"))
                 })
                 .collect::<io::Result<Vec<_>>>()?;
@@ -1284,7 +1284,7 @@ impl StateMachine {
         }
     }
 
-    pub fn timed_record(&self, at: Lsn) -> journal_contract::Result<TimedRecord> {
+    pub fn timed_record(&self, at: Lsn) -> crate::stream::consensus::legacy::Result<TimedRecord> {
         if !self.healthy() {
             return Err(JournalError::Unavailable);
         }
@@ -1353,7 +1353,7 @@ impl StateMachine {
 
     pub fn placement_proof(
         &self,
-    ) -> journal_contract::Result<crate::stream::consensus::network::Proof> {
+    ) -> crate::stream::consensus::legacy::Result<crate::stream::consensus::network::Proof> {
         let image = self.inner.applied.read();
         let configuration = image.configuration.ok_or(JournalError::Unavailable)?;
         let joint = image
@@ -1839,7 +1839,7 @@ impl Inner {
                 };
                 let marker = match command {
                     Some(Command::RecoveryEntry { at, entry, .. }) => {
-                        journal_contract::RecoveryEntry::decode(entry).map(|marker| {
+                        crate::stream::consensus::legacy::RecoveryEntry::decode(entry).map(|marker| {
                             serde_json::json!({
                                 "at": at.0, "fenceHead": marker.fence.head.0,
                                 "epoch": marker.configuration_epoch, "loss": marker.loss_point.0,
@@ -2136,7 +2136,7 @@ fn read_selected(
 pub(in crate::stream::consensus) struct Replayed {
     pub configuration: Option<Configuration>,
     pub uniform: bool,
-    pub head: journal_contract::Result<Lsn>,
+    pub head: crate::stream::consensus::legacy::Result<Lsn>,
     pub epoch: Epoch,
     /// Offload progress, and the logical floor.
     pub offload: Option<crate::stream::consensus::state::OffloadView>,
@@ -2164,11 +2164,11 @@ pub(super) struct StreamStateView {
 
 /// A recorded recovery, as `inspect` reports it.
 pub(super) struct RecoveryView {
-    pub fence: journal_contract::RecoveryFence,
+    pub fence: crate::stream::consensus::legacy::RecoveryFence,
     pub configuration_epoch: u64,
     pub loss_point: Lsn,
     pub exact: bool,
-    pub source: journal_contract::RecoverySource,
+    pub source: crate::stream::consensus::legacy::RecoverySource,
     pub time_unix_ms: u64,
     /// Whether the typed entry is written: false while the fence waits for
     /// it.
@@ -2680,7 +2680,7 @@ fn read_image(
     };
     type Summarized = (
         Option<crate::stream::consensus::state::Recorded>,
-        Option<journal_contract::CheckpointCustody>,
+        Option<crate::stream::consensus::legacy::CheckpointCustody>,
         Recoveries,
     );
     let summarized: Option<Summarized> = if with_recoveries {
@@ -2703,7 +2703,7 @@ fn read_image(
     } else {
         None
     };
-    let custody: Option<journal_contract::CheckpointCustody> = if with_custody {
+    let custody: Option<crate::stream::consensus::legacy::CheckpointCustody> = if with_custody {
         Some(
             options()
                 .with_limit(MAX_MESSAGE)
@@ -2715,7 +2715,7 @@ fn read_image(
     };
     let mut stored = None;
     let custody = if with_authentication {
-        let (custody, frontier): (Option<journal_contract::CheckpointCustody>, authenticated::Frontier) =
+        let (custody, frontier): (Option<crate::stream::consensus::legacy::CheckpointCustody>, authenticated::Frontier) =
             options()
                 .with_limit(MAX_MESSAGE.saturating_add(authenticated::MAX_FRONTIER_BYTES))
                 .deserialize_from(&mut reader)

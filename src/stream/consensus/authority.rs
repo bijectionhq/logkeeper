@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -100,7 +100,7 @@ pub(super) enum Change {
 /// Where a recovered history's last kept record came from. The journal
 /// contract's type, so the stream's recovery entry carries the catalog's
 /// value; its encoding is the variant index, as before.
-pub use journal_contract::RecoverySource;
+pub use crate::stream::consensus::legacy::RecoverySource;
 
 /// The catalog's record of one recovery of a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +111,7 @@ pub struct RecoveryRecord {
     pub epoch: u64,
     /// The last record the recovered history kept. Records a writer was
     /// acknowledged above it are lost.
-    pub loss_point: journal_contract::Lsn,
+    pub loss_point: crate::stream::consensus::legacy::Lsn,
     pub source: RecoverySource,
     /// When the survivor committed the recovery, in Unix milliseconds.
     pub time_unix_ms: u64,
@@ -469,7 +469,7 @@ mod tests {
         let record = RecoveryRecord {
             stream: StreamId(9),
             epoch: 5,
-            loss_point: journal_contract::Lsn(7),
+            loss_point: crate::stream::consensus::legacy::Lsn(7),
             source: RecoverySource::Survivor,
             time_unix_ms: 1,
         };
@@ -526,7 +526,7 @@ mod tests {
         let record = RecoveryRecord {
             stream: StreamId(9),
             epoch: 5,
-            loss_point: journal_contract::Lsn(7),
+            loss_point: crate::stream::consensus::legacy::Lsn(7),
             source: RecoverySource::Survivor,
             time_unix_ms: 1,
         };

@@ -3,8 +3,8 @@
 use std::{fs::File, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::{
-    CheckpointAnchor, CheckpointHold, CheckpointInstallation, Epoch, Journal, JournalError, Lsn,
+use logkeeper::stream::consensus::legacy::{
+    CheckpointAnchor, CheckpointHold, CheckpointInstallation, Epoch, JournalError, Lsn,
     StreamId, WriterSessionId,
 };
 use logkeeper::stream::consensus::{

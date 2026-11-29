@@ -6,7 +6,7 @@ use std::{
     env,
     fs::File,
     io::{BufWriter, Write},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -23,7 +23,8 @@ use super::{Limits, Sweep, sweep_idle};
 use crate::stream::{wire::*, writer::Writer};
 use network::{Coverage, ENSEMBLE, Fault, LEARNER, Network, random, sleep};
 
-const STREAM: StreamId = StreamId(1);
+static STREAM_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(1, ENSEMBLE));
+static STREAM: LazyLock<StreamId> = LazyLock::new(|| STREAM_GENESIS.stream_id());
 static OLD: Identity = Identity::from_static("urn:logkeeper:client:1");
 static NEW: Identity = Identity::from_static("urn:logkeeper:client:2");
 static READER: Identity = Identity::from_static("urn:logkeeper:client:3");
@@ -33,6 +34,7 @@ const E3: Epoch = Epoch(3);
 const LIMITS: ContractLimits = ContractLimits {
     max_record_bytes: 96,
     stream_quota_bytes: 512,
+    max_append_bytes: usize::MAX,
 };
 const FAULTS: [Fault; 9] = [
     Fault::RequestLoss,
@@ -98,12 +100,15 @@ impl<'a> History<'a> {
     }
     async fn call(&self, writer: &Writer, caller: &Identity, op: Op) -> Outcome {
         let invocation = self.tick();
-        let result = op.call(writer, STREAM).await;
-        if let (Op::Append(_, at, payload), Ok(Value::Position(_))) = (&op, &result) {
+        let result = op.call(writer, *STREAM).await;
+        if let (Op::Append(_, at, records), Ok(Value::Position(_))) = (&op, &result) {
+            let [payload] = records.as_slice() else {
+                unreachable!("the simulation appends one record per call");
+            };
             assert!(
                 self.network.copies(
                     &[ENSEMBLE[0], ENSEMBLE[1], ENSEMBLE[2], LEARNER],
-                    STREAM,
+                    *STREAM,
                     *at,
                     payload,
                     true
@@ -124,7 +129,7 @@ impl<'a> History<'a> {
         result
     }
 
-    /// Record a seal of `STREAM` sent by a proposer outside the history, such as the
+    /// Record a seal of `*STREAM` sent by a proposer outside the history, such as the
     /// repairer. It is unacknowledged: it may take effect at any point after it was
     /// sent, or never. Without it, a writer fenced by that proposer would report an
     /// epoch that no call in the history sealed.
@@ -170,9 +175,9 @@ impl<'a> History<'a> {
             .1
             .iter()
             .filter_map(|call| match (&call.op, &call.result) {
-                (Op::Append(_, at, bytes), Ok(Value::Position(end))) => {
+                (Op::Append(_, at, records), Ok(Value::Position(end))) => {
                     assert_eq!(at, end, "append acknowledged another LSN");
-                    Some((*at, bytes.clone()))
+                    Some((*at, records[0].clone()))
                 }
                 _ => None,
             })
@@ -223,7 +228,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     let first = payload(seed, 1);
     let second = payload(seed, 2);
 
-    history.call(&old, &OLD, Op::Create).await.unwrap();
+    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
     sleep(18).await;
     assert_eq!(
         position(history.call(&old, &OLD, Op::Seal(E1)).await),
@@ -237,7 +242,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     assert_eq!(
         position(
             history
-                .call(&old, &OLD, Op::Append(E1, Lsn(1), first.clone()))
+                .call(&old, &OLD, Op::Append(E1, Lsn(1), vec![first.clone()]))
                 .await
         ),
         Lsn(1)
@@ -250,12 +255,12 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         let survivors: Vec<_> = ENSEMBLE.into_iter().filter(|&id| id != target).collect();
         network.restart_survivors();
         assert_eq!(
-            network.copies(&survivors, STREAM, Lsn(1), &first, false),
+            network.copies(&survivors, *STREAM, Lsn(1), &first, false),
             1,
             "disk loss witness must begin repair with one copy (seed {seed})"
         );
         let survivors: [KeeperId; 2] = survivors.try_into().unwrap();
-        let plan = Sweep::new(STREAM, ENSEMBLE, survivors, LEARNER, E2);
+        let plan = Sweep::new(*STREAM, ENSEMBLE, survivors, LEARNER, E2);
         let next = ENSEMBLE.map(|id| if id == target { LEARNER } else { id });
         let transport = network.client(&NEW);
         let split = SplitInstall {
@@ -274,10 +279,12 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
             "replacement did not repair both survivors before splitting (seed {seed}): {outcome:?}"
         );
         let stale_seal = Request::Seal {
-            stream: STREAM,
+            stream: *STREAM,
             ensemble: ENSEMBLE,
             epoch: Epoch(9),
             proposal: 1,
+            chain_head: LinkIndex(0),
+            certified: None,
         };
         assert_eq!(
             network
@@ -301,12 +308,12 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
             });
         network.hit("keeper replacement");
         assert_eq!(
-            network.copies(&survivors, STREAM, Lsn(1), &first, false),
+            network.copies(&survivors, *STREAM, Lsn(1), &first, false),
             2,
             "durability: both survivors must hold the record after repair (seed {seed})"
         );
         assert_eq!(
-            network.copies(&[LEARNER], STREAM, Lsn(1), &first, false),
+            network.copies(&[LEARNER], *STREAM, Lsn(1), &first, false),
             1,
             "durability: replacement must install the record (seed {seed})"
         );
@@ -327,8 +334,8 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         // sweep's E2 seal is outside the history, so this probe stays out of it too.
         assert!(
             matches!(
-                Op::Append(E1, Lsn(2), payload(seed, 5))
-                    .call(&old, STREAM)
+                Op::Append(E1, Lsn(2), vec![payload(seed, 5)])
+                    .call(&old, *STREAM)
                     .await,
                 Err(JournalError::Fenced { .. } | JournalError::Unavailable)
             ),
@@ -340,7 +347,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         }
         let race_seal = random(&mut rng) % 4 == 0;
         let (appended, _, _, _) = tokio::join!(
-            history.call(&old, &OLD, Op::Append(E1, Lsn(2), second)),
+            history.call(&old, &OLD, Op::Append(E1, Lsn(2), vec![second])),
             history.call(&reader, &READER, Op::Head),
             history.call(&reader, &READER, Op::Read(Lsn(1), 4)),
             async {
@@ -368,7 +375,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
 
     for (at, bytes) in history.acknowledged() {
         assert!(
-            network.copies(&ensemble, STREAM, at, &bytes, false) >= 1,
+            network.copies(&ensemble, *STREAM, at, &bytes, false) >= 1,
             "durability: acknowledged record {at:?} vanished from recovered WALs (seed {seed})"
         );
     }
@@ -384,7 +391,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         .unwrap();
     for (at, bytes) in history.acknowledged() {
         assert!(
-            network.copies(&ensemble, STREAM, at, &bytes, true) >= 2,
+            network.copies(&ensemble, *STREAM, at, &bytes, true) >= 2,
             "durability: recovery omitted acknowledged record {at:?} (seed {seed})"
         );
     }
@@ -392,12 +399,12 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     let at = Lsn(end.0 + 1);
     let record = payload(seed, 3);
     let (written, _, _, _) = tokio::join!(
-        history.call(&new, &NEW, Op::Append(epoch, at, record.clone())),
+        history.call(&new, &NEW, Op::Append(epoch, at, vec![record.clone()])),
         history.call(&reader, &READER, Op::Head),
         history.call(&reader, &READER, Op::Read(Lsn(1), 8)),
         async {
             if !replacing {
-                return Some(history.call(&old, &OLD, Op::Append(E1, at, first)).await);
+                return Some(history.call(&old, &OLD, Op::Append(E1, at, vec![first])).await);
             }
             None
         }
@@ -408,12 +415,12 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         "recovered writer must append (seed {seed})"
     );
     let (retried, _, _) = tokio::join!(
-        history.call(&new, &NEW, Op::Append(epoch, at, record)),
-        history.call(&new, &NEW, Op::Append(epoch, at, payload(seed, 4))),
+        history.call(&new, &NEW, Op::Append(epoch, at, vec![record])),
+        history.call(&new, &NEW, Op::Append(epoch, at, vec![payload(seed, 4)])),
         history.call(
             &new,
             &NEW,
-            Op::Append(epoch, Lsn(at.0 + 2), Bytes::from_static(b"gap"))
+            Op::Append(epoch, Lsn(at.0 + 2), vec![Bytes::from_static(b"gap")])
         ),
     );
     assert_eq!(position(retried), at);
@@ -433,7 +440,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         .unwrap();
     history.call(&new, &NEW, Op::Delete).await.unwrap();
     history.call(&reader, &READER, Op::Head).await.ok();
-    history.call(&new, &NEW, Op::Create).await.ok();
+    history.call(&new, &NEW, Op::Create(STREAM_GENESIS.clone())).await.ok();
     history.check(seed);
     // Let detached copies of a final quorum request finish before the next seed.
     sleep(20).await;

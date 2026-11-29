@@ -458,9 +458,19 @@ fn trace_row(
     use std::fmt::Write;
     let ensemble = |e: &[KeeperId; 3]| format!("{} {} {}", e[0].0, e[1].0, e[2].0);
     let (verb, fields) = match request {
-        Request::Create { ensemble: e, .. } => ("create", ensemble(e)),
+        Request::Create { genesis } => (
+            "create",
+            ensemble(
+                &journal_history::StreamGenesis::parse(genesis)
+                    .expect("simulated geneses parse")
+                    .ensemble
+                    .map(|member| member.keeper),
+            ),
+        ),
+        Request::CreateCopy { ensemble: e, .. } => ("create", ensemble(e)),
         Request::Seal { epoch, ensemble: e, .. } => ("seal", format!("{} {}", epoch.0, ensemble(e))),
-        Request::Sync { epoch, floor, from, records, runs, head, complete, .. } => {
+        Request::Sync { epoch, floor, from, entries, runs, head, complete, .. } => {
+            let records = interim_records(entries).expect("the simulator syncs records only");
             let mut fields = format!(
                 "{} {} {} {} {} {}",
                 epoch.0, floor.0, from.0, records.len(), head.0, u8::from(*complete)
@@ -468,9 +478,15 @@ fn trace_row(
             trace_runs(&mut fields, runs);
             ("sync", fields)
         }
-        Request::Append { epoch, at, records, head, .. } => (
+        Request::Append { epoch, at, entries, head, .. } => (
             "append",
-            format!("{} {} {} {}", epoch.0, at.0, records.len(), head.0),
+            format!(
+                "{} {} {} {}",
+                epoch.0,
+                at.0,
+                interim_records(entries).expect("the simulator appends records only").len(),
+                head.0
+            ),
         ),
         Request::Trim { epoch, through, .. } => ("trim", format!("{} {}", epoch.0, through.0)),
         Request::Check { epoch, .. } => ("check", format!("{}", epoch.0)),
@@ -488,10 +504,16 @@ fn trace_row(
         | Request::AppendOriginal { .. }
         | Request::SyncOriginal { .. }
         | Request::ProveOriginal { .. }
-        | Request::Authenticated { .. } => {
+        | Request::Authenticated { .. }
+        | Request::Join { .. }
+        | Request::Chain { .. }
+        | Request::Leaves { .. }
+        | Request::Path { .. }
+        | Request::Consistency { .. }
+        | Request::Discard { .. } => {
             unreachable!("the trace schema covers ordinary operations")
         }
-        Request::Batch(_) => unreachable!("the simulator delivers single requests"),
+        Request::Envelope(_) => unreachable!("the simulator delivers single requests"),
     };
     let mut row = format!(
         "{verb} {} {} {caller} {before} {after} {fields}",
@@ -506,12 +528,12 @@ fn trace_row(
             }
             Reply::Refused(_) => row.push_str(" 0"),
             Reply::Created => row.push_str(" 1"),
-            Reply::Sealed(view) => {
+            Reply::Sealed { view, .. } => {
                 row.push_str(" 2");
                 trace_view(&mut row, view, identities);
             }
-            Reply::Synced { tail } => write!(row, " 3 {}", tail.0).unwrap(),
-            Reply::Appended { tail } => write!(row, " 4 {}", tail.0).unwrap(),
+            Reply::Synced { tail, .. } => write!(row, " 3 {}", tail.0).unwrap(),
+            Reply::Appended { tail, .. } => write!(row, " 4 {}", tail.0).unwrap(),
             Reply::Trimmed { floor } => write!(row, " 5 {}", floor.0).unwrap(),
             Reply::Checked(view) => {
                 row.push_str(" 6");
@@ -529,10 +551,17 @@ fn trace_row(
             Reply::OriginalSample(_)
             | Reply::OriginalRecord { .. }
             | Reply::OriginalEvidence(_)
-            | Reply::Authenticated(_) => {
+            | Reply::Authenticated(_)
+            | Reply::Joined
+            | Reply::Entries { .. }
+            | Reply::Chain { .. }
+            | Reply::Leaves { .. }
+            | Reply::Path { .. }
+            | Reply::Consistency { .. }
+            | Reply::Discarded => {
                 unreachable!("the trace schema covers ordinary operations")
             }
-            Reply::Batch(_) => unreachable!("the simulator delivers single requests"),
+            Reply::Envelope(_) => unreachable!("the simulator delivers single requests"),
         },
     }
     row
@@ -550,7 +579,7 @@ impl Transport for Client {
                 let mut state = network.state.lock();
                 state.sent += 1;
                 let fault = if state.fault.is_some_and(|(target, _)| target == keeper)
-                    && matches!(&request, Request::Append { records, .. } if !records.is_empty())
+                    && matches!(&request, Request::Append { entries, .. } if !entries.is_empty())
                 {
                     let fault = state.fault.take().unwrap().1;
                     state.hit(fault.name());

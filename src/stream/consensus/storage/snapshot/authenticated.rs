@@ -11,7 +11,7 @@
 use std::{any::Any, io, sync::Arc};
 
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

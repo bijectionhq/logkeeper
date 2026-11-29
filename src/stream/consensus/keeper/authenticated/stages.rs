@@ -334,7 +334,7 @@ impl Engine {
             return Ok(failure(JournalError::Fenced {
                 current: state
                     .writer
-                    .map_or(journal_contract::Epoch(0), |(current, _)| current.epoch),
+                    .map_or(crate::stream::consensus::legacy::Epoch(0), |(current, _)| current.epoch),
             }));
         }
         let epoch = fence.epoch.0;

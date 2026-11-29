@@ -628,7 +628,7 @@ async fn snapshot(cluster: &Cluster, keeper: Uuid, stream: StreamId) -> Arc<Grou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpoint_custody_pins_the_exact_cut_across_snapshot_and_restart() {
-    use journal_contract::{
+    use crate::stream::consensus::legacy::{
         CheckpointAnchor, CheckpointHold, CheckpointInstallation, WriterSessionId,
     };
     use sha2::{Digest, Sha256};
@@ -770,7 +770,7 @@ async fn checkpoint_custody_pins_the_exact_cut_across_snapshot_and_restart() {
 /// and restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recovery_leaves_one_typed_entry_that_no_append_can_forge() {
-    use journal_contract::{Journal, RecoveryEntry, RecoveryFence, RecoverySource};
+    use crate::stream::consensus::legacy::{RecoveryEntry, RecoveryFence, RecoverySource};
 
     let mut cluster = Cluster::start_replicated().await;
     cluster.finalize().await;
@@ -906,7 +906,7 @@ async fn a_recovery_leaves_one_typed_entry_that_no_append_can_forge() {
     // The writer's acknowledgement writes the entry with its marker inside
     // and clears exactly that fence.
     let contract = super::recovery::contract_journal(&cluster, &cluster.credentials, report.voters);
-    let generic: &dyn Journal = &contract;
+    let generic = &contract;
     assert_eq!(generic.recovery_fence(stream).await, Ok(Some(active)));
     let stale = RecoveryFence {
         epoch: Epoch(active.epoch.0 - 1),
@@ -1020,7 +1020,7 @@ async fn a_recovery_leaves_one_typed_entry_that_no_append_can_forge() {
 /// writer trims, and the over-quota state survives a snapshot and a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_at_its_quota_still_clears_its_recovery_fence() {
-    use journal_contract::{Journal, RecoverySource};
+    use crate::stream::consensus::legacy::{RecoverySource};
 
     let mut cluster = Cluster::start_replicated().await;
     cluster.finalize().await;
@@ -1100,7 +1100,7 @@ async fn a_stream_at_its_quota_still_clears_its_recovery_fence() {
     // The acknowledgement writes the entry past the quota and clears the
     // fence; a retry returns the same position.
     let contract = super::recovery::contract_journal(&cluster, &cluster.credentials, report.voters);
-    let generic: &dyn Journal = &contract;
+    let generic = &contract;
     let fence = generic.recovery_fence(stream).await.unwrap().unwrap();
     let marker = Bytes::from_static(b"consumer marker past the quota");
     for _ in 0..2 {

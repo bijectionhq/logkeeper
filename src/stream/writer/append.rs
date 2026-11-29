@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use parking_lot::Mutex;
@@ -23,6 +24,7 @@ pub(super) use crate::stream::proposer::append::APPEND_RECORDS;
 use crate::stream::{
     proposer::append::{Admission, Completions, State, Work},
     timed::{Entry, TimedOriginal},
+    wire::{LinkIndex, records_entries},
 };
 type Observation = watch::Receiver<Option<Result<Lsn>>>;
 
@@ -134,6 +136,27 @@ impl Active {
             });
         state.complete(completions);
         self.wake();
+    }
+
+    /// Interim (P3 sends a batch as one run): admits the longest prefix of a
+    /// batch that is admissible at once, under one lock, so the lanes send it
+    /// together and a keeper's refusal covers all of it.
+    pub(super) fn admit(&self, at: Lsn, records: &[Bytes]) -> Vec<oneshot::Receiver<Result<Lsn>>> {
+        let mut state = self.state.lock();
+        let mut waits = Vec::new();
+        for (offset, record) in records.iter().enumerate() {
+            let entry = Entry::Ordinary(record.clone());
+            let Admission::Accepted(id) = state.proposer.append(Lsn(at.0 + offset as u64), &entry)
+            else {
+                break;
+            };
+            let (send, wait) = oneshot::channel();
+            state.waiters.insert(id, send);
+            waits.push(wait);
+        }
+        drop(state);
+        self.wake();
+        waits
     }
 
     pub(super) async fn append(&self, at: Lsn, payload: Entry) -> Result<Lsn> {
@@ -345,18 +368,22 @@ impl Active {
                 stream: self.stream,
                 epoch: self.epoch,
                 at,
-                records: entries
-                    .into_iter()
-                    .map(|entry| match entry {
-                        Entry::Ordinary(bytes) => Ok(bytes),
-                        _ => Err(JournalError::Unavailable),
-                    })
-                    .collect::<Result<_>>()?,
+                entries: records_entries(
+                    entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            Entry::Ordinary(bytes) => Ok(bytes),
+                            _ => Err(JournalError::Unavailable),
+                        })
+                        .collect::<Result<_>>()?,
+                ),
                 head,
+                chain_head: LinkIndex(0),
+                certified: None,
             },
         };
         match self.io.call(keeper, request).await? {
-            Reply::Appended { tail } if tail >= last => Ok(tail),
+            Reply::Appended { tail, .. } if tail >= last => Ok(tail),
             _ => Err(JournalError::Unavailable),
         }
     }

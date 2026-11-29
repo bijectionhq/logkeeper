@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::{Instant as _, ServerState, async_runtime::WatchReceiver};
 use serde::Serialize;
 use tokio::{
@@ -1166,7 +1166,7 @@ impl Engine {
     /// its finalized configuration, so its retention reads as zero.
     pub(super) fn closed_views(
         &self,
-    ) -> std::collections::HashMap<journal_contract::StreamId, ClosedView> {
+    ) -> std::collections::HashMap<crate::stream::consensus::legacy::StreamId, ClosedView> {
         self.closed_states
             .lock()
             .iter()

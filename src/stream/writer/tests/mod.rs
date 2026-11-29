@@ -1,16 +1,24 @@
 mod keeper;
 mod repair;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::{future::join_all, poll};
-use journal_contract::{Epoch, Identity, Journal, JournalError, Lsn, StreamId};
+use journal_contract::{Epoch, Genesis, Identity, Journal, JournalError, Lsn, StreamId};
 
 use super::{SealPolicy, Writer};
+use crate::stream::wire::{LinkIndex, records_entries};
 use keeper::{Fault, Gate, KEEPERS, Kind, Network};
 
-const STREAM: StreamId = StreamId(42);
+pub(super) use crate::stream::wire::test_genesis as genesis;
+
+static STREAM_GENESIS: LazyLock<Genesis> =
+    LazyLock::new(|| genesis(42, [KEEPERS[0], KEEPERS[1], KEEPERS[2]]));
+static STREAM: LazyLock<StreamId> = LazyLock::new(|| STREAM_GENESIS.stream_id());
 const E1: Epoch = Epoch(1);
 const E2: Epoch = Epoch(2);
 const E3: Epoch = Epoch(3);
@@ -23,20 +31,20 @@ fn writer(network: &Arc<Network>, identity: u128) -> Writer {
 async fn started() -> (Arc<Network>, Writer) {
     let network = Arc::new(Network::default());
     let writer = writer(&network, 1);
-    writer.create(STREAM).await.unwrap();
+    writer.create(STREAM_GENESIS.clone()).await.unwrap();
     network
         .until(|| {
             KEEPERS[..3]
                 .iter()
-                .all(|&id| network.view(id, STREAM).is_some())
+                .all(|&id| network.view(id, *STREAM).is_some())
         })
         .await;
-    assert_eq!(writer.seal(STREAM, E1).await, Ok(Lsn(0)));
+    assert_eq!(writer.seal(*STREAM, E1).await, Ok(Lsn(0)));
     network
         .until(|| {
             KEEPERS[..3]
                 .iter()
-                .all(|&id| network.view(id, STREAM).unwrap().synced == Some(E1))
+                .all(|&id| network.view(id, *STREAM).unwrap().synced == Some(E1))
         })
         .await;
     (network, writer)
@@ -54,15 +62,15 @@ async fn different_payload_after_uncertain_append_has_no_decided_conflict() {
     network.down(third, true);
 
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("first")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("first")]).await,
         Err(JournalError::Unavailable)
     );
     network
-        .until(|| network.view(survivor, STREAM).unwrap().tail == Lsn(1))
+        .until(|| network.view(survivor, *STREAM).unwrap().tail == Lsn(1))
         .await;
-    assert_eq!(network.view(survivor, STREAM).unwrap().head, Lsn(0));
+    assert_eq!(network.view(survivor, *STREAM).unwrap().head, Lsn(0));
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("different")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("different")]).await,
         Err(JournalError::Unavailable),
         "an unresolved append cannot report a decided conflict"
     );
@@ -70,11 +78,11 @@ async fn different_payload_after_uncertain_append_has_no_decided_conflict() {
     network.down(second, false);
     network.down(third, false);
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("first")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("first")]).await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("different")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("different")]).await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
 }
@@ -86,15 +94,15 @@ async fn publishing_on_first_accept_would_expose_a_history_takeover_can_discard(
     network.down(left, true);
     network.down(right, true);
     assert_eq!(
-        old.append(STREAM, E1, Lsn(1), record("unselected")).await,
+        old.append(*STREAM, E1, Lsn(1), vec![record("unselected")]).await,
         Err(JournalError::Unavailable)
     );
     network
-        .until(|| network.view(only, STREAM).unwrap().tail == Lsn(1))
+        .until(|| network.view(only, *STREAM).unwrap().tail == Lsn(1))
         .await;
     let reader = writer(&network, 9);
     let observed = reader
-        .read(STREAM, Lsn(1), 1, Duration::ZERO)
+        .read(*STREAM, Lsn(1), 1, Duration::ZERO)
         .await
         .unwrap();
     assert!(
@@ -106,13 +114,13 @@ async fn publishing_on_first_accept_would_expose_a_history_takeover_can_discard(
     network.down(left, false);
     network.down(right, false);
     let successor = writer(&network, 2);
-    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        successor.append(STREAM, E2, Lsn(1), record("chosen")).await,
+        successor.append(*STREAM, E2, Lsn(1), vec![record("chosen")]).await,
         Ok(Lsn(1))
     );
     let observed = reader
-        .read(STREAM, Lsn(1), 1, Duration::ZERO)
+        .read(*STREAM, Lsn(1), 1, Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(observed.records, [(Lsn(1), record("chosen"))]);
@@ -122,13 +130,13 @@ async fn publishing_on_first_accept_would_expose_a_history_takeover_can_discard(
 async fn stale_trim_checks_the_fence_before_reporting_a_local_head_conflict() {
     let (network, stale) = started().await;
     let successor = writer(&network, 2);
-    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        successor.append(STREAM, E2, Lsn(1), record("first")).await,
+        successor.append(*STREAM, E2, Lsn(1), vec![record("first")]).await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        stale.trim(STREAM, E1, Lsn(1)).await,
+        stale.trim(*STREAM, E1, Lsn(1)).await,
         Err(JournalError::Fenced { current: E2 }),
         "a stale writer cannot report a conflict at its old head"
     );
@@ -138,7 +146,7 @@ async fn stale_trim_checks_the_fence_before_reporting_a_local_head_conflict() {
 async fn trim_conflict_uses_writer_authorization() {
     let (network, writer) = started().await;
     assert_eq!(
-        writer.trim(STREAM, E1, Lsn(1)).await,
+        writer.trim(*STREAM, E1, Lsn(1)).await,
         Err(JournalError::Conflict { head: Lsn(0) })
     );
     assert!(
@@ -157,7 +165,7 @@ async fn trim_and_delete_wait_for_a_distinct_durable_reply() {
 
     let gate = Gate::new();
     network.fault(second, Kind::Trim, Fault::HoldReply(gate.clone()));
-    let trim = writer.trim(STREAM, E1, Lsn(0));
+    let trim = writer.trim(*STREAM, E1, Lsn(0));
     tokio::pin!(trim);
     tokio::select! {
         _ = gate.reached() => {}
@@ -169,7 +177,7 @@ async fn trim_and_delete_wait_for_a_distinct_durable_reply() {
 
     let gate = Gate::new();
     network.fault(second, Kind::Delete, Fault::HoldReply(gate.clone()));
-    let delete = writer.delete(STREAM);
+    let delete = writer.delete(*STREAM);
     tokio::pin!(delete);
     tokio::select! {
         _ = gate.reached() => {}
@@ -185,7 +193,7 @@ async fn trim_and_delete_wait_for_a_distinct_durable_reply() {
                 .call(
                     keeper,
                     Request::Check {
-                        stream: STREAM,
+                        stream: *STREAM,
                         epoch: E1
                     }
                 )
@@ -199,21 +207,21 @@ async fn trim_and_delete_wait_for_a_distinct_durable_reply() {
 async fn zombie_writer_is_fenced_and_recovery_contains_the_prior_commit() {
     let (network, zombie) = started().await;
     assert_eq!(
-        zombie.append(STREAM, E1, Lsn(1), record("prior")).await,
+        zombie.append(*STREAM, E1, Lsn(1), vec![record("prior")]).await,
         Ok(Lsn(1))
     );
     let successor = writer(&network, 2);
-    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
     assert_eq!(
-        zombie.append(STREAM, E1, Lsn(2), record("zombie")).await,
+        zombie.append(*STREAM, E1, Lsn(2), vec![record("zombie")]).await,
         Err(JournalError::Fenced { current: E2 })
     );
-    assert_eq!(zombie.head(STREAM).await, Ok(Lsn(1)));
+    assert_eq!(zombie.head(*STREAM).await, Ok(Lsn(1)));
     assert_eq!(
-        successor.append(STREAM, E2, Lsn(2), record("new")).await,
+        successor.append(*STREAM, E2, Lsn(2), vec![record("new")]).await,
         Ok(Lsn(2))
     );
-    let page = successor.read(STREAM, Lsn(1), 2, WAIT).await.unwrap();
+    let page = successor.read(*STREAM, Lsn(1), 2, WAIT).await.unwrap();
     assert_eq!(page.records[0], (Lsn(1), record("prior")));
 }
 
@@ -222,7 +230,7 @@ async fn two_identities_at_the_same_epoch_cannot_both_seal() {
     let (network, _) = started().await;
     let a = writer(&network, 2);
     let b = writer(&network, 3);
-    let (a_seal, b_seal) = tokio::join!(a.seal(STREAM, E2), b.seal(STREAM, E2));
+    let (a_seal, b_seal) = tokio::join!(a.seal(*STREAM, E2), b.seal(*STREAM, E2));
     assert_ne!(
         a_seal.is_ok(),
         b_seal.is_ok(),
@@ -230,11 +238,11 @@ async fn two_identities_at_the_same_epoch_cannot_both_seal() {
     );
     let (winner, loser) = if a_seal.is_ok() { (&a, &b) } else { (&b, &a) };
     assert_eq!(
-        winner.append(STREAM, E2, Lsn(1), record("chosen")).await,
+        winner.append(*STREAM, E2, Lsn(1), vec![record("chosen")]).await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        loser.append(STREAM, E2, Lsn(1), record("other")).await,
+        loser.append(*STREAM, E2, Lsn(1), vec![record("other")]).await,
         Err(JournalError::Fenced { current: E2 })
     );
 }
@@ -242,19 +250,19 @@ async fn two_identities_at_the_same_epoch_cannot_both_seal() {
 #[tokio::test(start_paused = true)]
 async fn a_new_writer_with_the_same_identity_cannot_reseal() {
     let (network, original) = started().await;
-    assert_eq!(original.clone().seal(STREAM, E1).await, Ok(Lsn(0)));
+    assert_eq!(original.clone().seal(*STREAM, E1).await, Ok(Lsn(0)));
     drop(original);
 
     let restarted = writer(&network, 1);
     assert_eq!(
-        restarted.seal(STREAM, E1).await,
+        restarted.seal(*STREAM, E1).await,
         Err(JournalError::Fenced { current: E1 }),
         "independent writer re-elected an existing epoch"
     );
-    assert_eq!(restarted.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(restarted.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
         restarted
-            .append(STREAM, E2, Lsn(1), record("new epoch"))
+            .append(*STREAM, E2, Lsn(1), vec![record("new epoch")])
             .await,
         Ok(Lsn(1))
     );
@@ -271,29 +279,31 @@ async fn head_and_reseal_accept_the_winning_identity_amid_a_split_promise() {
         .call(
             KEEPERS[0],
             Request::Seal {
-                stream: STREAM,
+                stream: *STREAM,
                 ensemble,
                 epoch: E2,
                 proposal: 1,
+                chain_head: LinkIndex(0),
+                certified: None,
             },
         )
         .await
         .unwrap();
-    assert!(matches!(losing, Reply::Sealed(_)));
+    assert!(matches!(losing, Reply::Sealed { .. }));
     let winner = writer(&network, 2);
-    assert_eq!(winner.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(winner.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        winner.append(STREAM, E2, Lsn(1), record("winner")).await,
+        winner.append(*STREAM, E2, Lsn(1), vec![record("winner")]).await,
         Ok(Lsn(1))
     );
     let observer = writer(&network, 3);
     assert_eq!(
-        observer.head(STREAM).await,
+        observer.head(*STREAM).await,
         Ok(Lsn(1)),
         "a minority promise must not mask the winning identity"
     );
     assert_eq!(
-        winner.seal(STREAM, E2).await,
+        winner.seal(*STREAM, E2).await,
         Ok(Lsn(1)),
         "reseal ignores a minority promise"
     );
@@ -303,40 +313,40 @@ async fn head_and_reseal_accept_the_winning_identity_amid_a_split_promise() {
 async fn recovery_discards_a_longer_tail_from_a_lower_synced_epoch() {
     let (network, first) = started().await;
     first
-        .append(STREAM, E1, Lsn(1), record("prefix"))
+        .append(*STREAM, E1, Lsn(1), vec![record("prefix")])
         .await
         .unwrap();
     network
         .until(|| {
             KEEPERS[..3]
                 .iter()
-                .all(|&id| network.view(id, STREAM).unwrap().tail == Lsn(1))
+                .all(|&id| network.view(id, *STREAM).unwrap().tail == Lsn(1))
         })
         .await;
     network.down(KEEPERS[0], true);
     network.down(KEEPERS[1], true);
     assert_eq!(
-        first.append(STREAM, E1, Lsn(2), record("minority")).await,
+        first.append(*STREAM, E1, Lsn(2), vec![record("minority")]).await,
         Err(JournalError::Unavailable)
     );
     network
-        .until(|| network.view(KEEPERS[2], STREAM).unwrap().tail == Lsn(2))
+        .until(|| network.view(KEEPERS[2], *STREAM).unwrap().tail == Lsn(2))
         .await;
     network.down(KEEPERS[0], false);
     network.down(KEEPERS[1], false);
     network.down(KEEPERS[2], true);
     let second = writer(&network, 2);
-    assert_eq!(second.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(second.seal(*STREAM, E2).await, Ok(Lsn(1)));
     network.down(KEEPERS[1], true);
     network.down(KEEPERS[2], false);
     let third = writer(&network, 3);
-    assert_eq!(third.seal(STREAM, E3).await, Ok(Lsn(1)));
-    assert_eq!(network.view(KEEPERS[2], STREAM).unwrap().tail, Lsn(1));
+    assert_eq!(third.seal(*STREAM, E3).await, Ok(Lsn(1)));
+    assert_eq!(network.view(KEEPERS[2], *STREAM).unwrap().tail, Lsn(1));
     third
-        .append(STREAM, E3, Lsn(2), record("replacement"))
+        .append(*STREAM, E3, Lsn(2), vec![record("replacement")])
         .await
         .unwrap();
-    let page = third.read(STREAM, Lsn(2), 1, WAIT).await.unwrap();
+    let page = third.read(*STREAM, Lsn(2), 1, WAIT).await.unwrap();
     assert_eq!(page.records, [(Lsn(2), record("replacement"))]);
 }
 
@@ -348,19 +358,19 @@ async fn recovery_fetches_a_durable_tail_before_any_keeper_advertises_commit() {
         network.fault(keeper, Kind::Append, Fault::LoseReply);
     }
     assert_eq!(
-        first.append(STREAM, E1, Lsn(1), record("unknown")).await,
+        first.append(*STREAM, E1, Lsn(1), vec![record("unknown")]).await,
         Err(JournalError::Unavailable)
     );
     network
         .until(|| {
             KEEPERS[..2]
                 .iter()
-                .all(|&id| network.view(id, STREAM).unwrap().tail == Lsn(1))
+                .all(|&id| network.view(id, *STREAM).unwrap().tail == Lsn(1))
         })
         .await;
     assert_eq!(
         first
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -369,10 +379,10 @@ async fn recovery_fetches_a_durable_tail_before_any_keeper_advertises_commit() {
     network.down(KEEPERS[1], true);
     network.down(KEEPERS[2], false);
     let next = writer(&network, 2);
-    assert_eq!(next.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(next.seal(*STREAM, E2).await, Ok(Lsn(1)));
     assert!(!network.calls(Kind::Recover).is_empty());
     assert_eq!(
-        next.read(STREAM, Lsn(1), 1, Duration::ZERO)
+        next.read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -388,27 +398,27 @@ async fn append_retry_after_lost_replies_is_exact() {
         network.fault(keeper, Kind::Append, Fault::LoseReply);
     }
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("once")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("once")]).await,
         Err(JournalError::Unavailable)
     );
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("changed")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("changed")]).await,
         Err(JournalError::Unavailable)
     );
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("once")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("once")]).await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("once")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("once")]).await,
         Ok(Lsn(1))
     );
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("changed")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("changed")]).await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(3), record("gap")).await,
+        writer.append(*STREAM, E1, Lsn(3), vec![record("gap")]).await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
 }
@@ -417,19 +427,19 @@ async fn append_retry_after_lost_replies_is_exact() {
 async fn committed_retry_does_not_send_unassigned_bytes() {
     let (network, writer) = started().await;
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("chosen")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("chosen")]).await,
         Ok(Lsn(1))
     );
     network
         .until(|| {
             KEEPERS[..3]
                 .iter()
-                .all(|&keeper| network.view(keeper, STREAM).unwrap().tail == Lsn(1))
+                .all(|&keeper| network.view(keeper, *STREAM).unwrap().tail == Lsn(1))
         })
         .await;
     let sent = network.calls(Kind::Append);
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("different")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("different")]).await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
     assert_eq!(
@@ -445,13 +455,13 @@ async fn conflicting_retry_cannot_fill_a_lagging_keeper() {
     let lagging = KEEPERS[2];
     network.down(lagging, true);
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("chosen")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("chosen")]).await,
         Ok(Lsn(1))
     );
     network.down(lagging, false);
 
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("other")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("other")]).await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
     // The background lane may have already repaired the keeper. A retry must
@@ -460,7 +470,7 @@ async fn conflicting_retry_cannot_fill_a_lagging_keeper() {
         &*network.client(1),
         lagging,
         crate::stream::wire::Request::Read {
-            stream: STREAM,
+            stream: *STREAM,
             from: Lsn(1),
             max: 1,
             wait_ms: 0,
@@ -485,15 +495,15 @@ async fn seal_retries_lost_promises_and_completed_syncs_at_the_same_epoch() {
     for keeper in KEEPERS[..2].iter().copied() {
         network.fault(keeper, Kind::Seal, Fault::LoseReply);
     }
-    assert_eq!(next.seal(STREAM, E2).await, Err(JournalError::Unavailable));
+    assert_eq!(next.seal(*STREAM, E2).await, Err(JournalError::Unavailable));
     for keeper in KEEPERS[..2].iter().copied() {
         network.fault(keeper, Kind::Sync, Fault::LoseReply);
     }
-    assert_eq!(next.seal(STREAM, E2).await, Err(JournalError::Unavailable));
-    assert_eq!(next.seal(STREAM, E2).await, Ok(Lsn(0)));
-    assert_eq!(next.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(next.seal(*STREAM, E2).await, Err(JournalError::Unavailable));
+    assert_eq!(next.seal(*STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(next.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        next.append(STREAM, E2, Lsn(1), record("once")).await,
+        next.append(*STREAM, E2, Lsn(1), vec![record("once")]).await,
         Ok(Lsn(1))
     );
 }
@@ -504,12 +514,12 @@ async fn one_keeper_down_requires_both_survivors_to_acknowledge() {
     network.down(KEEPERS[2], true);
     let gate = Gate::new();
     network.fault(KEEPERS[1], Kind::Append, Fault::HoldReply(gate.clone()));
-    let pending = writer.append(STREAM, E1, Lsn(1), record("duplex"));
+    let pending = writer.append(*STREAM, E1, Lsn(1), vec![record("duplex")]);
     tokio::pin!(pending);
     assert!(poll!(&mut pending).is_pending());
     gate.reached().await;
     network
-        .until(|| network.view(KEEPERS[0], STREAM).unwrap().tail == Lsn(1))
+        .until(|| network.view(KEEPERS[0], *STREAM).unwrap().tail == Lsn(1))
         .await;
     assert!(
         poll!(&mut pending).is_pending(),
@@ -519,7 +529,7 @@ async fn one_keeper_down_requires_both_survivors_to_acknowledge() {
     assert_eq!(pending.await, Ok(Lsn(1)));
     network.down(KEEPERS[1], true);
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(2), record("minority")).await,
+        writer.append(*STREAM, E1, Lsn(2), vec![record("minority")]).await,
         Err(JournalError::Unavailable)
     );
 }
@@ -531,8 +541,8 @@ async fn append_pipeline_advances_without_waiting_for_a_slow_third_keeper() {
     network.fault(KEEPERS[2], Kind::Append, Fault::HoldReply(gate.clone()));
     let calls = async {
         tokio::join!(
-            writer.append(STREAM, E1, Lsn(1), record("first")),
-            writer.append(STREAM, E1, Lsn(2), record("second"))
+            writer.append(*STREAM, E1, Lsn(1), vec![record("first")]),
+            writer.append(*STREAM, E1, Lsn(2), vec![record("second")])
         )
     };
     assert_eq!(
@@ -541,10 +551,10 @@ async fn append_pipeline_advances_without_waiting_for_a_slow_third_keeper() {
     );
     gate.reached().await;
     // Both pending records travel in the slow keeper's single held append.
-    assert_eq!(network.view(KEEPERS[2], STREAM).unwrap().tail, Lsn(2));
+    assert_eq!(network.view(KEEPERS[2], *STREAM).unwrap().tail, Lsn(2));
     gate.release();
     network
-        .until(|| network.view(KEEPERS[2], STREAM).unwrap().tail == Lsn(2))
+        .until(|| network.view(KEEPERS[2], *STREAM).unwrap().tail == Lsn(2))
         .await;
 }
 
@@ -552,7 +562,7 @@ async fn append_pipeline_advances_without_waiting_for_a_slow_third_keeper() {
 async fn heads_waiting_on_the_same_stream_batch_into_one_fresh_round() {
     let (network, writer) = started().await;
     let start = network.calls(Kind::Check).len();
-    let results = join_all((0..32).map(|_| writer.head(STREAM))).await;
+    let results = join_all((0..32).map(|_| writer.head(*STREAM))).await;
     assert_eq!(results, vec![Ok(Lsn(0)); 32]);
     let checks = network.calls(Kind::Check);
     assert!(
@@ -560,10 +570,10 @@ async fn heads_waiting_on_the_same_stream_batch_into_one_fresh_round() {
         "one Check per keeper"
     );
     writer
-        .append(STREAM, E1, Lsn(1), record("frontier"))
+        .append(*STREAM, E1, Lsn(1), vec![record("frontier")])
         .await
         .unwrap();
-    assert_eq!(writer.head(STREAM).await, Ok(Lsn(1)));
+    assert_eq!(writer.head(*STREAM).await, Ok(Lsn(1)));
     assert!(network.calls(Kind::Check).len() > checks.len());
 }
 
@@ -575,15 +585,15 @@ async fn head_joining_after_a_round_opens_gets_a_new_round() {
     network.fault(KEEPERS[0], Kind::Check, Fault::HoldReply(gate.clone()));
     let old = tokio::spawn({
         let writer = writer.clone();
-        async move { writer.head(STREAM).await }
+        async move { writer.head(*STREAM).await }
     });
     gate.reached().await;
     writer
-        .append(STREAM, E1, Lsn(1), record("after old round"))
+        .append(*STREAM, E1, Lsn(1), vec![record("after old round")])
         .await
         .unwrap();
     assert_eq!(
-        tokio::time::timeout(WAIT, writer.head(STREAM))
+        tokio::time::timeout(WAIT, writer.head(*STREAM))
             .await
             .unwrap(),
         Ok(Lsn(1))
@@ -599,21 +609,21 @@ async fn observer_head_requires_quorum_commit_coverage() {
     network.down(KEEPERS[2], true);
     let gate = Gate::new();
     network.fault(KEEPERS[1], Kind::Append, Fault::HoldReply(gate.clone()));
-    let pending = writer.append(STREAM, E1, Lsn(1), record("tail"));
+    let pending = writer.append(*STREAM, E1, Lsn(1), vec![record("tail")]);
     tokio::pin!(pending);
     assert!(poll!(&mut pending).is_pending());
     gate.reached().await;
-    assert_eq!(observer.head(STREAM).await, Err(JournalError::Unavailable));
+    assert_eq!(observer.head(*STREAM).await, Err(JournalError::Unavailable));
     gate.release();
     assert_eq!(pending.await, Ok(Lsn(1)));
     network
         .until(|| {
             KEEPERS[..2]
                 .iter()
-                .all(|&id| network.view(id, STREAM).unwrap().head == Lsn(1))
+                .all(|&id| network.view(id, *STREAM).unwrap().head == Lsn(1))
         })
         .await;
-    assert_eq!(observer.head(STREAM).await, Ok(Lsn(1)));
+    assert_eq!(observer.head(*STREAM).await, Ok(Lsn(1)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -621,11 +631,11 @@ async fn read_long_poll_wakes_when_the_keeper_publishes_head() {
     let (network, writer) = started().await;
     let reader = self::writer(&network, 9);
     network.down(KEEPERS[2], true);
-    let poll = reader.read(STREAM, Lsn(1), 1, WAIT);
+    let poll = reader.read(*STREAM, Lsn(1), 1, WAIT);
     tokio::pin!(poll);
     assert!(poll!(&mut poll).is_pending());
     writer
-        .append(STREAM, E1, Lsn(1), record("wake"))
+        .append(*STREAM, E1, Lsn(1), vec![record("wake")])
         .await
         .unwrap();
     let page = tokio::time::timeout(WAIT / 2, &mut poll)
@@ -635,18 +645,18 @@ async fn read_long_poll_wakes_when_the_keeper_publishes_head() {
     assert_eq!(page.records, [(Lsn(1), record("wake"))]);
     assert_eq!((page.floor, page.head), (Lsn(1), Lsn(1)));
     assert_eq!(
-        writer.trim(STREAM, E1, Lsn(2)).await,
+        writer.trim(*STREAM, E1, Lsn(2)).await,
         Err(JournalError::Conflict { head: Lsn(1) })
     );
-    writer.trim(STREAM, E1, Lsn(1)).await.unwrap();
+    writer.trim(*STREAM, E1, Lsn(1)).await.unwrap();
     network.down(KEEPERS[0], true);
     network.down(KEEPERS[2], false);
     assert_eq!(
-        reader.read(STREAM, Lsn(1), 1, Duration::ZERO).await,
+        reader.read(*STREAM, Lsn(1), 1, Duration::ZERO).await,
         Err(JournalError::Trimmed { floor: Lsn(2) })
     );
     let empty = reader
-        .read(STREAM, Lsn(2), 8, Duration::from_millis(10))
+        .read(*STREAM, Lsn(2), 8, Duration::from_millis(10))
         .await
         .unwrap();
     assert_eq!(
@@ -659,7 +669,7 @@ async fn read_long_poll_wakes_when_the_keeper_publishes_head() {
 async fn single_keeper_read_serves_committed_records_below_a_remote_floor() {
     let (network, writer) = started().await;
     writer
-        .append(STREAM, E1, Lsn(1), record("retained"))
+        .append(*STREAM, E1, Lsn(1), vec![record("retained")])
         .await
         .unwrap();
     let [first, second, third] = KEEPERS[..3].try_into().unwrap();
@@ -667,14 +677,14 @@ async fn single_keeper_read_serves_committed_records_below_a_remote_floor() {
         .until(|| {
             [first, second, third]
                 .into_iter()
-                .all(|keeper| network.view(keeper, STREAM).unwrap().head == Lsn(1))
+                .all(|keeper| network.view(keeper, *STREAM).unwrap().head == Lsn(1))
         })
         .await;
     let reader = self::writer(&network, 9);
     let reads = network.calls(Kind::Read).len();
     assert_eq!(
         reader
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .head,
@@ -686,14 +696,14 @@ async fn single_keeper_read_serves_committed_records_below_a_remote_floor() {
         "read must prefer the nearest keeper"
     );
     network.down(third, true);
-    writer.trim(STREAM, E1, Lsn(1)).await.unwrap();
+    writer.trim(*STREAM, E1, Lsn(1)).await.unwrap();
     network.down(first, true);
     network.down(third, false);
 
     let checks = network.calls(Kind::Check);
-    assert_eq!(network.view(second, STREAM).unwrap().floor, Lsn(2));
+    assert_eq!(network.view(second, *STREAM).unwrap().floor, Lsn(2));
     let page = reader
-        .read(STREAM, Lsn(1), 1, Duration::ZERO)
+        .read(*STREAM, Lsn(1), 1, Duration::ZERO)
         .await
         .expect("a reachable keeper still retains the committed record");
     assert_eq!(
@@ -709,13 +719,13 @@ async fn single_keeper_read_serves_committed_records_below_a_remote_floor() {
     network.down(second, true);
     assert_eq!(
         reader
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .head,
         Lsn(1),
     );
-    assert_eq!(reader.head(STREAM).await, Err(JournalError::Unavailable));
+    assert_eq!(reader.head(*STREAM).await, Err(JournalError::Unavailable));
 }
 
 #[tokio::test(start_paused = true)]
@@ -724,42 +734,42 @@ async fn stale_routes_can_read_committed_records_after_a_replacement_trim() {
 
     let (network, old_writer) = started().await;
     old_writer
-        .append(STREAM, E1, Lsn(1), record("discard"))
+        .append(*STREAM, E1, Lsn(1), vec![record("discard")])
         .await
         .unwrap();
     let [first, second, retired, learner] = KEEPERS;
     let old = [first, second, retired];
     let new = [first, second, learner];
-    let plan = Sweep::new(STREAM, old, [first, second], learner, E2);
+    let plan = Sweep::new(*STREAM, old, [first, second], learner, E2);
     let result = sweep_idle(&*network.client(2), [plan]).await;
     assert!(result[0].1.is_ok(), "{result:?}");
 
     let new_writer = writer(&network, 3);
-    new_writer.bind_ensemble(STREAM, new).unwrap();
-    assert_eq!(new_writer.seal(STREAM, E3).await, Ok(Lsn(1)));
+    new_writer.bind_ensemble(*STREAM, new).unwrap();
+    assert_eq!(new_writer.seal(*STREAM, E3).await, Ok(Lsn(1)));
     network
-        .until(|| network.view(learner, STREAM).unwrap().synced == Some(E3))
+        .until(|| network.view(learner, *STREAM).unwrap().synced == Some(E3))
         .await;
     network.down(second, true);
-    new_writer.trim(STREAM, E3, Lsn(1)).await.unwrap();
+    new_writer.trim(*STREAM, E3, Lsn(1)).await.unwrap();
     network.down(first, true);
     network.down(second, false);
-    assert_eq!(network.view(second, STREAM).unwrap().floor, Lsn(1));
-    assert_eq!(network.view(retired, STREAM).unwrap().floor, Lsn(1));
+    assert_eq!(network.view(second, *STREAM).unwrap().floor, Lsn(1));
+    assert_eq!(network.view(retired, *STREAM).unwrap().floor, Lsn(1));
 
     assert_eq!(
         writer(&network, 4)
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
         [(Lsn(1), record("discard"))],
     );
     let reader = writer(&network, 5);
-    reader.bind_ensemble(STREAM, new).unwrap();
+    reader.bind_ensemble(*STREAM, new).unwrap();
     assert_eq!(
         reader
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -767,7 +777,7 @@ async fn stale_routes_can_read_committed_records_after_a_replacement_trim() {
     );
     network.down(second, true);
     assert_eq!(
-        reader.read(STREAM, Lsn(1), 1, Duration::ZERO).await,
+        reader.read(*STREAM, Lsn(1), 1, Duration::ZERO).await,
         Err(JournalError::Trimmed { floor: Lsn(2) }),
     );
 }
@@ -778,7 +788,7 @@ async fn an_append_reply_waits_for_quorum_commit_visibility() {
     network.down(KEEPERS[2], true);
     let gate = Gate::new();
     network.fault(KEEPERS[1], Kind::Publish, Fault::HoldReply(gate.clone()));
-    let append = writer.append(STREAM, E1, Lsn(1), record("published"));
+    let append = writer.append(*STREAM, E1, Lsn(1), vec![record("published")]);
     tokio::pin!(append);
     assert!(poll!(&mut append).is_pending());
     gate.reached().await;
@@ -796,13 +806,13 @@ async fn head_and_trim_wait_for_a_sampled_append_to_be_visible() {
     network.down(KEEPERS[2], true);
     let gate = Gate::new();
     network.fault(KEEPERS[1], Kind::Publish, Fault::HoldReply(gate.clone()));
-    let append = writer.append(STREAM, E1, Lsn(1), record("visible"));
+    let append = writer.append(*STREAM, E1, Lsn(1), vec![record("visible")]);
     tokio::pin!(append);
     assert!(poll!(&mut append).is_pending());
     gate.reached().await;
 
-    let head = writer.head(STREAM);
-    let trim = writer.trim(STREAM, E1, Lsn(1));
+    let head = writer.head(*STREAM);
+    let trim = writer.trim(*STREAM, E1, Lsn(1));
     tokio::pin!(head, trim);
     let quiet = Duration::from_millis(25);
     assert!(
@@ -827,22 +837,22 @@ async fn same_epoch_seal_resumes_after_lost_publication_replies() {
         network.fault(keeper, Kind::Publish, Fault::LoseReply);
     }
     let (first, second) = tokio::join!(
-        writer.append(STREAM, E1, Lsn(1), record("first")),
-        writer.append(STREAM, E1, Lsn(2), record("second")),
+        writer.append(*STREAM, E1, Lsn(1), vec![record("first")]),
+        writer.append(*STREAM, E1, Lsn(2), vec![record("second")]),
     );
     assert_eq!(first, Err(JournalError::Unavailable));
     assert_eq!(second, Err(JournalError::Unavailable));
 
     let observer = self::writer(&network, 2);
-    assert_eq!(observer.head(STREAM).await, Ok(Lsn(2)));
-    assert_eq!(writer.seal(STREAM, E1).await, Ok(Lsn(2)));
+    assert_eq!(observer.head(*STREAM).await, Ok(Lsn(2)));
+    assert_eq!(writer.seal(*STREAM, E1).await, Ok(Lsn(2)));
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(3), record("third")).await,
+        writer.append(*STREAM, E1, Lsn(3), vec![record("third")]).await,
         Ok(Lsn(3))
     );
     assert_eq!(
         observer
-            .read(STREAM, Lsn(1), 3, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 3, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -862,14 +872,14 @@ async fn a_fenced_publication_leaves_a_chosen_append_outcome_unknown() {
     for (&keeper, gate) in KEEPERS.iter().zip(&gates) {
         network.fault(keeper, Kind::Append, Fault::HoldReply(gate.clone()));
     }
-    let append = writer.append(STREAM, E1, Lsn(1), record("chosen before fence"));
+    let append = writer.append(*STREAM, E1, Lsn(1), vec![record("chosen before fence")]);
     tokio::pin!(append);
     assert!(poll!(&mut append).is_pending());
     for gate in &gates {
         gate.reached().await;
     }
     let successor = self::writer(&network, 2);
-    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
     for gate in &gates {
         gate.release();
     }
@@ -880,7 +890,7 @@ async fn a_fenced_publication_leaves_a_chosen_append_outcome_unknown() {
     );
     assert_eq!(
         successor
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -903,20 +913,20 @@ async fn an_append_fenced_on_retry_after_a_lost_reply_is_unavailable() {
     network.fault(first, Kind::Append, Fault::LoseReply);
     network.fault(second, Kind::Append, Fault::HoldRequest(gates[0].clone()));
     network.fault(third, Kind::Append, Fault::HoldRequest(gates[1].clone()));
-    let append = writer.append(STREAM, E1, Lsn(1), record("lost reply"));
+    let append = writer.append(*STREAM, E1, Lsn(1), vec![record("lost reply")]);
     tokio::pin!(append);
     assert!(poll!(&mut append).is_pending());
     for gate in &gates {
         gate.reached().await;
     }
     // The first keeper accepted the record, but its reply was lost.
-    assert_eq!(network.view(first, STREAM).unwrap().tail, Lsn(1));
+    assert_eq!(network.view(first, *STREAM).unwrap().tail, Lsn(1));
     // The successor's quorum is the first two keepers, so it adopts that copy.
     network.fault(third, Kind::Seal, Fault::LoseReply);
     let successor = self::writer(&network, 2);
-    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
     // The retry reaches the first keeper after the successor's promise: fenced.
-    let retry = writer.append(STREAM, E1, Lsn(1), record("lost reply"));
+    let retry = writer.append(*STREAM, E1, Lsn(1), vec![record("lost reply")]);
     tokio::pin!(retry);
     assert!(poll!(&mut retry).is_pending());
     settle().await;
@@ -931,7 +941,7 @@ async fn an_append_fenced_on_retry_after_a_lost_reply_is_unavailable() {
     assert_eq!(retry.await, Err(JournalError::Unavailable));
     assert_eq!(
         successor
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -952,7 +962,7 @@ async fn a_quorum_fence_waits_for_a_lane_still_sending_the_record() {
         Fault::HoldRequest(requests[0].clone()),
     );
     network.fault(third, Kind::Append, Fault::HoldRequest(requests[1].clone()));
-    let append = writer.append(STREAM, E1, Lsn(1), record("in flight"));
+    let append = writer.append(*STREAM, E1, Lsn(1), vec![record("in flight")]);
     tokio::pin!(append);
     assert!(poll!(&mut append).is_pending());
     reply.reached().await;
@@ -961,7 +971,7 @@ async fn a_quorum_fence_waits_for_a_lane_still_sending_the_record() {
     }
     network.fault(third, Kind::Seal, Fault::LoseReply);
     let successor = self::writer(&network, 2);
-    assert_eq!(successor.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
     for gate in &requests {
         gate.release();
     }
@@ -974,7 +984,7 @@ async fn a_quorum_fence_waits_for_a_lane_still_sending_the_record() {
     assert_eq!(append.await, Err(JournalError::Unavailable));
     assert_eq!(
         successor
-            .read(STREAM, Lsn(1), 1, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -995,7 +1005,7 @@ async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
         Fault::HoldRequest(requests[0].clone()),
     );
     network.fault(third, Kind::Append, Fault::HoldRequest(requests[1].clone()));
-    let adopted = writer.append(STREAM, E1, Lsn(1), record("adopted"));
+    let adopted = writer.append(*STREAM, E1, Lsn(1), vec![record("adopted")]);
     tokio::pin!(adopted);
     assert!(poll!(&mut adopted).is_pending());
     reply.reached().await;
@@ -1003,12 +1013,12 @@ async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
         gate.reached().await;
     }
     // Every lane is busy with the first record, so no keeper receives the second.
-    let unsent = writer.append(STREAM, E1, Lsn(2), record("never sent"));
+    let unsent = writer.append(*STREAM, E1, Lsn(2), vec![record("never sent")]);
     tokio::pin!(unsent);
     assert!(poll!(&mut unsent).is_pending());
     // The reseal's quorum is the first two keepers, so it adopts the first record.
     network.fault(third, Kind::Seal, Fault::LoseReply);
-    assert_eq!(writer.seal(STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(writer.seal(*STREAM, E2).await, Ok(Lsn(1)));
     assert_eq!(
         adopted.await,
         Ok(Lsn(1)),
@@ -1017,7 +1027,7 @@ async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
     assert_eq!(unsent.await, Err(JournalError::Fenced { current: E2 }));
     assert_eq!(
         writer
-            .read(STREAM, Lsn(1), 2, Duration::ZERO)
+            .read(*STREAM, Lsn(1), 2, Duration::ZERO)
             .await
             .unwrap()
             .records,
@@ -1028,37 +1038,36 @@ async fn a_reseal_by_the_same_writer_reports_adopted_appends_as_committed() {
         gate.release();
     }
     assert_eq!(
-        writer.append(STREAM, E2, Lsn(2), record("next")).await,
+        writer.append(*STREAM, E2, Lsn(2), vec![record("next")]).await,
         Ok(Lsn(2))
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn create_uses_url_order_or_explicit_ensemble_and_delete_is_terminal() {
+async fn create_places_a_stream_on_its_genesis_ensemble_and_delete_is_terminal() {
     let network = Arc::new(Network::default());
     let order = [KEEPERS[3], KEEPERS[1], KEEPERS[2], KEEPERS[0]];
     let writer = Writer::new(network.client(1), order).unwrap();
-    let explicit = StreamId(43);
-    writer.create(STREAM).await.unwrap();
-    writer.create(STREAM).await.unwrap();
+    let placed = genesis(42, [order[0], order[1], order[2]]);
+    let stream = placed.stream_id();
+    assert_eq!(writer.create(placed.clone()).await, Ok(stream));
+    assert_eq!(writer.create(placed).await, Ok(stream));
     network
         .until(|| {
             order[..3]
                 .iter()
-                .all(|&id| network.view(id, STREAM).is_some())
+                .all(|&id| network.view(id, stream).is_some())
         })
         .await;
-    assert!(network.view(KEEPERS[0], STREAM).is_none());
+    assert!(network.view(KEEPERS[0], stream).is_none());
 
-    let ensemble = [KEEPERS[0], KEEPERS[2], KEEPERS[3]];
-    writer.create_in(explicit, ensemble).await.unwrap();
-    writer.seal(explicit, E1).await.unwrap();
-    writer.delete(explicit).await.unwrap();
-    assert_eq!(
-        writer.create_in(explicit, ensemble).await,
-        Err(JournalError::Deleted)
-    );
-    assert_eq!(writer.head(explicit).await, Err(JournalError::Deleted));
+    let explicit = genesis(43, [KEEPERS[0], KEEPERS[2], KEEPERS[3]]);
+    let stream = writer.create(explicit.clone()).await.unwrap();
+    assert_ne!(stream, *STREAM);
+    writer.seal(stream, E1).await.unwrap();
+    writer.delete(stream).await.unwrap();
+    assert_eq!(writer.create(explicit).await, Err(JournalError::Deleted));
+    assert_eq!(writer.head(stream).await, Err(JournalError::Deleted));
     assert!(Writer::new(network.client(2), [KEEPERS[0]; 3]).is_err());
 }
 
@@ -1067,7 +1076,7 @@ async fn limits_refuse_without_consuming_a_position_and_trim_frees_capacity() {
     let (network, writer) = started().await;
     assert_eq!(
         writer
-            .append(STREAM, E1, Lsn(1), Bytes::from(vec![0; 65]))
+            .append(*STREAM, E1, Lsn(1), vec![Bytes::from(vec![0; 65])])
             .await,
         Err(JournalError::TooLarge { max: 64 })
     );
@@ -1077,18 +1086,18 @@ async fn limits_refuse_without_consuming_a_position_and_trim_frees_capacity() {
     for i in 1..=3 {
         assert_eq!(
             writer
-                .append(STREAM, E1, Lsn(i), Bytes::from(vec![i as u8; 64]))
+                .append(*STREAM, E1, Lsn(i), vec![Bytes::from(vec![i as u8; 64])])
                 .await,
             Ok(Lsn(i))
         );
     }
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(4), record("x")).await,
+        writer.append(*STREAM, E1, Lsn(4), vec![record("x")]).await,
         Err(JournalError::Full { floor: Lsn(1) })
     );
-    writer.trim(STREAM, E1, Lsn(1)).await.unwrap();
+    writer.trim(*STREAM, E1, Lsn(1)).await.unwrap();
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(4), record("x")).await,
+        writer.append(*STREAM, E1, Lsn(4), vec![record("x")]).await,
         Ok(Lsn(4))
     );
 }
@@ -1098,7 +1107,7 @@ async fn capacity_refusals_do_not_release_a_timed_out_append() {
     let (network, writer) = started().await;
     for i in 1..=3 {
         writer
-            .append(STREAM, E1, Lsn(i), Bytes::from(vec![i as u8; 64]))
+            .append(*STREAM, E1, Lsn(i), vec![Bytes::from(vec![i as u8; 64])])
             .await
             .unwrap();
     }
@@ -1106,7 +1115,7 @@ async fn capacity_refusals_do_not_release_a_timed_out_append() {
         .until(|| {
             KEEPERS[..3].iter().all(|&keeper| {
                 network
-                    .view(keeper, STREAM)
+                    .view(keeper, *STREAM)
                     .is_some_and(|view| view.head == Lsn(3))
             })
         })
@@ -1118,7 +1127,7 @@ async fn capacity_refusals_do_not_release_a_timed_out_append() {
         Kind::Append,
         Fault::DelayRequest(delayed.clone()),
     );
-    let append = |payload| writer.append(STREAM, E1, Lsn(4), record(payload));
+    let append = |payload| writer.append(*STREAM, E1, Lsn(4), vec![record(payload)]);
     assert_eq!(append("original").await, Err(JournalError::Unavailable));
     delayed.reached().await;
     assert_eq!(
@@ -1127,7 +1136,7 @@ async fn capacity_refusals_do_not_release_a_timed_out_append() {
         "capacity refusals released a position with an unanswered append"
     );
 
-    writer.trim(STREAM, E1, Lsn(1)).await.unwrap();
+    writer.trim(*STREAM, E1, Lsn(1)).await.unwrap();
     assert_eq!(
         append("different").await,
         Err(JournalError::Unavailable),
@@ -1152,7 +1161,7 @@ async fn seal_policy_refuses_before_sending_a_seal() {
     let network = Arc::new(Network::default());
     let writer = writer(&network, 1).with_seal_policy(Arc::new(Deny));
     assert_eq!(
-        writer.seal(STREAM, E1).await,
+        writer.seal(*STREAM, E1).await,
         Err(JournalError::Unavailable)
     );
     assert!(network.calls(Kind::Seal).is_empty());
@@ -1162,7 +1171,7 @@ async fn seal_policy_refuses_before_sending_a_seal() {
 async fn a_writer_head_reuses_only_append_requests_opened_inside_its_round() {
     let (network, writer) = started().await;
     network.down(KEEPERS[2], true);
-    let stream = writer.stream(STREAM);
+    let stream = writer.stream(*STREAM);
     let active = stream.active.lock().clone();
     let checking = super::head::check(&writer.io, &stream, active.clone());
     tokio::pin!(checking);
@@ -1172,7 +1181,7 @@ async fn a_writer_head_reuses_only_append_requests_opened_inside_its_round() {
     for (&keeper, gate) in KEEPERS.iter().zip(&gates) {
         network.fault(keeper, Kind::Append, Fault::HoldReply(gate.clone()));
     }
-    let appending = writer.append(STREAM, E1, Lsn(1), record("fresh"));
+    let appending = writer.append(*STREAM, E1, Lsn(1), vec![record("fresh")]);
     tokio::pin!(appending);
     assert!(poll!(&mut appending).is_pending());
     for gate in &gates {
@@ -1211,17 +1220,17 @@ async fn lagging_keeper_can_rejoin_after_a_committed_trim() {
     let (network, writer) = started().await;
     network.down(KEEPERS[2], true);
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(1), record("retired")).await,
+        writer.append(*STREAM, E1, Lsn(1), vec![record("retired")]).await,
         Ok(Lsn(1))
     );
-    writer.trim(STREAM, E1, Lsn(1)).await.unwrap();
+    writer.trim(*STREAM, E1, Lsn(1)).await.unwrap();
     network.down(KEEPERS[2], false);
     network.down(KEEPERS[0], true);
     assert_eq!(
-        writer.append(STREAM, E1, Lsn(2), record("retained")).await,
+        writer.append(*STREAM, E1, Lsn(2), vec![record("retained")]).await,
         Ok(Lsn(2))
     );
-    let view = network.view(KEEPERS[2], STREAM).unwrap();
+    let view = network.view(KEEPERS[2], *STREAM).unwrap();
     assert_eq!((view.floor, view.tail), (Lsn(2), Lsn(2)));
 }
 
@@ -1231,23 +1240,23 @@ async fn unsynced_keeper_installs_the_seed_before_advancing_past_it() {
     let [first, second, lagging] = KEEPERS[..3].try_into().unwrap();
     network.down(lagging, true);
     let next = writer(&network, 2);
-    assert_eq!(next.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(next.seal(*STREAM, E2).await, Ok(Lsn(0)));
     assert_eq!(
-        next.append(STREAM, E2, Lsn(1), record("trimmed")).await,
+        next.append(*STREAM, E2, Lsn(1), vec![record("trimmed")]).await,
         Ok(Lsn(1))
     );
-    next.trim(STREAM, E2, Lsn(1)).await.unwrap();
-    assert_eq!(network.view(lagging, STREAM).unwrap().synced, Some(E1));
+    next.trim(*STREAM, E2, Lsn(1)).await.unwrap();
+    assert_eq!(network.view(lagging, *STREAM).unwrap().synced, Some(E1));
 
     network.down(lagging, false);
     network.down(first, true);
     assert_eq!(
-        next.append(STREAM, E2, Lsn(2), record("retained")).await,
+        next.append(*STREAM, E2, Lsn(2), vec![record("retained")]).await,
         Ok(Lsn(2)),
         "lagging keeper must join after the floor passes the seed"
     );
     for keeper in [second, lagging] {
-        let view = network.view(keeper, STREAM).unwrap();
+        let view = network.view(keeper, *STREAM).unwrap();
         assert_eq!(
             (view.synced, view.floor, view.head),
             (Some(E2), Lsn(2), Lsn(2))
@@ -1261,8 +1270,8 @@ async fn seal_requires_two_complete_sync_replies() {
     let next = writer(&network, 2);
     network.down(KEEPERS[2], true);
     network.fault(KEEPERS[1], Kind::Sync, Fault::LoseReply);
-    assert_eq!(next.seal(STREAM, E2).await, Err(JournalError::Unavailable));
-    assert_eq!(next.seal(STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(next.seal(*STREAM, E2).await, Err(JournalError::Unavailable));
+    assert_eq!(next.seal(*STREAM, E2).await, Ok(Lsn(0)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1279,6 +1288,7 @@ async fn journal_contract_conformance() {
         |identity| {
             Arc::new(Writer::new(network.connect(identity), KEEPERS[..3].iter().copied()).unwrap())
         },
+        |nonce| genesis(nonce, [KEEPERS[0], KEEPERS[1], KEEPERS[2]]),
         || start.elapsed(),
         tokio::time::sleep,
     )
@@ -1290,17 +1300,17 @@ async fn read_assembles_a_page_across_keeper_frames() {
     let size = 32 * 1024 * 1024;
     let network = Arc::new(Network::new(3, size, 2 * u64::from(size)));
     let writer = Writer::new(network.client(1), KEEPERS[..3].iter().copied()).unwrap();
-    writer.create(STREAM).await.unwrap();
-    writer.seal(STREAM, E1).await.unwrap();
+    writer.create(STREAM_GENESIS.clone()).await.unwrap();
+    writer.seal(*STREAM, E1).await.unwrap();
     let payload = Bytes::from(vec![7; size as usize]);
     for lsn in [Lsn(1), Lsn(2)] {
         writer
-            .append(STREAM, E1, lsn, payload.clone())
+            .append(*STREAM, E1, lsn, vec![payload.clone()])
             .await
             .unwrap();
     }
     let page = writer
-        .read(STREAM, Lsn(1), 2, Duration::ZERO)
+        .read(*STREAM, Lsn(1), 2, Duration::ZERO)
         .await
         .expect("complete page across keeper frames");
     assert_eq!(page.head, Lsn(2));
@@ -1312,12 +1322,12 @@ async fn a_lost_read_chunk_discards_the_partial_page_before_fallback() {
     let size = 32 * 1024 * 1024;
     let network = Arc::new(Network::new(3, size, 3 * u64::from(size)));
     let writer = writer(&network, 1);
-    writer.create(STREAM).await.unwrap();
-    writer.seal(STREAM, E1).await.unwrap();
+    writer.create(STREAM_GENESIS.clone()).await.unwrap();
+    writer.seal(*STREAM, E1).await.unwrap();
     let payload = Bytes::from(vec![7; size as usize]);
     for lsn in [Lsn(1), Lsn(2)] {
         writer
-            .append(STREAM, E1, lsn, payload.clone())
+            .append(*STREAM, E1, lsn, vec![payload.clone()])
             .await
             .unwrap();
     }
@@ -1325,7 +1335,7 @@ async fn a_lost_read_chunk_discards_the_partial_page_before_fallback() {
         .until(|| {
             KEEPERS[..3].iter().all(|&keeper| {
                 network
-                    .view(keeper, STREAM)
+                    .view(keeper, *STREAM)
                     .is_some_and(|view| view.head == Lsn(2))
             })
         })
@@ -1334,7 +1344,7 @@ async fn a_lost_read_chunk_discards_the_partial_page_before_fallback() {
     let first = KEEPERS[0];
     let gate = Gate::new();
     network.fault(first, Kind::Read, Fault::HoldReply(gate.clone()));
-    let read = writer.read(STREAM, Lsn(1), 3, Duration::ZERO);
+    let read = writer.read(*STREAM, Lsn(1), 3, Duration::ZERO);
     tokio::pin!(read);
     tokio::select! {
         _ = gate.reached() => {}
@@ -1342,14 +1352,14 @@ async fn a_lost_read_chunk_discards_the_partial_page_before_fallback() {
     }
     network.fault(first, Kind::Read, Fault::LoseReply);
     writer
-        .append(STREAM, E1, Lsn(3), record("last"))
+        .append(*STREAM, E1, Lsn(3), vec![record("last")])
         .await
         .unwrap();
     network
         .until(|| {
             KEEPERS[..3].iter().all(|&keeper| {
                 network
-                    .view(keeper, STREAM)
+                    .view(keeper, *STREAM)
                     .is_some_and(|view| view.head == Lsn(3))
             })
         })
@@ -1376,7 +1386,7 @@ async fn a_delayed_poll_reply_cannot_extend_the_read_wait() {
     let first = KEEPERS[0];
     network.fault(first, Kind::Poll, Fault::HoldReply(Gate::new()));
     let start = tokio::time::Instant::now();
-    let page = writer.read(STREAM, Lsn(1), 1, WAIT).await.unwrap();
+    let page = writer.read(*STREAM, Lsn(1), 1, WAIT).await.unwrap();
     assert!(
         start.elapsed() <= WAIT,
         "the first poll exhausted the wait budget"
@@ -1391,8 +1401,8 @@ async fn a_delayed_poll_reply_cannot_extend_the_read_wait() {
 async fn started_with_append_records(records: usize) -> (Arc<Network>, Writer) {
     let network = Arc::new(Network::default());
     let writer = writer(&network, 1).with_append_records(records);
-    writer.create(STREAM).await.unwrap();
-    assert_eq!(writer.seal(STREAM, E1).await, Ok(Lsn(0)));
+    writer.create(STREAM_GENESIS.clone()).await.unwrap();
+    assert_eq!(writer.seal(*STREAM, E1).await, Ok(Lsn(0)));
     (network, writer)
 }
 
@@ -1401,7 +1411,7 @@ async fn data_appends_for_a_batch(records: usize) -> usize {
     let (network, writer) = started_with_append_records(records).await;
     let before = network.calls(Kind::Append).len();
     let acks =
-        join_all((1..=BATCH).map(|at| writer.append(STREAM, E1, Lsn(at), record("batch")))).await;
+        join_all((1..=BATCH).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("batch")]))).await;
     assert_eq!(acks, (1..=BATCH).map(|at| Ok(Lsn(at))).collect::<Vec<_>>());
     network.calls(Kind::Append).len() - before
 }
@@ -1432,22 +1442,24 @@ async fn observer_head_while_tails_lead(
     let (network, _writer) = started().await;
     let raw = network.client(1);
     let append = |at: u64, head: u64| Request::Append {
-        stream: STREAM,
+        stream: *STREAM,
         epoch: E1,
         at: Lsn(at),
-        records: vec![record("lead")],
+        entries: records_entries(vec![record("lead")]),
         head: Lsn(head),
+        chain_head: LinkIndex(0),
+        certified: None,
     };
     for keeper in &KEEPERS[..2] {
         assert_eq!(
             raw.call(*keeper, append(1, 0)).await,
-            Ok(Reply::Appended { tail: Lsn(1) })
+            Ok(Reply::appended(Lsn(1)))
         );
     }
     let gate = Gate::new();
     network.fault(KEEPERS[2], Kind::Check, Fault::HoldReply(gate.clone()));
     let observer = writer(&network, 9);
-    let stream = observer.stream(STREAM);
+    let stream = observer.stream(*STREAM);
     let head = super::head::observe(&observer.io, &stream, index);
     tokio::pin!(head);
     tokio::select! {
@@ -1457,7 +1469,7 @@ async fn observer_head_while_tails_lead(
     for keeper in &KEEPERS[..2] {
         assert_eq!(
             raw.call(*keeper, append(2, 1)).await,
-            Ok(Reply::Appended { tail: Lsn(2) })
+            Ok(Reply::appended(Lsn(2)))
         );
     }
     gate.release();
@@ -1484,20 +1496,22 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
     let (network, writer) = started().await;
     let [lost, down, survivor] = KEEPERS[..3].try_into().unwrap();
     network.fault(lost, Kind::Append, Fault::LoseReply);
-    let first = join_all((1..=4).map(|at| writer.append(STREAM, E1, Lsn(at), record("one")))).await;
+    let first = join_all((1..=4).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("one")]))).await;
     assert_eq!(first, (1..=4).map(|at| Ok(Lsn(at))).collect::<Vec<_>>());
     network
-        .until(|| network.view(lost, STREAM).unwrap().tail == Lsn(4))
+        .until(|| network.view(lost, *STREAM).unwrap().tail == Lsn(4))
         .await;
 
     // Negative control: the keeper refuses a retry that overlaps its tail and extends it.
     let raw = network.client(1);
     let retry = |records: usize| Request::Append {
-        stream: STREAM,
+        stream: *STREAM,
         epoch: E1,
         at: Lsn(1),
-        records: vec![record("one"); records],
+        entries: records_entries(vec![record("one"); records]),
         head: Lsn(0),
+        chain_head: LinkIndex(0),
+        certified: None,
     };
     assert!(matches!(
         raw.call(lost, retry(8)).await,
@@ -1505,15 +1519,15 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
     ));
     assert_eq!(
         raw.call(lost, retry(1)).await,
-        Ok(Reply::Appended { tail: Lsn(4) })
+        Ok(Reply::appended(Lsn(4)))
     );
 
     // The lost keeper is now needed for a quorum. Its lane must not resend 1..=8.
     network.down(down, true);
     let second =
-        join_all((5..=8).map(|at| writer.append(STREAM, E1, Lsn(at), record("two")))).await;
+        join_all((5..=8).map(|at| writer.append(*STREAM, E1, Lsn(at), vec![record("two")]))).await;
     assert_eq!(second, (5..=8).map(|at| Ok(Lsn(at))).collect::<Vec<_>>());
     for keeper in [lost, survivor] {
-        assert_eq!(network.view(keeper, STREAM).unwrap().tail, Lsn(8));
+        assert_eq!(network.view(keeper, *STREAM).unwrap().tail, Lsn(8));
     }
 }

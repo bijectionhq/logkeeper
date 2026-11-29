@@ -51,7 +51,7 @@
 
 use std::{collections::BTreeMap, io, time::Duration};
 
-use journal_contract::{Epoch, Lsn, StreamId};
+use crate::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 use openraft::{BasicNode, EntryPayload};
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
@@ -954,7 +954,7 @@ impl Config {
                 })
                 .await
                 .map_or_else(
-                    || failure(journal_contract::JournalError::Unavailable),
+                    || failure(crate::stream::consensus::legacy::JournalError::Unavailable),
                     |(_, reply)| reply,
                 )
             }
@@ -969,10 +969,10 @@ impl Config {
                 Ok(Some(recovered))
             }
             Reply::Unsupported(_)
-            | Reply::Decision(Outcome::Refused(journal_contract::JournalError::Unsupported)) => {
+            | Reply::Decision(Outcome::Refused(crate::stream::consensus::legacy::JournalError::Unsupported)) => {
                 Ok(None)
             }
-            Reply::Decision(Outcome::Refused(journal_contract::JournalError::Conflict {
+            Reply::Decision(Outcome::Refused(crate::stream::consensus::legacy::JournalError::Conflict {
                 ..
             })) => Err(invalid(
                 "the catalog records a pending move or a different source configuration; \
@@ -1014,14 +1014,14 @@ impl Config {
                 })
                 .await
                 .map_or_else(
-                    || failure(journal_contract::JournalError::Unavailable),
+                    || failure(crate::stream::consensus::legacy::JournalError::Unavailable),
                     |(_, reply)| reply,
                 )
             }
         };
         match reply {
             Reply::Staged(receipt) if receipt == *stage => Ok(()),
-            Reply::Decision(Outcome::Refused(journal_contract::JournalError::Conflict {
+            Reply::Decision(Outcome::Refused(crate::stream::consensus::legacy::JournalError::Conflict {
                 ..
             })) => Err(invalid(
                 "the catalog records a pending move or a different source configuration; +                             restore the original quorum and resolve membership first",

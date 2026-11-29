@@ -33,7 +33,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::{Epoch, JournalError, Lsn, StreamId};
+use crate::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 use openraft::{
     ServerState,
     async_runtime::WatchReceiver,

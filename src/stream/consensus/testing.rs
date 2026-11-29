@@ -549,7 +549,7 @@ impl LocalCluster {
     pub async fn recover_stream(
         &self,
         survivor: Uuid,
-        stream: journal_contract::StreamId,
+        stream: crate::stream::consensus::legacy::StreamId,
         mut lost: [Uuid; 2],
     ) -> io::Result<RecoveryReport> {
         if [survivor, lost[0], lost[1]]
@@ -625,7 +625,7 @@ impl LocalCluster {
             loop {
                 match journal
                     .client()
-                    .keeper_status(keeper, journal_contract::StreamId(0))
+                    .keeper_status(keeper, crate::stream::consensus::legacy::StreamId(0))
                     .await
                 {
                     Ok(status) if status.cluster_version >= finalized => break,

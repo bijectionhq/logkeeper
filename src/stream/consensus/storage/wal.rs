@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 

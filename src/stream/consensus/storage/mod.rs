@@ -14,7 +14,7 @@ mod watchdog;
 
 use std::{collections::BTreeMap, io, ops::RangeBounds, sync::Arc};
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::{
     LogState, RaftLogReader,
     storage::{IOFlushed, RaftLogStorage},

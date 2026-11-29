@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

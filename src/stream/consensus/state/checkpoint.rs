@@ -1,4 +1,4 @@
-use journal_contract::{CheckpointAnchor, CheckpointInstallation, CheckpointReceipt};
+use crate::stream::consensus::legacy::{CheckpointAnchor, CheckpointInstallation, CheckpointReceipt};
 use sha2::{Digest, Sha256};
 
 use super::*;

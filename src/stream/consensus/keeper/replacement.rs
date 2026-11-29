@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use journal_contract::JournalError;
+use crate::stream::consensus::legacy::JournalError;
 use openraft::{ServerState, async_runtime::WatchReceiver};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;

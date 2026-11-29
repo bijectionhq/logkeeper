@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, fs::File, io, path::PathBuf, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
+use journal_history::StreamGenesis;
 use tokio::sync::watch;
 
 use super::{
@@ -300,6 +301,11 @@ impl Default for Stream {
                 tail: Lsn(0),
                 head: Lsn(0),
                 floor: Lsn(1),
+                chain_tail: LinkIndex(0),
+                chain_head: LinkIndex(0),
+                certified: None,
+                ledger_complete: false,
+                idle_ms: 0,
                 runs: Vec::new(),
                 ensemble: [KeeperId(0); 3],
                 learner: true,
@@ -440,11 +446,11 @@ impl Stream {
     ) -> io::Result<bool> {
         let (from, records, runs, epoch, through) = match request {
             Request::Append {
-                at, records, epoch, ..
-            } => (*at, records, None, *epoch, self.view.tail),
+                at, entries, epoch, ..
+            } => (*at, interim_records(entries).unwrap_or(&[]), None, *epoch, self.view.tail),
             Request::Sync {
                 from,
-                records,
+                entries,
                 runs,
                 epoch,
                 ..
@@ -454,7 +460,7 @@ impl Stream {
                 } else {
                     self.view.head
                 };
-                (*from, records, Some(runs), *epoch, through)
+                (*from, interim_records(entries).unwrap_or(&[]), Some(runs), *epoch, through)
             }
             _ => return Ok(true),
         };
@@ -600,12 +606,20 @@ impl Stream {
             self.discard_before(floor);
             self.view.tail = self.view.tail.max(head);
             self.view.head = self.view.head.max(head);
-            return Ok(Reply::Synced {
-                tail: self.view.tail,
-            });
+            return Ok(Reply::synced(self.view.tail));
         }
         match request {
-            Request::Create { ensemble, .. } => {
+            // Interim (P2 persists chain `[genesis]`): the genesis names the ensemble.
+            Request::Create { genesis } => {
+                let ensemble = StreamGenesis::parse(&genesis)
+                    .map_err(|_| invalid("invalid stream genesis"))?
+                    .ensemble
+                    .map(|member| member.keeper);
+                self.view.ensemble = ensemble;
+                self.view.learner = !ensemble.contains(&keeper);
+                Ok(Reply::Created)
+            }
+            Request::CreateCopy { ensemble, .. } => {
                 self.view.ensemble = ensemble;
                 self.view.learner = !ensemble.contains(&keeper);
                 Ok(Reply::Created)
@@ -619,18 +633,19 @@ impl Stream {
                     identity.ok_or_else(|| invalid("missing seal identity"))?,
                     proposal,
                 ));
-                Ok(Reply::Sealed(self.view.clone()))
+                Ok(Reply::sealed(self.view.clone()))
             }
             Request::Sync {
                 epoch,
                 from,
                 floor,
-                records,
+                entries,
                 runs,
                 head,
                 complete,
                 ..
             } => {
+                let records = interim_into_records(entries);
                 let floor = self.staged_floor(floor);
                 let start = Lsn(rules::sync_start(
                     from.0,
@@ -668,26 +683,23 @@ impl Stream {
                 } else {
                     self.staging = Some(staging);
                 }
-                Ok(Reply::Synced {
-                    tail: self.view.tail,
-                })
+                Ok(Reply::synced(self.view.tail))
             }
             Request::Append {
                 epoch,
                 at,
-                records,
+                entries,
                 head,
                 ..
             } => {
+                let records = interim_into_records(entries);
                 if at > self.view.tail {
                     for payload in records {
                         self.push(Record::new(epoch, Payload::Pending(payload)).with_timed(timed));
                     }
                 }
                 self.view.head = self.view.head.max(head);
-                Ok(Reply::Appended {
-                    tail: self.view.tail,
-                })
+                Ok(Reply::appended(self.view.tail))
             }
             Request::Trim { through, .. } => {
                 self.discard_before(Lsn(through.0 + 1));
@@ -744,8 +756,10 @@ fn normalize_original(request: &Request) -> io::Result<Option<Request>> {
             stream,
             epoch: original.epoch,
             at: original.at,
-            records,
+            entries: records_entries(records),
             head: *head,
+            chain_head: LinkIndex(0),
+            certified: None,
         },
         Request::SyncOriginal {
             epoch, floor, head, ..
@@ -754,14 +768,17 @@ fn normalize_original(request: &Request) -> io::Result<Option<Request>> {
             epoch: *epoch,
             floor: *floor,
             from: original.at,
-            records,
+            entries: records_entries(records),
+            leaves: Vec::new(),
+            head: *head,
+            chain_head: LinkIndex(0),
+            complete: false,
+            certified: None,
             runs: vec![EpochRun {
                 epoch: original.epoch,
                 first: original.at,
                 last: original.at,
             }],
-            head: *head,
-            complete: false,
         },
         _ => unreachable!(),
     }))

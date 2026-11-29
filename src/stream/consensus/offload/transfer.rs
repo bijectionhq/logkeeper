@@ -12,7 +12,7 @@
 
 use std::{io, path::Path};
 
-use journal_contract::{Epoch, Lsn, StreamId};
+use crate::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -64,7 +64,7 @@ pub struct Loaded {
 pub async fn immutable(client: &Client, stream: StreamId) -> io::Result<bool> {
     match client.require_immutable(stream).await {
         Ok(()) => Ok(true),
-        Err(journal_contract::JournalError::Unsupported) => Ok(false),
+        Err(crate::stream::consensus::legacy::JournalError::Unsupported) => Ok(false),
         Err(error) => Err(journal_error(error)),
     }
 }
@@ -73,7 +73,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn journal_error(error: journal_contract::JournalError) -> io::Error {
+fn journal_error(error: crate::stream::consensus::legacy::JournalError) -> io::Error {
     io::Error::other(format!("{error:?}"))
 }
 

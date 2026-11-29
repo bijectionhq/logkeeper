@@ -213,8 +213,6 @@ fn acknowledging(lost: &[Uuid], proofs: &[super::super::FenceProof]) -> Recovery
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn losing_three_of_five_recovers_from_the_more_advanced_survivor() {
-    use journal_contract::Journal;
-
     // Voters 1, 2, 3, 4, 6; spares 5, 7, 8 and 9.
     let mut cluster = Cluster::start_wide(2).await;
     cluster.finalize().await;
@@ -288,7 +286,7 @@ async fn losing_three_of_five_recovers_from_the_more_advanced_survivor() {
             .await,
         Err(JournalError::Recovered { head: Lsn(5) })
     );
-    let contract: &dyn Journal = &ConsensusJournal::new(
+    let contract = &ConsensusJournal::new(
         &cluster.credentials,
         &crate::stream::consensus::JournalConfig {
             keepers: cluster.keepers.clone(),
@@ -375,7 +373,7 @@ async fn an_idle_five_voter_stream_parks_and_reopens_for_a_write() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_immutable_five_voter_stream_takes_scoped_sessions_without_two_voters() {
-    use journal_contract::{Journal, WriterSessionId};
+    use crate::stream::consensus::legacy::{Journal, WriterSessionId};
 
     let mut cluster = Cluster::start().await;
     cluster.finalize().await;

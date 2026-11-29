@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use uuid::Uuid;

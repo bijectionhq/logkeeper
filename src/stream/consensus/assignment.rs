@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

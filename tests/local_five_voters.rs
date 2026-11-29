@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Journal, JournalError, Lsn, StreamId};
+use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 use logkeeper::stream::consensus::testing::LocalCluster;
 
 const PRINCIPAL: &str = "urn:logkeeper:client:local-five";

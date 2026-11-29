@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::{Instant as _, ServerState, async_runtime::WatchReceiver};
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;

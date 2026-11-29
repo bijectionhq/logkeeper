@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::BasicNode;
 use uuid::Uuid;
 
@@ -262,7 +262,7 @@ mod tests {
         assert!(placement.roster(&roster(&[1, 3, 5])));
         // A move keeps the replication factor.
         let stage = Stage {
-            stream: journal_contract::StreamId(1),
+            stream: crate::stream::consensus::legacy::StreamId(1),
             source: 1,
             old: roster(&[1, 3, 5]),
             target: roster(&[1, 2, 3, 4, 5]),

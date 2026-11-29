@@ -40,7 +40,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Journal as _, Lsn, StreamId};
+use logkeeper::stream::consensus::legacy::{Epoch, Lsn, StreamId};
 use logkeeper::stream::consensus::{SyncMode, testing::LocalCluster};
 
 const PRINCIPAL: &str = "urn:logkeeper:client:measure";

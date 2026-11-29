@@ -375,7 +375,7 @@ These rules are added to section 7.
      epoch, identity and proposal exactly.
    - A `Reconfigure` changes exactly one slot, and its admission share verifies under the
      incoming key.
-   - Journal-only kinds appear only in stream 0.
+   - Journal-only kinds appear only in the journal stream.
    - `Sync` installs adopted links of older epochs after checking their linkage.
 2. **Sign only committed facts.** Signing follows section 4.4. A keeper signs a head
    statement only for its committed `(head, chain_head)`, and only as a member of the
@@ -400,7 +400,9 @@ verify(anchor, stream, proof) where proof = { journal_links, genesis, stream_lin
    for each link n: verify_link(state, n)
 4. Certified head under link k:
    require head.link = k, digest(k) = head.digest, ≥ 2 distinct shares from ensemble(k)
+   require head.size ≥ at(k)                  // the publication rule: link k's at ≤ head
    if k < tip: require head.size ≤ at(k+1)
+   if link k is a Delete: require head.size = at(k)
    require (size = 0) ⇔ (root = empty root)
 
 verify_link(state, n):
@@ -537,7 +539,7 @@ why this design uses pinned checkpoints (section 17, D4).
 | Rotate a key | `logkeeper journal enroll` re-enrolls the keeper with its new key, which becomes the keeper's newest `history.keys` entry. Writers, and the repairer for idle streams, see a member key that differs from the roster and append a per-stream `Reconfigure` that changes the key. Its admission is signed with the new key, and the outgoing ensemble certifies it, the rotating keeper signing with its old key. Once no chain on the keeper names the old key, the keeper's metrics report it unreferenced. The operator then removes it from config, and the keeper zeroes it. |
 | Revoke a key or retire a keeper | `logkeeper journal retire` appends `Retire`. Writers and the repairer replace the member everywhere (section 5). Heads the key signed earlier stay valid. Lemma 5's bound stops it from certifying anything after its removal. |
 | Rotate an attestation key | The same, through `Member.attestation`. |
-| Change the journal ensemble | `Reconfigure` links in stream 0. |
+| Change the journal ensemble | `Reconfigure` links in the journal stream. |
 
 ### 4.11 What a consumer configures
 
@@ -742,6 +744,8 @@ fn append(&self, stream: StreamId, epoch: Epoch, at: Lsn, records: Vec<Bytes>) -
   - The batch is at most 4,096 records, and at most `max_append_bytes` (default 4 MiB,
     matching `round_bytes_per_stream`).
   - An empty batch returns `Conflict { head }`.
+  - Exceeding a limit returns `TooLarge { max }`, where `max` is the limit exceeded.
+    No record of the batch commits.
 - **Single records.** A single-record append is `vec![payload]`. RTDB's `append_batch`
   becomes this call with `at = head + 1`.
 
@@ -813,6 +817,12 @@ removed.
 - Every reply to `Seal`, `Sync` and `Append` carries
   `shares: Vec<Share>` for its stream from the round that decided it.
 - `Appended` also carries `chain_tail` and an optional admission.
+- `Join` is answered `Joined`, `Discard` is answered `Discarded`, and `Recover` is
+  answered `Entries { floor, entries, head }`, the entries from its `from`.
+- The proof reads answer `Chain { genesis, links }` (certified links from `from`),
+  `Leaves { leaves }`, `Path { leaf, path }` and `Consistency { root, path }`, where
+  `root` is the root at `earlier`.
+- `certified?` is `Certified { head: Certificate, links: Vec<CertifiedLink> }`.
 
 **Deleted requests:**
 - `Replace`;
@@ -930,9 +940,13 @@ The crate is pure. It does no I/O and depends only on `journal-contract`, `sha2`
 `ring`. It contains:
 - the Merkle tree: `origin/main`'s paged tree (`7c12cf1e`), made generic over the leaf;
 - the archive framing;
-- `Anchor`, `JournalId`, `Member`, `Link`, `Statement`, `Share`, `Certificate`,
-  `Authority`, `Checkpoint`, `TreeHead`, `Cut`, `Leaf`, `Timing`, `Inclusion`,
-  `Consistency`, `Archive` and `ProofError`;
+- `Anchor`, `JournalId`, `KeeperId`, `Member`, `Ensemble`, `Roster`, `Link`,
+  `LinkIndex`, `CertifiedLink`, `Chain`, `JournalChain`, `Statement`, `Share`,
+  `Certificate`, `Signer`, `Authority`, `Checkpoint`, `TreeHead`, `Cut`, `Leaf`,
+  `Timing`, `Inclusion`, `Consistency`, `Archive`, `Survivor`, `KeeperRef` and
+  `ProofError`. `KeeperId` moves here from `stream::wire`, which re-exports it;
+- `sign_round(signer, keeper, statements) -> Vec<Share>`, the one round signature
+  a keeper makes, with one share per statement in the given order;
 - every `verify` method;
 - the pure helpers `genesis(journal, creator, nonce, roster_link, ensemble) -> Genesis`
   and `stream_id(&Genesis) -> StreamId`, the latter re-exported from the contract;
@@ -954,7 +968,8 @@ pub trait History: Send + Sync {
 Every proof is verified before it is returned. RTDB's `JournalTrustAnchor`,
 `AuthenticatedCut`, `HistoryInclusion` and `HistoryArchive` wrap `Anchor`, `Cut`,
 `Inclusion` and `Archive`. `Anchor::{read, journal, independent_of}` and
-`Cut::{verify, journal, stream, end, root, same_prefix}` match RTDB section 4.11.
+`Cut::{verify, journal, stream, end, root, same_prefix}` match RTDB section 4.11,
+except that the pure `Anchor::read` takes a reader and RTDB opens the path.
 
 ### 10.3 `Writer`
 

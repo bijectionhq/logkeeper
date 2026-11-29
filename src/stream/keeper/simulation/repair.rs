@@ -9,7 +9,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -22,7 +22,7 @@ use journal_contract::{
 
 use super::network::{ENSEMBLE, LEARNER, Network, sleep};
 use super::{
-    E1, History, LIMITS, NEW, OLD, READER, STREAM, network::random, payload, position, writer,
+    E1, History, LIMITS, NEW, OLD, READER, STREAM, STREAM_GENESIS, network::random, payload, position, writer,
 };
 use crate::stream::{
     keeper::Limits,
@@ -30,7 +30,8 @@ use crate::stream::{
     wire::*,
 };
 
-const PARKED: StreamId = StreamId(2);
+static PARKED_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(2, ENSEMBLE));
+static PARKED: LazyLock<StreamId> = LazyLock::new(|| PARKED_GENESIS.stream_id());
 static REPAIRER: Identity = Identity::from_static("urn:logkeeper:client:repair");
 
 /// Fails every call after its budget, as if the repairer process died there.
@@ -72,10 +73,10 @@ struct Recording<'a> {
 impl Recording<'_> {
     fn record(&self, request: &Request) {
         match request {
-            Request::Seal { stream, epoch, .. } if *stream == STREAM => {
+            Request::Seal { stream, epoch, .. } if *stream == *STREAM => {
                 self.history.external_seal(&REPAIRER, *epoch)
             }
-            Request::Batch(requests) => requests.iter().for_each(|request| self.record(request)),
+            Request::Envelope(requests) => requests.iter().for_each(|request| self.record(request)),
             _ => {}
         }
     }
@@ -131,18 +132,18 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     {
         let parked = writer(&network, &NEW, ENSEMBLE);
         use journal_contract::Journal;
-        parked.create(PARKED).await.unwrap();
+        parked.create(PARKED_GENESIS.clone()).await.unwrap();
         sleep(18).await;
-        parked.seal(PARKED, E1).await.unwrap();
+        parked.seal(*PARKED, E1).await.unwrap();
         for at in 1..=2 {
             parked
-                .append(PARKED, E1, Lsn(at), payload(seed, at as u8))
+                .append(*PARKED, E1, Lsn(at), vec![payload(seed, at as u8)])
                 .await
                 .unwrap();
         }
     }
     let old = writer(&network, &OLD, ENSEMBLE);
-    history.call(&old, &OLD, Op::Create).await.unwrap();
+    history.call(&old, &OLD, Op::Create(STREAM_GENESIS.clone())).await.unwrap();
     sleep(18).await;
     assert_eq!(
         position(history.call(&old, &OLD, Op::Seal(E1)).await),
@@ -150,7 +151,7 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     );
     position(
         history
-            .call(&old, &OLD, Op::Append(E1, Lsn(1), payload(seed, 1)))
+            .call(&old, &OLD, Op::Append(E1, Lsn(1), vec![payload(seed, 1)]))
             .await,
     );
     sleep(30).await;
@@ -171,7 +172,7 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
             }
             tag = tag.wrapping_add(1);
             match history
-                .call(&old, &OLD, Op::Append(epoch, at, payload(seed, tag)))
+                .call(&old, &OLD, Op::Append(epoch, at, vec![payload(seed, tag)]))
                 .await
             {
                 Ok(_) => at = Lsn(at.0 + 1),
@@ -262,7 +263,7 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     hits.push("keeper loss repaired");
 
     let probe = network.client(&READER);
-    for stream in [STREAM, PARKED] {
+    for stream in [*STREAM, *PARKED] {
         for keeper in next {
             match probe
                 .call(
@@ -297,7 +298,7 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     );
     for (at, bytes) in history.acknowledged() {
         assert!(
-            network.copies(&next, STREAM, at, &bytes, true) >= 2,
+            network.copies(&next, *STREAM, at, &bytes, true) >= 2,
             "seed {seed}: acknowledged record {at:?} lost by repair"
         );
     }
@@ -308,9 +309,9 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     history.check(seed);
     {
         use journal_contract::Journal;
-        assert_eq!(successor.seal(PARKED, Epoch(1000)).await, Ok(Lsn(2)));
+        assert_eq!(successor.seal(*PARKED, Epoch(1000)).await, Ok(Lsn(2)));
         let page = successor
-            .read(PARKED, Lsn(1), 8, Duration::ZERO)
+            .read(*PARKED, Lsn(1), 8, Duration::ZERO)
             .await
             .unwrap();
         assert_eq!(

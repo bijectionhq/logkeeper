@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use journal_contract::{JournalError, Lsn, Page, Result, StreamId};
+use crate::stream::consensus::legacy::{JournalError, Lsn, Page, Result, StreamId};
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 

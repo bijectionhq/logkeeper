@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use journal_contract::{JournalError, Lsn, Page, StreamId};
+use crate::stream::consensus::legacy::{JournalError, Lsn, Page, StreamId};
 use openraft::async_runtime::WatchReceiver;
 use tokio::sync::Semaphore;
 
@@ -70,7 +70,7 @@ pub struct OffloadStatus {
     pub local_floor: Lsn,
     pub head: Lsn,
     /// The highest writer epoch.
-    pub epoch: journal_contract::Epoch,
+    pub epoch: crate::stream::consensus::legacy::Epoch,
 }
 
 #[derive(Default)]
@@ -198,7 +198,7 @@ impl Offloader {
                         .map(|payload| record.bytes.slice_ref(payload))
                         .ok_or(JournalError::Corrupted)?,
                     RecordKind::Recovery => {
-                        let entry = journal_contract::RecoveryEntry::decode(&record.bytes)
+                        let entry = crate::stream::consensus::legacy::RecoveryEntry::decode(&record.bytes)
                             .ok_or(JournalError::Corrupted)?;
                         recoveries.push((record.lsn, entry));
                         record.bytes
@@ -653,7 +653,7 @@ pub(super) async fn plan_recovery(
     store: &Store,
     stream: StreamId,
     survivor_head: Lsn,
-    survivor_epoch: journal_contract::Epoch,
+    survivor_epoch: crate::stream::consensus::legacy::Epoch,
     view: &crate::stream::consensus::state::OffloadView,
     revision: u64,
 ) -> io::Result<(crate::stream::consensus::state::Restore, OffloadRecovery)> {

@@ -581,14 +581,17 @@ impl Handle {
                 let records = (first..first + count)
                     .map(|at| (Lsn(at), record()))
                     .collect::<Vec<_>>();
-                let last = retry(|| journal.append_batch(stream, epoch, records.clone())).await?;
+                let last = retry(|| async {
+                    Ok(journal.append_batch(stream, epoch, records.clone()).await?)
+                })
+                .await?;
                 assert_eq!(last, Lsn(first + count - 1));
                 Ok(vec![start.elapsed(); count as usize])
             }
             _ => {
                 try_join_all((first..first + count).map(|at| async move {
                     let lsn =
-                        retry(|| self.journal().append(stream, epoch, Lsn(at), record())).await?;
+                        retry(|| self.journal().append(stream, epoch, Lsn(at), vec![record()])).await?;
                     assert_eq!(lsn, Lsn(at));
                     Ok::<_, BenchError>(start.elapsed())
                 }))
@@ -996,6 +999,7 @@ impl Cluster {
             Backend::Writer => {
                 let (transport, ensemble) =
                     TcpTransport::discover(&self.url, credentials, Duration::from_secs(5)).await?;
+                let _ = PLACEMENT.set([ensemble[0], ensemble[1], ensemble[2]]);
                 let writer = Writer::new(Arc::new(transport), ensemble)?;
                 Handle::Writer(match &self.keys {
                     Some(keys) => writer.with_authentication(keys.clone())?,
@@ -1122,8 +1126,8 @@ where
 async fn prepare(handle: &Handle, streams: impl IntoIterator<Item = u64>) -> Result<()> {
     stream::iter(streams)
         .map(|id| async move {
-            let stream = StreamId(id.into());
-            retry(|| handle.journal().create(stream)).await?;
+            let stream = stream(id);
+            retry(|| handle.journal().create(genesis(id))).await?;
             let head = retry(|| handle.journal().seal(stream, CURRENT)).await?;
             assert_eq!(head, Lsn(0));
             Ok::<_, BenchError>(())
@@ -1138,7 +1142,7 @@ async fn seed(handle: &Handle, ids: impl IntoIterator<Item = u64>) -> Result<Vec
     stream::iter(ids)
         .map(|id| async move {
             handle
-                .batch(StreamId(id.into()), CURRENT, 1, 1, false)
+                .batch(stream(id), CURRENT, 1, 1, false)
                 .await?;
             Ok((id, Instant::now()))
         })
@@ -1163,7 +1167,7 @@ async fn certify_all(
     let outcomes: Vec<std::result::Result<Duration, String>> = stream::iter(ids)
         .map(|id| async move {
             let start = Instant::now();
-            retry(|| writer.authenticated_head(StreamId(id.into()), size))
+            retry(|| writer.authenticated_head(stream(id), size))
                 .await
                 .map(|signed| {
                     debug_assert!(signed.head.size == size.unwrap_or(signed.head.size));
@@ -1276,7 +1280,7 @@ async fn commit(
                 let start = Instant::now();
                 let acks = handle
                     .batch(
-                        StreamId(id.into()),
+                        stream(id),
                         CURRENT,
                         pass * width + 1,
                         width,
@@ -1335,7 +1339,7 @@ async fn head(cluster: &Cluster, streams: u64) -> Result<Value> {
                     while !stop.is_cancelled() {
                         acks.extend(
                             writer
-                                .batch(StreamId(id.into()), CURRENT, at, 1, false)
+                                .batch(stream(id), CURRENT, at, 1, false)
                                 .await?,
                         );
                         at += 1;
@@ -1359,7 +1363,7 @@ async fn head(cluster: &Cluster, streams: u64) -> Result<Value> {
                     let mut unavailable = 0u64;
                     for _ in 0..2000u64.div_ceil(streams).max(32) {
                         let start = Instant::now();
-                        let stream = StreamId(id.into());
+                        let stream = stream(id);
                         // A signed head is a linearizable head read plus two
                         // keeper signatures over its Merkle root, verified
                         // against the key set by the writer.
@@ -1413,7 +1417,7 @@ async fn kill(cluster: &mut Cluster, streams: u64, victim: usize) -> Result<Valu
             let victim = cluster.nodes[victim].uuid;
             Value::from(
                 (1..=streams)
-                    .filter(|id| journal.client().leader(StreamId((*id).into())) == Some(victim))
+                    .filter(|id| journal.client().leader(stream(*id)) == Some(victim))
                     .count(),
             )
         }
@@ -1431,9 +1435,9 @@ async fn kill(cluster: &mut Cluster, streams: u64, victim: usize) -> Result<Valu
         .map(|(id, before)| {
             let journal = handle.journal();
             async move {
-                let stream = StreamId(id.into());
+                let stream = stream(id);
                 loop {
-                    match journal.append(stream, CURRENT, Lsn(2), record()).await {
+                    match journal.append(stream, CURRENT, Lsn(2), vec![record()]).await {
                         Ok(_) | Err(JournalError::Conflict { head: Lsn(2) }) => {
                             let now = Instant::now();
                             return Ok((now - start, now - before));
@@ -1477,7 +1481,7 @@ async fn takeover(cluster: &Cluster, streams: u64, records: u64) -> Result<Value
                     let mut at = 1;
                     while at <= records {
                         let count = (records - at + 1).min(32);
-                        old.batch(StreamId(id.into()), CURRENT, at, count, false)
+                        old.batch(stream(id), CURRENT, at, count, false)
                             .await?;
                         at += count;
                     }
@@ -1497,7 +1501,7 @@ async fn takeover(cluster: &Cluster, streams: u64, records: u64) -> Result<Value
         .map(|id| {
             let successor = &successor;
             async move {
-                let stream = StreamId(id.into());
+                let stream = stream(id);
                 let journal = successor.journal();
                 let began = Instant::now();
                 let head = retry(|| journal.seal(stream, NEXT)).await?;
@@ -1541,7 +1545,7 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             .map(|id| {
                 let handle = &handle;
                 async move {
-                    let stream = StreamId(id.into());
+                    let stream = stream(id);
                     handle.batch(stream, CURRENT, 2, 1, false).await?;
                     retry(|| handle.journal().trim(stream, CURRENT, Lsn(1))).await?;
                     Ok::<_, BenchError>(())
@@ -1590,7 +1594,7 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
                     let seeder = &seeder;
                     async move {
                         let plan = Sweep::new(
-                            StreamId(id.into()),
+                            stream(id),
                             ensemble,
                             [ensemble[1], ensemble[2]],
                             ids[3],
@@ -1607,7 +1611,7 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
                                     result.map_err(|error| format!("stream {id}: {error}"))?;
                                     let swept = start.elapsed();
                                     if let Some(seeder) = seeder {
-                                        let stream = StreamId(id.into());
+                                        let stream = stream(id);
                                         seeder.bind_ensemble(stream, moved)?;
                                         retry(|| seeder.seed_authenticated(stream))
                                             .await
@@ -1683,7 +1687,7 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
                     .map(|id| {
                         let journal = &journal;
                         async move {
-                            let stream = StreamId(id.into());
+                            let stream = stream(id);
                             let holds = matches!(
                                 journal.keeper_status(spare, stream).await,
                                 Ok(status) if status.replica == Some(true)
@@ -1726,4 +1730,41 @@ async fn repair(cluster: &mut Cluster, streams: u64, tuning: &Tuning, trim: bool
             )
         }
     }
+}
+
+/// A stream's genesis on `ensemble`, keyed by the benchmark's stream number.
+/// Interim: keepers check genesis keys only from P2, so the keys are derived
+/// from the keeper IDs.
+fn genesis_on(id: u64, ensemble: [KeeperId; 3]) -> journal_contract::Genesis {
+    let members = ensemble.map(|keeper| {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(&keeper.0.to_be_bytes());
+        journal_history::Member {
+            keeper,
+            key,
+            attestation: None,
+        }
+    });
+    journal_history::genesis(
+        journal_history::JournalId(1),
+        &journal_contract::Identity::from_static("urn:logkeeper:client:bench"),
+        id.into(),
+        journal_history::LinkIndex(0),
+        &members,
+    )
+}
+
+/// The writer-driven placement, the first three keepers the writer discovered.
+static PLACEMENT: std::sync::OnceLock<[KeeperId; 3]> = std::sync::OnceLock::new();
+
+fn genesis(id: u64) -> journal_contract::Genesis {
+    let placement = PLACEMENT
+        .get()
+        .copied()
+        .unwrap_or([KeeperId(1), KeeperId(2), KeeperId(3)]);
+    genesis_on(id, placement)
+}
+
+fn stream(id: u64) -> StreamId {
+    genesis(id).stream_id()
 }

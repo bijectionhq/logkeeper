@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::EntryPayload;
 use parking_lot::Mutex;
 use serde_json::{Value, json};

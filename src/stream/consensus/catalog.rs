@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::{JournalError, Lsn, StreamId};
+use crate::stream::consensus::legacy::{JournalError, Lsn, StreamId};
 use tokio::{sync::Mutex, time::Instant};
 
 use crate::server::durability::{sync_directory, sync_file};

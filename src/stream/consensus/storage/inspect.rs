@@ -10,7 +10,7 @@ use std::{
 };
 
 use bincode::Options as _;
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::EntryPayload;
 use serde::Serialize;
 use uuid::Uuid;
@@ -361,8 +361,8 @@ pub(in crate::stream::consensus) fn inspect(
                         loss_point: recovery.loss_point.0,
                         exact: recovery.exact,
                         source: match recovery.source {
-                            journal_contract::RecoverySource::Survivor => "survivor",
-                            journal_contract::RecoverySource::ObjectStore => "object_store",
+                            crate::stream::consensus::legacy::RecoverySource::Survivor => "survivor",
+                            crate::stream::consensus::legacy::RecoverySource::ObjectStore => "object_store",
                         },
                         time_unix_ms: recovery.time_unix_ms,
                         entry_written: recovery.written,

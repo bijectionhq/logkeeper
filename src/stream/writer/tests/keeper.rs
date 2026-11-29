@@ -31,12 +31,12 @@ pub(super) enum Kind {
 impl Kind {
     fn of(request: &Request) -> Self {
         match request {
-            Request::Create { .. } => Self::Create,
+            Request::Create { .. } | Request::CreateCopy { .. } => Self::Create,
             Request::Seal { .. } => Self::Seal,
             Request::Sync { .. } => Self::Sync,
             Request::Recover { .. } => Self::Recover,
             Request::Replace { .. } => Self::Replace,
-            Request::Append { records, .. } if records.is_empty() => Self::Publish,
+            Request::Append { entries, .. } if entries.is_empty() => Self::Publish,
             Request::Append { .. } => Self::Append,
             Request::Trim { .. } => Self::Trim,
             Request::Check { .. } => Self::Check,
@@ -48,10 +48,16 @@ impl Kind {
             | Request::AppendOriginal { .. }
             | Request::SyncOriginal { .. }
             | Request::ProveOriginal { .. }
-            | Request::Authenticated { .. } => {
+            | Request::Authenticated { .. }
+            | Request::Join { .. }
+            | Request::Chain { .. }
+            | Request::Leaves { .. }
+            | Request::Path { .. }
+            | Request::Consistency { .. }
+            | Request::Discard { .. } => {
                 unreachable!("this fixture exercises ordinary operations")
             }
-            Request::Batch(_) => unreachable!("the writer issues single requests"),
+            Request::Envelope(_) => unreachable!("the writer issues single requests"),
         }
     }
 }

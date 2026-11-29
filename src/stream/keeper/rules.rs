@@ -290,6 +290,7 @@ mod implementation {
         wire::{self, *},
     };
     use bytes::Bytes;
+    use journal_history::StreamGenesis;
 
     /// Byte limits are per stream. The request limit bounds each round queue.
     #[derive(Clone, Copy, Debug)]
@@ -395,10 +396,10 @@ mod implementation {
 
     pub(crate) fn installs_floor(state: &wire::StreamView, request: &Request) -> bool {
         matches!(request, Request::Sync {
-            epoch, floor, from, records, runs, head, complete: false, ..
+            epoch, floor, from, entries, runs, head, complete: false, ..
         } if state.synced == Some(*epoch)
             && floor == from && floor.0.checked_sub(1) == Some(head.0)
-            && records.is_empty() && runs.is_empty())
+            && entries.is_empty() && runs.is_empty())
     }
 
     pub(crate) fn promised(state: &wire::StreamView, epoch: Epoch, identity: &Identity) -> bool {
@@ -409,6 +410,12 @@ mod implementation {
     }
 
     pub(crate) fn decide(view: &StreamView<'_>, request: &Request, limits: &Limits) -> Decision {
+        // Interim (P2 accepts every entry): only one run of records is accepted.
+        if let Request::Append { entries, .. } | Request::Sync { entries, .. } = request
+            && interim_records(entries).is_none()
+        {
+            return refuse(Refusal::Unauthorized);
+        }
         if let Request::Delete { ensemble, .. } = request {
             if let Some(state) = view.durable {
                 if *ensemble != state.ensemble {
@@ -430,7 +437,22 @@ mod implementation {
         if !live(view.deleted) {
             return refuse(Refusal::Deleted);
         }
-        if let Request::Create { ensemble, .. } = request {
+        // Interim (P2 checks the genesis keys against the keeper's own and
+        // persists the chain): a genesis member creates the stream it names.
+        if let Request::Create { genesis } = request {
+            if view.durable.is_some() {
+                return Decision::Reply(Reply::Created);
+            }
+            let member = StreamGenesis::parse(genesis)
+                .map(|genesis| genesis.ensemble.map(|member| member.keeper))
+                .is_ok_and(|ensemble| valid_ensemble(&ensemble) && ensemble.contains(&view.keeper));
+            return if member {
+                Decision::Persist
+            } else {
+                refuse(Refusal::Unauthorized)
+            };
+        }
+        if let Request::CreateCopy { ensemble, .. } = request {
             if view.durable.is_some() {
                 return Decision::Reply(Reply::Created);
             }
@@ -465,7 +487,7 @@ mod implementation {
                     return fenced(state);
                 }
                 if identical {
-                    Decision::Reply(Reply::Sealed(state.clone()))
+                    Decision::Reply(Reply::sealed(state.clone()))
                 } else {
                     Decision::Persist
                 }
@@ -474,12 +496,13 @@ mod implementation {
                 epoch,
                 floor,
                 from,
-                records,
+                entries,
                 runs,
                 head,
                 complete,
                 ..
             } => {
+                let records = interim_records(entries).unwrap_or(&[]);
                 if !promised(*epoch) {
                     return fenced(state);
                 }
@@ -489,7 +512,7 @@ mod implementation {
                     return if *floor > state.floor {
                         Decision::Persist
                     } else {
-                        Decision::Reply(Reply::Synced { tail: state.tail })
+                        Decision::Reply(Reply::synced(state.tail))
                     };
                 }
                 let Some(tail) = last(*from, records.len()) else {
@@ -520,7 +543,7 @@ mod implementation {
                         && *head == state.head
                         && floor <= state.floor
                     {
-                        Decision::Reply(Reply::Synced { tail: state.tail })
+                        Decision::Reply(Reply::synced(state.tail))
                     } else {
                         refuse(Refusal::Conflict { head: state.head })
                     };
@@ -533,10 +556,11 @@ mod implementation {
             Request::Append {
                 epoch,
                 at,
-                records,
+                entries,
                 head,
                 ..
             } => {
+                let records = interim_records(entries).unwrap_or(&[]);
                 if !may_append(
                     promised(*epoch),
                     state.synced == Some(*epoch) && !state.learner,
@@ -571,7 +595,7 @@ mod implementation {
                     return if *head > state.head {
                         Decision::Persist
                     } else {
-                        Decision::Reply(Reply::Appended { tail: state.tail })
+                        Decision::Reply(Reply::appended(state.tail))
                     };
                 }
                 capacity(records, view.retained_bytes, state.floor, limits)
@@ -637,14 +661,23 @@ mod implementation {
                 }
             }
             // `Keeper::call` splits envelopes and answers listings before any per-stream decision.
-            Request::Batch(_)
+            // Interim: P2 serves `Join`, `Discard` and the proof reads.
+            Request::Envelope(_)
+            | Request::Join { .. }
+            | Request::Chain { .. }
+            | Request::Leaves { .. }
+            | Request::Path { .. }
+            | Request::Consistency { .. }
+            | Request::Discard { .. }
             | Request::List { .. }
             | Request::Authenticated { .. }
             | Request::StageOriginal { .. }
             | Request::AppendOriginal { .. }
             | Request::SyncOriginal { .. }
             | Request::ProveOriginal { .. } => refuse(Refusal::Unauthorized),
-            Request::Create { .. } | Request::Delete { .. } => unreachable!(),
+            Request::Create { .. } | Request::CreateCopy { .. } | Request::Delete { .. } => {
+                unreachable!()
+            }
         }
     }
 

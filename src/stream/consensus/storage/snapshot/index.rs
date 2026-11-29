@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -370,7 +370,7 @@ type DecodedRoot = (
     EpochRuns,
     Offload,
     Option<Recorded>,
-    Option<journal_contract::CheckpointCustody>,
+    Option<crate::stream::consensus::legacy::CheckpointCustody>,
     Option<Recoveries>,
     Option<Key>,
 );
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn authenticated_snapshot_opens_from_its_frontier_and_reaches_its_subtrees() {
         use crate::stream::consensus::authenticated::{FANOUT, Leaf, PAGE};
-        use journal_contract::{Epoch, Lsn};
+        use crate::stream::consensus::legacy::{Epoch, Lsn};
         use openraft::vote::leader_id_std::CommittedLeaderId;
         use uuid::Uuid;
 
@@ -737,7 +737,7 @@ mod tests {
     #[tokio::test]
     async fn a_transfer_fetches_only_the_subtrees_the_receiver_lacks() {
         use crate::stream::consensus::authenticated::{FANOUT, Leaf, PAGE, Tree};
-        use journal_contract::{Epoch, Lsn};
+        use crate::stream::consensus::legacy::{Epoch, Lsn};
         use std::sync::atomic::Ordering::Relaxed;
 
         let scope = StreamId(126);

@@ -12,7 +12,7 @@ use std::{
 
 use bincode::Options;
 use futures::FutureExt;
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     CheckpointAnchor, CheckpointCustody, CheckpointInstallation, Epoch, Lsn, RecoveryFence,
     StreamId, WriterFence, WriterSessionId,
 };
@@ -886,7 +886,7 @@ fn outcome_v1(outcome: Outcome) -> Outcome {
     version_gate::legacy_payload(
         outcome_introduced(&outcome),
         outcome,
-        Outcome::Refused(journal_contract::JournalError::Unavailable),
+        Outcome::Refused(crate::stream::consensus::legacy::JournalError::Unavailable),
     )
 }
 

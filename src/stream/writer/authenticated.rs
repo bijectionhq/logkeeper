@@ -35,7 +35,7 @@ impl Writer {
     }
 
     fn trust(&self) -> Result<Arc<KeeperKeys>> {
-        self.authentication.clone().ok_or(JournalError::Unsupported)
+        self.authentication.clone().ok_or(JournalError::Unavailable)
     }
 
     /// `Ok` when two members keep the stream's complete leaf history.
@@ -47,7 +47,7 @@ impl Writer {
             for (_, reply) in ask_all(&self.io, &stream, &AuthRequest::Status).await {
                 match reply {
                     Ok(AuthReply::Status { complete: true, .. }) => complete += 1,
-                    Ok(AuthReply::Unsupported) => errors.push(JournalError::Unsupported),
+                    Ok(AuthReply::Unsupported) => errors.push(JournalError::Unavailable),
                     Ok(_) => errors.push(JournalError::Unavailable),
                     Err(error) => errors.push(error),
                 }
@@ -350,7 +350,7 @@ async fn certify(
                 missing.push(keeper);
                 errors.push(JournalError::Unavailable);
             }
-            Ok(AuthReply::Unsupported) => errors.push(JournalError::Unsupported),
+            Ok(AuthReply::Unsupported) => errors.push(JournalError::Unavailable),
             Ok(_) => errors.push(JournalError::Unavailable),
             Err(error) => errors.push(error),
         }

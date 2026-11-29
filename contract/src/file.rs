@@ -1,5 +1,5 @@
 use crate::{
-    Epoch, Identity, Journal, Lsn, StreamId,
+    Epoch, Identity, Journal, Lsn, MAX_APPEND_RECORDS, StreamId,
     reference::{Engine, Limits},
     state::{Mutation, State},
 };
@@ -41,11 +41,12 @@ pub(crate) struct Storage {
     sync: fn(&File) -> io::Result<()>,
 }
 
-const MAGIC: &[u8; 8] = b"JKREF\0\0\x01";
-const FILE_HEADER_LEN: usize = 24;
+const MAGIC: &[u8; 8] = b"JKREFLOG";
+const FILE_HEADER_LEN: usize = 32;
 const FRAME_HEADER_LEN: u64 = 20;
 const STREAM_MUTATION_LEN: u64 = 17; // tag and stream
-const APPEND_MUTATION_LEN: u64 = 37; // tag, stream, epoch, URI length and LSN
+// Tag, stream, epoch, URI length, LSN and record count, plus one length per record.
+const APPEND_MUTATION_LEN: u64 = 41 + 4 * MAX_APPEND_RECORDS as u64;
 
 impl Storage {
     fn open(path: &Path, limits: Limits) -> io::Result<(Self, State)> {
@@ -60,7 +61,8 @@ impl Storage {
         let mut expected = [0; FILE_HEADER_LEN];
         expected[..8].copy_from_slice(MAGIC);
         expected[8..16].copy_from_slice(&(limits.max_record_bytes as u64).to_le_bytes());
-        expected[16..].copy_from_slice(&limits.stream_quota_bytes.to_le_bytes());
+        expected[16..24].copy_from_slice(&limits.stream_quota_bytes.to_le_bytes());
+        expected[24..].copy_from_slice(&(limits.max_append_bytes as u64).to_le_bytes());
         let mut end = file.metadata()?.len();
         let header_len = end.min(FILE_HEADER_LEN as u64) as usize;
         let mut header = [0; FILE_HEADER_LEN];
@@ -82,7 +84,7 @@ impl Storage {
             if complement != !len
                 || len < STREAM_MUTATION_LEN
                 || len
-                    > (limits.max_record_bytes as u64)
+                    > (limits.max_append_bytes as u64)
                         .saturating_add(APPEND_MUTATION_LEN + u64::from(u32::MAX))
             {
                 return Err(invalid("invalid journal frame length"));
@@ -98,9 +100,9 @@ impl Storage {
             if checksum != crc32(&[&body]) {
                 return Err(invalid("journal frame checksum mismatch"));
             }
-            let (stream, mutation) =
+            let (stream, mut mutation) =
                 decode(Bytes::from(body)).ok_or_else(|| invalid("invalid journal mutation"))?;
-            match state.decide(stream, &mutation) {
+            match state.decide(stream, &mut mutation) {
                 Ok(decision) if decision.changed => state.apply(stream, mutation),
                 _ => return Err(invalid("invalid journal history")),
             }
@@ -130,65 +132,51 @@ impl Storage {
     }
 
     pub(crate) fn persist(&mut self, stream: StreamId, mutation: &Mutation) -> io::Result<()> {
-        let mut prefix = [0; APPEND_MUTATION_LEN as usize];
-        let mut body = &mut prefix[..];
-        let tag = match mutation {
+        let mut body = Vec::new();
+        body.put_u8(match mutation {
             Mutation::Create => 0,
+            Mutation::Delete => 4,
             Mutation::Seal { .. } => 5,
             Mutation::Append { .. } => 6,
             Mutation::Trim { .. } => 7,
-            Mutation::Delete => 4,
-        };
-        body.put_u8(tag);
+        });
         body.put_u128_le(stream.0);
-
-        let identity = match mutation {
-            Mutation::Seal { epoch, identity }
-            | Mutation::Append {
-                epoch, identity, ..
-            }
-            | Mutation::Trim {
-                epoch, identity, ..
-            } => {
-                body.put_u64_le(epoch.0);
-                let uri = identity.as_str().as_bytes();
-                body.put_u32_le(
-                    uri.len()
-                        .try_into()
-                        .map_err(|_| invalid("identity too large"))?,
-                );
-                uri
-            }
-            Mutation::Create | Mutation::Delete => &[],
-        };
-        let payload = match mutation {
-            Mutation::Append { at, payload, .. } => {
+        if let Mutation::Seal { epoch, identity }
+        | Mutation::Append {
+            epoch, identity, ..
+        }
+        | Mutation::Trim {
+            epoch, identity, ..
+        } = mutation
+        {
+            body.put_u64_le(epoch.0);
+            let uri = identity.as_str().as_bytes();
+            body.put_u32_le(
+                uri.len()
+                    .try_into()
+                    .map_err(|_| invalid("identity too large"))?,
+            );
+            body.put_slice(uri);
+        }
+        match mutation {
+            Mutation::Append { at, records, .. } => {
                 body.put_u64_le(at.0);
-                payload.as_ref()
+                body.put_u32_le(records.len() as u32);
+                for record in records {
+                    body.put_u32_le(record.len() as u32);
+                    body.put_slice(record);
+                }
             }
-            Mutation::Trim { through, .. } => {
-                body.put_u64_le(through.0);
-                &[]
-            }
-            _ => &[],
-        };
-
-        let prefix_len = APPEND_MUTATION_LEN as usize - body.len();
-        let body = &prefix[..prefix_len];
-        let len = (body.len() as u64)
-            .checked_add(identity.len() as u64)
-            .and_then(|len| len.checked_add(payload.len() as u64))
-            .ok_or_else(|| invalid("journal frame length overflow"))?;
+            Mutation::Trim { through, .. } => body.put_u64_le(through.0),
+            _ => {}
+        }
+        let len = body.len() as u64;
         let mut frame = [0; FRAME_HEADER_LEN as usize];
         frame[..8].copy_from_slice(&len.to_le_bytes());
         frame[8..16].copy_from_slice(&(!len).to_le_bytes());
-        let (prefix, suffix) = body.split_at(body.len() - if matches!(tag, 6 | 7) { 8 } else { 0 });
-        frame[16..].copy_from_slice(&crc32(&[prefix, identity, suffix, payload]).to_le_bytes());
+        frame[16..].copy_from_slice(&crc32(&[&body]).to_le_bytes());
         self.file.write_all(&frame)?;
-        self.file.write_all(prefix)?;
-        self.file.write_all(identity)?;
-        self.file.write_all(suffix)?;
-        self.file.write_all(payload)?;
+        self.file.write_all(&body)?;
         #[cfg(test)]
         let sync = self.sync;
         #[cfg(not(test))]
@@ -213,12 +201,23 @@ fn decode(mut body: Bytes) -> Option<(StreamId, Mutation)> {
                 5 => Mutation::Seal { epoch, identity },
                 6 => {
                     let at = Lsn(body.try_get_u64_le().ok()?);
-                    let payload = std::mem::take(&mut body);
+                    let count = body.try_get_u32_le().ok()? as usize;
+                    if count > MAX_APPEND_RECORDS {
+                        return None;
+                    }
+                    let mut records = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let len = body.try_get_u32_le().ok()? as usize;
+                        if len > body.len() {
+                            return None;
+                        }
+                        records.push(body.split_to(len));
+                    }
                     Mutation::Append {
                         epoch,
                         identity,
                         at,
-                        payload,
+                        records,
                     }
                 }
                 7 => {

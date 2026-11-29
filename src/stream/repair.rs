@@ -171,7 +171,7 @@ pub async fn affected(
         let mut after = StreamId(0);
         loop {
             let request = Request::List {
-                stream: after,
+                cursor: after,
                 member: lost,
                 max: LIST_MAX,
             };

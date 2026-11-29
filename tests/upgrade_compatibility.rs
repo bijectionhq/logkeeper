@@ -25,7 +25,7 @@ use std::{
 
 use bytes::Bytes;
 use fs2::FileExt;
-use journal_contract::{Epoch, JournalError, Lsn, StreamId};
+use logkeeper::stream::consensus::legacy::{Epoch, JournalError, Lsn, StreamId};
 use logkeeper::stream::consensus::{
     BUILD_VERSION, CLUSTER_VERSION_CURRENT, CLUSTER_VERSION_V1, Client, Credentials, Domains,
     Keepers, features,

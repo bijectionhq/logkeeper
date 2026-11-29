@@ -8,11 +8,29 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     Epoch, Identity, JournalError, Lsn, Page, Result as ContractResult, StreamId,
+};
+use journal_contract::{
+    Genesis,
     conformance::history::{Call, Op, Value, linearizable},
     reference::Limits,
 };
+
+/// A consensus stream's ID is consumer-chosen, so its history records a
+/// placeholder genesis: the checker only needs the create call to match its
+/// own reply.
+pub(super) fn create_op(stream: StreamId) -> Op {
+    Op::Create(placeholder(stream))
+}
+
+pub(super) fn created(stream: StreamId) -> Value {
+    Value::Stream(placeholder(stream).stream_id())
+}
+
+fn placeholder(stream: StreamId) -> Genesis {
+    Genesis::new(Bytes::copy_from_slice(&stream.0.to_be_bytes()))
+}
 use parking_lot::Mutex;
 
 use super::cluster::VoterSnapshot;
@@ -289,10 +307,13 @@ impl History {
         }
         entry.push_call(Call {
             identity: caller.clone(),
-            op: Op::Create,
+            op: create_op(stream),
             invocation,
             response,
-            result: result.clone().map(|()| Value::Unit),
+            result: result
+                .clone()
+                .map(|()| created(stream))
+                .map_err(Into::into),
         });
     }
 
@@ -332,7 +353,7 @@ impl History {
                 op: Op::Seal(epoch),
                 invocation,
                 response,
-                result: result.clone().map(Value::Position),
+                result: result.clone().map(Value::Position).map_err(Into::into),
             });
         }
     }
@@ -399,10 +420,10 @@ impl History {
         }
         entry.push_call(Call {
             identity: caller.clone(),
-            op: Op::Append(epoch, at, payload),
+            op: Op::Append(epoch, at, vec![payload]),
             invocation,
             response,
-            result: result.clone().map(Value::Position),
+            result: result.clone().map(Value::Position).map_err(Into::into),
         });
     }
 
@@ -481,7 +502,7 @@ impl History {
                     for (lsn, payload) in records {
                         entry.calls.push(Call {
                             identity: caller.clone(),
-                            op: Op::Append(epoch, *lsn, payload.clone()),
+                            op: Op::Append(epoch, *lsn, vec![payload.clone()]),
                             invocation,
                             response,
                             result: Ok(Value::Position(*lsn)),
@@ -503,10 +524,10 @@ impl History {
                     for (lsn, payload) in records {
                         entry.calls.push(Call {
                             identity: caller.clone(),
-                            op: Op::Append(epoch, *lsn, payload.clone()),
+                            op: Op::Append(epoch, *lsn, vec![payload.clone()]),
                             invocation,
                             response,
-                            result: Err(JournalError::Unavailable),
+                            result: Err(journal_contract::JournalError::Unavailable),
                         });
                     }
                 } else {
@@ -521,10 +542,10 @@ impl History {
                 let (first_lsn, first_payload) = &records[0];
                 entry.push_call(Call {
                     identity: caller.clone(),
-                    op: Op::Append(epoch, *first_lsn, first_payload.clone()),
+                    op: Op::Append(epoch, *first_lsn, vec![first_payload.clone()]),
                     invocation,
                     response,
-                    result: Err(err.clone()),
+                    result: Err(err.clone().into()),
                 });
             }
             Err(err) => {
@@ -532,10 +553,10 @@ impl History {
                     let (lsn, payload) = &records[0];
                     entry.push_call(Call {
                         identity: caller.clone(),
-                        op: Op::Append(epoch, *lsn, payload.clone()),
+                        op: Op::Append(epoch, *lsn, vec![payload.clone()]),
                         invocation,
                         response,
-                        result: Err(err.clone()),
+                        result: Err(err.clone().into()),
                     });
                 }
             }
@@ -567,7 +588,10 @@ impl History {
             op: Op::Read(from, max),
             invocation,
             response,
-            result: result.clone().map(Value::Page),
+            result: result
+                .clone()
+                .map(|page| Value::Page(page.into()))
+                .map_err(Into::into),
         });
     }
 
@@ -600,7 +624,7 @@ impl History {
             op: Op::Head,
             invocation,
             response,
-            result: result.clone().map(Value::Position),
+            result: result.clone().map(Value::Position).map_err(Into::into),
         });
     }
 
@@ -635,7 +659,7 @@ impl History {
             op: Op::Trim(epoch, through),
             invocation,
             response,
-            result: result.clone().map(|()| Value::Unit),
+            result: result.clone().map(|()| Value::Unit).map_err(Into::into),
         });
     }
 
@@ -657,7 +681,7 @@ impl History {
             op: Op::Delete,
             invocation,
             response,
-            result: result.clone().map(|()| Value::Unit),
+            result: result.clone().map(|()| Value::Unit).map_err(Into::into),
         });
     }
 
@@ -1028,9 +1052,11 @@ fn format_calls(calls: &[Call]) -> String {
     let mut out = String::new();
     for (i, c) in calls.iter().enumerate() {
         let op = match &c.op {
-            Op::Create => "Create".to_owned(),
+            Op::Create(_) => "Create".to_owned(),
             Op::Seal(e) => format!("Seal({e:?})"),
-            Op::Append(e, lsn, p) => format!("Append({e:?}, {lsn:?}, {}B)", p.len()),
+            Op::Append(e, lsn, p) => {
+                format!("Append({e:?}, {lsn:?}, {}B)", p.iter().map(Bytes::len).sum::<usize>())
+            }
             Op::Read(from, max) => format!("Read({from:?}, {max})"),
             Op::Head => "Head".to_owned(),
             Op::Trim(e, through) => format!("Trim({e:?}, {through:?})"),
@@ -1038,6 +1064,7 @@ fn format_calls(calls: &[Call]) -> String {
         };
         let res = match &c.result {
             Ok(Value::Unit) => "Ok(())".to_owned(),
+            Ok(Value::Stream(stream)) => format!("Ok({stream:?})"),
             Ok(Value::Position(lsn)) => format!("Ok({lsn:?})"),
             Ok(Value::Page(p)) => format!(
                 "Ok(Page(floor={:?}, head={:?}, n={}))",

@@ -639,7 +639,7 @@ async fn checksum_failure_quarantines_durably_survives_restart_triggers_repair_a
 
     // Reading from `victim` hits checksum mismatch, returns typed Corrupted,
     // writes a durable quarantine marker in the registry, and reports unhealthy.
-    let identity = Identity::Client(journal_contract::Identity::from(OWNER));
+    let identity = Identity::Client(crate::stream::consensus::legacy::Identity::from(OWNER));
     let read_req = Request::Read {
         stream,
         from: Lsn(1),
@@ -1022,7 +1022,7 @@ async fn offline_salvage_boots_past_damaged_wal_quarantines_affected_streams_and
 
     // Both copies on `victim` return typed Corrupted and report unhealthy,
     // so repair replaces them.
-    let identity = Identity::Client(journal_contract::Identity::from(OWNER));
+    let identity = Identity::Client(crate::stream::consensus::legacy::Identity::from(OWNER));
     let read_damaged = Request::Read {
         stream: damaged,
         from: Lsn(1),

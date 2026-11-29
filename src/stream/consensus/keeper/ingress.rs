@@ -956,7 +956,7 @@ fn raft_reply(
 pub(in crate::stream::consensus) struct Exclusions {
     streams: parking_lot::RwLock<
         std::collections::HashMap<
-            journal_contract::StreamId,
+            crate::stream::consensus::legacy::StreamId,
             std::collections::BTreeMap<Uuid, u64>,
         >,
     >,
@@ -965,7 +965,7 @@ pub(in crate::stream::consensus) struct Exclusions {
 impl Exclusions {
     /// Fences `keepers` for `stream`, lost by a recovery that installs
     /// `revision`.
-    pub fn install(&self, stream: journal_contract::StreamId, keepers: &[Uuid], revision: u64) {
+    pub fn install(&self, stream: crate::stream::consensus::legacy::StreamId, keepers: &[Uuid], revision: u64) {
         let mut streams = self.streams.write();
         let fenced = streams.entry(stream).or_default();
         for keeper in keepers {

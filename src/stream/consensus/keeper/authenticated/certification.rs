@@ -61,7 +61,7 @@ impl Engine {
         &self,
         voters: Voters,
         previous: Option<&VoterKeys>,
-    ) -> journal_contract::Result<VoterKeys> {
+    ) -> crate::stream::consensus::legacy::Result<VoterKeys> {
         let mut keys = BTreeMap::new();
         let mut calls = FuturesUnordered::from_iter(voters.into_iter().map(|keeper| async move {
             let key = if keeper == self.id {
@@ -357,7 +357,7 @@ impl Engine {
     }
 
     /// Reads the catalog history's new transitions into this keeper's copy.
-    pub(super) async fn extend_history(&self, authentication: &Authentication) -> journal_contract::Result<()> {
+    pub(super) async fn extend_history(&self, authentication: &Authentication) -> crate::stream::consensus::legacy::Result<()> {
         let (genesis, mut latest, from) = match &*authentication.history.lock() {
             Some(history) => (
                 Some(history.genesis.clone()),
@@ -414,7 +414,7 @@ impl Engine {
     pub(super) async fn fetch_stream_authorities(
         &self,
         stream: StreamId,
-    ) -> journal_contract::Result<Vec<SignedStreamAuthority>> {
+    ) -> crate::stream::consensus::legacy::Result<Vec<SignedStreamAuthority>> {
         let request = Request::Authentication {
             stream: CATALOG_STREAM,
             request: AuthenticationRequest::StreamAuthority { stream },
@@ -426,7 +426,7 @@ impl Engine {
         )
     }
 
-    pub(super) async fn authentication_history(&self) -> journal_contract::Result<CatalogHistory> {
+    pub(super) async fn authentication_history(&self) -> crate::stream::consensus::legacy::Result<CatalogHistory> {
         let mut from = 0;
         let mut transitions = Vec::new();
         loop {

@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{JournalError, Lsn, StreamId};
+use crate::stream::consensus::legacy::{JournalError, Lsn, StreamId};
 use openraft::async_runtime::WatchReceiver;
 use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
 use tokio::{net::TcpListener, time::timeout};
@@ -443,7 +443,7 @@ impl SimCluster {
         loop {
             match client.finalize_version(version).await {
                 Ok(finalized) => break assert_eq!(finalized, version),
-                Err(journal_contract::JournalError::Unavailable)
+                Err(crate::stream::consensus::legacy::JournalError::Unavailable)
                     if tokio::time::Instant::now() < end =>
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;

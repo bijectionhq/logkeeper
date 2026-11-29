@@ -14,8 +14,8 @@ use std::{
 };
 
 use bytes::Bytes;
+use crate::stream::consensus::legacy::{Epoch, Identity, JournalError, Lsn, StreamId};
 use journal_contract::{
-    Epoch, Identity, Journal, JournalError, Lsn, StreamId,
     conformance::history::{Call, Op, Value, linearizable},
     reference::Limits,
 };
@@ -34,7 +34,7 @@ macro_rules! settle {
         let end = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             match $call.await {
-                Err(journal_contract::JournalError::Unavailable)
+                Err(crate::stream::consensus::legacy::JournalError::Unavailable)
                     if tokio::time::Instant::now() < end =>
                 {
                     tokio::time::sleep(Duration::from_millis(50)).await
@@ -113,10 +113,10 @@ async fn bug_repro_append_retry_after_dropped_reply_returns_fenced_after_committ
     let calls = vec![
         Call {
             identity: id_a.clone(),
-            op: Op::Create,
+            op: super::history::create_op(stream),
             invocation: 0,
             response: 1,
-            result: Ok(Value::Unit),
+            result: Ok(super::history::created(stream)),
         },
         Call {
             identity: id_a.clone(),
@@ -127,29 +127,30 @@ async fn bug_repro_append_retry_after_dropped_reply_returns_fenced_after_committ
         },
         Call {
             identity: id_a.clone(),
-            op: Op::Append(Epoch(1), Lsn(1), p1),
+            op: Op::Append(Epoch(1), Lsn(1), vec![p1]),
             invocation: 4,
             response: 5,
             result: Ok(Value::Position(Lsn(1))),
         },
         Call {
             identity: id_a,
-            op: Op::Append(Epoch(1), Lsn(2), p2),
+            op: Op::Append(Epoch(1), Lsn(2), vec![p2]),
             invocation: 6,
             response: 9,
-            result: append_res.clone().map(Value::Position),
+            result: append_res.clone().map(Value::Position).map_err(Into::into),
         },
         Call {
             identity: id_b,
             op: Op::Seal(Epoch(2)),
             invocation: 7,
             response: 8,
-            result: seal_res.clone().map(Value::Position),
+            result: seal_res.clone().map(Value::Position).map_err(Into::into),
         },
     ];
     let limits = Limits {
         max_record_bytes: options.max_record_bytes,
         stream_quota_bytes: options.quota_bytes,
+        max_append_bytes: usize::MAX,
     };
     assert!(
         linearizable(&calls, limits),
@@ -371,10 +372,10 @@ async fn bug_repro_cross_epoch_identical_payload_retry_violates_contract() {
     let calls = vec![
         Call {
             identity: id_a.clone(),
-            op: Op::Create,
+            op: super::history::create_op(stream),
             invocation: 0,
             response: 1,
-            result: Ok(Value::Unit),
+            result: Ok(super::history::created(stream)),
         },
         Call {
             identity: id_a.clone(),
@@ -385,7 +386,7 @@ async fn bug_repro_cross_epoch_identical_payload_retry_violates_contract() {
         },
         Call {
             identity: id_a,
-            op: Op::Append(Epoch(1), Lsn(1), payload.clone()),
+            op: Op::Append(Epoch(1), Lsn(1), vec![payload.clone()]),
             invocation: 4,
             response: 5,
             result: Ok(Value::Position(Lsn(1))),
@@ -399,15 +400,16 @@ async fn bug_repro_cross_epoch_identical_payload_retry_violates_contract() {
         },
         Call {
             identity: id_b,
-            op: Op::Append(Epoch(2), Lsn(1), payload),
+            op: Op::Append(Epoch(2), Lsn(1), vec![payload]),
             invocation: 8,
             response: 9,
-            result: cross_epoch.clone().map(Value::Position),
+            result: cross_epoch.clone().map(Value::Position).map_err(Into::into),
         },
     ];
     let limits = Limits {
         max_record_bytes: options.max_record_bytes,
         stream_quota_bytes: options.quota_bytes,
+        max_append_bytes: usize::MAX,
     };
     assert!(
         linearizable(&calls, limits),

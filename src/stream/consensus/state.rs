@@ -30,7 +30,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_contract::{
+use crate::stream::consensus::legacy::{
     CheckpointAnchor, CheckpointCustody, CheckpointHold, CheckpointInstallation, CheckpointReceipt,
     Epoch, JournalError, Lsn, Page, RecoveryEntry, RecoveryFence, Result, WriterSessionId,
 };
@@ -565,7 +565,7 @@ impl Outcome {
 /// it, so nothing is dropped (`Outcome::for_wire`).
 pub(super) mod page_layout {
     use bytes::Bytes;
-    use journal_contract::{Lsn, Page};
+    use crate::stream::consensus::legacy::{Lsn, Page};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize)]

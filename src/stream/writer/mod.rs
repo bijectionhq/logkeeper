@@ -16,8 +16,9 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{
-    BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, Page, Result, StreamId,
+    BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, Page, Result, StreamId,
 };
+use journal_history::StreamGenesis;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
@@ -28,7 +29,7 @@ use super::{
         mutation::{Kind, Mutation},
         refusal,
     },
-    wire::{KeeperId, Reply, Request, Transport},
+    wire::{KeeperId, LinkIndex, Reply, Request, Transport},
 };
 
 /// Optional admission policy for seal. By default any authenticated identity can seal.
@@ -140,11 +141,6 @@ impl Writer {
             return Err(JournalError::Unavailable);
         }
         Ok(())
-    }
-
-    pub async fn create_in(&self, stream: StreamId, ensemble: [KeeperId; 3]) -> Result<()> {
-        self.bind_ensemble(stream, ensemble)?;
-        self.create(stream).await
     }
 
     fn stream(&self, id: StreamId) -> Arc<Stream> {
@@ -368,16 +364,25 @@ impl Stream {
 }
 
 impl Journal for Writer {
-    fn create(&self, stream: StreamId) -> BoxFuture<'_, Result<()>> {
+    /// Interim (P3 places streams from the verified roster): the genesis
+    /// ensemble's keepers must be among this writer's keepers, and their keys
+    /// are not checked until P2.
+    fn create(&self, genesis: Genesis) -> BoxFuture<'_, Result<StreamId>> {
         Box::pin(async move {
-            let stream = self.stream(stream);
+            let id = genesis.stream_id();
+            let ensemble = StreamGenesis::parse(&genesis)
+                .map_err(|_| JournalError::Unavailable)?
+                .ensemble
+                .map(|member| member.keeper);
+            self.bind_ensemble(id, ensemble)?;
+            let stream = self.stream(id);
             let _mutation = stream.mutation.lock().await;
             driver::run_detached(
                 self.io.transport.clone(),
-                Mutation::new(Kind::Create, stream.id, stream.ensemble),
+                Mutation::new(Kind::Create(genesis), stream.id, stream.ensemble),
             )
             .await
-            .map(|_| ())
+            .map(|_| id)
         })
     }
 
@@ -390,27 +395,53 @@ impl Journal for Writer {
         })
     }
 
+    /// Interim (P3 sends a batch as one run): admits as much of the batch as
+    /// it can at once, then appends the rest one record at a time. A refusal
+    /// after a committed prefix reports `Unavailable`.
     fn append(
         &self,
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        payload: Bytes,
+        records: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             let stream = self.stream(stream);
-            match self.active(&stream, epoch) {
-                Ok(active) => match active
-                    .append(at, super::timed::Entry::Ordinary(payload))
-                    .await
-                {
-                    Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. })) => {
-                        Err(self.authority(&stream, epoch, error).await)
-                    }
-                    result => result,
-                },
-                Err(error) => Err(self.authority(&stream, epoch, error).await),
+            if records.is_empty() {
+                return match self.active(&stream, epoch) {
+                    Ok(active) => Err(JournalError::Conflict {
+                        head: active.head(),
+                    }),
+                    Err(error) => Err(self.authority(&stream, epoch, error).await),
+                };
             }
+            let waits = match self.active(&stream, epoch) {
+                Ok(active) => active.admit(at, &records),
+                Err(error) => return Err(self.authority(&stream, epoch, error).await),
+            };
+            let admitted = waits.len();
+            let mut last = at;
+            for (offset, wait) in waits.into_iter().enumerate() {
+                last = match wait.await.unwrap_or(Err(JournalError::Unavailable)) {
+                    Ok(last) => last,
+                    Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. }))
+                        if offset == 0 =>
+                    {
+                        return Err(self.authority(&stream, epoch, error).await);
+                    }
+                    Err(error) if offset == 0 => return Err(error),
+                    Err(_) => return Err(JournalError::Unavailable),
+                };
+            }
+            for (offset, payload) in records.into_iter().enumerate().skip(admitted) {
+                let position = Lsn(at.0 + offset as u64);
+                last = match self.append_one(&stream, epoch, position, payload).await {
+                    Ok(last) => last,
+                    Err(error) if offset == 0 => return Err(error),
+                    Err(_) => return Err(JournalError::Unavailable),
+                };
+            }
+            Ok(last)
         })
     }
 
@@ -452,6 +483,27 @@ impl Journal for Writer {
 }
 
 impl Writer {
+    async fn append_one(
+        &self,
+        stream: &Stream,
+        epoch: Epoch,
+        at: Lsn,
+        payload: Bytes,
+    ) -> Result<Lsn> {
+        match self.active(stream, epoch) {
+            Ok(active) => match active
+                .append(at, super::timed::Entry::Ordinary(payload))
+                .await
+            {
+                Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. })) => {
+                    Err(self.authority(stream, epoch, error).await)
+                }
+                result => result,
+            },
+            Err(error) => Err(self.authority(stream, epoch, error).await),
+        }
+    }
+
     async fn delete_stream(&self, stream: &Stream) -> Result<()> {
         let mut recovery = stream.mutation.lock().await;
         driver::run_detached(
@@ -499,13 +551,15 @@ impl Io {
                     stream,
                     epoch,
                     at: Lsn(head.0 + 1),
-                    records: Vec::new(),
+                    entries: Vec::new(),
                     head,
+                    chain_head: LinkIndex(0),
+                    certified: None,
                 },
             )
             .await?
         {
-            Reply::Appended { tail } if tail >= head => Ok(tail),
+            Reply::Appended { tail, .. } if tail >= head => Ok(tail),
             _ => Err(JournalError::Unavailable),
         }
     }

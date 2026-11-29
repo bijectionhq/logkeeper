@@ -14,7 +14,7 @@ use std::{
 };
 
 use fs2::FileExt;
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Digest;

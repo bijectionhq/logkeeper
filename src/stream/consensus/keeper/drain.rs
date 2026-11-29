@@ -276,7 +276,7 @@ impl Engine {
             }
             // Before leases are finalized there is no epoch to bump.
             Ok(super::Reply::Decision(crate::stream::consensus::state::Outcome::Refused(
-                journal_contract::JournalError::Unsupported,
+                crate::stream::consensus::legacy::JournalError::Unsupported,
             )))
             | Ok(super::Reply::Unsupported(_)) => self.mode.fenced.store(true, Ordering::Release),
             _ => (),
@@ -292,7 +292,7 @@ impl Engine {
     async fn campaign_when_leaderless(
         &self,
         leaderless: &mut std::collections::HashMap<
-            journal_contract::StreamId,
+            crate::stream::consensus::legacy::StreamId,
             tokio::time::Instant,
         >,
     ) {
@@ -421,9 +421,9 @@ impl Engine {
     /// voters, so a follower that has not applied a move onto this keeper
     /// cannot hide it. `Some(false)` for a deleted stream; `None` when no
     /// voter answers.
-    async fn still_names(&self, stream: journal_contract::StreamId) -> Option<bool> {
+    async fn still_names(&self, stream: crate::stream::consensus::legacy::StreamId) -> Option<bool> {
         use crate::stream::consensus::state::Outcome;
-        use journal_contract::JournalError;
+        use crate::stream::consensus::legacy::JournalError;
 
         let mut candidates = std::collections::BTreeSet::new();
         match self.catalog_request(super::Request::Locate(stream)).await {

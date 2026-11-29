@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::StreamId;
+use crate::stream::consensus::legacy::StreamId;
 use openraft::async_runtime::WatchReceiver;
 use tokio::time::timeout;
 
