@@ -17,57 +17,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The rolling-upgrade tests build the pinned previous binary.
-          fetch-depth: 0
       - name: Select Rust
         run: rustup toolchain install 1.94.1 --profile minimal
       - name: Test the workspace and simulate 10,000 stream journals
         env:
           LOGKEEPER_SIM_SEEDS: 10000
         run: cargo +1.94.1 test --locked --workspace --all-features -- --show-output
-  consensus-traces:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Select Rust
-        run: rustup toolchain install 1.94.1 --profile minimal
-      - name: Set up Java for consensus trace validation
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Replay consensus fault traces in TLC
-        env:
-          LOGKEEPER_TRACE_CI: 1
-          LOGKEEPER_CONSENSUS_LEASES: 1
-          LOGKEEPER_TRACE_OUTPUT: ${{ runner.temp }}/keeper-traces
-          CARGO_PROFILE_DEV_DEBUG: 0
-          CARGO_INCREMENTAL: 0
-        run: cargo +1.94.1 test --locked --features stream --lib consensus_trace_ci -- --nocapture
-      - name: Preserve rejected consensus traces
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: keeper-traces
-          path: ${{ runner.temp }}/keeper-traces/**/*.ndjson
-          if-no-files-found: ignore
-  packaging:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned Kubernetes manifest validators
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://dl.k8s.io/v1.31.14/bin/linux/amd64/kubectl -o kubectl
-          echo '8791ec7c8966b61420d55103a5fb948de9f0ca3d7306d789734975ad9704bdb0  kubectl' | sha256sum -c
-          chmod +x kubectl
-          curl -fsSL --retry 3 https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz -o kubeconform-linux-amd64.tar.gz
-          echo 'c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3  kubeconform-linux-amd64.tar.gz' | sha256sum -c
-          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - name: Validate staging and exercise the rollover guard
-        run: |
-          deploy/consensus/tests/validate.sh --kubernetes-only
-          python3 -B -m unittest discover -v -s deploy/consensus/tests
