@@ -31,9 +31,9 @@ pub(super) use inspect::{dump_segment_for_keeper, inspect, verify};
 pub(super) use media::{Authority, Enrollment, Incarnations};
 #[cfg(any(test, feature = "consensus-testing"))]
 pub(super) use media::{Provision, hex, sha256};
-pub(super) use objects::Object;
+pub(super) use objects::{Key, Object};
 pub(super) use snapshot::{
-    Pin, Replayed, SnapshotFile, StateMachine, recovery_fenced, repair_snapshot, replay,
+    Pin, Replayed, SnapshotFile, StateMachine, SubtreeSource, recovery_fenced, repair_snapshot, replay,
 };
 pub(super) use space::{Admission, MAX_TRANSFER_FILE};
 #[cfg(test)]

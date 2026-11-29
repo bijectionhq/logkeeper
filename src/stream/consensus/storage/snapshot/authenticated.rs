@@ -10,8 +10,10 @@
 
 use std::{any::Any, io, sync::Arc};
 
+use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use journal_contract::StreamId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::invalid;
 use crate::stream::consensus::{
@@ -41,18 +43,29 @@ enum StoredBody {
 }
 
 /// Frontier references by height, then the leaves after the last page.
+/// A frontier object holds one, and so does a transferred image.
 #[derive(Serialize, Deserialize)]
-struct StoredFrontier {
+pub(super) struct Frontier {
     levels: Vec<Vec<ChildRef>>,
     tail: Vec<Leaf>,
 }
 
-/// What a selected snapshot holds of its tree: the frontier object and the
-/// reach that keeps the subtrees it names.
+/// What a selected snapshot holds of its tree: the frontier object, if the
+/// frontier is not in the snapshot file itself, and the reach that keeps
+/// the subtrees it names.
 pub(super) struct Stored {
-    _frontier: Arc<Object>,
+    _frontier: Option<Arc<Object>>,
     _reach: Reach,
 }
+
+/// Where a receiver reads the subtrees a transferred image names and it
+/// lacks: the keeper that sent the image.
+pub(in crate::stream::consensus) trait SubtreeSource: Send + Sync {
+    fn subtree(&self, key: Key) -> BoxFuture<'static, io::Result<Vec<u8>>>;
+}
+
+// Subtree reads a transfer keeps in flight.
+const FETCHES: usize = 16;
 
 struct SnapshotNode {
     objects: Objects,
@@ -211,17 +224,7 @@ pub(super) fn store(objects: &Objects, scope: StreamId, tree: &mut Tree) -> io::
             pinned: Some(object),
         }) as Arc<dyn StoredNode>)
     })?;
-    let mut levels = Vec::<Vec<ChildRef>>::new();
-    for (position, subtree) in tree.frontier() {
-        if levels.len() <= position.height {
-            levels.resize_with(position.height + 1, Vec::new);
-        }
-        levels[position.height].push(child_ref(subtree)?);
-    }
-    let bytes = encode(&StoredFrontier {
-        levels,
-        tail: tree.tail().to_vec(),
-    })?;
+    let bytes = encode(&frontier(tree)?)?;
     if bytes.len() as u64 > MAX_FRONTIER_BYTES {
         return Err(invalid("authenticated frontier exceeds its bound"));
     }
@@ -232,10 +235,25 @@ pub(super) fn store(objects: &Objects, scope: StreamId, tree: &mut Tree) -> io::
     Ok((
         key,
         Stored {
-            _frontier: frontier,
+            _frontier: Some(frontier),
             _reach: reach,
         },
     ))
+}
+
+/// The frontier of `tree`, whose frontier subtrees are all stored.
+pub(super) fn frontier(tree: &Tree) -> io::Result<Frontier> {
+    let mut levels = Vec::<Vec<ChildRef>>::new();
+    for (position, subtree) in tree.frontier() {
+        if levels.len() <= position.height {
+            levels.resize_with(position.height + 1, Vec::new);
+        }
+        levels[position.height].push(child_ref(subtree)?);
+    }
+    Ok(Frontier {
+        levels,
+        tail: tree.tail().to_vec(),
+    })
 }
 
 fn validate_frontier_key(key: Key, scope: StreamId) -> io::Result<()> {
@@ -246,7 +264,10 @@ fn validate_frontier_key(key: Key, scope: StreamId) -> io::Result<()> {
 }
 
 fn decode_frontier(bytes: &[u8], scope: StreamId) -> io::Result<Vec<(Position, ChildRef)>> {
-    let frontier: StoredFrontier = decode(bytes)?;
+    frontier_references(&decode(bytes)?, scope)
+}
+
+fn frontier_references(frontier: &Frontier, scope: StreamId) -> io::Result<Vec<(Position, ChildRef)>> {
     let mut start = 0u64;
     let mut references = Vec::new();
     for height in (0..frontier.levels.len()).rev() {
@@ -271,10 +292,16 @@ fn decode_frontier(bytes: &[u8], scope: StreamId) -> io::Result<Vec<(Position, C
 /// subtree.
 pub(super) fn open(objects: &Objects, scope: StreamId, key: Key) -> io::Result<(Tree, Stored)> {
     validate_frontier_key(key, scope)?;
-    let frontier = objects.pin(key)?;
-    let bytes = frontier.read()?;
-    let references = decode_frontier(&bytes, scope)?;
-    let StoredFrontier { tail, .. } = decode(&bytes)?;
+    let object = objects.pin(key)?;
+    let (tree, mut stored) = open_frontier(objects, scope, decode(&object.read()?)?)?;
+    stored._frontier = Some(object);
+    Ok((tree, stored))
+}
+
+/// Opens the tree `frontier` names, reading no subtree. A transferred
+/// frontier's subtrees are fetched before the tree is read.
+pub(super) fn open_frontier(objects: &Objects, scope: StreamId, frontier: Frontier) -> io::Result<(Tree, Stored)> {
+    let references = frontier_references(&frontier, scope)?;
     let mut levels = Vec::<Vec<Subtree>>::new();
     for (position, child) in references {
         if levels.len() <= position.height {
@@ -283,16 +310,95 @@ pub(super) fn open(objects: &Objects, scope: StreamId, key: Key) -> io::Result<(
         let pinned = objects.pin(child.key)?;
         levels[position.height].push(stored(objects, position, child, Some(pinned)));
     }
-    let tree = Tree::from_frontier(scope, levels, tail)
+    let tree = Tree::from_frontier(scope, levels, frontier.tail)
         .map_err(|_| invalid("invalid authenticated snapshot tree"))?;
     let reach = objects.reach(scope, tree.size());
     Ok((
         tree,
         Stored {
-            _frontier: frontier,
+            _frontier: None,
             _reach: reach,
         },
     ))
+}
+
+/// Fetches from `source` every subtree `tree` names that this keeper lacks,
+/// storing children before their parent so that a stored inner subtree
+/// always has its children. A subtree within `trusted`, the size of the
+/// tree this keeper's selected snapshot reaches, is complete wherever it is
+/// stored; one beyond it may be left from a transfer that failed, whose
+/// children the reaper may have taken, so it is fetched again. Returns the
+/// bytes fetched.
+pub(super) async fn fetch(
+    objects: &Objects,
+    tree: &Tree,
+    trusted: u64,
+    source: Arc<dyn SubtreeSource>,
+) -> io::Result<u64> {
+    let Some(scope) = tree.stream() else {
+        return Ok(0);
+    };
+    let fetches = Arc::new(tokio::sync::Semaphore::new(FETCHES));
+    let fetch = Fetch {
+        objects: objects.clone(),
+        scope,
+        trusted,
+        source,
+        fetches,
+    };
+    let mut fetched = 0;
+    for (position, subtree) in tree.frontier() {
+        fetched += fetch.subtree(position, child_ref(subtree)?).await?;
+    }
+    Ok(fetched)
+}
+
+struct Fetch {
+    objects: Objects,
+    scope: StreamId,
+    trusted: u64,
+    source: Arc<dyn SubtreeSource>,
+    fetches: Arc<tokio::sync::Semaphore>,
+}
+
+impl Fetch {
+    fn subtree(&self, position: Position, child: ChildRef) -> BoxFuture<'_, io::Result<u64>> {
+        Box::pin(async move {
+            let objects = self.objects.clone();
+            let present = tokio::task::spawn_blocking(move || objects.has(child.key))
+                .await
+                .map_err(io::Error::other)?;
+            if present && position.end() <= self.trusted {
+                return Ok(0);
+            }
+            let bytes = {
+                let _permit = self.fetches.acquire().await.map_err(io::Error::other)?;
+                self.source.subtree(child.key).await?
+            };
+            if bytes.len() as u64 != child.key.len
+                || <[u8; 32]>::from(Sha256::digest(&bytes)) != child.key.digest
+            {
+                return Err(invalid("fetched authenticated subtree differs from its reference"));
+            }
+            let mut fetched = bytes.len() as u64;
+            if let StoredBody::Children(children) = decode_body(&bytes, self.scope, position, child.root)? {
+                fetched += futures::stream::iter(children.into_iter().enumerate())
+                    .map(|(offset, grandchild)| self.subtree(child_position(position, offset), grandchild))
+                    .buffer_unordered(FETCHES)
+                    .try_fold(0, |total, bytes| async move { Ok(total + bytes) })
+                    .await?;
+            }
+            let objects = self.objects.clone();
+            let scope = self.scope;
+            let stored = tokio::task::spawn_blocking(move || objects.put_tree(scope, child.key.id, &bytes))
+                .await
+                .map_err(io::Error::other)??;
+            if stored.key() != Some(child.key) {
+                return Err(invalid("stored authenticated subtree differs from its reference"));
+            }
+            Ok(fetched)
+        })
+    }
 }
 
 /// One object the scrubber checks in a snapshot's tree.

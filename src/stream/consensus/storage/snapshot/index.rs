@@ -78,9 +78,12 @@ pub(super) struct Dependencies {
 }
 
 impl Dependencies {
-    pub fn legacy(digest: [u8; 32]) -> Self {
+    /// The dependencies of an image file, whose authenticated tree, if any,
+    /// is named by the frontier in the file.
+    pub fn legacy(digest: [u8; 32], authenticated: Option<super::authenticated::Stored>) -> Self {
         Self {
             legacy: BTreeSet::from([digest]),
+            authenticated: authenticated.map(Arc::new),
             ..Self::default()
         }
     }
@@ -696,7 +699,12 @@ mod tests {
 
         let mut wire = tempfile::tempfile().unwrap();
         super::super::write_image(&mut wire, &genesis, &meta, &recovered, true, true, |_| {}).unwrap();
-        let (_, received) = super::super::read_image(wire, &genesis, [0; 32], 0).unwrap();
+        assert!(
+            wire.metadata().unwrap().len() < 64 * 1024,
+            "a transferred image names the frontier instead of carrying the leaves"
+        );
+        let (_, received, received_stored) =
+            super::super::read_image(wire, &genesis, [0; 32], 0, &objects).unwrap();
         assert_eq!(received.authenticated.as_ref(), Some(&resident));
 
         objects.enable_reaping();
@@ -705,12 +713,86 @@ mod tests {
                 objects.reap().unwrap();
             }
         };
-        drop((image, dependencies, retained, received));
+        drop((image, dependencies, retained, received, received_stored));
         reap();
         assert_eq!(tree_objects(dir.path()), 1 + FANOUT + 1, "a selected snapshot's reach keeps its subtrees");
         drop((recovered, rebuilt, rebuilt_dependencies));
         reap();
         assert_eq!(tree_objects(dir.path()), 0, "subtrees no snapshot reaches are reaped");
+    }
+
+    struct LocalSubtrees {
+        objects: Objects,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl super::super::authenticated::SubtreeSource for LocalSubtrees {
+        fn subtree(&self, key: Key) -> futures::future::BoxFuture<'static, io::Result<Vec<u8>>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let read = self.objects.pin(key).and_then(|object| object.read());
+            Box::pin(async move { read })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_fetches_only_the_subtrees_the_receiver_lacks() {
+        use crate::stream::consensus::authenticated::{FANOUT, Leaf, PAGE, Tree};
+        use journal_contract::{Epoch, Lsn};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let scope = StreamId(126);
+        let leaf = |position| Leaf {
+            stream: scope,
+            at: Lsn(position),
+            writer_epoch: Epoch(1),
+            payload_sha256: [((position % 251) as u8); 32],
+            quorum_durable_upper_micros: 10,
+            timing: None,
+        };
+        let sender_dir = tempfile::tempdir().unwrap();
+        let sender = Objects::open(sender_dir.path()).unwrap();
+        let count = (PAGE * FANOUT + 2 * PAGE + 7) as u64;
+        let mut tree = Tree::default();
+        tree.extend((1..=count).map(leaf)).unwrap();
+        let resident = tree.clone();
+        let (_, _sender_stored) = super::super::authenticated::store(&sender, scope, &mut tree).unwrap();
+        let frontier = encode(&super::super::authenticated::frontier(&tree).unwrap()).unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source: Arc<dyn super::super::authenticated::SubtreeSource> = Arc::new(LocalSubtrees {
+            objects: sender.clone(),
+            reads: reads.clone(),
+        });
+
+        let receiver_dir = tempfile::tempdir().unwrap();
+        let receiver = Objects::open(receiver_dir.path()).unwrap();
+        let (received, _received_stored) =
+            super::super::authenticated::open_frontier(&receiver, scope, decode(&frontier).unwrap()).unwrap();
+        let fetched = super::super::authenticated::fetch(&receiver, &received, 0, source.clone())
+            .await
+            .unwrap();
+        assert_eq!(reads.swap(0, Relaxed), 1 + FANOUT + 2);
+        assert!(fetched > 0);
+        assert_eq!(tree_objects(receiver_dir.path()), 1 + FANOUT + 2);
+        for at in [1, 300, count - 3] {
+            assert_eq!(
+                received.inclusion(Lsn(at), count).unwrap(),
+                resident.inclusion(Lsn(at), count).unwrap()
+            );
+        }
+        assert_eq!(received.leaves().filter(Result::is_ok).count() as u64, count);
+
+        super::super::authenticated::fetch(&receiver, &received, count, source.clone())
+            .await
+            .unwrap();
+        assert_eq!(reads.swap(0, Relaxed), 0, "a receiver whose tree covers every subtree fetches none");
+        super::super::authenticated::fetch(&receiver, &received, (PAGE * FANOUT) as u64, source)
+            .await
+            .unwrap();
+        assert_eq!(
+            reads.swap(0, Relaxed),
+            2,
+            "subtrees beyond the receiver's own tree are fetched again"
+        );
     }
 
     #[test]

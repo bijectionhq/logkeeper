@@ -97,17 +97,22 @@ impl Drop for Reach {
     }
 }
 
+// The leaf count after the subtree a tree id names.
+fn tree_end(id: Uuid) -> Option<u64> {
+    let (height, index) = tree_position(id)?;
+    index
+        .checked_add(1)?
+        .checked_mul(1u64.checked_shl(8 * (height as u32 + 1))?)
+}
+
 impl State {
     fn reached(&self, scope: StreamId, id: Uuid) -> bool {
-        let Some((height, index)) = tree_position(id) else {
+        let Some(end) = tree_end(id) else {
             return false;
         };
-        let end = index
-            .checked_add(1)
-            .and_then(|count| count.checked_mul(1u64.checked_shl(8 * (height as u32 + 1))?));
         self.reaches
             .get(&scope)
-            .is_some_and(|reaches| reaches.values().any(|size| end.is_some_and(|end| end <= *size)))
+            .is_some_and(|reaches| reaches.values().any(|size| end <= *size))
     }
 }
 
@@ -356,6 +361,21 @@ impl Objects {
         sync_file(&file)?;
         fs::rename(&partial, &path)?;
         Ok(object)
+    }
+
+    /// Whether `key` names a subtree of `scope`'s authenticated tree that ends
+    /// within `size` leaves.
+    pub fn reaches(&self, key: Key, scope: StreamId, size: u64) -> bool {
+        key.scope == scope
+            && key.len <= MAX_OBJECT_BYTES
+            && tree_end(key.id).is_some_and(|end| end <= size)
+    }
+
+    /// Whether a standalone object with `key`'s name and length is stored.
+    pub fn has(&self, key: Key) -> bool {
+        self.path_for(key)
+            .and_then(fs::metadata)
+            .is_ok_and(|metadata| metadata.len() == key.len)
     }
 
     /// Keeps `scope`'s authenticated subtrees within `size` leaves until the

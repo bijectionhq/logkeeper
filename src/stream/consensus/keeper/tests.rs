@@ -15,6 +15,21 @@ use crate::stream::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+struct NoSubtrees;
+
+impl crate::stream::consensus::storage::SubtreeSource for NoSubtrees {
+    fn subtree(
+        &self,
+        _: crate::stream::consensus::storage::Key,
+    ) -> futures::future::BoxFuture<'static, io::Result<Vec<u8>>> {
+        Box::pin(async { Err(io::Error::other("no subtree source")) })
+    }
+}
+
+fn no_subtrees() -> Arc<dyn crate::stream::consensus::storage::SubtreeSource> {
+    Arc::new(NoSubtrees)
+}
+
 mod authority;
 mod catalog;
 mod compaction;
@@ -1854,7 +1869,7 @@ async fn covered_maintenance_reopens_full_suffix_with_all_bulk_sessions_held() {
     };
     assert_eq!(
         source
-            .receive_chunk(incoming.clone(), [0; 32])
+            .receive_chunk(incoming.clone(), [0; 32], no_subtrees())
             .await
             .unwrap_err()
             .kind(),
@@ -1897,7 +1912,7 @@ async fn covered_maintenance_reopens_full_suffix_with_all_bulk_sessions_held() {
     drop(bulk);
     assert!(
         source
-            .receive_chunk(incoming, [0; 32])
+            .receive_chunk(incoming, [0; 32], no_subtrees())
             .await
             .unwrap()
             .is_ok()

@@ -277,7 +277,7 @@ async fn authenticated_refused_stage_does_not_reserve_the_position() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn authenticated_proofs_survive_restarts_from_snapshot_pages() {
+async fn authenticated_proofs_survive_snapshot_transfer_and_restarts() {
     let principal = "urn:logkeeper:client:authenticated-pages";
     let mut cluster = LocalCluster::start_authenticated(&[principal])
         .await
@@ -307,24 +307,62 @@ async fn authenticated_proofs_survive_restarts_from_snapshot_pages() {
     }
     let (earlier, _) = journal.authenticated_head(stream, Some(300)).await.unwrap();
 
+    // A spare joins after the log was compacted, so it installs a snapshot
+    // and fetches the subtrees it names, then leads and proves.
+    let [first, second, third] =
+        <[_; 3]>::try_from(cluster.voters().into_sorted().to_vec()).unwrap();
+    let spare = cluster.spares()[1];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(current) = journal.client().configuration(stream).await
+                && journal
+                    .client()
+                    .replace(stream, current.revision, Voters::from([first, second, spare]))
+                    .await
+                    .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        while journal.client().leader(stream) != Some(spare) {
+            let _ = journal.client().prefer_leader(stream, spare).await;
+            let _ = journal.authenticated_head(stream, None).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(third, spare);
+    let prove = |at: u64| {
+        let journal = &journal;
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Ok(proof) = journal.inclusion(stream, Lsn(at), None).await {
+                        break proof.verify(root).unwrap().clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    for at in [3, 256, 257, 600, 700] {
+        assert_eq!(
+            prove(at).await.payload_sha256,
+            <[u8; 32]>::from(Sha256::digest(format!("record {at}")))
+        );
+    }
+
     for keeper in cluster.voters().into_sorted().to_vec() {
         cluster.stop(keeper).await.unwrap();
         cluster.restart(keeper).await.unwrap();
     }
-
     for at in [3, 256, 257, 600, 700] {
-        let leaf = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                if let Ok(proof) = journal.inclusion(stream, Lsn(at), None).await {
-                    break proof.verify(root).unwrap().clone();
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .unwrap();
         assert_eq!(
-            leaf.payload_sha256,
+            prove(at).await.payload_sha256,
             <[u8; 32]>::from(Sha256::digest(format!("record {at}")))
         );
     }

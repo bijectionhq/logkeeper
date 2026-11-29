@@ -1,5 +1,6 @@
 pub(super) mod authenticated;
 mod file;
+pub(in crate::stream::consensus) use authenticated::SubtreeSource;
 pub(super) mod index;
 
 use std::{
@@ -941,6 +942,19 @@ impl StateMachine {
         self.with_authenticated_tree(Clone::clone)
     }
 
+    /// The bytes of a subtree this replica's tree reaches, for a keeper
+    /// receiving a snapshot of this stream.
+    pub(in crate::stream::consensus) async fn read_subtree(&self, key: super::objects::Key) -> io::Result<Vec<u8>> {
+        let size = self
+            .with_authenticated_tree(Tree::size)
+            .ok_or_else(|| invalid("replica holds no authenticated tree"))?;
+        if !self.inner.disk.objects.reaches(key, self.inner.genesis.stream, size) {
+            return Err(invalid("subtree is not in this replica's tree"));
+        }
+        let objects = self.inner.disk.objects.clone();
+        blocking(move || objects.pin(key)?.read()).await
+    }
+
     /// Reads the authenticated tree on a blocking thread, outside the
     /// applied lock. A stored page that fails its checksum quarantines the
     /// replica, as a corrupt retained record does.
@@ -1073,10 +1087,13 @@ impl StateMachine {
         self.inner.changed.subscribe()
     }
 
+    /// Starts receiving a snapshot whose authenticated subtrees, if any, are
+    /// read from `subtrees`.
     pub async fn receive_snapshot(
         &self,
         digest: [u8; 32],
         meta: SnapshotMeta,
+        subtrees: Arc<dyn SubtreeSource>,
     ) -> io::Result<Box<SnapshotFile>> {
         SnapshotFile::receive(
             &self.inner.directory,
@@ -1085,6 +1102,7 @@ impl StateMachine {
             self.inner.genesis.authenticated,
             digest,
             meta,
+            subtrees,
         )
         .await
         .map(Box::new)
@@ -1521,13 +1539,15 @@ impl RaftStateMachine<RaftTypes> for StateMachine {
         let source = inner.clone();
         let expected = meta.clone();
         let transferred = snapshot.meta().clone();
-        let (file, temporary, digest) = snapshot.received().await?;
-        let (meta, image, selected, temporary) = blocking(move || {
-            let (stored, image) = read_image(
+        let (file, temporary, digest, subtrees) = snapshot.received().await?;
+        let objects = inner.disk.objects.clone();
+        let (meta, image, selected, mut temporary, tree) = blocking(move || {
+            let (stored, image, tree) = read_image(
                 file.try_clone()?,
                 &source.genesis,
                 digest,
                 MAX_RETAINED_WITH_HEADROOM as u64,
+                &objects,
             )?;
             if stored != transferred || stored.raft() != expected {
                 return Err(invalid("snapshot metadata does not match its body"));
@@ -1539,9 +1559,23 @@ impl RaftStateMachine<RaftTypes> for StateMachine {
                     "incoming snapshot differs from the authenticated source selection",
                 ));
             }
-            Ok((stored, image, selected, temporary))
+            Ok((stored, image, selected, temporary, tree))
         })
         .await?;
+        if let Some(received) = &image.authenticated {
+            let subtrees = subtrees
+                .ok_or_else(|| invalid("transferred authenticated image has no subtree source"))?;
+            let trusted = inner
+                .snapshot
+                .lock()
+                .as_ref()
+                .and_then(|active| active.image.authenticated.as_ref().map(Tree::size))
+                .unwrap_or(0);
+            let fetched =
+                authenticated::fetch(&inner.disk.objects, received, trusted, subtrees).await?;
+            let length = std::fs::metadata(&temporary.path)?.len();
+            temporary.transfer.grow(length.saturating_add(fetched))?;
+        }
         let _publish = inner.publishing.lock().await;
         // An installed image carries its records in its own file.
         let moved = inner.disk.objects.last_move(inner.genesis.stream);
@@ -1562,7 +1596,7 @@ impl RaftStateMachine<RaftTypes> for StateMachine {
             meta,
             selected,
             image,
-            dependencies: index::Dependencies::legacy(selected.digest),
+            dependencies: index::Dependencies::legacy(selected.digest, tree),
         });
         if let Some(moved) = moved {
             inner
@@ -1662,6 +1696,12 @@ impl Inner {
                 .disk
                 .write_version_allows(crate::stream::consensus::CLUSTER_VERSION_RETRY_RECOVERY);
             let epochs = with_epochs.then(|| active.image.state.epoch_runs());
+            let frontier = active
+                .image
+                .authenticated
+                .as_ref()
+                .map(authenticated::frontier)
+                .transpose()?;
             let metadata = options()
                 .serialized_size(&(&inner.genesis, &active.meta, &active.image))
                 .and_then(|size| match &epochs {
@@ -1676,7 +1716,7 @@ impl Inner {
                             &active.image.state.checkpoint_custody().ok().flatten(),
                         )?
                         + options().serialized_size(&active.image.state.recoveries())?
-                        + options().serialized_size(&active.image.authenticated)?)
+                        + options().serialized_size(&frontier)?)
                 })
                 .map_err(io::Error::other)?;
             transfer.grow(
@@ -2072,11 +2112,11 @@ fn read_selected(
     if index::indexed(&magic) {
         return index::open(file, directory, selected, genesis, objects);
     }
-    let (meta, image) = read_image(file, genesis, selected.digest, u64::MAX)?;
+    let (meta, image, stored) = read_image(file, genesis, selected.digest, u64::MAX, objects)?;
     if meta.last_log_id != Some(selected.log_id) {
         return Err(invalid("snapshot has the wrong included log"));
     }
-    Ok((meta, image, index::Dependencies::legacy(selected.digest)))
+    Ok((meta, image, index::Dependencies::legacy(selected.digest, stored)))
 }
 
 /// A replica's state after applying its whole local log, including entries
@@ -2538,7 +2578,7 @@ fn write_image(
         }
         if let Some(tree) = &image.authenticated {
             options()
-                .serialize_into(&mut writer, &(&custody, tree))
+                .serialize_into(&mut writer, &(&custody, authenticated::frontier(tree)?))
                 .map_err(io::Error::other)?;
         } else if let Some(recoveries) = &recoveries {
             options()
@@ -2573,12 +2613,15 @@ fn write_image(
     Ok(())
 }
 
+/// Reads an image file. An authenticated image names its tree's frontier,
+/// whose subtrees must be stored, or fetched, before the tree is read.
 fn read_image(
     mut file: File,
     genesis: &Genesis,
     digest: [u8; 32],
     max_records: u64,
-) -> io::Result<(SnapshotMeta, Image)> {
+    objects: &super::objects::Objects,
+) -> io::Result<(SnapshotMeta, Image, Option<authenticated::Stored>)> {
     file.rewind()?;
     let size = file.metadata()?.len();
     let extent = Arc::new(Mutex::new(file.try_clone()?));
@@ -2658,12 +2701,16 @@ fn read_image(
     } else {
         None
     };
+    let mut stored = None;
     let custody = if with_authentication {
-        let (custody, tree): (Option<journal_contract::CheckpointCustody>, Tree) = options()
-            .with_limit(size.saturating_sub(reader.position))
-            .deserialize_from(&mut reader)
-            .map_err(io::Error::other)?;
+        let (custody, frontier): (Option<journal_contract::CheckpointCustody>, authenticated::Frontier) =
+            options()
+                .with_limit(MAX_MESSAGE.saturating_add(authenticated::MAX_FRONTIER_BYTES))
+                .deserialize_from(&mut reader)
+                .map_err(io::Error::other)?;
+        let (tree, opened) = authenticated::open_frontier(objects, genesis.stream, frontier)?;
         image.authenticated = Some(tree);
+        stored = Some(opened);
         custody
     } else {
         custody
@@ -2728,7 +2775,7 @@ fn read_image(
     }
     image.state.restore_recoveries(recoveries)?;
     image.validate_authenticated(genesis)?;
-    Ok((meta, image))
+    Ok((meta, image, stored))
 }
 
 struct HashWriter<'a, W> {

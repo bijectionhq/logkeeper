@@ -56,6 +56,7 @@ impl Group {
         self: &Arc<Self>,
         request: SnapshotChunk,
         digest: [u8; 32],
+        subtrees: Arc<dyn crate::stream::consensus::storage::SubtreeSource>,
     ) -> io::Result<ChunkReply> {
         let vote = self
             .raft
@@ -86,7 +87,7 @@ impl Group {
             *self.leader_matched.lock() = None;
             let file = self
                 .state
-                .receive_snapshot(digest, request.meta.clone())
+                .receive_snapshot(digest, request.meta.clone(), subtrees)
                 .await?;
             let session = Uuid::new_v4();
             let expires = Instant::now() + SNAPSHOT_IDLE;
@@ -726,7 +727,12 @@ impl Engine {
                 {
                     return Err(invalid("invalid consensus snapshot chunk range"));
                 }
-                let response = group.receive_chunk(request, digest).await?;
+                let subtrees = Arc::new(super::authenticated::PeerSubtrees {
+                    rpc: self.rpc.clone(),
+                    keeper: Uuid::from_u128(sender),
+                    stream: group.genesis.stream,
+                });
+                let response = group.receive_chunk(request, digest, subtrees).await?;
                 group.require_healthy()?;
                 encode(&response)
             }

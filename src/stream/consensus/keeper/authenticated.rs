@@ -90,6 +90,12 @@ pub(in crate::stream::consensus) enum AuthenticationPeerRequest {
         configuration: Configuration,
         operation: Bytes,
     },
+    /// A subtree of the stream's authenticated tree, for a keeper receiving
+    /// a snapshot this keeper sent.
+    Subtree {
+        stream: StreamId,
+        key: crate::stream::consensus::storage::Key,
+    },
 }
 
 impl AuthenticationPeerRequest {
@@ -101,7 +107,7 @@ impl AuthenticationPeerRequest {
             | Self::StreamAuthorityShare(_)
             | Self::HeadAuthority { .. } => CATALOG_STREAM,
             Self::HeadShare { head, .. } => head.stream,
-            Self::StageDurability { stream, .. } => *stream,
+            Self::StageDurability { stream, .. } | Self::Subtree { stream, .. } => *stream,
         }
     }
 }
@@ -290,7 +296,44 @@ impl Engine {
                 self.stage_durability(stream, configuration, operation)
                     .await
             }
+            AuthenticationPeerRequest::Subtree { stream, key } => {
+                let Some(group) = self.groups.lock().await.get(&stream).cloned() else {
+                    return Ok(failure(JournalError::Unavailable));
+                };
+                Ok(match group.state.read_subtree(key).await {
+                    Ok(bytes) => authentication_reply(&bytes),
+                    Err(_) => failure(JournalError::NotFound),
+                })
+            }
         }
     }
 
+}
+
+/// Reads a transferred snapshot's subtrees from the keeper that sent it.
+pub(super) struct PeerSubtrees {
+    pub rpc: crate::stream::consensus::network::Rpc,
+    pub keeper: Uuid,
+    pub stream: StreamId,
+}
+
+impl crate::stream::consensus::storage::SubtreeSource for PeerSubtrees {
+    fn subtree(
+        &self,
+        key: crate::stream::consensus::storage::Key,
+    ) -> futures::future::BoxFuture<'static, io::Result<Vec<u8>>> {
+        let rpc = self.rpc.clone();
+        let keeper = self.keeper;
+        let request = AuthenticationPeerRequest::Subtree {
+            stream: self.stream,
+            key,
+        };
+        Box::pin(async move {
+            let reply = rpc
+                .call_application(keeper, Request::AuthenticationPeer(request), REQUEST_TIMEOUT)
+                .await?;
+            authentication_value::<Vec<u8>>(reply)
+                .map_err(|error| io::Error::other(format!("subtree read failed: {error:?}")))
+        })
+    }
 }

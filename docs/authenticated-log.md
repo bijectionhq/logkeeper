@@ -23,6 +23,10 @@ A selected snapshot keeps every subtree within its tree size from the reaper, so
 A subtree is named by its root as well as its position, so a recovery that changes history writes subtrees under new names rather than overwriting.
 A stored subtree that cannot be read makes the read answer unavailable rather than not found, and one that fails its checks quarantines the replica.
 A loaded subtree is checked against its root and its parent's reference, and the scrubber walks every subtree a selected snapshot names.
+A snapshot sent to another keeper names the tree's frontier rather than carrying its leaves.
+The receiver fetches from the sender each subtree it lacks, storing children before their parent, and checks each against its parent's reference before installing.
+A subtree within the tree the receiver's own selected snapshot reaches is complete wherever it is stored and is not fetched again; one beyond it may be left from a transfer that failed and is fetched again.
+The sender serves only subtrees its own tree reaches, and only to keepers.
 
 Leaves use SHA-256 with distinct domains for leaf and inner node hashing.
 The head identifies the catalog, stream, leaf count, tree root, stream authority revision and head timestamp.

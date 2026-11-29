@@ -44,6 +44,7 @@ type MakeFile = Box<dyn FnOnce() -> io::Result<Open> + Send>;
 
 pub(in crate::stream::consensus) struct SnapshotFile {
     meta: SnapshotMeta,
+    subtrees: Option<Arc<dyn super::authenticated::SubtreeSource>>,
     open: Option<Open>,
     make: Option<MakeFile>,
     running: Option<JoinHandle<io::Result<Open>>>,
@@ -60,6 +61,7 @@ impl SnapshotFile {
         authenticated: bool,
         digest: [u8; 32],
         meta: SnapshotMeta,
+        subtrees: Arc<dyn super::authenticated::SubtreeSource>,
     ) -> io::Result<Self> {
         let transfer = space.transfer(authenticated)?;
         let path = path.join(format!("incoming-{}", uuid::Uuid::new_v4()));
@@ -71,6 +73,7 @@ impl SnapshotFile {
             .await?;
         Ok(Self {
             meta,
+            subtrees: Some(subtrees),
             open: Some(Open {
                 file,
                 temporary: Temporary {
@@ -95,6 +98,7 @@ impl SnapshotFile {
     ) -> Self {
         Self {
             meta,
+            subtrees: None,
             open: None,
             make: Some(Box::new(make)),
             running: None,
@@ -109,7 +113,14 @@ impl SnapshotFile {
         &self.meta
     }
 
-    pub(super) async fn received(mut self) -> io::Result<(std::fs::File, Temporary, [u8; 32])> {
+    pub(super) async fn received(
+        mut self,
+    ) -> io::Result<(
+        std::fs::File,
+        Temporary,
+        [u8; 32],
+        Option<Arc<dyn super::authenticated::SubtreeSource>>,
+    )> {
         if !self.incoming {
             return Err(invalid("snapshot is not an incoming transfer"));
         }
@@ -120,7 +131,7 @@ impl SnapshotFile {
             ..
         } = self.open.take().unwrap();
         let digest = digest.ok_or_else(|| invalid("missing authenticated snapshot digest"))?;
-        Ok((file.into_std().await, temporary, *digest))
+        Ok((file.into_std().await, temporary, *digest, self.subtrees.take()))
     }
 
     fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut Open>> {
