@@ -20,6 +20,7 @@ written.
 Amended 2026-11-29 with the coordinator's decisions on section 17:
 - content-addressed stream IDs, with no registry (D1, D2);
 - a 5 s `lane_timeout` and a 60 s `idle_after` (D5);
+- record-then-create with an idempotent `create(genesis)`, so there is no orphan sweeper (D13);
 - the remaining decisions accepted as written.
 
 **Hard cutover.** Logkeeper was never deployed in production. Nothing here carries
@@ -202,23 +203,38 @@ It carries links only, and no consumer records.
 
 ### 4.2 Content-addressed stream IDs
 
-`create()` builds a genesis and returns `StreamId = u128(SHA-256(Genesis)[0..16])`
-(section 4.3). The genesis binds:
+`StreamId = u128(SHA-256(Genesis)[0..16])` (section 4.3). The genesis binds:
 - the anchor's `JournalId`;
 - the creator's authenticated writer identity;
 - a fresh 128-bit random nonce;
 - the roster link its keys come from;
 - the first ensemble, with keys.
 
-**Creation.**
-- The writer sends `Create { genesis }` to the three genesis members, and retries the
-  same genesis after lost replies.
-- Each member checks that the genesis names it with its enrolled keys, derives the ID
+**Record, then create.** The ID is a pure function of the genesis, so the consumer knows
+it before any I/O:
+1. Build the genesis with a fresh nonce.
+   - `Writer::genesis()` fills in the journal, the writer identity, the nonce, the
+     roster link and the placement from its verified roster.
+   - The pure `journal_history::genesis(..)` builds the same bytes from explicit inputs.
+2. Record the genesis durably on the consumer side. Its ID is
+   `journal_history::stream_id(&genesis)`.
+3. Call `create(genesis)`. It is idempotent: an identical genesis returns the same
+   stream.
+
+A crash at any point therefore leaves either nothing or a recorded genesis, which the
+consumer re-creates on restart. No orphan stream can exist, so nothing has to reclaim
+one.
+
+**Keeper side.**
+- The writer sends `Create { genesis }` to the three genesis members.
+- Each member checks that the genesis names it with a key it holds, derives the ID
   itself, and persists chain `[genesis]`.
 - The call returns once two members hold the genesis, which takes one round trip.
-- A member that is down at creation does not block it, because its keys come from the
-  roster. The stream starts degraded, and its first writer reconfigures it
-  (section 5).
+- A member that is down does not block creation. Keys come from the roster, so the
+  stream starts degraded and its first writer reconfigures it (section 5).
+- While fewer than two named members can accept, `create` returns `Unavailable`. A
+  consumer that gives up on a recorded genesis records a fresh one instead. The
+  abandoned ID never existed.
 
 **What the ID gives.**
 - **Uniqueness.** Two distinct geneses have distinct IDs, unless SHA-256 collides.
@@ -233,17 +249,10 @@ It carries links only, and no consumer records.
 **Placement.** The writer takes one roster keeper per zone, by a rendezvous hash of the
 nonce. Placement has no role in safety.
 
-**Creation races.** Only the consumer can name what a stream is for. RTDB records each
-database-to-`StreamId` mapping in its own fenced control stream, so the control stream's
-single writer resolves creation races. The control stream's own ID lives in the RTDB
-binding, next to the anchor.
-
-**Orphans.** If a client crashes after `create` but before recording the ID, the
-stream is left with chain `[genesis]` and is never sealed.
-- `List` reports such streams with their age.
-- The repairer seals and deletes any that are older than `orphan_after` (default 24 h).
-- Consumers seal a stream they keep within that bound. RTDB does this already: it
-  commissions LSN 1 right after `create`.
+**Creation races.** Only the consumer can name what a stream is for. RTDB appends each
+database-to-genesis mapping to its own fenced control stream *before* calling `create`,
+so the control stream's single writer resolves creation races. The control stream's own
+genesis and ID live in the RTDB binding, next to the anchor.
 
 ### 4.3 Stream formats
 
@@ -546,7 +555,7 @@ The following are gone:
 | Guarantee | Mechanism | Verifier check |
 | --- | --- | --- |
 | A stream ID is created at most once. | `StreamId = H(genesis)`, with a fresh nonce and the creator's identity in the genesis (section 4.2). | Hash the genesis and compare it with the ID (Lemma 3). |
-| A deleted ID is never recreated. | Re-creation needs the identical genesis, whose members keep the chain through `Delete` forever as the tombstone and refuse. A fresh `create` always yields a fresh ID. | The chain ends in a certified `Delete`. No link may follow it, and no head may exceed `Delete.at`. |
+| A deleted ID is never recreated. | Re-creation needs the identical genesis, whose members keep the chain through `Delete` forever as the tombstone and refuse. A fresh genesis always yields a fresh ID. | The chain ends in a certified `Delete`. No link may follow it, and no head may exceed `Delete.at`. |
 | Committed positions are never reused or rewritten. | Leaves bind `(stream, at, epoch, payload)` in an append-only tree. Keepers never rewrite at or below their head. No minority recovery exists. | Any two cuts are consistent (theorem). |
 
 ---
@@ -683,8 +692,7 @@ with no live writer, including the journal stream.
 4. Seal at `max(promised) + 1` with the repairer identity, using the same `Writer`, then
    call `Writer::reconfigure`. The `Seal` link records the repairer's tenure.
 5. Report each stream as `Reconfigured`, `Degraded` (no spare) or `Lost`.
-6. Send `Discard` to orphan learners and departed copies, and seal and delete orphan
-   streams older than `orphan_after` (section 4.2).
+6. Send `Discard` to orphan learners and departed copies.
 
 The idle test only decides when to act. If a quiet writer is actually live:
 - the repairer's seal fences it;
@@ -794,7 +802,7 @@ removed.
 | `Trim`, `Check`, `Recover`, `Read` | As today. `Recover` returns entries. |
 | `Chain { stream, from }`, `Leaves`, `Path`, `Consistency` | Proof reads. Client authorization. Served by any holder, including a lone survivor. |
 | `StageOriginal` | Unchanged. |
-| `List { cursor, member, max }` | Also lists learner and departed copies, and never-sealed streams with their age. |
+| `List { cursor, member, max }` | Also lists learner and departed copies. |
 | `Discard { stream, authority }` | Section 5.7. |
 | `Envelope(Vec<Request>)` | Renamed from `Batch`. |
 
@@ -881,7 +889,7 @@ operator uses it after RTDB has salvaged the stream.
 
 ```rust
 pub trait Journal: Send + Sync {
-    fn create(&self) -> BoxFuture<'_, Result<StreamId>>;                    // StreamId = H(genesis); always a fresh ID
+    fn create(&self, genesis: Genesis) -> BoxFuture<'_, Result<StreamId>>;  // idempotent; StreamId = H(genesis)
     fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>>;
     fn append(&self, stream: StreamId, epoch: Epoch, at: Lsn, records: Vec<Bytes>) -> BoxFuture<'_, Result<Lsn>>;
     fn read(&self, stream: StreamId, from: Lsn, max: usize, wait: Duration) -> BoxFuture<'_, Result<Page>>;
@@ -894,8 +902,10 @@ pub enum JournalError { Fenced { current: Epoch }, Conflict { head: Lsn }, Trimm
                         TooLarge { max: usize }, Full { floor: Lsn }, NotFound, Deleted, Unavailable, Corrupted }
 ```
 
-- `create` retries a lost reply inside the writer with the same genesis. An orphan left
-  by a client crash is reclaimed after `orphan_after` (section 4.2).
+- `Genesis` is an opaque byte string, and `Genesis::stream_id()` hashes it. Its
+  structure belongs to `journal-history`, so the reference journals accept any bytes.
+- `create` is idempotent: an identical genesis returns the same ID. A genesis whose
+  stream was deleted returns `Deleted`.
 - `delete` commits a `Delete` link. A writer without an epoch first seals at
   `promised + 1`.
 - `Corrupted` means served data failed verification.
@@ -924,6 +934,8 @@ The crate is pure. It does no I/O and depends only on `journal-contract`, `sha2`
   `Authority`, `Checkpoint`, `TreeHead`, `Cut`, `Leaf`, `Timing`, `Inclusion`,
   `Consistency`, `Archive` and `ProofError`;
 - every `verify` method;
+- the pure helpers `genesis(journal, creator, nonce, roster_link, ensemble) -> Genesis`
+  and `stream_id(&Genesis) -> StreamId`, the latter re-exported from the contract;
 - this trait:
 
 ```rust
@@ -949,6 +961,7 @@ Every proof is verified before it is returned. RTDB's `JournalTrustAnchor`,
 ```rust
 Writer::new(transport: Arc<dyn Transport>, keepers: impl IntoIterator<Item = KeeperId>, anchor: Anchor) -> Result<Writer>
 impl Journal for Writer; impl History for Writer;
+Writer::genesis(&self) -> Result<Genesis>                 // fresh nonce, placement from the verified roster
 Writer::with_seal_policy(policy) -> Writer
 Writer::with_timed_original(max_payload_bytes: usize) -> Writer
 Writer::append_timed_original(&self, original: TimedOriginal, payload: Bytes) -> Result<Inclusion>
@@ -975,7 +988,7 @@ Deleted: `bind_ensemble`, `create_in`, `with_authentication`, `keeper_keys`,
 | A2: read fallback | Section 5.5 |
 | A3: `append_batch` prefix-committed, identical retry, `Conflict` on overlap | Section 6.1 |
 | A4: timed originals without sessions | Section 6.3 |
-| A5: create-once, never reused | Sections 4.2 and 4.12. `create()` returns a content-addressed ID. RTDB records each ID in its control stream instead of deriving it, and the control stream's own ID goes in the RTDB binding (an RTDB-side change the coordinator accepted). |
+| A5: create-once, never reused | Sections 4.2 and 4.12. IDs are content-addressed. RTDB builds the genesis (`Writer::genesis()`), appends the database-to-genesis mapping to its control stream **before** calling the idempotent `create(genesis)`, and re-creates any recorded genesis on restart. The control stream's own genesis and ID go in the RTDB binding (an RTDB-side change the coordinator accepted). |
 | A6: one opaque anchor with `journal`, `independent_of`, `verify` | Sections 4.1 and 10.2 |
 | A7: seal identity; at most one fence per move | Sections 5.4 and 5.6 |
 | A8: survivor-certified heads, `certified_cut`, salvage reads and archive, `survivors` | Sections 4.4 and 9. RTDB's `certified_cut` is `survivors()[i].cut`. |
@@ -1007,7 +1020,7 @@ Keeper (`logkeeper keeper --config FILE`):
 Repairer:
 
 ```json
-{ "tls": {...}, "journal_url": "...", "anchor": "PATH", "lane_timeout_secs": 5, "idle_after_secs": 60, "orphan_after_secs": 86400, "probe_secs": 1 }
+{ "tls": {...}, "journal_url": "...", "anchor": "PATH", "lane_timeout_secs": 5, "idle_after_secs": 60, "probe_secs": 1 }
 ```
 
 Consumer: `journalUrl` (named entries, spares included) and `journalTrustAnchor`.
@@ -1287,7 +1300,8 @@ wave (section 16).
   - batch prefix semantics and identical retry;
   - an overlap conflict;
   - an empty batch;
-  - `create` returns distinct IDs; a deleted ID stays deleted.
+  - `create(genesis)` is idempotent; distinct geneses give distinct IDs; a deleted ID
+    stays deleted; `stream_id` matches between the contract and `journal-history`.
 
   The history checker gains batch operations.
 - `history::tests`:
@@ -1326,8 +1340,8 @@ wave (section 16).
   - batches and entries in lanes; lanes keyed by `KeeperId`; per-entry ensembles;
   - the `Seal` link in seal's sync and publish rounds;
   - certificate assembly from shares, the piggyback, and the trailing idle piggyback;
-  - content-addressed `create` with a retry of the same genesis; locate and follow via
-    verified chains.
+  - `Writer::genesis` and idempotent `create(genesis)`; locate and follow via verified
+    chains.
 - Tests:
   - batch prefix outcomes under lost replies;
   - the `Seal` link commits in the publish round (request count unchanged);
@@ -1335,8 +1349,8 @@ wave (section 16).
   - piggyback rate limit; idle trailing piggyback;
   - all existing `Fenced` invariant tests, including
     `an_append_fenced_on_retry_after_a_lost_reply_is_unavailable`;
-  - two `create` calls return distinct IDs;
-  - a lost `Create` reply is retried with the same genesis and yields one stream;
+  - record-then-create: a crash before or after `create` followed by a re-create of the
+    recorded genesis yields exactly one stream;
   - a replayed genesis of a deleted stream is refused.
 - Verus: `stream_proposer` with the ranking key `(synced, tail, chain_tail)`.
 
@@ -1461,9 +1475,9 @@ wave (section 16).
   2. **Consumer-chosen, deterministic IDs.** RTDB now records each
      database-to-`StreamId` mapping in its fenced control stream, and keeps the control
      stream's own ID in its binding beside the anchor.
-  3. **Creation idempotent across a client crash.** A crash between `create` and
-     recording the ID leaves an orphan, which the repairer reclaims after `orphan_after`
-     (section 4.2).
+  3. **Creation idempotent across a client crash.** Not lost after all. The consumer
+     computes the ID first, records the genesis, then calls the idempotent
+     `create(genesis)` (section 4.2).
 - **D2 (decided).** Obsolete: no claims and no ballots remain.
 - **D3. Authentication is always on.** Cost: one SHA-256 per record, one ledger append
   per record, and one signature per keeper round. It removes the per-keeper mode,
@@ -1477,8 +1491,8 @@ wave (section 16).
   - Cost of the short timeout: a lane outage longer than 5 s copies the stream to a
     spare, which is bounded by the stream's retained bytes. The copy needs no fence and
     no downtime, so it is the right trade against time spent at two copies.
-- **D13. Orphan reclamation** after `orphan_after` (default 24 h). This makes consumers
-  seal any stream they keep within that bound.
+- **D13 (decided). Record, then create.** `create(genesis)` is idempotent and the ID is
+  computable in advance, so orphans cannot occur and there is no sweeper.
 - **D6. `certify_interval = 10 ms`.** This bounds salvage loss to about 10 ms of commits,
   for about 1 KB per stream per interval. `0` piggybacks on every request; larger values
   save bandwidth.
