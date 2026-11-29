@@ -184,6 +184,7 @@ fn kind(request: &Request) -> &'static str {
         Request::StageOriginal { .. } => "stage_original",
         Request::List { .. } => "list",
         Request::Discard { .. } => "discard",
+        Request::Enrollment => "enrollment",
         Request::Envelope(_) => "envelope",
         Request::CreateCopy { .. } => "create_copy",
         Request::Replace { .. } => "replace",
@@ -298,10 +299,10 @@ impl Engine {
         let mut certified_lag_max = 0;
         let mut named = HashSet::new();
         for (&id, state) in &self.streams {
-            // `forget` (P10) marks a survivor copy lost; until it lands no
-            // copy is.
             let role = if state.deleted {
                 Role::Deleted
+            } else if state.lost(self.keeper) {
+                Role::Lost
             } else if state.departed {
                 Role::Departed
             } else if state.learner(self.keeper) {

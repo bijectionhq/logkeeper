@@ -131,7 +131,8 @@ impl Kind {
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }
-            | Request::Discard { .. } => {
+            | Request::Discard { .. }
+            | Request::Enrollment => {
                 unreachable!("this fixture exercises ordinary operations")
             }
             Request::Envelope(_) => unreachable!("the writer issues single requests"),

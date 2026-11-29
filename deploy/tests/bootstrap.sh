@@ -124,9 +124,13 @@ first=00000000-0000-4000-8000-000000000001
 replacement=00000000-0000-4000-8000-000000000002
 boot "$fixture/first" "$first"
 printf 'journal witness\n' > "$fixture/first/keeper/data/record"
+cp "$fixture/first/keeper/history-0000.pk8" "$fixture/first-history.pk8"
 boot "$fixture/first" "$replacement"
 [[ $(jq -er '.keeper' "$fixture/runtime/keeper.json") == "$first" ]]
 [[ $(cat "$fixture/first/keeper/data/record") == "journal witness" ]]
+cmp -s "$fixture/first/keeper/history-0000.pk8" "$fixture/first-history.pk8"
+cmp -s "$fixture/runtime/history-0000.pk8" "$fixture/first-history.pk8"
+openssl pkey -inform DER -in "$fixture/first-history.pk8" -noout -text 2>/dev/null | grep -q ED25519
 [[ $(cat "$fixture/lookups") == "$first" ]]
 echo "Retained disk reused its identity, selected its exact secret version and retained its journal"
 
@@ -146,8 +150,13 @@ jq -e --arg keeper "$replacement" --slurpfile host "$fixture/deployment.json" '.
         private_key: "/etc/logkeeper/private-key.pem",
         ca: "/etc/logkeeper/ca.pem"
     },
-    clients: $host[0].clients, writers: $host[0].writers, limits: $host[0].limits
+    clients: $host[0].clients, writers: $host[0].writers, limits: $host[0].limits,
+    history: {keys: ["/etc/logkeeper/history-0000.pk8"]}
 }' "$fixture/runtime/keeper.json" >/dev/null
+if cmp -s "$fixture/replacement/keeper/history-0000.pk8" "$fixture/first-history.pk8"; then
+    echo "A new identity reused the retired history key" >&2
+    exit 1
+fi
 echo "Keeper JSON exactly matches the deployment format"
 
 project_timing() {
@@ -175,6 +184,9 @@ expect_failure "Invalid installed timed-original keeper profile" project_timing
 
 wrong_key="$fixture/keeper-key.$replacement" \
     expect_failure "Certificate does not match its private key" boot "$fixture/first" "$first"
+mv "$fixture/replacement/keeper/history-0000.pk8" "$fixture/replacement/history-away"
+expect_failure "Keeper identity exists but its history key is missing" boot "$fixture/replacement" "$replacement"
+mv "$fixture/replacement/history-away" "$fixture/replacement/keeper/history-0000.pk8"
 mv "$fixture/replacement/keeper/data" "$fixture/replacement/unbound"
 expect_failure "Keeper identity exists but the journal directory is missing" boot "$fixture/replacement" "$replacement"
 mv "$fixture/replacement/keeper" "$fixture/disconnected"

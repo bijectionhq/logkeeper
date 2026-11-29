@@ -848,6 +848,7 @@ removed.
 | `StageOriginal` | Unchanged. |
 | `List { cursor, member, max }` | Also lists learner and departed copies. |
 | `Discard { stream, authority }` | Section 5.7. |
+| `Enrollment` | Answered by the node, not a stream, for any authorized client: `Enrollment { enrolled, admission }`, the keeper's newest history key, attestation key and zone, and its share over `Statement::Admission { previous: [0; 32], member }`, which proves it holds that key. `journal init` builds the anchor from it, and `journal enroll` the `Enroll` link. |
 | `Envelope(Vec<Request>)` | Renamed from `Batch`. |
 
 `StreamView` drops `runs`, `ensemble` and `learner`. It adds `chain_tail`, `chain_head`,
@@ -871,7 +872,8 @@ removed.
 - `AppendOriginal` and `SyncOriginal` (now entries);
 - `ProveOriginal` (now `Path`);
 - `Authenticated`, together with its `Status`, `Sign` and `Seed` bodies;
-- `Describe` is not added: the roster comes from the journal chain.
+- `Describe` is not added: the roster comes from the journal chain. `Enrollment`
+  reports only the answering keeper's own entry, for the operator who enrolls it.
 
 **Refusals.** `WrongEnsemble` is replaced by `Stale { links }`. `Departed` is added.
 
@@ -1093,11 +1095,11 @@ Consumer: `journalUrl` (named entries, spares included) and `journalTrustAnchor`
 | `logkeeper keeper --config FILE [--log-format human\|json]` | Serve the writer-driven keeper. The config sniffing that selected the consensus keeper is deleted. |
 | `logkeeper keeper inspect --config FILE [--stream ID] [--json]` | Offline. Streams with view, role and chain tip. For one stream: its chain, view, ledger and certified head. |
 | `logkeeper keeper verify --config FILE [--json]` | Offline. WAL, pack and index checksums; ledger roots against certified heads; chain certificates. |
-| `logkeeper keeper forget --config FILE --stream ID` | Offline. Reclaims a lost stream's survivor copy (section 9). |
-| `logkeeper journal init --url URL --tls DIR --out ANCHOR` | Once per journal. Builds the journal genesis from the first three keepers. Each signs its admission. Writes the anchor file. |
+| `logkeeper keeper forget --config FILE --stream ID` | Offline. Reclaims a lost stream's survivor copy (section 9). The copy is lost when its records are dropped while its chain still names the keeper, which a `Discard` never leaves, so the mark needs no stored state; `inspect` and `logkeeper_streams{role="lost"}` derive it. |
+| `logkeeper journal init --url URL --tls DIR --out ANCHOR` | Once per journal. `URL` may omit the keeper UUIDs (`HOST:PORT` entries), since keepers mint their identities on first boot: init learns each UUID from the keeper's mutually authenticated certificate. Builds the journal genesis from the first three keepers' `Enrollment` replies, each with its admission, creates the journal stream on them, writes the anchor file (never over an existing one) and prints the named journal URL. `DIR` holds a writer's `certificate.pem`, `private-key.pem` and `ca.pem`. The Terraform module runs it through `deploy/init-journal.sh` and publishes `journal_url` and `anchor` (section 12.6). |
 | `logkeeper journal enroll\|retire --config FILE --keeper UUID` | Roster changes and key rotation (section 4.10). |
 | `logkeeper repair --config FILE [--lost UUID]` | Section 5.6. |
-| `logkeeper dev --keepers 3 --dir DIR` | H7. Starts loopback keepers and writes `url`, `anchor` and client credentials to `DIR`. |
+| `logkeeper dev [--keepers 3] --dir DIR [--principal URI]...` | H7. Starts loopback keepers and writes `url`, `anchor` and client credentials (`DIR/clients/NAME/`) to `DIR`; a second run reuses them. Built with feature `testing`. |
 
 Deleted:
 - `admin`, `fence`, `recover`, `dump-segment`, `debug-bundle`, `clear-quarantine` and
@@ -1170,6 +1172,17 @@ Add a `proofs` job to `.github/workflows/test.yml`, pinned to the toolchains in
 The `consensus_trace_ci` job and `consensus-qualification.yml` are deleted with
 consensus.
 
+### 12.6 Deployment
+
+Keepers mint their UUID and history key on first boot, beside the journal on the
+instance store: a lost disk is a new keeper. The Terraform module
+(`deploy/terraform/logkeeper-cluster`) therefore cannot name them. It outputs
+`journal_init` (the unnamed `keeper_endpoints`, two SSM parameter names and an
+initializer policy). `deploy/init-journal.sh` runs `logkeeper journal init` once with
+a writer's credentials and writes the named URL and the anchor to the parameters, which
+it refuses to overwrite. After a refresh the module outputs `journal_url` and `anchor`
+(base64); both are null before.
+
 ---
 
 ## 13. Public test harness (H1–H9)
@@ -1182,13 +1195,18 @@ consensus.
 | --- | --- |
 | H1 | `Cluster::start(Options { keepers: 3, spares: n, zones, limits, principals })`: in-process keepers on loopback TLS, with a generated CA, identities and history keys. `journal init` runs, giving an anchor file. Also `url()`, `anchor()`, `credentials(principal)` and `journal(principal) -> Writer`. |
 | H2 | `Cluster::in_memory(Options)`: the same API over an in-memory `Transport`. Deterministic and socketless, with a seed. It replaces `MemoryJournal` and `FileJournal` wherever batch, timed or history calls are needed. |
-| H3 | `stop(k)`, `restart(k)`, `wipe(k)` (new identity), `partition(a, b)`, `heal()`, `slow(k, delay)`, `repair_now(lost) -> Report`, and `move_stream(stream)`. `move_stream` seals with a second identity and reconfigures, so the active writer sees one `Fenced`. |
+| H3 | `stop(k)`, `restart(k)`, `wipe(k)` (new identity), `partition(principal, k)`, `heal()`, `slow(k, delay)`, `repair_now(lost) -> Report`, and `move_stream(stream)`. Keepers never talk to each other, so a partition separates a client principal from a keeper. `move_stream` seals with a second identity and reconfigures, so the active writer sees one `Fenced`. Faults sit between the harness's journals and the keepers, over TLS and in memory alike. |
 | H4 | `Options::timed()` installs a test clock authority, receiver certificate and attestation keys. Also `shift_timed_clock(micros)` and `late_sample()`. |
 | H5 | `foreign_anchor()`; a second `Cluster` started with `Options::independent()` for control-versus-application independence; `tamper(&mut Archive \| &mut Cut)`. |
-| H6 | `FaultJournal<J: Journal + History>`: injects `Unavailable`, `Fenced`, `Conflict` or a regressing `head()` at chosen calls. |
+| H6 | `FaultJournal<J: Journal>` (and `History` when `J` serves it): `inject(Call, Fault)` and `inject_at(Call, n, Fault)` inject `Delay`, `Unavailable`, `DropReply` (issued, then `Unavailable`), `Fenced`, `Conflict` or a regressing `head()` at chosen calls. |
 | H7 | `logkeeper dev` (section 12.2). It uses `Cluster::start` and persists to `--dir`. |
-| H8 | `journal_contract::conformance::run(&journal)` passes against both `Cluster::start` and `Cluster::in_memory`. |
+| H8 | `journal_contract::conformance::run` passes against both `Cluster::start` and `Cluster::in_memory`: `Cluster::conformance()` on a cluster started with `Options::conformance()`. |
 | H9 | `lose(&[k])` leaves survivors holding their stored certified heads. `uncertified_tail(stream, n)` commits `n` appends and suppresses the piggyback. `forge_certified_head(k, stream)` writes an invalid head into one keeper's view. |
+
+`Cluster` also gives `metrics_address(k)` (section 12.3), `config_file(k)` for the
+offline CLI, `data_directory(k)`, `genesis(nonce)` and `rotate_key(k)`. In memory the
+keepers keep their WAL in a temporary directory; a seed fixes every identity, key and
+the journal ID.
 
 ### 13.2 Mapping from `consensus::testing::LocalCluster` (74 RTDB sites)
 

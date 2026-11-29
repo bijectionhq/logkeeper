@@ -58,6 +58,8 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::StageOriginal { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
         Request::Envelope(_) => StreamId(0),
+        // The node answers an enrollment request; it names no stream.
+        Request::Enrollment => StreamId(0),
     }
 }
 
@@ -170,7 +172,11 @@ pub(super) fn encode_checkpoint_stream(stream: &CheckpointStream) -> io::Result<
 
 pub(super) fn decode_checkpoint_stream(body: Bytes) -> io::Result<CheckpointStream> {
     let frame = CheckpointFrame::decode(body).map_err(io::Error::other)?;
-    let view = decode_view(frame.view.ok_or_else(|| invalid("checkpoint row without a view"))?)?;
+    let view = decode_view(
+        frame
+            .view
+            .ok_or_else(|| invalid("checkpoint row without a view"))?,
+    )?;
     let links = decode_links(frame.links)?;
     let chain = match frame.genesis {
         Some(genesis) => Some((Genesis::new(genesis), links)),
@@ -699,7 +705,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -737,6 +743,8 @@ macro_rules! request_messages {
         enum RequestBody {
             #[prost(message, tag = "2")]
             Create(request::Create),
+            #[prost(message, tag = "26")]
+            Enrollment(Empty),
             $(#[prost(message, tag = $tag)] $variant(request::$variant),)+
         }
 
@@ -753,6 +761,7 @@ macro_rules! request_messages {
                     Request::Create { genesis } => RequestBody::Create(request::Create {
                         genesis: genesis.as_bytes().clone(),
                     }),
+                    Request::Enrollment => RequestBody::Enrollment(Empty {}),
                     $(Request::$variant { $key: _, $($field),* } =>
                         RequestBody::$variant(request::$variant {
                             $($field: request_field!(encode $conversion, $field),)*
@@ -788,6 +797,10 @@ macro_rules! request_messages {
                             return Err(invalid("create names another stream"));
                         }
                         Self::Create { genesis }
+                    }
+                    RequestBody::Enrollment(_) if stream == StreamId(0) => Self::Enrollment,
+                    RequestBody::Enrollment(_) => {
+                        return Err(invalid("an enrollment request names no stream"));
                     }
                     $(RequestBody::$variant(body) => Self::$variant {
                         $key: stream,
@@ -1021,7 +1034,7 @@ request_messages! {
 struct ReplyFrame {
     #[prost(
         oneof = "ReplyBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     body: Option<ReplyBody>,
     /// A `Reply::Envelope`. Exclusive with `body`.
@@ -1067,6 +1080,23 @@ enum ReplyBody {
     Consistency(ConsistencyFrame),
     #[prost(message, tag = "23")]
     Discarded(Empty),
+    #[prost(message, tag = "24")]
+    Enrollment(EnrollmentFrame),
+}
+
+/// A keeper's roster entry and its admission over the member.
+#[derive(Clone, Message)]
+struct EnrollmentFrame {
+    #[prost(bytes = "bytes", tag = "1")]
+    keeper: Bytes,
+    #[prost(bytes = "bytes", tag = "2")]
+    key: Bytes,
+    #[prost(bytes = "bytes", optional, tag = "3")]
+    attestation: Option<Bytes>,
+    #[prost(string, tag = "4")]
+    zone: String,
+    #[prost(message, optional, tag = "5")]
+    admission: Option<ShareFrame>,
 }
 
 #[derive(Clone, Message)]
@@ -1315,6 +1345,19 @@ impl From<&Reply> for ReplyFrame {
             }),
             Reply::Replaced => ReplyBody::Replaced(Empty {}),
             Reply::Discarded => ReplyBody::Discarded(Empty {}),
+            Reply::Enrollment {
+                enrolled,
+                admission,
+            } => ReplyBody::Enrollment(EnrollmentFrame {
+                keeper: encode_id(enrolled.member.keeper.0),
+                key: Bytes::copy_from_slice(&enrolled.member.key),
+                attestation: enrolled
+                    .member
+                    .attestation
+                    .map(|key| Bytes::copy_from_slice(&key)),
+                zone: enrolled.zone.clone(),
+                admission: Some(encode_share(admission)),
+            }),
             Reply::Listed { streams } => ReplyBody::Listed(Listing {
                 streams: streams
                     .iter()
@@ -1423,6 +1466,31 @@ impl TryFrom<ReplyFrame> for Reply {
                 }
                 ReplyBody::Replaced(_) => Self::Replaced,
                 ReplyBody::Discarded(_) => Self::Discarded,
+                ReplyBody::Enrollment(body) => {
+                    let key = |bytes: &[u8]| -> io::Result<[u8; 32]> {
+                        bytes
+                            .try_into()
+                            .map_err(|_| invalid("invalid enrollment key"))
+                    };
+                    let keeper = KeeperId(decode_id(&body.keeper)?);
+                    if keeper.0 == 0 || body.zone.is_empty() || body.zone.len() > u8::MAX as usize {
+                        return Err(invalid("invalid enrollment"));
+                    }
+                    Self::Enrollment {
+                        enrolled: journal_history::Enrolled {
+                            member: journal_history::Member {
+                                keeper,
+                                key: key(&body.key)?,
+                                attestation: body.attestation.as_deref().map(key).transpose()?,
+                            },
+                            zone: body.zone,
+                        },
+                        admission: decode_share(
+                            body.admission
+                                .ok_or_else(|| invalid("missing enrollment admission"))?,
+                        )?,
+                    }
+                }
                 ReplyBody::Listed(body) => Self::Listed {
                     streams: body
                         .streams
@@ -1766,6 +1834,7 @@ mod tests {
                 stream,
                 authority: authority(stream),
             },
+            Request::Enrollment,
             Request::CreateCopy { stream, ensemble },
             Request::Replace {
                 stream,
@@ -1835,6 +1904,17 @@ mod tests {
                 streams: vec![(stream, [KeeperId(1), KeeperId(2), KeeperId(3)])],
             },
             Reply::Discarded,
+            Reply::Enrollment {
+                enrolled: journal_history::Enrolled {
+                    member: journal_history::Member {
+                        keeper: KeeperId(4),
+                        key: [5; 32],
+                        attestation: Some([6; 32]),
+                    },
+                    zone: "zone-a".to_owned(),
+                },
+                admission: share(4),
+            },
             Reply::Replaced,
         ]
     }
@@ -1886,7 +1966,10 @@ mod tests {
         }
         let stored = CheckpointStream {
             view: view(stream),
-            chain: Some((Genesis::new(Bytes::from_static(b"genesis bytes")), vec![certified_link(stream)])),
+            chain: Some((
+                Genesis::new(Bytes::from_static(b"genesis bytes")),
+                vec![certified_link(stream)],
+            )),
             staged: vec![certified_link(stream)],
             departed: true,
         };

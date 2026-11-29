@@ -129,7 +129,21 @@ impl Config {
     }
 
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        self.run(listener, stop, None).await
+        self.run(listener, stop, None, None).await
+    }
+
+    /// Serve with an in-process timed-original clock and its attestation
+    /// public key in place of the `clock` mount, for test harnesses.
+    #[cfg(feature = "testing")]
+    pub(crate) async fn serve_with_clock(
+        self,
+        listener: TcpListener,
+        stop: CancellationToken,
+        clock: Arc<dyn crate::stream::timed::TimedOriginalClock>,
+        attestation: [u8; 32],
+    ) -> io::Result<()> {
+        self.run(listener, stop, None, Some((clock, attestation)))
+            .await
     }
 
     pub async fn serve_with_policy(
@@ -138,7 +152,7 @@ impl Config {
         stop: CancellationToken,
         policy: Arc<dyn SealPolicy>,
     ) -> io::Result<()> {
-        self.run(listener, stop, Some(policy)).await
+        self.run(listener, stop, Some(policy), None).await
     }
 
     async fn run(
@@ -146,6 +160,7 @@ impl Config {
         listener: TcpListener,
         stop: CancellationToken,
         policy: Option<Arc<dyn SealPolicy>>,
+        mounted: Option<(Arc<dyn crate::stream::timed::TimedOriginalClock>, [u8; 32])>,
     ) -> io::Result<()> {
         self.sync_mode.install();
         let id = KeeperId(self.keeper.as_u128());
@@ -166,28 +181,37 @@ impl Config {
         let clients: Arc<HashSet<String>> = Arc::new(self.clients.into_iter().collect());
         let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
         let runtime = tokio::runtime::Handle::current();
-        let keeper = tokio::task::spawn_blocking(move || {
+        let zone = self.zone.clone();
+        let (keeper, enrollment) = tokio::task::spawn_blocking(move || {
             let signers = self.history.signers(&tls_public_key)?;
-            let history_keys: Vec<[u8; 32]> =
-                signers.iter().map(journal_history::Signer::public_key).collect();
-            let (clock, attestation) = match self.clock {
-                Some(clock) => {
+            let history_keys: Vec<[u8; 32]> = signers
+                .iter()
+                .map(journal_history::Signer::public_key)
+                .collect();
+            let (clock, attestation) = match (mounted, self.clock) {
+                (Some((clock, attestation)), _) => (Some(clock), Some(attestation)),
+                (None, Some(clock)) => {
                     let (clock, attestation) =
                         clock.load(id, &tls_public_key, &history_keys, runtime)?;
                     (Some(clock), Some(attestation))
                 }
-                None => (None, None),
+                (None, None) => (None, None),
             };
+            let newest = signers
+                .last()
+                .ok_or_else(|| invalid("a keeper needs a history key"))?;
+            let enrollment = Arc::new(super::journal::enrollment(id, newest, attestation, &zone)?);
             // History refuses an attestation key equal to a history key.
             let history = History::new(signers, attestation)?;
             let policy =
                 policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
-            match clock {
+            let keeper = match clock {
                 Some(clock) => {
                     Keeper::open_with_clock(&self.data, id, self.limits, history, policy, clock)
                 }
                 None => Keeper::open_with_policy(&self.data, id, self.limits, history, policy),
-            }
+            }?;
+            Ok::<_, io::Error>((keeper, enrollment))
         })
         .await??;
         // Aborted with the keeper if serving ends early; drained after `stop`.
@@ -209,8 +233,12 @@ impl Config {
                     let keeper = keeper.clone();
                     let clients = Arc::clone(&clients);
                     let writers = Arc::clone(&writers);
+                    let enrollment = Arc::clone(&enrollment);
                     tasks.spawn(async move {
-                        let _ = serve_connection(socket, acceptor, clients, writers, keeper).await;
+                        let _ = serve_connection(
+                            socket, acceptor, clients, writers, keeper, enrollment,
+                        )
+                        .await;
                     });
                 }
             }
@@ -229,6 +257,7 @@ async fn serve_connection(
     clients: Arc<HashSet<String>>,
     writers: Arc<HashSet<String>>,
     keeper: Keeper,
+    enrollment: Arc<Reply>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
@@ -248,6 +277,7 @@ async fn serve_connection(
         identity,
         can_read,
         can_write,
+        enrollment,
     };
     // Pipeline frames: decide them concurrently, so the keeper can group them into one
     // round, and write the replies in frame order.
@@ -288,6 +318,8 @@ struct Access {
     identity: Identity,
     can_read: bool,
     can_write: bool,
+    /// This keeper's answer to `Enrollment`, fixed at startup.
+    enrollment: Arc<Reply>,
 }
 
 impl Access {
@@ -299,6 +331,8 @@ impl Access {
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. } => self.can_read,
+            // Public keys and a zone: any authorized client may build a roster.
+            Request::Enrollment => self.can_read || self.can_write,
             // Listing exposes every stream ID on the keeper, so only writers may enumerate.
             Request::List { .. } => self.can_write,
             Request::Envelope(_) => false,
@@ -309,6 +343,9 @@ impl Access {
     /// Authorize each request of an envelope separately and submit the admitted ones together.
     async fn answer(&self, request: Request) -> io::Result<Reply> {
         let failed = |error| io::Error::other(format!("{error:?}"));
+        if matches!(request, Request::Enrollment) && self.allowed(&request) {
+            return Ok((*self.enrollment).clone());
+        }
         let Request::Envelope(requests) = request else {
             return if self.allowed(&request) {
                 self.keeper
@@ -664,6 +701,16 @@ pub(super) fn is_alpn_mismatch(error: &io::Error) -> bool {
 }
 
 impl Credentials {
+    /// The credentials in `dir`: `certificate.pem`, `private-key.pem` and
+    /// `ca.pem`, as `deploy/issue-client.sh` and `logkeeper dev` write them.
+    pub fn from_directory(dir: &Path) -> Self {
+        Self {
+            certificate: dir.join("certificate.pem"),
+            private_key: dir.join("private-key.pem"),
+            ca: dir.join("ca.pem"),
+        }
+    }
+
     fn server(&self, keeper: KeeperId) -> io::Result<(TlsAcceptor, Vec<u8>)> {
         self.keyed_server(keeper, &[ALPN])
     }
@@ -1009,6 +1056,68 @@ fn parse_journal_url(url: &str) -> io::Result<Vec<(KeeperId, &str)>> {
         return Err(invalid("duplicate journal URL keeper"));
     }
     Ok(entries)
+}
+
+/// The named entries of a journal URL whose entries may omit the keeper
+/// UUID (`logkeeper+tls://HOST:PORT,...`), as `journal init` takes it before
+/// the keepers' IDs are known. Each keeper's ID comes from its mutually
+/// authenticated TLS certificate, and a named entry must match it. Returns
+/// the entries in URL order.
+pub async fn discover(
+    journal_url: &str,
+    credentials: &Credentials,
+    deadline: Duration,
+) -> io::Result<Vec<(KeeperId, String)>> {
+    let addresses = journal_url
+        .strip_prefix("logkeeper+tls://")
+        .ok_or_else(|| invalid("invalid journal URL scheme"))?
+        .split(',')
+        .map(|entry| match entry.split_once('@') {
+            Some((id, address)) => {
+                let id = uuid::Uuid::parse_str(id)
+                    .map_err(|_| invalid("invalid journal URL keeper UUID"))?;
+                Ok((Some(KeeperId(id.as_u128())), address))
+            }
+            None => Ok((None, entry)),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if addresses
+        .iter()
+        .any(|(_, address)| address.is_empty() || address.contains(['/', '?', '#', '@']))
+    {
+        return Err(invalid("invalid journal URL keeper address"));
+    }
+    let (tls, _) = credentials.client()?;
+    let mut entries = Vec::with_capacity(addresses.len());
+    for (named, address) in addresses {
+        let (id, _) = timeout(deadline, connect(&tls, address))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper did not answer"))??;
+        if named.is_some_and(|named| named != id) {
+            return Err(invalid("a journal URL entry names another keeper"));
+        }
+        entries.push((id, address.to_owned()));
+    }
+    let url = named_url(&entries);
+    parse_journal_url(&url)?;
+    Ok(entries)
+}
+
+/// The journal URL naming every entry: `logkeeper+tls://UUID@HOST:PORT,...`.
+pub fn named_url(entries: &[(KeeperId, String)]) -> String {
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|(id, address)| format!("{}@{address}", uuid::Uuid::from_u128(id.0)))
+        .collect();
+    format!("logkeeper+tls://{}", entries.join(","))
+}
+
+/// The named entries of `journal_url`, in URL order.
+pub fn journal_url_entries(journal_url: &str) -> io::Result<Vec<(KeeperId, String)>> {
+    Ok(parse_journal_url(journal_url)?
+        .into_iter()
+        .map(|(id, address)| (id, address.to_owned()))
+        .collect())
 }
 
 fn display_error(error: impl std::fmt::Display) -> io::Error {

@@ -5,9 +5,12 @@
 pub mod codec;
 #[cfg(feature = "stream")]
 pub mod consensus;
+pub mod journal;
 pub mod keeper;
 mod proposer;
 pub mod repair;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod timed;
 #[cfg(feature = "stream")]
 pub mod transport;

@@ -5,6 +5,8 @@ mod checkpoint;
 mod checkpoint_bytes;
 pub mod durability;
 mod ledger;
+#[cfg(feature = "stream")]
+pub mod offline;
 #[cfg(test)]
 pub(super) mod memory;
 mod metrics;
@@ -144,6 +146,10 @@ impl Keeper {
         if identity.as_str().is_empty() || identity.as_str().len() > MAX_IDENTITY_BYTES {
             return Ok(Reply::Refused(Refusal::Unauthorized));
         }
+        // The node answers enrollment requests with its configured roster entry.
+        if matches!(request, Request::Enrollment) {
+            return Ok(Reply::Refused(Refusal::Unauthorized));
+        }
         let Request::Envelope(requests) = request else {
             let (work, result) = Work::new(identity, request.clone());
             self.work
@@ -155,7 +161,12 @@ impl Keeper {
         if requests.is_empty()
             || requests
                 .iter()
-                .any(|r| matches!(r, Request::Envelope(_) | Request::StageOriginal { .. }))
+                .any(|r| {
+                    matches!(
+                        r,
+                        Request::Envelope(_) | Request::StageOriginal { .. } | Request::Enrollment
+                    )
+                })
         {
             return Ok(Reply::Refused(Refusal::Unauthorized));
         }

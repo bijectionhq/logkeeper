@@ -42,6 +42,12 @@ mint_keeper_id() {
     cat /proc/sys/kernel/random/uuid
 }
 
+# The keeper's Ed25519 history key signs its committed heads. It lives only
+# beside the journal: a lost disk means a new keeper identity and a new key.
+mint_history_key() {
+    openssl genpkey -algorithm ed25519 -outform DER -out "$1"
+}
+
 prepare_keeper() {
     local store=$1 runtime=$2 deployment=$3 ca=$4
     local state="$store/keeper" pending="$store/.pending" id host uri pki secret existing
@@ -62,6 +68,7 @@ prepare_keeper() {
         openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key" 2>/dev/null
         pki_issue "$pki" "$runtime" "$key" "$id" "URI:$uri,DNS:$host" "$certificate"
         pki_verify "$certificate" "$key" "$ca" sslserver "$uri" -verify_hostname "$host"
+        mint_history_key "$pending/history-0000.pk8"
         aws secretsmanager put-secret-value --secret-id "$secret" \
             --client-request-token "$id" --secret-string "file://$key" >/dev/null
         printf '%s\n' "$id" > "$pending/id"
@@ -69,6 +76,7 @@ prepare_keeper() {
         mv "$pending" "$state"
     else
         [[ -d $state/data ]] || fail "Keeper identity exists but the journal directory is missing"
+        [[ -f $state/history-0000.pk8 ]] || fail "Keeper identity exists but its history key is missing"
         read -r id < "$state/id"
         [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
             fail "Invalid persisted keeper ID"
@@ -89,11 +97,17 @@ prepare_keeper() {
     # Make the identity and its association with the journal durable before serving.
     sync -f "$store"
     cp "$ca" "$runtime/ca.pem"
+    # Every history key a chain may still name, oldest first; rotation adds the next.
+    local keys=() history
+    for history in "$state"/history-*.pk8; do
+        cp "$history" "$runtime/${history##*/}"
+        keys+=("/etc/logkeeper/${history##*/}")
+    done
     jq --arg keeper "$id" '{
         keeper: $keeper, listen, data: "/var/lib/logkeeper", zone,
         tls: {certificate: "/etc/logkeeper/certificate.pem", private_key: "/etc/logkeeper/private-key.pem", ca: "/etc/logkeeper/ca.pem"},
-        clients, writers, limits
-    }' "$deployment" > "$runtime/keeper.json"
+        clients, writers, limits, history: {keys: $ARGS.positional}
+    }' "$deployment" --args "${keys[@]}" > "$runtime/keeper.json"
     echo "Keeper $id for $host"
 }
 
@@ -165,9 +179,9 @@ start_keeper() {
         fi
     fi
     chown 10001:10001 "$store/keeper/data"
-    chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json}
+    chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
     chmod 0750 "$runtime"
-    chmod 0440 "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json}
+    chmod 0440 "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
 
     exec docker run --rm --name logkeeper --pull never --read-only --cap-drop ALL \
         --security-opt no-new-privileges --publish 5448:5448 \

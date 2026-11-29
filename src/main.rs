@@ -29,9 +29,17 @@ async fn main() -> ExitCode {
         #[cfg(feature = "stream")]
         println!("       {}", &RECOVER_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
-        println!("       logkeeper keeper inspect --config FILE [--stream UUID] [--json]");
+        println!("       {}", &INSPECT_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
-        println!("       logkeeper keeper verify --config FILE [--json]");
+        println!("       {}", &VERIFY_USAGE["Usage: ".len()..]);
+        #[cfg(feature = "stream")]
+        println!("       {}", &FORGET_USAGE["Usage: ".len()..]);
+        #[cfg(feature = "stream")]
+        println!("       {}", &JOURNAL_INIT_USAGE["Usage: ".len()..]);
+        #[cfg(feature = "stream")]
+        println!("       {}", &JOURNAL_ROSTER_USAGE["Usage: ".len()..]);
+        #[cfg(feature = "stream")]
+        println!("       {}", &DEV_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
         println!(
             "       logkeeper keeper dump-segment (--config FILE --segment ID | --file PATH) [--limit N] [--json]"
@@ -74,6 +82,14 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
             return Err("the command did not fully succeed; see the report".into());
         }
         return Ok(());
+    }
+    #[cfg(feature = "stream")]
+    if args.first().is_some_and(|arg| arg == "journal") {
+        return journal_command(&args[1..]).await;
+    }
+    #[cfg(feature = "stream")]
+    if args.first().is_some_and(|arg| arg == "dev") {
+        return dev(&args[1..]).await;
     }
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "repair") {
@@ -171,6 +187,9 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         }
         if args.get(1).is_some_and(|action| action == "verify") {
             return verify_keeper(&args[2..]);
+        }
+        if args.get(1).is_some_and(|action| action == "forget") {
+            return forget_keeper(&args[2..]);
         }
         if args.get(1).is_some_and(|action| action == "dump-segment") {
             return dump_segment(&args[2..]);
@@ -417,6 +436,19 @@ fn inspect_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Sen
     let Some(config) = config else {
         return Err(INSPECT_USAGE.into());
     };
+    if let Some(keeper) = stream_keeper(config)? {
+        let filter = stream
+            .map(|raw| logkeeper::stream::keeper::offline::parse_stream(raw))
+            .transpose()?;
+        let report =
+            logkeeper::stream::keeper::offline::inspect(&keeper.data, keeper_id(&keeper), filter)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{report}");
+        }
+        return Ok(());
+    }
     let filter = match stream {
         Some(raw) => Some(journal_contract::StreamId(
             uuid::Uuid::parse_str(raw)?.as_u128(),
@@ -448,6 +480,18 @@ fn verify_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send
     let Some(config) = config else {
         return Err(VERIFY_USAGE.into());
     };
+    if let Some(keeper) = stream_keeper(config)? {
+        let report = logkeeper::stream::keeper::offline::verify(&keeper.data, keeper_id(&keeper))?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{report}");
+        }
+        if !report.ok {
+            return Err("keeper media verification failed".into());
+        }
+        return Ok(());
+    }
     let report =
         logkeeper::stream::consensus::Config::read(std::path::Path::new(config))?.verify()?;
     if json {
@@ -459,6 +503,187 @@ fn verify_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send
         return Err("keeper media verification failed".into());
     }
     Ok(())
+}
+
+/// The writer-driven keeper configuration in `file`, or `None` for a
+/// consensus keeper's (deleted with the consensus keeper).
+#[cfg(feature = "stream")]
+fn stream_keeper(
+    file: &str,
+) -> Result<Option<logkeeper::stream::transport::Config>, Box<dyn std::error::Error + Send + Sync>>
+{
+    let bytes = std::fs::read(file)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if value
+        .as_object()
+        .is_some_and(|object| object.contains_key("enrollment") || object.contains_key("peers"))
+    {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+#[cfg(feature = "stream")]
+fn keeper_id(config: &logkeeper::stream::transport::Config) -> logkeeper::stream::wire::KeeperId {
+    logkeeper::stream::wire::KeeperId(config.keeper.as_u128())
+}
+
+#[cfg(feature = "stream")]
+const FORGET_USAGE: &str = "Usage: logkeeper keeper forget --config FILE --stream ID";
+
+/// Drops a lost stream's records and leaves on this stopped survivor, after
+/// the consumer salvaged it, and keeps the chain.
+#[cfg(feature = "stream")]
+fn forget_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let [flag, config, stream_flag, stream] = args else {
+        return Err(FORGET_USAGE.into());
+    };
+    if flag != "--config" || stream_flag != "--stream" {
+        return Err(FORGET_USAGE.into());
+    }
+    let stream = logkeeper::stream::keeper::offline::parse_stream(stream)?;
+    let Some(keeper) = stream_keeper(config)? else {
+        return Err("forget applies to a writer-driven keeper".into());
+    };
+    let dropped =
+        logkeeper::stream::keeper::offline::forget(&keeper.data, keeper_id(&keeper), stream)?;
+    println!(
+        "forgot stream {:032x}: dropped {dropped} records; its chain remains",
+        stream.0
+    );
+    Ok(())
+}
+
+#[cfg(feature = "stream")]
+const JOURNAL_INIT_USAGE: &str = "Usage: logkeeper journal init --url URL --tls DIR --out ANCHOR";
+#[cfg(feature = "stream")]
+const JOURNAL_ROSTER_USAGE: &str =
+    "Usage: logkeeper journal enroll|retire --config FILE --keeper UUID";
+
+/// `logkeeper journal init`: builds the journal genesis from the first three
+/// keepers of `URL`, whose entries may omit the keeper UUIDs, writes the
+/// anchor to `ANCHOR` and prints the named journal URL. `DIR` holds a
+/// writer's `certificate.pem`, `private-key.pem` and `ca.pem`.
+#[cfg(feature = "stream")]
+async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use logkeeper::stream::{journal, transport};
+    use std::time::Duration;
+
+    match args.first().map(String::as_str) {
+        Some("init") => {
+            let (mut url, mut tls, mut out) = (None, None, None);
+            let mut iter = args[1..].iter();
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--url" => url = iter.next(),
+                    "--tls" => tls = iter.next(),
+                    "--out" => out = iter.next(),
+                    _ => return Err(JOURNAL_INIT_USAGE.into()),
+                }
+            }
+            let (Some(url), Some(tls), Some(out)) = (url, tls, out) else {
+                return Err(JOURNAL_INIT_USAGE.into());
+            };
+            let credentials = transport::Credentials::from_directory(std::path::Path::new(tls));
+            let deadline = Duration::from_secs(10);
+            let entries = transport::discover(url, &credentials, deadline).await?;
+            let keepers: Vec<_> = entries.iter().map(|(id, _)| *id).collect();
+            let routes = transport::TcpTransport::new(&credentials, entries.clone(), deadline)?;
+            // Refuse to replace an existing anchor before creating anything.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(out)?;
+            let anchor = match journal::init(
+                &routes,
+                &keepers,
+                journal::new_journal_id(),
+                Duration::from_secs(60),
+            )
+            .await
+            {
+                Ok(anchor) => anchor,
+                Err(error) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(out);
+                    return Err(error.into());
+                }
+            };
+            anchor.write_to(&mut file)?;
+            file.sync_all()?;
+            if keepers.len() > 3 {
+                // Interim (P6): `Writer::enroll` adds the other keepers.
+                eprintln!(
+                    "keepers after the first three join the roster with `logkeeper journal enroll`"
+                );
+            }
+            println!("{}", transport::named_url(&entries));
+            Ok(())
+        }
+        Some("enroll" | "retire") => Err(
+            "journal enroll and retire append roster links through Writer::enroll, which lands with writer reconfiguration (P6)"
+                .into(),
+        ),
+        _ => Err(format!("{JOURNAL_INIT_USAGE}\n{JOURNAL_ROSTER_USAGE}").into()),
+    }
+}
+
+#[cfg(feature = "stream")]
+const DEV_USAGE: &str =
+    "Usage: logkeeper dev [--keepers N] --dir DIR [--principal urn:logkeeper:client:NAME]...";
+
+/// `logkeeper dev`: loopback keepers for local development (H7). Writes
+/// `url`, `anchor` and each principal's credentials under `DIR/clients/`,
+/// and reuses them on the next run.
+#[cfg(feature = "stream")]
+async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(not(feature = "testing"))]
+    {
+        let _ = args;
+        Err("logkeeper dev needs a build with the `testing` feature".into())
+    }
+    #[cfg(feature = "testing")]
+    {
+        use logkeeper::stream::testing::{Cluster, Options};
+
+        let mut keepers = 3;
+        let mut dir = None;
+        let mut principals = Vec::new();
+        let mut iter = args.iter();
+        while let Some(flag) = iter.next() {
+            match flag.as_str() {
+                "--keepers" => keepers = iter.next().ok_or(DEV_USAGE)?.parse()?,
+                "--dir" => dir = iter.next(),
+                "--principal" => principals.push(iter.next().ok_or(DEV_USAGE)?.clone()),
+                _ => return Err(DEV_USAGE.into()),
+            }
+        }
+        let Some(dir) = dir else {
+            return Err(DEV_USAGE.into());
+        };
+        if principals.is_empty() {
+            principals.push("urn:logkeeper:client:dev".to_owned());
+        }
+        let mut options = Options::new(principals.clone()).directory(dir);
+        options.keepers = keepers;
+        let mut cluster = Cluster::start(options).await?;
+        for principal in &principals {
+            let credentials = cluster.credentials(principal)?;
+            eprintln!(
+                "credentials for {principal}: {}",
+                credentials
+                    .certificate
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .display()
+            );
+        }
+        eprintln!("anchor: {}", cluster.anchor_file().display());
+        println!("{}", cluster.url());
+        shutdown_signal().await?;
+        cluster.shutdown().await?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "stream")]

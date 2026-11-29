@@ -210,6 +210,10 @@ pub enum Request {
         member: KeeperId,
         max: u32,
     },
+    /// This keeper's roster entry, its member keys and zone, with its
+    /// admission over them: `journal init` and `journal enroll` build the
+    /// roster from it. The node answers it, not a stream.
+    Enrollment,
     /// Drop a copy that `authority` shows this keeper no longer serves.
     Discard {
         stream: StreamId,
@@ -319,6 +323,13 @@ pub enum Reply {
         streams: Vec<(StreamId, [KeeperId; 3])>,
     },
     Discarded,
+    /// The answer to `Enrollment`: the keeper's newest history key, its
+    /// attestation key and zone, and its signature over
+    /// `Statement::Admission { previous: [0; 32], member }`.
+    Enrollment {
+        enrolled: journal_history::Enrolled,
+        admission: Share,
+    },
     Refused(Refusal),
     /// One reply per request of a `Request::Envelope`, in request order.
     Envelope(Vec<Reply>),

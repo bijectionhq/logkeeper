@@ -129,9 +129,43 @@ run "three_private_endpoints" {
     error_message = "Every keeper must default to i8g.large Graviton."
   }
 
+  override_resource {
+    target          = aws_ssm_parameter.journal_url
+    override_during = plan
+    values          = { arn = "arn:aws:ssm:eu-north-1:123456789012:parameter/logkeeper/fixture/journal-url" }
+  }
+
+  override_resource {
+    target          = aws_ssm_parameter.anchor
+    override_during = plan
+    values          = { arn = "arn:aws:ssm:eu-north-1:123456789012:parameter/logkeeper/fixture/anchor" }
+  }
+
   assert {
-    condition     = output.journal_url == "logkeeper+tls://keeper-1.fixture.internal:5448,keeper-2.fixture.internal:5448,keeper-3.fixture.internal:5448"
-    error_message = "The journal URL must list the three stable endpoints in subnet order."
+    condition     = output.journal_init.keeper_endpoints == "logkeeper+tls://keeper-1.fixture.internal:5448,keeper-2.fixture.internal:5448,keeper-3.fixture.internal:5448"
+    error_message = "journal init must reach the three stable endpoints in subnet order."
+  }
+
+  assert {
+    condition = (
+      output.journal_url == null && output.anchor == null &&
+      aws_ssm_parameter.journal_url.insecure_value == "uninitialized" &&
+      aws_ssm_parameter.anchor.insecure_value == "uninitialized"
+    )
+    error_message = "The module publishes no journal URL or anchor before journal init names the keepers."
+  }
+
+  assert {
+    condition = (
+      output.journal_init.journal_url_parameter == "/logkeeper/fixture/journal-url" &&
+      output.journal_init.anchor_parameter == "/logkeeper/fixture/anchor" &&
+      output.journal_init.region == "eu-north-1" &&
+      toset(jsondecode(aws_iam_policy.journal_initializer.policy).Statement[0].Resource) == toset([
+        aws_ssm_parameter.journal_url.arn, aws_ssm_parameter.anchor.arn,
+      ]) &&
+      toset(jsondecode(aws_iam_policy.journal_initializer.policy).Statement[0].Action) == toset(["ssm:GetParameter", "ssm:PutParameter"])
+    )
+    error_message = "The initializer may read and write only the journal URL and anchor parameters."
   }
 
   assert {

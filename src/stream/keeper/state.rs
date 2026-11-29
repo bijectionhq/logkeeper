@@ -613,6 +613,19 @@ impl Stream {
         !self.view.ensemble.contains(&keeper)
     }
 
+    /// A survivor copy `logkeeper keeper forget` reclaimed: its records are
+    /// dropped although its chain still names this keeper. A `Discard` drops
+    /// only a copy the chain no longer names, so the mark needs no state.
+    pub fn lost(&self, keeper: KeeperId) -> bool {
+        self.departed
+            && self.chain.as_ref().is_some_and(|chain| {
+                chain
+                    .ensemble(chain.tail())
+                    .iter()
+                    .any(|member| member.keeper == keeper)
+            })
+    }
+
     pub fn idle_ms(&self) -> u64 {
         u64::try_from(self.touched.elapsed().as_millis()).unwrap_or(u64::MAX)
     }

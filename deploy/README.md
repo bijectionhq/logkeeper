@@ -4,11 +4,15 @@
 
 # Logkeeper stream journal deployment
 
-The module runs three keepers in the caller's VPC, with one keeper per AZ. The journal lives on EC2 NVMe instance store. Route 53 gives each endpoint a stable private DNS name. Give Bijection only the `journal_url` and its client certificate, private key and CA bundle. Pass the URL unchanged to the journal client.
+The module runs three keepers in the caller's VPC, with one keeper per AZ. The journal lives on EC2 NVMe instance store. Route 53 gives each endpoint a stable private DNS name. Give Bijection only the `journal_url`, the `anchor` and its client certificate, private key and CA bundle. Pass the URL and the anchor file unchanged to the journal client.
+
+The journal URL names every keeper by the UUID its certificate carries:
 
 ```text
-logkeeper+tls://keeper-1.journal.example.internal:5448,keeper-2.journal.example.internal:5448,keeper-3.journal.example.internal:5448
+logkeeper+tls://6f1c…@keeper-1.journal.example.internal:5448,0b8e…@keeper-2.journal.example.internal:5448,d27a…@keeper-3.journal.example.internal:5448
 ```
+
+Each keeper mints its UUID and its Ed25519 history key on first boot, so Terraform cannot know them at plan time. The journal therefore comes into existence in two steps: Terraform boots the keepers, then [`deploy/init-journal.sh`](#initialize-the-journal) runs `logkeeper journal init` once. Init reaches the keepers at the module's unnamed `keeper_endpoints`, learns each UUID from its mutually authenticated certificate, and asks each keeper for its roster entry: its history key, its zone and a signature over them. Those three entries form the journal genesis, which is the anchor every proof verifies against. Init creates the journal stream on the three keepers and writes the named URL and the anchor to two SSM parameters. After a refresh, the module publishes them as its `journal_url` and `anchor` outputs; before that both are null.
 
 ## Build the image
 
@@ -67,18 +71,35 @@ module "logkeeper" {
 ```
 
 5. Check `journalctl -u logkeeper.service` on all three keepers. Record each endpoint's keeper UUID, AZ and mount source in the operator inventory. Verify that `findmnt /mnt/logkeeper` reports XFS on the local NVMe device and that the certificate has the endpoint DNS SAN and `urn:logkeeper:keeper:UUID` URI SAN. Verify three distinct authenticated IDs from the client network. Run a disposable stream through create, seal, append, head and read before giving a consumer the production URL.
-6. Export the module's `journal_url`, `ca_certificate` and `client_issuance` as root outputs for the operator. Attach the issued `issuer_policy_arn` to a trusted issuance role and use its AWS CLI profile with the script. The operator needs Bash, AWS CLI v2, jq and OpenSSL.
+6. Export the module's `journal_url`, `anchor`, `journal_init`, `ca_certificate` and `client_issuance` as root outputs for the operator. Attach the issued `issuer_policy_arn` to a trusted issuance role and use its AWS CLI profile with the script. The operator needs Bash, AWS CLI v2, jq and OpenSSL.
 
 ```sh
 terraform output -json client_issuance > client-issuance.json
 AWS_PROFILE=logkeeper-issuer deploy/issue-client.sh client-issuance.json rtdb ./rtdb-credentials
 ```
 
+7. [Initialize the journal](#initialize-the-journal), then give consumers `journal_url` and the decoded `anchor`.
+
+## Initialize the journal
+
+Run this once per journal, after the three keepers serve. The operator needs a writer identity from `writer_names`, issued with `deploy/issue-client.sh`, the `logkeeper` binary, network access to TCP 5448 on the keeper endpoints (for example from a host in a client security group, or through Session Manager port forwarding with matching names), and a principal with the module's `journal_init.initializer_policy_arn` attached.
+
+```sh
+terraform output -json journal_init > journal-init.json
+AWS_PROFILE=logkeeper-operator LOGKEEPER=/path/to/logkeeper \
+  deploy/init-journal.sh journal-init.json ./operator-credentials
+terraform apply -refresh-only
+terraform output -raw journal_url
+terraform output -raw anchor | base64 --decode > anchor
+```
+
+The script refuses to run when either parameter is already set, so it never replaces a journal. `logkeeper journal init` itself refuses to overwrite an anchor file. The first three keepers of the URL form the journal ensemble. Keepers added later join the roster with `logkeeper journal enroll`. `deploy/tests/init-journal.sh` checks the script offline with mock `aws` and `logkeeper` commands.
+
 The issuer puts the private key into that client's Secrets Manager secret and hands the same key to the client from the new private output directory. Deliver `certificate.pem`, `private-key.pem` and `ca.pem` through the client's credential channel, then remove the temporary issuer copy. The resource policy restricts secret reads to keeper roles and normal service roles have no grant to retrieve escrowed client keys. The issuer and consumer receive no read grant. To rotate a client, issue into a new directory and switch the consumer before the old certificate expires. For emergency removal, close that identity at every keeper and terminate existing sessions. Treat certificate revocation enforcement as a release gate if operations depend on it.
 
 ## Replace a keeper after disk loss
 
-Local NVMe survives an EC2 reboot. EC2 stop, hibernation, termination and disk loss erase or discard it. The service reads the keeper UUID and certificate from the NVMe alongside the WAL. On a blank volume it creates a new UUID and certificate and stores the private key as a new secret version. On a retained volume it selects the exact version by the UUID already on disk. The service starts only after the new on-disk identity has been synced. Keep the identity directory and journal together. [EC2 instance-store persistence](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-store-lifetime.html)
+Local NVMe survives an EC2 reboot. EC2 stop, hibernation, termination and disk loss erase or discard it. The service reads the keeper UUID, certificate and history key from the NVMe alongside the WAL. On a blank volume it creates a new UUID, certificate and history key and stores the TLS private key as a new secret version. The history key never leaves the instance store: a keeper that loses its disk is a new keeper with a new key, enrolled in the roster before it can serve a stream. On a retained volume it selects the exact version by the UUID already on disk. The service starts only after the new on-disk identity has been synced. Keep the identity directory and journal together. [EC2 instance-store persistence](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-store-lifetime.html)
 
 1. Identify the lost keeper UUID and affected streams. Confirm the two surviving keepers are healthy and suspend other keeper changes.
 2. Replace only the failed EC2 instance. In a reviewed Terraform plan, force replacement of `module.logkeeper.aws_instance.keeper["N"]` and include its Route 53 record. Target `module.logkeeper.aws_route53_record.keeper["N"]` when a broader pending change would otherwise touch other instances. Keep the secret container, endpoint name and AZ in place. Verify the replacement's local mount and that its TLS URI presents a new UUID after DNS converges.

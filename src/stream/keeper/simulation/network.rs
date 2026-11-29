@@ -514,7 +514,8 @@ fn trace_row(
         | Request::Leaves { .. }
         | Request::Path { .. }
         | Request::Consistency { .. }
-        | Request::Discard { .. } => {
+        | Request::Discard { .. }
+        | Request::Enrollment => {
             unreachable!("the trace schema covers ordinary operations")
         }
         Request::Envelope(_) => unreachable!("the simulator delivers single requests"),
@@ -558,7 +559,8 @@ fn trace_row(
             | Reply::Leaves { .. }
             | Reply::Path { .. }
             | Reply::Consistency { .. }
-            | Reply::Discarded => {
+            | Reply::Discarded
+            | Reply::Enrollment { .. } => {
                 unreachable!("the trace schema covers ordinary operations")
             }
             Reply::Envelope(_) => unreachable!("the simulator delivers single requests"),

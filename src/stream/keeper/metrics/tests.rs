@@ -199,11 +199,15 @@ fn requests_count_each_request_of_an_envelope_by_outcome() {
 }
 
 async fn http(address: std::net::SocketAddr, request: &str) -> String {
-    let mut socket = TcpStream::connect(address).await.unwrap();
-    socket.write_all(request.as_bytes()).await.unwrap();
+    try_http(address, request).await.unwrap()
+}
+
+async fn try_http(address: std::net::SocketAddr, request: &str) -> std::io::Result<String> {
+    let mut socket = TcpStream::connect(address).await?;
+    socket.write_all(request.as_bytes()).await?;
     let mut answer = String::new();
-    socket.read_to_string(&mut answer).await.unwrap();
-    answer
+    socket.read_to_string(&mut answer).await?;
+    Ok(answer)
 }
 
 #[tokio::test]
@@ -268,85 +272,22 @@ fn alert_rules_are_the_eleven_of_section_12_3_and_complete() {
     serde_json::from_str::<serde_json::Value>(DASHBOARD).unwrap();
 }
 
-/// Three keepers over TLS with their exporters on loopback: drive a stream
-/// through the writer, then scrape every keeper.
-#[cfg(feature = "stream")]
-#[tokio::test]
+/// Three keepers of the public harness over TLS, each with its exporter on
+/// loopback: drive a stream through the writer, then scrape every keeper.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cluster_exports_every_series_the_alerts_and_dashboard_name() {
     use bytes::Bytes;
     use journal_contract::Journal;
-    use rcgen::ExtendedKeyUsagePurpose;
 
     use crate::stream::{
-        transport::{
-            Config, HistoryConfig, SyncMode, TcpTransport,
-            tests::{ca, credentials_with_usages},
-        },
+        testing::{Cluster, Options},
         wire::{Epoch, Lsn},
-        writer::Writer,
     };
 
     const CLIENT: &str = "urn:logkeeper:client:writer";
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let roots = dir.join("ca.pem");
-    let root = ca(&roots);
-    let credentials = |name: &str, uri: &str, purpose| {
-        credentials_with_usages(dir, name, uri, vec![purpose], &root, &roots)
-    };
-    let writer_credentials = credentials("writer", CLIENT, ExtendedKeyUsagePurpose::ClientAuth);
-    let stop = CancellationToken::new();
-    let mut routes = Vec::new();
-    let mut exporters = Vec::new();
-    let mut tasks = Vec::new();
-    for zone in 0..3u128 {
-        let keeper = uuid::Uuid::from_u128(zone + 1);
-        let name = format!("keeper-{zone}");
-        let tls = credentials(
-            &name,
-            &format!("urn:logkeeper:keeper:{keeper}"),
-            ExtendedKeyUsagePurpose::ServerAuth,
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listen = listener.local_addr().unwrap();
-        // The keeper binds its exporter itself: take a free loopback port.
-        let metrics_listen = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let config = Config {
-            keeper,
-            listen,
-            metrics_listen: Some(metrics_listen),
-            data: dir.join(&name),
-            zone: format!("test-zone-{zone}"),
-            tls,
-            clients: vec![CLIENT.into()],
-            writers: vec![CLIENT.into()],
-            limits: Limits::default(),
-            history: HistoryConfig {
-                keys: vec![crate::stream::keeper::test_history_key(
-                    dir,
-                    KeeperId(keeper.as_u128()),
-                )],
-            },
-            clock: None,
-            sync_mode: SyncMode::Fsync,
-        };
-        tasks.push(tokio::spawn(config.serve(listener, stop.clone())));
-        routes.push(format!("{keeper}@{listen}"));
-        exporters.push(metrics_listen);
-    }
-    let url = format!("logkeeper+tls://{}", routes.join(","));
-    let (transport, keepers) =
-        TcpTransport::open(&url, &writer_credentials, Duration::MAX).unwrap();
-    let writer = Writer::new(
-        std::sync::Arc::new(transport),
-        keepers,
-        crate::stream::wire::test_anchor(),
-    )
-    .unwrap();
+    let mut cluster = Cluster::start(Options::new([CLIENT])).await.unwrap();
+    let writer = cluster.journal(CLIENT).unwrap();
     let kept = writer
         .create(writer.genesis().await.unwrap())
         .await
@@ -372,7 +313,8 @@ async fn a_cluster_exports_every_series_the_alerts_and_dashboard_name() {
     }
 
     let mut rendered = BTreeSet::new();
-    for exporter in exporters {
+    for keeper in cluster.keepers() {
+        let exporter = cluster.metrics_address(keeper).unwrap();
         let answer = http(exporter, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await;
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
@@ -385,6 +327,7 @@ async fn a_cluster_exports_every_series_the_alerts_and_dashboard_name() {
             1.0,
             "{body}"
         );
+        assert_eq!(value(body, "logkeeper_streams{role=\"lost\"}"), 0.0);
         assert_eq!(value(body, "logkeeper_corrupt_total"), 0.0);
         assert_eq!(value(body, "logkeeper_history_keys{state=\"newest\"}"), 1.0);
         assert!(
@@ -415,8 +358,31 @@ async fn a_cluster_exports_every_series_the_alerts_and_dashboard_name() {
         }
     }
 
-    stop.cancel();
-    for task in tasks {
-        task.await.unwrap().unwrap();
+    // A survivor copy that `keeper forget` reclaimed counts as lost.
+    let survivor = cluster.keepers()[0];
+    cluster.stop(survivor).await.unwrap();
+    let dropped =
+        crate::stream::keeper::offline::forget(&cluster.data_directory(survivor), survivor, kept)
+            .unwrap();
+    assert_eq!(dropped, 3);
+    cluster.restart(survivor).await.unwrap();
+    let exporter = cluster.metrics_address(survivor).unwrap();
+    let mut lost = 0.0;
+    for _ in 0..100 {
+        // The restarted keeper binds its exporter as it starts.
+        let answer = try_http(exporter, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        if let Some((_, body)) = answer
+            .as_deref()
+            .ok()
+            .and_then(|a| a.split_once("\r\n\r\n"))
+        {
+            lost = value(body, "logkeeper_streams{role=\"lost\"}");
+            if lost == 1.0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(lost, 1.0);
+    cluster.shutdown().await.unwrap();
 }
