@@ -389,8 +389,11 @@ impl Ledger {
                 head: Lsn(ingested),
             }));
         }
+        // The staged bytes are read back through the page cache and become durable
+        // with the chain's sync below, so the staging file itself needs no sync: a
+        // crash before that sync leaves at most a prefix of verified leaves, and an
+        // unverified seed is discarded on restart anyway.
         let seeding = self.seeds.remove(&id).expect("staged seed");
-        sync_data(&seeding.file)?;
         let mut staged = Vec::new();
         File::open(&seeding.path)?.read_to_end(&mut staged)?;
         let chain = chain_mut(&mut self.chains, id)?;
