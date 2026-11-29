@@ -1,3 +1,4 @@
+pub(super) mod authenticated;
 mod file;
 pub(super) mod index;
 
@@ -1974,7 +1975,7 @@ impl RaftSnapshotBuilder<RaftTypes> for Builder {
             .disk
             .write_version_allows(crate::stream::consensus::CLUSTER_VERSION_RETRY_RECOVERY);
         let scratch = inner.disk.space.scratch(index::SCRATCH).await?;
-        let authentication = index::authentication_reservation(&image, &previous);
+        let authentication = index::authentication_reservation(&image);
         let authentication_reservation = (authentication > 0)
             .then(|| inner.disk.space.reserve_authentication(authentication))
             .transpose()?;
@@ -1982,6 +1983,7 @@ impl RaftSnapshotBuilder<RaftTypes> for Builder {
             .directory
             .join(format!("building-{}", meta.snapshot_id));
         let target = temporary.clone();
+        let mut image = image;
         let (active, scratch) = blocking(move || {
             let mut file = OpenOptions::new()
                 .read(true)
@@ -1993,16 +1995,11 @@ impl RaftSnapshotBuilder<RaftTypes> for Builder {
                 &source.disk.objects,
                 &source.genesis,
                 &meta,
-                &image,
+                &mut image,
                 &previous,
                 with_epochs,
                 with_recoveries,
             )?;
-            let mut image = image;
-            if let Some(tree) = &mut image.authenticated {
-                let built = tree.clone();
-                index::store_authentication(tree, &built, source.genesis.stream, &dependencies);
-            }
             let selected = prepare_selection(file, &meta)?;
             Ok((
                 ActiveSnapshot {
@@ -2032,7 +2029,7 @@ impl RaftSnapshotBuilder<RaftTypes> for Builder {
             &mut inner.applied.write().authenticated,
             &active.image.authenticated,
         ) {
-            index::store_authentication(tree, built, inner.genesis.stream, &active.dependencies);
+            tree.adopt(built);
         }
         inner.installed(active);
         if let Some(moved) = moved {

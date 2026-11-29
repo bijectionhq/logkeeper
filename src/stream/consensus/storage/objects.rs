@@ -49,6 +49,68 @@ impl Key {
     }
 }
 
+/// The id of a stream's complete authenticated subtree at `height` and
+/// `index` with Merkle root `root`. The same subtree has the same id on
+/// every keeper, and subtrees that differ after a recovery have different
+/// ids. Version 8 ids never collide with the random version 4 ids of other
+/// objects, and the reaper reads the position back.
+pub(in crate::stream::consensus) fn tree_id(height: usize, index: u64, root: &[u8; 32]) -> Uuid {
+    let mut bytes = [0; 16];
+    bytes[0] = height as u8;
+    bytes[1..6].copy_from_slice(&index.to_be_bytes()[3..]);
+    bytes[6] = (index >> 40) as u8 & 0x0f;
+    bytes[7..].copy_from_slice(&root[..9]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// The height and index a tree id names, if it names one.
+fn tree_position(id: Uuid) -> Option<(usize, u64)> {
+    if id.get_version_num() != 8 {
+        return None;
+    }
+    let bytes = id.as_bytes();
+    let mut index = [0; 8];
+    index[3..].copy_from_slice(&bytes[1..6]);
+    let index = u64::from_be_bytes(index) | (u64::from(bytes[6] & 0x0f) << 40);
+    Some((usize::from(bytes[0]), index))
+}
+
+/// Keeps every subtree of a stream's authenticated tree that ends within
+/// `size` leaves, so a selected snapshot needs no handle on each of them.
+pub(in crate::stream::consensus) struct Reach {
+    scope: StreamId,
+    id: u64,
+    store: Weak<Inner>,
+}
+
+impl Drop for Reach {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            let mut state = store.state.lock();
+            if let Some(reaches) = state.reaches.get_mut(&self.scope) {
+                reaches.remove(&self.id);
+                if reaches.is_empty() {
+                    state.reaches.remove(&self.scope);
+                }
+            }
+        }
+    }
+}
+
+impl State {
+    fn reached(&self, scope: StreamId, id: Uuid) -> bool {
+        let Some((height, index)) = tree_position(id) else {
+            return false;
+        };
+        let end = index
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(1u64.checked_shl(8 * (height as u32 + 1))?));
+        self.reaches
+            .get(&scope)
+            .is_some_and(|reaches| reaches.values().any(|size| end.is_some_and(|end| end <= *size)))
+    }
+}
+
 /// Exact bytes of one entry inside a WAL segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(in crate::stream::consensus) struct Location {
@@ -81,6 +143,9 @@ struct State {
     protected: BTreeSet<StreamId>,
     // Scopes whose standalone objects a closed replica still needs.
     held: BTreeMap<StreamId, usize>,
+    // Authenticated tree sizes whose subtrees each scope keeps, by reach.
+    reaches: BTreeMap<StreamId, BTreeMap<u64, u64>>,
+    next_reach: u64,
     ready: bool,
     scan: Option<ReadDir>,
     segments: Segments,
@@ -262,6 +327,49 @@ impl Objects {
         file.write_all(bytes)?;
         sync_file(&file)?;
         Ok(object)
+    }
+
+    /// Stores `bytes` under the authenticated subtree id `id`, keeping a
+    /// copy already there with the same bytes. A copy that differs is one a
+    /// crash tore, or a corruption, and is replaced.
+    pub fn put_tree(&self, scope: StreamId, id: Uuid, bytes: &[u8]) -> io::Result<Arc<Object>> {
+        let key = Key {
+            scope,
+            id,
+            len: bytes.len() as u64,
+            digest: Sha256::digest(bytes).into(),
+        };
+        if key.len > MAX_OBJECT_BYTES || tree_position(id).is_none() {
+            return Err(invalid("invalid authenticated subtree object"));
+        }
+        let object = self.pin(key)?;
+        let path = self.0.root.join(key.name());
+        match fs::read(&path) {
+            Ok(existing) if existing == bytes => return Ok(object),
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let partial = self.0.root.join(format!(".{}.partial", key.name()));
+        let mut file = File::create(&partial)?;
+        file.write_all(bytes)?;
+        sync_file(&file)?;
+        fs::rename(&partial, &path)?;
+        Ok(object)
+    }
+
+    /// Keeps `scope`'s authenticated subtrees within `size` leaves until the
+    /// reach drops.
+    pub fn reach(&self, scope: StreamId, size: u64) -> Reach {
+        let mut state = self.0.state.lock();
+        state.next_reach += 1;
+        let id = state.next_reach;
+        state.reaches.entry(scope).or_default().insert(id, size);
+        Reach {
+            scope,
+            id,
+            store: Arc::downgrade(&self.0),
+        }
     }
 
     pub fn pin(&self, key: Key) -> io::Result<Arc<Object>> {
@@ -642,6 +750,7 @@ impl Objects {
             // a name already proven unreachable.
             if state.protected.contains(&scope)
                 || state.held.contains_key(&scope)
+                || state.reached(scope, id)
                 || state
                     .live
                     .get(&(scope, id))

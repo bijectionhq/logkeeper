@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{Genesis, Image, Payload, Selected, SnapshotMeta, invalid, sha256};
 use crate::stream::consensus::{
-    authenticated::{Leaf, StoredPage, Tree},
     decode, encode,
     state::{EpochRuns, MAX_RETAINED_WITH_HEADROOM, Offload, RecordKind, Recorded, Recoveries},
     storage::objects::{Key, Location, Object, Objects, Reference},
@@ -41,8 +40,6 @@ const MAGIC_WITH_CUSTODY: &[u8; 8] = b"LKRIDX05";
 /// `CLUSTER_VERSION_RETRY_RECOVERY`.
 const MAGIC_WITH_RECOVERIES: &[u8; 8] = b"LKRIDX06";
 const MAGIC_WITH_AUTHENTICATION: &[u8; 8] = b"LKRIDX07";
-const AUTHENTICATED_PAGE: usize = crate::stream::consensus::authenticated::PAGE;
-const MAX_AUTHENTICATED_PAGE_BYTES: u64 = 48 * 1024;
 
 /// Whether a selected snapshot starts with an index root.
 pub(in crate::stream::consensus::storage) fn indexed(magic: &[u8; 8]) -> bool {
@@ -77,7 +74,7 @@ const _: () = assert!(SCRATCH <= crate::stream::consensus::decisions::SCRATCH_BY
 pub(super) struct Dependencies {
     pages: BTreeMap<u64, (usize, Arc<Object>)>,
     legacy: BTreeSet<[u8; 32]>,
-    authenticated: Vec<(AuthenticatedPageRef, Arc<Object>)>,
+    authenticated: Option<Arc<super::authenticated::Stored>>,
 }
 
 impl Dependencies {
@@ -109,202 +106,11 @@ struct PageRef {
     object: Key,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(in crate::stream::consensus::storage) struct AuthenticatedPageRef {
-    pub key: Key,
-    pub through: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct AuthenticatedPage {
-    previous: Option<AuthenticatedPageRef>,
-    leaves: Vec<Leaf>,
-}
-
-pub(super) fn authentication_reservation(image: &Image, previous: &Dependencies) -> u64 {
-    let Some(tree) = &image.authenticated else {
-        return 0;
-    };
-    let new_pages = tree.size().div_ceil(AUTHENTICATED_PAGE as u64);
-    let retained_pages = previous.authenticated.last().map_or(0, |(last, _)| {
-        if last.through == tree.size() {
-            new_pages
-        } else {
-            last.through / AUTHENTICATED_PAGE as u64
-        }
-    });
-    new_pages
-        .saturating_sub(retained_pages)
-        .saturating_mul(MAX_AUTHENTICATED_PAGE_BYTES)
-}
-
-fn write_authentication(
-    objects: &Objects,
-    scope: StreamId,
-    tree: &Tree,
-    previous: &Dependencies,
-    dependencies: &mut Dependencies,
-) -> io::Result<Option<AuthenticatedPageRef>> {
-    let mut tail = None;
-    let pages = tree.size().div_ceil(AUTHENTICATED_PAGE as u64) as usize;
-    for index in 0..pages {
-        let through = ((index + 1) as u64 * AUTHENTICATED_PAGE as u64).min(tree.size());
-        let (reference, page) = if let Some((reference, page)) = previous
-            .authenticated
-            .get(index)
-            .filter(|(reference, _)| reference.through == through)
-        {
-            (*reference, page.clone())
-        } else {
-            let body = encode(&AuthenticatedPage {
-                previous: tail,
-                leaves: tree.page(index)?.to_vec(),
-            })?;
-            if body.len() as u64 > MAX_AUTHENTICATED_PAGE_BYTES {
-                return Err(invalid("authenticated page exceeds its bound"));
-            }
-            let page = objects.put(scope, &body)?;
-            let key = page
-                .key()
-                .ok_or_else(|| invalid("authenticated page is not a standalone object"))?;
-            (AuthenticatedPageRef { key, through }, page)
-        };
-        dependencies.authenticated.push((reference, page));
-        tail = Some(reference);
-    }
-    Ok(tail)
-}
-
-pub(in crate::stream::consensus::storage) fn validate_authentication_reference(
-    reference: AuthenticatedPageRef,
-    scope: StreamId,
-) -> io::Result<()> {
-    if reference.key.scope != scope
-        || reference.key.len > MAX_AUTHENTICATED_PAGE_BYTES
-        || reference.through == 0
-    {
-        return Err(invalid("invalid authenticated page reference"));
-    }
-    Ok(())
-}
-
-fn decode_authentication_page(
-    bytes: &[u8],
-    scope: StreamId,
-    reference: AuthenticatedPageRef,
-) -> io::Result<AuthenticatedPage> {
-    validate_authentication_reference(reference, scope)?;
-    let page: AuthenticatedPage = decode(bytes)?;
-    let previous = page.previous.map_or(0, |previous| previous.through);
-    if page.leaves.is_empty()
-        || page.leaves.len() > AUTHENTICATED_PAGE
-        || previous % AUTHENTICATED_PAGE as u64 != 0
-        || previous.checked_add(page.leaves.len() as u64) != Some(reference.through)
-        || page
-            .leaves
-            .iter()
-            .enumerate()
-            .any(|(i, leaf)| leaf.stream != scope || leaf.at.0 != previous + i as u64 + 1)
-    {
-        return Err(invalid("invalid authenticated page"));
-    }
-    Ok(page)
-}
-
-pub(in crate::stream::consensus::storage) fn scrub_authenticated_page(
-    bytes: &[u8],
-    scope: StreamId,
-    reference: AuthenticatedPageRef,
-) -> io::Result<Option<AuthenticatedPageRef>> {
-    Ok(decode_authentication_page(bytes, scope, reference)?.previous)
-}
-
-/// A full authenticated page that a snapshot holds, read back on demand.
-/// Holding it pins the object.
-struct SnapshotPage {
-    scope: StreamId,
-    reference: AuthenticatedPageRef,
-    object: Arc<Object>,
-}
-
-impl std::fmt::Debug for SnapshotPage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SnapshotPage")
-            .field("through", &self.reference.through)
-            .finish_non_exhaustive()
-    }
-}
-
-impl StoredPage for SnapshotPage {
-    fn load(&self) -> io::Result<Arc<[Leaf]>> {
-        Ok(decode_authentication_page(&self.object.read()?, self.scope, self.reference)?
-            .leaves
-            .into())
-    }
-}
-
-/// Lets each full page of `tree` that a snapshot with `dependencies` holds
-/// drop its leaves. A page whose root differs from the tree the snapshot
-/// was built from is left in memory.
-pub(super) fn store_authentication(
-    tree: &mut Tree,
-    built: &Tree,
-    scope: StreamId,
-    dependencies: &Dependencies,
-) {
-    for (index, (reference, object)) in dependencies
+pub(super) fn authentication_reservation(image: &Image) -> u64 {
+    image
         .authenticated
-        .iter()
-        .enumerate()
-        .take(built.full_pages())
-    {
-        if let Some(root) = built.page_root(index) {
-            tree.store(
-                index,
-                root,
-                Arc::new(SnapshotPage {
-                    scope,
-                    reference: *reference,
-                    object: object.clone(),
-                }),
-            );
-        }
-    }
-}
-
-fn read_authentication(
-    objects: &Objects,
-    scope: StreamId,
-    mut tail: Option<AuthenticatedPageRef>,
-    dependencies: &mut Dependencies,
-) -> io::Result<Tree> {
-    while let Some(reference) = tail {
-        validate_authentication_reference(reference, scope)?;
-        let object = objects.pin(reference.key)?;
-        tail = decode_authentication_page(&object.read()?, scope, reference)?.previous;
-        dependencies.authenticated.push((reference, object));
-    }
-    dependencies.authenticated.reverse();
-    // The walk above holds no leaves; this one appends a page at a time and
-    // lets each full one go once its root is in the tree.
-    let mut tree = Tree::default();
-    for (index, (reference, object)) in dependencies.authenticated.iter().enumerate() {
-        let page = decode_authentication_page(&object.read()?, scope, *reference)?;
-        tree.extend(page.leaves)
-            .map_err(|_| invalid("invalid authenticated snapshot tree"))?;
-        if let Some(root) = tree.page_root(index) {
-            tree.store(
-                index,
-                root,
-                Arc::new(SnapshotPage {
-                    scope,
-                    reference: *reference,
-                    object: object.clone(),
-                }),
-            );
-        }
-    }
-    Ok(tree)
+        .as_ref()
+        .map_or(0, super::authenticated::reservation)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -327,7 +133,7 @@ pub(super) fn build(
     objects: &Objects,
     genesis: &Genesis,
     meta: &SnapshotMeta,
-    image: &Image,
+    image: &mut Image,
     previous: &Dependencies,
     with_epochs: bool,
     with_recoveries: bool,
@@ -377,13 +183,14 @@ pub(super) fn build(
     if pages.len() > MAX_PAGES || dependencies.legacy.len() > 1 {
         return Err(invalid("snapshot dependency geometry exceeded"));
     }
-    let authenticated = image
-        .authenticated
-        .as_ref()
-        .map(|tree| {
-            write_authentication(objects, genesis.stream, tree, previous, &mut dependencies)
-        })
-        .transpose()?;
+    let authenticated = match &mut image.authenticated {
+        Some(tree) => {
+            let (key, stored) = super::authenticated::store(objects, genesis.stream, tree)?;
+            dependencies.authenticated = Some(Arc::new(stored));
+            Some(key)
+        }
+        None => None,
+    };
     objects.publish_files()?;
     let root = Root {
         genesis: genesis.clone(),
@@ -538,21 +345,18 @@ pub(super) fn open(
         root.image.state.restore_checkpoint_custody(custody)?;
     }
     root.image.state.restore_recoveries(recoveries)?;
-    if let Some(tail) = authenticated {
+    if let Some(key) = authenticated {
+        let (tree, stored) = super::authenticated::open(objects, genesis.stream, key)?;
         if root
             .image
             .state
             .head()
-            .is_ok_and(|head| tail.map_or(0, |tail| tail.through) != head.0)
+            .is_ok_and(|head| tree.size() != head.0)
         {
-            return Err(invalid("authenticated pages differ from the snapshot head"));
+            return Err(invalid("authenticated tree differs from the snapshot head"));
         }
-        root.image.authenticated = Some(read_authentication(
-            objects,
-            genesis.stream,
-            tail,
-            &mut dependencies,
-        )?);
+        root.image.authenticated = Some(tree);
+        dependencies.authenticated = Some(Arc::new(stored));
     }
     root.image.validate_authenticated(genesis)?;
     Ok((root.meta, root.image, dependencies))
@@ -565,7 +369,7 @@ type DecodedRoot = (
     Option<Recorded>,
     Option<journal_contract::CheckpointCustody>,
     Option<Recoveries>,
-    Option<Option<AuthenticatedPageRef>>,
+    Option<Key>,
 );
 
 fn decode_root(bytes: &[u8]) -> io::Result<DecodedRoot> {
@@ -621,7 +425,7 @@ fn decode_root(bytes: &[u8]) -> io::Result<DecodedRoot> {
     }
 }
 
-/// Walks the authenticated dependency list without opening a replica.
+/// Lists a selected root's dependencies without opening a replica.
 pub(in crate::stream::consensus::storage) fn scrub_root(
     bytes: &[u8],
     stream: StreamId,
@@ -629,7 +433,7 @@ pub(in crate::stream::consensus::storage) fn scrub_root(
 ) -> io::Result<(
     VecDeque<Key>,
     VecDeque<[u8; 32]>,
-    Option<AuthenticatedPageRef>,
+    Option<Key>,
 )> {
     let (root, _, _, _, _, _, authenticated) = decode_root(bytes)?;
     if root.genesis.stream != stream
@@ -650,7 +454,7 @@ pub(in crate::stream::consensus::storage) fn scrub_root(
     Ok((
         pages.collect::<io::Result<_>>()?,
         root.legacy.into_iter().collect(),
-        authenticated.flatten(),
+        authenticated,
     ))
 }
 
@@ -770,8 +574,20 @@ impl Span {
 mod tests {
     use super::*;
 
+    fn tree_objects(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join("objects"))
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                uuid::Uuid::parse_str(name.split_once('-')?.1).ok()
+            })
+            .filter(|id| id.get_version_num() == 8)
+            .count()
+    }
+
     #[test]
-    fn authenticated_snapshot_retains_leaf_pages_without_payloads() {
+    fn authenticated_snapshot_opens_from_its_frontier_and_reaches_its_subtrees() {
+        use crate::stream::consensus::authenticated::{FANOUT, Leaf, PAGE};
         use journal_contract::{Epoch, Lsn};
         use openraft::vote::leader_id_std::CommittedLeaderId;
         use uuid::Uuid;
@@ -791,7 +607,8 @@ mod tests {
             last_membership: Default::default(),
             snapshot_id: "authenticated".into(),
         };
-        let leaves = (1..=700).map(|position| Leaf {
+        let count = (PAGE * FANOUT + PAGE + 44) as u64;
+        let leaves = (1..=count).map(|position| Leaf {
             stream: genesis.stream,
             at: Lsn(position),
             writer_epoch: Epoch(1),
@@ -808,6 +625,7 @@ mod tests {
             .unwrap()
             .extend(leaves)
             .unwrap();
+        let resident = image.authenticated.clone().unwrap();
 
         let mut index = tempfile::tempfile().unwrap();
         let dependencies = build(
@@ -815,69 +633,84 @@ mod tests {
             &objects,
             &genesis,
             &meta,
-            &image,
+            &mut image,
             &Dependencies::default(),
             true,
             true,
         )
         .unwrap();
+        assert_eq!(image.authenticated.as_ref().unwrap().resident_leaves(), 44);
+        assert_eq!(tree_objects(dir.path()), 1 + FANOUT + 1);
         std::io::Seek::rewind(&mut index).unwrap();
         let selected = Selected {
             digest: [0; 32],
             log_id,
         };
-        let (_, recovered, retained) =
+        let (_, mut recovered, retained) =
             open(index, dir.path(), selected, &genesis, &objects).unwrap();
-        assert_eq!(recovered.authenticated, image.authenticated);
-        assert_eq!(
-            retained.authenticated.len(),
-            dependencies.authenticated.len()
-        );
-        let resident = image.authenticated.as_ref().unwrap();
         let reopened = recovered.authenticated.as_ref().unwrap();
-        assert_eq!(reopened.stored_pages(), 2);
-        assert_eq!(
-            reopened.inclusion(Lsn(300), 650).unwrap(),
-            resident.inclusion(Lsn(300), 650).unwrap()
-        );
-
-        let mut live = resident.clone();
-        let mut built = resident.clone();
-        store_authentication(&mut built, resident, genesis.stream, &dependencies);
-        assert_eq!(built.stored_pages(), 2);
-        let first = live.leaf(Lsn(1)).unwrap().unwrap();
-        live.extend((701..=800).map(|position| Leaf {
-            at: Lsn(position),
-            ..first
-        }))
-        .unwrap();
-        store_authentication(&mut live, &built, genesis.stream, &dependencies);
-        assert_eq!(live.stored_pages(), 2);
-        assert_eq!(live.leaf(Lsn(256)).unwrap(), resident.leaf(Lsn(256)).unwrap());
+        assert_eq!(reopened, &resident);
+        assert_eq!(reopened.resident_leaves(), 44);
+        for (at, size) in [(1, count), (300, 650), (count - 50, count), (PAGE as u64 * 7 + 3, count - 1)] {
+            assert_eq!(
+                reopened.inclusion(Lsn(at), size).unwrap(),
+                resident.inclusion(Lsn(at), size).unwrap()
+            );
+        }
 
         let mut index = tempfile::tempfile().unwrap();
-        build(
+        let rebuilt_dependencies = build(
             &mut index,
             &objects,
             &genesis,
             &meta,
-            &recovered,
+            &mut recovered,
             &retained,
             true,
             true,
         )
         .unwrap();
+        assert_eq!(tree_objects(dir.path()), 1 + FANOUT + 1, "a rebuild writes no stored subtree again");
+        std::io::Seek::rewind(&mut index).unwrap();
+        let mut root = Vec::new();
+        index.read_to_end(&mut root).unwrap();
+        let (_, _, frontier) = scrub_root(&root, genesis.stream, selected).unwrap();
+        let mut checks = vec![super::super::authenticated::Check::frontier(frontier.unwrap(), genesis.stream).unwrap()];
+        let mut visited = 0;
+        let mut corrupted = None;
+        while let Some(check) = checks.pop() {
+            let bytes = objects.pin(check.key()).unwrap().read().unwrap();
+            if visited == 5 {
+                let mut flipped = bytes.clone();
+                *flipped.last_mut().unwrap() ^= 1;
+                corrupted = Some(check.scrub(&flipped, genesis.stream).is_err());
+            }
+            checks.extend(check.scrub(&bytes, genesis.stream).unwrap());
+            visited += 1;
+        }
+        assert_eq!(visited, 1 + 1 + FANOUT + 1, "the scrubber walks the frontier and every subtree");
+        assert_eq!(corrupted, Some(true));
         std::io::Seek::rewind(&mut index).unwrap();
         let (_, rebuilt, _) = open(index, dir.path(), selected, &genesis, &objects).unwrap();
-        assert_eq!(rebuilt.authenticated, image.authenticated);
+        assert_eq!(rebuilt.authenticated.as_ref(), Some(&resident));
 
-        for source in [&image, &recovered] {
-            let mut wire = tempfile::tempfile().unwrap();
-            super::super::write_image(&mut wire, &genesis, &meta, source, true, true, |_| {})
-                .unwrap();
-            let (_, received) = super::super::read_image(wire, &genesis, [0; 32], 0).unwrap();
-            assert_eq!(received.authenticated, image.authenticated);
-        }
+        let mut wire = tempfile::tempfile().unwrap();
+        super::super::write_image(&mut wire, &genesis, &meta, &recovered, true, true, |_| {}).unwrap();
+        let (_, received) = super::super::read_image(wire, &genesis, [0; 32], 0).unwrap();
+        assert_eq!(received.authenticated.as_ref(), Some(&resident));
+
+        objects.enable_reaping();
+        let reap = || {
+            for _ in 0..64 {
+                objects.reap().unwrap();
+            }
+        };
+        drop((image, dependencies, retained, received));
+        reap();
+        assert_eq!(tree_objects(dir.path()), 1 + FANOUT + 1, "a selected snapshot's reach keeps its subtrees");
+        drop((recovered, rebuilt, rebuilt_dependencies));
+        reap();
+        assert_eq!(tree_objects(dir.path()), 0, "subtrees no snapshot reaches are reaped");
     }
 
     #[test]

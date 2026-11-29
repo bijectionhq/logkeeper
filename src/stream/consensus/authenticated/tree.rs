@@ -1,4 +1,4 @@
-use std::{fmt, io, sync::Arc};
+use std::{any::Any, fmt, io, sync::Arc};
 
 use journal_contract::{Lsn, StreamId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -6,75 +6,209 @@ use sha2::{Digest, Sha256};
 
 use super::{Hash, Leaf, ProofError};
 
-/// Leaves per page. A tree and its snapshot share pages of this size.
+/// Leaves per page, the height-zero subtree.
 pub const PAGE: usize = 256;
+/// Children of every inner subtree.
+pub const FANOUT: usize = 256;
+/// A height-6 subtree spans 2^56 leaves, more than any position reaches.
+const MAX_HEIGHT: usize = 7;
 
-/// A full page whose leaves live in storage rather than memory.
-pub trait StoredPage: fmt::Debug + Send + Sync {
-    fn load(&self) -> io::Result<Arc<[Leaf]>>;
+/// The leaves a complete subtree of `height` spans.
+pub fn span(height: usize) -> u64 {
+    1 << (8 * (height + 1))
 }
 
-/// A tree read that needed a stored page and could not load it, or asked for
-/// something the tree does not hold.
-#[derive(Debug, thiserror::Error)]
-pub enum ReadError {
-    #[error(transparent)]
-    Proof(#[from] ProofError),
-    #[error("authenticated page is unreadable: {0}")]
-    Page(#[from] io::Error),
+/// A complete subtree whose contents live in storage rather than memory.
+pub trait StoredNode: fmt::Debug + Send + Sync + Any {
+    fn load(&self) -> io::Result<Node>;
 }
 
-/// Append-only Merkle tree indexed by one-based journal positions.
-///
-/// Leaves live in immutable full pages, each with its subtree root, and a
-/// partial tail. A full page is held in memory until a snapshot stores it,
-/// then only its root stays and its leaves are read back on demand. A clone
-/// shares the page and level vectors until one side appends a page, and a
-/// proof reads at most two pages.
-#[derive(Clone, Debug, Default)]
-pub struct Tree {
-    stream: Option<StreamId>,
-    pages: Arc<Vec<Page>>,
-    // Level h holds the root of every complete, aligned run of 2^h pages.
-    levels: Arc<Vec<Vec<Hash>>>,
-    tail: Vec<Leaf>,
+/// The contents of a complete subtree: a page's leaves, or the roots and
+/// bodies of an inner subtree's children.
+#[derive(Clone, Debug)]
+pub enum Node {
+    Leaves(Arc<[Leaf]>),
+    Children(Arc<[Subtree]>),
+}
+
+/// A complete, aligned subtree and its Merkle root.
+#[derive(Clone, Debug)]
+pub struct Subtree {
+    root: Hash,
+    body: Body,
 }
 
 #[derive(Clone, Debug)]
-enum Page {
-    Resident(Arc<[Leaf]>),
-    Stored(Arc<dyn StoredPage>),
+enum Body {
+    Resident(Node),
+    Stored(Arc<dyn StoredNode>),
 }
 
-impl Page {
-    fn load(&self) -> io::Result<Arc<[Leaf]>> {
-        match self {
-            Self::Resident(leaves) => Ok(leaves.clone()),
-            Self::Stored(page) => {
-                let leaves = page.load()?;
-                if leaves.len() != PAGE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "stored authenticated page is not full",
-                    ));
-                }
-                Ok(leaves)
+impl Subtree {
+    pub fn stored(root: Hash, node: Arc<dyn StoredNode>) -> Self {
+        Self {
+            root,
+            body: Body::Stored(node),
+        }
+    }
+
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    pub fn stored_node(&self) -> Option<&Arc<dyn StoredNode>> {
+        match &self.body {
+            Body::Stored(node) => Some(node),
+            Body::Resident(_) => None,
+        }
+    }
+
+    fn load(&self, height: usize) -> io::Result<Node> {
+        let node = match &self.body {
+            Body::Resident(node) => return Ok(node.clone()),
+            Body::Stored(node) => node.load()?,
+        };
+        let complete = match (&node, height) {
+            (Node::Leaves(leaves), 0) => leaves.len() == PAGE,
+            (Node::Children(children), 1..) => children.len() == FANOUT,
+            _ => false,
+        };
+        if !complete {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stored authenticated subtree has the wrong shape",
+            ));
+        }
+        Ok(node)
+    }
+
+    fn resident_leaves(&self) -> u64 {
+        match &self.body {
+            Body::Stored(_) => 0,
+            Body::Resident(Node::Leaves(leaves)) => leaves.len() as u64,
+            Body::Resident(Node::Children(children)) => {
+                children.iter().map(Self::resident_leaves).sum()
+            }
+        }
+    }
+
+    fn unstored(&self) -> usize {
+        match &self.body {
+            Body::Stored(_) => 0,
+            Body::Resident(Node::Leaves(_)) => 1,
+            Body::Resident(Node::Children(children)) => {
+                1 + children.iter().map(Self::unstored).sum::<usize>()
             }
         }
     }
 }
 
-// Every page's root is in the first level, so equal levels and tails are
-// equal leaves, whichever pages are stored.
+/// The position of a complete subtree: its height, and its index among the
+/// subtrees of that height.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Position {
+    pub height: usize,
+    pub index: u64,
+}
+
+impl Position {
+    pub fn start(self) -> u64 {
+        self.index * span(self.height)
+    }
+
+    pub fn end(self) -> u64 {
+        (self.index + 1) * span(self.height)
+    }
+}
+
+/// A complete subtree being stored: its leaves, or its children, which are
+/// all stored already.
+pub enum Unstored<'a> {
+    Leaves(&'a [Leaf]),
+    Children(&'a [Subtree]),
+}
+
+/// A tree read that needed a stored subtree and could not load it, or asked
+/// for something the tree does not hold.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Proof(#[from] ProofError),
+    #[error("authenticated subtree is unreadable: {0}")]
+    Page(#[from] io::Error),
+}
+
+/// Append-only Merkle tree indexed by one-based journal positions.
+///
+/// The tree is a 256-ary tree of complete subtrees, whose Merkle roots are
+/// the roots of the binary tree over the same leaves. Memory holds the
+/// frontier: for each height, the complete subtrees after every higher one
+/// (fewer than 256), and the partial tail page. A subtree that a snapshot
+/// stored keeps only its root and a handle; one appended since stays
+/// resident. The current root reads only the frontier, and a proof loads
+/// the subtrees on the paths to its positions.
+#[derive(Clone, Debug, Default)]
+pub struct Tree {
+    stream: Option<StreamId>,
+    frontier: Arc<Vec<Vec<Subtree>>>,
+    tail: Vec<Leaf>,
+}
+
+// Equal frontier roots and tails are equal leaves, whichever subtrees are
+// stored.
 impl PartialEq for Tree {
     fn eq(&self, other: &Self) -> bool {
-        self.stream == other.stream && self.levels == other.levels && self.tail == other.tail
+        let height = self.frontier.len().max(other.frontier.len());
+        self.stream == other.stream
+            && self.tail == other.tail
+            && (0..height).all(|height| {
+                self.level(height)
+                    .iter()
+                    .map(Subtree::root)
+                    .eq(other.level(height).iter().map(Subtree::root))
+            })
     }
 }
 
 impl Eq for Tree {}
 
 impl Tree {
+    /// A tree from a stored frontier. Stored roots are trusted: the caller
+    /// read them from storage it verified.
+    pub fn from_frontier(
+        stream: StreamId,
+        frontier: Vec<Vec<Subtree>>,
+        tail: Vec<Leaf>,
+    ) -> Result<Self, ProofError> {
+        if frontier.len() > MAX_HEIGHT
+            || frontier.iter().any(|level| level.len() >= FANOUT)
+            || tail.len() >= PAGE
+        {
+            return Err(ProofError::Position);
+        }
+        let mut tree = Self {
+            stream: None,
+            frontier: Arc::new(frontier),
+            tail: Vec::new(),
+        };
+        if tree.size() > 0 {
+            tree.stream = Some(stream);
+        }
+        let start = tree.size();
+        for (offset, leaf) in tail.iter().enumerate() {
+            Self::check_append(leaf, start + offset as u64 + 1, Some(stream))?;
+        }
+        if !tail.is_empty() {
+            tree.stream = Some(stream);
+        }
+        tree.tail = tail;
+        Ok(tree)
+    }
+
+    fn level(&self, height: usize) -> &[Subtree] {
+        self.frontier.get(height).map_or(&[], Vec::as_slice)
+    }
+
     pub fn append(&mut self, leaf: Leaf) -> Result<(), ProofError> {
         Self::check_append(&leaf, self.size() + 1, self.stream)?;
         self.insert(leaf);
@@ -111,81 +245,121 @@ impl Tree {
             return;
         }
         let leaves: Arc<[Leaf]> = std::mem::take(&mut self.tail).into();
-        let mut hash = leaves_root(&leaves);
-        let pages = Arc::make_mut(&mut self.pages);
-        pages.push(Page::Resident(leaves));
-        let mut nodes = pages.len();
-        let levels = Arc::make_mut(&mut self.levels);
+        let mut subtree = Subtree {
+            root: leaves_root(&leaves),
+            body: Body::Resident(Node::Leaves(leaves)),
+        };
+        let frontier = Arc::make_mut(&mut self.frontier);
         let mut height = 0;
         loop {
-            if height == levels.len() {
-                levels.push(Vec::new());
+            if height == frontier.len() {
+                frontier.push(Vec::new());
             }
-            let level = &mut levels[height];
-            level.push(hash);
-            if nodes % 2 == 1 {
+            frontier[height].push(subtree);
+            if frontier[height].len() < FANOUT {
                 return;
             }
-            hash = parent(level[level.len() - 2], hash);
-            nodes /= 2;
+            let children: Arc<[Subtree]> = std::mem::take(&mut frontier[height]).into();
+            subtree = Subtree {
+                root: children_root(&children),
+                body: Body::Resident(Node::Children(children)),
+            };
             height += 1;
         }
     }
 
-    /// The number of full pages.
-    pub fn full_pages(&self) -> usize {
-        self.pages.len()
+    /// The frontier's subtrees with their positions, highest first.
+    pub fn frontier(&self) -> impl Iterator<Item = (Position, &Subtree)> + '_ {
+        let mut start = 0;
+        (0..self.frontier.len()).rev().flat_map(move |height| {
+            let first = start / span(height);
+            start += self.frontier[height].len() as u64 * span(height);
+            self.frontier[height]
+                .iter()
+                .enumerate()
+                .map(move |(offset, subtree)| {
+                    (
+                        Position {
+                            height,
+                            index: first + offset as u64,
+                        },
+                        subtree,
+                    )
+                })
+        })
     }
 
-    /// The number of full pages whose leaves are in storage, not memory.
-    pub fn stored_pages(&self) -> usize {
-        self.pages
+    /// The leaves after the last complete page.
+    pub fn tail(&self) -> &[Leaf] {
+        &self.tail
+    }
+
+    /// The leaves held in memory: the tail and every page no snapshot has
+    /// stored yet.
+    pub fn resident_leaves(&self) -> u64 {
+        self.frontier
             .iter()
-            .filter(|page| matches!(page, Page::Stored(_)))
-            .count()
+            .flatten()
+            .map(Subtree::resident_leaves)
+            .sum::<u64>()
+            + self.tail.len() as u64
     }
 
-    /// The root of full page `index`.
-    pub fn page_root(&self, index: usize) -> Option<Hash> {
-        self.levels.first()?.get(index).copied()
+    /// The complete subtrees no snapshot has stored yet.
+    pub fn unstored(&self) -> usize {
+        self.frontier.iter().flatten().map(Subtree::unstored).sum()
     }
 
-    /// The leaves of page `index`: a full page, or the partial tail after
-    /// the last one.
-    pub fn page(&self, index: usize) -> io::Result<Arc<[Leaf]>> {
-        match self.pages.get(index) {
-            Some(page) => page.load(),
-            None if index == self.pages.len() => Ok(self.tail.as_slice().into()),
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "authenticated page is beyond the tree",
-            )),
+    /// Stores every resident complete subtree, children before parents, so
+    /// that the frontier keeps only roots and stored handles.
+    pub fn store_with(
+        &mut self,
+        mut write: impl FnMut(Position, Hash, Unstored<'_>) -> io::Result<Arc<dyn StoredNode>>,
+    ) -> io::Result<()> {
+        let positions: Vec<_> = self.frontier().map(|(position, _)| position).collect();
+        let frontier = Arc::make_mut(&mut self.frontier);
+        let mut entries = frontier.iter_mut().rev().flatten();
+        for position in positions {
+            store_subtree(entries.next().unwrap(), position, &mut write)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the stored handles of `built`, a tree a snapshot stored, for
+    /// each subtree of this tree with the same position and root. A subtree
+    /// that differs stays as it is.
+    pub fn adopt(&mut self, built: &Tree) {
+        for (position, subtree) in built.frontier() {
+            if let Some(node) = subtree.stored_node() {
+                self.store_at(position, subtree.root, node.clone());
+            }
         }
     }
 
-    /// Lets full page `index` drop its leaves for `stored`, if its root is
-    /// `root`. Returns whether the page is now stored.
-    pub fn store(&mut self, index: usize, root: Hash, stored: Arc<dyn StoredPage>) -> bool {
-        if self.page_root(index) != Some(root) {
-            return false;
+    fn store_at(&mut self, position: Position, root: Hash, node: Arc<dyn StoredNode>) {
+        let offset = position.start();
+        let mut start = 0;
+        let frontier = Arc::make_mut(&mut self.frontier);
+        for height in (position.height..frontier.len()).rev() {
+            let len = frontier[height].len() as u64 * span(height);
+            if offset < start + len {
+                let entry = &mut frontier[height][((offset - start) / span(height)) as usize];
+                let entry_start = offset - (offset - start) % span(height);
+                store_in(entry, height, entry_start, position, root, node);
+                return;
+            }
+            start += len;
         }
-        Arc::make_mut(&mut self.pages)[index] = Page::Stored(stored);
-        true
     }
 
     /// Every leaf in position order.
-    pub fn leaves(&self) -> impl Iterator<Item = io::Result<Leaf>> + '_ {
-        let pages = self.pages.len() + usize::from(!self.tail.is_empty());
-        (0..pages).flat_map(move |index| {
-            let (leaves, error) = match self.page(index) {
-                Ok(leaves) => (Some(leaves), None),
-                Err(error) => (None, Some(error)),
-            };
-            leaves
-                .into_iter()
-                .flat_map(|leaves| (0..leaves.len()).map(move |offset| Ok(leaves[offset])))
-                .chain(error.map(Err))
-        })
+    pub fn leaves(&self) -> Leaves<'_> {
+        Leaves {
+            reader: Reader::new(self),
+            next: 0,
+            page: None,
+            failed: false,
+        }
     }
 
     /// The leaves at zero-based indexes `start..end`.
@@ -205,18 +379,26 @@ impl Tree {
     }
 
     pub fn size(&self) -> u64 {
-        (self.pages.len() * PAGE + self.tail.len()) as u64
+        self.complete() + self.tail.len() as u64
+    }
+
+    fn complete(&self) -> u64 {
+        self.frontier
+            .iter()
+            .enumerate()
+            .map(|(height, level)| level.len() as u64 * span(height))
+            .sum()
     }
 
     pub fn empty_root() -> Hash {
         Sha256::digest([]).into()
     }
 
-    /// The current root, from page roots and the tail alone.
+    /// The current root, from the frontier alone.
     pub fn root(&self) -> Hash {
         Reader::new(self)
             .root_range(0, self.size())
-            .expect("the current root reads no stored page")
+            .expect("the current root reads only the frontier")
     }
 
     pub fn root_at(&self, size: u64) -> Result<Hash, ReadError> {
@@ -247,11 +429,105 @@ impl Tree {
     }
 }
 
-/// One read of a tree, keeping the pages it loaded. The sub-page ranges of
-/// a proof lie in the pages holding its leaf, its earlier size and its size.
+fn store_subtree(
+    subtree: &mut Subtree,
+    position: Position,
+    write: &mut impl FnMut(Position, Hash, Unstored<'_>) -> io::Result<Arc<dyn StoredNode>>,
+) -> io::Result<()> {
+    let node = match &subtree.body {
+        Body::Stored(_) => return Ok(()),
+        Body::Resident(Node::Leaves(leaves)) => {
+            write(position, subtree.root, Unstored::Leaves(leaves))?
+        }
+        Body::Resident(Node::Children(children)) => {
+            let mut children = children.to_vec();
+            for (offset, child) in children.iter_mut().enumerate() {
+                let index = position.index * FANOUT as u64 + offset as u64;
+                store_subtree(
+                    child,
+                    Position {
+                        height: position.height - 1,
+                        index,
+                    },
+                    write,
+                )?;
+            }
+            write(position, subtree.root, Unstored::Children(&children))?
+        }
+    };
+    subtree.body = Body::Stored(node);
+    Ok(())
+}
+
+fn store_in(
+    subtree: &mut Subtree,
+    height: usize,
+    start: u64,
+    position: Position,
+    root: Hash,
+    node: Arc<dyn StoredNode>,
+) {
+    if height == position.height {
+        if subtree.root == root {
+            subtree.body = Body::Stored(node);
+        }
+        return;
+    }
+    let Body::Resident(Node::Children(children)) = &subtree.body else {
+        return;
+    };
+    let mut children = children.to_vec();
+    let child = ((position.start() - start) / span(height - 1)) as usize;
+    store_in(
+        &mut children[child],
+        height - 1,
+        start + child as u64 * span(height - 1),
+        position,
+        root,
+        node,
+    );
+    subtree.body = Body::Resident(Node::Children(children.into()));
+}
+
+/// Every leaf in position order, loading each stored page once.
+pub struct Leaves<'a> {
+    reader: Reader<'a>,
+    next: u64,
+    page: Option<(u64, Arc<[Leaf]>)>,
+    failed: bool,
+}
+
+impl Iterator for Leaves<'_> {
+    type Item = io::Result<Leaf>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.next >= self.reader.tree.size() {
+            return None;
+        }
+        let page = self.next / PAGE as u64;
+        if self.page.as_ref().is_none_or(|(loaded, _)| *loaded != page) {
+            match self.reader.page(page) {
+                Ok(leaves) => self.page = Some((page, leaves)),
+                Err(error) => {
+                    self.failed = true;
+                    return Some(Err(error));
+                }
+            }
+        }
+        let leaf = self.page.as_ref().unwrap().1[(self.next % PAGE as u64) as usize];
+        self.next += 1;
+        Some(Ok(leaf))
+    }
+}
+
+// Subtrees a reader keeps per height: a proof's paths to its positions
+// cross at most a few subtrees of each height.
+const LOADED_PER_HEIGHT: usize = 4;
+
+/// One read of a tree, keeping the subtrees it loaded most recently.
 struct Reader<'a> {
     tree: &'a Tree,
-    loaded: Vec<(usize, Arc<[Leaf]>)>,
+    loaded: Vec<Vec<(u64, Node)>>,
 }
 
 impl<'a> Reader<'a> {
@@ -262,12 +538,86 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn page(&mut self, index: usize) -> io::Result<Arc<[Leaf]>> {
-        if let Some((_, leaves)) = self.loaded.iter().find(|(loaded, _)| *loaded == index) {
-            return Ok(leaves.clone());
+    fn load(&mut self, position: Position, subtree: &Subtree) -> io::Result<Node> {
+        if self.loaded.len() <= position.height {
+            self.loaded.resize_with(position.height + 1, Vec::new);
         }
-        let leaves = self.tree.page(index)?;
-        self.loaded.push((index, leaves.clone()));
+        let loaded = &mut self.loaded[position.height];
+        if let Some((_, node)) = loaded.iter().find(|(index, _)| *index == position.index) {
+            return Ok(node.clone());
+        }
+        let node = subtree.load(position.height)?;
+        if loaded.len() == LOADED_PER_HEIGHT {
+            loaded.remove(0);
+        }
+        loaded.push((position.index, node.clone()));
+        Ok(node)
+    }
+
+    /// The complete subtree at `position`, if the tree holds one.
+    fn locate(&mut self, position: Position) -> io::Result<Option<Subtree>> {
+        let tree = self.tree;
+        let offset = position.start();
+        let mut start = 0;
+        for height in (position.height..tree.frontier.len()).rev() {
+            let len = tree.frontier[height].len() as u64 * span(height);
+            if offset >= start + len {
+                start += len;
+                continue;
+            }
+            let index = (offset - start) / span(height);
+            let mut subtree = tree.frontier[height][index as usize].clone();
+            let mut at = Position {
+                height,
+                index: start / span(height) + index,
+            };
+            while at.height > position.height {
+                let Node::Children(children) = self.load(at, &subtree)? else {
+                    unreachable!("an inner subtree loads its children");
+                };
+                let child = (offset - at.start()) / span(at.height - 1);
+                subtree = children[child as usize].clone();
+                at = Position {
+                    height: at.height - 1,
+                    index: at.index * FANOUT as u64 + child,
+                };
+            }
+            return Ok(Some(subtree));
+        }
+        Ok(None)
+    }
+
+    /// The roots of the children of the inner subtree at `position`: a
+    /// complete one, or the partial one whose children are a frontier level.
+    fn children_roots(&mut self, position: Position) -> io::Result<Vec<Hash>> {
+        if let Some(subtree) = self.locate(position)? {
+            let Node::Children(children) = self.load(position, &subtree)? else {
+                unreachable!("an inner subtree loads its children");
+            };
+            return Ok(children.iter().map(Subtree::root).collect());
+        }
+        Ok(self
+            .tree
+            .level(position.height - 1)
+            .iter()
+            .map(Subtree::root)
+            .collect())
+    }
+
+    fn page(&mut self, page: u64) -> io::Result<Arc<[Leaf]>> {
+        let position = Position {
+            height: 0,
+            index: page,
+        };
+        if position.end() > self.tree.complete() {
+            return Ok(self.tree.tail.as_slice().into());
+        }
+        let subtree = self
+            .locate(position)?
+            .expect("a complete page lies in the frontier");
+        let Node::Leaves(leaves) = self.load(position, &subtree)? else {
+            unreachable!("a page loads its leaves");
+        };
         Ok(leaves)
     }
 
@@ -276,13 +626,39 @@ impl<'a> Reader<'a> {
         let mut leaves = Vec::with_capacity(end.saturating_sub(start) as usize);
         let mut index = start;
         while index < end {
-            let loaded = self.page((index / page) as usize)?;
-            let from = (index % page) as usize;
-            let to = (end - index / page * page).min(page) as usize;
-            leaves.extend_from_slice(&loaded[from..to.min(loaded.len())]);
-            index = (index / page + 1) * page;
+            let loaded = self.page(index / page)?;
+            let base = index / page * page;
+            let from = (index - base) as usize;
+            let to = ((end - base).min(page) as usize).min(loaded.len());
+            leaves.extend_from_slice(&loaded[from..to]);
+            index = base + page;
         }
         Ok(leaves)
+    }
+
+    // An aligned power-of-two run of at least a page: a complete subtree,
+    // or a run of children of one inner subtree.
+    fn aligned_root(&mut self, start: u64, size: u64) -> io::Result<Hash> {
+        let bits = size.trailing_zeros() as usize;
+        if bits % 8 == 0 {
+            let position = Position {
+                height: bits / 8 - 1,
+                index: start / size,
+            };
+            return Ok(self
+                .locate(position)?
+                .expect("a run inside the tree is a complete subtree")
+                .root);
+        }
+        let height = bits / 8;
+        let position = Position {
+            height,
+            index: start / span(height),
+        };
+        let child = (start % span(height) / span(height - 1)) as usize;
+        let count = (size / span(height - 1)) as usize;
+        let roots = self.children_roots(position)?;
+        Ok(balanced(&roots[child..child + count]))
     }
 
     fn root_range(&mut self, start: u64, size: u64) -> io::Result<Hash> {
@@ -291,8 +667,7 @@ impl<'a> Reader<'a> {
         }
         let page = PAGE as u64;
         if size.is_power_of_two() && size >= page && start % size == 0 {
-            let height = (size / page).trailing_zeros() as usize;
-            return Ok(self.tree.levels[height][(start / size) as usize]);
+            return self.aligned_root(start, size);
         }
         if size <= page && start / page == (start + size - 1) / page {
             return Ok(leaves_root(&self.leaf_range(start, start + size)?));
@@ -365,8 +740,28 @@ impl<'de> Deserialize<'de> for Tree {
     }
 }
 
+/// The root of a complete inner subtree from its children's roots.
+pub fn inner_root(roots: &[Hash]) -> Hash {
+    balanced(roots)
+}
+
+fn children_root(children: &[Subtree]) -> Hash {
+    balanced(&children.iter().map(Subtree::root).collect::<Vec<_>>())
+}
+
+// The root over a power-of-two run of aligned subtree roots.
+fn balanced(roots: &[Hash]) -> Hash {
+    match roots {
+        [root] => *root,
+        _ => {
+            let (left, right) = roots.split_at(roots.len() / 2);
+            parent(balanced(left), balanced(right))
+        }
+    }
+}
+
 /// The Merkle root of a contiguous run of leaves.
-fn leaves_root(leaves: &[Leaf]) -> Hash {
+pub fn leaves_root(leaves: &[Leaf]) -> Hash {
     match leaves {
         [] => Tree::empty_root(),
         [leaf] => leaf.hash(),

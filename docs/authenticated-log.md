@@ -12,11 +12,17 @@ A timed leaf also binds its exclusive cutoff and receiver certificate digest.
 An exact retry leaves the original leaf and durability bound intact.
 Leaves are added on successful apply in position order, one leaf per position starting at one.
 The committed state preserves each leaf's metadata so replay and failover derive the same tree.
-Leaves are kept in pages of 256, each with its subtree root, and a snapshot persists the same pages.
-Once a snapshot holds a full page, the replica keeps only its root and the snapshot object, and reads the leaves back when a proof or archive needs them.
-A replica's leaves in memory are therefore the pages applied since its last snapshot.
-The current root needs no stored page, and a proof reads at most two.
-A stored page that cannot be read makes the read answer unavailable rather than not found, and one that fails its checksum quarantines the replica.
+The tree is stored as a 256-ary tree of complete subtrees: a page holds 256 leaves, and an inner subtree holds its 256 children's roots.
+A complete subtree's root is the root of the binary tree over the same leaves, so the 256-ary tree changes how the tree is stored, not what is proved.
+A replica holds the frontier in memory: for each height, the complete subtrees after every higher one, at most 255, and the partial tail page.
+A snapshot stores each complete subtree as an object named by its height, index and root, and names one frontier object holding the frontier's roots and references and the tail.
+Opening a snapshot reads the frontier object alone, and a stored subtree keeps only its root until a proof or archive reads it.
+A replica's leaves in memory are therefore the tail and the pages applied since its last snapshot.
+The current root reads only the frontier, and a proof loads the subtrees on the paths to its positions, a few per height.
+A selected snapshot keeps every subtree within its tree size from the reaper, so no subtree needs its own handle in memory.
+A subtree is named by its root as well as its position, so a recovery that changes history writes subtrees under new names rather than overwriting.
+A stored subtree that cannot be read makes the read answer unavailable rather than not found, and one that fails its checks quarantines the replica.
+A loaded subtree is checked against its root and its parent's reference, and the scrubber walks every subtree a selected snapshot names.
 
 Leaves use SHA-256 with distinct domains for leaf and inner node hashing.
 The head identifies the catalog, stream, leaf count, tree root, stream authority revision and head timestamp.

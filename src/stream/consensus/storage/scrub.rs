@@ -16,7 +16,7 @@ use super::{
     Disk,
     objects::{Key, Reference, Segment},
     segment,
-    snapshot::{Selected, index},
+    snapshot::{Selected, authenticated, index},
 };
 use crate::stream::consensus::{invalid, ownership};
 
@@ -35,7 +35,7 @@ struct Scan {
     selected: Option<Selected>,
     root_pending: bool,
     pages: VecDeque<Key>,
-    authenticated: Option<index::AuthenticatedPageRef>,
+    authenticated: Vec<authenticated::Check>,
     legacy: VecDeque<[u8; 32]>,
     references: VecDeque<Reference>,
     last_reference: Option<Reference>,
@@ -134,7 +134,7 @@ impl Scan {
                 selected,
                 root_pending: selected.is_some(),
                 pages: VecDeque::new(),
-                authenticated: None,
+                authenticated: Vec::new(),
                 legacy: VecDeque::new(),
                 references: VecDeque::new(),
                 last_reference: None,
@@ -160,13 +160,17 @@ impl Scan {
                 let check = self.check.take().unwrap();
                 match check.kind {
                     Kind::Root(Some(bytes)) => {
-                        (self.pages, self.legacy, self.authenticated) =
+                        let frontier;
+                        (self.pages, self.legacy, frontier) =
                             index::scrub_root(&bytes, self.scope, self.selected.unwrap())?;
+                        if let Some(key) = frontier {
+                            self.authenticated
+                                .push(authenticated::Check::frontier(key, self.scope)?);
+                        }
                     }
                     Kind::Page(bytes) => self.references = index::scrub_page(&bytes, self.scope)?,
-                    Kind::AuthenticatedPage(reference, bytes) => {
-                        self.authenticated =
-                            index::scrub_authenticated_page(&bytes, self.scope, reference)?;
+                    Kind::Authenticated(check, bytes) => {
+                        self.authenticated.extend(check.scrub(&bytes, self.scope)?);
                     }
                     _ => {}
                 }
@@ -207,12 +211,11 @@ impl Scan {
                 Reference::Object(key),
                 Kind::Page(Vec::new()),
             )?);
-        } else if let Some(reference) = self.authenticated.take() {
-            index::validate_authentication_reference(reference, self.scope)?;
+        } else if let Some(check) = self.authenticated.pop() {
             self.check = Some(Check::extent(
                 disk,
-                Reference::Object(reference.key),
-                Kind::AuthenticatedPage(reference, Vec::new()),
+                Reference::Object(check.key()),
+                Kind::Authenticated(check, Vec::new()),
             )?);
         } else if let Some(end) = self
             .wal_end
@@ -264,7 +267,7 @@ enum Kind {
     // Includes the root's bytes only for bounded indexed roots.
     Root(Option<Vec<u8>>),
     Page(Vec<u8>),
-    AuthenticatedPage(index::AuthenticatedPageRef, Vec<u8>),
+    Authenticated(authenticated::Check, Vec<u8>),
     Extent,
 }
 
@@ -344,7 +347,7 @@ impl Check {
                 }
                 *root = Some(bytes.to_vec());
             }
-            Kind::Root(Some(body)) | Kind::Page(body) | Kind::AuthenticatedPage(_, body) => {
+            Kind::Root(Some(body)) | Kind::Page(body) | Kind::Authenticated(_, body) => {
                 body.extend_from_slice(bytes)
             }
             _ => {}

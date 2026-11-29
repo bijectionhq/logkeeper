@@ -13,7 +13,7 @@ pub use authority::{
     CatalogAuthority, CatalogHistory, CatalogRoot, QuorumSignature, SignedAuthority,
     SignedStreamAuthority, StreamAuthority, VoterKeys,
 };
-pub use tree::{PAGE, ReadError, StoredPage, Tree};
+pub use tree::{FANOUT, Node, PAGE, Position, ReadError, StoredNode, Subtree, Tree, Unstored, inner_root, leaves_root, span};
 
 pub type Hash = [u8; 32];
 
