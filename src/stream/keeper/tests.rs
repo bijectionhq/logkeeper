@@ -987,7 +987,19 @@ fn delete_rotates_and_removes_only_its_payloads() {
     let before = fs::read(&pack).unwrap();
     assert!(before.windows(6).any(|bytes| bytes == b"remove"));
     assert!(matches!(test.send(delete_link(*B, 1)), Reply::Appended { .. }));
+    let list = Request::List {
+        cursor: StreamId(0),
+        member: MEMBERS[1],
+        max: 10,
+    };
+    let mut both = vec![(*A, MEMBERS), (*B, MEMBERS)];
+    both.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(test.send(list.clone()), Reply::Listed { streams: both });
     assert!(matches!(test.send(deletion(*B, 1)), Reply::Appended { .. }));
+    let kept = Reply::Listed {
+        streams: vec![(*A, MEMBERS)],
+    };
+    assert_eq!(test.send(list.clone()), kept);
     assert_ne!(test.segment(), segment, "delete must rotate");
     assert!(!segment.exists(), "old shared segment still exists");
     assert!(!pack.exists(), "deleted stream kept a shared pack");
@@ -1002,6 +1014,7 @@ fn delete_rotates_and_removes_only_its_payloads() {
         engine: Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap(),
         dir,
     };
+    assert_eq!(reopened.send(list), kept);
     assert_eq!(reopened.send(check(*B)), Reply::Refused(Refusal::Deleted));
     assert_eq!(reopened.send(read(*A, 1)), page(1, 1, &[(1, b"keep")]));
 }

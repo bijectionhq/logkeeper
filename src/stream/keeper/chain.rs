@@ -115,7 +115,7 @@ pub(super) use implementation::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod implementation {
-    use std::sync::Arc;
+    use std::{io, sync::Arc};
 
     use sha2::{Digest as _, Sha256};
 
@@ -123,7 +123,10 @@ mod implementation {
         Anchor, Ensemble, Epoch, Genesis, LinkKind, Lsn, Member, Statement, StreamGenesis,
     };
 
-    use crate::stream::wire::{CertifiedLink, Digest, KeeperId, Link, LinkIndex, StreamId};
+    use crate::stream::{
+        codec::invalid,
+        wire::{CertifiedLink, Digest, KeeperId, Link, LinkIndex, StreamId},
+    };
 
     /// A stream's genesis and the links its keeper accepted, with any shares
     /// writers piggybacked for them. `links[i]` is link `i + 1`.
@@ -136,6 +139,8 @@ mod implementation {
         roster: Arc<[CertifiedLink]>,
         links: Vec<CertifiedLink>,
         digests: Vec<Digest>,
+        // Only Reconfigure links change the placement.
+        placements: Vec<(LinkIndex, Ensemble)>,
     }
 
     impl Chain {
@@ -159,6 +164,7 @@ mod implementation {
                 roster: roster.into(),
                 links: Vec::new(),
                 digests: Vec::new(),
+                placements: Vec::new(),
             })
         }
 
@@ -171,7 +177,7 @@ mod implementation {
         ) -> Option<Self> {
             let mut chain = Self::new(genesis, roster)?;
             for link in links {
-                chain.push(link);
+                chain.push(link).ok()?;
             }
             Some(chain)
         }
@@ -224,13 +230,16 @@ mod implementation {
 
         /// The ensemble governing the entries after link `index`.
         pub(crate) fn ensemble(&self, index: LinkIndex) -> Ensemble {
-            let mut ensemble = self.first;
-            for link in self.links.iter().take(index.0 as usize) {
-                if let LinkKind::Reconfigure { slot, member, .. } = &link.link.kind {
-                    ensemble[usize::from(*slot)] = *member;
-                }
+            let Some(&(last, ensemble)) = self.placements.last() else {
+                return self.first;
+            };
+            if last <= index {
+                return ensemble;
             }
-            ensemble
+            let end = self.placements.partition_point(|(at, _)| *at <= index);
+            self.placements[..end]
+                .last()
+                .map_or(self.first, |&(_, ensemble)| ensemble)
         }
 
         /// The ensemble governing the record at `at`: the one after the last
@@ -277,15 +286,25 @@ mod implementation {
                 .filter(|_| index < self.tail())
         }
 
-        pub(crate) fn push(&mut self, link: CertifiedLink) {
+        pub(crate) fn push(&mut self, link: CertifiedLink) -> io::Result<()> {
+            if let LinkKind::Reconfigure { slot, member, .. } = &link.link.kind {
+                let mut ensemble = self.ensemble(self.tail());
+                *ensemble
+                    .get_mut(usize::from(*slot))
+                    .ok_or_else(|| invalid("invalid reconfiguration slot"))? = *member;
+                self.placements.push((LinkIndex(self.tail().0 + 1), ensemble));
+            }
             self.digests.push(link.link.digest());
             self.links.push(link);
+            Ok(())
         }
 
         /// Keep links `1..=index`.
         pub(crate) fn truncate(&mut self, index: LinkIndex) {
             self.links.truncate(index.0 as usize);
             self.digests.truncate(index.0 as usize);
+            self.placements
+                .truncate(self.placements.partition_point(|(at, _)| *at <= index));
         }
 
         /// Whether `link` carries a share of a held link from a keeper whose

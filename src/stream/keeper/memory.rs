@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use journal_history::merkle::Frontier;
 
 use super::{
-    History, Limits, ledger, round,
+    History, Limits, ledger, membership::Membership, round,
     rules::Decision,
     state::{self, ExtentReader, Stream},
     test_history,
@@ -17,6 +17,7 @@ use crate::stream::{codec, wire::*};
 #[derive(Default)]
 pub(crate) struct Memory {
     streams: HashMap<StreamId, Stream>,
+    membership: Membership,
     /// The leaves through each stream's head, while no gap interrupts them.
     frontiers: HashMap<StreamId, Frontier>,
     history: Option<History>,
@@ -51,7 +52,7 @@ impl Memory {
             max,
         } = request
         {
-            return state::list(&self.streams, cursor, member, max);
+            return self.membership.list(&self.streams, cursor, member, max);
         }
         if matches!(
             request,
@@ -92,10 +93,14 @@ impl Memory {
         {
             Decision::Reply(reply) => (reply, false),
             Decision::Persist => (
-                self.streams
-                    .entry(id)
-                    .or_default()
-                    .apply(keeper, request, Some(identity.clone()))
+                self.membership
+                    .apply(
+                        id,
+                        self.streams.entry(id).or_default(),
+                        keeper,
+                        request,
+                        Some(identity.clone()),
+                    )
                     .unwrap(),
                 true,
             ),

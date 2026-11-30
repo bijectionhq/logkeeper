@@ -328,35 +328,6 @@ fn timed_entry_valid(
         && evidence.verify(ensemble)
 }
 
-/// Answer `Request::List`: copies whose current ensemble contains `member`, in
-/// ascending order after the exclusive cursor. A learner or departed copy lists
-/// an ensemble without this keeper. Tombstones are omitted.
-pub(super) fn list<'a>(
-    streams: impl IntoIterator<Item = (&'a StreamId, &'a Stream)>,
-    after: StreamId,
-    member: KeeperId,
-    max: u32,
-) -> Reply {
-    let max = max.min(wire::LIST_MAX) as usize;
-    let mut found: Vec<_> = streams
-        .into_iter()
-        .filter(|(id, stream)| {
-            **id > after
-                && !stream.deleted
-                && stream.ensemble().is_some_and(|ensemble| ensemble.contains(&member))
-        })
-        .filter_map(|(id, stream)| Some((*id, stream.ensemble()?)))
-        .collect();
-    if found.len() > max {
-        if max > 0 {
-            found.select_nth_unstable_by_key(max - 1, |(id, _)| *id);
-        }
-        found.truncate(max);
-    }
-    found.sort_unstable_by_key(|(id, _)| *id);
-    Reply::Listed { streams: found }
-}
-
 pub(super) struct Stream {
     pub view: wire::StreamView,
     /// `None` only before the `Create` or `Join` that makes the copy applies.
@@ -516,7 +487,7 @@ fn decide_chain(
                 let mut tip = chain.clone();
                 tip.truncate(committed);
                 for link in &links[committed.0 as usize..] {
-                    tip.push(link.clone());
+                    tip.push(link.clone()).expect("verified authority");
                 }
                 if !rules::may_discard(
                     tip.member(tip.tail(), keeper).is_some(),
@@ -1000,7 +971,8 @@ impl Stream {
                         .push(CertifiedLink {
                             link: link.clone(),
                             shares: Vec::new(),
-                        });
+                        })
+                        .expect("validated reconfiguration");
                 }
             }
         }
@@ -1172,19 +1144,20 @@ impl Stream {
         self.view.tail = lsn;
     }
 
-    fn push_link(&mut self, link: Link) {
+    fn push_link(&mut self, link: Link) -> io::Result<()> {
         let chain = self.chain.as_mut().expect("a chained copy");
         chain.push(CertifiedLink {
             link,
             shares: Vec::new(),
-        });
+        })?;
         self.view.chain_tail = chain.tail();
+        Ok(())
     }
 
     /// Replace the history from the staged position. A staged floor can skip the
     /// whole history. The keeper keeps its committed links and takes the chosen
     /// history's links after them.
-    fn install(&mut self, staging: Staging, head: Lsn) {
+    fn install(&mut self, staging: Staging, head: Lsn) -> io::Result<()> {
         if staging.from.0 > self.view.tail.0 + 1 {
             self.discard_before(Lsn(self.view.tail.0 + 1));
             self.view.floor = staging.from;
@@ -1201,11 +1174,12 @@ impl Stream {
             chain.truncate(self.view.chain_head);
             for link in staging.links {
                 if link.link.index > chain.tail() {
-                    chain.push(link);
+                    chain.push(link)?;
                 }
             }
             self.view.chain_tail = chain.tail();
         }
+        Ok(())
     }
 
     /// Commit through `(head, chain_head)` and keep newer certificates. A
@@ -1294,7 +1268,7 @@ impl Stream {
                         )
                     }
                 };
-                adopt(chain, self.view.chain_head, stream_links(authority));
+                adopt(chain, self.view.chain_head, stream_links(authority))?;
                 self.view.chain_tail = chain.tail();
                 self.view.chain_head = chain.tail();
                 if joined {
@@ -1304,7 +1278,7 @@ impl Stream {
             }
             Request::Discard { authority, .. } => {
                 let chain = self.chain.as_mut().ok_or_else(|| invalid("discard without a chain"))?;
-                adopt(chain, self.view.chain_head, stream_links(authority));
+                adopt(chain, self.view.chain_head, stream_links(authority))?;
                 self.view.chain_tail = chain.tail();
                 self.view.chain_head = chain.tail();
                 self.departed = true;
@@ -1402,7 +1376,7 @@ impl Stream {
                     );
                 }
                 if complete {
-                    self.install(staging, head);
+                    self.install(staging, head)?;
                     self.view.synced = Some(epoch);
                     self.publish(head, chain_head, certified);
                 } else {
@@ -1435,7 +1409,7 @@ impl Stream {
                                 .as_ref()
                                 .is_some_and(|chain| link.index > chain.tail()) =>
                         {
-                            self.push_link(link);
+                            self.push_link(link)?;
                         }
                         _ => {}
                     }
@@ -1509,7 +1483,7 @@ fn stream_links(authority: Authority) -> Vec<CertifiedLink> {
 /// Adopt an authority's committed links: shares for the links this keeper
 /// committed, and the links after its committed chain head, replacing
 /// uncommitted ones that differ.
-fn adopt(chain: &mut Chain, committed: LinkIndex, links: Vec<CertifiedLink>) {
+fn adopt(chain: &mut Chain, committed: LinkIndex, links: Vec<CertifiedLink>) -> io::Result<()> {
     for link in links {
         let index = link.link.index;
         match chain.link(index) {
@@ -1520,10 +1494,11 @@ fn adopt(chain: &mut Chain, committed: LinkIndex, links: Vec<CertifiedLink>) {
             _ if index <= committed => {}
             _ => {
                 chain.truncate(LinkIndex(index.0 - 1));
-                chain.push(link);
+                chain.push(link)?;
             }
         }
     }
+    Ok(())
 }
 
 /// The chain a Sync builds: this keeper's committed links, then the chosen
@@ -1542,7 +1517,7 @@ fn merge(
     let mut image = chain.clone();
     image.truncate(committed);
     for link in staged {
-        image.push(link.clone());
+        image.push(link.clone()).ok()?;
     }
     for link in links {
         if link.index <= image.tail() {
@@ -1567,10 +1542,12 @@ fn merge(
         {
             return None;
         }
-        image.push(CertifiedLink {
-            link: (*link).clone(),
-            shares: Vec::new(),
-        });
+        image
+            .push(CertifiedLink {
+                link: (*link).clone(),
+                shares: Vec::new(),
+            })
+            .ok()?;
     }
     Some(image)
 }
