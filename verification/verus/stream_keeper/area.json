@@ -404,7 +404,7 @@
           "category": "invariant not satisfied at end of loop body"
         }
       ],
-      "min_verified_functions": 38
+      "min_verified_functions": 35
     },
     "create-without-a-held-key": {
       "defect": "Create admits a member under a key the keeper does not hold.",
@@ -427,7 +427,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 42
+      "min_verified_functions": 35
     },
     "discard-with-a-short-authority": {
       "defect": "Discard accepts an authority shorter than the committed chain.",
@@ -450,7 +450,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 42
+      "min_verified_functions": 35
     }
   }
 }

@@ -36,19 +36,35 @@ pub fn either_pair_of_survivors_can_head(epoch: u64, at: u64, missing: u8)
 pub fn latest_synced_wins_even_if_shorter(older: u64, newer: u64, short: u64, long: u64)
     requires older < newer, short < long,
 {
-    let prefer_newer = outranks(Some(older), long, Some(newer), short);
+    let prefer_newer = outranks(Some(older), long, 0, Some(newer), short, 0);
     assert(prefer_newer);
 }
 
 pub fn longer_history_wins_at_equal_synced(epoch: u64, short: u64, long: u64)
     requires short < long,
 {
-    let prefer_longer = outranks(Some(epoch), short, Some(epoch), long);
+    let prefer_longer = outranks(Some(epoch), short, 0, Some(epoch), long, 0);
+    assert(prefer_longer);
+}
+
+pub fn longer_chain_wins_at_equal_tail(epoch: u64, tail: u64, short: u64, long: u64)
+    requires short < long,
+{
+    let prefer_longer = outranks(Some(epoch), tail, short, Some(epoch), tail, long);
+    assert(prefer_longer);
+    let keep_longer = outranks(Some(epoch), tail, long, Some(epoch), tail, short);
+    assert(!keep_longer);
+}
+
+pub fn chain_never_outweighs_tail(epoch: u64, short: u64, long: u64, chain: u64)
+    requires short < long,
+{
+    let prefer_longer = outranks(Some(epoch), short, chain, Some(epoch), long, 0);
     assert(prefer_longer);
 }
 
 pub fn synced_zero_outranks_no_synced_epoch(tail: u64) {
-    let prefer_synced = outranks(None, tail, Some(0), 0);
+    let prefer_synced = outranks(None, tail, 0, Some(0), 0, 0);
     assert(prefer_synced);
 }
 

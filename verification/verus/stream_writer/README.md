@@ -11,8 +11,10 @@ keeper by the writer. A slot covers a requested LSN only when the request's epoc
 matches and the keeper has acknowledged at least that LSN. The harness checks
 that a single keeper, an acknowledgement at another epoch, and an
 acknowledgement for a shorter prefix each fail to commit. Every pair of survivors
-can commit. Recovery compares synced epoch first and tail second, with a synced
-epoch of zero ordered above an absent synced epoch.
+can commit. Recovery compares the synced epoch first, the tail second and the chain tail
+third (a keeper's last accepted link, so a sealed `Reconfigure` link outranks
+the same records without it), with a synced epoch of zero ordered above an
+absent synced epoch.
 
 The seventeen controls mutate the production functions and must fail the named
 postconditions. The proof boundary leaves keeper durability, request binding,
