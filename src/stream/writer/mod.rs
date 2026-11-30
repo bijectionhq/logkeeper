@@ -59,6 +59,8 @@ pub struct Writer {
     streams: Arc<Mutex<HashMap<StreamId, Arc<Stream>>>>,
     seal_policy: Option<Arc<dyn SealPolicy>>,
     timed_authority: Option<Arc<timed::Authority>>,
+    /// A shared gate for optional copies across this writer's streams.
+    rebalancing: Arc<AsyncMutex<()>>,
     /// Reconfiguration counters and the outcome of each stream's last one.
     stats: Arc<reconfigure::Stats>,
 }
@@ -133,6 +135,7 @@ impl Writer {
             streams: Arc::default(),
             seal_policy: None,
             timed_authority: None,
+            rebalancing: Arc::default(),
             stats: Arc::default(),
         })
     }

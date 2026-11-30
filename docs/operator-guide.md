@@ -94,6 +94,22 @@ run `journal enroll` for it. Writers move each stream onto the new key. When the
 `logkeeper_history_keys{state="unreferenced"}` is nonzero for the old key, remove it from the
 configuration.
 
+### Redistributing healthy streams
+
+After enrolling capacity, make its endpoint available to the stream writers.
+An application can call `Writer::rebalance(stream, epoch, loads, max_copy_records)` from the writer that owns the open epoch.
+Supply fresh counts of current ensemble assignments by keeper, including zero for each empty keeper.
+The writer picks a single move with the largest qualifying load gap of at least two replicas, preserving three distinct zones and any staging slot's installed attestation capability.
+All three current members must confirm the writer's promise before it starts a copy.
+The journal stream and voters already removed in this epoch are ineligible.
+
+The call uses certified learner catch-up and returns whether it moved a replica.
+The copy limit counts positions from the start of the stream, including trimmed positions whose proof leaves travel with the copy.
+The writer drops the learner lane if appends push the assigned tail past the limit or catch-up takes more than five seconds.
+Each writer and its clones run at most one healthy move at a time.
+Refresh counts between calls so subsequent moves reflect the new placement.
+Departed copies can remain on disk after the move.
+
 ## Repair
 
 A live writer replaces a lost keeper in its own streams, after 5 s without an answer. The

@@ -1,8 +1,8 @@
-//! Where a stream's members live: the first ensemble of a new stream and the
-//! spare that replaces a lost member (`writer-driven-endgame.md`, sections 4.2
-//! and 5.3). Both read the verified roster. Placement has no role in safety.
+//! Placement from the verified roster for new streams, repair and healthy moves.
 
-use journal_history::{Enrolled, Ensemble, KeeperId, StreamId};
+use std::collections::BTreeMap;
+
+use journal_history::{Enrolled, Ensemble, KeeperId, Roster, StreamId};
 use sha2::{Digest as _, Sha256};
 
 /// One roster keeper per zone, by a rendezvous hash of the nonce: each zone
@@ -101,6 +101,58 @@ pub(crate) fn spare<'a>(
     };
     let pick = usize::try_from(stream.0 % candidates.len().max(1) as u128).ok()?;
     candidates.get(pick).copied()
+}
+
+/// Move one replica from a more loaded keeper. A gap of two is the smallest
+/// improvement: moving across a gap of one would only swap the two loads.
+pub(crate) fn rebalance(
+    roster: &Roster,
+    ensemble: Ensemble,
+    loads: &BTreeMap<KeeperId, u64>,
+    lanes: &[KeeperId],
+) -> Option<(usize, KeeperId)> {
+    let [Some(a), Some(b), Some(c)] = ensemble.map(|member| {
+        roster
+            .get(member.keeper)
+            .filter(|enrolled| enrolled.member == member)
+    }) else {
+        return None;
+    };
+    let current = [a, b, c];
+    let mut best = None;
+    for (slot, source) in current.iter().enumerate() {
+        let Some(&load) = loads.get(&source.member.keeper) else {
+            continue;
+        };
+        for target in roster.iter() {
+            let keeper = target.member.keeper;
+            let Some(&target_load) = loads.get(&keeper) else {
+                continue;
+            };
+            let gap = load.saturating_sub(target_load);
+            if gap < 2 || lanes.contains(&keeper) {
+                continue;
+            }
+            // The first two slots stage timed originals.
+            if slot < 2
+                && source.member.attestation.is_some()
+                && target.member.attestation.is_none()
+            {
+                continue;
+            }
+            let mut zones = current.map(|enrolled| enrolled.zone.as_str());
+            zones[slot] = &target.zone;
+            let [a, b, c] = zones;
+            if a == b || a == c || b == c {
+                continue;
+            }
+            let score = (gap, source.zone == target.zone);
+            if best.is_none_or(|(previous, _, _)| score > previous) {
+                best = Some((score, slot, keeper));
+            }
+        }
+    }
+    best.map(|(_, slot, keeper)| (slot, keeper))
 }
 
 #[cfg(test)]

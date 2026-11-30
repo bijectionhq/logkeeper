@@ -10,6 +10,7 @@ use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use parking_lot::Mutex;
 use tokio::{
     sync::{oneshot, watch},
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -101,25 +102,30 @@ impl Active {
     }
 
     /// Start the replication task of `keeper`'s lane.
-    pub(super) fn spawn_lane(self: &Arc<Self>, keeper: KeeperId) {
+    pub(super) fn spawn_lane(self: &Arc<Self>, keeper: KeeperId) -> JoinHandle<()> {
         tokio::spawn(replicate(
             Arc::downgrade(self),
             keeper,
             self.change.subscribe(),
-        ));
+        ))
     }
 
     /// Open a learner lane for `keeper`: it syncs from the floor, then
     /// receives every new entry.
-    pub(super) fn add_learner(self: &Arc<Self>, keeper: KeeperId) {
+    pub(super) fn add_learner(
+        self: &Arc<Self>,
+        keeper: KeeperId,
+        copy_through: Option<Lsn>,
+    ) -> JoinHandle<()> {
         {
             let mut state = self.state.lock();
-            state.proposer.add_learner(keeper);
+            state.proposer.add_learner(keeper, copy_through);
             state.progress.insert(keeper, Instant::now());
             state.admissions.remove(&keeper);
         }
-        self.spawn_lane(keeper);
+        let lane = self.spawn_lane(keeper);
         self.wake();
+        lane
     }
 
     /// Every link of this epoch's chain from link 1: the chosen history's,
