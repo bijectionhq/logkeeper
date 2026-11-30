@@ -261,10 +261,10 @@
     "edits": [
       {
         "find": "        pack.sync(root)?;",
-        "replace": "        self.retire_packs(root)?;\n        pack.sync(root)?;"
+        "replace": "        self.retire_files(root, log, unused)?;\n        pack.sync(root)?;"
       },
       {
-        "find": "        self.retire_packs(root)\n",
+        "find": "        self.retire_files(root, log, unused)\n",
         "replace": "        Ok(())\n"
       }
     ]
