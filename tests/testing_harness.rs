@@ -12,7 +12,7 @@ use logkeeper::stream::{
     testing::{Call, Cluster, Fault, FaultJournal, Options, tamper},
     timed::TimedOriginal,
     wire::{Reply, Request},
-    writer::{ObservedHead, Writer},
+    writer::Writer,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -231,14 +231,10 @@ async fn a_restarted_replica_keeps_the_retained_bookmark_it_learned_over_tls() {
         .await
         .unwrap();
 
-    let expected = ObservedHead {
-        through: Lsn(3),
-        first_retained: Lsn(2),
-        bookmark: Some(Lsn(3)),
-    };
+    let observed = cluster.journal(APP).unwrap().observed_head(stream).await.unwrap();
     assert_eq!(
-        cluster.journal(APP).unwrap().observed_head(stream).await,
-        Ok(expected)
+        (observed.through, observed.first_retained, observed.bookmark, observed.replay),
+        (Lsn(3), Lsn(2), Some(Lsn(3)), None)
     );
     assert_eq!(within(cluster.move_stream(stream)).await.unwrap(), Epoch(2));
 
@@ -260,9 +256,10 @@ async fn a_restarted_replica_keeps_the_retained_bookmark_it_learned_over_tls() {
     assert!(matches!(reply,
         Reply::Checked(view) if (view.head, view.floor, view.bookmark) == (Lsn(3), Lsn(2), Some(Lsn(3)))
     ));
+    let restarted = cluster.journal(APP).unwrap().observed_head(stream).await.unwrap();
     assert_eq!(
-        cluster.journal(APP).unwrap().observed_head(stream).await,
-        Ok(expected)
+        (restarted.through, restarted.first_retained, restarted.bookmark, restarted.replay),
+        (Lsn(3), Lsn(2), Some(Lsn(3)), None)
     );
 }
 

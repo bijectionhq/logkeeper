@@ -649,6 +649,7 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
                         epoch: CURRENT,
                         floor: Lsn(1),
                         bookmark: None,
+                        replay: None,
                         from: Lsn(1),
                         // The record takes the epoch of the `Seal` link before it.
                         entries: [Entry::Link(seal_link(id, CURRENT))]
