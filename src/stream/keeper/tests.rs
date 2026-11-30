@@ -1315,6 +1315,118 @@ fn checkpoint_boundary_controls_wal_replay() {
 }
 
 #[test]
+fn checkpoint_rotation_appends_only_changed_rows() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    for reply in test.batch((100..356).map(|nonce| create(stream(nonce)))) {
+        assert_eq!(reply, Reply::Created);
+    }
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let root = test.dir.path();
+    let log_path = root.join("INDEX.rows.0");
+    let base = fs::read(&log_path).unwrap();
+
+    assert_eq!(test.send(append(*A, 1, 1, &[b"new"], 1)), appended(Lsn(1)));
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let log = fs::read(&log_path).unwrap();
+    let delta = log
+        .strip_prefix(base.as_slice())
+        .expect("the original rows were changed");
+    let (body, rest) = wal_bytes::decode_frame(delta, u32::MAX as usize).unwrap();
+    assert!(rest.is_empty(), "rotation wrote more than one row");
+    let row = checkpoint_bytes::decode_stream_index(body).unwrap();
+    assert_eq!(row.stream, A.0);
+    assert!(!test.dir.path().join("INDEX.rows.1").exists());
+    let manifest_bytes = fs::metadata(test.dir.path().join("INDEX")).unwrap().len();
+    eprintln!(
+        "{} changed-row bytes + {manifest_bytes} manifest bytes, {} prior row bytes",
+        delta.len(),
+        base.len()
+    );
+}
+
+#[test]
+fn checkpoint_delta_recovers_latest_rows_and_wal_suffix() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.writer(*B);
+    assert_eq!(
+        test.send(append(*A, 1, 1, &[b"trimmed"], 1)),
+        appended(Lsn(1))
+    );
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let trimmed_pack = pack_files(test.dir.path()).pop().unwrap();
+    test.batch([trim(*A, 1, 1), append(*B, 1, 1, &[b"unchanged"], 1)]);
+    let covered = test.segment();
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    assert!(!trimmed_pack.exists(), "a superseded row pinned its pack");
+    assert_eq!(test.engine.wal.uncheckpointed, 0);
+
+    fs::write(&covered, b"damaged redundant WAL").unwrap();
+    assert_eq!(
+        test.send(append(*A, 1, 2, &[b"suffix"], 2)),
+        appended(Lsn(2))
+    );
+    let suffix_bytes = fs::metadata(test.segment()).unwrap().len();
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let engine =
+        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
+    assert_eq!(engine.wal.uncheckpointed, suffix_bytes);
+    let mut test = Harness { engine, dir };
+    assert_eq!(test.send(read(*A, 2)), page(2, 2, &[(2, b"suffix")]));
+    assert_eq!(test.send(read(*B, 1)), page(1, 1, &[(1, b"unchanged")]));
+    test.engine.drain_checkpoints().unwrap();
+    assert!(!covered.exists());
+}
+
+#[test]
+fn checkpoint_delta_failure_keeps_the_prior_boundary() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"first"], 1));
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let root = test.dir.path();
+    let log = root.join("INDEX.rows.0");
+    let manifest = root.join("INDEX");
+    let previous = fs::read(&manifest).unwrap();
+    let previous_len = fs::metadata(&log).unwrap().len();
+    assert_eq!(
+        test.send(append(*A, 1, 2, &[b"acknowledged"], 2)),
+        appended(Lsn(2))
+    );
+    let covered = test.segment();
+    let blocker = test.dir.path().join("INDEX.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(test.engine.wal.rotate(&test.engine.streams).is_err());
+    assert_eq!(fs::read(&manifest).unwrap(), previous);
+    assert!(covered.exists());
+    let appended_len = fs::metadata(&log).unwrap().len();
+    assert!(appended_len > previous_len);
+    OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"torn tail")
+        .unwrap();
+    let (_, _, indexed) = checkpoint::Checkpoint::load(test.dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(indexed[&*A].view.tail, Lsn(1));
+
+    fs::remove_dir(blocker).unwrap();
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let engine =
+        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
+    let mut test = Harness { engine, dir };
+    assert_eq!(test.send(read(*A, 2)), page(1, 2, &[(2, b"acknowledged")]));
+    test.engine.drain_checkpoints().unwrap();
+    assert_eq!(fs::metadata(log).unwrap().len(), appended_len);
+    assert!(!covered.exists());
+}
+
+#[test]
 fn wal_and_checkpoint_headers_match_the_existing_format() {
     let mut encoded = Vec::new();
     let stream = u128::from_be_bytes(core::array::from_fn(|index| index as u8));
@@ -1389,10 +1501,49 @@ fn checkpoint_index_requires_every_byte() {
         assert!(!opens(), "index opened after truncation at byte {cut}");
     }
 
-    let mut trailing = bytes;
+    let mut trailing = bytes.clone();
     trailing.push(0);
     fs::write(&path, trailing).unwrap();
     assert!(!opens(), "index opened with trailing bytes");
+    fs::write(&path, bytes).unwrap();
+    let rows = test.dir.path().join("INDEX.rows.0");
+    let mut body = fs::read(&rows).unwrap();
+    fs::write(&rows, &body[..body.len() - 1]).unwrap();
+    assert!(!opens(), "index opened with a truncated committed row log");
+    body[wal_bytes::FRAME_HEADER_BYTES] ^= 1;
+    fs::write(&rows, body).unwrap();
+    assert!(!opens(), "index opened with a corrupt committed row");
+}
+
+#[test]
+fn checkpoint_migrates_the_flat_index_on_rotation() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.writer(*B);
+    test.send(append(*A, 1, 1, &[b"legacy"], 1));
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let root = test.dir.path();
+    let (boundary, _, _) = checkpoint::Checkpoint::load(root).unwrap().unwrap();
+    let rows = root.join("INDEX.rows.0");
+    let mut flat = checkpoint_bytes::encode_index_header(boundary, 2).to_vec();
+    flat.extend(fs::read(&rows).unwrap());
+    fs::remove_file(&rows).unwrap();
+    fs::write(root.join("INDEX"), flat).unwrap();
+    let Harness { engine, dir } = test;
+    drop(engine);
+
+    let engine =
+        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
+    let mut test = Harness { engine, dir };
+    assert_eq!(test.send(append(*B, 1, 1, &[b"new"], 1)), appended(Lsn(1)));
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let (_, _, indexed) = checkpoint::Checkpoint::load(test.dir.path())
+        .unwrap()
+        .unwrap();
+    assert!(rows.exists());
+    assert_eq!(indexed[&*A].view.tail, Lsn(1));
+    assert_eq!(indexed[&*B].view.tail, Lsn(1));
+    assert_eq!(test.send(read(*A, 1)), page(1, 1, &[(1, b"legacy")]));
 }
 
 #[test]
@@ -1622,10 +1773,19 @@ fn pack_files(dir: &Path) -> Vec<PathBuf> {
 fn rotation_sync_count_is_independent_of_dirty_streams() {
     let rotate = |count| {
         let mut test = Harness::new(Limits::default());
-        for id in 1..=count {
-            let id = stream(id);
-            test.writer(id);
-            test.send(append(id, 1, 1, &[b"record"], 1));
+        test.writer(*A);
+        assert_eq!(
+            test.send(append(*A, 1, 1, &[b"record"], 1)),
+            appended(Lsn(1))
+        );
+        for nonce in 1..count {
+            let id = stream(1_000 + nonce);
+            let state = test.engine.streams.entry(id).or_default();
+            assert_eq!(
+                state.apply(MEMBERS[0], create(id), None).unwrap(),
+                Reply::Created
+            );
+            test.engine.wal.dirty.insert(id);
         }
         let before = durability::syncs();
         test.engine.wal.rotate(&test.engine.streams).unwrap();
@@ -1638,7 +1798,7 @@ fn rotation_sync_count_is_independent_of_dirty_streams() {
         one, many,
         "rotation sync count depends on dirty stream count"
     );
-    assert_eq!(many, 7);
+    assert_eq!(many, 9);
 }
 
 #[test]
@@ -1812,9 +1972,16 @@ fn recovered_delete_retry_waits_for_obsolete_pack_cleanup() {
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     let orphan = pack_files(test.dir.path()).pop().unwrap();
     let data = fs::read(&orphan).unwrap();
-    assert!(matches!(test.send(delete_link(*A, 1)), Reply::Appended { .. }));
+    let retired_log = test.dir.path().join("INDEX.rows.0");
+    let old_rows = fs::read(&retired_log).unwrap();
+    assert!(matches!(
+        test.send(delete_link(*A, 1)),
+        Reply::Appended { .. }
+    ));
     assert!(matches!(test.send(deletion(*A, 1)), Reply::Appended { .. }));
-    // Crash after publishing the tombstone index but before unlinking its old pack.
+    // Crash after publishing the tombstone index but before unlinking the old files.
+    assert!(!retired_log.exists());
+    fs::write(&retired_log, old_rows).unwrap();
     fs::write(&orphan, data).unwrap();
     let Harness { engine, dir } = test;
     drop(engine);
@@ -1835,6 +2002,7 @@ fn recovered_delete_retry_waits_for_obsolete_pack_cleanup() {
         Ok(Reply::Refused(Refusal::Deleted))
     );
     assert!(!orphan.exists());
+    assert!(!retired_log.exists());
 }
 
 #[test]
@@ -1904,7 +2072,7 @@ fn rotation_reclaims_mixed_packs_with_excess_discarded_bytes() {
     ]);
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     let mixed = pack_files(test.dir.path()).pop().unwrap();
-    // *A sparse tail supplies the same physical file-length input without writing
+    // A sparse tail supplies the same physical file-length input without writing
     // tens of megabytes of payloads in this regression.
     OpenOptions::new()
         .write(true)
@@ -1912,6 +2080,11 @@ fn rotation_reclaims_mixed_packs_with_excess_discarded_bytes() {
         .unwrap()
         .set_len(2 * wal::SEGMENT_BYTES)
         .unwrap();
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let engine =
+        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
+    let mut test = Harness { engine, dir };
     test.send(trim(*B, 1, 1));
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     assert!(

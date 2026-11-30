@@ -1,25 +1,26 @@
-//! One keeper-wide checkpoint indexes immutable extent packs. Its atomic publication
-//! is the only event that makes a newly written pack live or a WAL prefix redundant.
+//! INDEX selects a committed prefix of a row log and the first WAL segment to replay.
+//! Each row replaces the previous row for its stream. Packs are reachable through
+//! the latest rows, and only a durable INDEX can make a WAL prefix redundant.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 
+use super::chain::Chain;
 use super::{
     checkpoint_bytes::{self, EXTENT_BYTES, INDEX_HEADER_BYTES, Location},
     durability::{sync_directory, sync_file},
     state::{EXTENT_COPY_BYTES, Extent, ExtentReader, Payload, Record, Staging, Stream},
-    wal::{SEGMENT_BYTES, atomic_file, read_frame_with_header, sequence},
+    wal::{SEGMENT_BYTES, atomic_file, read_frame, sequence},
     wal_bytes::{self, FRAME_HEADER_BYTES},
-    wal_layout::{checksum_matches, extent_fits, stored_length},
+    wal_layout::{extent_fits, stored_length},
 };
-use super::chain::Chain;
 use crate::stream::{
     codec::{self, CheckpointChain, CheckpointStream, MAX_FRAME_BYTES, invalid},
     wire::{Epoch, Lsn, StreamId},
@@ -27,11 +28,16 @@ use crate::stream::{
 
 // Pack numbers occupy the low 63 bits. A timed extent uses the high bit.
 const TIMED_EXTENT: u64 = 1 << 63;
+const MANIFEST_MAGIC: &[u8; 8] = b"LKPACK03";
+const MANIFEST_BODY_BYTES: usize = 24;
+const MANIFEST_BYTES: usize = MANIFEST_MAGIC.len() + FRAME_HEADER_BYTES + MANIFEST_BODY_BYTES;
 
 #[derive(Default)]
 pub(super) struct Checkpoint {
     streams: HashMap<StreamId, Indexed>,
-    source: Option<File>,
+    log: Option<RowLog>,
+    usage: IndexUsage,
+    orphan_packs: Vec<PathBuf>,
     compaction_due: bool,
     #[cfg(test)]
     pub syncs: usize,
@@ -39,81 +45,62 @@ pub(super) struct Checkpoint {
 
 struct Indexed {
     snapshot: Snapshot,
-    encoded: EncodedIndex,
+    usage: RowUsage,
+}
+
+struct RowUsage {
+    packs: HashSet<u64>,
+    payload_bytes: u64,
+    frame_bytes: u64,
 }
 
 #[derive(Default)]
-struct EncodedIndex {
-    body: IndexBody,
-    packs: HashSet<u64>,
+struct IndexUsage {
+    packs: HashMap<u64, PackUsage>,
+    packed_bytes: u64,
+    live_bytes: u64,
+    index_bytes: u64,
+}
+
+#[derive(Default)]
+struct PackUsage {
+    rows: usize,
     bytes: u64,
 }
 
-#[derive(Default)]
-enum IndexBody {
-    #[default]
-    Dirty,
-    Prepared(Bytes),
-    Published(IndexRange),
-}
-
-#[derive(Clone, Copy)]
-struct IndexRange {
-    offset: u64,
-    header: [u8; FRAME_HEADER_BYTES],
-    body_len: u32,
-}
-
-impl IndexRange {
-    fn len(self) -> u64 {
-        FRAME_HEADER_BYTES as u64 + u64::from(self.body_len)
-    }
-
-    fn copy_checked(
-        self,
-        source: &mut File,
-        scratch: &mut [u8],
-        output: &mut impl Write,
-    ) -> io::Result<()> {
-        source.seek(SeekFrom::Start(self.offset))?;
-        let mut header = [0; FRAME_HEADER_BYTES];
-        source.read_exact(&mut header)?;
-        if header != self.header {
-            return Err(invalid("damaged keeper index stream"));
-        }
-        let (len, expected_crc) = wal_bytes::decode_frame_header(&header, self.len(), u32::MAX as usize)
-            .ok_or_else(|| invalid("damaged keeper index stream"))?;
-        output.write_all(&header)?;
-        let mut crc = crc32fast::Hasher::new();
-        let mut remaining = len as usize;
-        while remaining != 0 {
-            let n = remaining.min(scratch.len());
-            source.read_exact(&mut scratch[..n])?;
-            crc.update(&scratch[..n]);
-            output.write_all(&scratch[..n])?;
-            remaining -= n;
-        }
-        if !checksum_matches(expected_crc, crc.finalize()) {
-            return Err(invalid("damaged keeper index stream"));
-        }
-        Ok(())
-    }
-}
-
-impl Indexed {
-    fn new(snapshot: Snapshot) -> Self {
-        Self {
-            snapshot,
-            encoded: EncodedIndex::default(),
+impl IndexUsage {
+    fn add(&mut self, row: &RowUsage) {
+        self.live_bytes += row.payload_bytes;
+        self.index_bytes += row.frame_bytes;
+        for &seq in &row.packs {
+            self.packs.entry(seq).or_default().rows += 1;
         }
     }
 
-    fn encode(&self, pack: &mut Pack) -> io::Result<EncodedIndex> {
-        let snapshot = &self.snapshot;
-        let view = codec::encode_checkpoint_stream(&snapshot.row)?;
-        let retained = stored_length(snapshot.records.len())
-            .ok_or_else(|| invalid("too many indexed records"))?;
-        let staged = match &snapshot.staged {
+    fn remove(&mut self, row: &RowUsage, unused: &mut Vec<u64>) {
+        self.live_bytes -= row.payload_bytes;
+        self.index_bytes -= row.frame_bytes;
+        for seq in &row.packs {
+            let pack = self.packs.get_mut(seq).expect("indexed pack");
+            pack.rows -= 1;
+            if pack.rows == 0 {
+                unused.push(*seq);
+            }
+        }
+    }
+
+    fn set_pack_size(&mut self, seq: u64, bytes: u64) {
+        self.packs.get_mut(&seq).expect("indexed pack").bytes = bytes;
+        self.packed_bytes += bytes;
+    }
+}
+
+impl Snapshot {
+    fn encode(&self, pack: &mut Pack) -> io::Result<(Vec<u8>, RowUsage)> {
+        let view = codec::encode_checkpoint_stream(&self.row)?;
+        let retained =
+            stored_length(self.records.len()).ok_or_else(|| invalid("too many indexed records"))?;
+        let staged = match &self.staged {
             Some((from, floor, records)) if from.0 != 0 => {
                 let count = stored_length(records.len())
                     .ok_or_else(|| invalid("too many indexed records"))?;
@@ -132,25 +119,26 @@ impl Indexed {
         body.try_reserve_exact(capacity).map_err(io::Error::other)?;
         if !checkpoint_bytes::encode_stream_index_prefix(
             &mut body,
-            snapshot.stream.0,
-            snapshot.deleted,
+            self.stream.0,
+            self.deleted,
             &view,
             retained,
         ) {
             return Err(invalid("invalid stream index"));
         }
         let mut packs = HashSet::new();
-        let mut bytes = pack.index(&mut packs, &snapshot.records, &mut body)?;
+        let mut bytes = pack.index(&mut packs, &self.records, &mut body)?;
         checkpoint_bytes::encode_staged_index_prefix(&mut body, staged);
-        if let Some((_, _, records)) = &snapshot.staged {
+        if let Some((_, _, records)) = &self.staged {
             bytes += pack.index(&mut packs, records, &mut body)?;
         }
         debug_assert_eq!(body.len(), capacity);
-        Ok(EncodedIndex {
-            body: IndexBody::Prepared(Bytes::from(body)),
+        let usage = RowUsage {
             packs,
-            bytes,
-        })
+            payload_bytes: bytes,
+            frame_bytes: frame_len(&body),
+        };
+        Ok((body, usage))
     }
 }
 
@@ -325,6 +313,126 @@ impl Drop for Pack {
     }
 }
 
+fn frame_len(body: &[u8]) -> u64 {
+    FRAME_HEADER_BYTES as u64 + body.len() as u64
+}
+
+#[derive(Clone, Copy)]
+struct RowLog {
+    slot: bool,
+    len: u64,
+}
+
+impl RowLog {
+    fn path(root: &Path, slot: bool) -> PathBuf {
+        root.join(if slot { "INDEX.rows.1" } else { "INDEX.rows.0" })
+    }
+
+    fn read_manifest(header: &[u8], file: &mut impl Read) -> io::Result<(u64, Self)> {
+        let mut manifest = [0; MANIFEST_BYTES];
+        manifest[..header.len()].copy_from_slice(header);
+        file.read_exact(&mut manifest[header.len()..])?;
+        let (mut body, rest) =
+            wal_bytes::decode_frame(&manifest[MANIFEST_MAGIC.len()..], MANIFEST_BODY_BYTES)
+                .ok_or_else(|| invalid("damaged keeper index manifest"))?;
+        if !rest.is_empty() || body.len() != MANIFEST_BODY_BYTES {
+            return Err(invalid("invalid keeper index manifest"));
+        }
+        let next = body.get_u64();
+        let slot = match body.get_u64() {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("invalid keeper index slot")),
+        };
+        let len = body.get_u64();
+        Ok((next, Self { slot, len }))
+    }
+
+    fn write_manifest(self, next: u64, file: &mut impl Write) -> io::Result<()> {
+        let mut body = [0; MANIFEST_BODY_BYTES];
+        body[..8].copy_from_slice(&next.to_be_bytes());
+        body[8..16].copy_from_slice(&u64::from(self.slot).to_be_bytes());
+        body[16..].copy_from_slice(&self.len.to_be_bytes());
+        file.write_all(MANIFEST_MAGIC)?;
+        write_row(file, &body)
+    }
+
+    fn write(
+        self,
+        root: &Path,
+        rows: &HashMap<StreamId, Vec<u8>>,
+        replace: bool,
+    ) -> io::Result<Self> {
+        let path = Self::path(root, self.slot);
+        let file = if replace {
+            File::create(path)?
+        } else {
+            let file = File::options().append(true).open(path)?;
+            let physical_len = file.metadata()?.len();
+            if physical_len < self.len {
+                return Err(invalid("truncated keeper index row log"));
+            }
+            if physical_len > self.len {
+                // An interrupted publication may have appended a different suffix.
+                file.set_len(self.len)?;
+            } else if rows.is_empty() {
+                return Ok(self);
+            }
+            file
+        };
+        let mut file = BufWriter::new(file);
+        for body in rows.values() {
+            write_row(&mut file, body)?;
+        }
+        file.flush()?;
+        sync_file(file.get_ref())?;
+        if replace {
+            sync_directory(root)?;
+        }
+        Ok(Self {
+            len: file.get_ref().metadata()?.len(),
+            ..self
+        })
+    }
+}
+
+fn write_row(file: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    let header =
+        wal_bytes::encode_frame(&[], body).ok_or_else(|| invalid("stream index too large"))?;
+    file.write_all(&header)?;
+    file.write_all(body)
+}
+
+fn read_rows(
+    mut file: impl Read,
+    mut remaining: u64,
+    count: Option<u32>,
+) -> io::Result<HashMap<StreamId, Bytes>> {
+    let mut rows = HashMap::new();
+    while remaining != 0 {
+        let body = read_frame(&mut file, remaining, u32::MAX as usize)?
+            .ok_or_else(|| invalid("damaged keeper index stream"))?;
+        remaining -= frame_len(&body);
+        let row = checkpoint_bytes::decode_stream_index(&body)
+            .ok_or_else(|| invalid("invalid keeper index stream"))?;
+        if rows.insert(StreamId(row.stream), body).is_some() && count.is_some() {
+            return Err(invalid("duplicate stream in keeper index"));
+        }
+    }
+    if count.is_some_and(|count| count as usize != rows.len()) {
+        return Err(invalid("keeper index row count mismatch"));
+    }
+    Ok(rows)
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl Checkpoint {
     pub fn write(
         &mut self,
@@ -338,13 +446,9 @@ impl Checkpoint {
         }
         let path = pack_path(root, next);
         if !self.references(next) {
-            // An earlier crash may have written this pack without publishing its index.
-            // Reuse the boundary rather than creating an extra WAL segment on each boot.
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            // Recovery may reuse a boundary whose pack was never published.
+            remove_if_exists(&path)?;
+            self.orphan_packs.retain(|orphan| orphan != &path);
         }
         let mut pack = Pack {
             extent: Arc::new(Extent {
@@ -358,124 +462,106 @@ impl Checkpoint {
             copy_buffer: None,
             moved: Vec::new(),
         };
+        let mut prepared = HashMap::with_capacity(snapshots.len());
+        let mut unused = Vec::new();
         for snapshot in snapshots {
-            if let Some(indexed) = self.streams.get_mut(&snapshot.stream) {
-                indexed.snapshot = snapshot;
-                indexed.encoded.body = IndexBody::Dirty;
-            } else {
-                self.streams.insert(snapshot.stream, Indexed::new(snapshot));
+            let stream = snapshot.stream;
+            let (body, usage) = snapshot.encode(&mut pack)?;
+            self.usage.add(&usage);
+            if let Some(old) = self.streams.insert(stream, Indexed { snapshot, usage }) {
+                self.usage.remove(&old.usage, &mut unused);
+            }
+            prepared.insert(stream, body);
+        }
+
+        let appended: u64 = prepared.values().map(|body| frame_len(body)).sum();
+        // Bound the discarded metadata read on restart, and charge the rewrite
+        // to at least an inventory's worth of superseded rows.
+        let limit = self
+            .usage
+            .index_bytes
+            .saturating_mul(2)
+            .saturating_add(SEGMENT_BYTES);
+        let replace = rewrite
+            || self
+                .log
+                .is_none_or(|log| log.len.saturating_add(appended) > limit);
+        if replace && prepared.len() != self.streams.len() {
+            for (&stream, row) in &mut self.streams {
+                if let Entry::Vacant(entry) = prepared.entry(stream) {
+                    let (body, usage) = row.snapshot.encode(&mut pack)?;
+                    self.usage.add(&usage);
+                    self.usage.remove(&row.usage, &mut unused);
+                    row.usage = usage;
+                    entry.insert(body);
+                }
             }
         }
-        let mut prepared = Vec::new();
-        for indexed in self.streams.values_mut() {
-            if rewrite || matches!(indexed.encoded.body, IndexBody::Dirty) {
-                // Release the old body before allocating the replacement. Keep
-                // its pack references until the new pack has synced.
-                indexed.encoded.body = IndexBody::Dirty;
-                let encoded = indexed.encode(&mut pack)?;
-                prepared.push((indexed, encoded));
-            }
+        if pack.output.is_some() {
+            self.usage.set_pack_size(next, pack.offset);
         }
         pack.sync(root)?;
-        for (indexed, encoded) in prepared {
-            indexed.encoded = encoded;
-        }
-        let mut published = Vec::with_capacity(self.streams.len());
-        let source = atomic_file(&root.join("INDEX"), |file| {
-            let count: u32 = self
-                .streams
-                .len()
-                .try_into()
-                .map_err(|_| invalid("too many indexed streams"))?;
-            file.write_all(&checkpoint_bytes::encode_index_header(next, count))?;
-            let mut offset = INDEX_HEADER_BYTES as u64;
-            let mut scratch = [0; EXTENT_COPY_BYTES];
-            for (&stream, indexed) in &self.streams {
-                let (header, body_len) = match &indexed.encoded.body {
-                    IndexBody::Prepared(body) => {
-                        let header = wal_bytes::encode_frame(&[], body)
-                            .ok_or_else(|| invalid("stream index too large"))?;
-                        file.write_all(&header)?;
-                        file.write_all(body)?;
-                        (header, body.len() as u32)
-                    }
-                    IndexBody::Published(range) => {
-                        let source = self.source.as_mut().expect("published keeper index is open");
-                        range.copy_checked(source, &mut scratch, file)?;
-                        (range.header, range.body_len)
-                    }
-                    IndexBody::Dirty => unreachable!("unprepared keeper index row"),
-                };
-                let range = IndexRange { offset, header, body_len };
-                offset = offset.checked_add(range.len())
-                    .ok_or_else(|| invalid("stream index too large"))?;
-                published.push((stream, range));
+
+        let log = if replace {
+            RowLog {
+                slot: self.log.is_some_and(|old| !old.slot),
+                len: 0,
             }
-            Ok(())
-        })?;
-        // Keep the exact inode that was published, including across future renames.
-        self.source = Some(source);
-        for (stream, range) in published {
-            self.streams.get_mut(&stream).expect("published stream").encoded.body =
-                IndexBody::Published(range);
-        }
+        } else {
+            self.log.expect("append to an installed row log")
+        };
+        let log = log.write(root, &prepared, replace)?;
+        atomic_file(&root.join("INDEX"), |file| log.write_manifest(next, file))?;
+        self.log = Some(log);
         pack.install();
-        self.retire_packs(root)
+        self.retire_files(root, log, unused)
     }
 
     pub fn references(&self, seq: u64) -> bool {
-        self.streams
-            .values()
-            .any(|stream| stream.encoded.packs.contains(&seq))
+        self.usage.packs.contains_key(&seq)
     }
 
-    fn live_packs(&self) -> HashSet<u64> {
-        self.streams
-            .values()
-            .flat_map(|stream| stream.encoded.packs.iter().copied())
-            .collect()
-    }
-
-    pub fn has_orphan_packs(&self, root: &Path) -> io::Result<bool> {
-        let live = self.live_packs();
+    pub fn find_orphans(&mut self, root: &Path) -> io::Result<bool> {
+        // With the keeper lock held, only restart needs to discover files
+        // outside the published index and its current worker.
         for entry in fs::read_dir(root)? {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "pack")
-                && !live.contains(&sequence(&path)?)
+                && !self.references(sequence(&path)?)
             {
+                self.orphan_packs.push(path);
+            }
+        }
+        let active = self.log.map(|log| log.slot);
+        for slot in [false, true] {
+            if Some(slot) != active && RowLog::path(root, slot).try_exists()? {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(!self.orphan_packs.is_empty())
     }
 
     pub fn compaction_due(&self) -> bool {
         self.compaction_due
     }
 
-    fn retire_packs(&mut self, root: &Path) -> io::Result<()> {
-        let live = self.live_packs();
-        let mut removed = false;
-        let mut packed_bytes = 0;
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "pack") {
-                if live.contains(&sequence(&path)?) {
-                    packed_bytes += entry.metadata()?.len();
-                } else {
-                    fs::remove_file(path)?;
-                    removed = true;
-                }
+    fn retire_files(&mut self, root: &Path, log: RowLog, unused: Vec<u64>) -> io::Result<()> {
+        let mut removed = remove_if_exists(&RowLog::path(root, !log.slot))?;
+        for path in self.orphan_packs.drain(..) {
+            removed |= remove_if_exists(&path)?;
+        }
+        for seq in unused {
+            // A different row in this rotation may have acquired a reference.
+            if let Entry::Occupied(entry) = self.usage.packs.entry(seq)
+                && entry.get().rows == 0
+            {
+                fs::remove_file(pack_path(root, seq))?;
+                self.usage.packed_bytes -= entry.remove().bytes;
+                removed = true;
             }
         }
-        let live_bytes: u64 = self
-            .streams
-            .values()
-            .map(|stream| stream.encoded.bytes)
-            .sum();
-        self.compaction_due =
-            packed_bytes > SEGMENT_BYTES.saturating_add(live_bytes.saturating_mul(2));
+        self.compaction_due = self.usage.packed_bytes
+            > SEGMENT_BYTES.saturating_add(self.usage.live_bytes.saturating_mul(2));
         if removed {
             sync_directory(root)?;
         }
@@ -492,27 +578,43 @@ impl Checkpoint {
         let mut file = BufReader::new(file);
         let mut header = [0; INDEX_HEADER_BYTES];
         file.read_exact(&mut header)?;
-        let (next, count) = checkpoint_bytes::decode_index_header(&header)
-            .ok_or_else(|| invalid("damaged keeper index header"))?;
+        let (next, log, rows) = if header.starts_with(MANIFEST_MAGIC) {
+            if length != MANIFEST_BYTES as u64 {
+                return Err(invalid("invalid keeper index manifest length"));
+            }
+            let (next, log) = RowLog::read_manifest(&header, &mut file)?;
+            let file = File::open(RowLog::path(root, log.slot))?;
+            if file.metadata()?.len() < log.len {
+                return Err(invalid("truncated keeper index row log"));
+            }
+            (
+                next,
+                Some(log),
+                read_rows(BufReader::new(file.take(log.len)), log.len, None)?,
+            )
+        } else {
+            let (next, count) = checkpoint_bytes::decode_index_header(&header)
+                .ok_or_else(|| invalid("damaged keeper index header"))?;
+            (
+                next,
+                None,
+                read_rows(file, length - INDEX_HEADER_BYTES as u64, Some(count))?,
+            )
+        };
         if next >= TIMED_EXTENT {
             return Err(invalid("keeper index pack sequence exhausted"));
         }
-        let mut remaining = length - INDEX_HEADER_BYTES as u64;
         let mut packs = HashMap::new();
-        let mut states = HashMap::new();
-        let mut index = Self::default();
-        for _ in 0..count {
-            let (header, body) = read_frame_with_header(&mut file, remaining, u32::MAX as usize)?
-                .ok_or_else(|| invalid("damaged keeper index stream"))?;
-            let range = IndexRange {
-                offset: length - remaining,
-                header,
-                body_len: body.len() as u32,
-            };
-            remaining -= range.len();
+        let mut states = HashMap::with_capacity(rows.len());
+        let mut index = Self {
+            log,
+            ..Self::default()
+        };
+        // A superseded row can point at a retired pack. Only the last row for
+        // each stream contributes extent references, including staged records.
+        for (stream, body) in rows {
             let row = checkpoint_bytes::decode_stream_index(&body)
                 .ok_or_else(|| invalid("invalid keeper index stream"))?;
-            let stream = StreamId(row.stream);
             let deleted = row.deleted;
             let CheckpointStream {
                 view,
@@ -572,25 +674,18 @@ impl Checkpoint {
                 .chain(state.staging.iter().flat_map(|s| &s.records))
                 .map(|record| record.len() as u64)
                 .sum();
-            if states.insert(stream, state).is_some() {
-                return Err(invalid("duplicate stream in keeper index"));
-            }
-            index.streams.insert(
-                stream,
-                Indexed {
-                    snapshot,
-                    encoded: EncodedIndex {
-                        body: IndexBody::Published(range),
-                        packs: live,
-                        bytes,
-                    },
-                },
-            );
+            states.insert(stream, state);
+            let usage = RowUsage {
+                packs: live,
+                payload_bytes: bytes,
+                frame_bytes: frame_len(&body),
+            };
+            index.usage.add(&usage);
+            index.streams.insert(stream, Indexed { snapshot, usage });
         }
-        if remaining != 0 {
-            return Err(invalid("trailing data in keeper index"));
+        for (seq, (_, size)) in packs {
+            index.usage.set_pack_size(seq, size);
         }
-        index.source = Some(file.into_inner());
         Ok(Some((next, index, states)))
     }
 }
@@ -620,8 +715,8 @@ impl PackReader<'_> {
                 let timed = seq & TIMED_EXTENT != 0;
                 let seq = seq & !TIMED_EXTENT;
                 let (extent, size) = match self.known.entry(seq) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
                         let path = pack_path(self.root, seq);
                         let size = fs::metadata(&path)?.len();
                         entry.insert((

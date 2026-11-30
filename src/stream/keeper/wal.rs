@@ -146,19 +146,11 @@ impl Round {
     }
 }
 
-fn read_frame(
+pub(super) fn read_frame(
     reader: &mut impl Read,
     remaining: u64,
     max: usize,
 ) -> io::Result<Option<Bytes>> {
-    Ok(read_frame_with_header(reader, remaining, max)?.map(|(_, body)| body))
-}
-
-pub(super) fn read_frame_with_header(
-    reader: &mut impl Read,
-    remaining: u64,
-    max: usize,
-) -> io::Result<Option<([u8; FRAME_HEADER_BYTES], Bytes)>> {
     if remaining < FRAME_HEADER_BYTES as u64 {
         return Ok(None);
     }
@@ -176,7 +168,7 @@ pub(super) fn read_frame_with_header(
     let mut bytes = Bytes::from(frame);
     bytes.advance(FRAME_HEADER_BYTES);
     debug_assert_eq!(bytes.len(), len as usize);
-    Ok(Some((header, bytes)))
+    Ok(Some(bytes))
 }
 
 pub(super) fn atomic_file(
@@ -290,7 +282,7 @@ impl Wal {
         let (&latest, path) = paths
             .last_key_value()
             .expect("installed keeper has a segment");
-        let (first, index, mut states) = match Checkpoint::load(data)? {
+        let (first, mut index, mut states) = match Checkpoint::load(data)? {
             Some((first, index, states)) => {
                 // Also finish namespace changes left visible by an interrupted cleanup.
                 sync_directory(data)?;
@@ -319,11 +311,12 @@ impl Wal {
         }
         let file = OpenOptions::new().append(true).open(path)?;
         let bytes = file.metadata()?.len();
+        let orphaned = index.find_orphans(data)?;
         let bootstrap = !dirty.is_empty()
             || paths.len() > 1
             || bytes != 0
             || data.join("INDEX.tmp").exists()
-            || index.has_orphan_packs(data)?;
+            || orphaned;
         let mut wal = Self {
             _lock: lock,
             segments: segment_dir,
