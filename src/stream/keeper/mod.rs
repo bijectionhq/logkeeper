@@ -5,6 +5,7 @@ mod checkpoint;
 mod checkpoint_bytes;
 pub mod durability;
 mod ledger;
+mod membership;
 #[cfg(feature = "stream")]
 pub mod offline;
 #[cfg(test)]
@@ -36,6 +37,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use self::{
     ledger::proof::{Proof, ProofQuery},
+    membership::Membership,
     rules::Decision,
     state::Stream,
     wal::{FRAME_OVERHEAD, MAX_IDENTITY_BYTES, Round, Wal},
@@ -362,6 +364,7 @@ struct Engine {
     history: History,
     wal: Wal,
     streams: HashMap<StreamId, Stream>,
+    membership: Membership,
     /// Replies waiting for an erasing checkpoint: an interim `Delete`, or the
     /// publication that commits a `Delete` link.
     deletions: HashMap<StreamId, Vec<(Done, Response)>>,
@@ -412,6 +415,7 @@ impl Engine {
         }
         timed::verify_retained(&streams, &mut wal.reader)?;
         let stages = timed::Stages::open(path, &streams, clock.is_some())?;
+        let membership = Membership::rebuild(&streams);
         Ok(Self {
             keeper,
             limits,
@@ -419,6 +423,7 @@ impl Engine {
             history,
             wal,
             streams,
+            membership,
             deletions: HashMap::new(),
             rotating_deletions: HashMap::new(),
             recovering: false,
@@ -636,7 +641,7 @@ impl Engine {
                 max,
             } = work.request
             {
-                let listed = state::list(&self.streams, cursor, member, max);
+                let listed = self.membership.list(&self.streams, cursor, member, max);
                 replies.push(reply(work.done, (Ok(listed), None)));
                 continue;
             }
@@ -843,7 +848,9 @@ impl Engine {
             }
             let state = self.streams.entry(id).or_default();
             let deleted = state.deleted;
-            let answer = state.apply(self.keeper, work.request, identity)?;
+            let answer = self
+                .membership
+                .apply(id, state, self.keeper, work.request, identity)?;
             let erased = (state.deleted && !deleted).then_some(id);
             self.wal.dirty.insert(id);
             changed.insert(id);

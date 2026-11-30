@@ -701,6 +701,152 @@ fn authority(stream: StreamId, links: &[Link]) -> Authority {
     }
 }
 
+fn list_request(member: KeeperId, cursor: StreamId, max: u32) -> Request {
+    Request::List {
+        cursor,
+        member,
+        max,
+    }
+}
+
+fn list(test: &mut Harness, member: KeeperId) -> Reply {
+    test.send(list_request(member, StreamId(0), LIST_MAX))
+}
+
+#[test]
+fn list_paginates_one_member_in_stream_order() {
+    let mut keeper = memory::Memory::default();
+    let limits = Limits::default();
+    let mut call = |request| keeper.call(MEMBERS[0], &CLIENT, request, &limits);
+    let mut expected = Vec::new();
+    for nonce in 1..=u128::from(LIST_MAX) + 3 {
+        if nonce % 257 == 0 {
+            assert_eq!(
+                call(Request::Create {
+                    genesis: test_genesis(nonce, [MEMBERS[0], KeeperId(4), KeeperId(5)]),
+                    roster: Vec::new(),
+                }),
+                Reply::Created
+            );
+        }
+        let genesis = test_genesis(nonce, MEMBERS);
+        expected.push((genesis.stream_id(), MEMBERS));
+        assert_eq!(
+            call(Request::Create {
+                genesis,
+                roster: Vec::new(),
+            }),
+            Reply::Created
+        );
+    }
+    expected.sort_unstable_by_key(|(id, _)| *id);
+    let member = MEMBERS[1];
+    let (first, rest) = expected.split_at(LIST_MAX as usize);
+    assert_eq!(
+        call(list_request(member, StreamId(0), u32::MAX)),
+        Reply::Listed {
+            streams: first.to_vec(),
+        }
+    );
+    assert_eq!(
+        call(list_request(member, first.last().unwrap().0, LIST_MAX)),
+        Reply::Listed {
+            streams: rest.to_vec(),
+        }
+    );
+    assert_eq!(
+        call(list_request(member, first[0].0, 2)),
+        Reply::Listed {
+            streams: first[1..3].to_vec(),
+        }
+    );
+    for request in [
+        list_request(member, StreamId(0), 0),
+        list_request(member, expected.last().unwrap().0, LIST_MAX),
+        list_request(member, StreamId(u128::MAX), LIST_MAX),
+        list_request(KeeperId(6), StreamId(0), LIST_MAX),
+    ] {
+        assert_eq!(call(request), Reply::Listed { streams: vec![] });
+    }
+}
+
+#[test]
+fn list_tracks_the_installed_ensemble_across_sync_and_reopen() {
+    let mut test = Harness::new(Limits::default());
+    let stream = *A;
+    committed(&mut test, stream);
+    let first = seal_link(stream);
+    let moved = reconfigure(stream, 2, &first, 2, 2);
+    let initial = Reply::Listed {
+        streams: vec![(stream, MEMBERS)],
+    };
+    let accepted = Reply::Listed {
+        streams: vec![(stream, [MEMBERS[0], MEMBERS[1], JOINER])],
+    };
+    let installed = Reply::Listed {
+        streams: vec![(stream, [JOINER, MEMBERS[1], MEMBERS[2]])],
+    };
+    let empty = Reply::Listed { streams: vec![] };
+    let replies = test.batch([
+        list_request(MEMBERS[2], StreamId(0), 1),
+        entries(stream, 1, 3, vec![Entry::Link(moved)], 2, 1),
+        list_request(MEMBERS[2], StreamId(0), 1),
+        list_request(JOINER, StreamId(0), 1),
+    ]);
+    assert_eq!(replies[0], initial);
+    assert!(matches!(
+        replies[1],
+        Reply::Appended {
+            chain_tail: LinkIndex(2),
+            ..
+        }
+    ));
+    assert_eq!(replies[2], empty);
+    assert_eq!(replies[3], accepted);
+
+    let mut test = reopen(test);
+    assert_eq!(list(&mut test, JOINER), accepted);
+    assert_eq!(list(&mut test, MEMBERS[2]), empty);
+    assert!(matches!(test.send(seal(stream, 2)), Reply::Sealed { .. }));
+    let sync = |entries, complete| Request::Sync {
+        stream,
+        epoch: Epoch(2),
+        floor: Lsn(1),
+        from: Lsn(3),
+        entries,
+        leaves: Vec::new(),
+        head: Lsn(2),
+        chain_head: LinkIndex(1),
+        complete,
+        certified: None,
+    };
+    let alternate = reconfigure(stream, 2, &first, 0, 2);
+    let mut invalid = alternate.clone();
+    if let LinkKind::Reconfigure { slot, .. } = &mut invalid.kind {
+        *slot = 3;
+    }
+    assert_eq!(
+        test.send(sync(vec![Entry::Link(invalid)], false)),
+        Reply::Refused(Refusal::Conflict { head: Lsn(2) })
+    );
+    assert_eq!(
+        test.send(sync(vec![Entry::Link(alternate)], false)),
+        synced(Lsn(2))
+    );
+    assert_eq!(list(&mut test, JOINER), accepted);
+    assert_eq!(test.send(sync(vec![], true)), synced(Lsn(2)));
+    assert_eq!(list(&mut test, JOINER), installed);
+    assert_eq!(list(&mut test, MEMBERS[0]), empty);
+    assert_eq!(list(&mut test, MEMBERS[2]), installed);
+
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    test.engine.drain_checkpoints().unwrap();
+    let mut test = reopen(test);
+    assert_eq!(list(&mut test, JOINER), installed);
+    assert_eq!(list(&mut test, MEMBERS[0]), empty);
+    assert_eq!(list(&mut test, MEMBERS[2]), installed);
+}
+
 #[test]
 fn a_joined_learner_accepts_appends_and_admits_itself() {
     let mut learner = harness(JOINER);
@@ -717,12 +863,23 @@ fn a_joined_learner_accepts_appends_and_admits_itself() {
         "an authority whose link lacks a certificate"
     );
     assert_eq!(
+        list(&mut learner, MEMBERS[0]),
+        Reply::Listed { streams: vec![] }
+    );
+    assert_eq!(
         learner.send(Request::Join {
             stream,
             authority: authority(stream, std::slice::from_ref(&first)),
         }),
         Reply::Joined
     );
+    assert_eq!(
+        list(&mut learner, MEMBERS[0]),
+        Reply::Listed {
+            streams: vec![(stream, MEMBERS)],
+        }
+    );
+    assert_eq!(list(&mut learner, JOINER), Reply::Listed { streams: vec![] });
     let Reply::Checked(view) = learner.send(check(stream)) else {
         panic!("missing learner copy");
     };
@@ -831,12 +988,23 @@ fn a_departed_copy_refuses_everything_except_chain_reads() {
     let moved = reconfigure(stream, 2, &first, 0, 2);
     let tip = authority(stream, &[first, moved]);
     assert_eq!(
+        list(&mut test, MEMBERS[0]),
+        Reply::Listed {
+            streams: vec![(stream, MEMBERS)],
+        }
+    );
+    assert_eq!(
         test.send(Request::Discard {
             stream,
             authority: tip.clone()
         }),
         Reply::Discarded
     );
+    assert_eq!(list(&mut test, MEMBERS[0]), Reply::Listed { streams: vec![] });
+    let listed = Reply::Listed {
+        streams: vec![(stream, [JOINER, MEMBERS[1], MEMBERS[2]])],
+    };
+    assert_eq!(list(&mut test, JOINER), listed);
     let departed = Reply::Refused(Refusal::Departed);
     for request in [
         check(stream),
@@ -869,14 +1037,8 @@ fn a_departed_copy_refuses_everything_except_chain_reads() {
         }
     );
     assert_eq!(
-        test.send(Request::List {
-            cursor: StreamId(0),
-            member: JOINER,
-            max: 10,
-        }),
-        Reply::Listed {
-            streams: vec![(stream, [JOINER, MEMBERS[1], MEMBERS[2]])]
-        },
+        list(&mut test, JOINER),
+        listed,
         "a departed copy is listed under the ensemble that excludes it"
     );
 }
