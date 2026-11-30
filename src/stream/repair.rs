@@ -13,10 +13,11 @@
 //! `Discard` only against a verified chain that excludes it. Time only
 //! decides when to start. The repairer keeps no state between passes.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all, stream};
 use journal_contract::{Journal, JournalError};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::stream::{
     proposer::driver,
@@ -34,6 +35,7 @@ mod tests;
 
 /// Fresh-epoch attempts per stream in one pass when another proposer fences the repairer.
 const ATTEMPTS: usize = 3;
+const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// What happened to one stream.
 #[derive(Debug, PartialEq, Eq)]
@@ -155,12 +157,21 @@ struct Copies {
     learners: Vec<KeeperId>,
 }
 
+/// Departed copies of the same stream share an owner after its repair job finishes.
+struct Departure {
+    stream: StreamId,
+    owner: Arc<Mutex<()>>,
+}
+
 /// The repairer: its identity's writer and the keepers it may ask.
 pub struct Repairer {
     transport: Arc<dyn Transport>,
     writer: Writer,
     keepers: Vec<KeeperId>,
     idle_after: Duration,
+    concurrency: NonZeroUsize,
+    /// Serialize passes invoked on this repairer. A daemon pass includes all lost keepers.
+    pass: Mutex<()>,
 }
 
 impl Repairer {
@@ -178,7 +189,15 @@ impl Repairer {
             writer,
             keepers,
             idle_after,
+            concurrency: DEFAULT_CONCURRENCY,
+            pass: Mutex::new(()),
         }
+    }
+
+    /// The maximum number of streams the repairer works on at once.
+    pub fn with_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.concurrency = concurrency;
+        self
     }
 
     /// The repairing writer, for its `stats()`.
@@ -187,49 +206,129 @@ impl Repairer {
     }
 
     /// One pass for `lost`: move every idle stream off it and discard the
-    /// copies that no longer belong. `unavailable` lists keepers that must
-    /// not be asked, such as keepers that are also declared lost.
+    /// copies that no longer belong. Exclude `unavailable` keepers from listing
+    /// and idle probes, such as keepers that are also declared lost.
     pub async fn repair(&self, lost: KeeperId, unavailable: &[KeeperId]) -> Report {
-        let streams = self.affected(lost, unavailable).await;
-        let mut report = Report {
-            listed: streams.len(),
-            ..Report::default()
-        };
-        // A lost keeper that does not answer one `Discard` is not asked again.
-        let mut lost_answers = true;
-        for (stream, copies) in streams {
-            let holders: Vec<_> = copies
-                .ensemble
-                .into_iter()
-                .chain(copies.learners.iter().copied())
-                .filter(|keeper| *keeper != lost && !unavailable.contains(keeper))
-                .collect();
-            if !self.idle(stream, &holders).await {
-                report.outcomes.push((stream, Outcome::Active));
-                continue;
+        self.repair_lost(&[lost], unavailable).await.pop().unwrap()
+    }
+
+    /// One pass over all lost keepers, returning one report per keeper in input order.
+    async fn repair_lost(&self, lost: &[KeeperId], unavailable: &[KeeperId]) -> Vec<Report> {
+        let _pass = self.pass.lock().await;
+        let mut reports = Vec::with_capacity(lost.len());
+        let mut jobs = BTreeMap::<StreamId, Vec<_>>::new();
+        for (index, &keeper) in lost.iter().enumerate() {
+            let streams = self.affected(keeper, unavailable).await;
+            reports.push(Report {
+                listed: streams.len(),
+                ..Report::default()
+            });
+            for (stream, copies) in streams {
+                jobs.entry(stream).or_default().push((index, copies));
             }
-            let outcome = match self.writer.verified_authority(stream).await {
-                Ok((_, governing)) if !governing.contains(&lost) => Outcome::Discarded,
-                Ok(_) => {
-                    repair_stream(&*self.transport, &self.writer, &self.keepers, lost, stream).await
-                }
-                Err(error) => Outcome::Failed(format!("chain: {error}")),
-            };
-            if matches!(
-                outcome,
-                Outcome::Reconfigured { .. } | Outcome::Discarded | Outcome::Degraded
-            ) {
-                let mut orphans = copies.learners;
-                if lost_answers {
-                    orphans.push(lost);
-                }
-                let (dropped, lost_replied) = self.discard(stream, &orphans, lost).await;
-                report.discarded += dropped;
-                lost_answers &= lost_replied;
-            }
-            report.outcomes.push((stream, outcome));
         }
-        report
+
+        let concurrency = self.concurrency.get().min(jobs.len());
+        if concurrency == 0 {
+            return reports;
+        }
+        // Departed cleanup shares the bound with repair and learner cleanup.
+        let slots = &Semaphore::new(concurrency);
+        let (departures, receivers): (Vec<_>, Vec<_>) =
+            lost.iter().map(|_| mpsc::unbounded_channel()).unzip();
+        let repairing = async move {
+            let mut completed = stream::iter(jobs)
+                .map(|(stream, targets)| async move {
+                    let _slot = slots.acquire().await.unwrap();
+                    let mut results = Vec::with_capacity(targets.len());
+                    for (index, copies) in targets {
+                        let (outcome, dropped) = self
+                            .repair_copies(stream, lost[index], unavailable, copies)
+                            .await;
+                        results.push((index, outcome, dropped));
+                    }
+                    (stream, results)
+                })
+                .buffer_unordered(concurrency);
+            while let Some((stream, results)) = completed.next().await {
+                let owner = Arc::new(Mutex::new(()));
+                for (index, outcome, dropped) in results {
+                    if needs_cleanup(&outcome) {
+                        // A lane closes after a missing reply. Queue only the ID so
+                        // the proof is fetched at discard time and need not be buffered.
+                        let _ = departures[index].send(Departure {
+                            stream,
+                            owner: owner.clone(),
+                        });
+                    }
+                    reports[index].discarded += dropped;
+                    reports[index].outcomes.push((stream, outcome));
+                }
+            }
+            reports
+        };
+        let discarding = join_all(
+            lost.iter()
+                .zip(receivers)
+                .map(|(&keeper, receiver)| self.discard_departures(keeper, receiver, slots)),
+        );
+        let (mut reports, dropped) = tokio::join!(repairing, discarding);
+        for (report, dropped) in reports.iter_mut().zip(dropped) {
+            report.discarded += dropped;
+            report.outcomes.sort_unstable_by_key(|(stream, _)| *stream);
+        }
+        reports
+    }
+
+    async fn repair_copies(
+        &self,
+        stream: StreamId,
+        lost: KeeperId,
+        unavailable: &[KeeperId],
+        copies: Copies,
+    ) -> (Outcome, usize) {
+        let reachable = |keeper: &KeeperId| *keeper != lost && !unavailable.contains(keeper);
+        let holders: Vec<_> = copies
+            .ensemble
+            .into_iter()
+            .chain(copies.learners.iter().copied())
+            .filter(reachable)
+            .collect();
+        if !self.idle(stream, &holders).await {
+            return (Outcome::Active, 0);
+        }
+        let outcome = match self.writer.verified_authority(stream).await {
+            Ok((_, governing)) if !governing.contains(&lost) => Outcome::Discarded,
+            Ok((_, governing)) => {
+                // A prior target for this stream may have changed the ensemble
+                // since listing. Include any new reachable members in the idle test.
+                let added: Vec<_> = governing
+                    .into_iter()
+                    .filter(reachable)
+                    .filter(|keeper| !holders.contains(keeper))
+                    .collect();
+                if !added.is_empty() && !self.idle(stream, &added).await {
+                    return (Outcome::Active, 0);
+                }
+                repair_stream(&*self.transport, &self.writer, &self.keepers, lost, stream).await
+            }
+            Err(error) => Outcome::Failed(format!("chain: {error}")),
+        };
+        let mut dropped = 0;
+        if needs_cleanup(&outcome) && !copies.learners.is_empty() {
+            if let Ok((authority, governing)) = self.writer.verified_authority(stream).await {
+                for keeper in copies
+                    .learners
+                    .into_iter()
+                    .filter(|id| !governing.contains(id))
+                {
+                    if self.discard(stream, keeper, authority.clone()).await == Some(true) {
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+        (outcome, dropped)
     }
 
     /// The streams whose ensemble names `lost`, as listed by every reachable
@@ -293,37 +392,53 @@ impl Repairer {
         .all(|view| view.idle_ms >= idle_ms)
     }
 
-    /// Send `Discard` to each of `orphans` that the stream's newest verified
-    /// chain no longer names (section 5.7). Returns the copies dropped and
-    /// whether `lost`, if asked, replied: a keeper that never answers is down.
+    /// Use one discard lane per lost keeper and close it on the first unanswered
+    /// discard. Streams waiting for this lane hold no repair slots.
+    async fn discard_departures(
+        &self,
+        keeper: KeeperId,
+        mut departures: mpsc::UnboundedReceiver<Departure>,
+        slots: &Semaphore,
+    ) -> usize {
+        let mut dropped = 0;
+        while let Some(Departure { stream, owner }) = departures.recv().await {
+            let _owner = owner.lock().await;
+            let _slot = slots.acquire().await.unwrap();
+            let Ok((authority, governing)) = self.writer.verified_authority(stream).await else {
+                continue;
+            };
+            if !governing.contains(&keeper) {
+                match self.discard(stream, keeper, authority).await {
+                    Some(true) => dropped += 1,
+                    Some(false) => {}
+                    None => break,
+                }
+            }
+        }
+        dropped
+    }
+
+    /// Send a verified exclusion (section 5.7). `None` means no reply.
     async fn discard(
         &self,
         stream: StreamId,
-        orphans: &[KeeperId],
-        lost: KeeperId,
-    ) -> (usize, bool) {
-        let Ok((authority, governing)) = self.writer.verified_authority(stream).await else {
-            return (0, true);
-        };
-        let mut dropped = 0;
-        let mut lost_replied = true;
-        for &keeper in orphans.iter().filter(|keeper| !governing.contains(keeper)) {
-            let request = Request::Discard {
-                stream,
-                authority: authority.clone(),
-            };
-            let reply =
-                tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(keeper, request))
-                    .await;
-            match reply {
-                Ok(Ok(Reply::Discarded)) => dropped += 1,
-                // The keeper refused: its own chain keeps it a member.
-                Ok(Ok(_)) => {}
-                _ => lost_replied &= keeper != lost,
-            }
+        keeper: KeeperId,
+        authority: Authority,
+    ) -> Option<bool> {
+        let request = Request::Discard { stream, authority };
+        match tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(keeper, request)).await
+        {
+            Ok(Ok(reply)) => Some(matches!(reply, Reply::Discarded)),
+            _ => None,
         }
-        (dropped, lost_replied)
     }
+}
+
+fn needs_cleanup(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Reconfigured { .. } | Outcome::Discarded | Outcome::Degraded
+    )
 }
 
 /// The highest epoch any reachable keeper of `keepers` promised for `stream`.

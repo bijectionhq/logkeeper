@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
+    num::NonZeroUsize,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -14,7 +15,7 @@ use futures::future::join_all;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{Gauges, Outcome, Repairer, Report};
+use super::{DEFAULT_CONCURRENCY, Gauges, Outcome, Repairer, Report};
 use crate::stream::{
     keeper::metrics,
     proposer::driver::RPC_TIMEOUT,
@@ -48,6 +49,9 @@ pub struct Config {
     /// The interval between probes and repair passes.
     #[serde(default = "default_probe")]
     pub probe_secs: u64,
+    /// Maximum streams worked on at once across all lost keepers.
+    #[serde(default = "default_concurrency")]
+    pub repair_concurrency: NonZeroUsize,
     /// Where to serve `GET /metrics`, when set.
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
@@ -63,6 +67,10 @@ fn default_idle_after() -> u64 {
 
 fn default_probe() -> u64 {
     1
+}
+
+fn default_concurrency() -> NonZeroUsize {
+    DEFAULT_CONCURRENCY
 }
 
 impl Config {
@@ -94,7 +102,8 @@ impl Config {
     fn repairer(&self) -> io::Result<(Arc<TcpTransport>, Repairer, Vec<KeeperId>)> {
         let (transport, writer, ids) = self.open()?;
         let idle_after = Duration::from_secs(self.idle_after_secs);
-        let repairer = Repairer::new(transport.clone(), writer, ids.clone(), idle_after);
+        let repairer = Repairer::new(transport.clone(), writer, ids.clone(), idle_after)
+            .with_concurrency(self.repair_concurrency);
         Ok((transport, repairer, ids))
     }
 
@@ -146,11 +155,9 @@ impl Config {
                 .filter(|(_, at)| at.elapsed() >= lane_timeout)
                 .map(|(id, _)| *id)
                 .collect();
-            let mut reports = Vec::new();
-            for &keeper in &lost {
-                let report = repairer.repair(keeper, &lost).await;
-                log(keeper, &report);
-                reports.push(report);
+            let reports = repairer.repair_lost(&lost, &lost).await;
+            for (&keeper, report) in lost.iter().zip(&reports) {
+                log(keeper, report);
             }
             let gauges = Gauges::of(lost.len(), &reports);
             *exported.lock() = gauges.render(&repairer.writer().stats());
