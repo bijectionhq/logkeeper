@@ -25,7 +25,6 @@ locals {
     for index, subnet_id in var.private_subnet_ids : tostring(index + 1) => {
       subnet_id = subnet_id
       host      = "keeper-${index + 1}.${var.dns_zone_name}"
-      digest    = var.image_digests[index]
     }
   }
   port         = 5448
@@ -79,7 +78,7 @@ resource "aws_ssm_parameter" "image" {
   for_each = local.slots
   name     = "/logkeeper/${var.name}/keeper-${each.key}/image"
   type     = "String"
-  value    = "${local.repository}@${each.value.digest}"
+  value    = "${local.repository}@${var.image_digest}"
 }
 
 resource "aws_instance" "keeper" {

@@ -62,13 +62,13 @@ variable "image_repository_name" {
   type        = string
 }
 
-variable "image_digests" {
-  description = "Logkeeper multi-platform image index digests for endpoints 1, 2 and 3. Use the same release digest in all three slots."
-  type        = tuple([string, string, string])
+variable "image_digest" {
+  description = "Immutable Logkeeper multi-platform image index digest shared by every keeper in the cluster."
+  type        = string
 
   validation {
-    condition     = alltrue([for digest in var.image_digests : can(regex("^sha256:[0-9a-f]{64}$", digest))])
-    error_message = "Supply three immutable SHA-256 image digests."
+    condition     = can(regex("^sha256:[0-9a-f]{64}$", var.image_digest))
+    error_message = "Supply an immutable SHA-256 image digest."
   }
 }
 

@@ -34,7 +34,7 @@ docker buildx build --platform linux/arm64,linux/amd64 \
 docker buildx imagetools inspect "$RELEASE_IMAGE"
 ```
 
-Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digests` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration uses the JSON schema in [the stream journal spec](../verification/target-journal.md#121-configuration).
+Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digest` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration uses the JSON schema in [the stream journal spec](../verification/target-journal.md#121-configuration).
 
 ## Bootstrap
 
@@ -53,7 +53,7 @@ module "logkeeper" {
   ami_id                    = var.qualified_arm64_ami_id
   dns_zone_name             = "journal.example.internal"
   image_repository_name     = "logkeeper"
-  image_digests             = [var.image_digest, var.image_digest, var.image_digest]
+  image_digest              = var.image_digest
   client_names              = ["rtdb", "repair"]
   writer_names              = ["rtdb", "repair"]
   pki                       = var.journal_pki
@@ -106,7 +106,7 @@ Local NVMe survives an EC2 reboot. EC2 stop, hibernation, termination and disk l
 
 Use the three endpoint slots in their original order. Add capacity by provisioning a separate three-keeper cluster and assigning new streams to its journal URL, or qualify a larger single-NVMe type and replace one keeper at a time. Use the replacement procedure for each instance-type, AMI or subnet replacement within the same release.
 
-Install a new release as a fresh cluster with the same image digest in all three slots. Initialize a new journal and configure its clients with the matching release, journal URL and trust anchor. Replace only the development data belonging to that journal.
+Install a new release as a fresh cluster with one image digest for all keepers. Initialize a new journal and configure its clients with the matching release, journal URL and trust anchor. Replace only the development data belonging to that journal.
 
 Changes to bootstrap data, including the allowlists and limits, replace the affected EC2 instances. Stage them by targeting a single DNS record and its instance per operation, using the replacement procedure between operations. Review the plan for exactly one instance replacement before proceeding. For certificate renewal, restart each healthy keeper in turn during the last 30 days of its 90-day certificate and verify that the UUID is unchanged and the new expiry has advanced.
 

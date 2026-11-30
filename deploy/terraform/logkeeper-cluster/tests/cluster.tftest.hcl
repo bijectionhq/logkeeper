@@ -33,7 +33,7 @@ variables {
   ami_id                    = "ami-0123456789abcdef0"
   dns_zone_name             = "fixture.internal"
   image_repository_name     = "logkeeper"
-  image_digests             = [for i in range(3) : "sha256:${sha256(tostring(i))}"]
+  image_digest              = "sha256:${sha256("logkeeper")}"
   client_names              = ["rtdb"]
   writer_names              = ["ingestor"]
   pki = {
@@ -183,11 +183,11 @@ run "three_private_endpoints" {
 
   assert {
     condition = alltrue([
-      endswith(aws_ssm_parameter.image["1"].value, "@${var.image_digests[0]}"),
-      endswith(aws_ssm_parameter.image["2"].value, "@${var.image_digests[1]}"),
-      endswith(aws_ssm_parameter.image["3"].value, "@${var.image_digests[2]}"),
+      endswith(aws_ssm_parameter.image["1"].value, "@${var.image_digest}"),
+      endswith(aws_ssm_parameter.image["2"].value, "@${var.image_digest}"),
+      endswith(aws_ssm_parameter.image["3"].value, "@${var.image_digest}"),
     ])
-    error_message = "Each keeper must use its own staged image digest."
+    error_message = "Every keeper must use the cluster image digest."
   }
 
   assert {
