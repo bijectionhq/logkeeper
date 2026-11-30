@@ -13,10 +13,15 @@ and includes the seed in a failing history or recovery assertion.
 
 `seeded_stream_journal` runs one stream on three keepers (ensemble slots 1 to 3) with two
 writer identities plus an observer. Each seed picks a fault profile by its remainder modulo
-11. In order, the profiles cover request loss, reply loss, duplication, delay, partition,
-crash before write, loss of an unsynced write, a torn write, crash after sync, a disk loss
-with a reconfiguration onto a spare, and normal delivery. Packet delivery and response delays
-are independently jittered in every profile. The loss profiles discard packets and the
+12. In order, the profiles cover request loss, reply loss, duplication, delay, partition,
+crash before write, loss of an unsynced write, a torn write, crash after sync, a damaged
+synced WAL frame, a disk loss with a reconfiguration onto a spare, and normal delivery.
+The damaged-frame profile acknowledges two records on the target and one other keeper, flips a
+seed-chosen bit in a synced frame carrying one of them (alternately the earlier record, whose
+frame later valid frames follow, and the later one), and restarts the target. The target must
+refuse to open rather than reopen with a shorter history; it is then lost like a lost disk, and
+the stream is reconfigured onto the spare as in the disk-loss profile. Packet delivery and
+response delays are independently jittered in every profile. The loss profiles discard packets and the
 duplication profile delivers a second copy after the original response. The stream ends with
 a `Delete` link and a re-create attempt. A competing seal runs in a subset of
 the schedules.

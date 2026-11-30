@@ -36,7 +36,7 @@ const LIMITS: ContractLimits = ContractLimits {
     stream_quota_bytes: 512,
     max_append_bytes: usize::MAX,
 };
-const FAULTS: [Fault; 9] = [
+const FAULTS: [Fault; 10] = [
     Fault::RequestLoss,
     Fault::ReplyLoss,
     Fault::Duplicate,
@@ -46,6 +46,7 @@ const FAULTS: [Fault; 9] = [
     Fault::LoseUnsynced,
     Fault::Tear,
     Fault::CrashAfterSync,
+    Fault::DamageSynced,
 ];
 
 type Outcome = journal_contract::Result<Value>;
@@ -175,7 +176,9 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     let target = ENSEMBLE[(random(&mut rng) % 3) as usize];
     let profile = seed % (FAULTS.len() as u64 + 2);
     let fault = FAULTS.get(profile as usize).copied();
-    let replacing = profile == FAULTS.len() as u64;
+    let damaging = matches!(fault, Some(Fault::DamageSynced));
+    // Both profiles lose `target` and reconfigure the stream onto the learner.
+    let replacing = profile == FAULTS.len() as u64 || damaging;
     let network = Network::new(
         seed,
         Limits {
@@ -216,17 +219,51 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         Lsn(1)
     );
     sleep(45).await;
+    if damaging {
+        assert_eq!(
+            position(
+                history
+                    .call(&old, &OLD, Op::Append(E1, Lsn(2), vec![second.clone()]))
+                    .await
+            ),
+            Lsn(2)
+        );
+        sleep(45).await;
+    }
 
     if replacing {
-        network.lose_disk(target);
+        if damaging {
+            // Alternate between the earlier record, whose frame later frames follow, and the later one.
+            let damaged = if seed / (FAULTS.len() as u64 + 2) % 2 == 0 {
+                &first
+            } else {
+                &second
+            };
+            let refused = network.damage_synced(target, damaged, random(&mut rng));
+            for (at, bytes) in history.acknowledged() {
+                assert!(
+                    refused || network.copies(&[target], *STREAM, at, &bytes, false) == 1,
+                    "durability: keeper reopened without acknowledged record {at:?} after damage to a synced WAL frame (seed {seed})"
+                );
+            }
+            assert!(
+                refused,
+                "a keeper whose synced WAL frame was damaged must refuse to open (seed {seed})"
+            );
+        } else {
+            network.lose_disk(target);
+        }
         network.isolate(None);
         let survivors: Vec<_> = ENSEMBLE.into_iter().filter(|&id| id != target).collect();
         network.restart_survivors();
-        assert_eq!(
-            network.copies(&survivors, *STREAM, Lsn(1), &first, false),
-            1,
-            "disk loss witness must begin repair with one copy (seed {seed})"
-        );
+        for (at, bytes) in history.acknowledged() {
+            assert_eq!(
+                network.copies(&survivors, *STREAM, at, &bytes, false),
+                1,
+                "lost keeper's witness must begin repair with one copy of {at:?} (seed {seed})"
+            );
+        }
+        let acknowledged = Lsn(history.acknowledged().len() as u64);
         // The learner enrolls in the lost keeper's zone. A writer seals,
         // adopting the surviving copy, and reconfigures the stream onto it.
         let zone = ["a", "b", "c"][ENSEMBLE.iter().position(|&id| id == target).unwrap()];
@@ -234,7 +271,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         let next = ENSEMBLE.map(|id| if id == target { LEARNER } else { id });
         assert_eq!(
             position(history.call(&new, &NEW, Op::Seal(E2)).await),
-            Lsn(1),
+            acknowledged,
             "the seal adopts the surviving copy (seed {seed})"
         );
         assert_eq!(
@@ -243,22 +280,24 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
             "reconfiguration failed (seed {seed})"
         );
         network.hit("keeper reconfiguration");
-        assert_eq!(
-            network.copies(&survivors, *STREAM, Lsn(1), &first, false),
-            2,
-            "durability: both survivors must hold the record after reconfiguration (seed {seed})"
-        );
-        assert_eq!(
-            network.copies(&[LEARNER], *STREAM, Lsn(1), &first, false),
-            1,
-            "durability: the learner must hold the record before it joins (seed {seed})"
-        );
+        for (at, bytes) in history.acknowledged() {
+            assert_eq!(
+                network.copies(&survivors, *STREAM, at, &bytes, false),
+                2,
+                "durability: both survivors must hold {at:?} after reconfiguration (seed {seed})"
+            );
+            assert_eq!(
+                network.copies(&[LEARNER], *STREAM, at, &bytes, false),
+                1,
+                "durability: the learner must hold {at:?} before it joins (seed {seed})"
+            );
+        }
         ensemble = next;
         reader = writer(&network, &READER, ensemble);
         // The old writer was fenced by the seal: its append cannot commit.
         assert!(
             matches!(
-                Op::Append(E1, Lsn(2), vec![payload(seed, 5)])
+                Op::Append(E1, Lsn(acknowledged.0 + 1), vec![payload(seed, 5)])
                     .call(&old, *STREAM)
                     .await,
                 Err(JournalError::Fenced { .. } | JournalError::Unavailable)
@@ -402,6 +441,8 @@ async fn seeded_stream_journal() {
             "reopened WAL",
             "disk loss",
             "keeper reconfiguration",
+            "damaged frame before valid frames",
+            "damaged WAL refused",
         ]) {
             assert!(
                 coverage.contains_key(event),

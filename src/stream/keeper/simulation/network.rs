@@ -32,6 +32,8 @@ pub(super) enum Fault {
     LoseUnsynced,
     Tear,
     CrashAfterSync,
+    /// Not armed on a request: `seed_run` damages a synced frame of a stopped keeper.
+    DamageSynced,
 }
 
 impl Fault {
@@ -46,6 +48,7 @@ impl Fault {
             Self::LoseUnsynced => "lost unsynced write",
             Self::Tear => "torn WAL write",
             Self::CrashAfterSync => "crash after WAL sync",
+            Self::DamageSynced => "damaged synced WAL frame",
         }
     }
 }
@@ -239,24 +242,76 @@ impl Network {
 
     pub(super) fn lose_disk(&self, keeper: KeeperId) {
         let mut state = self.state.lock();
-        assert!(
-            state.lost.replace(keeper).is_none(),
-            "one disk loss per run"
-        );
         let lost = state.nodes[slot(keeper)].take().expect("lost keeper was running");
-        if let Some(trace) = &mut state.trace {
+        let images = state.trace.as_mut().map(|trace| trace.images(&lost));
+        drop(lost);
+        fs::remove_dir_all(self.root.path().join(keeper.0.to_string())).unwrap();
+        self.mark_lost(&mut state, keeper, images);
+        state.hit("disk loss");
+    }
+
+    /// Stop `keeper`, flip one bit in a synced WAL frame carrying the entry that holds
+    /// `payload`, and restart it. `pick` chooses the frame and the bit. A keeper that refuses
+    /// to open is lost like a lost disk; returns whether it refused.
+    pub(super) fn damage_synced(&self, keeper: KeeperId, payload: &Bytes, pick: u64) -> bool {
+        let mut state = self.state.lock();
+        let running = state.nodes[slot(keeper)].take().expect("damaged keeper was running");
+        let images = state.trace.as_mut().map(|trace| trace.images(&running));
+        drop(running);
+        let dir = self.root.path().join(keeper.0.to_string());
+        let mut frames = Vec::new();
+        for entry in fs::read_dir(dir.join("segments")).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            let holding = frames_holding(&bytes, payload);
+            frames.extend(holding.into_iter().map(|body| (path.clone(), body)));
+        }
+        frames.sort_by_key(|(path, body)| (path.clone(), body.start));
+        assert!(!frames.is_empty(), "no synced WAL frame holds the record to damage");
+        let (path, body) = &frames[(pick % frames.len() as u64) as usize];
+        let mut bytes = fs::read(path).unwrap();
+        bytes[body.start + (pick >> 16) as usize % body.len()] ^= 1 << ((pick >> 8) % 8);
+        if body.end < bytes.len() {
+            state.hit("damaged frame before valid frames");
+        }
+        fs::write(path, bytes).unwrap();
+        state.hit(Fault::DamageSynced.name());
+        match Engine::open_test(&dir, keeper, self.limits, Arc::new(Allow)) {
+            Ok(engine) => {
+                state.nodes[slot(keeper)] = Some(engine);
+                false
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData,
+                    "a damaged WAL must be refused as invalid data: {error}"
+                );
+                self.mark_lost(&mut state, keeper, images);
+                state.hit("damaged WAL refused");
+                true
+            }
+        }
+    }
+
+    /// Count `keeper`, whose durable images were `images`, as lost for good and start the learner.
+    fn mark_lost(
+        &self,
+        state: &mut State,
+        keeper: KeeperId,
+        images: Option<BTreeMap<StreamId, String>>,
+    ) {
+        assert!(state.lost.replace(keeper).is_none(), "one lost keeper per run");
+        if let (Some(trace), Some(images)) = (&mut state.trace, images) {
             let absent = trace_image(None, KeeperId(0), &mut Vec::new());
-            for before in trace.images(&lost).values() {
+            for before in images.values() {
                 trace.rows.push(format!("lose 0 {} 0 {before} {absent}", keeper.0));
             }
             trace.durable[slot(keeper)] = None;
         }
-        drop(lost);
-        fs::remove_dir_all(self.root.path().join(keeper.0.to_string())).unwrap();
         if state.nodes[slot(LEARNER)].is_none() {
             state.nodes[slot(LEARNER)] = Some(self.open(LEARNER));
         }
-        state.hit("disk loss");
     }
 
     pub(super) fn restart_survivors(&self) {
@@ -845,4 +900,39 @@ pub(super) fn random(seed: &mut u64) -> u64 {
     bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
     bits ^ (bits >> 31)
+}
+
+
+/// The body ranges of the frames in `segment` that carry an entry holding `payload`.
+fn frames_holding(segment: &[u8], payload: &[u8]) -> Vec<std::ops::Range<usize>> {
+    use super::super::wal_bytes::{FRAME_HEADER_BYTES, decode_fragment};
+    // The fragment flags of `wal.rs`.
+    const START: u8 = 1;
+    const END: u8 = 2;
+    let mut holding = Vec::new();
+    let mut open: BTreeMap<u128, (Vec<u8>, Vec<std::ops::Range<usize>>)> = BTreeMap::new();
+    let mut at = 0;
+    while at < segment.len() {
+        let len = u32::from_be_bytes(segment[at..at + 4].try_into().unwrap()) as usize;
+        let body = at + FRAME_HEADER_BYTES..at + FRAME_HEADER_BYTES + len;
+        at = body.end;
+        let (stream, flags, fragment) =
+            decode_fragment(&segment[body.clone()]).expect("a synced frame decodes");
+        if flags & START != 0 {
+            open.insert(stream, Default::default());
+        }
+        // A segment's continuation marker belongs to no entry.
+        let Some((entry, frames)) = open.get_mut(&stream) else {
+            continue;
+        };
+        entry.extend_from_slice(fragment);
+        frames.push(body);
+        if flags & END != 0 {
+            let (entry, frames) = open.remove(&stream).unwrap();
+            if entry.windows(payload.len()).any(|window| window == payload) {
+                holding.extend(frames);
+            }
+        }
+    }
+    holding
 }
