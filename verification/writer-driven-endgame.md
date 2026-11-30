@@ -259,6 +259,12 @@ genesis and ID live in the RTDB binding, next to the anchor.
 
 ### 4.3 Stream formats
 
+**Keyed opening evidence.**
+`StreamKey` addresses an exact key within a journal and a commissioned namespace.
+Its stream ID is the first 128 bits of `SHA-256("logkeeper/stream-key/v1\0" ‖ journal ‖ namespace ‖ key)`, independent of the chosen placement.
+`OpeningClaim` binds that address to the full initial placement descriptor and verifies its exact signed inclusion under the namespace's stream and the journal anchor.
+Keepers must enforce a single opening decision for each key before issuing its proof.
+
 All integers are big-endian, all hashes are SHA-256 and all signatures are Ed25519. Each
 domain string ends in a NUL byte.
 

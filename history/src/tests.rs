@@ -210,6 +210,41 @@ fn tree(stream: StreamId, epochs: &[u64]) -> Tree<Leaf> {
 }
 
 #[test]
+fn opening_receipt_binds_the_exact_namespace_key_and_placement() {
+    use sha2::{Digest as _, Sha256};
+
+    let fleet = Fleet::new(3);
+    let anchor = fleet.anchor();
+    let mut namespace = Stream::new(&fleet, &anchor);
+    namespace.seal(&fleet, 1, 0);
+    let key = StreamKey::new(JOURNAL.0, namespace.id(), [5; 32]).unwrap();
+    let a = genesis(JOURNAL, &writer(), 73, LinkIndex(0), &anchor.ensemble());
+    let b = genesis(JOURNAL, &Identity::from_static("urn:logkeeper:writer:peer"), 74, LinkIndex(0), &anchor.ensemble());
+    let opening = OpeningClaim::new(key, &a).unwrap();
+    let rival = OpeningClaim::new(key, &b).unwrap();
+    assert_eq!(opening.key.stream_id(), rival.key.stream_id());
+    assert_ne!(opening, rival);
+    assert_ne!(a.stream_id(), b.stream_id());
+    assert_eq!(OpeningClaim::decode(&opening.bytes()).unwrap(), opening);
+
+    let mut leaf = leaf(namespace.id(), 1, 1);
+    leaf.payload_sha256 = Sha256::digest(opening.bytes()).into();
+    let mut records = Tree::default();
+    records.append(leaf.clone()).unwrap();
+    let head = namespace.head(&fleet, &records, 1, 1, &[fleet.id(0), fleet.id(1)]);
+    let receipt = Inclusion { leaf, path: Vec::new(), cut: namespace.cut(head, &records, 1) };
+    opening.verify(&anchor, &a, &receipt).unwrap();
+    assert!(opening.verify(&anchor, &b, &receipt).is_err());
+    assert!(rival.verify(&anchor, &b, &receipt).is_err());
+    let foreign_key = StreamKey::new(JOURNAL.0, namespace.id(), [6; 32]).unwrap();
+    assert_ne!(key.stream_id(), foreign_key.stream_id());
+    assert!(OpeningClaim::new(foreign_key, &a).unwrap().verify(&anchor, &a, &receipt).is_err());
+    let foreign_namespace = StreamKey::new(JOURNAL.0, StreamId(1), [5; 32]).unwrap();
+    assert_ne!(key.stream_id(), foreign_namespace.stream_id());
+    assert!(OpeningClaim::new(foreign_namespace, &a).unwrap().verify(&anchor, &a, &receipt).is_err());
+}
+
+#[test]
 fn stream_ids_match_the_contract_and_depend_on_every_genesis_byte() {
     let fleet = Fleet::new(3);
     let ensemble = [0, 1, 2].map(|index| fleet.member(index));

@@ -12,11 +12,14 @@ use std::{fmt, future::Future, pin::Pin, time::Duration};
 pub mod conformance;
 
 mod file;
+mod key;
 pub mod reference;
 mod state;
 mod timer;
 
-/// A stream's identity: the digest of its genesis. Never reused after `delete`.
+pub use key::StreamKey;
+
+/// A stream's identity. Never reused after `delete`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamId(pub u128);

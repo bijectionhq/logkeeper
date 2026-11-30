@@ -9,6 +9,7 @@ mod archive;
 mod chain;
 mod encoding;
 mod genesis;
+mod opening;
 pub mod merkle;
 mod proof;
 mod share;
@@ -16,7 +17,7 @@ mod share;
 use std::fmt;
 
 pub use journal_contract::{
-    BoxFuture, Epoch, Genesis, Identity, JournalError, Lsn, Page, Result, StreamId, stream_id,
+    BoxFuture, Epoch, Genesis, Identity, JournalError, Lsn, Page, Result, StreamId, StreamKey, stream_id,
 };
 
 pub use chain::{
@@ -25,6 +26,7 @@ pub use chain::{
 pub use genesis::{
     Anchor, Enrolled, Ensemble, Member, Roster, StreamGenesis, genesis, valid_ensemble,
 };
+pub use opening::OpeningClaim;
 pub use proof::{Archive, Authority, Consistency, Cut, Inclusion, Leaf, Timing};
 pub use share::{
     CERTIFICATE_SIGNERS, Certificate, Share, Signer, Statement, TreeHead, sign_round,
