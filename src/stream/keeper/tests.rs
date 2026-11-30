@@ -336,6 +336,7 @@ impl Harness {
             .map(|request| work(&CLIENT, request))
             .unzip();
         self.engine.process(pending).unwrap();
+        self.engine.drain_proofs();
         results
             .into_iter()
             .map(|mut result| match result.try_recv() {

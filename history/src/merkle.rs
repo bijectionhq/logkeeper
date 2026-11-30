@@ -4,7 +4,7 @@
 //! A leaf hashes as `SHA-256(0x00 ‖ leaf)` and a node as
 //! `SHA-256(0x01 ‖ left ‖ right)`. The empty tree's root is `SHA-256("")`.
 
-use std::{fmt, io, sync::Arc};
+use std::{fmt, io, ops::Range, sync::Arc};
 
 use sha2::{Digest as _, Sha256};
 
@@ -270,12 +270,14 @@ impl<L: MerkleLeaf> Tree<L> {
     }
 
     pub fn inclusion(&self, at: Lsn, size: u64) -> Result<Vec<Digest>, ReadError> {
-        if at.0 == 0 || at.0 > size || size > self.size() {
+        if size > self.size() {
             return Err(ProofError::Position.into());
         }
-        let mut path = Vec::new();
-        Reader::new(self).inclusion_path(0, at.0 - 1, size, &mut path)?;
-        Ok(path)
+        let mut reader = Reader::new(self);
+        inclusion_ranges(at, size)?
+            .into_iter()
+            .map(|range| Ok(reader.root_range(range.start, range.end - range.start)?))
+            .collect()
     }
 
     pub fn consistency(
@@ -283,14 +285,14 @@ impl<L: MerkleLeaf> Tree<L> {
         earlier_size: u64,
         later_size: u64,
     ) -> Result<Vec<Digest>, ReadError> {
-        if earlier_size > later_size || later_size > self.size() {
+        if later_size > self.size() {
             return Err(ProofError::Position.into());
         }
-        let mut path = Vec::new();
-        if earlier_size != 0 {
-            Reader::new(self).consistency_path(0, earlier_size, later_size, true, &mut path)?;
-        }
-        Ok(path)
+        let mut reader = Reader::new(self);
+        consistency_ranges(earlier_size, later_size)?
+            .into_iter()
+            .map(|range| Ok(reader.root_range(range.start, range.end - range.start)?))
+            .collect()
     }
 }
 
@@ -350,52 +352,57 @@ impl<'a, L: MerkleLeaf> Reader<'a, L> {
             self.root_range(start + split, size - split)?,
         ))
     }
+}
 
-    fn inclusion_path(
-        &mut self,
-        start: u64,
-        index: u64,
-        size: u64,
-        path: &mut Vec<Digest>,
-    ) -> io::Result<()> {
-        if size == 1 {
-            return Ok(());
-        }
-        let split = split(size);
-        if index < split {
-            self.inclusion_path(start, index, split, path)?;
-            path.push(self.root_range(start + split, size - split)?);
-        } else {
-            self.inclusion_path(start + split, index - split, size - split, path)?;
-            path.push(self.root_range(start, split)?);
-        }
-        Ok(())
+/// The disjoint zero-based ranges whose roots form an inclusion proof, in
+/// proof order. A reader may hash them in position order and rearrange the roots.
+pub fn inclusion_ranges(at: Lsn, size: u64) -> Result<Vec<Range<u64>>, ProofError> {
+    if at.0 == 0 || at.0 > size {
+        return Err(ProofError::Position);
     }
+    let mut path = Vec::new();
+    let (mut start, mut end) = (0, size);
+    let index = at.0 - 1;
+    while end - start > 1 {
+        let mid = start + split(end - start);
+        if index < mid {
+            path.push(mid..end);
+            end = mid;
+        } else {
+            path.push(start..mid);
+            start = mid;
+        }
+    }
+    path.reverse();
+    Ok(path)
+}
 
-    fn consistency_path(
-        &mut self,
-        start: u64,
-        earlier: u64,
-        size: u64,
-        known: bool,
-        path: &mut Vec<Digest>,
-    ) -> io::Result<()> {
-        if earlier == size {
-            if !known {
-                path.push(self.root_range(start, size)?);
-            }
-            return Ok(());
-        }
-        let split = split(size);
-        if earlier <= split {
-            self.consistency_path(start, earlier, split, known, path)?;
-            path.push(self.root_range(start + split, size - split)?);
-        } else {
-            self.consistency_path(start + split, earlier - split, size - split, false, path)?;
-            path.push(self.root_range(start, split)?);
-        }
-        Ok(())
+/// The disjoint zero-based ranges whose roots form a consistency proof, in
+/// proof order.
+pub fn consistency_ranges(earlier: u64, later: u64) -> Result<Vec<Range<u64>>, ProofError> {
+    if earlier > later {
+        return Err(ProofError::Position);
     }
+    let mut path = Vec::new();
+    if earlier == 0 {
+        return Ok(path);
+    }
+    let (mut start, mut end) = (0, later);
+    while earlier < end {
+        let mid = start + split(end - start);
+        if earlier <= mid {
+            path.push(mid..end);
+            end = mid;
+        } else {
+            path.push(start..mid);
+            start = mid;
+        }
+    }
+    if start != 0 {
+        path.push(start..end);
+    }
+    path.reverse();
+    Ok(path)
 }
 
 /// The right edge of an append-only tree: the root of every maximal aligned

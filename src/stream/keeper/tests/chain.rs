@@ -925,6 +925,17 @@ fn proof_reads_serve_leaves_paths_and_consistency() {
         merkle::verify_consistency(1, 2, earlier, root(stream, &payloads), &path),
         Ok(())
     );
+    assert!(matches!(
+        test.send(entries(
+            stream,
+            1,
+            3,
+            vec![records(&[b"unpublished"])],
+            2,
+            1
+        )),
+        Reply::Appended { tail: Lsn(3), .. }
+    ));
     assert_eq!(
         test.send(Request::Path {
             stream,
@@ -933,6 +944,120 @@ fn proof_reads_serve_leaves_paths_and_consistency() {
         }),
         Reply::Refused(Refusal::AboveHead { head: Lsn(2) }),
         "proofs stop at the committed head"
+    );
+}
+
+#[test]
+fn large_history_proofs_yield_to_an_unrelated_write_after_restart() {
+    const SIZE: u64 = 1285;
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.writer(*B);
+    let payloads = [b"record".as_slice(); SIZE as usize];
+    assert!(matches!(
+        test.send(entries(
+            *A,
+            1,
+            1,
+            vec![Entry::Link(seal_link(*A)), records(&payloads)],
+            SIZE,
+            1,
+        )),
+        Reply::Appended {
+            tail: Lsn(SIZE),
+            ..
+        }
+    ));
+    assert_eq!(
+        test.send(trim(*A, 1, 900)),
+        Reply::Trimmed { floor: Lsn(901) }
+    );
+    // The durable trimmed prefix is intact. A torn tail must be filled from
+    // retained records when the proof is the first read after reopening.
+    let path = test
+        .dir
+        .path()
+        .join("history")
+        .join(format!("{:032x}.leaves", A.0));
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    let record_bytes = file.metadata().unwrap().len() / SIZE;
+    file.set_len(1000 * record_bytes + 1).unwrap();
+    drop(file);
+    let mut test = reopen(test);
+    let mut tree = merkle::Tree::default();
+    tree.extend((1..=SIZE).map(|at| leaf(*A, at, b"record")))
+        .unwrap();
+
+    let at = Lsn(257);
+    let size = Lsn(1103);
+    let earlier = Lsn(511);
+    let later = Lsn(SIZE - 2);
+    let (path, mut proved) = work(
+        &CLIENT,
+        Request::Path {
+            stream: *A,
+            at,
+            size,
+        },
+    );
+    let (consistency, mut consistent) = work(
+        &CLIENT,
+        Request::Consistency {
+            stream: *A,
+            earlier,
+            later,
+        },
+    );
+    test.engine
+        .process(VecDeque::from([path, consistency]))
+        .unwrap();
+    test.engine.advance_proof();
+    assert!(matches!(
+        proved.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let (mutation, mut written) = work(&CLIENT, append(*B, 1, 1, &[b"unrelated"], 0));
+    test.engine.process(VecDeque::from([mutation])).unwrap();
+    assert_eq!(
+        written.try_recv().unwrap().0.map(bare),
+        Ok(appended(Lsn(1)))
+    );
+    assert!(matches!(
+        proved.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    test.engine.drain_proofs();
+    let Reply::Path { leaf, path } = proved.try_recv().unwrap().0.unwrap() else {
+        panic!("the keeper supplies a path after the trim");
+    };
+    assert_eq!(leaf, tree.leaf(at).unwrap().unwrap());
+    assert_eq!(path, tree.inclusion(at, size.0).unwrap());
+    assert_eq!(
+        merkle::verify_inclusion(
+            at.0,
+            leaf.hash(),
+            size.0,
+            tree.root_at(size.0).unwrap(),
+            &path
+        ),
+        Ok(())
+    );
+    let Reply::Consistency { root, path } = consistent.try_recv().unwrap().0.unwrap() else {
+        panic!("the keeper supplies consistency after the trim");
+    };
+    assert_eq!(root, tree.root_at(earlier.0).unwrap());
+    assert_eq!(path, tree.consistency(earlier.0, later.0).unwrap());
+    assert_eq!(
+        merkle::verify_consistency(
+            earlier.0,
+            later.0,
+            root,
+            tree.root_at(later.0).unwrap(),
+            &path,
+        ),
+        Ok(())
     );
 }
 
@@ -994,6 +1119,14 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         Reply::Refused(Refusal::Gap { head: Lsn(0) })
     );
     let mut learner = reopen(learner);
+    assert_eq!(
+        learner.send(Request::Path {
+            stream,
+            at: Lsn(3),
+            size: Lsn(4)
+        }),
+        Reply::Refused(Refusal::Gap { head: Lsn(0) }),
+    );
     learner.send(Request::Seal {
         stream,
         epoch: Epoch(2),
@@ -1381,9 +1514,40 @@ fn reads_reach_a_stored_certified_head_above_the_head() {
         );
         let path = test.send(Request::Path {
             stream,
-            at: Lsn(3),
-            size: Lsn(3),
+            at: Lsn(2),
+            size: Lsn(2),
         });
         assert_eq!(matches!(path, Reply::Path { .. }), served == 3, "{path:?}");
+        let beyond = Reply::Refused(Refusal::AboveHead {
+            head: Lsn(served as u64),
+        });
+        let consistent = test.send(Request::Consistency {
+            stream,
+            earlier: Lsn(1),
+            later: Lsn(3),
+        });
+        if served == 3 {
+            let Reply::Consistency {
+                root: earlier,
+                path,
+            } = consistent
+            else {
+                panic!("a verified certified suffix supplies consistency");
+            };
+            assert_eq!(
+                merkle::verify_consistency(1, 3, earlier, certified, &path),
+                Ok(())
+            );
+        } else {
+            assert_eq!(consistent, beyond);
+        }
+        assert_eq!(
+            test.send(Request::Path {
+                stream,
+                at: Lsn(0),
+                size: Lsn(1)
+            }),
+            beyond
+        );
     }
 }

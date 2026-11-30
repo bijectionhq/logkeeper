@@ -35,6 +35,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use self::{
+    ledger::proof::{Proof, ProofQuery},
     rules::Decision,
     state::Stream,
     wal::{FRAME_OVERHEAD, MAX_IDENTITY_BYTES, Round, Wal},
@@ -49,6 +50,8 @@ use super::{
 };
 
 type CallResult = Result<Reply, TransportError>;
+
+const MAX_PENDING_PROOFS: usize = 64;
 
 /// Optional policy for the authenticated certificate identity.
 pub trait SealPolicy: Send + Sync + 'static {
@@ -367,6 +370,7 @@ struct Engine {
     clock: Option<Arc<dyn TimedOriginalClock>>,
     stages: timed::Stages,
     ledger: ledger::Ledger,
+    proofs: VecDeque<(Proof, Done)>,
     metrics: Arc<metrics::Metrics>,
 }
 
@@ -421,6 +425,7 @@ impl Engine {
             clock,
             stages,
             ledger: ledger::Ledger::open(path)?,
+            proofs: VecDeque::new(),
             metrics: Arc::new(metrics::Metrics::new(path.to_owned())),
         })
     }
@@ -445,6 +450,7 @@ impl Engine {
             Rotation,
             Scrape(oneshot::Sender<metrics::Gauges>),
             Work(Vec<Work>),
+            Proof,
         }
         self.maintain()?;
         loop {
@@ -454,6 +460,7 @@ impl Engine {
                     _ = self.wal.rotation_ready() => Some(Event::Rotation),
                     Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
                     first = incoming.recv() => first.map(Event::Work),
+                    _ = std::future::ready(()), if !self.proofs.is_empty() => Some(Event::Proof),
                 }
             });
             match event {
@@ -470,8 +477,39 @@ impl Engine {
                     self.complete_rotation()?;
                     self.maintain()?;
                 }
+                Some(Event::Proof) => {}
                 None => return Ok(()),
             }
+            // Give proofs a slice even under steady writes, and check for
+            // newly admitted writes before running another slice.
+            self.advance_proof();
+        }
+    }
+
+    fn advance_proof(&mut self) {
+        let Some((proof, done)) = self.proofs.front_mut() else {
+            return;
+        };
+        if done.is_closed() {
+            self.proofs.pop_front();
+            return;
+        }
+        let answer = match proof.advance(self.streams.get(&proof.stream), &mut self.wal.reader) {
+            Ok(None) => return,
+            Ok(Some(reply)) => Ok(reply),
+            Err(error) => {
+                self.metrics.corrupt(&error);
+                Err(TransportError::TimedOut)
+            }
+        };
+        let (_, done) = self.proofs.pop_front().expect("the current proof");
+        let _ = done.send((answer, None));
+    }
+
+    #[cfg(test)]
+    fn drain_proofs(&mut self) {
+        while !self.proofs.is_empty() {
+            self.advance_proof();
         }
     }
 
@@ -602,13 +640,30 @@ impl Engine {
                 replies.push(reply(work.done, (Ok(listed), None)));
                 continue;
             }
-            if let Request::Leaves { stream, .. }
-            | Request::Path { stream, .. }
-            | Request::Consistency { stream, .. } = work.request
-            {
+            if let Some((stream, query)) = ProofQuery::of(&work.request) {
+                // Capture the cut in arrival order. The run loop starts the
+                // scan after this round's preceding changes are durable.
+                let answer = match self.ledger.proof(stream, self.streams.get(&stream), query) {
+                    Ok(proof) if self.proofs.len() < MAX_PENDING_PROOFS => {
+                        self.proofs.push_back((proof, work.done));
+                        continue;
+                    }
+                    Ok(_) => Err(TransportError::TimedOut),
+                    Err(refusal) => Ok(Reply::Refused(refusal)),
+                };
+                replies.push(reply(work.done, (answer, None)));
+                continue;
+            }
+            if let Request::Leaves { stream, from, max } = work.request {
                 let answer = self
                     .ledger
-                    .read(stream, self.streams.get(&stream), &work.request, &mut self.wal.reader)
+                    .page(
+                        stream,
+                        self.streams.get(&stream),
+                        from,
+                        max,
+                        &mut self.wal.reader,
+                    )
                     .map_err(|error| {
                         self.metrics.corrupt(&error);
                         TransportError::TimedOut
