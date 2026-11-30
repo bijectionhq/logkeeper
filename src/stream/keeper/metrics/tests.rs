@@ -305,7 +305,15 @@ async fn a_cluster_exports_every_series_the_alerts_and_dashboard_name() {
     let mut rendered = BTreeSet::new();
     for keeper in cluster.keepers() {
         let exporter = cluster.metrics_address(keeper).unwrap();
-        let answer = http(exporter, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        // A delete commits on a majority: the third keeper applies it a moment later.
+        let mut answer = String::new();
+        for _ in 0..100 {
+            answer = http(exporter, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            if answer.contains("logkeeper_streams{role=\"deleted\"} 1\n") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
         assert!(
