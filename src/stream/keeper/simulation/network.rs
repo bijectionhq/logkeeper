@@ -407,6 +407,9 @@ impl Network {
         };
         let rounds = engine.wal.rounds.len();
         let outcome = engine.process(VecDeque::from([work]));
+        if outcome.is_ok() {
+            engine.drain_proofs();
+        }
         let mut record = |reply: Option<&CallResult>, engine: &Engine| {
             if let (Some(trace), Some((caller, before))) = (&mut state.trace, &before) {
                 let after = trace.images(engine);

@@ -16,6 +16,8 @@
 //! Departed and deleted streams remove their file. Design:
 //! `verification/writer-driven-endgame.md`, sections 4.4, 5.3 and 8.
 
+pub(super) mod proof;
+
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -24,10 +26,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_history::{
-    Leaf, Timing,
-    merkle::{Frontier, Tree},
-};
+use journal_history::{Leaf, Timing, TreeHead, merkle::Frontier};
 use sha2::{Digest as _, Sha256};
 
 use super::{
@@ -259,14 +258,7 @@ impl Ledger {
         reader: &mut ExtentReader,
     ) -> io::Result<Vec<Leaf>> {
         let view = &state.view;
-        let Some(certified) = view
-            .certified
-            .as_ref()
-            .and_then(|certificate| certificate.statement.head().copied())
-            .filter(|head| {
-                head.stream == id && view.head.0 < head.size && head.size <= view.tail.0
-            })
-        else {
+        let Some(certified) = certified_suffix(id, state) else {
             return Ok(Vec::new());
         };
         if state.deleted || state.departed {
@@ -293,14 +285,13 @@ impl Ledger {
         })
     }
 
-    /// Answer a proof read: `Leaves`, `Path` or `Consistency`. Any holder
-    /// serves it, members, learners and lone survivors alike, through its head
-    /// or the certified head above it ([`Self::above_head`]).
-    pub(super) fn read(
+    /// Answer a `Leaves` page through the keeper's head or certified suffix.
+    pub(super) fn page(
         &mut self,
         id: StreamId,
         state: Option<&Stream>,
-        request: &Request,
+        from: Lsn,
+        max: u32,
         reader: &mut ExtentReader,
     ) -> io::Result<Reply> {
         let refuse = |refusal| Ok(Reply::Refused(refusal));
@@ -323,72 +314,19 @@ impl Ledger {
         } else {
             head.0
         };
-        let stored = file.ingested;
-        let leaves = |from: u64, through: u64| -> io::Result<Vec<Leaf>> {
-            let mut leaves = read_leaves(&file.path, id, from, through.min(stored))?;
-            leaves.extend(
-                above
-                    .iter()
-                    .filter(|leaf| (from.max(stored + 1)..=through).contains(&leaf.at.0))
-                    .copied(),
-            );
-            Ok(leaves)
-        };
-        let tree = |size: u64| -> io::Result<Tree<Leaf>> {
-            let mut tree = Tree::default();
-            tree.extend(leaves(1, size)?)
-                .map_err(|_| invalid("damaged history ledger"))?;
-            Ok(tree)
-        };
-        let gap = Refusal::Gap {
-            head: Lsn(ingested),
-        };
-        let beyond = Refusal::AboveHead { head };
-        match *request {
-            Request::Leaves { from, max, .. } => {
-                if from.0 == 0 || from > head {
-                    return refuse(beyond);
-                }
-                if from.0 > ingested {
-                    return refuse(gap);
-                }
-                let max = (max as usize).clamp(1, LEAF_PAGE) as u64;
-                let end = head.0.min(ingested).min(from.0 + max - 1);
-                Ok(Reply::Leaves {
-                    leaves: leaves(from.0, end)?,
-                })
-            }
-            Request::Path { at, size, .. } => {
-                if at.0 == 0 || at > size || size > head {
-                    return refuse(beyond);
-                }
-                if size.0 > ingested {
-                    return refuse(gap);
-                }
-                let tree = tree(size.0)?;
-                match (tree.leaf(at)?, tree.inclusion(at, size.0)) {
-                    (Some(leaf), Ok(path)) => Ok(Reply::Path { leaf, path }),
-                    _ => refuse(beyond),
-                }
-            }
-            Request::Consistency { earlier, later, .. } => {
-                if earlier > later || later > head {
-                    return refuse(beyond);
-                }
-                if later.0 > ingested {
-                    return refuse(gap);
-                }
-                let tree = tree(later.0)?;
-                match (
-                    tree.root_at(earlier.0),
-                    tree.consistency(earlier.0, later.0),
-                ) {
-                    (Ok(root), Ok(path)) => Ok(Reply::Consistency { root, path }),
-                    _ => refuse(beyond),
-                }
-            }
-            _ => refuse(Refusal::Unauthorized),
+        if from.0 == 0 || from > head {
+            return refuse(Refusal::AboveHead { head });
         }
+        if from.0 > ingested {
+            return refuse(Refusal::Gap { head: Lsn(ingested) });
+        }
+        let max = (max as usize).clamp(1, LEAF_PAGE) as u64;
+        let end = head.0.min(ingested).min(from.0.saturating_add(max - 1));
+        let mut leaves = read_leaves(&file.path, id, from.0, end.min(file.ingested))?;
+        let start = from.0.saturating_sub(file.ingested + 1) as usize;
+        let stop = end.saturating_sub(file.ingested) as usize;
+        leaves.extend_from_slice(&above[start..stop]);
+        Ok(Reply::Leaves { leaves })
     }
 
     /// Fill the gap below the floor with a Sync's `leaves`, which start at the
@@ -539,6 +477,14 @@ impl Ledger {
             let _ = fs::remove_file(seeding.path);
         }
     }
+}
+
+fn certified_suffix(id: StreamId, state: &Stream) -> Option<TreeHead> {
+    let view = &state.view;
+    view.certified
+        .as_ref()
+        .and_then(|certificate| certificate.statement.head().copied())
+        .filter(|head| head.stream == id && view.head.0 < head.size && head.size <= view.tail.0)
 }
 
 fn file_name(id: StreamId, extension: &str) -> String {
