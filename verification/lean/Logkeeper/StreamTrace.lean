@@ -306,8 +306,12 @@ def observe (row : Row) (verb : String) (fields : List Nat) : Except String Proj
   match verb, fields, row.reply with
   | "check", _, .checked view => check (view == before) "check reports the view"
   | "read", [origin, _], .records floor head positions =>
-      check (floor == before.floor && head == before.head && before.floor ≤ origin &&
-        checkRecords origin before.head positions) "read returns committed records"
+      -- A keeper serves above its published head up to the newest certified head it
+      -- stores when its own records match that head's root (section 9). The trace does
+      -- not carry the certified size, so the served head is only bounded by the tail.
+      check (floor == before.floor && before.head ≤ head && head ≤ before.tail &&
+        before.floor ≤ origin && checkRecords origin head positions)
+        "read returns committed records"
   | "recover", [epoch, origin, _], .records floor _ positions =>
       check (promisedTo row epoch && floor == before.floor && before.floor ≤ origin &&
         checkRecords origin before.tail positions) "recover returns accepted records"

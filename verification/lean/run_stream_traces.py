@@ -307,7 +307,7 @@ CONTROLS = [
      lambda r: r.__setitem__("after", r["before"]), "trim effect"),
     ("check-misreports", kind("check"), lambda r: r["view"].update(synced=r["view"]["synced"] + 1),
      "check reports the view"),
-    ("read-uncommitted", kind("read", lambda r: r["before"]["view"]["head"] < r["before"]["view"]["tail"]
+    ("read-uncommitted", kind("read", lambda r: r["reply"][2] < r["before"]["view"]["tail"]
                               and r["positions"]),
      lambda r: r["positions"].extend(range(r["positions"][-1] + 1, r["before"]["view"]["tail"] + 1)),
      "read returns committed records"),
