@@ -113,6 +113,24 @@ run "three_private_endpoints" {
   }
 
   override_resource {
+    target          = aws_secretsmanager_secret.keeper["1"]
+    override_during = plan
+    values          = { arn = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:logkeeper/fixture/keeper-1/key-asdfgh" }
+  }
+
+  override_resource {
+    target          = aws_secretsmanager_secret.keeper["2"]
+    override_during = plan
+    values          = { arn = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:logkeeper/fixture/keeper-2/key-asdfgh" }
+  }
+
+  override_resource {
+    target          = aws_secretsmanager_secret.keeper["3"]
+    override_during = plan
+    values          = { arn = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:logkeeper/fixture/keeper-3/key-asdfgh" }
+  }
+
+  override_resource {
     target          = aws_secretsmanager_secret.client["ingestor"]
     override_during = plan
     values          = { arn = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:fixture-client-ingestor-asdfgh" }
