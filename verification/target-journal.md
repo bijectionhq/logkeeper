@@ -675,6 +675,10 @@ happened and the spare is unseeded, because the copy completes before the move.
 
 ### 5.4 In-flight appends and the Fenced invariant
 
+A trim and a replica change take turns under the same placement lock.
+A trim waits for an in-progress change before choosing its quorum.
+A change started after a trim copies the advanced floor and bookmark into its learner before admission.
+
 A live writer's reconfiguration never fences it:
 - entries before the link commit on a majority of the old ensemble;
 - entries after it commit on a majority of the new one.

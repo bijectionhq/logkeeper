@@ -330,6 +330,14 @@ impl Writer {
             Ok(active) => active,
             Err(error) => return Err(self.authority(stream, epoch, error).await),
         };
+        // A concurrent learner could otherwise join with the old floor after we
+        // acknowledged the trim on the ensemble it just replaced.
+        let _placement = active.reconfiguring.read().await;
+        // A cancelled change may release the lock with its link still unsettled.
+        if active.state.lock().proposer.tip() != stream.chain_head() {
+            return Err(JournalError::Unavailable);
+        }
+        let ensemble = stream.ensemble();
         let head = active.head();
         let required = through.max(bookmark.unwrap_or(through));
         if through <= head && required <= head {
@@ -346,7 +354,7 @@ impl Writer {
                     bookmark,
                 },
                 stream.id,
-                stream.ensemble(),
+                ensemble,
             ),
             Some(driver::RPC_TIMEOUT),
         )

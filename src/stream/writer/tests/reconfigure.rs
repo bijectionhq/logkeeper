@@ -94,6 +94,41 @@ async fn reconfigured_at(network: &Arc<Network>, keeper: KeeperId) -> Lsn {
 }
 
 #[tokio::test(start_paused = true)]
+async fn trim_waits_for_the_new_ensemble_to_govern() {
+    let (network, writer) = opened(5).await;
+    for n in 1..=3 {
+        assert_eq!(append(&writer, E1, n).await, Ok(Lsn(n)));
+    }
+    let synced = Gate::new();
+    network.fault(K[3], Kind::Sync, Fault::HoldReply(synced.clone()));
+    let change = writer.reconfigure(*STREAM, 2, K[3]);
+    tokio::pin!(change);
+    tokio::select! {
+        _ = synced.reached() => {}
+        result = &mut change => panic!("move finished before learner catch-up: {result:?}"),
+    }
+
+    let trim = writer.trim_with_bookmark(*STREAM, E1, Lsn(1), Lsn(3));
+    tokio::pin!(trim);
+    tokio::select! {
+        result = &mut trim => panic!("trim returned before placement settled: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    assert!(network.calls(Kind::Trim).is_empty());
+
+    synced.release();
+    assert_eq!(change.await, Ok(()));
+    assert_eq!(trim.await, Ok(()));
+    let trim_targets = network.calls(Kind::Trim);
+    assert!(!trim_targets.is_empty());
+    assert!(trim_targets.iter().all(|keeper| NEW.contains(keeper)));
+    network
+        .until(|| network.view(K[3], *STREAM).unwrap().bookmark == Some(Lsn(3)))
+        .await;
+    assert_eq!(network.view(K[3], *STREAM).unwrap().floor, Lsn(2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn rebalance_moves_a_healthy_stream_to_new_capacity_without_losing_acks() {
     let (network, writer) = opened(6).await;
     network
