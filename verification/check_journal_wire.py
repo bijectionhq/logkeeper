@@ -28,6 +28,13 @@ def table(spec, heading):
     return re.findall(r"^\| `([^`]+)` \|", section, re.MULTILINE)
 
 
+def replace_in(spec, heading, old, new):
+    """Replace the first `old` at or after `heading`, which must exist."""
+    start = spec.index(f"\n{heading}\n")
+    index = spec.index(old, start)
+    return spec[:index] + new + spec[index + len(old):]
+
+
 def check_promise(wire, spec):
     body = re.search(r"^pub struct StreamView \{\n(.*?)^\}", wire, re.MULTILINE | re.DOTALL)[1]
     field = re.search(r"^    pub (promised: [^\n]+),$", body, re.MULTILINE)[1]
@@ -70,18 +77,20 @@ def main():
                         raise
                 else:
                     raise ValueError(f"{heading}: omission of {signature} went undetected")
-        for old, new, message in (
-            ("proposal: u128", "proposal: Option<u128>", "Requests: missing Seal"),
-            ("promised: Option<(Epoch, Identity, u128)>",
+        for mutate, label, message in (
+            (lambda text: replace_in(text, "### Requests", "proposal: u128", "proposal: Option<u128>"),
+             "proposal: Option<u128>", "Requests: missing Seal"),
+            (lambda text: text.replace("`promised: Option<(Epoch, Identity, u128)>`",
+                                       "`promised: Option<(Epoch, Identity)>`", 1),
              "promised: Option<(Epoch, Identity)>", "StreamView: a promise must contain"),
         ):
             try:
-                check(wire, spec.replace(old, new, 1))
+                check(wire, mutate(spec))
             except ValueError as error:
                 if not str(error).startswith(message):
                     raise
             else:
-                raise ValueError(f"proposal control went undetected: {new}")
+                raise ValueError(f"proposal control went undetected: {label}")
     except (ValueError, TypeError, IndexError) as error:
         sys.exit(str(error))
     print(f"wire specification: {checked} variants and promise checked, "

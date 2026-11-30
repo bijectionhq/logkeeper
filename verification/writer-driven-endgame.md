@@ -8,9 +8,11 @@
   `dev/doc/rtdb-multi-writer-driven.md`, requirements A1–A8 and H1–H9) and by the
   deletion audit.
 
-It amends `target-journal.md` and supersedes `writer-driven-repair.md` and
-`writer-driven-authenticated.md`. Implementation agents follow it. Section 17 lists the
-decisions left to the owner.
+It amended the earlier target journal and superseded the notes on automatic repair and
+authenticated history. Implementation agents followed it. [`target-journal.md`](target-journal.md)
+now describes the system as built, with these notes folded in; this file stays as the design
+record: the reasoning, the implementation waves (section 16) and the deletion order (section
+15). Section 17 lists the owner decisions.
 
 Base: `writer-driven/land` (`2dff94d9`), which merges `main` and contains
 `writer-driven/authenticated` and `af9a1dc4` ("report an append as Fenced only when no

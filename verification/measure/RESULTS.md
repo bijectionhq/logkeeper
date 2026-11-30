@@ -1,5 +1,7 @@
 # Stream journal measurements
 
+> These runs date from before the writer-driven endgame (chained authority, writer-driven reconfiguration and batch append). The sweeper they time was replaced by `Writer::reconfigure`; [`HEAD-TO-HEAD.md`](HEAD-TO-HEAD.md) holds the comparison with the deleted consensus backend.
+
 ## Host and method
 
 The measurements ran on a Mac mini (Mac18,5, Apple M6, 12 CPU cores, 24 GiB RAM, macOS 27.0 build 26A425). All processes, the proxy, and the keeper WALs shared the host and its internal APFS SSD. The host also ran other builds during the evaluation. Absolute tail latency is specific to this setup.
