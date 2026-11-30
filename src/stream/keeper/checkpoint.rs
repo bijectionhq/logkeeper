@@ -26,7 +26,6 @@ use crate::stream::{
 };
 
 // Pack numbers occupy the low 63 bits. A timed extent uses the high bit.
-// Legacy readers reject a flagged extent.
 const TIMED_EXTENT: u64 = 1 << 63;
 
 #[derive(Default)]

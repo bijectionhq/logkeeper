@@ -18,7 +18,7 @@ use vstd::prelude::*;
 
 pub(super) const INDEX_HEADER_BYTES: usize = 24;
 pub(super) const EXTENT_BYTES: usize = 32;
-pub(super) const INDEX_MAGIC: [u8; 8] = *b"LKPACK01";
+pub(super) const INDEX_MAGIC: [u8; 8] = *b"LKPACK02";
 
 #[cfg(verus_keep_ghost)]
 verus! {

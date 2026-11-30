@@ -61,9 +61,8 @@ logkeeper keeper --config /etc/logkeeper/keeper.json
 
 The process serves until SIGINT or SIGTERM. A restart replays the WAL suffix after the last
 checkpoint before it serves, and it signs its committed links again if it restarted before
-a checkpoint. Upgrade one keeper at a time and check `logkeeper_streams` and the WAL round
-latency before the next. A rolling restart loses no committed data, and a keeper that is down
-leaves each stream with two copies, so do not stop a second keeper of any ensemble.
+a checkpoint. When restarting keepers on the same release, bring each keeper back into
+service before stopping a second keeper of any ensemble.
 
 ## Start a journal
 
@@ -222,5 +221,5 @@ digest-pinned image. [`deploy/README.md`](../deploy/README.md) has the full proc
 6. Wire the alerts and the dashboard, and run the repairer with a writer identity.
 
 To replace a keeper after a disk loss, replace only its instance, then follow the
-[repair](#repair) steps. A software upgrade changes one `image_digests` entry, restarts one
-host and checks the keeper before the next.
+[repair](#repair) steps. See [release replacement](../deploy/README.md#scale-and-replace-a-release)
+for bringing up a new software release.

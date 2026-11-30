@@ -63,7 +63,7 @@ variable "image_repository_name" {
 }
 
 variable "image_digests" {
-  description = "Logkeeper multi-platform image index digests for endpoints 1, 2 and 3. Change one entry at a time."
+  description = "Logkeeper multi-platform image index digests for endpoints 1, 2 and 3. Use the same release digest in all three slots."
   type        = tuple([string, string, string])
 
   validation {

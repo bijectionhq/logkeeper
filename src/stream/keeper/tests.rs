@@ -1173,6 +1173,15 @@ fn existing_keeper_directory_rejects_identity_change_and_missing_wal() {
     let Harness { engine, dir } = test;
     drop(engine);
     assert!(Engine::open_test(dir.path(), MEMBERS[1], Limits::default(), Arc::new(Allow)).is_err());
+    let identity = dir.path().join("KEEPER");
+    let current_identity = fs::read(&identity).unwrap();
+    fs::write(&identity, MEMBERS[0].0.to_be_bytes()).unwrap();
+    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
+        .err()
+        .expect("accepted a retired keeper format with only a WAL");
+    assert_eq!(error.to_string(), "unsupported keeper storage format");
+    fs::write(identity, current_identity).unwrap();
+
     fs::remove_file(segment).unwrap();
     assert!(Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).is_err());
 }
@@ -1336,7 +1345,7 @@ fn wal_and_checkpoint_headers_match_the_existing_format() {
     );
 
     let next = 0x0102_0304_0506_0708;
-    let expected = b"LKPACK01\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x00\x02\xe6\x8c\xf8\xc5";
+    let expected = b"LKPACK02\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x00\x02\xe6\x8c\xf8\xc5";
     assert_eq!(
         &checkpoint_bytes::encode_index_header(next, 2),
         expected,
@@ -1352,6 +1361,9 @@ fn wal_and_checkpoint_headers_match_the_existing_format() {
             "accepted a torn index header at {cut}"
         );
     }
+    let mut retired = *expected;
+    retired[..8].copy_from_slice(b"LKPACK01");
+    assert!(checkpoint_bytes::decode_index_header(&retired).is_none());
     let mut corrupt = *expected;
     corrupt[20] ^= 1;
     assert!(

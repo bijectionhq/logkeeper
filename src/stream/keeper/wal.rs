@@ -29,6 +29,7 @@ const MAX_ENTRY_BYTES: usize = MAX_FRAME_BYTES + 4 + MAX_IDENTITY_BYTES;
 const START: u8 = 1;
 const END: u8 = 2;
 const CONTINUED: u8 = 4;
+const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP02";
 
 pub(super) struct Wal {
     _lock: File,
@@ -259,9 +260,15 @@ impl Wal {
         let segment_dir = data.join("segments");
         directories(&segment_dir)?;
         let identity = data.join("KEEPER");
+        let mut identity_bytes = [0; 24];
+        identity_bytes[..KEEPER_MAGIC.len()].copy_from_slice(KEEPER_MAGIC);
+        identity_bytes[KEEPER_MAGIC.len()..].copy_from_slice(&keeper.0.to_be_bytes());
         let mut paths = segments(&segment_dir)?;
         match fs::read(&identity) {
-            Ok(id) if id == keeper.0.to_be_bytes() && !paths.is_empty() => {}
+            Ok(record) if !record.starts_with(KEEPER_MAGIC) => {
+                return Err(invalid("unsupported keeper storage format"));
+            }
+            Ok(record) if record == identity_bytes && !paths.is_empty() => {}
             Ok(_) => return Err(invalid("keeper identity differs or its WAL is missing")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let empty_initial = paths.is_empty()
@@ -276,7 +283,7 @@ impl Wal {
                     new_segment(&segment_dir, 0, false)?;
                     paths.insert(0, segment_path(&segment_dir, 0));
                 }
-                atomic_file(&identity, |file| file.write_all(&keeper.0.to_be_bytes()))?;
+                atomic_file(&identity, |file| file.write_all(&identity_bytes))?;
             }
             Err(error) => return Err(error),
         }
