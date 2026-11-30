@@ -342,7 +342,8 @@ pub(super) struct Stream {
     /// When the promised proposer last changed this copy. Not persisted: a
     /// restart counts as a change.
     pub touched: Instant,
-    /// The committed cut this keeper last made round statements for.
+    /// The durable cut at the end of the previous journal round, used as the
+    /// baseline for round statements.
     pub signed: (Lsn, LinkIndex),
 }
 
@@ -1101,7 +1102,7 @@ impl Stream {
         self.image_charge(self.view.floor.max(floor), Lsn(start))
     }
 
-    fn staged_floor(&self, floor: Lsn) -> Lsn {
+    pub(super) fn staged_floor(&self, floor: Lsn) -> Lsn {
         self.staging
             .as_ref()
             .map_or(floor, |staging| staging.floor.max(floor))

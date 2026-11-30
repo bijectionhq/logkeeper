@@ -309,6 +309,9 @@ impl Wal {
                 &mut fragments,
             )?;
         }
+        for state in states.values_mut() {
+            state.signed = (state.view.head, state.view.chain_head);
+        }
         let file = OpenOptions::new().append(true).open(path)?;
         let bytes = file.metadata()?.len();
         let orphaned = index.find_orphans(data)?;

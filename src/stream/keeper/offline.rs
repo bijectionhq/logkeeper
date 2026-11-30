@@ -315,7 +315,13 @@ pub fn verify(data: &Path, keeper: KeeperId) -> io::Result<Verification> {
             })
         };
         let reader = &mut wal.reader;
-        if !state.deleted && !state.departed {
+        let live = !state.deleted && !state.departed;
+        let mut ledger_ok = live;
+        if live {
+            if let Err(error) = ledger.audit_frontier(id) {
+                problem(format!("the history frontier does not verify: {error}"));
+                ledger_ok = false;
+            }
             for at in state.view.floor.0..=state.view.tail.0 {
                 if at == 0 {
                     continue;
@@ -383,7 +389,7 @@ pub fn verify(data: &Path, keeper: KeeperId) -> io::Result<Verification> {
         if chain.digest(head.link) != Some(head.digest) {
             problem("the certified head's link digest differs from the chain".to_owned());
         }
-        if state.deleted || state.departed {
+        if !ledger_ok {
             continue;
         }
         ledger.ingest(id, state, reader, u64::MAX)?;

@@ -7,9 +7,10 @@
 //! leaf. The ledger never changes the keeper's stream state or WAL, so it
 //! needs no rollback.
 //!
-//! The leaves of retained records can be recomputed after a crash, so ordinary
-//! ingestion does not sync. A trim is decided only after the leaves it discards
-//! are durable. A keeper that never held a prefix (a learner, or a lagging
+//! The leaves of retained records can be recomputed after a crash. Periodic
+//! durable frontier checkpoints bound the tail scanned on first use. A trim
+//! is decided only after its leaf prefix and frontier are durable. A keeper
+//! that never held a prefix (a learner, or a lagging
 //! keeper that synced past a trimmed prefix) has a gap below its floor. A Sync
 //! fills it from its first missing leaf; the leaves install once the root over
 //! them and the keeper's own records equals the stored certified head's.
@@ -32,12 +33,18 @@ use sha2::{Digest as _, Sha256};
 use super::{
     durability::{sync_data, sync_directory},
     state::{ExtentReader, Stream},
+    wal::atomic_file,
 };
 use crate::stream::wire::*;
 
 const DIRECTORY: &str = "history";
 const LEAF_BYTES: usize = 129;
 const RECORD_BYTES: usize = 4 + LEAF_BYTES;
+pub(super) const FRONTIER_INTERVAL: u64 = 4096;
+const FRONTIER_MAGIC: &[u8; 8] = b"LKFRTIER";
+const FRONTIER_HEADER: usize = 8 + 16 + 8;
+const MAX_FRONTIER_BYTES: usize = FRONTIER_HEADER + u64::BITS as usize * 32 + 4;
+const SEED_COPY_RECORDS: usize = 256;
 /// Most leaves one `Leaves` reply carries.
 pub(super) const LEAF_PAGE: usize = 1024;
 
@@ -65,13 +72,43 @@ struct Leaves {
     path: PathBuf,
     ingested: u64,
     frontiers: Frontiers,
-    dirty: bool,
+    durable: u64,
+    torn: bool,
+    #[cfg(test)]
+    replayed: u64,
+}
+
+impl Leaves {
+    fn append(&mut self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        if self.torn {
+            file.set_len(leaf_offset(self.ingested)?)?;
+        }
+        self.torn = true;
+        write(&mut file)?;
+        self.torn = false;
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, id: StreamId) -> io::Result<()> {
+        if self.ingested > self.durable {
+            // Publish coverage only after the exact leaf prefix is durable.
+            sync_data(&File::open(&self.path)?)?;
+            let frontier = encode_frontier(id, &self.frontiers.history);
+            atomic_file(&self.path.with_extension("frontier"), |file| {
+                file.write_all(&frontier)
+            })?;
+            self.durable = self.ingested;
+        }
+        Ok(())
+    }
 }
 
 /// Leaves `first..next` received in a Sync, staged on disk, not yet verified.
 struct Seeding {
     path: PathBuf,
     file: File,
+    first: u64,
     next: u64,
     frontiers: Frontiers,
 }
@@ -83,16 +120,18 @@ impl Ledger {
             fs::create_dir_all(&directory)?;
             sync_directory(data)?;
         }
-        // Unverified seeds do not survive a restart. The writer syncs them again.
+        // Unpublished files do not survive a restart. Sync the directory so a
+        // frontier visible after a process crash stays published on power loss.
         for entry in fs::read_dir(&directory)? {
             let path = entry?.path();
             if path
                 .extension()
-                .is_some_and(|extension| extension == "seed")
+                .is_some_and(|extension| extension == "seed" || extension == "tmp")
             {
                 fs::remove_file(path)?;
             }
         }
+        sync_directory(&directory)?;
         Ok(Self {
             directory,
             files: HashMap::new(),
@@ -109,29 +148,60 @@ impl Ledger {
         reader: &mut ExtentReader,
         through: u64,
     ) -> io::Result<()> {
+        // Reads inside a journal round can see its pending WAL entries.
+        self.ingest_through(id, state, reader, through, false)
+    }
+
+    /// Ingest once the WAL covering this view is durable.
+    pub(super) fn ingest_durable(
+        &mut self,
+        id: StreamId,
+        state: &Stream,
+        reader: &mut ExtentReader,
+    ) -> io::Result<()> {
+        self.ingest_through(id, state, reader, u64::MAX, true)
+    }
+
+    fn ingest_through(
+        &mut self,
+        id: StreamId,
+        state: &Stream,
+        reader: &mut ExtentReader,
+        through: u64,
+        wal_durable: bool,
+    ) -> io::Result<()> {
         if state.deleted || state.departed {
             return Ok(());
         }
         let file = load(&mut self.files, &self.directory, id, state)?;
-        let limit = through.min(state.view.head.0);
-        let mut bytes = Vec::new();
-        while file.ingested < limit {
-            let at = file.ingested + 1;
-            if at < state.view.floor.0 {
-                break;
-            }
-            let leaf = leaf_of(state, id, Lsn(at), reader)?;
-            bytes.extend_from_slice(&encode_leaf(&leaf));
-            file.frontiers.push(&leaf);
-            file.ingested = at;
+        if wal_durable
+            && (file.ingested - file.durable >= FRONTIER_INTERVAL
+                || file.durable + 1 < state.view.floor.0)
+        {
+            file.checkpoint(id)?;
         }
-        if !bytes.is_empty() {
-            if let Err(error) = append(&file.path, &bytes) {
-                // The file may hold a torn suffix. Reload it before the next use.
-                self.files.remove(&id);
-                return Err(error);
+        let limit = through.min(state.view.head.0);
+        while file.ingested < limit && file.ingested + 1 >= state.view.floor.0 {
+            let base = if wal_durable {
+                file.durable
+            } else {
+                file.ingested
+            };
+            let boundary = base.saturating_add(FRONTIER_INTERVAL);
+            let end = limit.min(boundary);
+            let mut bytes = Vec::with_capacity((end - file.ingested) as usize * RECORD_BYTES);
+            let mut frontiers = file.frontiers.clone();
+            for at in file.ingested + 1..=end {
+                let leaf = leaf_of(state, id, Lsn(at), reader)?;
+                bytes.extend_from_slice(&encode_leaf(&leaf));
+                frontiers.push(&leaf);
             }
-            file.dirty = true;
+            file.append(|file| file.write_all(&bytes))?;
+            file.frontiers = frontiers;
+            file.ingested = end;
+            if wal_durable && end == boundary {
+                file.checkpoint(id)?;
+            }
         }
         Ok(())
     }
@@ -145,20 +215,15 @@ impl Ledger {
         through: Lsn,
         reader: &mut ExtentReader,
     ) -> io::Result<()> {
-        self.ingest(id, state, reader, through.0)?;
-        let file = load(&mut self.files, &self.directory, id, state)?;
-        if file.dirty {
-            sync_data(&File::open(&file.path)?)?;
-            file.dirty = false;
-        }
-        Ok(())
+        self.ingest_through(id, state, reader, through.0, true)?;
+        load(&mut self.files, &self.directory, id, state)?.checkpoint(id)
     }
 
     /// Forget a deleted or departed stream's leaves.
     pub(super) fn remove(&mut self, id: StreamId) {
         self.files.remove(&id);
         self.seeds.remove(&id);
-        for extension in ["leaves", "seed"] {
+        for extension in ["leaves", "frontier", "seed", "tmp"] {
             let _ = fs::remove_file(self.directory.join(file_name(id, extension)));
         }
     }
@@ -170,7 +235,7 @@ impl Ledger {
             return Ok(false);
         }
         let file = load(&mut self.files, &self.directory, id, state)?;
-        Ok(file.ingested + 1 >= state.view.floor.0)
+        Ok(file.durable + 1 >= state.view.floor.0)
     }
 
     /// Whether the stream's ledger is loaded and lacks leaves below its floor.
@@ -182,7 +247,12 @@ impl Ledger {
             && self
                 .files
                 .get(&id)
-                .is_some_and(|file| file.ingested + 1 < state.view.floor.0)
+                .is_some_and(|file| file.durable + 1 < state.view.floor.0)
+    }
+
+    #[cfg(test)]
+    pub(in crate::stream::keeper) fn replayed_leaves(&self, id: StreamId) -> u64 {
+        self.files[&id].replayed
     }
 
     /// The root of the committed leaves through `size`, or `None` when the
@@ -329,67 +399,39 @@ impl Ledger {
         Ok(Reply::Leaves { leaves })
     }
 
-    /// Fill the gap below the floor with a Sync's `leaves`, which start at the
-    /// first missing leaf. They install once they reach the floor and the root
-    /// over them and the keeper's own records through the stored certified
-    /// head equals that head's root.
+    /// Stage a Sync's leaves even before the completing Sync publishes its floor.
+    /// Install them only at the published floor, under the stored certified head.
     pub(super) fn fill(
         &mut self,
         id: StreamId,
         state: &Stream,
         reader: &mut ExtentReader,
-        leaves: &[Leaf],
+        requested_floor: Lsn,
+        mut leaves: &[Leaf],
     ) -> io::Result<()> {
-        let Some(first) = leaves.first() else {
-            return Ok(());
-        };
-        if state.deleted || state.departed {
+        if state.deleted || state.departed || (leaves.is_empty() && !self.seeds.contains_key(&id)) {
             return Ok(());
         }
-        let certified = state
-            .view
-            .certified
-            .as_ref()
-            .and_then(|certificate| certificate.statement.head().copied())
-            .filter(|head| head.stream == id);
-        self.seed(
-            id,
-            state,
-            reader,
-            first.at.0,
-            leaves,
-            certified.map(|head| head.size),
-            |_, roots| certified.is_some_and(|head| head.root == roots.history.root()),
-        )
-        .map(drop)
-    }
-
-    /// Stage leaves from `from`, restarting the seed when `from` is the first
-    /// missing leaf. Once the seed reaches the floor and `size` is known, the
-    /// frontiers through `size` over the seed and the keeper's own records go
-    /// to `accept`, and the seed installs when it accepts.
-    #[allow(clippy::too_many_arguments)]
-    fn seed(
-        &mut self,
-        id: StreamId,
-        state: &Stream,
-        reader: &mut ExtentReader,
-        from: u64,
-        leaves: &[Leaf],
-        size: Option<u64>,
-        accept: impl FnOnce(u64, &Frontiers) -> bool,
-    ) -> io::Result<Result<u64, Refusal>> {
         let floor = state.view.floor.0;
-        let local_head = state.view.head.0;
+        let target = requested_floor.0.max(floor);
         let file = load(&mut self.files, &self.directory, id, state)?;
-        let ingested = file.ingested;
-        if ingested + 1 >= floor {
+        let missing = file.ingested + 1;
+        if missing >= target {
+            if file.durable + 1 < floor {
+                file.checkpoint(id)?;
+            }
             self.abandon(id);
-            return Ok(Ok(ingested));
+            return Ok(());
         }
-        if from == ingested + 1 {
+        // A spare can already hold a prefix of the pages the writer sends.
+        if let Some(first) = leaves.first() {
+            let held = missing.saturating_sub(first.at.0).min(leaves.len() as u64);
+            leaves = &leaves[held as usize..];
+        }
+        if leaves.first().is_some_and(|leaf| leaf.at.0 == missing) {
             let path = self.directory.join(file_name(id, "seed"));
             let handle = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create(true)
                 .truncate(true)
@@ -399,77 +441,74 @@ impl Ledger {
                 Seeding {
                     path,
                     file: handle,
-                    next: ingested + 1,
+                    first: missing,
+                    next: missing,
                     frontiers: file.frontiers.clone(),
                 },
             );
         }
         let Some(seeding) = self.seeds.get_mut(&id) else {
-            return Ok(Err(Refusal::Gap {
-                head: Lsn(ingested),
-            }));
+            return Ok(());
         };
-        if from != seeding.next {
-            return Ok(Err(Refusal::Gap {
-                head: Lsn(seeding.next - 1),
-            }));
+        if seeding.first != missing {
+            self.abandon(id);
+            return Ok(());
+        }
+        if leaves.first().is_some_and(|leaf| leaf.at.0 != seeding.next) {
+            return Ok(());
         }
         let mut bytes = Vec::with_capacity(leaves.len() * RECORD_BYTES);
         let mut frontiers = seeding.frontiers.clone();
         let mut next = seeding.next;
         for leaf in leaves {
-            if leaf.stream != id || leaf.at.0 != next || next >= floor || !leaf.valid() {
+            if leaf.stream != id || leaf.at.0 != next || next >= target || !leaf.valid() {
                 self.abandon(id);
-                return Ok(Err(Refusal::Conflict {
-                    head: Lsn(ingested),
-                }));
+                return Ok(());
             }
             bytes.extend_from_slice(&encode_leaf(leaf));
             frontiers.push(leaf);
             next += 1;
         }
-        seeding.file.write_all(&bytes)?;
+        if let Err(error) = seeding.file.write_all(&bytes) {
+            self.abandon(id);
+            return Err(error);
+        }
         seeding.frontiers = frontiers;
         seeding.next = next;
-        let Some(size) = size.filter(|_| seeding.next == floor) else {
-            return Ok(Ok(ingested));
+        let Some(certified) = state
+            .view
+            .certified
+            .as_ref()
+            .and_then(|certificate| certificate.statement.head().copied())
+            .filter(|head| {
+                head.stream == id
+                    && next == floor
+                    && (floor - 1..=state.view.head.0).contains(&head.size)
+            })
+        else {
+            return Ok(());
         };
 
         // Install only leaves a certified root and this keeper's own retained
         // records confirm.
-        if size + 1 < floor || size > local_head {
-            return Ok(Ok(ingested));
-        }
         let mut extended = seeding.frontiers.clone();
-        for at in floor..=size {
+        for at in floor..=certified.size {
             extended.push(&leaf_of(state, id, Lsn(at), reader)?);
         }
-        if !accept(size, &extended) {
+        if extended.history.root() != certified.root {
             self.abandon(id);
-            return Ok(Err(Refusal::Conflict {
-                head: Lsn(ingested),
-            }));
+            return Ok(());
         }
-        // The staged bytes are read back through the page cache and become durable
-        // with the file's sync below, so the staging file itself needs no sync: a
-        // crash before that sync leaves at most a prefix of verified leaves, and an
-        // unverified seed is discarded on restart anyway.
-        let seeding = self.seeds.remove(&id).expect("staged seed");
-        let mut staged = Vec::new();
-        File::open(&seeding.path)?.read_to_end(&mut staged)?;
-        let file = loaded(&mut self.files, id)?;
-        if let Err(error) =
-            append(&file.path, &staged).and_then(|()| sync_data(&File::open(&file.path)?))
-        {
-            self.files.remove(&id);
-            return Err(error);
-        }
+        // Keep the old prefix in place. Only the exact, certified staged suffix
+        // is copied. The checkpoint publishes it before an admission can use it.
+        let mut seeding = self.seeds.remove(&id).expect("staged seed");
+        let copied = file.append(|out| copy_seed(id, &mut seeding, out));
+        let _ = fs::remove_file(&seeding.path);
+        copied?;
         file.frontiers = seeding.frontiers;
         file.ingested = floor - 1;
-        file.dirty = false;
-        let _ = fs::remove_file(&seeding.path);
-        self.ingest(id, state, reader, u64::MAX)?;
-        Ok(Ok(loaded(&mut self.files, id)?.ingested))
+        file.checkpoint(id)?;
+        self.ingest_durable(id, state, reader)
     }
 
     fn abandon(&mut self, id: StreamId) {
@@ -477,6 +516,51 @@ impl Ledger {
             let _ = fs::remove_file(seeding.path);
         }
     }
+
+    /// The offline verifier audits the old bytes a live load can skip.
+    pub(super) fn audit_frontier(&self, id: StreamId) -> io::Result<()> {
+        let path = self.directory.join(file_name(id, "leaves"));
+        let expected = read_frontier(&path, id)?;
+        if expected.size() == 0 {
+            return Ok(());
+        }
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut record = [0; RECORD_BYTES];
+        let mut actual = Frontier::default();
+        for at in 1..=expected.size() {
+            reader.read_exact(&mut record)?;
+            let leaf = decode_leaf(id, &record)
+                .filter(|leaf| leaf.at.0 == at)
+                .ok_or_else(|| invalid("damaged history ledger"))?;
+            actual.push(leaf.hash());
+        }
+        if actual != expected {
+            return Err(invalid("history ledger differs from its frontier"));
+        }
+        Ok(())
+    }
+}
+
+fn copy_seed(id: StreamId, seed: &mut Seeding, out: &mut File) -> io::Result<()> {
+    if seed.file.metadata()?.len() != leaf_offset(seed.next - seed.first)? {
+        return Err(invalid("incorrect staged history length"));
+    }
+    seed.file.rewind()?;
+    let mut buffer = [0; SEED_COPY_RECORDS * RECORD_BYTES];
+    let mut first = seed.first;
+    while first < seed.next {
+        let count = (seed.next - first).min(SEED_COPY_RECORDS as u64) as usize;
+        let bytes = &mut buffer[..count * RECORD_BYTES];
+        seed.file.read_exact(bytes)?;
+        for (index, record) in bytes.as_chunks::<RECORD_BYTES>().0.iter().enumerate() {
+            if decode_leaf(id, record).is_none_or(|leaf| leaf.at.0 != first + index as u64) {
+                return Err(invalid("damaged staged history leaf"));
+            }
+        }
+        out.write_all(bytes)?;
+        first += count as u64;
+    }
+    Ok(())
 }
 
 fn certified_suffix(id: StreamId, state: &Stream) -> Option<TreeHead> {
@@ -497,9 +581,9 @@ fn loaded(files: &mut HashMap<StreamId, Leaves>, id: StreamId) -> io::Result<&mu
         .ok_or_else(|| invalid("history ledger is not loaded"))
 }
 
-/// Load a stream's leaves on first use. A torn or damaged suffix is cut, and
-/// leaves above the keeper's head are dropped; both are recomputed from
-/// retained records or, below the floor, synced again.
+/// Resume from the durable frontier and scan at most one ordinary ingest batch.
+/// Bytes outside that batch, including a seed interrupted before publication,
+/// can be recreated from retained records or a new Sync.
 fn load<'a>(
     files: &'a mut HashMap<StreamId, Leaves>,
     directory: &Path,
@@ -508,7 +592,15 @@ fn load<'a>(
 ) -> io::Result<&'a mut Leaves> {
     if !files.contains_key(&id) {
         let path = directory.join(file_name(id, "leaves"));
+        let history = read_frontier(&path, id)?;
+        let durable = history.size();
+        // A first use can follow new decisions in this journal round. Bytes
+        // beyond the previous durable head could belong to a failed round.
+        let (Lsn(previous_head), _) = state.signed;
         let created = !path.exists();
+        if durable > previous_head || (durable != 0 && created) {
+            return Err(invalid("history frontier has no committed leaf prefix"));
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -520,39 +612,94 @@ fn load<'a>(
         }
         let mut leaves = Leaves {
             path,
-            ingested: 0,
-            frontiers: Frontiers::default(),
-            dirty: false,
+            ingested: durable,
+            frontiers: Frontiers { history },
+            durable,
+            torn: false,
+            #[cfg(test)]
+            replayed: 0,
         };
         let length = file.metadata()?.len();
-        {
+        let offset = leaf_offset(durable)?;
+        if length < offset {
+            return Err(invalid(
+                "history ledger is shorter than its durable frontier",
+            ));
+        }
+        if durable + 1 >= state.view.floor.0 {
+            let end = previous_head
+                .min(durable.saturating_add(FRONTIER_INTERVAL))
+                .min(length / RECORD_BYTES as u64);
+            file.seek(SeekFrom::Start(offset))?;
             let mut reader = BufReader::new(&mut file);
             let mut record = [0; RECORD_BYTES];
-            while (leaves.ingested + 1) * (RECORD_BYTES as u64) <= length
-                && leaves.ingested < state.view.head.0
-            {
+            for at in durable + 1..=end {
                 reader.read_exact(&mut record)?;
-                let Some(leaf) =
-                    decode_leaf(id, &record).filter(|leaf| leaf.at.0 == leaves.ingested + 1)
-                else {
+                #[cfg(test)]
+                {
+                    leaves.replayed += 1;
+                }
+                let Some(leaf) = decode_leaf(id, &record).filter(|leaf| leaf.at.0 == at) else {
                     break;
                 };
                 leaves.frontiers.push(&leaf);
-                leaves.ingested += 1;
+                leaves.ingested = at;
             }
         }
-        let kept = leaves.ingested * RECORD_BYTES as u64;
+        let kept = leaf_offset(leaves.ingested)?;
         if kept != length {
             file.set_len(kept)?;
-            leaves.dirty = true;
         }
         files.insert(id, leaves);
     }
     loaded(files, id)
 }
 
-fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    OpenOptions::new().append(true).open(path)?.write_all(bytes)
+fn leaf_offset(size: u64) -> io::Result<u64> {
+    size.checked_mul(RECORD_BYTES as u64)
+        .ok_or_else(|| invalid("invalid history ledger offset"))
+}
+
+fn encode_frontier(id: StreamId, frontier: &Frontier) -> Vec<u8> {
+    let mut bytes =
+        Vec::with_capacity(FRONTIER_HEADER + frontier.size().count_ones() as usize * 32 + 4);
+    bytes.extend_from_slice(FRONTIER_MAGIC);
+    bytes.extend_from_slice(&id.0.to_be_bytes());
+    bytes.extend_from_slice(&frontier.size().to_be_bytes());
+    for root in frontier.peaks() {
+        bytes.extend_from_slice(&root);
+    }
+    let crc = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&crc.to_be_bytes());
+    bytes
+}
+
+fn read_frontier(path: &Path, id: StreamId) -> io::Result<Frontier> {
+    let file = match File::open(path.with_extension("frontier")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Frontier::default()),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FRONTIER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let damaged = || invalid("damaged history frontier");
+    if !(FRONTIER_HEADER + 4..=MAX_FRONTIER_BYTES).contains(&bytes.len()) {
+        return Err(damaged());
+    }
+    let (body, crc) = bytes.split_at(bytes.len() - 4);
+    if crc32fast::hash(body).to_be_bytes() != crc
+        || &body[..8] != FRONTIER_MAGIC
+        || body[8..24] != id.0.to_be_bytes()
+    {
+        return Err(damaged());
+    }
+    let size = u64::from_be_bytes(body[24..FRONTIER_HEADER].try_into().unwrap());
+    let (peaks, extra) = body[FRONTIER_HEADER..].as_chunks::<32>();
+    if !extra.is_empty() {
+        return Err(damaged());
+    }
+    Frontier::from_peaks(size, peaks).ok_or_else(damaged)
 }
 
 fn read_leaves(path: &Path, id: StreamId, from: u64, through: u64) -> io::Result<Vec<Leaf>> {

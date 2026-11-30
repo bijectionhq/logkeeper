@@ -419,6 +419,25 @@ impl Frontier {
         self.size
     }
 
+    /// The roots of the maximal aligned subtrees, from left to right.
+    pub fn peaks(&self) -> impl Iterator<Item = Digest> + '_ {
+        self.peaks.iter().map(|&(_, root)| root)
+    }
+
+    /// Restores a frontier from the peaks of a prefix of `size` leaves.
+    pub fn from_peaks(size: u64, peaks: &[Digest]) -> Option<Self> {
+        if peaks.len() != size.count_ones() as usize {
+            return None;
+        }
+        let heights = (0..u64::BITS)
+            .rev()
+            .filter(|height| size & (1 << height) != 0);
+        Some(Self {
+            size,
+            peaks: heights.zip(peaks.iter().copied()).collect(),
+        })
+    }
+
     /// Appends one leaf hash.
     pub fn push(&mut self, leaf: Digest) {
         let mut node = (0, leaf);

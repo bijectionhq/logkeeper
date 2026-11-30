@@ -397,9 +397,6 @@ impl Engine {
             ));
         }
         let (mut wal, mut streams) = Wal::open(path, keeper)?;
-        for stream in streams.values_mut() {
-            stream.signed = (stream.view.head, stream.view.chain_head);
-        }
         // Own link shares are checkpointed, not logged: sign again every
         // committed link whose share the last checkpoint missed, so this keeper
         // serves its share of every link it committed.
@@ -616,7 +613,7 @@ impl Engine {
         let mut blocked = HashSet::new();
         let mut changed = HashSet::new();
         let mut replies: Vec<Pending> = Vec::new();
-        let mut fills: Vec<(StreamId, Vec<Leaf>)> = Vec::new();
+        let mut fills = Vec::new();
         let mut admitted = std::mem::take(pending);
         let reply = |done, response| Pending {
             done,
@@ -733,11 +730,10 @@ impl Engine {
                         continue;
                     }
                     Decision::Reply(answer) => {
-                        if let (Request::Sync { leaves, .. }, Reply::Synced { .. }) =
-                            (&work.request, &answer)
-                            && !leaves.is_empty()
+                        if let (Request::Sync { floor, leaves, .. }, Reply::Synced { .. }) =
+                            (&mut work.request, &answer)
                         {
-                            fills.push((id, leaves.clone()));
+                            fills.push((id, *floor, std::mem::take(leaves)));
                         }
                         replies.push(Pending {
                             stream: shared,
@@ -792,15 +788,38 @@ impl Engine {
                         continue;
                     }
                     Decision::Persist => {
-                        // The leaves a trim discards are durable before the trim is.
-                        if let (Request::Trim { through, .. }, Some(state)) = (&work.request, state)
-                            && self
-                                .ledger
-                                .prepare_trim(id, state, *through, &mut self.wal.reader)
-                                .is_err()
-                        {
-                            replies.push(reply(work.done, (Err(TransportError::TimedOut), None)));
-                            continue;
+                        if let Some(state) = state {
+                            let through = match &work.request {
+                                Request::Trim { through, .. } => Some(*through),
+                                Request::Sync {
+                                    floor, complete, ..
+                                } if *complete
+                                    || rules::installs_floor(&state.view, &work.request) =>
+                                {
+                                    let floor = state.staged_floor(*floor);
+                                    (floor > state.view.floor).then(|| Lsn(floor.0 - 1))
+                                }
+                                _ => None,
+                            };
+                            if let Some(through) = through {
+                                // Checkpoint only the leaves of a durable WAL view.
+                                if changed.contains(&id) {
+                                    blocked.insert(id);
+                                    pending.push_back(work);
+                                    continue;
+                                }
+                                if self
+                                    .ledger
+                                    .prepare_trim(id, state, through, &mut self.wal.reader)
+                                    .is_err()
+                                {
+                                    replies.push(reply(
+                                        work.done,
+                                        (Err(TransportError::TimedOut), None),
+                                    ));
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -841,10 +860,8 @@ impl Engine {
 
             let identity = work.seal_identity().cloned();
             let assigned = work.assigned();
-            if let Request::Sync { leaves, .. } = &mut work.request
-                && !leaves.is_empty()
-            {
-                fills.push((id, std::mem::take(leaves)));
+            if let Request::Sync { floor, leaves, .. } = &mut work.request {
+                fills.push((id, *floor, std::mem::take(leaves)));
             }
             let state = self.streams.entry(id).or_default();
             let deleted = state.deleted;
@@ -872,14 +889,16 @@ impl Engine {
             if state.deleted || state.departed {
                 self.ledger.remove(id);
             } else {
-                let _ = self.ledger.ingest(id, state, &mut self.wal.reader, u64::MAX);
+                let _ = self.ledger.ingest_durable(id, state, &mut self.wal.reader);
             }
         }
-        for (id, leaves) in fills {
+        for (id, floor, leaves) in fills {
             if let Some(state) = self.streams.get(&id) {
                 // A gap the leaves do not close leaves the ledger incomplete;
                 // the writer syncs them again.
-                let _ = self.ledger.fill(id, state, &mut self.wal.reader, &leaves);
+                let _ = self
+                    .ledger
+                    .fill(id, state, &mut self.wal.reader, floor, &leaves);
             }
         }
         self.sign(&changed, &mut replies)?;

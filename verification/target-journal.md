@@ -1033,9 +1033,18 @@ delete request.
   certificates.
 - **Ledger** (`DATA/history/<stream>.leaves`): CRC-framed leaves, always on. It is derived
   data beside the WAL, not part of the WAL or checkpoint formats, and holds committed
-  leaves only, so no rollback is needed. Leaves are ingested after each round (no sync),
-  and the leaves a `Trim` discards are synced first. A torn tail is cut on load and
-  recomputed from the retained records. Departed and deleted streams remove it.
+  leaves only, so no rollback is needed. Leaves are ingested after the round's WAL sync.
+  A CRC-framed `<stream>.frontier` holds the size and Merkle peaks of a durable leaf prefix.
+  The keeper syncs the leaves before replacing this file, at most 4,096 ordinary leaves
+  after the previous frontier and before a `Trim` or `Sync` can discard covered records.
+  First use reads that frontier and at most one batch after it. A torn tail is cut and
+  recomputed from retained records.
+  Sync pages stage in order, including before the completing Sync publishes its floor.
+  The keeper checks their combined root with its retained records against the stored
+  certified head, then streams the staged leaves into the ledger and publishes their
+  durable frontier before signing admission. An interrupted installation without a
+  published frontier leaves a gap that another Sync can fill. Departed and deleted
+  streams remove the leaves and the frontier.
 - **Chain**: the stream's genesis, its signed roster prefix and its own links live in its checkpoint row and in the WAL frames that installed them.
   Trim leaves these intact, so a lone survivor can supply every link needed to verify a proof against the anchor.
   A tombstone or departed copy keeps its row.
