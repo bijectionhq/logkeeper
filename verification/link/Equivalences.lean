@@ -151,10 +151,6 @@ theorem link_frame_decode_wire (bytes body : Bytes) (declared stored actual limi
 theorem link_fragment_wire (stream : Bytes) (flags : UInt8) :
     fragment_wire stream flags = FragmentWire stream flags := by rfl
 
-theorem link_index_wire (magic next count : Bytes) (word : Nat → Bytes) (crc : Bytes → Nat) :
-    index_wire magic next count word crc = IndexWire magic next count word crc := by
-  simp only [index_wire, IndexWire, List.append_assoc]
-
 theorem link_extent_wire (epoch sequence offset length crc : Bytes) :
     extent_wire epoch sequence offset length crc = ExtentWire epoch sequence offset length crc := by rfl
 

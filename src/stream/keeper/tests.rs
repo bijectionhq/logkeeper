@@ -1427,7 +1427,7 @@ fn checkpoint_delta_failure_keeps_the_prior_boundary() {
 }
 
 #[test]
-fn wal_and_checkpoint_headers_match_the_existing_format() {
+fn wal_frames_match_the_current_format() {
     let mut encoded = Vec::new();
     let stream = u128::from_be_bytes(core::array::from_fn(|index| index as u8));
     assert!(wal_bytes::encode_fragment(
@@ -1456,33 +1456,6 @@ fn wal_and_checkpoint_headers_match_the_existing_format() {
         wal_bytes::decode_frame(&corrupt, 64).is_none(),
         "accepted a corrupted frame CRC"
     );
-
-    let next = 0x0102_0304_0506_0708;
-    let expected = b"LKPACK02\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x00\x02\xe6\x8c\xf8\xc5";
-    assert_eq!(
-        &checkpoint_bytes::encode_index_header(next, 2),
-        expected,
-        "index header bytes changed"
-    );
-    assert_eq!(
-        checkpoint_bytes::decode_index_header(expected),
-        Some((next, 2))
-    );
-    for cut in 0..expected.len() {
-        assert!(
-            checkpoint_bytes::decode_index_header(&expected[..cut]).is_none(),
-            "accepted a torn index header at {cut}"
-        );
-    }
-    let mut retired = *expected;
-    retired[..8].copy_from_slice(b"LKPACK01");
-    assert!(checkpoint_bytes::decode_index_header(&retired).is_none());
-    let mut corrupt = *expected;
-    corrupt[20] ^= 1;
-    assert!(
-        checkpoint_bytes::decode_index_header(&corrupt).is_none(),
-        "accepted a corrupted index CRC"
-    );
 }
 
 #[test]
@@ -1501,6 +1474,15 @@ fn checkpoint_index_requires_every_byte() {
         assert!(!opens(), "index opened after truncation at byte {cut}");
     }
 
+    let mut wrong_magic = bytes.clone();
+    wrong_magic[0] ^= 1;
+    fs::write(&path, wrong_magic).unwrap();
+    assert!(!opens(), "index accepted an unknown manifest tag");
+    let mut bad_checksum = bytes.clone();
+    bad_checksum[8 + wal_bytes::FRAME_HEADER_BYTES] ^= 1;
+    fs::write(&path, bad_checksum).unwrap();
+    assert!(!opens(), "index opened with a corrupt manifest");
+
     let mut trailing = bytes.clone();
     trailing.push(0);
     fs::write(&path, trailing).unwrap();
@@ -1513,37 +1495,6 @@ fn checkpoint_index_requires_every_byte() {
     body[wal_bytes::FRAME_HEADER_BYTES] ^= 1;
     fs::write(&rows, body).unwrap();
     assert!(!opens(), "index opened with a corrupt committed row");
-}
-
-#[test]
-fn checkpoint_migrates_the_flat_index_on_rotation() {
-    let mut test = Harness::new(Limits::default());
-    test.writer(*A);
-    test.writer(*B);
-    test.send(append(*A, 1, 1, &[b"legacy"], 1));
-    test.engine.wal.rotate(&test.engine.streams).unwrap();
-    let root = test.dir.path();
-    let (boundary, _, _) = checkpoint::Checkpoint::load(root).unwrap().unwrap();
-    let rows = root.join("INDEX.rows.0");
-    let mut flat = checkpoint_bytes::encode_index_header(boundary, 2).to_vec();
-    flat.extend(fs::read(&rows).unwrap());
-    fs::remove_file(&rows).unwrap();
-    fs::write(root.join("INDEX"), flat).unwrap();
-    let Harness { engine, dir } = test;
-    drop(engine);
-
-    let engine =
-        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
-    let mut test = Harness { engine, dir };
-    assert_eq!(test.send(append(*B, 1, 1, &[b"new"], 1)), appended(Lsn(1)));
-    test.engine.wal.rotate(&test.engine.streams).unwrap();
-    let (_, _, indexed) = checkpoint::Checkpoint::load(test.dir.path())
-        .unwrap()
-        .unwrap();
-    assert!(rows.exists());
-    assert_eq!(indexed[&*A].view.tail, Lsn(1));
-    assert_eq!(indexed[&*B].view.tail, Lsn(1));
-    assert_eq!(test.send(read(*A, 1)), page(1, 1, &[(1, b"legacy")]));
 }
 
 #[test]

@@ -93,7 +93,6 @@ the module named in each Verus area's README.
 | `src/stream/keeper/wal_bytes.rs` | `frame_decode_wire` | `Logkeeper.StreamWAL.FrameDecodeWire` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `frame_wire` | `Logkeeper.StreamWAL.FrameWire` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `fragment_wire` | `Logkeeper.StreamWAL.FragmentWire` | Equivalence |
-| `src/stream/keeper/checkpoint_bytes.rs` | `index_wire` | `Logkeeper.StreamWAL.IndexWire` | Equivalence |
 | `src/stream/keeper/checkpoint_bytes.rs` | `extent_wire` | `Logkeeper.StreamWAL.ExtentWire` | Equivalence |
 | `src/stream/keeper/checkpoint_bytes.rs` | `stream_index_wire` | `Logkeeper.StreamWAL.StreamIndexWire` | Equivalence |
 | `verification/verus/stream_wal/laws.rs` | `frame_never_reads_past_segment` | `Logkeeper.StreamWAL.FrameBodyFits` | Arithmetic consequence |
@@ -108,11 +107,6 @@ the module named in each Verus area's README.
 | `verification/verus/stream_wal/laws.rs` | `corrupted_extent_crc_is_rejected` | `Logkeeper.StreamWAL.ChecksumMatches` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `accepted_stream_index_reencodes_exactly` | `Logkeeper.StreamWAL.StreamIndexWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `stream_index_decodes_its_encoding` | `Logkeeper.StreamWAL.StreamIndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `index_header_fields` | `Logkeeper.StreamWAL.IndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `index_header_round_trip` | `Logkeeper.StreamWAL.IndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `accepted_index_header_reencodes_exactly` | `Logkeeper.StreamWAL.IndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `every_index_header_truncation_is_rejected` | `Logkeeper.StreamWAL.IndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `corrupted_index_header_crc_is_rejected` | `Logkeeper.StreamWAL.IndexWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `extent_fields` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `extent_round_trip` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `accepted_extent_reencodes_exactly` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |

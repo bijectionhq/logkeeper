@@ -49,7 +49,6 @@
       "frame_decode_wire": "Logkeeper.StreamWAL.FrameDecodeWire"
     },
     "src/stream/keeper/checkpoint_bytes.rs": {
-      "index_wire": "Logkeeper.StreamWAL.IndexWire",
       "extent_wire": "Logkeeper.StreamWAL.ExtentWire",
       "stream_index_wire": "Logkeeper.StreamWAL.StreamIndexWire"
     }

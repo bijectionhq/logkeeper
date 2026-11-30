@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes};
 
 use super::chain::Chain;
 use super::{
-    checkpoint_bytes::{self, EXTENT_BYTES, INDEX_HEADER_BYTES, Location},
+    checkpoint_bytes::{self, EXTENT_BYTES, Location},
     durability::{sync_directory, sync_file},
     state::{EXTENT_COPY_BYTES, Extent, ExtentReader, Payload, Record, Staging, Stream},
     wal::{SEGMENT_BYTES, atomic_file, read_frame, sequence},
@@ -328,10 +328,15 @@ impl RowLog {
         root.join(if slot { "INDEX.rows.1" } else { "INDEX.rows.0" })
     }
 
-    fn read_manifest(header: &[u8], file: &mut impl Read) -> io::Result<(u64, Self)> {
+    fn read_manifest(mut file: File) -> io::Result<(u64, Self)> {
+        if file.metadata()?.len() != MANIFEST_BYTES as u64 {
+            return Err(invalid("invalid keeper index manifest length"));
+        }
         let mut manifest = [0; MANIFEST_BYTES];
-        manifest[..header.len()].copy_from_slice(header);
-        file.read_exact(&mut manifest[header.len()..])?;
+        file.read_exact(&mut manifest)?;
+        if !manifest.starts_with(MANIFEST_MAGIC) {
+            return Err(invalid("unsupported keeper index format"));
+        }
         let (mut body, rest) =
             wal_bytes::decode_frame(&manifest[MANIFEST_MAGIC.len()..], MANIFEST_BODY_BYTES)
                 .ok_or_else(|| invalid("damaged keeper index manifest"))?;
@@ -403,11 +408,7 @@ fn write_row(file: &mut impl Write, body: &[u8]) -> io::Result<()> {
     file.write_all(body)
 }
 
-fn read_rows(
-    mut file: impl Read,
-    mut remaining: u64,
-    count: Option<u32>,
-) -> io::Result<HashMap<StreamId, Bytes>> {
+fn read_rows(mut file: impl Read, mut remaining: u64) -> io::Result<HashMap<StreamId, Bytes>> {
     let mut rows = HashMap::new();
     while remaining != 0 {
         let body = read_frame(&mut file, remaining, u32::MAX as usize)?
@@ -415,12 +416,7 @@ fn read_rows(
         remaining -= frame_len(&body);
         let row = checkpoint_bytes::decode_stream_index(&body)
             .ok_or_else(|| invalid("invalid keeper index stream"))?;
-        if rows.insert(StreamId(row.stream), body).is_some() && count.is_some() {
-            return Err(invalid("duplicate stream in keeper index"));
-        }
-    }
-    if count.is_some_and(|count| count as usize != rows.len()) {
-        return Err(invalid("keeper index row count mismatch"));
+        rows.insert(StreamId(row.stream), body);
     }
     Ok(rows)
 }
@@ -574,40 +570,19 @@ impl Checkpoint {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let length = file.metadata()?.len();
-        let mut file = BufReader::new(file);
-        let mut header = [0; INDEX_HEADER_BYTES];
-        file.read_exact(&mut header)?;
-        let (next, log, rows) = if header.starts_with(MANIFEST_MAGIC) {
-            if length != MANIFEST_BYTES as u64 {
-                return Err(invalid("invalid keeper index manifest length"));
-            }
-            let (next, log) = RowLog::read_manifest(&header, &mut file)?;
-            let file = File::open(RowLog::path(root, log.slot))?;
-            if file.metadata()?.len() < log.len {
-                return Err(invalid("truncated keeper index row log"));
-            }
-            (
-                next,
-                Some(log),
-                read_rows(BufReader::new(file.take(log.len)), log.len, None)?,
-            )
-        } else {
-            let (next, count) = checkpoint_bytes::decode_index_header(&header)
-                .ok_or_else(|| invalid("damaged keeper index header"))?;
-            (
-                next,
-                None,
-                read_rows(file, length - INDEX_HEADER_BYTES as u64, Some(count))?,
-            )
-        };
+        let (next, log) = RowLog::read_manifest(file)?;
         if next >= TIMED_EXTENT {
             return Err(invalid("keeper index pack sequence exhausted"));
         }
+        let file = File::open(RowLog::path(root, log.slot))?;
+        if file.metadata()?.len() < log.len {
+            return Err(invalid("truncated keeper index row log"));
+        }
+        let rows = read_rows(BufReader::new(file.take(log.len)), log.len)?;
         let mut packs = HashMap::new();
         let mut states = HashMap::with_capacity(rows.len());
         let mut index = Self {
-            log,
+            log: Some(log),
             ..Self::default()
         };
         // A superseded row can point at a retired pack. Only the last row for

@@ -34,9 +34,6 @@ def FrameWire (word : Nat → Bytes) (crc : Bytes → Nat) (body : Bytes) : Byte
 def FragmentWire (stream : Bytes) (flags : UInt8) : Bytes :=
   stream ++ [flags]
 
-def IndexWire (magic next count : Bytes) (word : Nat → Bytes) (crc : Bytes → Nat) : Bytes :=
-  magic ++ (next ++ count) ++ word (crc (next ++ count))
-
 def ExtentWire (epoch sequence offset length crc : Bytes) : Bytes :=
   epoch ++ sequence ++ offset ++ length ++ crc
 

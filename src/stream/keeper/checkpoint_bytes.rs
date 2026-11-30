@@ -1,4 +1,4 @@
-//! Checkpoint header, stream index, and extent codecs. The index carries
+//! Stream index and extent codecs. The index carries
 //! per-record locations and keeps the protobuf view byte-for-byte.
 
 use super::{
@@ -16,94 +16,7 @@ use super::wal_bytes::{
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub(super) const INDEX_HEADER_BYTES: usize = 24;
 pub(super) const EXTENT_BYTES: usize = 32;
-pub(super) const INDEX_MAGIC: [u8; 8] = *b"LKPACK02";
-
-#[cfg(verus_keep_ghost)]
-verus! {
-
-pub(super) open spec fn index_fields(next: u64, count: u32) -> Seq<u8> {
-    be64(next) + be32(count)
-}
-
-pub(super) open spec fn index_wire(
-    magic: Seq<u8>, next: Seq<u8>, count: Seq<u8>,
-    word: spec_fn(u32) -> Seq<u8>, crc: spec_fn(Seq<u8>) -> u32,
-) -> Seq<u8> {
-    magic + next + count + word(crc(next + count))
-}
-
-pub(super) open spec fn index_header(next: u64, count: u32) -> Seq<u8> {
-    index_wire(INDEX_MAGIC@, be64(next), be32(count), |value| be32(value), |bytes| crc32(bytes))
-}
-
-}
-
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == index_fields(next, count)))]
-fn encode_index_fields(next: u64, count: u32) -> [u8; 12] {
-    let [a, b, c, d, e, f, g, h] = encode_u64(next);
-    let [i, j, k, l] = encode_u32(count);
-    let fields = [a, b, c, d, e, f, g, h, i, j, k, l];
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(fields@ =~= index_fields(next, count)); }
-    fields
-}
-
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == index_header(next, count)))]
-pub(super) fn encode_index_header(next: u64, count: u32) -> [u8; INDEX_HEADER_BYTES] {
-    let fields = encode_index_fields(next, count);
-    let [a, b, c, d, e, f, g, h, i, j, k, l] = fields;
-    let [m, n, o, p] = encode_u32(checksum(&[], &fields));
-    let [s, t, u, v, w, x, y, z] = INDEX_MAGIC;
-    let header = [
-        s, t, u, v, w, x, y, z, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p,
-    ];
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(header@ =~= index_header(next, count)); }
-    header
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    match out {
-        Some((next, count)) => bytes@ == index_header(next, count),
-        None => bytes@.len() != 24 || bytes@.take(8) != INDEX_MAGIC@
-            || read_be32(bytes@.skip(20)) != crc32(bytes@.subrange(8, 20)),
-    }
-))]
-pub(super) fn decode_index_header(bytes: &[u8]) -> Option<(u64, u32)> {
-    let (magic, rest) = take::<8>(bytes)?;
-    let (fields, rest) = take::<12>(rest)?;
-    let (crc, rest) = take::<4>(rest)?;
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        if rest@.len() == 0 {
-            assert(crc@ =~= bytes@.skip(20));
-            assert(fields@ =~= bytes@.subrange(8, 20));
-        }
-    }
-    if !rest.is_empty()
-        || magic != INDEX_MAGIC
-        || !checksum_matches(decode_u32(crc), checksum(&[], &fields))
-    {
-        return None;
-    }
-    let (next, rest) = take::<8>(&fields)?;
-    let (count, _) = take::<4>(rest)?;
-    let next = decode_u64(next);
-    let count = decode_u32(count);
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        be64_inverse(next, fields@.take(8));
-        be32_inverse(count, fields@.skip(8));
-        be32_inverse(read_be32(crc@), crc@);
-        assert(fields@ =~= index_fields(next, count));
-        assert(bytes@ =~= index_header(next, count));
-    }
-    Some((next, count))
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Location {

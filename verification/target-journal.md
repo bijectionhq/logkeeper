@@ -7,10 +7,9 @@ that design. The code is the authority where the two differ, and section 18 list
 differences. The design record keeps the reasoning of the plan, the implementation waves and
 the deletion order.
 
-**Hard cutover.** Logkeeper was never deployed in production. Nothing here carries
-backward compatibility, a migration path or a format version. Record formats, wire
-messages, the WAL, checkpoints, the ledger and archives changed in place. File magics are
-type tags only, with no version digit.
+**Hard cutover.** Logkeeper was never deployed in production. Use fresh keeper storage
+for a coordinated install. Record formats, wire messages, the WAL, checkpoints, the
+ledger and archives use the current format. File magics identify the accepted formats.
 
 The journal comes from these inputs:
 - four independent designs of the ideal system, and three second-pass deep dives (fresh-read
@@ -1481,9 +1480,7 @@ Recovery checks the frames in the committed prefix and uses the latest row per s
 resolve extent references. Superseded rows may name packs that have been reclaimed.
 The worker replaces the log with one row per stream when its committed size would exceed
 twice the size of the latest rows plus one segment. It writes the replacement to the
-inactive log slot and retires the old log after the manifest is durable. Existing flat
-`LKPACK02` indexes are read on startup and migrated on the next checkpoint. After
-migration the keeper directory requires a binary that understands `LKPACK03`.
+inactive log slot and retires the old log after the manifest is durable.
 
 A delete first syncs its tombstone in the WAL. Its checkpoint copies only live records into
 a new pack and retires all old packs, the superseded row log and the covered WAL before

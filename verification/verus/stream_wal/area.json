@@ -11,7 +11,7 @@
     "--verify-module",
     "checkpoint_bytes"
   ],
-  "min_verified_functions": 87,
+  "min_verified_functions": 79,
   "controls": {
     "ignore-frame-limit": {
       "defect": "ignore frame limit",
@@ -29,7 +29,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "ignore-segment-end": {
       "defect": "ignore segment end",
@@ -47,7 +47,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "accept-mismatched-crc": {
       "defect": "accept mismatched crc",
@@ -65,7 +65,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "allow-future-pack": {
       "defect": "allow future pack",
@@ -83,7 +83,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "allow-oversized-extent": {
       "defect": "allow oversized extent",
@@ -101,7 +101,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "allow-extent-past-pack": {
       "defect": "allow extent past pack",
@@ -119,7 +119,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "overlap-packed-extents": {
       "defect": "overlap packed extents",
@@ -137,7 +137,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "write-wrong-frame-crc": {
       "defect": "write wrong frame crc",
@@ -155,7 +155,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "advance-past-torn-frame": {
       "defect": "advance past torn frame",
@@ -173,7 +173,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "read-frame-without-crc": {
       "defect": "read frame without crc",
@@ -191,7 +191,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "allow-alternate-index-flag": {
       "defect": "allow alternate index flag",
@@ -209,25 +209,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
-    },
-    "skip-index-header-crc": {
-      "defect": "skip index header crc",
-      "mutate": [
-        {
-          "file": "src/stream/keeper/checkpoint_bytes.rs",
-          "find": "        || !checksum_matches(decode_u32(crc), checksum(&[], &fields))",
-          "replace": "        || (!checksum_matches(decode_u32(crc), checksum(&[], &fields)) && false)"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/keeper/checkpoint_bytes.rs",
-          "function": "decode_index_header",
-          "category": "assertion failed"
-        }
-      ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "misaddress-pack-write": {
       "defect": "misaddress pack write",
@@ -245,7 +227,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "read-extent-without-crc": {
       "defect": "read extent without crc",
@@ -263,7 +245,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     },
     "lose-wal-stream-id": {
       "defect": "replace the decoded stream ID with zero",
@@ -281,7 +263,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 86
+      "min_verified_functions": 78
     }
   }
 }
