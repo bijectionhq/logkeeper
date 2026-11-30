@@ -342,6 +342,30 @@ async fn h4_timed_originals_prove_and_miss_their_cutoff_on_demand() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_the_test_clock_authorizes_the_supplied_receiver_digest() {
+    let digest = [0x71; 32];
+    let cluster = Cluster::start(Options::new([APP]).timed_for_receiver(digest))
+        .await
+        .unwrap();
+    assert_eq!(cluster.receiver_certificate_sha256(), Some(digest));
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 0).await;
+    let payload = record("bound receiver");
+    let original = timed_original(&cluster, stream, 1, &payload, now_micros() + 60_000_000);
+    assert_eq!(original.receiver_certificate_sha256, digest);
+    let inclusion = within(writer.append_timed_original(original, payload.clone()))
+        .await
+        .unwrap();
+    inclusion.verify(cluster.anchor()).unwrap();
+
+    let original = TimedOriginal {
+        receiver_certificate_sha256: [0x72; 32],
+        ..timed_original(&cluster, stream, 2, &payload, now_micros() + 60_000_000)
+    };
+    assert!(within(writer.append_timed_original(original, payload)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h4_timed_original_proofs_bind_the_requested_epoch() {
     let cluster = Cluster::in_memory(Options::new([APP]).timed())
         .await

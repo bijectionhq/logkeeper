@@ -64,6 +64,8 @@ pub struct Options {
     pub principals: Vec<String>,
     /// Install a test clock, receiver certificate and attestation keys.
     pub timed: bool,
+    /// Exact receiver certificate digest to authorize in the test clock.
+    pub receiver_certificate_sha256: Option<[u8; 32]>,
     /// Derive identities, keys and the journal ID from this seed. Without
     /// one they are random.
     pub seed: Option<u64>,
@@ -84,6 +86,7 @@ impl Default for Options {
             limits: Limits::default(),
             principals: Vec::new(),
             timed: false,
+            receiver_certificate_sha256: None,
             seed: None,
             directory: None,
             initialize: true,
@@ -131,6 +134,13 @@ impl Options {
 
     pub fn timed(mut self) -> Self {
         self.timed = true;
+        self
+    }
+
+    /// Install a test clock that authorizes this particular receiver certificate.
+    pub fn timed_for_receiver(mut self, certificate_sha256: [u8; 32]) -> Self {
+        self.timed = true;
+        self.receiver_certificate_sha256 = Some(certificate_sha256);
         self
     }
 
@@ -248,7 +258,9 @@ impl Cluster {
         };
         let clock = options.timed.then(|| {
             Arc::new(Shared {
-                certificate: derive(options.seed, "receiver-certificate"),
+                certificate: options
+                    .receiver_certificate_sha256
+                    .unwrap_or_else(|| derive(options.seed, "receiver-certificate")),
                 offset: Default::default(),
                 late: Default::default(),
             })
