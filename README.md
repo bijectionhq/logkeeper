@@ -3,7 +3,7 @@
 Logkeeper is a Rust journal for named streams of opaque records.
 A writer holds an epoch, seals a quorum of a stream's keepers at that epoch, and appends once a write quorum holds each entry durably.
 Readers receive committed entries in stream order.
-The design is in [`verification/writer-driven-endgame.md`](verification/writer-driven-endgame.md).
+The system is specified in [`verification/target-journal.md`](verification/target-journal.md), and [`docs/operator-guide.md`](docs/operator-guide.md) covers running it.
 
 ## Run locally
 
@@ -19,7 +19,7 @@ cargo run --locked --features stream -- keeper --config keeper.json
 A journal is a set of streams over a roster of keepers. Each stream lives on an ensemble of keepers; its writer seals a quorum at its epoch, recovers the committed history onto it and appends.
 Keepers sign what they commit, and a writer or reader proves any entry against the journal's anchor.
 The consumer-facing interface is the `journal-contract` crate.
-The protocol, the on-disk formats, the operator CLI and the metrics are specified in [`verification/writer-driven-endgame.md`](verification/writer-driven-endgame.md).
+The protocol, the on-disk formats, the operator CLI and the metrics are specified in [`verification/target-journal.md`](verification/target-journal.md); [`verification/writer-driven-endgame.md`](verification/writer-driven-endgame.md) is the design record.
 
 Components:
 
@@ -30,7 +30,7 @@ Components:
 - `logkeeper dev` starts loopback keepers for local development (feature `testing`).
 - `logkeeper::stream::writer::Writer` is the client; `logkeeper::stream::testing::Cluster` is the public test harness.
 
-Deployment is in [`deploy/`](deploy/) (Terraform module, image, alerts and dashboard).
+Deployment is in [`deploy/`](deploy/) (Terraform module, image, alerts and dashboard). Proofs are in [`verification/`](verification/README.md).
 Run `logkeeper --help` for the exact command lines.
 
 ## Integration
