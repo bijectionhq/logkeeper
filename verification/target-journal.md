@@ -1467,18 +1467,29 @@ and discards incomplete entries. A continuation marker carries unfinished fragme
 a physical rollover. A fresh segment opened after recovery starts without those fragments.
 
 At a boundary between admissions, a background worker copies pending retained and staged
-records into a shared extent pack. It publishes a single keeper-wide index with the stream
-views, extent references, chains and the first WAL segment to replay. The segment name is
-durable before checkpointing starts. The worker makes the new pack and its name durable
-before atomically replacing and syncing the index. It unlinks the covered segments and
-obsolete packs only after the index is durable. A crash before publication leaves the old
-index and WAL authoritative. A crash after publication uses the new index and can finish
-removing obsolete files. Each rotation uses a constant number of file and directory syncs.
+records into a shared extent pack. The worker appends one checksummed row for each changed
+stream, carrying its view, extent references and chain. A checksummed `INDEX` manifest
+selects the row log, its committed length and the first WAL segment to replay. The segment
+name is durable before checkpointing starts. The worker syncs the pack and the row log,
+including any new names, before atomically replacing and syncing the manifest. Only then
+does it retire the covered segments and obsolete files. A crash before publication leaves
+the old manifest and WAL authoritative, including when the row log has an unpublished tail.
+A crash after publication uses the new manifest and can finish removing obsolete files.
+Each rotation uses a constant number of file and directory syncs.
+
+Recovery checks the frames in the committed prefix and uses the latest row per stream to
+resolve extent references. Superseded rows may name packs that have been reclaimed.
+The worker replaces the log with one row per stream when its committed size would exceed
+twice the size of the latest rows plus one segment. It writes the replacement to the
+inactive log slot and retires the old log after the manifest is durable. Existing flat
+`LKPACK02` indexes are read on startup and migrated on the next checkpoint. After
+migration the keeper directory requires a binary that understands `LKPACK03`.
 
 A delete first syncs its tombstone in the WAL. Its checkpoint copies only live records into
-a new pack and retires all old packs and the covered WAL before replying. The worker also
-reclaims unreferenced packs during regular rotation. When mixed packs occupy more than twice
-their live bytes plus one segment, the next rotation rewrites them. Rounds continue during
+a new pack and retires all old packs, the superseded row log and the covered WAL before
+replying. The worker also reclaims packs that lose their last reference during regular
+rotation. When mixed packs occupy more than twice their live bytes plus one segment, the
+next rotation rewrites them. Rounds continue during
 the copy, and an idempotent delete waits if its cleanup is outstanding. Reads after a
 keeper installs the tombstone are refused immediately. Removal is from the keeper's durable
 file namespace. RTDB completes cryptographic erasure.
@@ -1502,9 +1513,9 @@ controls and evidence to retain.
 
 | Premise | Qualification test |
 | --- | --- |
-| A successful file sync preserves the file's written bytes and length, including a truncation. | Reset after acknowledged rounds and at the WAL, pack, index temporary file, and recovery truncation sync boundaries. Compare retained bytes and lengths against the observer. The reply-before-sync build must fail acknowledged-record reconciliation. |
-| A successful directory sync preserves preceding creations, renames, and removals in that directory. | Reset after the segment-name, pack-name, index-name, and retirement directory syncs. Verify that the recovery boundary and every referenced pack exist, that the selected index opens, and that durably retired names stay absent. |
-| Same-directory rename atomically replaces the index. Between rename and directory sync, recovery may see either complete index. | Reset around the temporary index file sync, rename, and parent directory sync. Before rename the old index must open. After rename and before directory sync either complete index may open, with its referenced storage intact. After directory sync only the new index may open. Compare both paths against the same observer history. |
+| A successful file sync preserves the file's written bytes and length, including a truncation. | Reset after acknowledged rounds and at the WAL, pack, row log, manifest temporary file, and recovery truncation sync boundaries. Compare retained bytes and lengths against the observer. Check that appending an unpublished row log tail preserves the committed prefix. The reply-before-sync build must fail acknowledged-record reconciliation. |
+| A successful directory sync preserves preceding creations, renames, and removals in that directory. | Reset after the segment-name, pack-name, row-log-name, manifest-name, and retirement directory syncs. Verify that the recovery boundary, the selected row log and every referenced pack exist, and that durably retired names stay absent. |
+| Same-directory rename atomically replaces the manifest. Between rename and directory sync, recovery may see either complete manifest. | Reset around the temporary manifest file sync, rename, and parent directory sync. Before rename the old manifest and its selected prefix must open. After rename and before directory sync either complete manifest may open, with its referenced storage intact. After directory sync only the new manifest may open. Compare both paths against the same observer history. |
 
 The keeper's byte proofs use a single checksum premise. The shipped
 `crc32fast` backend computes the IEEE CRC-32 defined in

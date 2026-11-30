@@ -40,6 +40,7 @@ pub(super) open spec fn index_header(next: u64, count: u32) -> Seq<u8> {
 
 }
 
+#[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == index_fields(next, count)))]
 fn encode_index_fields(next: u64, count: u32) -> [u8; 12] {
     let [a, b, c, d, e, f, g, h] = encode_u64(next);
@@ -50,6 +51,7 @@ fn encode_index_fields(next: u64, count: u32) -> [u8; 12] {
     fields
 }
 
+#[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == index_header(next, count)))]
 pub(super) fn encode_index_header(next: u64, count: u32) -> [u8; INDEX_HEADER_BYTES] {
     let fields = encode_index_fields(next, count);

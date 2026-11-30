@@ -84,6 +84,8 @@ struct Lane {
     sending: Option<Lsn>,
     /// A member that a committed reconfiguration removed: it gets no more entries.
     retired: bool,
+    /// Highest position an optional move may copy before the lane becomes a voter.
+    copy_through: Option<Lsn>,
 }
 
 struct Failure {
@@ -515,11 +517,12 @@ impl State {
     /// Add a lane for `keeper`, a learner that syncs from the floor and then
     /// receives every new entry. Its acceptances count for no record until a
     /// link names it.
-    pub(in crate::stream) fn add_learner(&mut self, keeper: KeeperId) {
+    pub(in crate::stream) fn add_learner(&mut self, keeper: KeeperId, copy_through: Option<Lsn>) {
         let lane = self.lanes.entry(keeper).or_default();
         if lane.retired {
             *lane = Lane::default();
         }
+        lane.copy_through = copy_through;
         self.revision += 1;
     }
 
@@ -594,7 +597,7 @@ impl State {
                 .get_mut(usize::from(*slot))
                 .ok_or(JournalError::Unavailable)?;
             *seat = member.keeper;
-            self.lanes.entry(member.keeper).or_default();
+            self.lanes.entry(member.keeper).or_default().copy_through = None;
             self.governance.push(Governed {
                 after: link.at,
                 ensemble,
@@ -750,6 +753,7 @@ impl State {
         let lane = self.lanes.get(&keeper)?;
         if self.closed.is_some()
             || lane.retired
+            || lane.copy_through.is_some_and(|limit| self.last() > limit)
             || lane
                 .failure
                 .as_ref()
@@ -796,6 +800,11 @@ impl State {
             }
             if let Some(bound) = bound {
                 limit = limit.min(bound);
+            }
+            if let Some(copy_through) = lane.copy_through {
+                let remaining =
+                    usize::try_from(copy_through.0.saturating_sub(tail.0)).unwrap_or(usize::MAX);
+                limit = limit.min(remaining);
             }
             let run = if withhold && at > self.head {
                 Vec::new()
@@ -1392,7 +1401,7 @@ mod tests {
         let learner = KeeperId(4);
         let mut state = State::new(Lsn(0), Lsn(1), ENSEMBLE, LinkIndex(1));
         state.enabled = true;
-        state.add_learner(learner);
+        state.add_learner(learner, None);
         let payload = Entry::Ordinary(bytes::Bytes::from_static(b"record"));
         assert!(matches!(
             state.append(Lsn(1), &payload),

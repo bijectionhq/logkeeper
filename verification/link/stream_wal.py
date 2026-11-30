@@ -49,13 +49,24 @@ def publication_events(read):
         ("fs::rename(temporary, path)?;", ["renameIndex"]),
         ('sync_directory(path.parent().expect("file has parent"))', ["syncIndexDirectory"]),
     ])
+    row_log = function(checkpoint, "    fn write(")
+    durable_rows = calls(row_log, [
+        ("file.flush()?;", ["flushRows"]),
+        ("sync_file(file.get_ref())?;", ["syncRows"]),
+        ("sync_directory(root)?;", ["nameRows"]),
+    ])
+    if durable_rows != ["flushRows", "syncRows", "nameRows"]:
+        raise ValueError("stream WAL projection: row log must be flushed and synced before naming")
     write = function(checkpoint, "    pub fn write(")
-    calls(write, [("})?;", [])])
     checkpoint_write = calls(write, [
         ("pack.sync(root)?;", pack),
-        ('let source = atomic_file(&root.join("INDEX"), |file| {', index),
-        ("self.retire_packs(root)", ["retireFiles"]),
+        ("let log = log.write(root, &prepared, replace)?;", ["durableRows"]),
+        ('atomic_file(&root.join("INDEX"), |file| log.write_manifest(next, file))?;', index),
+        ("self.retire_files(root, log, unused)", ["retireFiles"]),
     ])
+    if checkpoint_write.index("durableRows") > checkpoint_write.index("syncIndexFile"):
+        raise ValueError("stream WAL projection: row log must be durable before publication")
+    checkpoint_write.remove("durableRows")
     return calls(function(wal, "    pub fn start_rotation("), [
         ("self.open_next_segment(false)?", segment),
         ("index.write(&root, next, snapshots, rewrite)?;", checkpoint_write),

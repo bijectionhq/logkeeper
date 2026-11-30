@@ -4,7 +4,7 @@
 //! proposer, a second loss, key rotation, the journal stream, lane timeouts
 //! and the seal quorum over every ensemble a winning history names.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::poll;
@@ -91,6 +91,59 @@ async fn reconfigured_at(network: &Arc<Network>, keeper: KeeperId) -> Lsn {
         .find(|link| matches!(link.kind, LinkKind::Reconfigure { .. }))
         .expect("a committed Reconfigure link")
         .at
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebalance_moves_a_healthy_stream_to_new_capacity_without_losing_acks() {
+    let (network, writer) = opened(6).await;
+    network
+        .until(|| {
+            OLD.iter()
+                .all(|&keeper| network.view(keeper, *STREAM).unwrap().synced == Some(E1))
+        })
+        .await;
+    assert_eq!(append(&writer, E1, 1).await, Ok(Lsn(1)));
+    let loads = BTreeMap::from_iter(K.into_iter().zip([1, 1, 8, 7, 0, 0]));
+    assert_eq!(
+        writer.rebalance(*STREAM, E1, loads.clone(), 1).await,
+        Ok(false)
+    );
+
+    network.enroll(keeper::member(K[5]), "c");
+    let synced = Gate::new();
+    network.fault(K[5], Kind::Sync, Fault::HoldReply(synced.clone()));
+    let bounded = writer.rebalance(*STREAM, E1, loads.clone(), 1);
+    tokio::pin!(bounded);
+    tokio::select! {
+        _ = synced.reached() => {}
+        result = &mut bounded => panic!("move finished before learner catch-up: {result:?}"),
+    }
+    assert_eq!(
+        writer.rebalance(*STREAM, E1, loads.clone(), 3).await,
+        Ok(false)
+    );
+    assert_eq!(append(&writer, E1, 2).await, Ok(Lsn(2)));
+    assert_eq!(bounded.await, Err(JournalError::Unavailable));
+    assert_eq!(governing(&writer, *STREAM), OLD);
+    assert_eq!(network.view(K[5], *STREAM).unwrap().tail, Lsn(1));
+
+    assert_eq!(writer.rebalance(*STREAM, E1, loads, 2).await, Ok(true));
+    let new = [K[0], K[1], K[5]];
+    assert_eq!(governing(&writer, *STREAM), new);
+    assert_eq!(network.ensemble(K[5], *STREAM), Some(new));
+    assert_eq!(append(&writer, E1, 3).await, Ok(Lsn(3)));
+    network
+        .until(|| network.view(K[5], *STREAM).unwrap().head == Lsn(3))
+        .await;
+
+    let successor = writer_of(&network, 2);
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(3)));
+    assert_eq!(governing(&successor, *STREAM), new);
+    let page = successor
+        .read(*STREAM, Lsn(1), 3, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(page.records, [1, 2, 3].map(|n| (Lsn(n), record(n))));
 }
 
 /// Keeper 3 is lost. The live writer reconfigures onto keeper 4 while its

@@ -11,26 +11,28 @@
 //! the member's keeper kept and its new roster key.
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
-use journal_history::{Authority, LinkKind, Member, Statement};
+use journal_history::{Authority, LinkKind, Member, Roster, Statement};
 use tokio::time::Instant;
 
 use super::{
     Io, KeeperId, Reply, Request, Stream, Writer, append::Active, authority::Known,
-    recovery::fetch_run,
+    head::check_keeper, recovery::fetch_run,
 };
 use crate::stream::{
     placement,
     proposer::{
         append::APPEND_RECORDS,
         driver::RPC_TIMEOUT,
+        head::writer_tail,
         reconfigure::{CatchUp, LEAVES_PER_SYNC},
     },
-    wire::{self, Leaf, Link, LinkIndex, Share},
+    wire::{self, Leaf, Link, LinkIndex, Share, Transport as _},
 };
 
 /// How long a member's lane may stay unresponsive while it has entries to
@@ -39,6 +41,11 @@ pub(super) const LANE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Spares one replacement of a lost member tries before it gives up.
 const SPARES: usize = 3;
+
+struct HealthyMove {
+    roster: Roster,
+    copy_through: Lsn,
+}
 
 /// How a writer's replacement of a lost member ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +195,82 @@ impl Writer {
         reconfigure(self, &stream, &active, slot, spare).await
     }
 
+    /// Move one replica of a healthy data stream under this writer's open
+    /// epoch. `loads` is a fresh count of assigned stream replicas by keeper,
+    /// including explicit zeroes for empty keepers. The move must narrow the
+    /// load gap and leave three distinct zones.
+    ///
+    /// `max_copy_records` bounds historical positions through the admission
+    /// tail, including positions with only a retained leaf. Catch-up has a
+    /// five-second deadline before proposal. One healthy move per writer
+    /// (including clones) may run at a time. Returns false when no move
+    /// qualifies or another operation holds the placement lock. An error
+    /// after proposal can leave a link for the usual recovery path to settle.
+    pub async fn rebalance(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        loads: BTreeMap<KeeperId, u64>,
+        max_copy_records: u64,
+    ) -> Result<bool> {
+        if stream == self.anchor.stream() {
+            return Ok(false);
+        }
+        let stream = self
+            .streams
+            .lock()
+            .get(&stream)
+            .cloned()
+            .ok_or(JournalError::Unavailable)?;
+        let active = self.active(&stream, epoch)?;
+        let Ok(permit) = self.rebalancing.clone().try_lock_owned() else {
+            return Ok(false);
+        };
+        let writer = self.clone();
+        // Finish or clean up the change even if the caller stops waiting.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(_one) = active.reconfiguring.try_write() else {
+                return Ok(false);
+            };
+            writer.refresh_journal().await;
+            let max = Lsn(max_copy_records);
+            let tip = active.tip().index;
+            let (ensemble, lanes) = {
+                let state = active.state.lock();
+                let proposer = &state.proposer;
+                if proposer.closed() {
+                    return Err(JournalError::Unavailable);
+                }
+                if proposer.assigned() > max || proposer.tip() != tip {
+                    return Ok(false);
+                }
+                (proposer.governing(), proposer.keepers())
+            };
+            let members = members(&stream, &active).ok_or(JournalError::Unavailable)?;
+            let roster = writer.roster();
+            let Some((slot, spare)) = placement::rebalance(&roster, members, &loads, &lanes) else {
+                return Ok(false);
+            };
+            let id = stream.id;
+            futures::future::try_join_all(ensemble.map(|keeper| {
+                let io = &active.io;
+                async move {
+                    let view = check_keeper(io, id, keeper, epoch).await?;
+                    writer_tail(view, epoch, io.transport.identity(), io.proposal)
+                }
+            }))
+            .await?;
+            let planned = HealthyMove {
+                roster,
+                copy_through: max,
+            };
+            counted_change(&writer, &stream, &active, slot, spare, Some(&planned)).await
+        })
+        .await
+        .map_err(|_| JournalError::Unavailable)?
+    }
+
     /// Replace `lost`, a member of `stream`'s governing ensemble, with a spare
     /// from the verified roster (section 5.3): in its zone first, else in a
     /// zone neither survivor uses. A spare that fails before its admission
@@ -226,8 +309,15 @@ impl Writer {
                 self.outcome(stream.id, Reconfiguration::Degraded);
                 return Ok(Reconfiguration::Degraded);
             };
-            match reconfigure(self, &stream, &active, slot, spare).await {
-                Ok(()) => {
+            let result = {
+                let _one = active.reconfiguring.write().await;
+                if active.state.lock().proposer.governing()[slot] != lost {
+                    return Ok(Reconfiguration::Reconfigured);
+                }
+                counted_change(self, &stream, &active, slot, spare, None).await
+            };
+            match result {
+                Ok(_) => {
                     self.outcome(stream.id, Reconfiguration::Reconfigured);
                     return Ok(Reconfiguration::Reconfigured);
                 }
@@ -455,10 +545,23 @@ async fn reconfigure(
     slot: usize,
     spare: KeeperId,
 ) -> Result<()> {
-    use std::sync::atomic::Ordering::Relaxed;
     let _one = active.reconfiguring.write().await;
+    counted_change(writer, stream, active, slot, spare, None)
+        .await
+        .map(drop)
+}
+
+async fn counted_change(
+    writer: &Writer,
+    stream: &Arc<Stream>,
+    active: &Arc<Active>,
+    slot: usize,
+    spare: KeeperId,
+    planned: Option<&HealthyMove>,
+) -> Result<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
     writer.stats.in_progress.fetch_add(1, Relaxed);
-    let result = change(writer, stream, active, slot, spare).await;
+    let result = change(writer, stream, active, slot, spare, planned).await;
     writer.stats.in_progress.fetch_sub(1, Relaxed);
     let mut counts = writer.stats.counts.lock();
     match result {
@@ -466,7 +569,7 @@ async fn reconfigure(
         Ok(false) => {}
         Err(_) => counts.failed += 1,
     }
-    result.map(drop)
+    result
 }
 
 /// Change one member. Returns whether a link committed: a member already
@@ -477,11 +580,15 @@ async fn change(
     active: &Arc<Active>,
     slot: usize,
     spare: KeeperId,
+    planned: Option<&HealthyMove>,
 ) -> Result<bool> {
     let members = members(stream, active).ok_or(JournalError::Unavailable)?;
     let current = *members.get(slot).ok_or(JournalError::Unavailable)?;
-    let member = writer
-        .roster()
+    let roster = writer.roster();
+    if planned.is_some_and(|planned| roster != planned.roster) {
+        return Ok(false);
+    }
+    let member = roster
         .get(spare)
         .map(|enrolled| enrolled.member)
         .ok_or(JournalError::Unavailable)?;
@@ -492,14 +599,31 @@ async fn change(
     if !rotation && members.iter().any(|member| member.keeper == spare) {
         return Err(JournalError::Unavailable);
     }
-    if !rotation {
+    let learner = if rotation {
+        None
+    } else {
         join(writer, stream, spare).await?;
-        active.add_learner(spare);
-    }
-    let link = match barrier(writer, active, slot, member).await {
+        if planned.is_some_and(|planned| writer.roster() != planned.roster) {
+            return Ok(false);
+        }
+        Some(active.add_learner(spare, planned.map(|planned| planned.copy_through)))
+    };
+    let admitting = barrier(writer, active, slot, member, planned);
+    let admitted = if planned.is_some() {
+        tokio::time::timeout(RPC_TIMEOUT, admitting)
+            .await
+            .unwrap_or(Err(JournalError::Unavailable))
+    } else {
+        admitting.await
+    };
+    let link = match admitted {
         Ok(link) => link,
         Err(error) => {
-            if !rotation {
+            if let Some(lane) = learner {
+                if planned.is_some() {
+                    lane.abort();
+                    let _ = lane.await;
+                }
                 active.state.lock().proposer.drop_learner(spare);
             }
             active.wake();
@@ -625,6 +749,7 @@ async fn barrier(
     active: &Arc<Active>,
     slot: usize,
     member: Member,
+    planned: Option<&HealthyMove>,
 ) -> Result<Link> {
     let keeper = member.keeper;
     let mut counted = false;
@@ -638,7 +763,9 @@ async fn barrier(
             .ok_or(JournalError::Unavailable)?;
         let (assigned, ready) = {
             let mut state = active.state.lock();
-            if state.proposer.closed() {
+            if state.proposer.closed()
+                || planned.is_some_and(|planned| state.proposer.assigned() > planned.copy_through)
+            {
                 return Err(JournalError::Unavailable);
             }
             let run = active.io.append_records.max(1).min(APPEND_RECORDS);
@@ -678,6 +805,9 @@ async fn barrier(
                 None => None,
             };
             if let Some(admission) = admission {
+                if planned.is_some_and(|planned| writer.roster() != planned.roster) {
+                    return Err(JournalError::Unavailable);
+                }
                 let link = Link {
                     stream: active.stream,
                     index: LinkIndex(tip.index.0 + 1),
@@ -840,11 +970,8 @@ async fn records_from(
     from: Lsn,
     head: Lsn,
 ) -> Result<Vec<crate::stream::timed::Entry>> {
-    let sources = active
-        .state
-        .lock()
-        .proposer
-        .recover(from, target, APPEND_RECORDS)?;
+    let limit = (head.0 - from.0 + 1).min(APPEND_RECORDS as u64) as usize;
+    let sources = active.state.lock().proposer.recover(from, target, limit)?;
     for (source, max) in sources {
         if let Ok(mut records) =
             fetch_run(&active.io, source, active.stream, active.epoch, from, max).await
@@ -870,7 +997,7 @@ async fn leaves_below(active: &Active, target: KeeperId, floor: Lsn) -> Result<V
                     Request::Leaves {
                         stream: active.stream,
                         from,
-                        max: u32::MAX,
+                        max: u32::try_from(floor.0 - from.0).unwrap_or(u32::MAX),
                     },
                 )
                 .await
