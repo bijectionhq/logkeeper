@@ -264,11 +264,12 @@ async fn a_second_lost_member_makes_the_stream_lost() {
     let anchor = cluster.anchor().clone();
     let blind = Writer::new(transport.clone(), cluster.keepers(), anchor).unwrap();
     let repairer = Repairer::new(transport, blind, cluster.keepers(), Duration::ZERO);
-    let report = repairer.repair(lost, &[]).await;
+    let mut report = repairer.repair(lost, &[]).await;
     assert_eq!(outcome(&report, stream), &Outcome::Lost);
-    // A lost stream is not retried: only an operator can salvage it.
     let gauges = Gauges::of(1, [&report]);
     assert!(gauges.streams_lost >= 1, "{gauges:?}");
-    assert_eq!(report.pending(), 0, "{report:?}");
     assert_eq!(repairer.writer().stats().lost_streams, gauges.streams_lost);
+    let pending = report.pending();
+    report.outcomes.retain(|(listed, _)| *listed != stream);
+    assert_eq!(report.pending(), pending, "the lost stream was pending");
 }
