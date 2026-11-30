@@ -556,3 +556,71 @@ impl History for Writer {
         Box::pin(self.salvage_archive_from(survivor))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use journal_contract::Identity;
+    use journal_history::{CertifiedLink, JournalChain, LinkKind, next_link, sign_round};
+
+    use super::*;
+    use crate::stream::{
+        keeper::test_signer,
+        wire::{test_anchor, test_genesis},
+    };
+
+    #[test]
+    fn head_shares_must_agree_on_the_exact_published_statement() {
+        let keepers = [KeeperId(1), KeeperId(2), KeeperId(3)];
+        let genesis = test_genesis(1, keepers);
+        let stream = genesis.stream_id();
+        let mut chain = JournalChain::new(&test_anchor())
+            .genesis(stream, &genesis)
+            .unwrap();
+        let share =
+            |keeper, statement| sign_round(&test_signer(keeper), keeper, &[statement]).remove(0);
+        let root = [1; 32];
+        let mut seal = |epoch: u64, at: u64| {
+            let link = next_link(
+                &chain.checkpoint(),
+                Epoch(epoch),
+                Lsn(at),
+                LinkKind::Seal {
+                    proposal: epoch.into(),
+                    identity: Identity::from_static("urn:logkeeper:client:history"),
+                },
+            );
+            let shares = keepers[..2]
+                .iter()
+                .map(|&keeper| share(keeper, link.commit()))
+                .collect();
+            chain.extend(&CertifiedLink { link, shares }).unwrap();
+            let state = chain.checkpoint();
+            TreeHead {
+                stream,
+                size: 1,
+                root,
+                link: state.index,
+                digest: state.digest,
+            }
+        };
+        let earlier = seal(1, 0);
+        let later = seal(2, 1);
+        let different_root = TreeHead {
+            root: [2; 32],
+            ..later
+        };
+        let sample = |keeper, head| (head, share(keeper, Statement::Head(head)));
+        let first = sample(keepers[0], later);
+
+        for incompatible in [
+            sample(keepers[1], earlier),
+            sample(keepers[1], different_root),
+            first.clone(),
+        ] {
+            assert!(assemble_head(&chain, vec![first.clone(), incompatible], Lsn(1)).is_none());
+        }
+        let matching = sample(keepers[1], later);
+        let certificate = assemble_head(&chain, vec![first, matching], Lsn(1)).unwrap();
+        assert_eq!(chain.verify_head(&certificate), Ok(later));
+    }
+}
