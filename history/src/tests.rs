@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::merkle::{PAGE, StoredPage, Tree};
+use crate::merkle::{PAGE, ReadError, StoredPage, Tree};
 
 /// Keepers with history keys. Keepers 1..=3 form the journal ensemble.
 struct Fleet {
@@ -893,6 +893,27 @@ impl StoredPage<Leaf> for Disk {
     fn load(&self) -> std::io::Result<Arc<[Leaf]>> {
         Ok(self.0.clone())
     }
+}
+
+#[test]
+fn the_paged_tree_rejects_stored_leaves_with_the_wrong_root() {
+    let stream = StreamId(5);
+    let mut paged = tree(stream, &[1; 2 * PAGE]);
+    let root = paged.root();
+    let page_root = paged.page_root(1).unwrap();
+    let mut leaves = paged.page(1).unwrap().to_vec();
+    leaves[3] = leaf(stream, PAGE as u64 + 4, 2);
+    assert!(paged.store(1, page_root, Arc::new(Disk(leaves.into()))));
+
+    assert!(matches!(
+        paged.page(1),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert!(matches!(
+        paged.inclusion(Lsn(PAGE as u64 + 1), paged.size()),
+        Err(ReadError::Page(error)) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert_eq!(paged.root(), root);
 }
 
 #[test]

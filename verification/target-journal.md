@@ -1223,6 +1223,7 @@ pub trait History: Send + Sync {
 }
 ```
 
+The Merkle tree verifies each loaded stored page against its retained subtree root before returning leaves.
 Every proof is verified before it is returned. RTDB's `JournalTrustAnchor`,
 `AuthenticatedCut`, `HistoryInclusion` and `HistoryArchive` wrap `Anchor`, `Cut`,
 `Inclusion` and `Archive`. `Anchor::{read, journal, independent_of}` and

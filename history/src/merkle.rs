@@ -92,24 +92,6 @@ enum Page<L> {
     Stored(Arc<dyn StoredPage<L>>),
 }
 
-impl<L: MerkleLeaf> Page<L> {
-    fn load(&self) -> io::Result<Arc<[L]>> {
-        match self {
-            Self::Resident(leaves) => Ok(leaves.clone()),
-            Self::Stored(page) => {
-                let leaves = page.load()?;
-                if leaves.len() != PAGE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "stored history page is not full",
-                    ));
-                }
-                Ok(leaves)
-            }
-        }
-    }
-}
-
 // Every page's root is in the first level, so equal levels and tails are
 // equal leaves, whichever pages are stored.
 impl<L: MerkleLeaf> PartialEq for Tree<L> {
@@ -199,9 +181,26 @@ impl<L: MerkleLeaf> Tree<L> {
 
     /// The leaves of page `index`: a full page, or the partial tail after
     /// the last one.
+    /// A stored full page must match its retained root.
     pub fn page(&self, index: usize) -> io::Result<Arc<[L]>> {
         match self.pages.get(index) {
-            Some(page) => page.load(),
+            Some(Page::Resident(leaves)) => Ok(leaves.clone()),
+            Some(Page::Stored(page)) => {
+                let leaves = page.load()?;
+                if leaves.len() != PAGE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stored history page is not full",
+                    ));
+                }
+                if self.page_root(index) != Some(leaves_root(&leaves)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stored history page does not match its retained root",
+                    ));
+                }
+                Ok(leaves)
+            }
             None if index == self.pages.len() => Ok(self.tail.as_slice().into()),
             None => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
