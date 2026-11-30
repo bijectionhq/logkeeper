@@ -375,8 +375,20 @@ impl Network {
             return Err(TransportError::Unreachable);
         };
         let stream = crate::stream::codec::stream(request);
-        // A listing observes no single stream, so the per-stream replay omits it.
-        let traced = !matches!(request, Request::List { .. });
+        // The per-stream replay covers the ordinary operations of the Study 119
+        // schema. Listings, joins, proof reads, discards and enrollment have no
+        // row in it.
+        let traced = matches!(
+            request,
+            Request::Create { .. }
+                | Request::Seal { .. }
+                | Request::Sync { .. }
+                | Request::Append { .. }
+                | Request::Trim { .. }
+                | Request::Check { .. }
+                | Request::Recover { .. }
+                | Request::Read { .. }
+        );
         let before = state.trace.as_mut().filter(|_| traced).map(|trace| {
             let caller = trace.identity(identity);
             (caller, trace.images(engine))
@@ -631,7 +643,17 @@ fn trace_row(
                 "{} {} {} {} {} {}",
                 epoch.0, floor.0, from.0, records, head.0, u8::from(*complete)
             );
-            trace_runs(&mut fields, &[]);
+            // The epoch of a record comes from the chain's `Seal` links, so the
+            // runs the request carried are the ones the keeper gave its records.
+            let carried = state.map_or_else(Vec::new, |stream| {
+                let (first, held) = match &stream.staging {
+                    Some(staging) => (staging.from, &staging.records),
+                    None => (stream.view.floor, &stream.records),
+                };
+                let skip = from.0.saturating_sub(first.0) as usize;
+                runs(*from, held.iter().skip(skip).take(records))
+            });
+            trace_runs(&mut fields, &carried);
             ("sync", fields)
         }
         Request::Append { epoch, at, entries, head, .. } => (
@@ -690,10 +712,19 @@ fn trace_row(
                     write!(row, " {}", lsn.0).unwrap();
                 }
             }
+            Reply::Entries { floor, entries, head } => {
+                let Request::Recover { from, .. } = request else {
+                    unreachable!("only a recovery is answered with entries")
+                };
+                let records = super::super::state::record_count(entries) as u64;
+                write!(row, " 7 {} {} {records}", floor.0, head.0).unwrap();
+                for lsn in from.0..from.0 + records {
+                    write!(row, " {lsn}").unwrap();
+                }
+            }
             Reply::Listed { .. } => unreachable!("listings are not traced"),
             Reply::OriginalSample(_)
             | Reply::Joined
-            | Reply::Entries { .. }
             | Reply::Chain { .. }
             | Reply::Leaves { .. }
             | Reply::Path { .. }
