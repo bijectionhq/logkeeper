@@ -77,6 +77,8 @@ fn named(source: &str) -> BTreeSet<String> {
 fn sample_gauges() -> Gauges {
     Gauges {
         uncheckpointed: 7,
+        payload_reads: 2,
+        payload_read_bytes: 100,
         streams: [3, 1, 1, 2, 0],
         quota_used_ratio_max: 0.25,
         ledger_incomplete: 1,
@@ -90,9 +92,13 @@ fn renders_every_keeper_family_once_with_help_and_type() {
     let metrics = Metrics::new(std::env::temp_dir());
     metrics.round(Duration::from_millis(3));
     metrics.round(Duration::from_secs(60));
+    metrics.before_wal(Duration::from_millis(20));
     let text = metrics.render(Some(&sample_gauges()));
     let expected = [
         "logkeeper_wal_round_seconds",
+        "logkeeper_mutation_before_wal_seconds",
+        "logkeeper_payload_reads_outstanding",
+        "logkeeper_payload_read_charged_bytes",
         "logkeeper_wal_uncheckpointed_bytes",
         "logkeeper_wal_uncheckpointed_limit_bytes",
         "logkeeper_disk_free_bytes",
@@ -130,6 +136,16 @@ fn renders_every_keeper_family_once_with_help_and_type() {
         2.0
     );
     assert_eq!(value(&text, "logkeeper_wal_round_seconds_sum"), 60.003);
+    assert_eq!(
+        value(&text, "logkeeper_mutation_before_wal_seconds_count"),
+        1.0
+    );
+    assert_eq!(
+        value(&text, "logkeeper_mutation_before_wal_seconds_sum"),
+        0.020
+    );
+    assert_eq!(value(&text, "logkeeper_payload_reads_outstanding"), 2.0);
+    assert_eq!(value(&text, "logkeeper_payload_read_charged_bytes"), 100.0);
     assert_eq!(value(&text, "logkeeper_streams{role=\"deleted\"}"), 2.0);
     assert_eq!(value(&text, "logkeeper_streams{role=\"lost\"}"), 0.0);
     assert_eq!(
@@ -165,13 +181,13 @@ fn requests_count_each_request_of_an_envelope_by_outcome() {
     assert_eq!(kinds(&Request::Envelope(Vec::new())), ["envelope"]);
     metrics.requests(
         &kinds(&envelope),
-        &Ok(Reply::Envelope(vec![
+        Ok(&Reply::Envelope(vec![
             Reply::Refused(Refusal::NotFound),
             Reply::Created,
         ])),
     );
-    metrics.requests(&kinds(&check), &Err(TransportError::TimedOut));
-    metrics.requests(&kinds(&list), &Ok(Reply::Created));
+    metrics.requests(&kinds(&check), Err(&TransportError::TimedOut));
+    metrics.requests(&kinds(&list), Ok(&Reply::Created));
     let text = metrics.render(None);
     for (series, count) in [
         ("{kind=\"check\",outcome=\"not_found\"}", 1.0),

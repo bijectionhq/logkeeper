@@ -41,7 +41,7 @@ use super::{
         PreparedReply, decode_reply, decode_request, invalid, read_frame,
         request_write::{MeasuredRequest, RequestWrite},
     },
-    keeper::{History, Keeper, Limits},
+    keeper::{BufferedReply, History, Keeper, Limits},
     wire::*,
 };
 
@@ -54,7 +54,7 @@ const KEEPER_URI: &str = "urn:logkeeper:keeper:";
 const CLIENT_URI: &str = "urn:logkeeper:client:";
 const CONNECTIONS: usize = 256;
 const ROUTE_CONNECTIONS: usize = 64;
-const WAITING_READS: usize = 16;
+const PAYLOAD_READS: usize = 16;
 const IDLE_CHANNELS: usize = 16;
 const IDLE_GRACE: Duration = Duration::from_millis(250);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
@@ -289,7 +289,7 @@ async fn serve_connection(
                 },
                 Some(reply) = running.next(), if !running.is_empty() => {
                     let reply = reply?;
-                    let frame = PreparedReply::new(&reply)?;
+                    let frame = PreparedReply::new(&reply.reply)?;
                     timeout(FRAME_TIMEOUT, frame.write(&mut write)).await??;
                 }
                 else => return Ok::<_, io::Error>(()),
@@ -329,19 +329,19 @@ impl Access {
     }
 
     /// Authorize each request of an envelope separately and submit the admitted ones together.
-    async fn answer(&self, request: Request) -> io::Result<Reply> {
+    async fn answer(&self, request: Request) -> io::Result<BufferedReply> {
         let failed = |error| io::Error::other(format!("{error:?}"));
         if matches!(request, Request::Enrollment) && self.allowed(&request) {
-            return Ok((*self.enrollment).clone());
+            return Ok((*self.enrollment).clone().into());
         }
         let Request::Envelope(requests) = request else {
             return if self.allowed(&request) {
                 self.keeper
-                    .call(&self.identity, request)
+                    .call_buffered(&self.identity, request)
                     .await
                     .map_err(failed)
             } else {
-                Ok(Reply::Refused(Refusal::Unauthorized))
+                Ok(Reply::Refused(Refusal::Unauthorized).into())
             };
         };
         let mut replies = vec![Some(Reply::Refused(Refusal::Unauthorized)); requests.len()];
@@ -350,23 +350,25 @@ impl Access {
             .enumerate()
             .filter(|(_, request)| self.allowed(request))
             .unzip();
-        if !admitted.is_empty() {
-            let Reply::Envelope(decided) = self
-                .keeper
-                .call(&self.identity, Request::Envelope(admitted))
-                .await
-                .map_err(failed)?
-            else {
-                return Err(invalid("keeper refused an envelope"));
-            };
-            if decided.len() != positions.len() {
-                return Err(invalid("keeper envelope reply mismatch"));
-            }
-            for (position, reply) in positions.into_iter().zip(decided) {
-                replies[position] = Some(reply);
-            }
+        if admitted.is_empty() {
+            return Ok(Reply::Envelope(replies.into_iter().flatten().collect()).into());
         }
-        Ok(Reply::Envelope(replies.into_iter().flatten().collect()))
+        let mut answer = self
+            .keeper
+            .call_buffered(&self.identity, Request::Envelope(admitted))
+            .await
+            .map_err(failed)?;
+        let Reply::Envelope(decided) = &mut answer.reply else {
+            return Err(invalid("keeper refused an envelope"));
+        };
+        if decided.len() != positions.len() {
+            return Err(invalid("keeper envelope reply mismatch"));
+        }
+        for (position, reply) in positions.into_iter().zip(decided.drain(..)) {
+            replies[position] = Some(reply);
+        }
+        answer.reply = Reply::Envelope(replies.into_iter().flatten().collect());
+        Ok(answer)
     }
 }
 
@@ -384,7 +386,7 @@ struct Route {
     shared: mux::Mux,
     idle: Arc<Mutex<Idle>>,
     connections: Semaphore,
-    waiting_reads: Semaphore,
+    payload_reads: Semaphore,
 }
 
 struct Idle {
@@ -403,7 +405,7 @@ impl Route {
                 pruning: false,
             })),
             connections: Semaphore::new(ROUTE_CONNECTIONS),
-            waiting_reads: Semaphore::new(WAITING_READS),
+            payload_reads: Semaphore::new(PAYLOAD_READS),
         }
     }
 
@@ -515,13 +517,14 @@ impl TcpTransport {
             .routes
             .get(&keeper)
             .ok_or(TransportError::Unreachable)?;
-        // Waiting reads and timed staging can hold the shared connection.
-        let measured = if matches!(
-            request,
-            Request::Read { wait_ms: 1.., .. }
-                | Request::StageOriginal { .. }
-                | Request::Envelope(_)
-        ) {
+        // Payload pages can block on disk or at egress. Keep them off the
+        // ordered connection carrying shared mutation acknowledgements.
+        let payload_read = matches!(request, Request::Read { .. } | Request::Recover { .. });
+        let measured = if payload_read
+            || matches!(
+                request,
+                Request::StageOriginal { .. } | Request::Envelope(_)
+            ) {
             None
         } else {
             let measured = MeasuredRequest::new(&request);
@@ -532,11 +535,10 @@ impl TcpTransport {
             Some(measured)
         };
         // Leave capacity for mutations and checks while reads wait at the keeper.
-        let _read = match request {
-            Request::Read { wait_ms: 1.., .. } => {
-                Some(route.waiting_reads.acquire().await.expect("open route"))
-            }
-            _ => None,
+        let _read = if payload_read {
+            Some(route.payload_reads.acquire().await.expect("open route"))
+        } else {
+            None
         };
         let _connection = route.connections.acquire().await.expect("open route");
         let request = match measured {

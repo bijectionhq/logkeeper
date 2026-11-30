@@ -398,13 +398,7 @@ impl Network {
             Some(Fault::Tear) => Some(packet.cut),
             _ => None,
         };
-        let (done, mut result) = tokio::sync::oneshot::channel();
-        let work = Work {
-            identity: identity.clone(),
-            request: request.clone(),
-            done,
-            pending: None,
-        };
+        let (work, mut result) = Work::new(identity, request.clone());
         let rounds = engine.wal.rounds.len();
         let outcome = engine.process(VecDeque::from([work]));
         if outcome.is_ok() {

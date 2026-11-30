@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{CallResult, Engine, Keeper, wal};
+use super::{Engine, Keeper, wal};
 use crate::stream::wire::{Refusal, Reply, Request, TransportError};
 
 /// Upper bounds of the WAL round histogram, in nanoseconds (0.5 ms .. 10 s).
@@ -56,6 +56,7 @@ pub(super) struct Metrics {
     /// The data directory, whose file system `disk_*_bytes` describe.
     data: PathBuf,
     round: RoundHistogram,
+    before_wal: RoundHistogram,
     requests: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     corrupt: AtomicU64,
 }
@@ -65,6 +66,7 @@ impl Metrics {
         Self {
             data,
             round: RoundHistogram::default(),
+            before_wal: RoundHistogram::default(),
             requests: Mutex::default(),
             corrupt: AtomicU64::new(0),
         }
@@ -75,8 +77,13 @@ impl Metrics {
         self.round.observe(elapsed);
     }
 
+    /// One mutation, from submission to the keeper queue to its first WAL write.
+    pub(super) fn before_wal(&self, elapsed: Duration) {
+        self.before_wal.observe(elapsed);
+    }
+
     /// Count one keeper call: each request of an envelope separately.
-    pub(super) fn requests(&self, kinds: &[&'static str], result: &CallResult) {
+    pub(super) fn requests(&self, kinds: &[&'static str], result: Result<&Reply, &TransportError>) {
         let mut requests = self.requests.lock();
         match result {
             Ok(Reply::Envelope(replies)) if replies.len() == kinds.len() => {
@@ -85,7 +92,7 @@ impl Metrics {
                 }
             }
             _ => {
-                let outcome = outcome(&result.as_ref());
+                let outcome = outcome(&result);
                 for &kind in kinds {
                     *requests.entry((kind, outcome)).or_default() += 1;
                 }
@@ -102,7 +109,13 @@ impl Metrics {
 
     fn render(&self, gauges: Option<&Gauges>) -> String {
         let mut out = String::new();
-        self.round.render(&mut out);
+        self.round.render(
+            &mut out,
+            "logkeeper_wal_round_seconds",
+            "WAL rounds that wrote, from the write through the sync and the round signature.",
+        );
+        self.before_wal.render(&mut out, "logkeeper_mutation_before_wal_seconds",
+            "Mutations from submission to the keeper queue until just before writing their first WAL fragment.");
         family(
             &mut out,
             "logkeeper_requests_total",
@@ -207,6 +220,7 @@ fn outcome(result: &Result<&Reply, &TransportError>) -> &'static str {
             Refusal::Unauthorized => "unauthorized",
             Refusal::Stale { .. } => "stale",
             Refusal::Departed => "departed",
+            Refusal::Busy => "busy",
         },
         Ok(_) => "ok",
         Err(TransportError::TimedOut) => "timed_out",
@@ -238,25 +252,19 @@ impl RoundHistogram {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    fn render(&self, out: &mut String) {
-        const NAME: &str = "logkeeper_wal_round_seconds";
-        family(
-            out,
-            NAME,
-            "histogram",
-            "WAL rounds that wrote, from the write through the sync and the round signature.",
-        );
+    fn render(&self, out: &mut String, name: &str, help: &str) {
+        family(out, name, "histogram", help);
         let mut count = 0;
         for (bound, bucket) in ROUND_BUCKETS_NS.iter().zip(&self.buckets) {
             count += bucket.load(Ordering::Relaxed);
             let le = *bound as f64 / 1e9;
-            let _ = writeln!(out, "{NAME}_bucket{{le=\"{le}\"}} {count}");
+            let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {count}");
         }
         count += self.buckets[ROUND_BUCKETS_NS.len()].load(Ordering::Relaxed);
         let sum = self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9;
-        let _ = writeln!(out, "{NAME}_bucket{{le=\"+Inf\"}} {count}");
-        let _ = writeln!(out, "{NAME}_sum {sum:.9}");
-        let _ = writeln!(out, "{NAME}_count {count}");
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
+        let _ = writeln!(out, "{name}_sum {sum:.9}");
+        let _ = writeln!(out, "{name}_count {count}");
     }
 }
 
@@ -282,6 +290,8 @@ const ROLES: [(Role, &str); 5] = [
 /// The keeper-state gauges, taken by the WAL thread between rounds.
 pub(super) struct Gauges {
     uncheckpointed: u64,
+    payload_reads: usize,
+    payload_read_bytes: usize,
     streams: [u64; ROLES.len()],
     quota_used_ratio_max: f64,
     ledger_incomplete: u64,
@@ -333,8 +343,11 @@ impl Engine {
             .public()
             .split_at(self.history.public().len() - 1);
         let referenced = older.iter().filter(|key| named.contains(*key)).count() as u64;
+        let (payload_reads, payload_read_bytes) = self.reads.outstanding();
         Gauges {
             uncheckpointed: self.wal.uncheckpointed,
+            payload_reads,
+            payload_read_bytes,
             streams,
             quota_used_ratio_max: used_max as f64 / self.limits.stream_quota_bytes as f64,
             ledger_incomplete,
@@ -346,6 +359,18 @@ impl Engine {
 
 impl Gauges {
     fn render(&self, out: &mut String) {
+        gauge(
+            out,
+            "logkeeper_payload_reads_outstanding",
+            "Ordinary Read and Recover payload slots held by planning, read work or reply buffers.",
+            self.payload_reads as u64,
+        );
+        gauge(
+            out,
+            "logkeeper_payload_read_charged_bytes",
+            "Bytes charged to outstanding ordinary Read and Recover payload replies.",
+            self.payload_read_bytes as u64,
+        );
         gauge(
             out,
             "logkeeper_wal_uncheckpointed_bytes",

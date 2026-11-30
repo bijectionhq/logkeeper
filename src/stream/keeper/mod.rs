@@ -11,6 +11,7 @@ pub mod offline;
 #[cfg(test)]
 pub(super) mod memory;
 pub(crate) mod metrics;
+mod read_io;
 mod round;
 mod rules;
 mod state;
@@ -29,7 +30,7 @@ use std::{
     io,
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -42,7 +43,6 @@ use self::{
     state::Stream,
     wal::{FRAME_OVERHEAD, MAX_IDENTITY_BYTES, Round, Wal},
 };
-use journal_history::Leaf;
 #[cfg(test)]
 use journal_history::Signer;
 use super::{
@@ -115,10 +115,11 @@ impl Keeper {
         Self::start(engine, limits)
     }
 
-    fn start(engine: Engine, limits: Limits) -> io::Result<Self> {
+    fn start(mut engine: Engine, limits: Limits) -> io::Result<Self> {
         let (work, incoming) = mpsc::channel::<Vec<Work>>(limits.round_requests);
         let (scrapes, scraped) = mpsc::channel(1);
         let metrics = Arc::clone(&engine.metrics);
+        engine.reads.start(metrics.clone())?;
         std::thread::Builder::new()
             .name("stream-keeper-wal".into())
             .spawn(move || {
@@ -138,19 +139,34 @@ impl Keeper {
     /// Process one request from an already authenticated identity. An `Envelope` is
     /// admitted to a single round and answered with one reply per request, in order.
     pub async fn call(&self, identity: &Identity, request: Request) -> CallResult {
+        self.call_buffered(identity, request)
+            .await
+            .map(|answer| answer.reply)
+    }
+
+    pub(super) async fn call_buffered(
+        &self,
+        identity: &Identity,
+        request: Request,
+    ) -> Result<BufferedReply, TransportError> {
         let kinds = metrics::kinds(&request);
         let result = self.decide(identity, request).await;
-        self.metrics.requests(&kinds, &result);
+        self.metrics
+            .requests(&kinds, result.as_ref().map(|answer| &answer.reply));
         result
     }
 
-    async fn decide(&self, identity: &Identity, request: Request) -> CallResult {
+    async fn decide(
+        &self,
+        identity: &Identity,
+        request: Request,
+    ) -> Result<BufferedReply, TransportError> {
         if identity.as_str().is_empty() || identity.as_str().len() > MAX_IDENTITY_BYTES {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
+            return Ok(Reply::Refused(Refusal::Unauthorized).into());
         }
         // The node answers enrollment requests with its configured roster entry.
         if matches!(request, Request::Enrollment) {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
+            return Ok(Reply::Refused(Refusal::Unauthorized).into());
         }
         let Request::Envelope(requests) = request else {
             let (work, result) = Work::new(identity, request.clone());
@@ -158,7 +174,11 @@ impl Keeper {
                 .send(vec![work])
                 .await
                 .map_err(|_| TransportError::Unreachable)?;
-            return self.finish(identity, request, result).await;
+            let (reply, credit) = self.finish(identity, request, result).await?;
+            return Ok(BufferedReply {
+                reply,
+                _credits: credit.into_iter().collect(),
+            });
         };
         if requests.is_empty()
             || requests
@@ -170,7 +190,7 @@ impl Keeper {
                     )
                 })
         {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
+            return Ok(Reply::Refused(Refusal::Unauthorized).into());
         }
         let (works, results): (Vec<_>, Vec<_>) = requests
             .iter()
@@ -187,7 +207,17 @@ impl Keeper {
                 .map(|(request, result)| self.finish(identity, request, result)),
         )
         .await;
-        Ok(Reply::Envelope(replies.into_iter().collect::<Result<_, _>>()?))
+        let mut ordered = Vec::with_capacity(replies.len());
+        let mut credits = Vec::new();
+        for result in replies {
+            let (reply, credit) = result?;
+            ordered.push(reply);
+            credits.extend(credit);
+        }
+        Ok(BufferedReply {
+            reply: Reply::Envelope(ordered),
+            _credits: credits,
+        })
     }
 
     /// Wait for a request's first decision. A waiting read resubmits itself alone.
@@ -196,7 +226,7 @@ impl Keeper {
         identity: &Identity,
         mut request: Request,
         result: oneshot::Receiver<Response>,
-    ) -> CallResult {
+    ) -> Result<(Reply, Option<read_io::Credit>), TransportError> {
         let wait = match request {
             Request::Read { wait_ms, .. } => Duration::from_millis(u64::from(wait_ms)),
             _ => Duration::ZERO,
@@ -204,9 +234,9 @@ impl Keeper {
         let deadline = tokio::time::Instant::now() + wait;
         let mut result = result;
         loop {
-            let (reply, changed) = result.await.map_err(|_| TransportError::Unreachable)?;
+            let (reply, changed, credit) = result.await.map_err(|_| TransportError::Unreachable)?;
             let Some(mut changed) = changed else {
-                return reply;
+                return Ok((reply?, credit));
             };
             match tokio::time::timeout_at(deadline, changed.changed()).await {
                 Ok(Ok(())) => {}
@@ -228,6 +258,21 @@ impl Keeper {
     }
 }
 
+/// Keeps payload credits until the server finishes sending the reply.
+pub(super) struct BufferedReply {
+    pub reply: Reply,
+    _credits: Vec<read_io::Credit>,
+}
+
+impl From<Reply> for BufferedReply {
+    fn from(reply: Reply) -> Self {
+        Self {
+            reply,
+            _credits: Vec::new(),
+        }
+    }
+}
+
 /// A round admits whole envelopes until it holds `round_requests` requests, so every
 /// request of a batch is decided and synced in the same round.
 fn admit(
@@ -245,7 +290,11 @@ fn admit(
     pending
 }
 
-type Response = (CallResult, Option<watch::Receiver<()>>);
+type Response = (
+    CallResult,
+    Option<watch::Receiver<()>>,
+    Option<read_io::Credit>,
+);
 type Done = oneshot::Sender<Response>;
 
 struct Work {
@@ -253,6 +302,7 @@ struct Work {
     identity: Identity,
     done: Done,
     pending: Option<(Bytes, usize)>,
+    queued: Instant,
 }
 
 impl Work {
@@ -263,6 +313,7 @@ impl Work {
             request,
             done,
             pending: None,
+            queued: Instant::now(),
         };
         (work, result)
     }
@@ -362,6 +413,8 @@ struct Engine {
     limits: Limits,
     policy: Arc<dyn SealPolicy>,
     history: History,
+    // Join the payload worker before releasing the WAL directory lock.
+    reads: read_io::Reads,
     wal: Wal,
     streams: HashMap<StreamId, Stream>,
     membership: Membership,
@@ -418,6 +471,7 @@ impl Engine {
             limits,
             policy,
             history,
+            reads: read_io::Reads::default(),
             wal,
             streams,
             membership,
@@ -505,7 +559,7 @@ impl Engine {
             }
         };
         let (_, done) = self.proofs.pop_front().expect("the current proof");
-        let _ = done.send((answer, None));
+        let _ = done.send((answer, None, None));
     }
 
     #[cfg(test)]
@@ -565,7 +619,7 @@ impl Engine {
                     self.metrics.corrupt(&error);
                     TransportError::TimedOut
                 });
-                let _ = work.done.send((proof, None));
+                let _ = work.done.send((proof, None, None));
                 continue;
             }
             if matches!(first.request, Request::StageOriginal { .. }) {
@@ -594,7 +648,7 @@ impl Engine {
                         &self.limits,
                     )?)
                 };
-                let _ = work.done.send((reply, None));
+                let _ = work.done.send((reply, None, None));
                 continue;
             }
             if self.wal.remaining() <= FRAME_OVERHEAD {
@@ -614,6 +668,9 @@ impl Engine {
         let mut changed = HashSet::new();
         let mut replies: Vec<Pending> = Vec::new();
         let mut fills = Vec::new();
+        let mut pages = Vec::new();
+        let mut plans = 0;
+        let mut first_writes = Vec::new();
         let mut admitted = std::mem::take(pending);
         let reply = |done, response| Pending {
             done,
@@ -639,7 +696,7 @@ impl Engine {
             } = work.request
             {
                 let listed = self.membership.list(&self.streams, cursor, member, max);
-                replies.push(reply(work.done, (Ok(listed), None)));
+                replies.push(reply(work.done, (Ok(listed), None, None)));
                 continue;
             }
             if let Some((stream, query)) = ProofQuery::of(&work.request) {
@@ -653,7 +710,7 @@ impl Engine {
                     Ok(_) => Err(TransportError::TimedOut),
                     Err(refusal) => Ok(Reply::Refused(refusal)),
                 };
-                replies.push(reply(work.done, (answer, None)));
+                replies.push(reply(work.done, (answer, None, None)));
                 continue;
             }
             if let Request::Leaves { stream, from, max } = work.request {
@@ -670,7 +727,7 @@ impl Engine {
                         self.metrics.corrupt(&error);
                         TransportError::TimedOut
                     });
-                replies.push(reply(work.done, (answer, None)));
+                replies.push(reply(work.done, (answer, None, None)));
                 continue;
             }
             let id = codec::stream(&work.request);
@@ -716,7 +773,7 @@ impl Engine {
                                 || self.deletions.contains_key(&id)
                                 || self.rotating_deletions.contains_key(&id)) =>
                     {
-                        let response = (Ok(Reply::Refused(Refusal::Deleted)), None);
+                        let response = (Ok(Reply::Refused(Refusal::Deleted)), None, None);
                         if let Some(waiting) = self.deletions.get_mut(&id) {
                             waiting.push((work.done, response));
                         } else if self.recovering || self.rotating_deletions.contains_key(&id) {
@@ -738,22 +795,25 @@ impl Engine {
                         replies.push(Pending {
                             stream: shared,
                             assigned: work.assigned(),
-                            ..reply(work.done, (Ok(answer), None))
+                            ..reply(work.done, (Ok(answer), None, None))
                         });
                         continue;
                     }
                     Decision::Page { through } => {
+                        if work.done.is_closed() {
+                            continue;
+                        }
                         let state = state.expect("page has state");
                         let (from, max, wait, recover) = match work.request {
-                            Request::Recover { from, max, .. } => (from, max, false, true),
+                            Request::Recover { from, max, .. } => (from, max, false, Some(id)),
                             Request::Read {
                                 from, max, wait_ms, ..
-                            } => (from, max, wait_ms != 0, false),
+                            } => (from, max, wait_ms != 0, None),
                             _ => unreachable!(),
                         };
-                        // A read also serves the records a stored certified
-                        // head covers above this keeper's head (section 9).
-                        let through = if recover {
+                        // Certified-suffix validation belongs to the ledger. Pin
+                        // the page only after the served head has been established.
+                        let through = if recover.is_some() {
                             through
                         } else {
                             let above = self
@@ -762,29 +822,66 @@ impl Engine {
                                 .map_or(0, |leaves| leaves.len() as u64);
                             Lsn(through.0.max(state.view.head.0 + above))
                         };
-                        let changed =
-                            (wait && max != 0 && from > through).then(|| state.changed.subscribe());
-                        let page = if recover {
-                            state.recover(id, from, max, through, &mut self.wal.reader)?
-                        } else {
-                            match state.page(from, max, through, &mut self.wal.reader)? {
+                        let has_records = from <= through && max != 0;
+                        let has_tail_links = recover.is_some()
+                            && from.0.checked_sub(1) == Some(through.0)
+                            && state
+                                .chain
+                                .as_ref()
+                                .and_then(|chain| chain.links().last())
+                                .is_some_and(|link| link.link.at == through);
+                        if !has_records && !has_tail_links {
+                            let changed = (wait && max != 0).then(|| state.changed.subscribe());
+                            let answer = if recover.is_some() {
+                                Reply::Entries {
+                                    floor: state.view.floor,
+                                    head: state.view.head,
+                                    entries: Vec::new(),
+                                }
+                            } else {
                                 Reply::Records {
-                                    floor,
-                                    records,
-                                    head,
-                                } => Reply::Records {
-                                    floor,
-                                    records,
-                                    head: head.max(through),
-                                },
-                                page => page,
+                                    floor: state.view.floor,
+                                    head: through,
+                                    records: Vec::new(),
+                                }
+                            };
+                            replies.push(reply(work.done, (Ok(answer), changed, None)));
+                            continue;
+                        }
+                        let busy = || (Ok(Reply::Refused(Refusal::Busy)), None, None);
+                        let Some(slot) = (plans < read_io::READ_JOBS)
+                            .then(|| self.reads.slot())
+                            .flatten()
+                        else {
+                            replies.push(reply(work.done, busy()));
+                            continue;
+                        };
+                        plans += 1;
+                        let page = match state.plan_page(from, max, through, recover) {
+                            Ok(page) => page,
+                            Err(error) => {
+                                self.metrics.corrupt(&error);
+                                let result = Err(TransportError::Protocol(error.to_string()));
+                                replies.push(reply(work.done, (result, None, None)));
+                                continue;
                             }
                         };
-                        replies.push(reply(work.done, (Ok(page), changed)));
+                        if let Some(credit) = self.reads.charge(slot, page.charge()) {
+                            pages.push(read_io::Job {
+                                page,
+                                credit,
+                                done: work.done,
+                            });
+                        } else {
+                            replies.push(reply(work.done, busy()));
+                        }
                         continue;
                     }
                     Decision::Persist if backlogged => {
-                        replies.push(reply(work.done, (Err(TransportError::TimedOut), None)));
+                        replies.push(reply(
+                            work.done,
+                            (Err(TransportError::TimedOut), None, None),
+                        ));
                         continue;
                     }
                     Decision::Persist => {
@@ -815,7 +912,7 @@ impl Engine {
                                 {
                                     replies.push(reply(
                                         work.done,
-                                        (Err(TransportError::TimedOut), None),
+                                        (Err(TransportError::TimedOut), None, None),
                                     ));
                                     continue;
                                 }
@@ -840,7 +937,7 @@ impl Engine {
                     Err(error) => {
                         replies.push(reply(
                             work.done,
-                            (Err(TransportError::Protocol(error.to_string())), None),
+                            (Err(TransportError::Protocol(error.to_string())), None, None),
                         ));
                         continue;
                     }
@@ -849,6 +946,9 @@ impl Engine {
             let (entry, offset) = work.pending.as_mut().expect("mutation encoded");
             let end = *offset + (budget - FRAME_OVERHEAD).min(entry.len() - *offset);
             let last = end == entry.len();
+            if *offset == 0 {
+                first_writes.push(work.queued);
+            }
             buffer.push(id, *offset == 0, last, entry.slice(*offset..end));
             *charge += FRAME_OVERHEAD + end - *offset;
             *offset = end;
@@ -875,10 +975,14 @@ impl Engine {
                 stream: shared,
                 assigned,
                 erased,
-                ..reply(work.done, (Ok(answer), None))
+                ..reply(work.done, (Ok(answer), None, None))
             });
         }
-        let started = std::time::Instant::now();
+        let before_wal = Instant::now();
+        for queued in first_writes {
+            self.metrics.before_wal(before_wal.duration_since(queued));
+        }
+        let started = Instant::now();
         self.wal.write_round(&buffer)?;
         for &id in &changed {
             let state = &self.streams[&id];
@@ -917,6 +1021,9 @@ impl Engine {
             } else {
                 let _ = pending.done.send(pending.response);
             }
+        }
+        for page in pages {
+            self.reads.submit(page, &self.metrics);
         }
         Ok(())
     }
@@ -1012,7 +1119,7 @@ impl Engine {
                 .iter()
                 .find(|(reply, _)| *reply == index)
                 .map(|(_, item)| shares[*item].clone());
-            if let (Ok(answer), _) = &mut pending.response {
+            if let (Ok(answer), _, _) = &mut pending.response {
                 round::attach(answer, &stream_shares, admission);
                 if let Reply::Sealed { view, .. } | Reply::Checked(view) = answer
                     && let Some(state) = self.streams.get(&id)

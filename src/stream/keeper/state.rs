@@ -1,9 +1,9 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::File,
     io,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
 };
 
 use bytes::{Bytes, BytesMut};
@@ -25,6 +25,58 @@ use crate::stream::{
 pub(super) struct Extent {
     pub sequence: u64,
     pub path: PathBuf,
+    pin: parking_lot::Mutex<Weak<ReadExtent>>,
+}
+
+impl Extent {
+    pub fn new(sequence: u64, path: PathBuf) -> Self {
+        Self {
+            sequence,
+            path,
+            pin: Default::default(),
+        }
+    }
+
+    // Capture under the record's payload lock, before the checkpoint can
+    // move the record and retire its old pack.
+    fn pin(self: &Arc<Self>) -> Arc<ReadExtent> {
+        let mut cached = self.pin.lock();
+        if let Some(pin) = cached.upgrade() {
+            return pin;
+        }
+        let pin = Arc::new(ReadExtent {
+            extent: self.clone(),
+            retired: OnceLock::new(),
+        });
+        *cached = Arc::downgrade(&pin);
+        pin
+    }
+
+    /// After installing the replacement locations, preserve access for plans
+    /// that captured the old extent. Keep their inode through unlink.
+    pub fn retire(&self) -> io::Result<()> {
+        let pin = self.pin.lock().upgrade();
+        if let Some(pin) = pin {
+            let _ = pin.retired.set(File::open(&self.path)?);
+        }
+        std::fs::remove_file(&self.path)
+    }
+}
+
+struct ReadExtent {
+    extent: Arc<Extent>,
+    retired: OnceLock<File>,
+}
+
+impl ReadExtent {
+    fn open(&self) -> io::Result<File> {
+        // A failed lookup can race retirement. The checkpoint installs the
+        // open file before unlinking the name.
+        File::open(&self.extent.path).or_else(|error| match self.retired.get() {
+            Some(file) if error.kind() == io::ErrorKind::NotFound => file.try_clone(),
+            _ => Err(error),
+        })
+    }
 }
 
 pub(super) const EXTENT_COPY_BYTES: usize = 64 * 1024;
@@ -35,12 +87,20 @@ pub(super) struct ExtentReader(Option<(Arc<Extent>, File)>);
 
 impl ExtentReader {
     fn file(&mut self, extent: &Arc<Extent>) -> io::Result<&mut File> {
+        self.file_with(extent, || File::open(&extent.path))
+    }
+
+    fn file_with(
+        &mut self,
+        extent: &Arc<Extent>,
+        open: impl FnOnce() -> io::Result<File>,
+    ) -> io::Result<&mut File> {
         if !self
             .0
             .as_ref()
             .is_some_and(|(cached, _)| Arc::ptr_eq(cached, extent))
         {
-            self.0 = Some((Arc::clone(extent), File::open(&extent.path)?));
+            self.0 = Some((Arc::clone(extent), open()?));
         }
         Ok(&mut self.0.as_mut().expect("extent is open").1)
     }
@@ -78,7 +138,7 @@ impl ExtentReader {
 const PAGE_RUN_RECORDS: usize = 256;
 
 struct ExtentRun {
-    extent: Arc<Extent>,
+    extent: Arc<ReadExtent>,
     offset: u64,
     end: u64,
     records: Vec<(Lsn, u32, u32)>,
@@ -86,7 +146,7 @@ struct ExtentRun {
 
 impl ExtentRun {
     fn can_extend(&self, extent: &Arc<Extent>, offset: u64, end: u64) -> bool {
-        Arc::ptr_eq(&self.extent, extent)
+        Arc::ptr_eq(&self.extent.extent, extent)
             && offset == self.end
             && end - self.offset <= EXTENT_COPY_BYTES as u64
             && self.records.len() < PAGE_RUN_RECORDS
@@ -94,7 +154,8 @@ impl ExtentRun {
 
     fn read(self, reader: &mut ExtentReader, output: &mut Vec<(Lsn, Bytes)>) -> io::Result<()> {
         let mut bytes = vec![0; (self.end - self.offset) as usize];
-        read_at(reader.file(&self.extent)?, &mut bytes, self.offset)?;
+        let file = reader.file_with(&self.extent.extent, || self.extent.open())?;
+        read_at(file, &mut bytes, self.offset)?;
         let bytes = Bytes::from(bytes);
         let mut start = 0;
         for (lsn, len, crc) in self.records {
@@ -107,6 +168,98 @@ impl ExtentRun {
             start = end;
         }
         Ok(())
+    }
+}
+
+// A page can stop early and continue at the next LSN. These caps bound
+// foreground metadata work and the descriptors a queued read can pin.
+const PAGE_RECORDS: u32 = 4096;
+const PAGE_EXTENTS: usize = 16;
+
+enum PagePayload {
+    Pending(Lsn, Bytes),
+    Run(ExtentRun),
+}
+
+pub(super) struct PagePlan {
+    floor: Lsn,
+    head: Lsn,
+    recover: Option<StreamId>,
+    payloads: Vec<PagePayload>,
+    timed: Vec<(Lsn, Epoch)>,
+    links: Vec<Link>,
+    bytes: usize,
+}
+
+impl PagePlan {
+    pub fn charge(&self) -> usize {
+        // Recover's encoder can hold a second copy through socket egress.
+        self.bytes
+            + if self.recover.is_some() {
+                self.bytes.min(PAGE_BYTES)
+            } else {
+                0
+            }
+    }
+
+    pub fn read(self, reader: &mut ExtentReader) -> io::Result<Reply> {
+        let mut records = Vec::new();
+        for payload in self.payloads {
+            match payload {
+                PagePayload::Pending(at, bytes) => {
+                    records.push((at, Bytes::copy_from_slice(&bytes)))
+                }
+                PagePayload::Run(run) => run.read(reader, &mut records)?,
+            }
+        }
+        let mut timed = self.timed.into_iter().peekable();
+        let Some(stream) = self.recover else {
+            for (at, bytes) in &mut records {
+                if timed.next_if(|(timed, _)| timed == at).is_some() {
+                    if bytes.len() < EVIDENCE_BYTES {
+                        return Err(invalid("short retained timed record"));
+                    }
+                    *bytes = bytes.slice(EVIDENCE_BYTES..);
+                }
+            }
+            return Ok(Reply::Records {
+                floor: self.floor,
+                head: self.head,
+                records,
+            });
+        };
+        let mut links = self.links.into_iter().peekable();
+        let mut entries = Vec::new();
+        let mut run = Vec::new();
+        for (at, bytes) in records {
+            while let Some(link) = links.next_if(|link| link.at < at) {
+                push_records(&mut entries, &mut run);
+                entries.push(Entry::Link(link));
+            }
+            if let Some((_, epoch)) = timed.next_if(|(timed, _)| *timed == at) {
+                push_records(&mut entries, &mut run);
+                let (evidence, payload) = original(bytes, stream, at, epoch)?;
+                entries.push(Entry::Timed {
+                    evidence: Arc::new(evidence),
+                    payload,
+                });
+            } else {
+                run.push(bytes);
+            }
+        }
+        push_records(&mut entries, &mut run);
+        entries.extend(links.map(Entry::Link));
+        Ok(Reply::Entries {
+            floor: self.floor,
+            head: self.head,
+            entries,
+        })
+    }
+}
+
+fn push_records(entries: &mut Vec<Entry>, run: &mut Vec<Bytes>) {
+    if !run.is_empty() {
+        entries.push(Entry::Records(std::mem::take(run)));
     }
 }
 
@@ -198,22 +351,30 @@ impl Record {
         stream: StreamId,
         at: Lsn,
     ) -> io::Result<(TimedEvidence, Bytes)> {
-        let bytes = self.read(reader)?;
-        let evidence = bytes
-            .get(..EVIDENCE_BYTES)
-            .and_then(TimedEvidence::decode)
-            .ok_or_else(|| invalid("damaged retained timed evidence"))?;
-        let original = evidence.origin.original;
-        let payload = bytes.slice(EVIDENCE_BYTES..);
-        if original.stream != stream
-            || original.at != at
-            || original.epoch != self.epoch
-            || !original.matches(&payload)
-        {
-            return Err(invalid("timed evidence differs from the retained record"));
-        }
-        Ok((evidence, payload))
+        original(self.read(reader)?, stream, at, self.epoch)
     }
+}
+
+fn original(
+    bytes: Bytes,
+    stream: StreamId,
+    at: Lsn,
+    epoch: Epoch,
+) -> io::Result<(TimedEvidence, Bytes)> {
+    let evidence = bytes
+        .get(..EVIDENCE_BYTES)
+        .and_then(TimedEvidence::decode)
+        .ok_or_else(|| invalid("damaged retained timed evidence"))?;
+    let original = evidence.origin.original;
+    let payload = bytes.slice(EVIDENCE_BYTES..);
+    if original.stream != stream
+        || original.at != at
+        || original.epoch != epoch
+        || !original.matches(&payload)
+    {
+        return Err(invalid("timed evidence differs from the retained record"));
+    }
+    Ok((evidence, payload))
 }
 
 /// The records and links of an incomplete Sync. The keeper's view changes only
@@ -646,6 +807,7 @@ impl Stream {
                 .any(|link| self.chain.as_ref().is_some_and(|chain| chain.adds(link)))
     }
 
+    #[cfg(test)]
     pub fn page(
         &self,
         from: Lsn,
@@ -653,18 +815,11 @@ impl Stream {
         through: Lsn,
         reader: &mut ExtentReader,
     ) -> io::Result<Reply> {
-        let (records, _) = self.records_from(from, max, through, reader)?;
-        Ok(Reply::Records {
-            floor: self.view.floor,
-            records,
-            head: self.view.head,
-        })
+        self.plan_page(from, max, through, None)?.read(reader)
     }
 
-    /// Accepted entries from `from` through `through`: records, timed records
-    /// and the links positioned after record `from - 1`. A page that ends
-    /// before `through` leaves the links after its last record to the next.
-    pub(super) fn recover(
+    #[cfg(test)]
+    pub fn recover(
         &self,
         stream: StreamId,
         from: Lsn,
@@ -672,129 +827,118 @@ impl Stream {
         through: Lsn,
         reader: &mut ExtentReader,
     ) -> io::Result<Reply> {
-        let (records, timed) = self.records_from(from, max, through, reader)?;
-        let end = records.last().map_or(Lsn(from.0.saturating_sub(1)), |(lsn, _)| *lsn);
-        let complete = end >= through;
-        let links: Vec<&Link> = self
-            .chain
-            .iter()
-            .flat_map(|chain| chain.links())
-            .map(|link| &link.link)
-            .filter(|link| {
-                link.at.0 + 1 >= from.0 && (link.at < end || (complete && link.at <= through))
-            })
-            .collect();
-        let mut entries = Vec::new();
-        let mut links = links.into_iter().peekable();
-        let mut run = Vec::new();
-        for (lsn, payload) in records {
-            while let Some(link) = links.next_if(|link| link.at < lsn) {
-                if !run.is_empty() {
-                    entries.push(Entry::Records(std::mem::take(&mut run)));
-                }
-                entries.push(Entry::Link(link.clone()));
-            }
-            if timed.contains(&lsn) {
-                if !run.is_empty() {
-                    entries.push(Entry::Records(std::mem::take(&mut run)));
-                }
-                let (evidence, payload) = self
-                    .record(lsn)
-                    .expect("recovered record is retained")
-                    .original(reader, stream, lsn)?;
-                entries.push(Entry::Timed {
-                    evidence: Arc::new(evidence),
-                    payload,
-                });
-            } else {
-                run.push(payload);
-            }
-        }
-        if !run.is_empty() {
-            entries.push(Entry::Records(run));
-        }
-        entries.extend(links.map(|link| Entry::Link(link.clone())));
-        Ok(Reply::Entries {
-            floor: self.view.floor,
-            entries,
-            head: self.view.head,
-        })
+        self.plan_page(from, max, through, Some(stream))?
+            .read(reader)
     }
 
-    /// Records from `from` through `through`, at most `max` and one page of
-    /// bytes, and the positions of the timed ones.
-    fn records_from(
+    /// Capture the page at this point in the round. Checkpoints can move
+    /// records as soon as their old locations have been pinned.
+    pub fn plan_page(
         &self,
         from: Lsn,
         max: u32,
         through: Lsn,
-        reader: &mut ExtentReader,
-    ) -> io::Result<(Vec<(Lsn, Bytes)>, Vec<Lsn>)> {
-        let mut bytes = 0;
-        let mut records = Vec::new();
-        let mut timed = Vec::new();
-        let mut run: Option<ExtentRun> = None;
+        recover: Option<StreamId>,
+    ) -> io::Result<PagePlan> {
+        let mut page = PagePlan {
+            floor: self.view.floor,
+            head: if recover.is_some() {
+                self.view.head
+            } else {
+                through
+            },
+            recover,
+            payloads: Vec::new(),
+            timed: Vec::new(),
+            links: Vec::new(),
+            bytes: 0,
+        };
+        let mut pins = HashMap::new();
+        let mut end = Lsn(from.0.saturating_sub(1));
         if from <= through && max != 0 {
-            let count = (through.0 - from.0 + 1).min(u64::from(max));
+            let count = (through.0 - from.0 + 1).min(u64::from(max.min(PAGE_RECORDS)));
             let offset = (from.0 - self.view.floor.0) as usize;
             for (index, record) in self
                 .records
                 .range(offset..offset + count as usize)
                 .enumerate()
             {
-                let lsn = Lsn(from.0 + index as u64);
+                let at = Lsn(from.0 + index as u64);
                 let payload = record.payload.read();
-                bytes += 20 + payload.len();
-                if bytes > PAGE_BYTES {
+                let charge = 20 + payload.len();
+                if page.bytes + charge > PAGE_BYTES {
                     break;
-                }
-                if record.timed {
-                    if let Some(run) = run.take() {
-                        run.read(reader, &mut records)?;
-                    }
-                    let bytes = payload.read(reader)?;
-                    if bytes.len() < EVIDENCE_BYTES {
-                        return Err(invalid("short retained timed record"));
-                    }
-                    records.push((lsn, bytes.slice(EVIDENCE_BYTES..)));
-                    timed.push(lsn);
-                    continue;
                 }
                 match &*payload {
                     Payload::Pending(bytes) => {
-                        if let Some(run) = run.take() {
-                            run.read(reader, &mut records)?;
-                        }
-                        records.push((lsn, bytes.clone()));
+                        page.payloads.push(PagePayload::Pending(at, bytes.clone()));
                     }
-                    Payload::Extent { extent, offset, len, crc } => {
-                        let end = offset.checked_add(u64::from(*len))
+                    Payload::Extent {
+                        extent,
+                        offset,
+                        len,
+                        crc,
+                    } => {
+                        if pins.len() == PAGE_EXTENTS && !pins.contains_key(&extent.sequence) {
+                            break;
+                        }
+                        let end = offset
+                            .checked_add(u64::from(*len))
                             .ok_or_else(|| invalid("invalid stream extent range"))?;
-                        if let Some(current) = run.as_mut().filter(|run| run.can_extend(extent, *offset, end)) {
-                            current.end = end;
-                            current.records.push((lsn, *len, *crc));
+                        if let Some(PagePayload::Run(run)) = page.payloads.last_mut()
+                            && run.can_extend(extent, *offset, end)
+                        {
+                            run.end = end;
+                            run.records.push((at, *len, *crc));
                         } else {
-                            if let Some(run) = run.take() {
-                                run.read(reader, &mut records)?;
-                            }
-                            // Open while the current record still guards the pack name.
-                            // The reader holds this file until the run has been read.
-                            reader.file(extent)?;
-                            run = Some(ExtentRun {
-                                extent: Arc::clone(extent),
+                            let pin = pins.entry(extent.sequence).or_insert_with(|| extent.pin());
+                            page.payloads.push(PagePayload::Run(ExtentRun {
+                                extent: pin.clone(),
                                 offset: *offset,
                                 end,
-                                records: vec![(lsn, *len, *crc)],
-                            });
+                                records: vec![(at, *len, *crc)],
+                            }));
                         }
                     }
                 }
+                page.bytes += charge;
+                end = at;
+                if record.timed {
+                    page.timed.push((at, record.epoch));
+                }
             }
         }
-        if let Some(run) = run {
-            run.read(reader, &mut records)?;
+        if recover.is_some()
+            && let Some(chain) = &self.chain
+        {
+            let links = chain.links();
+            let first = links.partition_point(|link| link.link.at.0 < from.0.saturating_sub(1));
+            let limit = links.partition_point(|link| {
+                link.link.at < end || (end >= through && link.link.at <= through)
+            });
+            let mut link_bytes = 0;
+            for link in &links[first..limit.max(first)] {
+                let link = &link.link;
+                let extra = match &link.kind {
+                    LinkKind::Seal { identity, .. } => identity.as_str().len(),
+                    LinkKind::Reconfigure { admission, .. } => {
+                        size_of_val(admission.path.as_slice())
+                    }
+                    LinkKind::Enroll { zone, .. } => zone.len(),
+                    LinkKind::Delete | LinkKind::Retire { .. } => 0,
+                };
+                link_bytes += size_of::<Entry>() + extra;
+                if link_bytes > PAGE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "oversized recovery links",
+                    ));
+                }
+                page.links.push(link.clone());
+            }
+            page.bytes += link_bytes;
         }
-        Ok((records, timed))
+        Ok(page)
     }
 
     pub(super) fn record(&self, at: Lsn) -> Option<&Record> {

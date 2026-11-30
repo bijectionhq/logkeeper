@@ -334,6 +334,8 @@ pub enum Refusal {
     },
     /// This keeper no longer serves the stream, except chain reads.
     Departed,
+    /// This keeper has no ordinary payload-read capacity for this request.
+    Busy,
 }
 
 /// A transport failure. The request may or may not have taken effect.
