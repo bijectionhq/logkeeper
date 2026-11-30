@@ -679,6 +679,7 @@ fn trace_row(
         | Request::Leaves { .. }
         | Request::Path { .. }
         | Request::Consistency { .. }
+        | Request::HeadShare { .. }
         | Request::Discard { .. }
         | Request::Enrollment => {
             unreachable!("the trace schema covers ordinary operations")
@@ -726,6 +727,7 @@ fn trace_row(
             Reply::OriginalSample(_)
             | Reply::Joined
             | Reply::Chain { .. }
+            | Reply::HeadShare(_)
             | Reply::Leaves { .. }
             | Reply::Path { .. }
             | Reply::Consistency { .. }

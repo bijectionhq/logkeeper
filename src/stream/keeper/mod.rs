@@ -270,6 +270,7 @@ impl Work {
         !matches!(
             self.request,
             Request::Check { .. }
+                | Request::HeadShare { .. }
                 | Request::Read { .. }
                 | Request::Recover { .. }
                 | Request::List { .. }
@@ -518,6 +519,15 @@ impl Engine {
         // work, then ask new mutations to retry while observations keep advancing.
         let backlogged = self.wal.uncheckpointed >= wal::MAX_WAL_SUFFIX_BYTES;
         while let Some(first) = pending.front() {
+            if let Request::HeadShare { stream } = first.request {
+                let work = pending.pop_front().expect("head proof request");
+                let proof = self.head_share(stream).map_err(|error| {
+                    self.metrics.corrupt(&error);
+                    TransportError::TimedOut
+                });
+                let _ = work.done.send((proof, None));
+                continue;
+            }
             if matches!(first.request, Request::StageOriginal { .. }) {
                 let work = pending.pop_front().expect("staged request");
                 let Request::StageOriginal {
@@ -573,8 +583,11 @@ impl Engine {
             erased: None,
         };
         while let Some(mut work) = admitted.pop_front() {
-            // Finish the preceding WAL work before sampling any original stage.
-            if matches!(work.request, Request::StageOriginal { .. }) {
+            // Sample only after the preceding WAL work is durable.
+            if matches!(
+                work.request,
+                Request::StageOriginal { .. } | Request::HeadShare { .. }
+            ) {
                 pending.push_back(work);
                 pending.append(&mut admitted);
                 break;
@@ -825,6 +838,31 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn head_share(&mut self, stream: StreamId) -> io::Result<Reply> {
+        let Some(state) = self.streams.get(&stream) else {
+            return Ok(Reply::Refused(Refusal::NotFound));
+        };
+        if state.deleted || state.departed {
+            return Ok(Reply::Refused(if state.deleted {
+                Refusal::Deleted
+            } else {
+                Refusal::Departed
+            }));
+        }
+        let root = self
+            .ledger
+            .published_root(stream, state, &mut self.wal.reader)?;
+        let Some(item) = round::published_head(self.keeper, &self.history, stream, state, root)
+        else {
+            return Ok(Reply::Refused(Refusal::NotSynced));
+        };
+        let shares = round::sign(self.keeper, &self.history, std::slice::from_ref(&item));
+        Ok(Reply::HeadShare(Certificate {
+            statement: item.statement,
+            shares,
+        }))
     }
 
     /// Sign the round's statements once and give each reply its stream's

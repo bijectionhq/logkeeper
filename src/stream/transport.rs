@@ -314,6 +314,7 @@ impl Access {
         match request {
             Request::Read { .. }
             | Request::Check { .. }
+            | Request::HeadShare { .. }
             | Request::Chain { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }

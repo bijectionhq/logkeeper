@@ -208,6 +208,44 @@ impl Ledger {
         Ok(Some(frontier.root()))
     }
 
+    /// Derive the locally published root without updating the ledger or WAL.
+    pub(super) fn published_root(
+        &self,
+        id: StreamId,
+        state: &Stream,
+        reader: &mut ExtentReader,
+    ) -> io::Result<Option<Digest>> {
+        let head = state.view.head.0;
+        if let Some(file) = self.files.get(&id).filter(|file| file.ingested == head) {
+            return Ok(Some(file.frontiers.history.root()));
+        }
+        let mut frontier = Frontier::default();
+        let floor = state.view.floor.0;
+        if floor > 1 {
+            let mut leaves = match File::open(self.directory.join(file_name(id, "leaves"))) {
+                Ok(file) => BufReader::new(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let mut record = [0; RECORD_BYTES];
+            for at in 1..floor {
+                match leaves.read_exact(&mut record) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+                let Some(leaf) = decode_leaf(id, &record).filter(|leaf| leaf.at.0 == at) else {
+                    return Ok(None);
+                };
+                frontier.push(leaf.hash());
+            }
+        }
+        for at in floor..=head {
+            frontier.push(leaf_of(state, id, Lsn(at), reader)?.hash());
+        }
+        Ok(Some(frontier.root()))
+    }
+
     /// The leaves of the records above this keeper's head through its stored
     /// certified head, when its own records there are the certified ones: the
     /// root over its ledger and those records equals the certified root. Every

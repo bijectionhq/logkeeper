@@ -552,6 +552,7 @@ mod implementation {
             | Request::Join { .. }
             | Request::Discard { .. }
             | Request::Chain { .. }
+            | Request::HeadShare { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }

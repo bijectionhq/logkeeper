@@ -8,13 +8,13 @@
 //! verification is `Corrupted`. Proof reads use no epoch, so any client of the
 //! journal can make them.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{BoxFuture, Epoch, JournalError, Lsn, Page, Result, StreamId};
 use journal_history::{
-    Anchor, Archive, Authority, Certificate, Consistency, Cut, History, Inclusion, KeeperRef, Leaf,
-    LinkIndex, Survivor, merkle::Tree,
+    Anchor, Archive, Authority, CERTIFICATE_SIGNERS, Certificate, Chain, Consistency, Cut, History,
+    Inclusion, KeeperRef, Leaf, LinkIndex, Share, Statement, Survivor, TreeHead, merkle::Tree,
 };
 
 use super::{Writer, authority::Known, head};
@@ -57,6 +57,42 @@ where
 
 fn size_of(head: &Certificate) -> Option<Lsn> {
     head.statement.head().map(|tree| Lsn(tree.size))
+}
+
+fn assemble_head(chain: &Chain, shares: Vec<(TreeHead, Share)>, size: Lsn) -> Option<Certificate> {
+    let mut heads = HashMap::<TreeHead, Vec<Share>>::new();
+    for (head, share) in shares {
+        if head.size < size.0 {
+            continue;
+        }
+        if let Some(state) = chain.at(head.link)
+            && let Some(member) = state
+                .ensemble
+                .iter()
+                .find(|member| member.keeper == share.keeper)
+            && share.verify(&Statement::Head(head), &member.key).is_ok()
+        {
+            let gathered = heads.entry(head).or_default();
+            if !gathered.iter().any(|seen| seen.keeper == share.keeper) {
+                gathered.push(share);
+            }
+        }
+    }
+    heads
+        .into_iter()
+        .filter(|(_, shares)| shares.len() >= CERTIFICATE_SIGNERS)
+        .map(|(head, shares)| Certificate {
+            statement: Statement::Head(head),
+            shares,
+        })
+        .filter_map(|certificate| {
+            chain
+                .verify_head(&certificate)
+                .ok()
+                .map(|head| (head, certificate))
+        })
+        .min_by_key(|(head, _)| (head.size, head.link))
+        .map(|(_, certificate)| certificate)
 }
 
 impl Writer {
@@ -112,6 +148,23 @@ impl Writer {
         heads
     }
 
+    async fn head_shares(&self, stream: StreamId, keepers: &[KeeperId]) -> Vec<(TreeHead, Share)> {
+        let mut calls = FuturesUnordered::from_iter(keepers.iter().map(|&keeper| async move {
+            let reply = self.io.call(keeper, Request::HeadShare { stream }).await;
+            let Ok(Reply::HeadShare(proof)) = reply else {
+                return None;
+            };
+            let head = *proof.statement.head()?;
+            let [share]: [Share; 1] = proof.shares.try_into().ok()?;
+            (head.stream == stream && share.keeper == keeper).then_some((head, share))
+        }));
+        let mut shares = Vec::new();
+        while let Some(reply) = calls.next().await {
+            shares.extend(reply);
+        }
+        shares
+    }
+
     /// A cut at `end` under the certificate `head`: its root at `end` and the
     /// consistency path from there, from the first of `keepers` whose answer
     /// verifies.
@@ -164,7 +217,8 @@ impl Writer {
     }
 
     /// The smallest certified head of `stream` covering `size` that verifies
-    /// under the stream's chain: this writer's own, or one a keeper stored.
+    /// under the stream's chain: this writer's own, one a keeper stored, or a
+    /// certificate reconstructed from a quorum's locally published heads.
     async fn covering(&self, stream: StreamId, size: Lsn) -> Result<Option<(Known, Certificate)>> {
         let mut known = self.chain_of(stream).await?;
         let mut heads: Vec<Certificate> = self.io.transport.head(stream).into_iter().collect();
@@ -184,10 +238,18 @@ impl Writer {
         {
             known = self.chain_of(stream).await?;
         }
-        let best = heads
+        if let Some(head) = heads
             .into_iter()
             .filter(|head| known.chain.verify_head(head).is_ok())
-            .min_by_key(|head| head.statement.head().map(|tree| (tree.size, tree.link)));
+            .min_by_key(|head| head.statement.head().map(|tree| (tree.size, tree.link)))
+        {
+            return Ok(Some((known, head)));
+        }
+        let shares = self.head_shares(stream, &keepers).await;
+        if shares.iter().any(|(head, _)| head.link > known.head) {
+            known = self.chain_of(stream).await?;
+        }
+        let best = assemble_head(&known.chain, shares, size);
         Ok(best.map(|head| (known, head)))
     }
 

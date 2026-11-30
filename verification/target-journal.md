@@ -395,7 +395,9 @@ These rules are added to section 7.
    - `Sync` installs adopted links of older epochs after checking their linkage.
 2. **Sign only committed facts.** Signing follows section 4.4. A keeper signs a head
    statement only for its committed `(head, chain_head)`, and only as a member of the
-   ensemble at `chain_head`. It never signs any other size or link.
+   ensemble at `chain_head`. An opt-in proof read can obtain the same statement after
+   the preceding WAL round is durable. It signs from the local published root even
+   when the writer did not deliver a complete certificate.
 3. **One committed link per index.** A committed link is never replaced. An uncommitted
    link can be superseded by a higher-epoch `Sync`, exactly like an uncommitted record.
 
@@ -900,6 +902,7 @@ mutation. The keeper also persists its tombstone.
 | `Append { stream: StreamId, epoch: Epoch, at: Lsn, entries: Vec<Entry>, head: Lsn, chain_head: LinkIndex, certified: Option<Certified> }` | Requires the promise and `synced`. A synced learner accepts, and the proposer decides what counts. Extends at `tail + 1` or verifies the whole retry range, and applies the link rules of section 4.5. An empty append can publish `head` (and `chain_head`) without adding an entry. The published cut must fit the resulting tail and chain. The publication that commits a `Delete` is answered after the stream's files are durably retired. |
 | `Trim { stream: StreamId, epoch: Epoch, through: Lsn }` | Requires the promise and `synced`. Discards records through `through`, at or below the local head. Links and leaves are never trimmed. |
 | `Check { stream: StreamId, epoch: Epoch }` | Returns the durable view. Observes only. The caller uses the requested epoch to identify eligible replies. |
+| `HeadShare { stream: StreamId }` | Opt-in proof read. Signs the locally published head under its governing member key from the complete local root. It writes no journal state. |
 | `Recover { stream: StreamId, epoch: Epoch, from: Lsn, max: u32 }` | Requires the promise. Returns entries: the records from `from` and the links after record `from - 1`, including entries above the local head, with no wait. A page that stops before the tail leaves the links after its last record to the next page. |
 | `Read { stream: StreamId, from: Lsn, max: u32, wait_ms: u32 }` | Retained committed records up to the local head (or, above it, up to the stored certified head when the keeper's own records match its root). A page can stop early at the wire byte limit. When the start is past the head and `max` is positive, waits up to `wait_ms`. |
 | `Chain { stream: StreamId, from: LinkIndex }` | Proof read, served by any holder, including a lone survivor. Links carry every share the keeper holds, its own included. |
@@ -923,6 +926,7 @@ mutation. The keeper also persists its tombstone.
 | `Appended { tail: Lsn, chain_tail: LinkIndex, shares: Vec<Certificate>, admission: Option<Share> }` | The keeper accepted the entries or already held them. `tail` and `chain_tail` are the view's. `shares` and `admission` as for `Synced`. |
 | `Trimmed { floor: Lsn }` | The floor advanced through the requested position. |
 | `Checked(StreamView)` | The keeper's durable view. |
+| `HeadShare(Certificate)` | One share of a statement about this keeper's locally published head. |
 | `Records { floor: Lsn, records: Vec<(Lsn, Bytes)>, head: Lsn }` | One keeper's retained slice. For `Read`, every position is at or below the served head. |
 | `Entries { floor: Lsn, entries: Vec<Entry>, head: Lsn }` | The accepted entries answering `Recover`, from its `from`. Can reach the tail. |
 | `Chain { genesis: Genesis, links: Vec<CertifiedLink>, roster: Vec<CertifiedLink> }` | The genesis, the stream links after `from`, and the journal prefix through the genesis's roster link. For the journal stream itself, its links are in `links` and `roster` is empty. |
@@ -1063,6 +1067,11 @@ If two members of the ensemble governing the next entry are lost, the stream is 
 | `survivors(stream) -> Vec<Survivor { keeper: KeeperRef, cut: Cut }>` | Asks every roster keeper holding the stream for its stored certified head, wrapped as a verified `Cut` (no quorum needed). `KeeperRef` is opaque. |
 | `salvage_read(&survivor, from, max) -> Page` | Reads records from the keeper in that discovery result, bounded by the result's cut. Verify the bytes against the archive. |
 | `salvage_archive(&survivor) -> Archive` | Reads that keeper's leaves through the same cut. The archive verifies offline against the anchor. |
+
+A cold quorum reader without a covering certificate asks for `HeadShare` replies.
+It can archive the last publication after the writer exits by combining matching
+shares and verifying the resulting certificate against the stream's certified
+authority. A lone survivor still serves salvage through a stored complete certificate.
 
 **Salvage procedure.**
 1. Choose the highest verified cut among the survivors.

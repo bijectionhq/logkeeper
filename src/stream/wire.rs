@@ -140,6 +140,10 @@ pub enum Request {
         stream: StreamId,
         epoch: Epoch,
     },
+    /// One signature share over this keeper's locally published head.
+    HeadShare {
+        stream: StreamId,
+    },
     /// Fetch accepted history under the current promise, including above `head`.
     Recover {
         stream: StreamId,
@@ -250,6 +254,7 @@ pub enum Reply {
         floor: Lsn,
     },
     Checked(StreamView),
+    HeadShare(Certificate),
     Records {
         floor: Lsn,
         records: Vec<(Lsn, Bytes)>,

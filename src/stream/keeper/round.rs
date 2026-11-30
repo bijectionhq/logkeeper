@@ -79,9 +79,25 @@ pub(super) fn statements(
     root: Option<Digest>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
-    let Some(chain) = state.chain.as_ref() else {
-        return items;
-    };
+    let view = &state.view;
+    if (view.head, view.chain_head) != signed
+        && let Some(item) = published_head(keeper, history, stream, state, root)
+    {
+        items.push(item);
+    }
+    items.extend(links(keeper, history, stream, state, signed.1));
+    items
+}
+
+/// The head this keeper can sign from its own published state and complete local root.
+pub(super) fn published_head(
+    keeper: KeeperId,
+    history: &History,
+    stream: StreamId,
+    state: &Stream,
+    root: Option<Digest>,
+) -> Option<Item> {
+    let chain = state.chain.as_ref()?;
     let view = &state.view;
     let (head, chain_head) = (view.head, view.chain_head);
     let member = chain
@@ -98,27 +114,20 @@ pub(super) fn statements(
             next.map_or(0, |at| at.0),
         )
     });
-    if chain::may_sign_head(
-        (head, chain_head) != signed,
-        member.is_some(),
-        cut,
-        root.is_some(),
-    ) && let (Some(member), Some(root), Some(digest)) = (member, root, chain.digest(chain_head))
-    {
-        items.push(Item {
-            stream,
-            statement: Statement::Head(TreeHead {
-                stream,
-                size: chain::signed_size(head.0, view.tail.0),
-                root,
-                link: chain_head,
-                digest,
-            }),
-            key: member.key,
-        });
+    if !chain::may_sign_head(true, member.is_some(), cut, root.is_some()) {
+        return None;
     }
-    items.extend(links(keeper, history, stream, state, signed.1));
-    items
+    Some(Item {
+        stream,
+        statement: Statement::Head(TreeHead {
+            stream,
+            size: chain::signed_size(head.0, view.tail.0),
+            root: root?,
+            link: chain_head,
+            digest: chain.digest(chain_head)?,
+        }),
+        key: member?.key,
+    })
 }
 
 /// The link statements of the committed links after `from` that lack this

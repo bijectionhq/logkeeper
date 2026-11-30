@@ -176,6 +176,7 @@ fn kind(request: &Request) -> &'static str {
         Request::Append { .. } => "append",
         Request::Trim { .. } => "trim",
         Request::Check { .. } => "check",
+        Request::HeadShare { .. } => "head_share",
         Request::Recover { .. } => "recover",
         Request::Read { .. } => "read",
         Request::Chain { .. } => "chain",

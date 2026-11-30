@@ -46,7 +46,7 @@ async fn certified(writer: &Writer, stream: StreamId, keepers: usize, size: u64)
             && survivors.len() >= keepers
             && survivors
                 .iter()
-                .all(|survivor| survivor.cut.end == Lsn(size))
+                .all(|survivor| survivor.cut().end() == Lsn(size))
         {
             return;
         }
@@ -523,15 +523,62 @@ async fn h9_a_restarted_replacement_proves_a_trimmed_timed_original() {
     let [survivor] = survivors.as_slice() else {
         panic!("expected one survivor, got {survivors:?}");
     };
-    assert_eq!(survivor.keeper.keeper(), replacement);
-    assert_eq!(survivor.cut.end(), Lsn(2));
+    assert_eq!(survivor.keeper().keeper(), replacement);
+    assert_eq!(survivor.cut().end(), Lsn(2));
     assert_eq!(
-        within(reader.salvage_read(stream, survivor.keeper, Lsn(1), 1)).await,
+        within(reader.salvage_read(survivor, Lsn(1), 1)).await,
         Err(JournalError::Trimmed { floor: Lsn(2) })
     );
     let proof = within(reader.prove_timed_original(original)).await.unwrap();
     cluster.stop(replacement).await.unwrap();
     assert_eq!(proof.verify(&anchor), Ok(&accepted.leaf));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_tls_observer_archives_the_last_publication_without_a_piggyback() {
+    let mut cluster = Cluster::start(Options::new([APP])).await.unwrap();
+    let writer = cluster
+        .journal(APP)
+        .unwrap()
+        .with_certify_interval(Duration::from_secs(3600));
+    let stream = stream_with(&writer, 2).await;
+    assert_eq!(writer.trim(stream, E1, Lsn(1)).await, Ok(()));
+    drop(writer);
+
+    let keepers = cluster.keepers();
+    for &keeper in &keepers {
+        cluster.stop(keeper).await.unwrap();
+    }
+    for &keeper in &keepers {
+        cluster.restart(keeper).await.unwrap();
+    }
+
+    let observer = cluster.journal(APP).unwrap();
+    let survivors = within(observer.survivors(stream)).await.unwrap();
+    assert!(
+        survivors
+            .iter()
+            .all(|survivor| survivor.cut().end() < Lsn(2))
+    );
+    let archive = within(observer.archive(stream, Lsn(2))).await.unwrap();
+    archive.verify(cluster.anchor()).unwrap();
+    assert_eq!(archive.cut.end(), Lsn(2));
+    for at in 1..=2 {
+        let leaf = archive.tree.leaf(Lsn(at)).unwrap().unwrap();
+        assert_eq!(
+            leaf.payload_sha256,
+            <[u8; 32]>::from(Sha256::digest(format!("record {at}")))
+        );
+    }
+
+    for &keeper in &keepers[1..] {
+        cluster.stop(keeper).await.unwrap();
+    }
+    let survivor_reader = cluster.journal(APP).unwrap();
+    assert_eq!(
+        within(survivor_reader.archive(stream, Lsn(2))).await,
+        Err(JournalError::Unavailable)
+    );
 }
 
 // H9
@@ -550,17 +597,14 @@ async fn h9_a_lone_survivor_serves_its_certified_head_but_not_its_uncertified_ta
     let survivors = within(writer.survivors(stream)).await.unwrap();
     assert_eq!(survivors.len(), 1);
     let survivor = &survivors[0];
-    assert_eq!(survivor.keeper.keeper(), keepers[0]);
+    assert_eq!(survivor.keeper().keeper(), keepers[0]);
     assert_eq!(
-        survivor.cut.end,
+        survivor.cut().end(),
         Lsn(3),
         "the tail after it stayed uncertified"
     );
-    survivor.cut.verify(cluster.anchor()).unwrap();
-    let page = writer
-        .salvage_read(stream, survivor.keeper, Lsn(1), 10)
-        .await
-        .unwrap();
+    survivor.cut().verify(cluster.anchor()).unwrap();
+    let page = writer.salvage_read(survivor, Lsn(1), 10).await.unwrap();
     assert_eq!(page.records.len(), 3, "salvage never reads past the cut");
 
     cluster

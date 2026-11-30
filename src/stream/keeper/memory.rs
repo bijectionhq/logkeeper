@@ -55,7 +55,10 @@ impl Memory {
         }
         if matches!(
             request,
-            Request::Leaves { .. } | Request::Path { .. } | Request::Consistency { .. }
+            Request::Leaves { .. }
+                | Request::Path { .. }
+                | Request::Consistency { .. }
+                | Request::HeadShare { .. }
         ) {
             return Reply::Refused(Refusal::Unauthorized);
         }

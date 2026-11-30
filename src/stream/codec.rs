@@ -45,6 +45,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Append { stream, .. }
         | Request::Trim { stream, .. }
         | Request::Check { stream, .. }
+        | Request::HeadShare { stream }
         | Request::Recover { stream, .. }
         | Request::Read { stream, .. }
         | Request::Join { stream, .. }
@@ -683,7 +684,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -725,6 +726,8 @@ macro_rules! request_messages {
             Create(request::Create),
             #[prost(message, tag = "26")]
             Enrollment(Empty),
+            #[prost(message, tag = "27")]
+            HeadShare(Empty),
             $(#[prost(message, tag = $tag)] $variant(request::$variant),)+
         }
 
@@ -743,6 +746,7 @@ macro_rules! request_messages {
                         roster: encode_links(roster),
                     }),
                     Request::Enrollment => RequestBody::Enrollment(Empty {}),
+                    Request::HeadShare { .. } => RequestBody::HeadShare(Empty {}),
                     $(Request::$variant { $key: _, $($field),* } =>
                         RequestBody::$variant(request::$variant {
                             $($field: request_field!(encode $conversion, $field),)*
@@ -783,6 +787,7 @@ macro_rules! request_messages {
                     RequestBody::Enrollment(_) => {
                         return Err(invalid("an enrollment request names no stream"));
                     }
+                    RequestBody::HeadShare(_) => Self::HeadShare { stream },
                     $(RequestBody::$variant(body) => Self::$variant {
                         $key: stream,
                         $($field: request_field!(decode $conversion, body.$field),)*
@@ -987,7 +992,7 @@ request_messages! {
 struct ReplyFrame {
     #[prost(
         oneof = "ReplyBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25"
     )]
     body: Option<ReplyBody>,
     /// A `Reply::Envelope`. Exclusive with `body`.
@@ -1033,6 +1038,8 @@ enum ReplyBody {
     Discarded(Empty),
     #[prost(message, tag = "24")]
     Enrollment(EnrollmentFrame),
+    #[prost(message, tag = "25")]
+    HeadShare(CertificateFrame),
 }
 
 /// A keeper's roster entry and its admission over the member.
@@ -1245,6 +1252,7 @@ impl From<&Reply> for ReplyFrame {
             }),
             Reply::Trimmed { floor } => ReplyBody::Trimmed(Position { lsn: floor.0 }),
             Reply::Checked(view) => ReplyBody::Checked(encode_view(view)),
+            Reply::HeadShare(share) => ReplyBody::HeadShare(encode_certificate(share)),
             Reply::Records {
                 floor,
                 records,
@@ -1377,6 +1385,13 @@ impl TryFrom<ReplyFrame> for Reply {
                     floor: Lsn(body.lsn),
                 },
                 ReplyBody::Checked(body) => Self::Checked(decode_view(body)?),
+                ReplyBody::HeadShare(body) => {
+                    let share = decode_certificate(body)?;
+                    if share.statement.head().is_none() || share.shares.len() != 1 {
+                        return Err(invalid("expected one share of a published head"));
+                    }
+                    Self::HeadShare(share)
+                }
                 ReplyBody::Records(body) => Self::Records {
                     floor: Lsn(body.floor),
                     records: body
@@ -1723,6 +1738,7 @@ mod tests {
                 through: Lsn(1),
             },
             Request::Check { stream, epoch },
+            Request::HeadShare { stream },
             Request::Recover {
                 stream,
                 epoch,
@@ -1798,6 +1814,7 @@ mod tests {
             },
             Reply::Trimmed { floor: Lsn(1) },
             Reply::Checked(view(stream)),
+            Reply::HeadShare(signed(stream, 1)),
             Reply::Records {
                 floor: Lsn(1),
                 records: vec![(Lsn(1), Bytes::from_static(b"record"))],

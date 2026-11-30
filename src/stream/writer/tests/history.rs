@@ -23,7 +23,7 @@ use crate::stream::{
     keeper::{self, Keeper, Limits, test_history, test_signer},
     wire::{
         Certified, Entry, KeeperId, LinkIndex, Reply, Request, Transport, TransportError,
-        test_anchor, test_genesis, test_member,
+        records_entries, test_anchor, test_genesis, test_member,
     },
     writer::Writer,
 };
@@ -365,6 +365,42 @@ async fn a_lone_survivor_serves_salvage_after_two_keepers_are_lost() {
         let leaf = archive.tree.leaf(*at).unwrap().unwrap();
         assert_eq!(leaf.payload_sha256, digest(record));
     }
+}
+
+#[tokio::test]
+async fn a_head_share_certifies_only_the_published_prefix() {
+    let fleet = Fleet::new(test_history);
+    let writer = client(&fleet);
+    let stream = written(&fleet, &writer, 18, 1).await;
+    let keeper = IDS[0];
+    let append = fleet
+        .send(
+            keeper,
+            Request::Append {
+                stream,
+                epoch: E1,
+                at: Lsn(2),
+                entries: records_entries(vec![payload(2)]),
+                head: Lsn(1),
+                chain_head: LinkIndex(1),
+                certified: None,
+            },
+        )
+        .await;
+    assert!(matches!(append, Reply::Appended { tail: Lsn(2), .. }));
+    let Reply::HeadShare(certificate) = fleet.send(keeper, Request::HeadShare { stream }).await
+    else {
+        panic!("the keeper has a published head");
+    };
+    assert_eq!(certificate.statement.head().unwrap().size, 1);
+    let [share] = certificate.shares.as_slice() else {
+        panic!("one share from one keeper");
+    };
+    assert_eq!(share.keeper, keeper);
+    assert_eq!(
+        share.verify(&certificate.statement, &test_member(keeper).key),
+        Ok(())
+    );
 }
 
 #[tokio::test]
