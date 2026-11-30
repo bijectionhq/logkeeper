@@ -66,28 +66,34 @@ service before stopping a second keeper of any ensemble.
 
 ## Start a journal
 
-Run once per journal, after every keeper serves.
+Run once per journal, after the three bootstrap keepers serve.
 
 ```sh
 logkeeper journal init --url URL --tls DIR --out anchor
 ```
 
-- `URL` is `logkeeper+tls://HOST:PORT,HOST:PORT,...` or the same with `UUID@HOST:PORT`
-  entries. The UUIDs may be omitted: init learns each from the keeper's certificate.
+- `URL` has exactly three endpoints in the form `logkeeper+tls://HOST:PORT,HOST:PORT,HOST:PORT`.
+  Each address can be prefixed by `UUID@`. Init authenticates the UUID from the keeper's certificate.
 - `DIR` holds a writer's `certificate.pem`, `private-key.pem` and `ca.pem`.
-- The first three entries form the journal ensemble. Init asks each keeper for its roster entry
-  (its newest history key, attestation key and zone, signed by that key), builds the journal
-  genesis, creates the journal stream on the three keepers and writes the **anchor** file. It
-  never overwrites an existing anchor. Entries beyond the third join the roster as spares.
-- The command prints the named URL. Give consumers that URL and the anchor file unchanged;
-  every proof verifies against the anchor and a stream ID.
+- Init asks each keeper for its zone, newest history key, attestation key and proof of possession.
+  The keepers must report distinct zones. Init creates the journal stream and writes a new
+  **anchor** file. Every proof verifies against that original anchor and a stream ID.
+- The command prints the initial named URL. Distribute it alongside the anchor. Future URL
+  updates add routes under the same anchor.
 
 Add or remove roster keepers afterwards, with the repairer's configuration:
 
 ```sh
-logkeeper journal enroll --config repair.json --keeper UUID   # a new keeper, or a rotated key
+logkeeper journal enroll --config repair-staged.json --keeper UUID --zone EXPECTED_ZONE
+logkeeper journal enroll --config repair.json --keeper UUID   # replacement or key rotation
 logkeeper journal retire --config repair.json --keeper UUID
 ```
+
+For capacity, stage the candidate's route in every writer, reader and repairer before running
+enrollment. The staged repair configuration must name the full certified roster and the
+candidate, with a unique address for each keeper. The `--zone` form confirms the candidate's
+authenticated identity and zone, and prints the configured URL after verifying the admission
+against the anchor. See the [AWS capacity workflow and N-1 limits](../deploy/README.md#add-keeper-capacity).
 
 To rotate a history key, add the new key file last in `history.keys`, restart the keeper and
 run `journal enroll` for it. Writers move each stream onto the new key. When the keeper's
@@ -96,7 +102,7 @@ configuration.
 
 ### Redistributing healthy streams
 
-After enrolling capacity, make its endpoint available to the stream writers.
+After the staged route is installed and the keeper is enrolled, its UUID is eligible for healthy moves.
 An application can call `Writer::rebalance(stream, epoch, loads, max_copy_records)` from the writer that owns the open epoch.
 Supply fresh counts of current ensemble assignments by keeper, including zero for each empty keeper.
 The writer picks a single move with the largest qualifying load gap of at least two replicas, preserving three distinct zones and any staging slot's installed attestation capability.
@@ -224,20 +230,20 @@ adds faults, a timed clock and `FaultJournal`.
 
 ## Deploy
 
-[`deploy/terraform/logkeeper-cluster`](../deploy/terraform/logkeeper-cluster) runs three keepers,
-one per AZ, on EC2 NVMe instance store, with private DNS, AWS Private CA identities and a
-digest-pinned image. [`deploy/README.md`](../deploy/README.md) has the full procedure. In order:
+The AWS module runs the three bootstrap keepers and optional capacity on EC2 NVMe instance
+store, with private DNS, AWS Private CA identities and a digest-pinned image.
+The full procedure is in the [deployment guide](../deploy/README.md).
 
 1. Build and push the image (`deploy/build-binaries.sh`, `deploy/tests/image.sh`).
 2. Instantiate the module and apply. The keepers mint their UUID and history key on first boot,
    so Terraform cannot name them, and the module outputs the unnamed `keeper_endpoints`.
 3. Issue a writer identity with `deploy/issue-client.sh`.
-4. Run `deploy/init-journal.sh journal-init.json DIR` once. It runs `logkeeper journal init` and
-   writes the named URL and the anchor to two SSM parameters, which it refuses to overwrite.
+4. Run `deploy/init-journal.sh journal-init.json TLS_DIR BOOTSTRAP_DIRECTORY`. It runs
+   `logkeeper journal init`, saves its result and publishes the named URL and anchor to SSM.
 5. `terraform apply -refresh-only`. The module then outputs `journal_url` and `anchor`
    (base64). Hand consumers those two and a client certificate, private key and CA.
 6. Wire the alerts and the dashboard, and run the repairer with a writer identity.
 
 To replace a keeper after a disk loss, replace only its instance, then follow the
-[repair](#repair) steps. See [release replacement](../deploy/README.md#scale-and-replace-a-release)
+[repair](#repair) steps. See [release replacement](../deploy/README.md#replace-a-release)
 for bringing up a new software release.

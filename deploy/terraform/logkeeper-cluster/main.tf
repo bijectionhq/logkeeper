@@ -16,15 +16,17 @@ data "aws_ami" "keeper" {
 }
 
 data "aws_subnet" "keeper" {
-  for_each = local.slots
-  id       = each.value.subnet_id
+  for_each = local.bootstrap_subnets
+  id       = each.value
 }
 
 locals {
+  bootstrap_subnets = { for index, subnet_id in var.private_subnet_ids : tostring(index + 1) => subnet_id }
+  bootstrap_slots   = { for slot in keys(local.bootstrap_subnets) : slot => slot }
   slots = {
-    for index, subnet_id in var.private_subnet_ids : tostring(index + 1) => {
-      subnet_id = subnet_id
-      host      = "keeper-${index + 1}.${var.dns_zone_name}"
+    for slot, subnet_slot in merge(local.bootstrap_slots, var.additional_keepers) : slot => {
+      subnet_slot = tostring(subnet_slot)
+      host        = "keeper-${slot}.${var.dns_zone_name}"
     }
   }
   port         = 5448
@@ -80,7 +82,7 @@ locals {
     for key, slot in local.slots : key => {
       region     = local.region
       host       = slot.host
-      zone       = data.aws_subnet.keeper[key].availability_zone
+      zone       = data.aws_subnet.keeper[slot.subnet_slot].availability_zone
       registry   = local.registry
       image      = local.keeper_image
       key_secret = aws_secretsmanager_secret.keeper[key].arn
@@ -97,7 +99,7 @@ resource "aws_instance" "keeper" {
   for_each                    = local.slots
   ami                         = var.ami_id
   instance_type               = var.instance_type
-  subnet_id                   = each.value.subnet_id
+  subnet_id                   = local.bootstrap_subnets[each.value.subnet_slot]
   vpc_security_group_ids      = [aws_security_group.keeper.id]
   associate_public_ip_address = false
   iam_instance_profile        = aws_iam_instance_profile.keeper[each.key].name

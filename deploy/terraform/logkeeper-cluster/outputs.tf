@@ -1,11 +1,22 @@
 output "journal_url" {
-  description = "Named journal URL (UUID@HOST:PORT entries) passed unchanged to consumers. Null until deploy/init-journal.sh ran and Terraform refreshed."
-  value       = aws_ssm_parameter.journal_url.insecure_value == local.uninitialized ? null : aws_ssm_parameter.journal_url.insecure_value
+  description = "Initial named journal URL (UUID@HOST:PORT entries for slots 1–3). Null until initialization is published and Terraform refreshed. Track subsequent routes in operator configuration."
+  value       = local.bootstrap_published ? aws_ssm_parameter.journal_url.insecure_value : null
+}
+
+output "capacity_keepers" {
+  description = "Additional slots for operator enrollment. Contains deployment addresses and AZs, without keeper UUIDs or roster membership."
+  value = {
+    for slot, subnet_slot in var.additional_keepers : slot => {
+      endpoint             = "${local.slots[slot].host}:${local.port}"
+      zone                 = data.aws_subnet.keeper[tostring(subnet_slot)].availability_zone
+      availability_zone_id = data.aws_subnet.keeper[tostring(subnet_slot)].availability_zone_id
+    }
+  }
 }
 
 output "anchor" {
   description = "Base64 of the journal trust anchor file consumers pin. Null until deploy/init-journal.sh ran and Terraform refreshed."
-  value       = aws_ssm_parameter.anchor.insecure_value == local.uninitialized ? null : aws_ssm_parameter.anchor.insecure_value
+  value       = local.bootstrap_published ? aws_ssm_parameter.anchor.insecure_value : null
 }
 
 output "journal_init" {

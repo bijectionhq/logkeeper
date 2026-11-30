@@ -1316,8 +1316,9 @@ Consumer: `journalUrl` (named entries, spares included) and `journalTrustAnchor`
 | `logkeeper keeper inspect --config FILE [--stream ID] [--json]` | Offline. Streams with view, role and chain tip. For one stream: its chain, view, ledger and certified head. |
 | `logkeeper keeper verify --config FILE [--json]` | Offline. WAL, pack and index checksums; ledger roots against certified heads; chain certificates. |
 | `logkeeper keeper forget --config FILE --stream ID` | Offline. Reclaims a lost stream's survivor copy (section 9). The copy is lost when its records are dropped while its chain still names the keeper, which a `Discard` never leaves, so the mark needs no stored state; `inspect` and `logkeeper_streams{role="lost"}` derive it. |
-| `logkeeper journal init --url URL --tls DIR --out ANCHOR` | Once per journal. `URL` may omit the keeper UUIDs (`HOST:PORT` entries), since the launcher mints each keeper's identity on first boot: init learns each UUID from the keeper's mutually authenticated certificate. Builds the journal genesis from the first three keepers' `Enrollment` replies, each with its admission, creates the journal stream on them, writes the anchor file (never over an existing one) and prints the named journal URL. `DIR` holds a writer's `certificate.pem`, `private-key.pem` and `ca.pem`. The Terraform module runs it through `deploy/init-journal.sh` and publishes `journal_url` and `anchor` (section 12.6). |
+| `logkeeper journal init --url URL --tls DIR --out ANCHOR` | Once per journal. `URL` names exactly three endpoints, each in a distinct zone. Init learns any omitted UUIDs from the keepers' mutually authenticated certificates. Their `Enrollment` replies and proofs of possession determine the journal genesis. Init creates the journal stream on the three keepers, writes a new anchor file and prints the initial named URL. `DIR` holds a writer's `certificate.pem`, `private-key.pem` and `ca.pem`. |
 | `logkeeper journal enroll\|retire --config FILE --keeper UUID` | Roster changes and key rotation (section 4.10). |
+| `logkeeper journal enroll --config FILE --keeper UUID --zone EXPECTED_ZONE` | Add capacity. The staged URL must route to the certified roster and the candidate, with one authenticated UUID per address. The candidate must report the expected bootstrap zone and prove possession of its key. Certify the exact addition under the original anchor, or succeed without writing if that entry is already certified. Print the staged URL on success. |
 | `logkeeper repair --config FILE [--lost UUID]` | Section 5.6. |
 | `logkeeper dev [--keepers 3] --dir DIR [--principal URI]...` | H7. Starts loopback keepers and writes `url`, `anchor` and client credentials (`DIR/clients/NAME/`) to `DIR`; a second run reuses them. Built with feature `testing`. |
 
@@ -1391,11 +1392,15 @@ The `test` job simulates 10,000 seeds (`LOGKEEPER_SIM_SEEDS`). A failing seed is
 The deployment launcher mints each keeper's UUID and history key on first boot, beside the
 journal on the instance store: a lost disk is a new keeper. The Terraform module
 (`deploy/terraform/logkeeper-cluster`) therefore cannot name them. It outputs
-`journal_init` (the unnamed `keeper_endpoints`, two SSM parameter names and an
-initializer policy). `deploy/init-journal.sh` runs `logkeeper journal init` once with
-a writer's credentials and writes the named URL and the anchor to the parameters, which
-it refuses to overwrite. After a refresh the module outputs `journal_url` and `anchor`
-(base64); both are null before.
+`journal_init` with the three bootstrap `keeper_endpoints`, two SSM parameter names and
+an initializer policy. `deploy/init-journal.sh` runs `logkeeper journal init` once with a
+writer's credentials, saves the result and publishes it to SSM. The saved result can
+resume an interrupted publication. After both parameters are published and Terraform
+refreshes, the module outputs the initial `journal_url` and `anchor` (base64).
+The module provisions additional capacity in fixed slots in the three bootstrap zones.
+Operators stage a named route for each new keeper before certifying its roster entry.
+Existing streams admit it through the certified learner path.
+[Deployment and N-1 sizing](../deploy/README.md#add-keeper-capacity).
 
 ---
 

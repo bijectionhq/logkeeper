@@ -315,7 +315,8 @@ impl Cluster {
         let transport = self.transport(HARNESS_PRINCIPAL)?;
         let keepers = self.ids();
         let journal = JournalId(derive_id(self.options.seed, "journal"));
-        let anchor = journal::init(&*transport, &keepers, journal, INIT_DEADLINE).await?;
+        let first = keepers[..3].try_into().expect("at least three keepers");
+        let anchor = journal::init(&*transport, first, journal, INIT_DEADLINE).await?;
         let mut file = Vec::new();
         anchor.write_to(&mut file)?;
         std::fs::write(self.anchor_file(), file)?;
