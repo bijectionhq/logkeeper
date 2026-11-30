@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, IoSlice, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, IoSlice, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -29,7 +29,9 @@ const MAX_ENTRY_BYTES: usize = MAX_FRAME_BYTES + 4 + MAX_IDENTITY_BYTES;
 const START: u8 = 1;
 const END: u8 = 2;
 const CONTINUED: u8 = 4;
-const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP03";
+const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP04";
+const DURABLE_END_MAGIC: &[u8; 8] = b"LKWEND01";
+const DURABLE_END_BYTES: usize = 28;
 
 pub(super) struct Wal {
     _lock: File,
@@ -212,11 +214,11 @@ pub(super) fn sequence(path: &Path) -> io::Result<u64> {
         .ok_or_else(|| invalid("invalid keeper sequence"))
 }
 
-fn segments(dir: &Path) -> io::Result<BTreeMap<u64, PathBuf>> {
+fn segment_files(dir: &Path, extension: &str) -> io::Result<BTreeMap<u64, PathBuf>> {
     let mut paths = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "seg")
+        if path.extension().is_some_and(|ext| ext == extension)
             && paths.insert(sequence(&path)?, path).is_some()
         {
             return Err(invalid("duplicate keeper segment sequence"));
@@ -225,7 +227,46 @@ fn segments(dir: &Path) -> io::Result<BTreeMap<u64, PathBuf>> {
     Ok(paths)
 }
 
-fn new_segment(dir: &Path, sequence: u64, continuation: bool) -> io::Result<(File, u64)> {
+fn durable_end_path(dir: &Path, sequence: u64) -> PathBuf {
+    segment_path(dir, sequence).with_extension("end")
+}
+
+fn read_durable_end(path: &Path, sequence: u64) -> io::Result<u64> {
+    let mut record = [0; DURABLE_END_BYTES];
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != record.len() as u64 {
+        return Err(invalid("invalid keeper WAL durable end"));
+    }
+    file.read_exact(&mut record)?;
+    let checksum = crc32fast::hash(&record[..24]);
+    if &record[..8] != DURABLE_END_MAGIC
+        || record[8..16] != sequence.to_be_bytes()
+        || record[24..] != checksum.to_be_bytes()
+    {
+        return Err(invalid("invalid keeper WAL durable end"));
+    }
+    let end = u64::from_be_bytes(record[16..24].try_into().expect("encoded length"));
+    if end > SEGMENT_BYTES {
+        return Err(invalid("keeper WAL durable end exceeds segment limit"));
+    }
+    Ok(end)
+}
+
+fn write_durable_end(dir: &Path, sequence: u64, end: u64) -> io::Result<()> {
+    let mut record = [0; DURABLE_END_BYTES];
+    record[..8].copy_from_slice(DURABLE_END_MAGIC);
+    record[8..16].copy_from_slice(&sequence.to_be_bytes());
+    record[16..24].copy_from_slice(&end.to_be_bytes());
+    let checksum = crc32fast::hash(&record[..24]);
+    record[24..].copy_from_slice(&checksum.to_be_bytes());
+    atomic_file(&durable_end_path(dir, sequence), |file| file.write_all(&record))?;
+    Ok(())
+}
+
+pub(super) fn new_segment(dir: &Path, sequence: u64, continuation: bool) -> io::Result<(File, u64)> {
+    // Publish a zero frontier before exposing the new segment. A crash between
+    // these steps can leave only an unused next frontier.
+    write_durable_end(dir, sequence, 0)?;
     let mut file = OpenOptions::new()
         .create_new(true)
         .append(true)
@@ -237,7 +278,11 @@ fn new_segment(dir: &Path, sequence: u64, continuation: bool) -> io::Result<(Fil
     }
     sync_file(&file)?;
     sync_directory(dir)?;
-    Ok((file, marker.len() as u64))
+    let end = marker.len() as u64;
+    if end != 0 {
+        write_durable_end(dir, sequence, end)?;
+    }
+    Ok((file, end))
 }
 
 impl Wal {
@@ -255,7 +300,8 @@ impl Wal {
         let mut identity_bytes = [0; 24];
         identity_bytes[..KEEPER_MAGIC.len()].copy_from_slice(KEEPER_MAGIC);
         identity_bytes[KEEPER_MAGIC.len()..].copy_from_slice(&keeper.0.to_be_bytes());
-        let mut paths = segments(&segment_dir)?;
+        let mut paths = segment_files(&segment_dir, "seg")?;
+        let mut ends = segment_files(&segment_dir, "end")?;
         match fs::read(&identity) {
             Ok(record) if !record.starts_with(KEEPER_MAGIC) => {
                 return Err(invalid("unsupported keeper storage format"));
@@ -268,12 +314,16 @@ impl Wal {
                         && paths.get(&0).is_some_and(|path| {
                             fs::metadata(path).is_ok_and(|meta| meta.len() == 0)
                         }));
-                if data.join("INDEX").exists() || !empty_initial {
+                let empty_end = (ends.is_empty() && paths.is_empty())
+                    || (ends.len() == 1
+                        && ends.get(&0).is_some_and(|path| read_durable_end(path, 0).is_ok_and(|end| end == 0)));
+                if data.join("INDEX").exists() || !empty_initial || !empty_end {
                     return Err(invalid("existing keeper data has no installed identity"));
                 }
                 if paths.is_empty() {
                     new_segment(&segment_dir, 0, false)?;
                     paths.insert(0, segment_path(&segment_dir, 0));
+                    ends.insert(0, durable_end_path(&segment_dir, 0));
                 }
                 atomic_file(&identity, |file| file.write_all(&identity_bytes))?;
             }
@@ -293,6 +343,13 @@ impl Wal {
         if !paths.contains_key(&first) {
             return Err(invalid("keeper checkpoint does not match its WAL"));
         }
+        for (&sequence, end) in ends.range(first..) {
+            if !paths.contains_key(&sequence)
+                && (latest.checked_add(1) != Some(sequence) || read_durable_end(end, sequence)? != 0)
+            {
+                return Err(invalid("missing keeper WAL segment for durable end"));
+            }
+        }
         let mut dirty = HashSet::new();
         let mut fragments = HashMap::new();
         let mut uncheckpointed = 0;
@@ -300,14 +357,10 @@ impl Wal {
             if seq != expected {
                 return Err(invalid("missing keeper WAL segment"));
             }
-            uncheckpointed += replay(
-                segment,
-                seq == latest,
-                keeper,
-                &mut states,
-                &mut dirty,
-                &mut fragments,
-            )?;
+            let end_path = ends.get(&seq).ok_or_else(|| invalid("missing keeper WAL durable end"))?;
+            let end = read_durable_end(end_path, seq)?;
+            replay(segment, end, seq == latest, keeper, &mut states, &mut dirty, &mut fragments)?;
+            uncheckpointed += end;
         }
         for state in states.values_mut() {
             state.signed = (state.view.head, state.view.chain_head);
@@ -380,7 +433,11 @@ impl Wal {
             return Err(io::Error::other("injected sync failure"));
         }
         sync_file(&self.file)?;
-        self.bytes += buffer.len() as u64;
+        // A reply cannot be acknowledged until the synced segment length has
+        // itself been atomically published and made durable.
+        let end = self.bytes + buffer.len() as u64;
+        write_durable_end(&self.segments, self.sequence, end)?;
+        self.bytes = end;
         self.uncheckpointed += buffer.len() as u64;
         #[cfg(test)]
         self.rounds.push(buffer.len());
@@ -506,9 +563,11 @@ impl Wal {
 }
 
 fn retire_segments(dir: &Path, next: u64) -> io::Result<()> {
-    let paths = segments(dir)?;
-    if paths.range(..next).next().is_some() {
-        for (_, path) in paths.range(..next) {
+    let paths = segment_files(dir, "seg")?;
+    let ends = segment_files(dir, "end")?;
+    let mut covered = paths.range(..next).chain(ends.range(..next)).peekable();
+    if covered.peek().is_some() {
+        for (_, path) in covered {
             fs::remove_file(path)?;
         }
         sync_directory(dir)?;
@@ -620,22 +679,26 @@ impl Buf for ContinuedEntry {
 
 fn replay(
     path: &Path,
+    end: u64,
     tail: bool,
     keeper: KeeperId,
     states: &mut HashMap<StreamId, Stream>,
     dirty: &mut HashSet<StreamId>,
     fragments: &mut HashMap<StreamId, ContinuedEntry>,
-) -> io::Result<u64> {
+) -> io::Result<()> {
     let file = File::open(path)?;
     let length = file.metadata()?.len();
-    let mut input = BufReader::new(file);
+    if length < end || (!tail && length != end) {
+        return Err(invalid("keeper WAL segment length differs from its durable end"));
+    }
+    let mut input = BufReader::new(file.take(end));
     let mut position = 0;
-    if length == 0 {
+    if end == 0 {
         fragments.clear();
     }
     while let Some(body) = read_frame(
         &mut input,
-        length - position,
+        end - position,
         MAX_ENTRY_BYTES + FRAME_OVERHEAD,
     )? {
         let at_start = position == 0;
@@ -686,33 +749,13 @@ fn replay(
             .apply(keeper, request, identity)?;
         dirty.insert(id);
     }
-    if position != length {
-        if !tail {
-            return Err(invalid("damaged frame before keeper WAL tail"));
-        }
-        if !torn_final_frame(path, position, length)? {
-            return Err(invalid("damaged frame in keeper WAL tail"));
-        }
+    if position != end {
+        return Err(invalid("damaged frame in durable keeper WAL"));
+    }
+    if length > end {
         let file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(position)?;
+        file.set_len(end)?;
         sync_file(&file)?;
     }
-    Ok(position)
-}
-
-/// Whether the undecodable bytes at `position` are a final frame that runs past the end of the
-/// segment: a write that never completed, so never synced or acknowledged. A complete frame that
-/// fails its checksum may have been acknowledged before it was damaged, and cutting it could
-/// drop a committed record from this keeper's history.
-fn torn_final_frame(path: &Path, position: u64, length: u64) -> io::Result<bool> {
-    let remaining = length - position;
-    if remaining < FRAME_HEADER_BYTES as u64 {
-        return Ok(true);
-    }
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(position))?;
-    let mut declared = [0; 4];
-    file.read_exact(&mut declared)?;
-    let len = u64::from(u32::from_be_bytes(declared));
-    Ok(len <= (MAX_ENTRY_BYTES + FRAME_OVERHEAD) as u64 && FRAME_HEADER_BYTES as u64 + len > remaining)
+    Ok(())
 }

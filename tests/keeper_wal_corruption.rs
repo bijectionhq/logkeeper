@@ -127,13 +127,15 @@ async fn a_torn_final_frame_is_cut_and_the_committed_history_survives() {
 
     cluster.stop(b).await.unwrap();
     let path = segments(&cluster, b).pop().unwrap();
-    let bytes = std::fs::read(&path).unwrap();
-    let needle = record(RECORDS);
-    let offset = bytes.windows(needle.len()).position(|window| window == needle.as_ref()).unwrap();
-    // A write that never completed: the final frame stops partway through its payload.
-    std::fs::OpenOptions::new().write(true).open(&path).unwrap()
-        .set_len((offset + needle.len() / 2) as u64).unwrap();
+    let durable_end = std::fs::metadata(&path).unwrap().len();
+    // Simulate an interrupted append beyond the published end.
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap()
+        .write_all(&[0, 0, 0, 100, 0, 0, 0, 0, 42]).unwrap();
     cluster.restart(b).await.expect("a torn final frame is cut, and the keeper opens");
+    if path.exists() {
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), durable_end);
+    }
 
     cluster.heal();
     let successor = cluster.journal(SUCCESSOR).unwrap();

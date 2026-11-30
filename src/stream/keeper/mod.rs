@@ -711,7 +711,7 @@ impl Engine {
     }
 
     /// Decide and buffer in arrival order per stream. Other streams can advance while a
-    /// large mutation is fragmented. A round publishes all its results after one sync.
+    /// large mutation is fragmented. A round publishes its results after the WAL and its durable end are synced.
     fn round(&mut self, pending: &mut VecDeque<Work>, backlogged: bool) -> io::Result<()> {
         let first = pending.front().expect("a pending round").class;
         let contended = pending.iter().any(|work| work.class != first);

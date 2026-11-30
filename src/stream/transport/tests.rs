@@ -128,6 +128,27 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
     let stop = CancellationToken::new();
     let mut task = tokio::spawn(config.serve(listener, stop.clone()));
 
+    let provider = Arc::new(ring::default_provider());
+    let verifier = KeeperVerifier {
+        roots: writer.root_store().unwrap(),
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let mut retired = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13]).unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(certificates(&writer.certificate).unwrap(), writer.key().unwrap())
+        .unwrap();
+    retired.alpn_protocols = vec![b"logkeeper-stream-v2".to_vec()];
+    retired.enable_sni = false;
+    let rejected = TlsConnector::from(Arc::new(retired))
+        .connect(ServerName::try_from("logkeeper").unwrap(), TcpStream::connect(address).await.unwrap())
+        .await;
+    assert!(matches!(
+        rejected.err().and_then(|error| error.into_inner())
+            .and_then(|error| error.downcast::<rustls::Error>().ok()).as_deref(),
+        Some(rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol))
+    ));
+
     let deadline = Duration::MAX;
     let address = address.to_string();
     let transport = TcpTransport::new(&writer, [(id, address.clone())], deadline).unwrap();

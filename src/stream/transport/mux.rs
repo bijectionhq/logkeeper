@@ -1,6 +1,6 @@
 //! One long-lived multiplexed connection per keeper route, shared by every stream of the
 //! process. Requests queued while a frame is being written are coalesced into the next
-//! `Request::Envelope`, which the keeper decides in one round with one sync.
+//! `Request::Envelope`, which the keeper decides in one durable round.
 
 use std::{
     sync::{

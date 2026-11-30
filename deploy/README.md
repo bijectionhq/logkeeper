@@ -27,9 +27,10 @@ deploy/tests/image.sh "$source_checkout/target/keeper-image"
 
 For an RTDB release, set `source_checkout` to a clean Logkeeper checkout at the exact revision in RTDB's Cargo lock.
 Run the packaging scripts from the checkout containing this recipe.
-The build stages both binaries and their source revision under `target/keeper-image/` in the selected source checkout.
-The image test checks both revision labels and runs each executable.
-Use a Docker image store with multi-platform support and a Docker host that can run both architectures, using emulation if needed. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
+The build embeds the clean source revision in both binaries and stages them under `target/keeper-image/` in the selected source checkout.
+Each platform image executes the staged binary during assembly and requires its compiled revision to match the OCI label.
+The image test also compares the revision reported by each packaged executable with its image label.
+Use a Docker image store with multi-platform support and build runners that can execute both architectures, using emulation if needed. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
 
 After both variants pass, set `RELEASE_IMAGE` to the tagged image in Logkeeper's private ECR repository in the module's region and account, and authenticate Docker to that registry.
 
@@ -139,7 +140,9 @@ Pause growth and healthy moves if any stream degrades, if a keeper fails storage
 
 Use the replacement procedure for each instance-type, AMI or subnet replacement within the same release.
 
-The keeper launcher reads the immutable image reference from its launch configuration. Install a new release as a fresh cluster with one image digest for all keepers. Initialize a new journal and configure its clients with the matching release, journal URL and trust anchor. Replace only the development data belonging to that journal.
+The keeper launcher reads the immutable image reference from its launch configuration. Install a new release as a fresh cluster with one image digest for all keepers.
+The current release uses the `logkeeper-stream-v3` handshake and `LKKEEP04` keeper storage.
+Initialize a new journal and configure its clients with the matching release, journal URL and trust anchor. Replace only the development data belonging to that journal.
 
 Changes to bootstrap data, including the allowlists and limits, replace the affected EC2 instances. Stage them by targeting a single DNS record and its instance per operation, using the replacement procedure between operations. Review the plan for exactly one instance replacement before proceeding. For certificate renewal, restart each healthy keeper in turn during the last 30 days of its 90-day certificate and verify that the UUID is unchanged and the new expiry has advanced.
 

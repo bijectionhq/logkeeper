@@ -57,6 +57,9 @@ for arch in arm64 amd64; do
     docker rm "$container" >/dev/null
     container=
     check_binary "$arch" "$fixture/$arch"
+    compiled_revision=$(docker run --rm --network none --platform "$platform" --pull never \
+        --entrypoint /usr/local/bin/logkeeper "$image" --build-revision)
+    [[ $compiled_revision == "$revision" ]]
     help=$(docker run --rm --network none --platform "$platform" --pull never \
         --entrypoint /usr/local/bin/logkeeper "$image" --help)
     grep -qF 'logkeeper keeper --config FILE' <<< "$help"
@@ -67,3 +70,12 @@ expect_failure 'Keeper executable must match linux/arm64' check_binary arm64 "$f
 expect_failure 'Keeper executable must match linux/amd64' check_binary amd64 "$fixture/arm64"
 printf '#!/bin/sh\n' > "$fixture/script"
 expect_failure 'Keeper executable must be statically linked' check_binary arm64 "$fixture/script"
+
+if [[ $revision == 1111111111111111111111111111111111111111 ]]; then
+    wrong_revision=2222222222222222222222222222222222222222
+else
+    wrong_revision=1111111111111111111111111111111111111111
+fi
+expect_failure 'Logkeeper executable revision does not match the image revision' \
+    docker buildx build --platform linux/arm64 --provenance=false --load \
+        --build-arg "LOGKEEPER_REVISION=$wrong_revision" -f "$root/deploy/Dockerfile" -t "$image" "$context"

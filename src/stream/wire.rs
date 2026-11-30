@@ -214,7 +214,7 @@ pub enum Request {
         authority: Authority,
     },
     /// Node-level envelope: independent single-stream requests from one client process,
-    /// decided in arrival order in one keeper round with one sync. Never nested or empty.
+    /// decided in arrival order in one durable keeper round. Never nested or empty.
     Envelope(Vec<Request>),
 }
 

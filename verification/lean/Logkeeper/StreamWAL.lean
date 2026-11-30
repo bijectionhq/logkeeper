@@ -174,9 +174,9 @@ def update (f : Stream → Bool) (stream : Stream) (value : Bool) : Stream → B
 
 abbrev Scan (Stream Image : Type) := List (Entry Stream Image) × (Stream → Bool)
 
-/-- Only the newest segment can have a torn final frame. Only completed
-    entries contribute an image. A damaged frame may hold an acknowledged entry,
-    so it fails the scan in any segment. -/
+/-- Bytes beyond the published end are represented as an
+    uncommitted suffix marker. Only completed committed entries contribute an image.
+    A damaged committed frame fails the scan in every segment. -/
 def scan (newest : Bool) (pending : Stream → Bool) :
     List (Frame Stream Image) → Option (Scan Stream Image)
   | [] => some ([], pending)
@@ -236,17 +236,29 @@ theorem fresh_segment_discards_incomplete_entries (stream : Stream) (image : Ima
     scanSegment true false (fun _ => true) [.finish (stream, image)] = none := by
   rfl
 
-/-- Each input chunk is the physical range selected by the bounded frame reader.
-    The classifier represents reassembly and semantic validation of the exact body.
-    An undecodable chunk is torn only when its declared body runs past the end of
-    the bytes: a write that never completed. -/
+/-- The published end has already been decoded and checked. A closed segment
+    must match it exactly. Only the newest segment may contain an uncommitted suffix. -/
+def durablePrefix (newest : Bool) (endOffset : Nat) (bytes : Bytes) : Option Bytes :=
+  if endOffset ≤ bytes.length ∧ (newest = true ∨ endOffset = bytes.length) then
+    some (bytes.take endOffset)
+  else none
+
+theorem longer_durable_end_fails (newest : Bool) (endOffset : Nat) (bytes : Bytes)
+    (short : bytes.length < endOffset) : durablePrefix newest endOffset bytes = none := by
+  have tooShort : ¬ endOffset ≤ bytes.length := by omega
+  simp [durablePrefix, tooShort]
+
+theorem unpublished_suffix_is_outside_replay (prefix suffix : Bytes) :
+    durablePrefix true prefix.length (prefix ++ suffix) = some prefix := by
+  have within : prefix.length ≤ (prefix ++ suffix).length := by simp
+  simp [durablePrefix, within, List.take_append_of_le_length (Nat.le_refl prefix.length)]
+
+/-- Each chunk is taken from the range protected by the published durable end.
+    An undecodable chunk in that range is damaged regardless of its declared length. -/
 def byteFrame (word : WordCodec) (crc : Bytes → Nat) (limit : Nat)
     (classify : Bytes → Frame Stream Image) (bytes : Bytes) : Frame Stream Image :=
   match decodeFrame word crc limit bytes with
-  | none =>
-      if bytes.length < 8 ∨
-          (word.decode (bytes.take 4) ≤ limit ∧ bytes.length < 8 + word.decode (bytes.take 4))
-      then .torn else .damaged
+  | none => .damaged
   | some body => classify body
 
 theorem encoded_frame_replays (word : WordCodec) (crc : Bytes → Nat) (limit : Nat)
@@ -265,31 +277,11 @@ theorem encoded_frame_replays (word : WordCodec) (crc : Bytes → Nat) (limit : 
     simp [byteFrame, encoded_frame_decodes word crc body limit size fits checksumBound]
   rw [decoded]
 
-theorem torn_encoded_frame_keeps_complete_entries (word : WordCodec) (crc : Bytes → Nat)
+theorem truncated_durable_frame_is_damage (word : WordCodec) (crc : Bytes → Nat)
     (limit cut : Nat) (classify : Bytes → Frame Stream Image) (body : Bytes)
-    (bounded : body.length < 2 ^ 32) (fits : body.length ≤ limit) (truncated : cut < 8 + body.length)
-    (pending : Stream → Bool) (frames : List (Frame Stream Image)) :
-    scan true pending
-      (frames ++ [byteFrame word crc limit classify ((FrameWire word.encode crc body).take cut)]) =
-    scan true pending frames := by
-  have fields := encoded_frame_fields word body.length (crc body) body
-  have total : (FrameWire word.encode crc body).length = 8 + body.length := by
-    simpa [FrameWire, Nat.mod_eq_of_lt bounded, List.append_assoc] using fields.2.2.2
-  have size : ((FrameWire word.encode crc body).take cut).length = cut := by
-    rw [List.length_take, total]
-    omega
-  have torn : byteFrame word crc limit classify ((FrameWire word.encode crc body).take cut) =
-      .torn := by
-    simp only [byteFrame, encoded_frame_truncation word crc body limit cut bounded truncated, size]
-    by_cases short : cut < 8
-    · exact ite_eq_left (Or.inl short)
-    · have head : ((FrameWire word.encode crc body).take cut).take 4 = word.encode body.length := by
-        rw [List.take_take, Nat.min_eq_left (by omega : 4 ≤ cut)]
-        simpa [FrameWire, Nat.mod_eq_of_lt bounded, List.append_assoc] using fields.1
-      rw [head, word.roundTrip _ bounded]
-      exact ite_eq_left (Or.inr ⟨fits, truncated⟩)
-  rw [torn]
-  exact torn_tail_keeps_complete_entries pending frames
+    (bounded : body.length < 2 ^ 32) (truncated : cut < 8 + body.length) :
+    byteFrame word crc limit classify ((FrameWire word.encode crc body).take cut) = .damaged := by
+  simp [byteFrame, encoded_frame_truncation word crc body limit cut bounded truncated]
 
 def replay (stream : Stream) (before : Image) (entries : List (Entry Stream Image)) : Image :=
   entries.foldl (fun image entry => if entry.1 = stream then entry.2 else image) before
@@ -543,7 +535,9 @@ theorem rename_crash_witness :
 #print axioms encoded_frame_truncation
 #print axioms mismatched_frame_crc_is_rejected
 #print axioms encoded_frame_replays
-#print axioms torn_encoded_frame_keeps_complete_entries
+#print axioms truncated_durable_frame_is_damage
+#print axioms longer_durable_end_fails
+#print axioms unpublished_suffix_is_outside_replay
 #print axioms torn_tail_keeps_complete_entries
 #print axioms torn_closed_segment_fails
 #print axioms damaged_frame_fails

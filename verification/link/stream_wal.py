@@ -29,13 +29,19 @@ def calls(body, actions):
 def publication_events(read):
     wal = read(WAL)
     checkpoint = read(CHECKPOINT)
-    segment = calls(function(wal, "fn new_segment("), [
+    segment = calls(function(wal, "pub(super) fn new_segment("), [
         ("sync_file(&file)?;", ["syncSegmentFile"]),
         ("sync_directory(dir)?;", ["nameSegment"]),
     ])
     calls(function(wal, "    fn open_next_segment("), [
         ("(self.file, self.bytes) = new_segment(&self.segments, next, continuation)?;", []),
     ])
+    round_sync = calls(function(wal, "    pub fn write_round("), [
+        ("sync_file(&self.file)?;", ["syncRound"]),
+        ("write_durable_end(&self.segments, self.sequence, end)?;", ["publishRoundEnd"]),
+    ])
+    if round_sync != ["syncRound", "publishRoundEnd"]:
+        raise ValueError("stream WAL projection: round data must sync before its durable end")
     pack_sync = function(checkpoint, "    fn sync(")
     calls(pack_sync, [("file.flush()?;", [])])
     pack = calls(pack_sync, [

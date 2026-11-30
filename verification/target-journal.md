@@ -930,7 +930,7 @@ mutation. The keeper also persists its tombstone.
 | `List { cursor: StreamId, member: KeeperId, max: u32 }` | Observes only. Lists in stream order, after the exclusive `cursor`, the copies whose chain names `member`, learners and departed copies included (flagged). |
 | `Enrollment` | Answered by the node, not a stream, for any authorized client: the keeper's newest history key, attestation key and zone, and its share over `Statement::Admission { previous: [0; 32], member }`, which proves it holds that key. `journal init` builds the anchor from it, and `journal enroll` the `Enroll` link. |
 | `Discard { stream: StreamId, authority: Authority }` | Section 5.7. Drops a copy that `authority` shows this keeper no longer serves. |
-| `Envelope(Vec<Request>)` | A node-level envelope of independent single-stream requests from one client process. Each is authorized and decided separately, in arrival order, in one WAL round with one sync, and keeps its own rule, refusal and fence. Never empty or nested. |
+| `Envelope(Vec<Request>)` | A node-level envelope of independent single-stream requests from one client process. Each is authorized and decided separately, in arrival order, in one durable WAL round, and keeps its own rule, refusal and fence. Never empty or nested. |
 
 ### Replies
 
@@ -1025,7 +1025,7 @@ delete request.
   supplies member preference, and `call(keeper, request)` returns a reply or a
   `TransportError` (`Unreachable`, `TimedOut` or `Protocol(String)`). A capacity refusal
   ends delivery of that call. TLS 1.3 with client certificates uses ALPN
-  `logkeeper-stream-v2`. A process shares one long-lived connection per keeper among all
+  `logkeeper-stream-v3`. A process shares one long-lived connection per keeper among all
   its streams. Requests queued while a frame is written are coalesced into one `Envelope`,
   up to 4 MiB, and frames are pipelined. The keeper decides a connection's frames
   concurrently and answers them in frame order. Waiting reads, deletes and requests of
@@ -1515,14 +1515,15 @@ Under contention the classes receive a 4:2:1 ratio of request opportunities and 
 Work deferred for one stream retains its place ahead of newer requests for that stream.
 A round also uses at most `round_bytes_per_stream` WAL bytes per stream and fits in the current 64 MiB segment.
 Large entries can span rounds and segments.
-One write and sync cover a round's mutations, and the round's signature (section
-4.4) is computed after that sync and before the replies. Recovery cuts a torn final frame
-and discards incomplete entries. A torn frame is one that runs past the end of the last
-segment, a write that never completed and so was never acknowledged. Any other frame that
-fails to decode, including a complete frame that fails its checksum, may have been
-acknowledged before it was damaged, so the keeper refuses to open rather than cut it: dropping
-it could leave a seal majority without a committed record. A continuation marker carries unfinished fragments across
-a physical rollover. A fresh segment opened after recovery starts without those fragments.
+A round syncs its WAL bytes, then atomically publishes a checksummed durable end for its exact segment.
+The durable end binds the segment sequence and byte offset.
+Round signatures (section 4.4) and replies follow both publications.
+Recovery requires the durable end for every retained segment and decodes every frame through it.
+A missing or invalid end, a shortened committed segment, or an undecodable frame inside the published range stops recovery.
+Only the newest segment may have bytes past its published end, which recovery discards without interpreting any frame lengths.
+A continuation marker carries unfinished fragments across a physical rollover.
+A fresh segment opened after recovery starts without those fragments.
+Keeper format `LKKEEP04` requires these durable ends and fresh storage.
 
 The WAL thread authorizes ordinary `Read` and `Recover` in that same decision order and captures the exact floor, served head, record locations and recovery links at the decision.
 Only a successful round publishes the plans to the keeper's payload worker.

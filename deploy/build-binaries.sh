@@ -15,7 +15,7 @@ if [[ $git_root != "$root" || ! $revision =~ ^[0-9a-f]{40}$ || -n $changes ]]; t
 fi
 
 build_dir="$root/target/image-build"
-"$GUARDED_CARGO" logkeeper build --locked --release --all-features --bin logkeeper \
+LOGKEEPER_BUILD_REVISION="$revision" "$GUARDED_CARGO" logkeeper build --locked --release --all-features --bin logkeeper \
     --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl --target-dir "$build_dir"
 
 current_revision=$(git rev-parse --verify HEAD)

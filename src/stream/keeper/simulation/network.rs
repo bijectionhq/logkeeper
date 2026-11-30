@@ -262,6 +262,9 @@ impl Network {
         let mut frames = Vec::new();
         for entry in fs::read_dir(dir.join("segments")).unwrap() {
             let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "seg") {
+                continue;
+            }
             let bytes = fs::read(&path).unwrap();
             let holding = frames_holding(&bytes, payload);
             frames.extend(holding.into_iter().map(|body| (path.clone(), body)));

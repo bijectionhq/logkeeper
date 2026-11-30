@@ -1091,7 +1091,7 @@ fn delete_rotates_and_removes_only_its_payloads() {
 }
 
 #[test]
-fn group_commit_covers_multiple_streams_in_one_sync() {
+fn group_commit_shares_one_durable_round_across_streams() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
     test.writer(*B);
@@ -1111,7 +1111,7 @@ fn group_commit_covers_multiple_streams_in_one_sync() {
     assert_eq!(
         test.engine.wal.rounds.len() - rounds,
         1,
-        "two streams must share one covering sync"
+        "two streams must share one durable round"
     );
 }
 
@@ -1203,11 +1203,82 @@ fn recovery_refuses_a_complete_tail_frame_that_fails_its_checksum() {
     let Harness { engine, dir } = test;
     drop(engine);
     let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).err().unwrap();
-    assert!(error.to_string().contains("damaged frame in keeper WAL tail"), "{error}");
+    assert!(error.to_string().contains("damaged frame in durable keeper WAL"), "{error}");
 }
 
 #[test]
-fn recovery_cuts_interleaved_torn_tail_and_keeps_the_other_stream() {
+fn recovery_refuses_a_checksum_valid_body_with_an_overstated_length() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    let segment = test.segment();
+    let at = fs::metadata(&segment).unwrap().len() as usize;
+    test.send(append(*A, 1, 1, &[b"acknowledged"], 1));
+    let mut bytes = fs::read(&segment).unwrap();
+    let length = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    bytes[at..at + 4].copy_from_slice(&(length + 1).to_be_bytes());
+    fs::write(&segment, &bytes).unwrap();
+
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "damaged frame in durable keeper WAL");
+    assert_eq!(fs::read(&segment).unwrap(), bytes);
+}
+
+#[test]
+fn recovery_refuses_to_guess_a_missing_or_damaged_durable_end() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"acknowledged"], 1));
+    let segment = test.segment();
+    let frontier = segment.with_extension("end");
+    let bytes = fs::read(&segment).unwrap();
+    let mut damaged = fs::read(&frontier).unwrap();
+    damaged[23] ^= 1;
+    let Harness { engine, dir } = test;
+    drop(engine);
+    fs::write(&frontier, damaged).unwrap();
+    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "invalid keeper WAL durable end");
+    fs::remove_file(frontier).unwrap();
+    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "missing keeper WAL durable end");
+    assert_eq!(fs::read(&segment).unwrap(), bytes);
+}
+
+#[test]
+fn keeper_acks_only_after_publishing_the_durable_end() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"acknowledged"], 1));
+    let segment = test.segment();
+    let end_before = fs::metadata(&segment).unwrap().len();
+    let blocker = segment.with_extension("tmp");
+    fs::create_dir(&blocker).unwrap();
+    let (pending, mut answer) = work(&CLIENT, append(*A, 1, 2, &[b"unpublished"], 2));
+    assert!(test.engine.process(VecDeque::from([pending])).is_err());
+    assert!(matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    assert!(fs::metadata(&segment).unwrap().len() > end_before);
+
+    let Harness { engine, dir } = test;
+    drop(engine);
+    fs::remove_dir(blocker).unwrap();
+    let mut test = Harness {
+        engine: Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap(),
+        dir,
+    };
+    assert_eq!(fs::metadata(&segment).unwrap().len(), end_before);
+    assert_eq!(test.send(read(*A, 1)), page(1, 1, &[(1, b"acknowledged")]));
+}
+
+#[test]
+fn recovery_discards_the_whole_unpublished_round() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
     test.writer(*B);
@@ -1241,11 +1312,12 @@ fn recovery_cuts_interleaved_torn_tail_and_keeps_the_other_stream() {
     );
     assert_eq!(
         reopened.send(read(*B, 1)),
-        page(1, 2, &[(1, b"b1"), (2, b"b2")]),
-        "other stream lost a whole record"
+        page(1, 1, &[(1, b"b1")]),
+        "a complete but unpublished frame was replayed"
     );
     reopened.engine.drain_checkpoints().unwrap();
     assert!(!segment.exists());
+    assert!(!segment.with_extension("end").exists());
 }
 
 #[test]
@@ -1259,13 +1331,13 @@ fn recovery_refuses_damage_before_the_last_segment() {
         .unwrap()
         .write_all(b"short")
         .unwrap();
-    fs::File::create(segment.with_file_name("00000000000000000001.seg")).unwrap();
+    wal::new_segment(segment.parent().unwrap(), 1, false).unwrap();
     let Harness { engine, dir } = test;
     drop(engine);
     let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
         .err()
         .expect("middle segment damage was accepted");
-    assert_eq!(error.to_string(), "damaged frame before keeper WAL tail");
+    assert_eq!(error.to_string(), "keeper WAL segment length differs from its durable end");
 }
 
 #[test]
@@ -1277,7 +1349,9 @@ fn existing_keeper_directory_rejects_identity_change_and_missing_wal() {
     assert!(Engine::open_test(dir.path(), MEMBERS[1], Limits::default(), Arc::new(Allow)).is_err());
     let identity = dir.path().join("KEEPER");
     let current_identity = fs::read(&identity).unwrap();
-    fs::write(&identity, MEMBERS[0].0.to_be_bytes()).unwrap();
+    let mut previous_format = current_identity.clone();
+    previous_format[..8].copy_from_slice(b"LKKEEP03");
+    fs::write(&identity, previous_format).unwrap();
     let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
         .err()
         .expect("accepted a retired keeper format with only a WAL");
@@ -1928,7 +2002,7 @@ fn rounds_for_envelopes(batched: bool) -> usize {
 #[test]
 fn a_batch_envelope_is_decided_and_synced_in_one_round() {
     assert_eq!(rounds_for_envelopes(true), 1);
-    // Negative control: the same requests as separate envelopes need one sync per
+    // Negative control: the same requests as separate envelopes need one durable round per
     // `round_requests` requests.
     assert_eq!(rounds_for_envelopes(false), 3);
 }
@@ -1973,7 +2047,10 @@ async fn keeper_answers_a_batch_in_request_order_with_per_request_refusals() {
 }
 
 fn segment_count(dir: &Path) -> usize {
-    fs::read_dir(dir.join("segments")).unwrap().count()
+    fs::read_dir(dir.join("segments"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|ext| ext == "seg"))
+        .count()
 }
 
 #[test]
@@ -2235,7 +2312,7 @@ fn startup_reuses_a_checkpoint_boundary_with_an_unpublished_pack() {
     let next = test.segment().with_file_name("00000000000000000001.seg");
     let orphan = test.dir.path().join("00000000000000000001.pack");
     // Crash after syncing the new pack but before publishing INDEX.
-    fs::File::create(&next).unwrap();
+    wal::new_segment(next.parent().unwrap(), 1, false).unwrap();
     fs::write(&orphan, b"unpublished").unwrap();
     let covered = fs::metadata(test.segment()).unwrap().len();
     let Harness { engine, dir } = test;
