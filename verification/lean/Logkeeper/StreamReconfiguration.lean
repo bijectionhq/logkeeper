@@ -71,6 +71,13 @@ that any keeper of its synced epoch holds. -/
 def RankBelow (a b : List (Entry Record Link)) : Prop :=
   tail a < tail b ∨ (tail a = tail b ∧ chainTail a < chainTail b)
 
+/-- The seal winner's key `(synced, tail, chain_tail)`: the synced epoch first, with an
+    unsynced keeper lowest, then `RankBelow`. -/
+def SealRankBelow (left : Option Nat) (a : List (Entry Record Link))
+    (right : Option Nat) (b : List (Entry Record Link)) : Prop :=
+  (left.map (· + 1)).getD 0 < (right.map (· + 1)).getD 0 ∨
+    ((left.map (· + 1)).getD 0 = (right.map (· + 1)).getD 0 ∧ RankBelow a b)
+
 theorem prefix_counts_le {a b : List (Entry Record Link)} (p : a <+: b) :
     tail a ≤ tail b ∧ chainTail a ≤ chainTail b :=
   ⟨(p.filterMap _).length_le, (p.filterMap _).length_le⟩

@@ -283,16 +283,14 @@ theorem link_acknowledged {P : Type} (keepers : KeeperId → Keeper P)
     unfold Majority at *
     omega
 
-private def rankVote {P : Type} (synced : Option Nat) (history : History P) : PrefixAgreement.Vote (Record P) :=
-  ⟨(synced.map (· + 1)).getD 0, history⟩
-
-theorem link_outranks {P : Type} (left right : Option Nat) (old new : History P) :
-    outranks left old.length right new.length ↔ ¬ RecoveryLE (rankVote right new) (rankVote left old) := by
-  cases left <;> cases right <;> simp [outranks, RecoveryLE, recoveryEpoch, rankVote] <;> omega
-
-theorem link_matches_epoch (checked : Option Nat) (expected : Nat) :
-    matches_epoch checked expected ↔ StreamWriter.MatchesEpoch checked expected := by
-  cases checked <;> simp [matches_epoch, StreamWriter.MatchesEpoch, optionSome]
+/-- The seal winner key `(synced, tail, chain_tail)` over entry histories. -/
+theorem link_outranks {R L : Type} (left right : Option Nat)
+    (old new : List (StreamReconfiguration.Entry R L)) :
+    outranks left (StreamReconfiguration.tail old) (StreamReconfiguration.chainTail old)
+        right (StreamReconfiguration.tail new) (StreamReconfiguration.chainTail new) ↔
+      StreamReconfiguration.SealRankBelow left old right new := by
+  cases left <;> cases right <;>
+    simp [outranks, StreamReconfiguration.SealRankBelow, StreamReconfiguration.RankBelow] <;> omega
 
 theorem link_can_sync_from (floor head start : Nat) (matched : Bool) :
     can_sync_from floor head start matched ↔ StreamWriter.SyncStart floor head start matched := by
@@ -347,19 +345,19 @@ theorem recovery_start_agrees {P : Type} {s : StreamIO.State P}
     (allowed : can_sync_from floor (s.keeper keeper).head start matched)
     (observed : matched = true → ∃ a b : Record P, 1 < start ∧
       (s.keeper keeper).history[start - 2]? = some a ∧
-      (s.writer.seed epoch)[start - 2]? = some b ∧ matches_epoch (some a.epoch) b.epoch) :
+      (s.writer.seed epoch)[start - 2]? = some b ∧ StreamWriter.MatchesEpoch (some a.epoch) b.epoch) :
     StreamIO.Agrees (s.keeper keeper) epoch (s.writer.seed epoch) floor start := by
   apply StreamWriter.recovery_agrees reached keeper unstaged ((link_can_sync_from ..).mp allowed)
   intro compared
   obtain ⟨target, seed, positive, targetAt, seedAt, same⟩ := observed compared
-  exact ⟨target, seed, positive, targetAt, seedAt, (link_matches_epoch ..).mp same⟩
+  exact ⟨target, seed, positive, targetAt, seedAt, same⟩
 
 theorem recovery_fallback_record {P : Type} {w : Writer P} {left right : History P}
     (leftOrigins : StreamWriter.Origins w left) (rightOrigins : StreamWriter.Origins w right)
     {i : Nat} {a b : Record P} (leftAt : left[i]? = some a)
-    (rightAt : right[i]? = some b) (same : matches_epoch (some a.epoch) b.epoch) :
+    (rightAt : right[i]? = some b) (same : StreamWriter.MatchesEpoch (some a.epoch) b.epoch) :
     a = b :=
-  StreamWriter.recovery_record leftOrigins rightOrigins leftAt rightAt ((link_matches_epoch ..).mp same)
+  StreamWriter.recovery_record leftOrigins rightOrigins leftAt rightAt same
 
 theorem append_head_sendable {P : Type} {w : Writer P} {keeper : Keeper P}
     {identity epoch start head : Nat} {payloads : List P}

@@ -37,8 +37,7 @@ the module named in each Verus area's README.
 | `src/stream/keeper/rules.rs` | `may_read` | `Logkeeper.StreamJournal.readPage` | Equivalence |
 | `src/stream/writer/decision.rs` | `covers` | `Logkeeper.StreamJournal.Covers` | Equivalence |
 | `src/stream/writer/decision.rs` | `acknowledged` | `Logkeeper.StreamJournal.QuorumAccepted` | Equivalence |
-| `src/stream/writer/decision.rs` | `outranks` | `Logkeeper.StreamJournal.RecoveryLE` | Equivalence |
-| `src/stream/writer/decision.rs` | `matches_epoch` | `Logkeeper.StreamWriter.MatchesEpoch` | Equivalence |
+| `src/stream/writer/decision.rs` | `outranks` | `Logkeeper.StreamReconfiguration.SealRankBelow` | Equivalence |
 | `src/stream/writer/decision.rs` | `can_sync_from` | `Logkeeper.StreamWriter.SyncStart` | Equivalence |
 | `src/stream/writer/decision.rs` | `append_head` | `Logkeeper.StreamWriter.AppendHead` | Equivalence |
 | `src/stream/writer/decision.rs` | `accepted_tail` | `Logkeeper.StreamWriter.AcceptedTail` | Equivalence |
@@ -67,14 +66,20 @@ the module named in each Verus area's README.
 | `verification/verus/stream_chain/laws.rs` | `a_head_is_signed_only_by_a_member_holding_its_leaves` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
 | `verification/verus/stream_chain/laws.rs` | `a_link_is_signed_once_after_it_commits` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
 | `verification/verus/stream_chain/laws.rs` | `a_learner_admits_itself_only_with_the_whole_assigned_tail` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
-| `verification/verus/stream_chain/laws.rs` | `a_seal_behind_the_committed_chain_is_stale` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_chain/laws.rs` | `a_seal_behind_a_committed_move_is_stale` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
 | `verification/verus/stream_chain/laws.rs` | `a_committed_link_is_never_replaced` | — | Local — chain rule law; P4 links the Lean `StreamReconfiguration` model |
+| `verification/verus/stream_proposer/laws.rs` | `a_change_commits_on_both_majorities` | See `committed_across` | Local — decision law; Lean `StreamReconfiguration.linkIncoming` states the two majorities |
+| `verification/verus/stream_proposer/laws.rs` | `two_majorities_of_one_ensemble_share_a_member` | — | Local — arithmetic law |
+| `verification/verus/stream_proposer/laws.rs` | `a_seal_needs_every_named_ensemble` | See `seal_quorum` | Local — decision law; Lean `StreamReconfiguration` ranks over all named ensembles |
+| `verification/verus/stream_proposer/laws.rs` | `fenced_only_when_a_majority_refused_and_no_lane_may_hold_it` | See `reports_fenced` | Local — decision law |
 | `verification/verus/stream_writer/laws.rs` | `one_keeper_cannot_head` | See `acknowledged` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `an_ack_in_another_epoch_cannot_head` | See `covers` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `an_ack_for_a_shorter_prefix_cannot_head` | See `covers` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `either_pair_of_survivors_can_head` | See `acknowledged` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `latest_synced_wins_even_if_shorter` | See `outranks` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `longer_history_wins_at_equal_synced` | See `outranks` | Verus checks the executable law. |
+| `verification/verus/stream_writer/laws.rs` | `longer_chain_wins_at_equal_tail` | See `outranks` | Verus checks the executable law. |
+| `verification/verus/stream_writer/laws.rs` | `chain_never_outweighs_tail` | See `outranks` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `synced_zero_outranks_no_synced_epoch` | See `outranks` | Verus checks the executable law. |
 
 ## Stream WAL
