@@ -273,3 +273,81 @@ async fn a_second_lost_member_makes_the_stream_lost() {
     report.outcomes.retain(|(listed, _)| *listed != stream);
     assert_eq!(report.pending(), pending, "the lost stream was pending");
 }
+
+const OTHER: &str = "urn:logkeeper:client:other";
+
+/// The repairer races the live writer's own replacement of the lost member
+/// (`lane_timeout` small). Once a pass reports its epoch, that epoch is the
+/// repairer's alone: no other identity seals it, and the fenced writer commits
+/// nothing more at its own epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_repairer_owns_the_epoch_it_reports_while_the_writer_replaces_the_member() {
+    let mut owned = 0;
+    for round in 0..40u64 {
+        let mut cluster = Cluster::in_memory(
+            Options::new([APP, OTHER])
+                .spares(1)
+                .zones(ZONES)
+                .seed(round),
+        )
+        .await
+        .unwrap();
+        let writer = cluster
+            .journal(APP)
+            .unwrap()
+            .with_lane_timeout(Duration::from_millis(40));
+        let stream = stream_with_record(&writer).await;
+        let lost = writer.ensemble(stream).await.unwrap()[(round % 3) as usize];
+        cluster.stop(lost).await.unwrap();
+        let appending = {
+            let writer = writer.clone();
+            tokio::spawn(async move {
+                let mut at = 2;
+                for _ in 0..60 {
+                    let record = Bytes::from(format!("live {at}"));
+                    match writer.append(stream, E1, Lsn(at), vec![record]).await {
+                        Ok(_) => at += 1,
+                        Err(JournalError::Fenced { .. }) => return at,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                at
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10 * (round % 12))).await;
+        let report = cluster.repair_now(lost).await.unwrap();
+        // The writer may have replaced the member first, so the stream is
+        // no longer listed.
+        let Some((_, Outcome::Reconfigured { epoch })) =
+            report.outcomes.iter().find(|(listed, _)| *listed == stream)
+        else {
+            appending.abort();
+            continue;
+        };
+        // From here the repairer holds `epoch`: nobody else may seal it.
+        owned += 1;
+        let other = cluster.journal(OTHER).unwrap();
+        let sealed = other.seal(stream, *epoch).await;
+        assert!(
+            matches!(
+                sealed,
+                Err(JournalError::Fenced { .. } | JournalError::Unavailable)
+            ),
+            "round {round}: a second identity sealed {epoch:?}: {sealed:?}"
+        );
+        let next = appending.await.unwrap();
+        // The fenced writer commits nothing more at its own epoch.
+        let late = writer
+            .append(stream, E1, Lsn(next + 1), vec![Bytes::from_static(b"late")])
+            .await;
+        assert!(
+            matches!(
+                late,
+                Err(JournalError::Fenced { .. } | JournalError::Unavailable)
+            ),
+            "round {round}: the fenced writer committed {late:?}"
+        );
+    }
+    assert!(owned > 0, "no round raced the writer to a repaired epoch");
+}

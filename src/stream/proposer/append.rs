@@ -628,25 +628,29 @@ impl State {
         if self.chain_head >= index && quorate(old) && quorate(new) {
             return Some(Ok(()));
         }
-        // A majority of either ensemble that failed without the link can no
-        // longer commit it in this revision.
+        // A majority of either ensemble that failed before it covered the link
+        // can no longer settle it in this revision, whether the link committed
+        // or not: a publication that no majority accepts never arrives, and a
+        // fence by a higher epoch never lifts.
         let blocked = |ensemble: [KeeperId; 3]| {
-            ensemble
+            let failed: Vec<&JournalError> = ensemble
                 .iter()
-                .filter(|keeper| {
-                    self.lanes.get(keeper).is_some_and(|lane| {
-                        lane.chain < index
-                            && lane
-                                .failure
-                                .as_ref()
-                                .is_some_and(|failure| failure.revision == self.revision)
-                    })
+                .filter_map(|keeper| {
+                    let lane = self.lanes.get(keeper)?;
+                    let failure = lane.failure.as_ref()?;
+                    (lane.published_chain < index && failure.revision == self.revision)
+                        .then_some(&failure.error)
                 })
-                .count()
-                >= QUORUM
+                .collect();
+            (failed.len() >= QUORUM).then(|| {
+                failed
+                    .into_iter()
+                    .find(|error| matches!(error, JournalError::Fenced { .. }))
+                    .cloned()
+                    .unwrap_or(JournalError::Unavailable)
+            })
         };
-        (self.chain_head < index && (blocked(old) || blocked(new)))
-            .then_some(Err(JournalError::Unavailable))
+        blocked(old).or_else(|| blocked(new)).map(Err)
     }
 
     /// Stop sending entries to members that the committed chain no longer names.
@@ -1321,6 +1325,65 @@ mod tests {
         assert!(
             state.lanes[&ENSEMBLE[2]].retired,
             "the replaced member's lane closes"
+        );
+    }
+
+    /// The repairer's seed 285: the link committed on the new ensemble, but a
+    /// higher epoch fenced both old members before a publication covered it.
+    /// Settling it must end with the fence, not wait for a publication that
+    /// no majority will ever accept.
+    #[test]
+    fn a_committed_link_that_no_majority_can_cover_is_not_awaited() {
+        let joiner = KeeperId(4);
+        let mut state = State::new(Lsn(2), Lsn(1), ENSEMBLE, LinkIndex(1));
+        state.enabled = true;
+        let lane = |chain: u64, published_chain: u64| Lane {
+            accepted: Some(Lsn(2)),
+            chain: LinkIndex(chain),
+            published_chain: LinkIndex(published_chain),
+            ..Lane::default()
+        };
+        state.lanes = ENSEMBLE.map(|keeper| (keeper, lane(2, 1))).into();
+        state.lanes.insert(joiner, lane(2, 2));
+        let link = Link {
+            stream: journal_contract::StreamId(7),
+            index: LinkIndex(2),
+            previous: [0; 32],
+            epoch: Epoch(1),
+            at: Lsn(2),
+            kind: LinkKind::Reconfigure {
+                slot: 0,
+                member: journal_history::Member {
+                    keeper: joiner,
+                    key: [4; 32],
+                    attestation: None,
+                },
+                admission: journal_history::Share {
+                    keeper: joiner,
+                    round_size: 1,
+                    index: 0,
+                    path: Vec::new(),
+                    signature: [0; 64],
+                },
+            },
+        };
+        assert!(state.hold(joiner, 1));
+        state.append_link(link).unwrap();
+        state.advance(Epoch(1));
+        assert_eq!(state.chain_head, LinkIndex(2));
+        // Committed, and the publications are still on their way.
+        assert_eq!(state.link_settled(LinkIndex(2)), None);
+        state.revision = 2;
+        for keeper in [ENSEMBLE[1], ENSEMBLE[2]] {
+            state.lanes.get_mut(&keeper).unwrap().failure = Some(Failure {
+                revision: 2,
+                at: Lsn(3),
+                error: JournalError::Fenced { current: Epoch(5) },
+            });
+        }
+        assert_eq!(
+            state.link_settled(LinkIndex(2)),
+            Some(Err(JournalError::Fenced { current: Epoch(5) }))
         );
     }
 

@@ -460,13 +460,28 @@ async fn finish(
     let head = checker.seal(*STREAM, Epoch(1000)).await.unwrap();
     let last = acked.iter().map(|(at, _)| *at).max().unwrap_or(Lsn(0));
     assert!(head >= last, "seed {seed}: the final seal lost a record");
-    let page = checker
-        .read(*STREAM, Lsn(1), head.0 as usize, Duration::ZERO)
-        .await
-        .unwrap();
+    // A page may end early, at a link that changes the ensemble: read on.
+    let mut records = Vec::new();
+    let mut next = Lsn(1);
+    while next <= head {
+        let page = checker
+            .read(
+                *STREAM,
+                next,
+                (head.0 - next.0 + 1) as usize,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let Some((last, _)) = page.records.last() else {
+            break;
+        };
+        next = Lsn(last.0 + 1);
+        records.extend(page.records);
+    }
     for (at, record) in &acked {
         assert!(
-            page.records.contains(&(*at, record.clone())),
+            records.contains(&(*at, record.clone())),
             "seed {seed}: record {at:?} is not readable"
         );
     }

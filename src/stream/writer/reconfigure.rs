@@ -339,7 +339,16 @@ impl Writer {
         tokio::spawn(async move {
             let tick = (timeout / 4).max(Duration::from_millis(10));
             loop {
-                tokio::time::sleep(tick).await;
+                // End with the epoch: the task holds the writer's transport,
+                // so it must not outlive the last handle by a tick.
+                let Some(mut change) = active.upgrade().map(|active| active.subscribe()) else {
+                    return;
+                };
+                let closed = async { while change.changed().await.is_ok() {} };
+                tokio::select! {
+                    () = tokio::time::sleep(tick) => {}
+                    () = closed => return,
+                }
                 let Some(writer) = writer.upgrade() else {
                     return;
                 };

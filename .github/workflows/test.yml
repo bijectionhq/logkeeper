@@ -22,7 +22,11 @@ jobs:
       - name: Test the workspace and simulate 10,000 stream journals
         env:
           LOGKEEPER_SIM_SEEDS: 10000
-        run: cargo +1.94.1 test --locked --workspace --all-features -- --show-output
+        # One process runs every test in parallel, each with keeper files and
+        # sockets open. macOS runners start at 256 descriptors.
+        run: |
+          ulimit -n 65536 || ulimit -n 10240
+          cargo +1.94.1 test --locked --workspace --all-features -- --show-output
 
   # The proofs of the writer-driven journal (verification/target-journal.md,
   # section 12.5). Each check runs on a runner of its own. Verus is built at the
