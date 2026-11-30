@@ -6,7 +6,7 @@ use bytes::Bytes;
 use journal_contract::{
     BoxFuture, Epoch, Genesis, Journal, JournalError, Lsn, Page, Result, StreamId,
 };
-use journal_history::{Anchor, Archive, Consistency, Cut, History, Inclusion, KeeperRef, Survivor};
+use journal_history::{Anchor, Archive, Consistency, Cut, History, Inclusion, Survivor};
 use parking_lot::Mutex;
 
 /// A journal verb.
@@ -206,21 +206,16 @@ impl<J: History + ?Sized> History for FaultJournal<J> {
         self.journal.survivors(stream)
     }
 
-    fn salvage_read(
-        &self,
-        stream: StreamId,
-        keeper: KeeperRef,
+    fn salvage_read<'a>(
+        &'a self,
+        survivor: &'a Survivor,
         from: Lsn,
         max: usize,
-    ) -> BoxFuture<'_, Result<Page>> {
-        self.journal.salvage_read(stream, keeper, from, max)
+    ) -> BoxFuture<'a, Result<Page>> {
+        self.journal.salvage_read(survivor, from, max)
     }
 
-    fn salvage_archive(
-        &self,
-        stream: StreamId,
-        keeper: KeeperRef,
-    ) -> BoxFuture<'_, Result<Archive>> {
-        self.journal.salvage_archive(stream, keeper)
+    fn salvage_archive<'a>(&'a self, survivor: &'a Survivor) -> BoxFuture<'a, Result<Archive>> {
+        self.journal.salvage_archive(survivor)
     }
 }

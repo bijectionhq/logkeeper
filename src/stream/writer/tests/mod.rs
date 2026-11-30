@@ -859,6 +859,64 @@ async fn an_append_reply_waits_for_quorum_commit_visibility() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fresh_head_requires_publication_after_quorum_acceptance_and_writer_loss() {
+    for publication_delivered in [false, true] {
+        let (network, old) = started().await;
+        let [first, second, absent] = KEEPERS[..3].try_into().unwrap();
+        network.down(absent, true);
+        let delayed: Vec<_> = [first, second]
+            .into_iter()
+            .map(|keeper| {
+                let gate = Gate::new();
+                let fault = if publication_delivered {
+                    Fault::LoseReply
+                } else {
+                    Fault::DelayRequest(gate.clone())
+                };
+                network.fault(keeper, Kind::Publish, fault);
+                gate
+            })
+            .collect();
+
+        assert_eq!(
+            old.append(*STREAM, E1, Lsn(1), vec![record("accepted")])
+                .await,
+            Err(JournalError::Unavailable)
+        );
+        drop(old);
+        let published = Lsn(u64::from(publication_delivered));
+        for keeper in [first, second] {
+            let view = network.view(keeper, *STREAM).unwrap();
+            assert_eq!((view.tail, view.head), (Lsn(1), published));
+        }
+
+        let observer = writer(&network, 2);
+        if publication_delivered {
+            assert_eq!(observer.head(*STREAM).await, Ok(Lsn(1)));
+        } else {
+            assert_eq!(observer.head(*STREAM).await, Err(JournalError::Unavailable));
+            let page = observer
+                .read(*STREAM, Lsn(1), 1, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(page.records.is_empty());
+        }
+
+        let successor = writer(&network, 3);
+        assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
+        for gate in delayed {
+            gate.release();
+        }
+        assert_eq!(observer.head(*STREAM).await, Ok(Lsn(1)));
+        let page = observer
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(page.records, [(Lsn(1), record("accepted"))]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn head_and_trim_wait_for_a_sampled_append_to_be_visible() {
     let (network, writer) = started().await;
     network.down(KEEPERS[2], true);

@@ -103,11 +103,39 @@ impl KeeperRef {
     }
 }
 
-/// A keeper's stored certified head, as a verified cut.
+/// One keeper and its certified cut as observed during discovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Survivor {
-    pub keeper: KeeperRef,
-    pub cut: Cut,
+    keeper: KeeperRef,
+    cut: Cut,
+    anchor: StreamId,
+}
+
+impl Survivor {
+    pub fn verified(
+        keeper: KeeperRef,
+        cut: Cut,
+        anchor: &Anchor,
+    ) -> std::result::Result<Self, ProofError> {
+        cut.verify(anchor)?;
+        Ok(Self {
+            keeper,
+            cut,
+            anchor: anchor.stream(),
+        })
+    }
+
+    pub fn keeper(&self) -> KeeperRef {
+        self.keeper
+    }
+
+    pub fn cut(&self) -> &Cut {
+        &self.cut
+    }
+
+    pub fn verified_against(&self, anchor: &Anchor) -> bool {
+        self.anchor == anchor.stream()
+    }
 }
 
 /// The signed history of a journal. Every returned proof has been verified
@@ -121,19 +149,16 @@ pub trait History: Send + Sync {
     fn archive(&self, stream: StreamId, size: Lsn) -> BoxFuture<'_, Result<Archive>>;
     /// Every keeper holding the stream, with its stored certified head. No quorum needed.
     fn survivors(&self, stream: StreamId) -> BoxFuture<'_, Result<Vec<Survivor>>>;
-    /// Records from one keeper, never past its cut's end.
-    fn salvage_read(
-        &self,
-        stream: StreamId,
-        keeper: KeeperRef,
+    /// Records from this survivor through the discovered cut. Compare the
+    /// returned bytes with the leaves from `salvage_archive` before use.
+    fn salvage_read<'a>(
+        &'a self,
+        survivor: &'a Survivor,
         from: Lsn,
         max: usize,
-    ) -> BoxFuture<'_, Result<Page>>;
-    fn salvage_archive(
-        &self,
-        stream: StreamId,
-        keeper: KeeperRef,
-    ) -> BoxFuture<'_, Result<Archive>>;
+    ) -> BoxFuture<'a, Result<Page>>;
+    /// Verified leaves through the same discovered cut as `salvage_read`.
+    fn salvage_archive<'a>(&'a self, survivor: &'a Survivor) -> BoxFuture<'a, Result<Archive>>;
 }
 
 #[cfg(test)]

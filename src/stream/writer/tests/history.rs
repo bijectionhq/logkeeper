@@ -269,11 +269,11 @@ async fn every_history_method_proves_against_the_anchor() {
     let survivors = observer.survivors(stream).await.unwrap();
     assert_eq!(survivors.len(), 3);
     for survivor in &survivors {
-        assert_eq!(survivor.cut.verify(&anchor), Ok(()));
-        assert_eq!(survivor.cut.end(), Lsn(5));
+        assert_eq!(survivor.cut().verify(&anchor), Ok(()));
+        assert_eq!(survivor.cut().end(), Lsn(5));
     }
     let page = observer
-        .salvage_read(stream, survivors[0].keeper, Lsn(2), 2)
+        .salvage_read(&survivors[0], Lsn(2), 2)
         .await
         .unwrap();
     assert_eq!(
@@ -281,10 +281,7 @@ async fn every_history_method_proves_against_the_anchor() {
         vec![(Lsn(2), payload(2)), (Lsn(3), payload(3))]
     );
     assert_eq!(page.head, Lsn(5));
-    let salvaged = observer
-        .salvage_archive(stream, survivors[0].keeper)
-        .await
-        .unwrap();
+    let salvaged = observer.salvage_archive(&survivors[0]).await.unwrap();
     assert_eq!(salvaged.verify(&anchor), Ok(()));
     assert!(salvaged.cut.same_prefix(&archive.cut));
 }
@@ -311,6 +308,7 @@ async fn lying_keepers_give_corrupted_proofs() {
 
     // Every holder lies: nothing they serve verifies.
     fleet.lie(&IDS);
+    let survivor = observer.survivors(stream).await.unwrap().remove(0);
     assert_eq!(
         observer.archive(stream, Lsn(3)).await.err(),
         Some(JournalError::Corrupted)
@@ -325,10 +323,7 @@ async fn lying_keepers_give_corrupted_proofs() {
         "a lying consistency root"
     );
     assert_eq!(
-        observer
-            .salvage_archive(stream, KeeperRef::new(IDS[2]))
-            .await
-            .err(),
+        observer.salvage_archive(&survivor).await.err(),
         Some(JournalError::Corrupted)
     );
     // A cut at a certified size needs nothing a keeper could lie about.
@@ -349,23 +344,17 @@ async fn a_lone_survivor_serves_salvage_after_two_keepers_are_lost() {
     let survivors = rescuer.survivors(stream).await.unwrap();
     assert_eq!(survivors.len(), 1);
     let survivor = &survivors[0];
-    assert_eq!(survivor.keeper, KeeperRef::new(IDS[2]));
-    assert_eq!(survivor.cut.end(), Lsn(4));
-    assert_eq!(survivor.cut.verify(&test_anchor()), Ok(()));
+    assert_eq!(survivor.keeper(), KeeperRef::new(IDS[2]));
+    assert_eq!(survivor.cut().end(), Lsn(4));
+    assert_eq!(survivor.cut().verify(&test_anchor()), Ok(()));
 
-    let page = rescuer
-        .salvage_read(stream, survivor.keeper, Lsn(1), 100)
-        .await
-        .unwrap();
+    let page = rescuer.salvage_read(survivor, Lsn(1), 100).await.unwrap();
     assert_eq!(page.head, Lsn(4));
     assert_eq!(
         page.records,
         (1..=4).map(|at| (Lsn(at), payload(at))).collect::<Vec<_>>()
     );
-    let archive = rescuer
-        .salvage_archive(stream, survivor.keeper)
-        .await
-        .unwrap();
+    let archive = rescuer.salvage_archive(survivor).await.unwrap();
     // The framed archive verifies offline against the anchor alone, and each
     // salvaged record matches its leaf.
     let mut framed = Vec::new();
@@ -376,6 +365,41 @@ async fn a_lone_survivor_serves_salvage_after_two_keepers_are_lost() {
         let leaf = archive.tree.leaf(*at).unwrap().unwrap();
         assert_eq!(leaf.payload_sha256, digest(record));
     }
+}
+
+#[tokio::test]
+async fn a_salvage_read_and_archive_keep_the_discovered_cut_after_a_new_certificate() {
+    let fleet = Fleet::new(test_history);
+    let writer = client(&fleet);
+    let stream = written(&fleet, &writer, 17, 2).await;
+    fleet.stores(&IDS[..3], stream, 2).await;
+    let observer = client(&fleet);
+    let survivor = observer.survivors(stream).await.unwrap().remove(0);
+
+    let first = observer.salvage_read(&survivor, Lsn(1), 1).await.unwrap();
+    assert_eq!(
+        (first.head, first.records),
+        (Lsn(2), vec![(Lsn(1), payload(1))])
+    );
+    assert_eq!(
+        writer.append(stream, E1, Lsn(3), vec![payload(3)]).await,
+        Ok(Lsn(3))
+    );
+    fleet.stores(&IDS[..3], stream, 3).await;
+    assert_eq!(
+        observer.survivors(stream).await.unwrap()[0].cut().end(),
+        Lsn(3)
+    );
+
+    let second = observer.salvage_read(&survivor, Lsn(2), 100).await.unwrap();
+    assert_eq!(
+        (second.head, second.records),
+        (Lsn(2), vec![(Lsn(2), payload(2))])
+    );
+    let archive = observer.salvage_archive(&survivor).await.unwrap();
+    assert!(archive.cut.same_prefix(survivor.cut()));
+    assert_eq!(archive.tree.size(), 2);
+    assert_eq!(archive.verify(&test_anchor()), Ok(()));
 }
 
 #[tokio::test]
@@ -397,7 +421,7 @@ async fn a_salvage_cut_is_within_one_certify_interval_of_the_last_commit() {
     let survivors = client(&fleet).survivors(stream).await.unwrap();
     assert_eq!(survivors.len(), 1);
     assert_eq!(
-        survivors[0].cut.end(),
+        survivors[0].cut().end(),
         Lsn(3),
         "the salvage cut reaches the last commit"
     );
@@ -700,12 +724,9 @@ async fn proofs_cross_a_reconfiguration_and_a_key_rotation() {
     let survivors = observer.survivors(stream).await.unwrap();
     let joined = survivors
         .iter()
-        .find(|survivor| survivor.keeper == KeeperRef::new(IDS[3]))
+        .find(|survivor| survivor.keeper() == KeeperRef::new(IDS[3]))
         .expect("the joiner stored the head");
-    let salvaged = observer
-        .salvage_archive(stream, joined.keeper)
-        .await
-        .unwrap();
+    let salvaged = observer.salvage_archive(joined).await.unwrap();
     assert!(salvaged.cut.same_prefix(&archive.cut));
 }
 

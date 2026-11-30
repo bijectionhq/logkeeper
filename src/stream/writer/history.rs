@@ -318,10 +318,12 @@ impl Writer {
         let stream = cut.stream();
         let mut tree = Tree::<Leaf>::default();
         while tree.size() < cut.end.0 {
+            let remaining = cut.end.0 - tree.size();
+            let max = remaining.min(u64::from(LEAF_PAGE)) as u32;
             let request = Request::Leaves {
                 stream,
                 from: Lsn(tree.size() + 1),
-                max: LEAF_PAGE,
+                max,
             };
             let Ok(Reply::Leaves { leaves }) = self.io.call(keeper, request).await else {
                 return Served::Unavailable;
@@ -329,8 +331,7 @@ impl Writer {
             if leaves.is_empty() {
                 return Served::Unavailable;
             }
-            let wanted = (cut.end.0 - tree.size()) as usize;
-            if tree.extend(leaves.into_iter().take(wanted)).is_err() {
+            if leaves.len() > max as usize || tree.extend(leaves).is_err() {
                 return Served::Corrupted;
             }
         }
@@ -354,75 +355,100 @@ impl Writer {
         .await
     }
 
-    /// `keeper`'s stored certified head as a verified cut at its size.
-    async fn stored_cut(&self, known: &Known, keeper: KeeperId, head: Certificate) -> Result<Cut> {
-        known
-            .chain
-            .verify_head(&head)
-            .map_err(|_| JournalError::Corrupted)?;
-        let size = size_of(&head).ok_or(JournalError::Corrupted)?;
-        self.cut_under(known, head, size, &[keeper]).await
+    fn verified_survivor(
+        &self,
+        known: &Known,
+        keeper: KeeperId,
+        head: Certificate,
+    ) -> Result<Survivor> {
+        let tree = head.statement.head().ok_or(JournalError::Corrupted)?;
+        let cut = Cut {
+            end: Lsn(tree.size),
+            root: tree.root,
+            path: Vec::new(),
+            authority: self.authority_through(known, tree.link)?,
+            head,
+        };
+        Survivor::verified(KeeperRef::new(keeper), cut, &self.anchor)
+            .map_err(|_| JournalError::Corrupted)
     }
 
     /// Every keeper holding the stream with a stored certified head that
     /// verifies, highest cut first. No quorum is needed.
     async fn survivors_of(&self, stream: StreamId) -> Result<Vec<Survivor>> {
-        let known = self.chain_of(stream).await?;
+        let mut known = self.chain_of(stream).await?;
         let keepers = self.proof_order(&known);
-        let mut survivors = Vec::new();
-        for (keeper, head) in self.stored_heads(stream, &keepers).await {
-            if let Ok(cut) = self.stored_cut(&known, keeper, head).await {
-                survivors.push(Survivor {
-                    keeper: KeeperRef::new(keeper),
-                    cut,
-                });
-            }
+        let heads = self.stored_heads(stream, &keepers).await;
+        if heads.iter().any(|(_, head)| {
+            head.statement
+                .head()
+                .is_some_and(|tree| tree.link > known.head)
+        }) && let Ok(refreshed) = self.chain_of(stream).await
+        {
+            known = refreshed;
         }
-        survivors.sort_by_key(|survivor| std::cmp::Reverse(survivor.cut.end));
+        let mut survivors: Vec<_> = heads
+            .into_iter()
+            .filter_map(|(keeper, head)| self.verified_survivor(&known, keeper, head).ok())
+            .collect();
+        survivors.sort_by_key(|survivor| std::cmp::Reverse(survivor.cut().end()));
         Ok(survivors)
     }
 
-    /// One keeper's verified cut.
-    async fn survivor(&self, stream: StreamId, keeper: KeeperId) -> Result<Cut> {
-        let known = self.chain_of(stream).await?;
-        let (_, head) = self
-            .stored_heads(stream, &[keeper])
-            .await
-            .pop()
-            .ok_or(JournalError::Unavailable)?;
-        self.stored_cut(&known, keeper, head).await
-    }
-
-    async fn salvage_read_from(
-        &self,
-        stream: StreamId,
-        keeper: KeeperId,
-        from: Lsn,
-        max: usize,
-    ) -> Result<Page> {
-        let end = self.survivor(stream, keeper).await?.end;
+    async fn salvage_read_from(&self, survivor: &Survivor, from: Lsn, max: usize) -> Result<Page> {
+        if !survivor.verified_against(&self.anchor) {
+            return Err(JournalError::Corrupted);
+        }
+        let end = survivor.cut().end();
+        let remaining = end
+            .0
+            .checked_sub(from.0)
+            .map_or(0, |offset| offset.saturating_add(1));
+        let max = remaining.min(u32::try_from(max).unwrap_or(u32::MAX).into()) as u32;
         let request = Request::Read {
-            stream,
+            stream: survivor.cut().stream(),
             from,
-            max: u32::try_from(max).unwrap_or(u32::MAX),
+            max,
             wait_ms: 0,
         };
-        match self.io.call(keeper, request).await? {
-            Reply::Records { floor, records, .. } => Ok(Page {
-                floor,
-                records: records
-                    .into_iter()
-                    .take_while(|(at, _)| *at <= end)
-                    .collect(),
-                head: end,
-            }),
-            _ => Err(JournalError::Unavailable),
+        let Reply::Records {
+            floor,
+            records,
+            head,
+        } = self.io.call(survivor.keeper().keeper(), request).await?
+        else {
+            return Err(JournalError::Unavailable);
+        };
+        if floor.0 == 0
+            || floor > from
+            || records.len() > max as usize
+            || records.iter().enumerate().any(|(offset, (at, _))| {
+                from.0.checked_add(offset as u64) != Some(at.0) || *at > end || *at > head
+            })
+        {
+            return Err(JournalError::Corrupted);
         }
+        if floor.0 - 1 > end.0 {
+            return Err(JournalError::Trimmed { floor });
+        }
+        if head < end || (max != 0 && records.is_empty()) {
+            return Err(JournalError::Unavailable);
+        }
+        Ok(Page {
+            floor,
+            records,
+            head: end,
+        })
     }
 
-    async fn salvage_archive_from(&self, stream: StreamId, keeper: KeeperId) -> Result<Archive> {
-        let cut = self.survivor(stream, keeper).await?;
-        match self.archive_from(keeper, &cut).await {
+    async fn salvage_archive_from(&self, survivor: &Survivor) -> Result<Archive> {
+        if !survivor.verified_against(&self.anchor) {
+            return Err(JournalError::Corrupted);
+        }
+        match self
+            .archive_from(survivor.keeper().keeper(), survivor.cut())
+            .await
+        {
             Served::Verified(archive) => Ok(archive),
             Served::Corrupted => Err(JournalError::Corrupted),
             Served::Unavailable => Err(JournalError::Unavailable),
@@ -455,21 +481,16 @@ impl History for Writer {
         Box::pin(self.survivors_of(stream))
     }
 
-    fn salvage_read(
-        &self,
-        stream: StreamId,
-        keeper: KeeperRef,
+    fn salvage_read<'a>(
+        &'a self,
+        survivor: &'a Survivor,
         from: Lsn,
         max: usize,
-    ) -> BoxFuture<'_, Result<Page>> {
-        Box::pin(self.salvage_read_from(stream, keeper.keeper(), from, max))
+    ) -> BoxFuture<'a, Result<Page>> {
+        Box::pin(self.salvage_read_from(survivor, from, max))
     }
 
-    fn salvage_archive(
-        &self,
-        stream: StreamId,
-        keeper: KeeperRef,
-    ) -> BoxFuture<'_, Result<Archive>> {
-        Box::pin(self.salvage_archive_from(stream, keeper.keeper()))
+    fn salvage_archive<'a>(&'a self, survivor: &'a Survivor) -> BoxFuture<'a, Result<Archive>> {
+        Box::pin(self.salvage_archive_from(survivor))
     }
 }

@@ -818,6 +818,20 @@ conflict rules and grow the contract.
   None per record, batch or request.
 - The hot path stays one accept round plus one publication round.
 
+A fresh observer pins a tail sampled from a quorum and waits for a quorum to publish
+through it. If the writer disappears after the quorum accepted a record but before
+publication, the observer returns `Unavailable` until a new seal adopts and publishes
+the accepted prefix. A lost publication reply differs: if the quorum durably published
+the head, an observer can already see it. Both histories are exercised by
+`fresh_head_requires_publication_after_quorum_acceptance_and_writer_loss` against the
+writer and keeper transport.
+
+Moving the acknowledgement to acceptance under this read protocol would leave that
+first history unresolved until takeover, even when a quorum can still answer checks.
+A shorter write path therefore needs a read protocol that can safely resolve accepted
+tails and preserve the acknowledged frontier after writer loss. Measure write and fresh
+read latency together with the `stream-measure` `commit` and `head` workloads.
+
 ### 6.3 Timed originals (A4)
 
 - `Writer::append_timed_original(original, payload) -> Inclusion` runs under the calling
@@ -1041,12 +1055,12 @@ If two members of the ensemble governing the next entry are lost, the stream is 
 | Call | Behaviour |
 | --- | --- |
 | `survivors(stream) -> Vec<Survivor { keeper: KeeperRef, cut: Cut }>` | Asks every roster keeper holding the stream for its stored certified head, wrapped as a verified `Cut` (no quorum needed). `KeeperRef` is opaque. |
-| `salvage_read(stream, keeper, from, max) -> Page` | Reads records from that one keeper, never past its cut's `end`. |
-| `salvage_archive(stream, keeper) -> Archive` | That keeper's leaves through its cut, plus the cut and authority. It verifies offline against the anchor. |
+| `salvage_read(&survivor, from, max) -> Page` | Reads records from the keeper in that discovery result, bounded by the result's cut. Verify the bytes against the archive. |
+| `salvage_archive(&survivor) -> Archive` | Reads that keeper's leaves through the same cut. The archive verifies offline against the anchor. |
 
 **Salvage procedure.**
 1. Choose the highest verified cut among the survivors.
-2. Read records `[F, end]` from that survivor, where `F` is its floor.
+2. Use that `Survivor` for the archive and every records page in `[F, end]`, where `F` is its floor. A newer certificate does not change the selected end.
 3. Check each record's SHA-256 against its archive leaf.
 
 RTDB's rules R1–R5 apply unchanged. No two survivors can hold different records at or
@@ -1159,8 +1173,8 @@ pub trait History: Send + Sync {
     fn consistency(&self, earlier: Cut, later: Cut) -> BoxFuture<'_, Result<Consistency>>;
     fn archive(&self, stream: StreamId, size: Lsn) -> BoxFuture<'_, Result<Archive>>;
     fn survivors(&self, stream: StreamId) -> BoxFuture<'_, Result<Vec<Survivor>>>;
-    fn salvage_read(&self, stream: StreamId, keeper: KeeperRef, from: Lsn, max: usize) -> BoxFuture<'_, Result<Page>>;
-    fn salvage_archive(&self, stream: StreamId, keeper: KeeperRef) -> BoxFuture<'_, Result<Archive>>;
+    fn salvage_read<'a>(&'a self, survivor: &'a Survivor, from: Lsn, max: usize) -> BoxFuture<'a, Result<Page>>;
+    fn salvage_archive<'a>(&'a self, survivor: &'a Survivor) -> BoxFuture<'a, Result<Archive>>;
 }
 ```
 
