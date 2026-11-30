@@ -1,6 +1,9 @@
 FROM scratch
 
 ARG TARGETARCH
+ARG LOGKEEPER_REVISION
+LABEL org.opencontainers.image.source=https://github.com/bijectionhq/logkeeper \
+      org.opencontainers.image.revision=${LOGKEEPER_REVISION}
 COPY --chmod=0555 ${TARGETARCH}/logkeeper /usr/local/bin/logkeeper
 USER 10001:10001
 EXPOSE 5448/tcp

@@ -2,7 +2,10 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-fixture=$(mktemp -d "$root/target/keeper-image-test.XXXXXX")
+context=${1:-"$root/target/keeper-image"}
+read -r revision < "$context/revision"
+[[ $revision =~ ^[0-9a-f]{40}$ ]]
+fixture=$(mktemp -d "$(dirname "$context")/keeper-image-test.XXXXXX")
 image=logkeeper-image-test:${fixture##*.}
 container=
 cleanup() {
@@ -43,11 +46,12 @@ expect_failure() {
 }
 
 docker buildx build --platform linux/arm64,linux/amd64 --provenance=false --load \
-    -f "$root/deploy/Dockerfile" -t "$image" "$root/target/keeper-image"
+    --build-arg "LOGKEEPER_REVISION=$revision" -f "$root/deploy/Dockerfile" -t "$image" "$context"
 
 for arch in arm64 amd64; do
     platform=linux/$arch
     [[ $(docker image inspect --platform "$platform" --format '{{.Os}}/{{.Architecture}}' "$image") == "$platform" ]]
+    [[ $(docker image inspect --platform "$platform" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image") == "$revision" ]]
     container=$(docker create --platform "$platform" --pull never "$image")
     docker cp "$container:/usr/local/bin/logkeeper" "$fixture/$arch"
     docker rm "$container" >/dev/null

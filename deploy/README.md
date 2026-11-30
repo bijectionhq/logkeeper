@@ -20,17 +20,24 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
 export CC_aarch64_unknown_linux_musl="$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
 export CC_x86_64_unknown_linux_musl="$CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"
-deploy/build-binaries.sh
-deploy/tests/image.sh
+source_checkout=$PWD
+deploy/build-binaries.sh "$source_checkout"
+deploy/tests/image.sh "$source_checkout/target/keeper-image"
 ```
 
-The build stages both binaries in `target/keeper-image/`. The test builds and loads the two-platform scratch image locally, checks each executable and runs it. Use a Docker image store with multi-platform support and a Docker host that can run both architectures, using emulation if needed. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
+For an RTDB release, set `source_checkout` to a clean Logkeeper checkout at the exact revision in RTDB's Cargo lock.
+Run the packaging scripts from the checkout containing this recipe.
+The build stages both binaries and their source revision under `target/keeper-image/` in the selected source checkout.
+The image test checks both revision labels and runs each executable.
+Use a Docker image store with multi-platform support and a Docker host that can run both architectures, using emulation if needed. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
 
 After both variants pass, set `RELEASE_IMAGE` to the tagged image in Logkeeper's private ECR repository in the module's region and account, and authenticate Docker to that registry.
 
 ```sh
+context=$source_checkout/target/keeper-image
 docker buildx build --platform linux/arm64,linux/amd64 \
-  -f deploy/Dockerfile -t "$RELEASE_IMAGE" --push target/keeper-image
+  --build-arg "LOGKEEPER_REVISION=$(cat "$context/revision")" \
+  -f deploy/Dockerfile -t "$RELEASE_IMAGE" --push "$context"
 docker buildx imagetools inspect "$RELEASE_IMAGE"
 ```
 
