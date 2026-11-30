@@ -86,7 +86,7 @@ impl Genesis {
     /// address of its stable key across changes in who certified its opening.
     pub fn stream_id(&self) -> StreamId {
         if let Some(keyed) = self.keyed() {
-            return keyed.key.stream_id();
+            return keyed.stream_id();
         }
         let digest = Sha256::digest(&self.0);
         StreamId(u128::from_be_bytes(
@@ -97,7 +97,20 @@ impl Genesis {
     }
 
     pub fn from_opening(key: StreamKey, placement: &Genesis, opening: &[u8]) -> Option<Self> {
-        Some(Self(key::encode(key, placement.as_bytes(), opening)?))
+        Some(Self(key::encode(
+            key,
+            placement.as_bytes(),
+            opening,
+            false,
+        )?))
+    }
+
+    pub fn from_namespace_opening(
+        key: StreamKey,
+        placement: &Genesis,
+        opening: &[u8],
+    ) -> Option<Self> {
+        Some(Self(key::encode(key, placement.as_bytes(), opening, true)?))
     }
 
     pub fn keyed(&self) -> Option<KeyedGenesis<'_>> {

@@ -33,7 +33,10 @@ pub struct OpeningRecord {
     previous: Option<Digest>,
     forks: Vec<Fork>,
     digest: Digest,
+    witnesses: Vec<OpeningWitness>,
 }
+
+pub type OpeningWitness = Vec<(Lsn, Vec<u8>)>;
 
 impl OpeningRecord {
     pub fn decode(position: Lsn, bytes: &[u8]) -> Result<Self, ProofError> {
@@ -61,6 +64,25 @@ impl OpeningRecord {
                 },
             });
         }
+        let commitment_len = bytes.len() - input.remaining();
+        let mut witnesses = Vec::new();
+        if input.remaining() != 0 {
+            let count = usize::from(input.u16()?);
+            if count == 0 || count > 256 {
+                return Err(ProofError::Encoding);
+            }
+            for _ in 0..count {
+                let count = usize::from(input.u16()?);
+                if count > 257 {
+                    return Err(ProofError::Encoding);
+                }
+                let mut witness = Vec::new();
+                for _ in 0..count {
+                    witness.push((Lsn(input.u64()?), input.long()?.to_vec()));
+                }
+                witnesses.push(witness);
+            }
+        }
         input.finish()?;
         if position.0 == 0
             || (position.0 == 1) != previous.is_none()
@@ -79,11 +101,29 @@ impl OpeningRecord {
             placement,
             previous,
             forks,
-            digest: Sha256::digest(bytes).into(),
+            digest: Sha256::digest(&bytes[..commitment_len]).into(),
+            witnesses,
         })
     }
 
     pub fn bytes(&self) -> Vec<u8> {
+        let mut out = self.commitment_bytes();
+        if !self.witnesses.is_empty() {
+            put_u16(&mut out, self.witnesses.len() as u16);
+            for witness in &self.witnesses {
+                put_u16(&mut out, witness.len() as u16);
+                for (at, node) in witness {
+                    put_u64(&mut out, at.0);
+                    put_long(&mut out, node);
+                }
+            }
+        }
+        out
+    }
+
+    /// Trie edges authenticate the selection and sibling edges. Evidence for
+    /// acceptance stays in the signed record and outside descendant paths.
+    pub fn commitment_bytes(&self) -> Vec<u8> {
         let mut out = RECORD.to_vec();
         out.extend_from_slice(&self.claim.key.bytes());
         put_long(&mut out, self.placement.as_bytes());
@@ -105,6 +145,14 @@ impl OpeningRecord {
             out.extend_from_slice(&fork.other.digest);
         }
         out
+    }
+
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    pub fn witnesses(&self) -> &[OpeningWitness] {
+        &self.witnesses
     }
 
     pub fn key(&self) -> StreamKey {
@@ -218,6 +266,12 @@ impl OpeningLookup {
             if lookup.next_position() != Some(*position) {
                 return Err(ProofError::Path);
             }
+            if !OpeningRecord::decode(*position, bytes.as_ref())?
+                .witnesses()
+                .is_empty()
+            {
+                return Err(ProofError::Path);
+            }
             lookup.read(bytes.as_ref())?;
         }
         if lookup.existing()?.is_some() {
@@ -312,6 +366,17 @@ impl OpeningLookup {
     }
 
     pub fn insert(&self, placement: Genesis) -> Result<OpeningRecord, ProofError> {
+        self.insert_with_witnesses(placement, Vec::new())
+    }
+
+    pub fn insert_with_witnesses(
+        &self,
+        placement: Genesis,
+        witnesses: Vec<OpeningWitness>,
+    ) -> Result<OpeningRecord, ProofError> {
+        if witnesses.len() > 256 || witnesses.iter().any(|witness| witness.len() > 257) {
+            return Err(ProofError::Path);
+        }
         if self.existing()?.is_some() {
             return Err(ProofError::Genesis);
         }
@@ -339,8 +404,9 @@ impl OpeningLookup {
             previous: self.root,
             forks,
             digest: [0; 32],
+            witnesses,
         };
-        record.digest = Sha256::digest(record.bytes()).into();
+        record.digest = Sha256::digest(record.commitment_bytes()).into();
         Ok(record)
     }
 }

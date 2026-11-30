@@ -53,6 +53,10 @@ impl<'a> Take<'a> {
         Self(bytes)
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     pub(crate) fn bytes(&mut self, len: usize) -> Result<&'a [u8], ProofError> {
         if len > self.0.len() {
             return Err(ProofError::Encoding);

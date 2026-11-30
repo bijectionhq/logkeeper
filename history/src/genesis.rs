@@ -157,6 +157,7 @@ impl StreamGenesis {
 
     pub fn is_namespace(genesis: &Genesis) -> bool {
         genesis.as_bytes().starts_with(NAMESPACE)
+            || genesis.keyed().is_some_and(|keyed| keyed.namespace && keyed.placement.starts_with(NAMESPACE))
     }
 }
 

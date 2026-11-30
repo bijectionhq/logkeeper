@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use super::StreamId;
 
 const KEYED: &[u8] = b"logkeeper/keyed-genesis/v1\0";
+const NAMESPACE: &[u8] = b"logkeeper/keyed-namespace/v1\0";
 
 /// An exact address within a commissioned opening namespace.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -46,8 +47,12 @@ impl StreamKey {
     }
 
     pub fn stream_id(self) -> StreamId {
+        self.address(b"logkeeper/stream-key/v1\0")
+    }
+
+    fn address(self, domain: &[u8]) -> StreamId {
         let mut hash = Sha256::new();
-        hash.update(b"logkeeper/stream-key/v1\0");
+        hash.update(domain);
         hash.update(self.bytes());
         StreamId(u128::from_be_bytes(
             hash.finalize()[..16].try_into().unwrap(),
@@ -62,6 +67,7 @@ pub struct KeyedGenesis<'a> {
     pub key: StreamKey,
     pub placement: &'a [u8],
     pub opening: &'a [u8],
+    pub namespace: bool,
     binding: &'a [u8],
 }
 
@@ -69,14 +75,27 @@ impl<'a> KeyedGenesis<'a> {
     pub(super) fn binding_bytes(self) -> &'a [u8] {
         self.binding
     }
+
+    pub(super) fn stream_id(self) -> StreamId {
+        if self.namespace {
+            self.key.address(NAMESPACE)
+        } else {
+            self.key.stream_id()
+        }
+    }
 }
 
-pub(super) fn encode(key: StreamKey, placement: &[u8], opening: &[u8]) -> Option<Bytes> {
+pub(super) fn encode(
+    key: StreamKey,
+    placement: &[u8],
+    opening: &[u8],
+    namespace: bool,
+) -> Option<Bytes> {
     if placement.is_empty() || opening.is_empty() {
         return None;
     }
     let length = u32::try_from(placement.len()).ok()?;
-    let mut bytes = KEYED.to_vec();
+    let mut bytes = if namespace { NAMESPACE } else { KEYED }.to_vec();
     bytes.extend_from_slice(&key.bytes());
     bytes.extend_from_slice(&length.to_be_bytes());
     bytes.extend_from_slice(placement);
@@ -85,7 +104,8 @@ pub(super) fn encode(key: StreamKey, placement: &[u8], opening: &[u8]) -> Option
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<KeyedGenesis<'_>> {
-    let rest = bytes.strip_prefix(KEYED)?;
+    let namespace = bytes.starts_with(NAMESPACE);
+    let rest = bytes.strip_prefix(if namespace { NAMESPACE } else { KEYED })?;
     let (key, rest) = rest.split_at_checked(64)?;
     let key = StreamKey::from_bytes(key.try_into().ok()?)?;
     let (length, rest) = rest.split_at_checked(4)?;
@@ -98,6 +118,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<KeyedGenesis<'_>> {
         key,
         placement,
         opening,
+        namespace,
         binding: &bytes[..bytes.len() - opening.len()],
     })
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use journal_history::{LinkKind, OpeningLookup, OpeningRecord, StreamGenesis};
+use journal_history::{LinkKind, OpeningLookup, OpeningOwner, OpeningRecord, OpeningSplit, StreamGenesis};
 use tokio::{sync::watch, time::Instant};
 
 use super::{
@@ -979,27 +979,50 @@ impl Stream {
     fn valid_opening(
         &self, at: Lsn, bytes: &Bytes, accepted: &HashMap<Lsn, &Bytes>, staged_prefix: Option<usize>, reader: &mut ExtentReader,
     ) -> io::Result<bool> {
-        let Ok(proposed) = OpeningRecord::decode(at, bytes) else { return Ok(false); };
-        let namespace = self.chain.as_ref().and_then(|chain| StreamGenesis::parse(chain.genesis()).ok());
-        if proposed.key().namespace() != self.stream_id()
-            || namespace.is_none_or(|fields| fields.journal.0 != proposed.key().journal())
-        {
+        let Some(owner) = self.chain.as_ref().and_then(|chain| OpeningOwner::from_genesis(chain.genesis()).ok()) else {
             return Ok(false);
-        }
-        let mut lookup = OpeningLookup::new(proposed.key(), Lsn(at.0 - 1));
-        while let Some(position) = lookup.next_position() {
+        };
+        let mut read = |position| -> io::Result<Option<Bytes>> {
             if let Some(record) = accepted.get(&position) {
-                if lookup.read(record).is_err() { return Ok(false); }
-                continue;
+                return Ok(Some((*record).clone()));
             }
             let staged = self.staging.as_ref().and_then(|staging| {
                 let offset = usize::try_from(position.0.checked_sub(staging.from.0)?).ok()?;
                 (offset < staged_prefix?).then(|| staging.records.get(offset)).flatten()
             });
-            let Some(record) = staged.or_else(|| self.record(position)) else { return Ok(false); };
-            if lookup.read(&record.read(reader)?).is_err() { return Ok(false); }
+            staged.or_else(|| self.record(position)).map(|record| record.read(reader)).transpose()
+        };
+        let head = Lsn(at.0 - 1);
+        let previous = read(head)?;
+        let root = match previous.as_ref() {
+            None if head.0 == 0 => None,
+            Some(bytes) => {
+                let Ok(previous) = OpeningRecord::decode(head, bytes) else {
+                    return Ok(false);
+                };
+                Some((head, previous.digest()))
+            }
+            None => return Ok(false),
+        };
+        match OpeningSplit::decode(bytes) {
+            Ok(Some(split)) => return Ok(split.matches(self.stream_id(), &owner, root)),
+            Ok(None) => (),
+            Err(_) => return Ok(false),
         }
-        Ok(lookup.insert(proposed.placement().clone()).is_ok_and(|record| record.bytes() == bytes.as_ref()))
+        let Ok(proposed) = OpeningRecord::decode(at, bytes) else { return Ok(false); };
+        if !owner.owns(proposed.key()) || owner.verify_witnesses(&proposed).is_err() {
+            return Ok(false);
+        }
+        let mut lookup = OpeningLookup::new(proposed.key(), head);
+        if previous.as_ref().is_some_and(|bytes| lookup.read(bytes).is_err()) {
+            return Ok(false);
+        }
+        while let Some(position) = lookup.next_position() {
+            let Some(record) = read(position)? else { return Ok(false); };
+            if lookup.read(&record).is_err() { return Ok(false); }
+        }
+        Ok(lookup.insert_with_witnesses(proposed.placement().clone(), proposed.witnesses().to_vec())
+            .is_ok_and(|record| record.bytes() == bytes.as_ref()))
     }
 
     /// Check an Append's or Sync's entries against the held history and chain.

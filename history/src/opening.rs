@@ -7,7 +7,9 @@ use crate::{
 use journal_contract::Genesis;
 
 mod index;
-pub use index::{OpeningLookup, OpeningRange, OpeningRecord};
+mod transfer;
+pub use index::{OpeningLookup, OpeningRange, OpeningRecord, OpeningWitness};
+pub use transfer::{FrozenRoot, OpeningOwner, OpeningSplit, child_namespace_genesis};
 
 const CLAIM: &[u8] = b"logkeeper/opening-claim/v1\0";
 
@@ -97,6 +99,9 @@ pub fn verify_opening(
     let Some(parts) = genesis.keyed() else {
         return Ok(());
     };
+    if parts.namespace {
+        return transfer::verify_child(genesis, expected_anchor);
+    }
     let mut evidence = Take::new(parts.opening);
     let anchor = Anchor::from_bytes(evidence.long()?)?;
     if expected_anchor.is_some_and(|expected| expected != &anchor) {
@@ -124,11 +129,12 @@ fn verify_record(
         return Err(ProofError::Genesis);
     }
     let leaf = receipt.verify(anchor)?;
-    if leaf.stream != record.key().namespace()
-        || leaf.at != record.position()
+    let owner = OpeningOwner::from_genesis(&receipt.cut.authority.genesis)?;
+    if leaf.at != record.position()
         || leaf.payload_sha256 != Digest::from(Sha256::digest(bytes))
+        || !owner.owns(record.key())
     {
         return Err(ProofError::Leaf);
     }
-    Ok(())
+    owner.verify_witnesses(record)
 }
