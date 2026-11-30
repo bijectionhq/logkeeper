@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use journal_contract::{Epoch, Journal, JournalError, Lsn, Result, StreamId, StreamKey};
-use journal_history::{History, OpeningLookup, OpeningRecord, StreamGenesis, keyed_genesis};
+use journal_history::{History, OpeningLookup, StreamGenesis, keyed_genesis};
 
 use super::Writer;
 
