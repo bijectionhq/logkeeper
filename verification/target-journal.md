@@ -831,6 +831,11 @@ first history unresolved until takeover, even when a quorum can still answer che
 A shorter write path therefore needs a read protocol that can safely resolve accepted
 tails and preserve the acknowledged frontier after writer loss. Measure write and fresh
 read latency together with the `stream-measure` `commit` and `head` workloads.
+Both accept `healthy`, `missing`, or `slow:ADDED_RTT_US` after their workload arguments.
+`missing` stops one keeper after the streams are ready. `slow` adds the given round-trip
+delay to that keeper. Each result reports the chosen condition, per-keeper delay, request
+counts, and latency percentiles. The `head` workload reports writer and observer results
+with and without concurrent appends.
 
 ### 6.3 Timed originals (A4)
 

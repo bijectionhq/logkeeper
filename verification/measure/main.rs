@@ -4,15 +4,29 @@ mod workload;
 use std::{env, fs, path::PathBuf, time::Duration};
 
 use cluster::Result;
+use workload::KeeperCondition;
 
 const CAP: usize = 4 * 1024 * 1024;
 const NO_CAP: usize = 64 * 1024 * 1024;
+
+fn keeper_condition(value: Option<&String>) -> Result<KeeperCondition> {
+    match value.map(String::as_str).unwrap_or("healthy") {
+        "healthy" => Ok(KeeperCondition::Healthy),
+        "missing" => Ok(KeeperCondition::Missing),
+        mode => {
+            let Some(micros) = mode.strip_prefix("slow:") else {
+                return Err("keeper condition must be healthy, missing, or slow:ADDED_RTT_US".into());
+            };
+            Ok(KeeperCondition::Slow(Duration::from_micros(micros.parse()?)))
+        }
+    }
+}
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     let [_, binary, case, rtt, rest @ ..] = args.as_slice() else {
-        return Err("usage: stream-measure KEEPER CASE RTT_US [STREAMS] [BATCH] [BATCHES] [IN_FLIGHT_STREAMS]".into());
+        return Err("usage: stream-measure KEEPER CASE RTT_US [STREAMS] [BATCH BATCHES IN_FLIGHT_STREAMS] [KEEPER_CONDITION]".into());
     };
     let binary = PathBuf::from(binary).canonicalize()?;
     let rtt = Duration::from_micros(rtt.parse()?);
@@ -28,10 +42,11 @@ async fn main() -> Result<()> {
                 |v| v.parse(),
             )?;
             let in_flight = rest.get(3).map_or(Ok(256), |v| v.parse::<usize>())?;
-            workload::commit(&binary, rtt, streams, batch, batches, in_flight).await?;
+            let condition = keeper_condition(rest.get(4))?;
+            workload::commit(&binary, rtt, streams, batch, batches, in_flight, condition).await?;
         }
         "head" => {
-            workload::head(&binary, rtt, size(32)?).await?;
+            workload::head(&binary, rtt, size(32)?, keeper_condition(rest.get(1))?).await?;
         }
         "scale-check" => workload::scale_check(&binary, rtt).await?,
         "kill" => workload::kill(&binary, rtt, size(1000)?).await?,
