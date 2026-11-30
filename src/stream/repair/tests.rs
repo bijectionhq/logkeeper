@@ -49,6 +49,85 @@ fn outcome(report: &Report, stream: StreamId) -> &Outcome {
         .unwrap_or_else(|| panic!("{stream:?} is not in {report:?}"))
 }
 
+struct GatedListing {
+    inner: Arc<dyn Transport>,
+    paused: KeeperId,
+    gate: Mutex<Option<oneshot::Receiver<()>>>,
+    started: mpsc::UnboundedSender<KeeperId>,
+}
+
+impl Transport for GatedListing {
+    fn identity(&self) -> &Identity {
+        self.inner.identity()
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: Request,
+    ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        Box::pin(async move {
+            if matches!(request, Request::List { .. }) {
+                self.started.send(keeper).unwrap();
+                if keeper == self.paused {
+                    let gate = self.gate.lock().take().unwrap();
+                    gate.await.unwrap();
+                    return Err(TransportError::Unreachable);
+                }
+            }
+            self.inner.call(keeper, request).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn repair_reports_an_incomplete_listing_and_discovers_other_copies() {
+    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1))
+        .await
+        .unwrap();
+    let [lost, paused, healthy, _]: [_; 4] = cluster.keepers().try_into().unwrap();
+    let writer = cluster.journal(HARNESS_PRINCIPAL).unwrap();
+    let stream = writer.create(cluster.genesis(1)).await.unwrap();
+    cluster.stop(lost).await.unwrap();
+
+    let (release, wait) = oneshot::channel();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let transport = Arc::new(GatedListing {
+        inner: cluster.transport(HARNESS_PRINCIPAL).unwrap(),
+        paused,
+        gate: Mutex::new(Some(wait)),
+        started,
+    });
+    let writer = Writer::new(
+        transport.clone(),
+        cluster.keepers(),
+        cluster.anchor().clone(),
+    )
+    .unwrap();
+    let repairer = Repairer::new(transport, writer, cluster.keepers(), Duration::ZERO)
+        .with_concurrency(NonZeroUsize::new(2).unwrap());
+    let pass = tokio::spawn(async move { repairer.repair(lost, &[]).await });
+
+    let mut listing = tokio::time::timeout(Duration::from_secs(2), async {
+        [starts.recv().await.unwrap(), starts.recv().await.unwrap()]
+    })
+    .await
+    .unwrap();
+    listing.sort_unstable();
+    let mut expected = [paused, healthy];
+    expected.sort_unstable();
+    assert_eq!(listing, expected);
+    release.send(()).unwrap();
+
+    let report = pass.await.unwrap();
+    assert_eq!(report.incomplete_listings, [paused]);
+    assert_eq!(Gauges::of(1, [&report]).incomplete_listings, 1);
+    assert!(matches!(
+        outcome(&report, stream),
+        Outcome::Reconfigured { .. }
+    ));
+}
+
 /// Hold the first idle probe of selected streams while the real keepers serve
 /// other requests. If configured, hold the first discard to an offline keeper.
 struct GatedRepair {

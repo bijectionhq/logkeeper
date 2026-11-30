@@ -15,7 +15,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use futures::{StreamExt, future::join_all, stream};
+use futures::{StreamExt, future::join_all, stream, stream::FuturesUnordered};
 use journal_contract::{Journal, JournalError};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
@@ -61,6 +61,8 @@ pub enum Outcome {
 pub struct Report {
     /// Streams found on reachable keepers whose ensemble names the lost keeper.
     pub listed: usize,
+    /// Keepers whose listing could not be completed this pass.
+    pub incomplete_listings: Vec<KeeperId>,
     /// Copies a keeper dropped on a `Discard` of this pass.
     pub discarded: usize,
     pub outcomes: Vec<(StreamId, Outcome)>,
@@ -92,6 +94,8 @@ pub struct Gauges {
     pub streams_lost: u64,
     /// Streams that still need a pass.
     pub pending: u64,
+    /// Incomplete keeper listings across the latest passes.
+    pub incomplete_listings: u64,
 }
 
 impl Gauges {
@@ -103,6 +107,7 @@ impl Gauges {
         };
         for report in reports {
             gauges.pending += report.pending() as u64;
+            gauges.incomplete_listings += report.incomplete_listings.len() as u64;
             for (_, outcome) in &report.outcomes {
                 match outcome {
                     Outcome::Degraded => gauges.streams_degraded += 1,
@@ -114,8 +119,7 @@ impl Gauges {
         gauges
     }
 
-    /// The repairer's Prometheus text: its four gauges and the repairing
-    /// writer's `logkeeper_reconfigurations_total`.
+    /// The repairer's Prometheus text and the repairing writer's counters.
     pub fn render(&self, writer: &WriterStats) -> String {
         let mut out = String::new();
         for (name, help, value) in [
@@ -139,6 +143,11 @@ impl Gauges {
                 "Streams that still name a lost keeper and need another pass.",
                 self.pending,
             ),
+            (
+                "logkeeper_repair_incomplete_listings",
+                "Keeper listings that could not finish on the latest repair passes.",
+                self.incomplete_listings,
+            ),
         ] {
             out.push_str(&format!(
                 "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
@@ -150,12 +159,14 @@ impl Gauges {
 }
 
 /// The copies of one stream that name the lost keeper, as keepers list them.
+#[derive(Default)]
 struct Copies {
-    /// The ensemble a keeper's copy lists.
-    ensemble: [KeeperId; 3],
+    holders: Vec<KeeperId>,
     /// Keepers whose copy lists an ensemble that excludes them.
     learners: Vec<KeeperId>,
 }
+
+type ListedCopies = Vec<(StreamId, [KeeperId; 3])>;
 
 /// Departed copies of the same stream share an owner after its repair job finishes.
 struct Departure {
@@ -218,9 +229,10 @@ impl Repairer {
         let mut reports = Vec::with_capacity(lost.len());
         let mut jobs = BTreeMap::<StreamId, Vec<_>>::new();
         for (index, &keeper) in lost.iter().enumerate() {
-            let streams = self.affected(keeper, unavailable).await;
+            let (streams, incomplete_listings) = self.affected(keeper, unavailable).await;
             reports.push(Report {
                 listed: streams.len(),
+                incomplete_listings,
                 ..Report::default()
             });
             for (stream, copies) in streams {
@@ -288,12 +300,7 @@ impl Repairer {
         copies: Copies,
     ) -> (Outcome, usize) {
         let reachable = |keeper: &KeeperId| *keeper != lost && !unavailable.contains(keeper);
-        let holders: Vec<_> = copies
-            .ensemble
-            .into_iter()
-            .chain(copies.learners.iter().copied())
-            .filter(reachable)
-            .collect();
+        let holders: Vec<_> = copies.holders.into_iter().filter(reachable).collect();
         if !self.idle(stream, &holders).await {
             return (Outcome::Active, 0);
         }
@@ -337,45 +344,71 @@ impl Repairer {
         &self,
         lost: KeeperId,
         unavailable: &[KeeperId],
-    ) -> BTreeMap<StreamId, Copies> {
+    ) -> (BTreeMap<StreamId, Copies>, Vec<KeeperId>) {
         let mut found: BTreeMap<StreamId, Copies> = BTreeMap::new();
-        for &keeper in &self.keepers {
-            if keeper == lost || unavailable.contains(&keeper) {
-                continue;
-            }
-            let mut after = StreamId(0);
-            loop {
-                let request = Request::List {
-                    cursor: after,
-                    member: lost,
-                    max: LIST_MAX,
-                };
-                let reply =
-                    tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(keeper, request))
-                        .await;
-                let Ok(Ok(Reply::Listed { streams })) = reply else {
-                    break;
-                };
-                let complete = streams.len() < LIST_MAX as usize;
+        let mut incomplete = Vec::new();
+        let mut keepers = self
+            .keepers
+            .iter()
+            .copied()
+            .filter(|keeper| *keeper != lost && !unavailable.contains(keeper));
+        let mut pages = FuturesUnordered::new();
+        for keeper in keepers.by_ref().take(self.concurrency.get()) {
+            pages.push(self.list_page(keeper, lost, StreamId(0)));
+        }
+        while let Some((keeper, page)) = pages.next().await {
+            if let Some(streams) = page {
                 for (stream, ensemble) in &streams {
-                    if *stream <= after {
-                        break;
+                    let copies = found.entry(*stream).or_default();
+                    for holder in ensemble.iter().copied().chain([keeper]) {
+                        if !copies.holders.contains(&holder) {
+                            copies.holders.push(holder);
+                        }
                     }
-                    let copies = found.entry(*stream).or_insert(Copies {
-                        ensemble: *ensemble,
-                        learners: Vec::new(),
-                    });
                     if !ensemble.contains(&keeper) && !copies.learners.contains(&keeper) {
                         copies.learners.push(keeper);
                     }
                 }
-                match streams.last() {
-                    Some((last, _)) if !complete && *last > after => after = *last,
-                    _ => break,
+                if streams.len() == LIST_MAX as usize {
+                    let (after, _) = streams.last().expect("a full page has a cursor");
+                    pages.push(self.list_page(keeper, lost, *after));
+                    continue;
                 }
+            } else {
+                incomplete.push(keeper);
+            }
+            if let Some(next) = keepers.next() {
+                pages.push(self.list_page(next, lost, StreamId(0)));
             }
         }
-        found
+        incomplete.sort_unstable();
+        (found, incomplete)
+    }
+
+    async fn list_page(
+        &self,
+        keeper: KeeperId,
+        member: KeeperId,
+        cursor: StreamId,
+    ) -> (KeeperId, Option<ListedCopies>) {
+        let request = Request::List {
+            cursor,
+            member,
+            max: LIST_MAX,
+        };
+        let reply =
+            tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(keeper, request)).await;
+        let Ok(Ok(Reply::Listed { streams })) = reply else {
+            return (keeper, None);
+        };
+        let mut after = cursor;
+        let valid = streams.len() <= LIST_MAX as usize
+            && streams.iter().all(|&(stream, ensemble)| {
+                let valid = stream > after && ensemble.contains(&member);
+                after = stream;
+                valid
+            });
+        (keeper, valid.then_some(streams))
     }
 
     /// Whether every reachable holder reports `stream` idle for `idle_after`.

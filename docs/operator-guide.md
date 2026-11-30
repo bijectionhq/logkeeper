@@ -138,12 +138,14 @@ logkeeper repair --config repair.json --lost UUID      # one pass for a declared
 
 The loop probes every keeper, declares one lost after `lane_timeout_secs` without a reply, and
 repairs its streams on every pass until none names it.
-`repair_concurrency` bounds the number of streams worked on at once across all lost keepers and defaults to 8.
+`repair_concurrency` bounds simultaneous keeper listing requests during discovery and simultaneous stream jobs during repair, and defaults to 8.
 For each stream that every reachable holder reports idle for `idle_after_secs`, the repairer seals
 the stream above every promise, copies it to a spare chosen from the roster, and appends the
 `Reconfigure` link once the spare holds the whole history. It leaves an active stream to its
 writer. It then discards the departed copy and
-orphan learners. `--lost` runs one pass and fails while any stream still names the keeper.
+orphan learners.
+`--lost` runs one pass and fails when a discovered stream still needs work or a keeper listing could not be completed.
+The daemon logs incomplete listings and exports their count as `logkeeper_repair_incomplete_listings`.
 
 An outcome is one of: `reconfigured`, `discarded stale copies`, `no spare` (add a roster
 keeper in a zone with free capacity), `stream lost` (below), or `repair failed`, which a later

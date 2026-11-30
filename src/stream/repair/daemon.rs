@@ -49,7 +49,7 @@ pub struct Config {
     /// The interval between probes and repair passes.
     #[serde(default = "default_probe")]
     pub probe_secs: u64,
-    /// Maximum streams worked on at once across all lost keepers.
+    /// Maximum concurrent listing pages or streams worked on across all lost keepers.
     #[serde(default = "default_concurrency")]
     pub repair_concurrency: NonZeroUsize,
     /// Where to serve `GET /metrics`, when set.
@@ -190,6 +190,10 @@ async fn reachable(transport: &TcpTransport, keeper: KeeperId) -> bool {
 fn log(lost: KeeperId, report: &Report) {
     let quiet = |outcome: &Outcome| matches!(outcome, Outcome::Active);
     let lost = uuid::Uuid::from_u128(lost.0);
+    for keeper in &report.incomplete_listings {
+        let keeper = uuid::Uuid::from_u128(keeper.0);
+        eprintln!("repair listing incomplete lost={lost} keeper={keeper}");
+    }
     for (stream, outcome) in &report.outcomes {
         let stream = uuid::Uuid::from_u128(stream.0);
         match outcome {
@@ -215,8 +219,7 @@ fn log(lost: KeeperId, report: &Report) {
     }
 }
 
-/// Run `logkeeper repair`. With `--lost`, repair that keeper once and fail if any
-/// stream remains; otherwise run the probing loop until `stop`.
+/// Run one checked pass with `--lost`, or probe and repair until `stop`.
 pub async fn command(args: &[String], stop: CancellationToken) -> io::Result<()> {
     let usage = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
     let (file, lost) = match args {
@@ -233,6 +236,12 @@ pub async fn command(args: &[String], stop: CancellationToken) -> io::Result<()>
     };
     let report = config.repair_once(lost).await?;
     log(lost, &report);
+    if !report.incomplete_listings.is_empty() {
+        return Err(io::Error::other(format!(
+            "repair discovery incomplete on {} keepers",
+            report.incomplete_listings.len()
+        )));
+    }
     if report.pending() > 0 {
         return Err(io::Error::other(format!(
             "{} streams still name the lost keeper",

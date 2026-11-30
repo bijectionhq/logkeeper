@@ -749,6 +749,9 @@ with no live writer, including the journal stream.
    This keeps both possible configurations discoverable when a writer stops between acceptance and publication.
    The index is rebuilt from the same WAL-backed chains used to maintain it.
    A listed configuration is a candidate. The repairer verifies the stream's authority before changing membership or discarding a copy.
+   Listing pages run concurrently within the repair concurrency limit.
+   A failed or invalid page marks discovery incomplete for that keeper, while the pass can still repair the streams it found.
+   The one-shot command reports incomplete discovery as failure.
 3. Skip a stream unless every reachable member reports `idle_ms ≥ idle_after_secs × 1000`
    (default 60 s). `idle_ms` is a new `StreamView` field: the time since the promised
    proposer's last mutation.
@@ -1358,7 +1361,7 @@ The keeper serves Prometheus text at `/metrics` on `metrics_listen`, over plain 
 | `logkeeper_history_keys{state = newest \| referenced \| unreferenced}` | gauge |
 
 The repairer exports the gauges `logkeeper_repair_keepers_lost`,
-`logkeeper_streams_degraded`, `logkeeper_streams_lost` and `logkeeper_repair_pending`,
+`logkeeper_streams_degraded`, `logkeeper_streams_lost`, `logkeeper_repair_pending`, and `logkeeper_repair_incomplete_listings`,
 and the counter `logkeeper_reconfigurations_total{outcome}`. `Writer::stats()` gives the
 degraded streams, the reconfigurations in progress, done and failed, the barrier stalls
 and the certification lag. RTDB exports these.
