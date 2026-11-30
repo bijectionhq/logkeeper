@@ -245,6 +245,54 @@ fn opening_receipt_binds_the_exact_namespace_key_and_placement() {
 }
 
 #[test]
+fn opening_range_checks_absence_against_the_frozen_root_after_copy() {
+    use sha2::{Digest as _, Sha256};
+
+    let fleet = Fleet::new(3);
+    let anchor = fleet.anchor();
+    let namespace = namespace_genesis(JOURNAL, &writer(), 50, LinkIndex(0), &anchor.ensemble());
+    let placement = genesis(JOURNAL, &writer(), 51, LinkIndex(0), &anchor.ensemble());
+    let address = |number| StreamKey::new(JOURNAL.0, namespace.stream_id(), [number; 32]).unwrap();
+    let mut records = Vec::new();
+    for number in 1..=16 {
+        let mut lookup = OpeningLookup::new(address(number), Lsn(records.len() as u64));
+        while let Some(at) = lookup.next_position() {
+            let bytes: &Vec<u8> = &records[at.0 as usize - 1];
+            lookup.read(bytes).unwrap();
+        }
+        records.push(lookup.insert(placement.clone()).unwrap().bytes());
+    }
+    let head = Lsn(records.len() as u64);
+    let root = Some((head, Sha256::digest(records.last().unwrap()).into()));
+    let witness = |key| {
+        let mut lookup = OpeningLookup::new(key, head);
+        let mut copied = Vec::new();
+        while let Some(at) = lookup.next_position() {
+            let bytes = records[at.0 as usize - 1].clone();
+            lookup.read(&bytes).unwrap();
+            copied.push((at, bytes));
+        }
+        copied
+    };
+    let [first, second] = OpeningRange::default().children().unwrap();
+    for number in 1..=17 {
+        let key = address(number);
+        assert_ne!(first.contains(key), second.contains(key));
+        let copied = witness(key);
+        let observed = OpeningLookup::verify_absence(key, root, &copied);
+        assert_eq!(observed, if number == 17 { Ok(()) } else { Err(ProofError::Genesis) });
+    }
+
+    let key = address(17);
+    let mut copied = witness(key);
+    copied[0].1[0] ^= 1;
+    assert_eq!(OpeningLookup::verify_absence(key, root, &copied), Err(ProofError::Path));
+    let [_, second_again] = OpeningRange::default().children().unwrap();
+    let (bits, _) = second_again.parts();
+    assert_eq!(OpeningRange::from_prefix(bits, 0), Err(ProofError::Path));
+}
+
+#[test]
 fn stream_ids_match_the_contract_and_depend_on_every_genesis_byte() {
     let fleet = Fleet::new(3);
     let ensemble = [0, 1, 2].map(|index| fleet.member(index));

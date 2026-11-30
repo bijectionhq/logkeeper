@@ -7,7 +7,7 @@ use crate::{
 use journal_contract::Genesis;
 
 mod index;
-pub use index::{OpeningLookup, OpeningRecord};
+pub use index::{OpeningLookup, OpeningRange, OpeningRecord};
 
 const CLAIM: &[u8] = b"logkeeper/opening-claim/v1\0";
 

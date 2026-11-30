@@ -146,7 +146,86 @@ pub struct OpeningLookup {
     leaf: Option<(Arc<OpeningRecord>, u16)>,
 }
 
+/// A canonical prefix of the same key digest the opening trie uses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpeningRange {
+    bits: Digest,
+    depth: u16,
+}
+
+impl OpeningRange {
+    pub fn from_prefix(bits: Digest, depth: u16) -> Result<Self, ProofError> {
+        if depth > 256 || (depth..256).any(|position| bit(&bits, position as u8)) {
+            return Err(ProofError::Path);
+        }
+        Ok(Self { bits, depth })
+    }
+
+    pub fn parts(self) -> (Digest, u16) {
+        (self.bits, self.depth)
+    }
+
+    pub fn children(self) -> Result<[Self; 2], ProofError> {
+        let position = u8::try_from(self.depth).map_err(|_| ProofError::Path)?;
+        let mut high = self.bits;
+        high[usize::from(position / 8)] |= 1 << (7 - position % 8);
+        Ok([
+            Self {
+                bits: self.bits,
+                depth: self.depth + 1,
+            },
+            Self {
+                bits: high,
+                depth: self.depth + 1,
+            },
+        ])
+    }
+
+    pub fn contains(self, key: StreamKey) -> bool {
+        let digest = key_digest(key);
+        (0..self.depth)
+            .all(|position| bit(&self.bits, position as u8) == bit(&digest, position as u8))
+    }
+}
+
 impl OpeningLookup {
+    /// Certify absence starting at an exact authenticated frozen root.
+    /// Witnesses include the head record and only the records its path names.
+    pub fn verify_absence<B: AsRef<[u8]>>(
+        key: StreamKey,
+        root: Option<(Lsn, Digest)>,
+        witness: &[(Lsn, B)],
+    ) -> Result<(), ProofError> {
+        let Some((head, digest)) = root else {
+            return if witness.is_empty() {
+                Ok(())
+            } else {
+                Err(ProofError::Path)
+            };
+        };
+        let Some((position, bytes)) = witness.first() else {
+            return Err(ProofError::Path);
+        };
+        if head.0 == 0
+            || witness.len() > 257
+            || *position != head
+            || Digest::from(Sha256::digest(bytes.as_ref())) != digest
+        {
+            return Err(ProofError::Path);
+        }
+        let mut lookup = Self::new(key, head);
+        for (position, bytes) in witness {
+            if lookup.next_position() != Some(*position) {
+                return Err(ProofError::Path);
+            }
+            lookup.read(bytes.as_ref())?;
+        }
+        if lookup.existing()?.is_some() {
+            return Err(ProofError::Genesis);
+        }
+        Ok(())
+    }
+
     pub fn new(key: StreamKey, head: Lsn) -> Self {
         Self {
             key,
