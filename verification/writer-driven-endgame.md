@@ -271,6 +271,21 @@ A namespace retains its claim records for the lifetime of the journal.
 The keyed genesis binds the selected placement in its chain digest and carries the opening proof as separate evidence.
 Reconfiguration transfers the namespace's exact retained prefix and preserves the stable addresses and signed history of all its streams.
 
+**Splitting opening ranges.**
+The logical namespace and its key addresses stay fixed when the opening authority delegates an exact hash prefix.
+The source seals its governing stream, recovers its accepted tail, and conditionally appends a freeze for that prefix at the observed head.
+The freeze commits the last claim root for the prefix, its generation and one exact incoming authority.
+Keepers apply the freeze to all later append and sync acceptance for the prefix.
+The receiver stages the authenticated subtree and verifies that it contains every selected address under the frozen root, including the selections of deleted streams.
+It appends adoption under its own seal only after verifying the source's certified freeze and the complete imported root.
+Only the designated receiver may open previously absent keys after adoption.
+A crash or lost reply reopens the two committed authority states and retries the same transfer.
+The signed opening proof for a new key carries the exact range delegation and the receiver's placement claim under the original journal anchor.
+
+[`RangeTransfer.tla`](opening-range/RangeTransfer.tla) models the freeze and adoption as ordered durable decisions and treats replies and transfer staging as recoverable state.
+The runtime currently moves complete namespace ownership using stream reconfiguration.
+Range splitting requires the freeze and adoption records in native namespace acceptance, authenticated subtree export and import, and delegation-aware opening proof verification.
+
 All integers are big-endian, all hashes are SHA-256 and all signatures are Ed25519. Each
 domain string ends in a NUL byte.
 
