@@ -1,10 +1,13 @@
 //! The repairer on the public harness's in-memory cluster
 //! (`writer-driven-endgame.md`, sections 5.6 and 5.7).
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use journal_contract::{BoxFuture, Journal, JournalError};
+use journal_history::JournalChain;
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{Gauges, Outcome, Repairer, Report};
 use crate::stream::{
@@ -44,6 +47,259 @@ fn outcome(report: &Report, stream: StreamId) -> &Outcome {
         .iter()
         .find_map(|(listed, outcome)| (*listed == stream).then_some(outcome))
         .unwrap_or_else(|| panic!("{stream:?} is not in {report:?}"))
+}
+
+/// Hold the first idle probe of selected streams while the real keepers serve
+/// other requests. If configured, hold the first discard to an offline keeper.
+struct GatedRepair {
+    inner: Arc<dyn Transport>,
+    probes: Mutex<BTreeMap<StreamId, oneshot::Receiver<()>>>,
+    started: mpsc::UnboundedSender<StreamId>,
+    departing: KeeperId,
+    discard: Mutex<Option<oneshot::Receiver<()>>>,
+    discard_attempts: mpsc::UnboundedSender<StreamId>,
+    active: Option<StreamId>,
+    unverified: Option<StreamId>,
+}
+
+impl Transport for GatedRepair {
+    fn identity(&self) -> &Identity {
+        self.inner.identity()
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: Request,
+    ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        Box::pin(async move {
+            match &request {
+                Request::Check {
+                    stream,
+                    epoch: Epoch(0),
+                } => {
+                    let gate = self.probes.lock().remove(stream);
+                    if gate.is_some() || self.active == Some(*stream) {
+                        self.started.send(*stream).unwrap();
+                    }
+                    if let Some(gate) = gate {
+                        gate.await.unwrap();
+                    }
+                    let mut reply = self.inner.call(keeper, request.clone()).await?;
+                    if let (Some(active), Reply::Checked(view)) = (self.active, &mut reply) {
+                        view.idle_ms = if active == *stream { 0 } else { u64::MAX };
+                    }
+                    return Ok(reply);
+                }
+                Request::Discard { stream, .. } if self.departing == keeper => {
+                    self.discard_attempts.send(*stream).unwrap();
+                    let gate = self.discard.lock().take();
+                    if let Some(gate) = gate {
+                        gate.await.unwrap();
+                        return Err(TransportError::Unreachable);
+                    }
+                }
+                Request::Chain { stream, .. } if self.unverified == Some(*stream) => {
+                    return Err(TransportError::Unreachable);
+                }
+                _ => {}
+            }
+            self.inner.call(keeper, request).await
+        })
+    }
+}
+
+async fn next_stream(events: &mut mpsc::UnboundedReceiver<StreamId>) -> StreamId {
+    tokio::time::timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("the repair pass stalled")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn bounded_repair_keeps_other_streams_moving_during_a_slow_probe_and_discard() {
+    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1))
+        .await
+        .unwrap();
+    let writer = cluster.journal(HARNESS_PRINCIPAL).unwrap();
+    let mut streams = vec![cluster.anchor().stream()];
+    for nonce in 1..=4 {
+        streams.push(writer.create(cluster.genesis(nonce)).await.unwrap());
+    }
+    streams.sort_unstable();
+    let lost = cluster.keepers()[0];
+    cluster.stop(lost).await.unwrap();
+
+    let mut releases = BTreeMap::new();
+    let probes = streams
+        .iter()
+        .map(|&stream| {
+            let (release, wait) = oneshot::channel();
+            releases.insert(stream, release);
+            (stream, wait)
+        })
+        .collect();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let (discard_attempts, mut attempts) = mpsc::unbounded_channel();
+    let (release_discard, wait_discard) = oneshot::channel();
+    let transport = Arc::new(GatedRepair {
+        inner: cluster.transport(HARNESS_PRINCIPAL).unwrap(),
+        probes: Mutex::new(probes),
+        started,
+        departing: lost,
+        discard: Mutex::new(Some(wait_discard)),
+        discard_attempts,
+        active: None,
+        unverified: None,
+    });
+    let writer = Writer::new(
+        transport.clone(),
+        cluster.keepers(),
+        cluster.anchor().clone(),
+    )
+    .unwrap();
+    let repairer = Repairer::new(transport, writer, cluster.keepers(), Duration::ZERO)
+        .with_concurrency(NonZeroUsize::new(2).unwrap());
+    let pass = tokio::spawn(async move { repairer.repair(lost, &[]).await });
+
+    assert_eq!(next_stream(&mut starts).await, streams[0]);
+    assert_eq!(next_stream(&mut starts).await, streams[1]);
+    assert!(
+        starts.try_recv().is_err(),
+        "a third probe exceeded the bound"
+    );
+    releases.remove(&streams[1]).unwrap().send(()).unwrap();
+    // A freed slot takes the next stream even with the first probe blocked.
+    assert_eq!(next_stream(&mut starts).await, streams[2]);
+    releases.remove(&streams[0]).unwrap().send(()).unwrap();
+    assert_eq!(next_stream(&mut attempts).await, streams[1]);
+    assert!(
+        starts.try_recv().is_err(),
+        "discard exceeded the stream bound"
+    );
+
+    // The unanswered discard holds one slot. Other streams keep using the other.
+    for pair in streams[2..].windows(2) {
+        releases.remove(&pair[0]).unwrap().send(()).unwrap();
+        assert_eq!(next_stream(&mut starts).await, pair[1]);
+        assert!(attempts.try_recv().is_err(), "discard requests overlapped");
+    }
+    releases
+        .remove(streams.last().unwrap())
+        .unwrap()
+        .send(())
+        .unwrap();
+    release_discard.send(()).unwrap();
+    let report = pass.await.unwrap();
+    assert!(
+        attempts.try_recv().is_err(),
+        "discard retried a silent keeper"
+    );
+    assert_eq!(report.listed, streams.len());
+    assert_eq!(report.discarded, 0);
+    assert_eq!(report.pending(), 0);
+    assert_eq!(
+        report
+            .outcomes
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        streams
+    );
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, Outcome::Reconfigured { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_round_owns_each_stream_once_and_keeps_separate_keeper_reports() {
+    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(2).zones(ZONES).seed(1))
+        .await
+        .unwrap();
+    let writer = cluster.journal(HARNESS_PRINCIPAL).unwrap();
+    let [first, second] = cluster.spares().try_into().unwrap();
+    let [a, b, _] = cluster.anchor().ensemble().map(|member| member.keeper);
+    let mut journal = JournalChain::new(cluster.anchor());
+    let (authority, _) = writer
+        .verified_authority(cluster.anchor().stream())
+        .await
+        .unwrap();
+    for link in authority.journal {
+        journal.extend(&link).unwrap();
+    }
+    let genesis = |nonce, keepers: [KeeperId; 3]| {
+        journal_history::genesis(
+            cluster.anchor().journal(),
+            &Identity::from_static(HARNESS_PRINCIPAL),
+            nonce,
+            journal.chain().checkpoint().index,
+            &keepers.map(|keeper| journal.roster_tip().get(keeper).unwrap().member),
+        )
+    };
+    let shared = writer.create(genesis(1, [first, second, a])).await.unwrap();
+    let fast = (2..=256)
+        .map(|nonce| genesis(nonce, [second, a, b]))
+        .find(|genesis| genesis.stream_id() > shared)
+        .unwrap();
+    let fast = writer.create(fast).await.unwrap();
+    let failed = writer.create(genesis(300, [second, a, b])).await.unwrap();
+    cluster.stop(first).await.unwrap();
+
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let (discard_attempts, mut attempts) = mpsc::unbounded_channel();
+    let (release_shared, wait_shared) = oneshot::channel();
+    let transport = Arc::new(GatedRepair {
+        inner: cluster.transport(HARNESS_PRINCIPAL).unwrap(),
+        probes: Mutex::new(BTreeMap::from([(shared, wait_shared)])),
+        started,
+        departing: second,
+        discard: Mutex::new(None),
+        discard_attempts,
+        active: Some(shared),
+        unverified: Some(failed),
+    });
+    let writer = Writer::new(
+        transport.clone(),
+        cluster.keepers(),
+        cluster.anchor().clone(),
+    )
+    .unwrap();
+    let repairer = Repairer::new(
+        transport,
+        writer,
+        cluster.keepers(),
+        Duration::from_millis(1),
+    )
+    .with_concurrency(NonZeroUsize::new(2).unwrap());
+    let lost = [first, second];
+    let pass = tokio::spawn(async move { repairer.repair_lost(&lost, &lost).await });
+
+    assert_eq!(next_stream(&mut starts).await, shared);
+    assert_eq!(next_stream(&mut attempts).await, fast);
+    assert!(
+        starts.try_recv().is_err(),
+        "a second owner probed the shared stream"
+    );
+    release_shared.send(()).unwrap();
+    assert_eq!(next_stream(&mut starts).await, shared);
+    let [first_report, second_report]: [Report; 2] = pass.await.unwrap().try_into().unwrap();
+    assert_eq!(first_report.listed, 1);
+    assert_eq!(first_report.outcomes, [(shared, Outcome::Active)]);
+    assert_eq!(first_report.discarded, 0);
+    assert_eq!(second_report.listed, 3);
+    assert_eq!(outcome(&second_report, shared), &Outcome::Active);
+    assert!(matches!(
+        outcome(&second_report, fast),
+        Outcome::Reconfigured { .. }
+    ));
+    assert!(
+        matches!(outcome(&second_report, failed), Outcome::Failed(reason) if reason.starts_with("chain: "))
+    );
+    assert_eq!(second_report.discarded, 1);
+    assert_eq!(Gauges::of(2, [&first_report, &second_report]).pending, 3);
 }
 
 /// Hides every `Check` that `survivor` would answer, as if it dropped out

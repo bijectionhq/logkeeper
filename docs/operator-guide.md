@@ -118,7 +118,7 @@ repairer handles streams with no live writer.
 ```json
 { "tls": { "certificate": "PATH", "private_key": "PATH", "ca": "PATH" },
   "journal_url": "logkeeper+tls://UUID@HOST:PORT,...", "anchor": "PATH",
-  "lane_timeout_secs": 5, "idle_after_secs": 60, "probe_secs": 1,
+  "lane_timeout_secs": 5, "idle_after_secs": 60, "probe_secs": 1, "repair_concurrency": 8,
   "metrics_listen": "127.0.0.1:9449" }
 ```
 
@@ -131,10 +131,12 @@ logkeeper repair --config repair.json --lost UUID      # one pass for a declared
 ```
 
 The loop probes every keeper, declares one lost after `lane_timeout_secs` without a reply, and
-repairs its streams on every pass until none names it. For each stream that every reachable
-holder reports idle for `idle_after_secs`, it seals the stream above every promise, copies it to
-a spare chosen from the roster, and appends the `Reconfigure` link once the spare holds the
-whole history. It leaves an active stream to its writer. It then discards the departed copy and
+repairs its streams on every pass until none names it.
+`repair_concurrency` bounds the number of streams worked on at once across all lost keepers and defaults to 8.
+For each stream that every reachable holder reports idle for `idle_after_secs`, the repairer seals
+the stream above every promise, copies it to a spare chosen from the roster, and appends the
+`Reconfigure` link once the spare holds the whole history. It leaves an active stream to its
+writer. It then discards the departed copy and
 orphan learners. `--lost` runs one pass and fails while any stream still names the keeper.
 
 An outcome is one of: `reconfigured`, `discarded stale copies`, `no spare` (add a roster
