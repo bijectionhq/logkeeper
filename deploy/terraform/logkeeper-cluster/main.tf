@@ -74,11 +74,22 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   to_port           = 443
 }
 
-resource "aws_ssm_parameter" "image" {
-  for_each = local.slots
-  name     = "/logkeeper/${var.name}/keeper-${each.key}/image"
-  type     = "String"
-  value    = "${local.repository}@${var.image_digest}"
+locals {
+  keeper_deployment = {
+    for key, slot in local.slots : key => {
+      region     = local.region
+      host       = slot.host
+      zone       = data.aws_subnet.keeper[key].availability_zone
+      registry   = local.registry
+      image      = "${local.repository}@${var.image_digest}"
+      key_secret = aws_secretsmanager_secret.keeper[key].arn
+      pki        = local.keeper_pki
+      listen     = "0.0.0.0:${local.port}"
+      clients    = local.client_uris
+      writers    = local.writer_uris
+      limits     = var.limits
+    }
+  }
 }
 
 resource "aws_instance" "keeper" {
@@ -105,19 +116,7 @@ resource "aws_instance" "keeper" {
     packages = ["awscli2", "docker", "jq", "openssl", "xfsprogs"]
     write_files = [
       { path = "/etc/logkeeper/ca.pem", permissions = "0644", content = var.pki.ca_certificate },
-      { path = "/etc/logkeeper/deployment.json", permissions = "0600", content = jsonencode({
-        region          = local.region
-        host            = each.value.host
-        zone            = data.aws_subnet.keeper[each.key].availability_zone
-        registry        = local.registry
-        image_parameter = aws_ssm_parameter.image[each.key].name
-        key_secret      = aws_secretsmanager_secret.keeper[each.key].arn
-        pki             = local.keeper_pki
-        listen          = "0.0.0.0:${local.port}"
-        clients         = local.client_uris
-        writers         = local.writer_uris
-        limits          = var.limits
-      }) },
+      { path = "/etc/logkeeper/deployment.json", permissions = "0600", content = jsonencode(local.keeper_deployment[each.key]) },
       { path = "/usr/local/lib/logkeeper/pki.sh", permissions = "0644", content = file("${path.module}/pki.sh") },
       { path = "/usr/local/sbin/logkeeper-keeper", permissions = "0755", content = file("${path.module}/keeper.sh") },
       { path = "/etc/systemd/system/logkeeper.service", permissions = "0644", content = file("${path.module}/logkeeper.service") },

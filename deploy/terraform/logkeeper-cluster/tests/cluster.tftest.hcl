@@ -183,11 +183,18 @@ run "three_private_endpoints" {
 
   assert {
     condition = alltrue([
-      endswith(aws_ssm_parameter.image["1"].value, "@${var.image_digest}"),
-      endswith(aws_ssm_parameter.image["2"].value, "@${var.image_digest}"),
-      endswith(aws_ssm_parameter.image["3"].value, "@${var.image_digest}"),
+      for deployment in values(local.keeper_deployment) :
+      deployment.image == "123456789012.dkr.ecr.eu-north-1.amazonaws.com/logkeeper@${var.image_digest}"
     ])
-    error_message = "Every keeper must use the cluster image digest."
+    error_message = "Every keeper launch configuration must embed the cluster image reference."
+  }
+
+  assert {
+    condition = alltrue([
+      for keeper in aws_iam_role_policy.keeper :
+      !strcontains(keeper.policy, "ssm:GetParameter")
+    ])
+    error_message = "Keeper roles must launch without reading an image from Parameter Store."
   }
 
   assert {

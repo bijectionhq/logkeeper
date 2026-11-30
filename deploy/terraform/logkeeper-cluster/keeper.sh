@@ -137,7 +137,7 @@ prepare_clock() {
 
 start_keeper() {
     local store=/mnt/logkeeper runtime=/run/logkeeper deployment=/etc/logkeeper/deployment.json
-    local region registry parameter image auth
+    local region registry image auth
     local timed_profile=/etc/logkeeper/timed-original timed_clock=/run/logkeeper-timed-clock
     local -a timed_mounts=()
     # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
@@ -146,8 +146,7 @@ start_keeper() {
     region=$(jq -er '.region' "$deployment")
     export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
     registry=$(jq -er '.registry' "$deployment")
-    parameter=$(jq -er '.image_parameter' "$deployment")
-    image=$(aws ssm get-parameter --name "$parameter" --query Parameter.Value --output text)
+    image=$(jq -er '.image' "$deployment")
     [[ ${image%%/*} == "$registry" && $image =~ @sha256:[0-9a-f]{64}$ ]] ||
         fail "Expected a digest-pinned image from $registry"
 

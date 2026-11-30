@@ -53,11 +53,6 @@ resource "aws_iam_role_policy" "keeper" {
         Resource = aws_secretsmanager_secret.keeper[each.key].arn
       },
       {
-        Effect   = "Allow"
-        Action   = "ssm:GetParameter"
-        Resource = aws_ssm_parameter.image[each.key].arn
-      },
-      {
         Effect = "Allow"
         Action = [
           "ssm:UpdateInstanceInformation",
