@@ -238,6 +238,11 @@ WAL_CONTROLS = {
         "  | .torn :: _ => some ([], pending)",
         "torn_closed_segment_fails",
     ),
+    "damaged-frame-cut-like-a-torn-one": (
+        "  | .damaged :: _ => none",
+        "  | .damaged :: _ => if newest then some ([], pending) else none",
+        "damaged_frame_fails",
+    ),
     "partial-entry-prevents-reopening": (
         "      if pending stream then scan newest pending frames else none",
         "      if pending stream then none else scan newest pending frames",

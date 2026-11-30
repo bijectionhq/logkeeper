@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, IoSlice, Read, Write},
+    io::{self, BufReader, BufWriter, IoSlice, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -690,9 +690,29 @@ fn replay(
         if !tail {
             return Err(invalid("damaged frame before keeper WAL tail"));
         }
+        if !torn_final_frame(path, position, length)? {
+            return Err(invalid("damaged frame in keeper WAL tail"));
+        }
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(position)?;
         sync_file(&file)?;
     }
     Ok(position)
+}
+
+/// Whether the undecodable bytes at `position` are a final frame that runs past the end of the
+/// segment: a write that never completed, so never synced or acknowledged. A complete frame that
+/// fails its checksum may have been acknowledged before it was damaged, and cutting it could
+/// drop a committed record from this keeper's history.
+fn torn_final_frame(path: &Path, position: u64, length: u64) -> io::Result<bool> {
+    let remaining = length - position;
+    if remaining < FRAME_HEADER_BYTES as u64 {
+        return Ok(true);
+    }
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(position))?;
+    let mut declared = [0; 4];
+    file.read_exact(&mut declared)?;
+    let len = u64::from(u32::from_be_bytes(declared));
+    Ok(len <= (MAX_ENTRY_BYTES + FRAME_OVERHEAD) as u64 && FRAME_HEADER_BYTES as u64 + len > remaining)
 }

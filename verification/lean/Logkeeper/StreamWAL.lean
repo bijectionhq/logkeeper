@@ -167,6 +167,7 @@ inductive Frame (Stream Image : Type) where
   | finish (entry : Entry Stream Image)
   | whole (entry : Entry Stream Image)
   | torn
+  | damaged
 
 def update (f : Stream → Bool) (stream : Stream) (value : Bool) : Stream → Bool :=
   fun s => if s = stream then value else f s
@@ -174,11 +175,13 @@ def update (f : Stream → Bool) (stream : Stream) (value : Bool) : Stream → B
 abbrev Scan (Stream Image : Type) := List (Entry Stream Image) × (Stream → Bool)
 
 /-- Only the newest segment can have a torn final frame. Only completed
-    entries contribute an image. -/
+    entries contribute an image. A damaged frame may hold an acknowledged entry,
+    so it fails the scan in any segment. -/
 def scan (newest : Bool) (pending : Stream → Bool) :
     List (Frame Stream Image) → Option (Scan Stream Image)
   | [] => some ([], pending)
   | .torn :: _ => if newest then some ([], pending) else none
+  | .damaged :: _ => none
   | .start stream :: frames =>
       if pending stream then none else scan newest (update pending stream true) frames
   | .middle stream :: frames =>
@@ -209,6 +212,11 @@ theorem torn_closed_segment_fails (pending : Stream → Bool) :
     scan false pending ([.torn] : List (Frame Stream Image)) = none := by
   rfl
 
+theorem damaged_frame_fails (newest : Bool) (pending : Stream → Bool)
+    (frames : List (Frame Stream Image)) :
+    scan newest pending (.damaged :: frames) = none := by
+  rfl
+
 theorem incomplete_entry_is_discarded (stream : Stream) :
     (scan true (fun _ => false) ([.start stream, .middle stream, .torn] :
       List (Frame Stream Image))).map Prod.fst = some [] := by
@@ -229,11 +237,16 @@ theorem fresh_segment_discards_incomplete_entries (stream : Stream) (image : Ima
   rfl
 
 /-- Each input chunk is the physical range selected by the bounded frame reader.
-    The classifier represents reassembly and semantic validation of the exact body. -/
+    The classifier represents reassembly and semantic validation of the exact body.
+    An undecodable chunk is torn only when its declared body runs past the end of
+    the bytes: a write that never completed. -/
 def byteFrame (word : WordCodec) (crc : Bytes → Nat) (limit : Nat)
     (classify : Bytes → Frame Stream Image) (bytes : Bytes) : Frame Stream Image :=
   match decodeFrame word crc limit bytes with
-  | none => .torn
+  | none =>
+      if bytes.length < 8 ∨
+          (word.decode (bytes.take 4) ≤ limit ∧ bytes.length < 8 + word.decode (bytes.take 4))
+      then .torn else .damaged
   | some body => classify body
 
 theorem encoded_frame_replays (word : WordCodec) (crc : Bytes → Nat) (limit : Nat)
@@ -254,13 +267,29 @@ theorem encoded_frame_replays (word : WordCodec) (crc : Bytes → Nat) (limit : 
 
 theorem torn_encoded_frame_keeps_complete_entries (word : WordCodec) (crc : Bytes → Nat)
     (limit cut : Nat) (classify : Bytes → Frame Stream Image) (body : Bytes)
-    (bounded : body.length < 2 ^ 32) (truncated : cut < 8 + body.length)
+    (bounded : body.length < 2 ^ 32) (fits : body.length ≤ limit) (truncated : cut < 8 + body.length)
     (pending : Stream → Bool) (frames : List (Frame Stream Image)) :
     scan true pending
       (frames ++ [byteFrame word crc limit classify ((FrameWire word.encode crc body).take cut)]) =
     scan true pending frames := by
-  simpa [byteFrame, encoded_frame_truncation word crc body limit cut bounded truncated] using
-    torn_tail_keeps_complete_entries pending frames
+  have fields := encoded_frame_fields word body.length (crc body) body
+  have total : (FrameWire word.encode crc body).length = 8 + body.length := by
+    simpa [FrameWire, Nat.mod_eq_of_lt bounded, List.append_assoc] using fields.2.2.2
+  have size : ((FrameWire word.encode crc body).take cut).length = cut := by
+    rw [List.length_take, total]
+    omega
+  have torn : byteFrame word crc limit classify ((FrameWire word.encode crc body).take cut) =
+      .torn := by
+    simp only [byteFrame, encoded_frame_truncation word crc body limit cut bounded truncated, size]
+    by_cases short : cut < 8
+    · exact ite_eq_left (Or.inl short)
+    · have head : ((FrameWire word.encode crc body).take cut).take 4 = word.encode body.length := by
+        rw [List.take_take, Nat.min_eq_left (by omega : 4 ≤ cut)]
+        simpa [FrameWire, Nat.mod_eq_of_lt bounded, List.append_assoc] using fields.1
+      rw [head, word.roundTrip _ bounded]
+      exact ite_eq_left (Or.inr ⟨fits, truncated⟩)
+  rw [torn]
+  exact torn_tail_keeps_complete_entries pending frames
 
 def replay (stream : Stream) (before : Image) (entries : List (Entry Stream Image)) : Image :=
   entries.foldl (fun image entry => if entry.1 = stream then entry.2 else image) before
@@ -517,6 +546,7 @@ theorem rename_crash_witness :
 #print axioms torn_encoded_frame_keeps_complete_entries
 #print axioms torn_tail_keeps_complete_entries
 #print axioms torn_closed_segment_fails
+#print axioms damaged_frame_fails
 #print axioms incomplete_entry_is_discarded
 #print axioms fragments_are_demultiplexed
 #print axioms continued_fragments_finish_after_rollover

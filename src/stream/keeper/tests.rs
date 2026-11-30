@@ -1189,6 +1189,24 @@ fn round_cap_is_enforced_even_for_a_record_larger_than_the_cap() {
 }
 
 #[test]
+fn recovery_refuses_a_complete_tail_frame_that_fails_its_checksum() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.batch([append(*A, 1, 1, &[b"a1"], 1)]);
+    test.batch([append(*A, 1, 2, &[b"a2"], 2)]);
+    let segment = test.segment();
+    let mut bytes = fs::read(&segment).unwrap();
+    let at = bytes.windows(2).rposition(|window| window == b"a2").unwrap();
+    bytes[at] ^= 1;
+    fs::write(&segment, &bytes).unwrap();
+
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).err().unwrap();
+    assert!(error.to_string().contains("damaged frame in keeper WAL tail"), "{error}");
+}
+
+#[test]
 fn recovery_cuts_interleaved_torn_tail_and_keeps_the_other_stream() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
@@ -1200,10 +1218,9 @@ fn recovery_cuts_interleaved_torn_tail_and_keeps_the_other_stream() {
     let mut tail = Vec::new();
     wal::fragment(&mut tail, *A, true, false, &a[..30]);
     wal::fragment(&mut tail, *B, true, true, &b);
-    let last = tail.len();
     wal::fragment(&mut tail, *A, false, true, &a[30..]);
-    // Damage the checksum so this specifically exercises the CRC guard.
-    tail[last + 4] ^= 1;
+    // The write stopped partway through A's final fragment.
+    tail.truncate(tail.len() - 3);
     OpenOptions::new()
         .append(true)
         .open(&segment)

@@ -1516,7 +1516,11 @@ A round also uses at most `round_bytes_per_stream` WAL bytes per stream and fits
 Large entries can span rounds and segments.
 One write and sync cover a round's mutations, and the round's signature (section
 4.4) is computed after that sync and before the replies. Recovery cuts a torn final frame
-and discards incomplete entries. A continuation marker carries unfinished fragments across
+and discards incomplete entries. A torn frame is one that runs past the end of the last
+segment, a write that never completed and so was never acknowledged. Any other frame that
+fails to decode, including a complete frame that fails its checksum, may have been
+acknowledged before it was damaged, so the keeper refuses to open rather than cut it: dropping
+it could leave a seal majority without a committed record. A continuation marker carries unfinished fragments across
 a physical rollover. A fresh segment opened after recovery starts without those fragments.
 
 The WAL thread authorizes ordinary `Read` and `Recover` in that same decision order and captures the exact floor, served head, record locations and recovery links at the decision.
