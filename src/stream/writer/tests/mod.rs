@@ -1892,3 +1892,28 @@ async fn replay_bookmark_survives_takeover_without_advancing_the_floor() {
         })
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn releasing_a_finished_writer_drops_only_its_exact_local_epoch() {
+    let (network, original) = started().await;
+    assert_eq!(
+        original.append(*STREAM, E1, Lsn(1), vec![record("release")]).await,
+        Ok(Lsn(1))
+    );
+    let stream = original.stream(*STREAM).await.unwrap();
+    assert!(!original.release_finished_writer(*STREAM, E2, Lsn(1)).await);
+    assert!(!original.release_finished_writer(*STREAM, E1, Lsn(0)).await);
+    assert!(stream.active.lock().is_some());
+    assert!(original.release_finished_writer(*STREAM, E1, Lsn(1)).await);
+    assert!(stream.active.lock().is_none());
+    assert!(stream.mutation.lock().await.is_none());
+    assert!(!original.release_finished_writer(*STREAM, E1, Lsn(1)).await);
+
+    let successor = writer(&network, 2);
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(
+        successor.append(*STREAM, E2, Lsn(2), vec![record("successor")]).await,
+        Ok(Lsn(2))
+    );
+    assert_eq!(successor.head(*STREAM).await, Ok(Lsn(2)));
+}

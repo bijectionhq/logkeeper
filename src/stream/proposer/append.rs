@@ -237,6 +237,15 @@ impl State {
         self.pending.is_empty() && self.publishing.is_empty()
     }
 
+    pub(in crate::stream) fn finished_through(&self, through: Lsn) -> bool {
+        self.head == through
+            && self.idle()
+            && self.timed_reservation.is_none()
+            && self.uncertain_through <= through
+            && self.tip() == self.chain_head
+            && matches!(self.publication(through), Some(Ok(())))
+    }
+
     pub(in crate::stream) fn closed(&self) -> bool {
         self.closed.is_some()
     }

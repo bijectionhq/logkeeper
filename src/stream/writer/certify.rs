@@ -218,6 +218,10 @@ impl Certifying {
             .idle(keeper, self.interval, Instant::now())
     }
 
+    pub(super) fn final_certificate(&self, stream: StreamId, keeper: KeeperId) -> Option<Certified> {
+        self.streams.lock().get(&stream)?.attach(keeper, Duration::ZERO, Instant::now())
+    }
+
     /// A link this writer appends: replies' shares over its commit certify it.
     pub(super) fn propose(&self, stream: StreamId, link: Link) {
         let mut streams = self.streams.lock();

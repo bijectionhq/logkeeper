@@ -208,6 +208,18 @@ impl Active {
         self.wake();
     }
 
+    pub(super) fn finish(&self, through: Lsn) -> Option<LinkIndex> {
+        let mut state = self.state.lock();
+        if !state.proposer.finished_through(through) {
+            return None;
+        }
+        let chain = state.proposer.cut_link(through);
+        let completions = state.proposer.close(JournalError::Unavailable);
+        state.complete(completions);
+        self.wake();
+        Some(chain)
+    }
+
     /// Close after this writer sealed `current`. `selected` is the history that seal
     /// adopted and published through its tail.
     pub(super) fn close_resealed(&self, current: Epoch, selected: &Recovery) {

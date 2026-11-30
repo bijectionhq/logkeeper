@@ -205,6 +205,39 @@ impl Writer {
         head::writer(&self.io, &stream, &active).await
     }
 
+    /// Drop this client's completed proposer at the caller's known published
+    /// tail. This neither releases the keeper's promise nor starts a new epoch.
+    pub async fn release_finished_writer(&self, id: StreamId, epoch: Epoch, through: Lsn) -> bool {
+        let Some(stream) = self.streams.lock().get(&id).cloned() else {
+            return false;
+        };
+        let mut recovery = stream.mutation.lock().await;
+        let Ok(active) = self.active(&stream, epoch) else {
+            return false;
+        };
+        let _placement = active.reconfiguring.write().await;
+        let ensemble = stream.ensemble();
+        let chain = {
+            let streams = self.streams.lock();
+            if !streams.get(&id).is_some_and(|current| Arc::ptr_eq(current, &stream)) {
+                return false;
+            }
+            let mut current = stream.active.lock();
+            if !current.as_ref().is_some_and(|current| Arc::ptr_eq(current, &active)) {
+                return false;
+            }
+            let Some(chain) = active.finish(through) else {
+                return false;
+            };
+            current.take();
+            *recovery = None;
+            chain
+        };
+        let io = self.io.clone();
+        tokio::spawn(async move { io.send_final_certificate(id, epoch, through, chain, ensemble).await });
+        true
+    }
+
     /// The newest certified head of `stream` this writer assembled.
     #[cfg(test)]
     fn certified_head(&self, stream: StreamId) -> Option<journal_history::Certificate> {
@@ -825,6 +858,13 @@ impl Io {
         head: Lsn,
         chain_head: LinkIndex,
     ) -> Result<Lsn> {
+        self.publish_with_certificate(keeper, stream, epoch, head, chain_head, None).await
+    }
+
+    async fn publish_with_certificate(
+        &self, keeper: KeeperId, stream: StreamId, epoch: Epoch, head: Lsn,
+        chain_head: LinkIndex, certified: Option<crate::stream::wire::Certified>,
+    ) -> Result<Lsn> {
         match self
             .call(
                 keeper,
@@ -835,7 +875,7 @@ impl Io {
                     entries: Vec::new(),
                     head,
                     chain_head,
-                    certified: None,
+                    certified,
                 },
             )
             .await?
@@ -843,6 +883,21 @@ impl Io {
             Reply::Appended { tail, .. } if tail >= head => Ok(tail),
             _ => Err(JournalError::Unavailable),
         }
+    }
+
+    async fn send_final_certificate(
+        &self, stream: StreamId, epoch: Epoch, head: Lsn, chain: LinkIndex, ensemble: [KeeperId; 3],
+    ) {
+        if self.transport.head(stream).and_then(|certificate| certificate.statement.head().copied())
+            .is_none_or(|certified| certified.size < head.0)
+        {
+            let _ = futures::future::join_all(ensemble.map(|keeper| self.publish(keeper, stream, epoch, head, chain))).await;
+        }
+        futures::future::join_all(ensemble.map(|keeper| async move {
+            if let Some(certified) = self.transport.final_certificate(stream, keeper) {
+                let _ = self.publish_with_certificate(keeper, stream, epoch, head, chain, Some(certified)).await;
+            }
+        })).await;
     }
 }
 

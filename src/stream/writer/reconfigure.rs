@@ -582,6 +582,9 @@ async fn change(
     spare: KeeperId,
     planned: Option<&HealthyMove>,
 ) -> Result<bool> {
+    if active.closed() {
+        return Err(JournalError::Unavailable);
+    }
     let members = members(stream, active).ok_or(JournalError::Unavailable)?;
     let current = *members.get(slot).ok_or(JournalError::Unavailable)?;
     let roster = writer.roster();
