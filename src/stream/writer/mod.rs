@@ -16,7 +16,11 @@ pub use reconfigure::{Reconfiguration, Reconfigurations, WriterStats};
 
 pub use super::timed::TimedOriginal;
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -110,6 +114,7 @@ struct Stream {
     /// contiguously. A seal adopts them without asking a keeper again.
     links: Mutex<Vec<journal_history::Link>>,
     mutation: AsyncMutex<Option<Recovery>>,
+    opening: OnceLock<AsyncMutex<()>>,
     active: Mutex<Option<Arc<Active>>>,
     heads: Mutex<Heads>,
 }
@@ -592,6 +597,7 @@ impl Stream {
             chain_head: chain_head.0.into(),
             links: Mutex::default(),
             mutation: AsyncMutex::default(),
+            opening: OnceLock::new(),
             active: Mutex::default(),
             heads: Mutex::default(),
         }

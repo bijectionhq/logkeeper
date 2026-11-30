@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use journal_contract::{Epoch, Journal, JournalError, Lsn, Result, StreamId, StreamKey};
-use journal_history::{History, OpeningLookup, StreamGenesis, keyed_genesis};
+use journal_history::{History, OpeningLookup, OpeningRecord, StreamGenesis, keyed_genesis};
 
 use super::Writer;
 
@@ -25,22 +25,42 @@ impl Writer {
         if !StreamGenesis::is_namespace(&namespace.genesis) || namespace.deleted {
             return Err(JournalError::Corrupted);
         }
+        let record = self.commit_opening(key).await?;
+        let at = record.position();
+        let receipt = self.inclusion(key.namespace(), at, at).await?;
+        let genesis = keyed_genesis(self.anchor(), &record, &receipt).map_err(corrupted)?;
+        self.create(genesis).await
+    }
+
+    async fn commit_opening(&self, key: StreamKey) -> Result<OpeningRecord> {
+        let namespace = self.stream(key.namespace()).await?;
+        let _opening = namespace.opening.get_or_init(Default::default).lock().await;
         let mut placement: Option<journal_contract::Genesis> = None;
+        let mut rejected = None;
         for attempt in 0..ATTEMPTS {
             if attempt != 0 {
                 tokio::time::sleep(Duration::from_millis((attempt as u64) * 2)).await;
             }
             let head = self.head(key.namespace()).await?;
             let lookup = self.lookup_opening(key, head).await?;
-            let record = if let Some(record) = lookup.existing().map_err(corrupted)? {
-                record.clone()
+            if let Some(record) = lookup.existing().map_err(corrupted)? {
+                return Ok(record.clone());
+            }
+            let genesis = match &placement {
+                Some(genesis) => genesis.clone(),
+                None => placement.insert(self.genesis().await?).clone(),
+            };
+            let record = lookup.insert(genesis).map_err(corrupted)?;
+            let stream = self.stream(key.namespace()).await?;
+            let active = stream
+                .active
+                .lock()
+                .as_ref()
+                .filter(|active| !active.closed() && Some(active.epoch) != rejected)
+                .map(|active| active.epoch);
+            let epoch = if let Some(epoch) = active {
+                epoch
             } else {
-                let genesis = match &placement {
-                    Some(genesis) => genesis.clone(),
-                    None => placement.insert(self.genesis().await?).clone(),
-                };
-                let record = lookup.insert(genesis).map_err(corrupted)?;
-                let stream = self.stream(key.namespace()).await?;
                 let Epoch(current) = self.promised(&stream).await?;
                 let epoch = Epoch(current.checked_add(1).ok_or(JournalError::Unavailable)?);
                 match self.seal(key.namespace(), epoch).await {
@@ -50,29 +70,25 @@ impl Writer {
                     }
                     Err(error) => return Err(error),
                 }
-                match self
-                    .append(
-                        key.namespace(),
-                        epoch,
-                        record.position(),
-                        vec![record.bytes().into()],
-                    )
-                    .await
-                {
-                    Ok(committed) if committed == record.position() => record,
-                    Ok(_) => return Err(JournalError::Corrupted),
-                    Err(
-                        JournalError::Fenced { .. }
-                        | JournalError::Conflict { .. }
-                        | JournalError::Unavailable,
-                    ) => continue,
-                    Err(error) => return Err(error),
-                }
+                epoch
             };
-            let at = record.position();
-            let receipt = self.inclusion(key.namespace(), at, at).await?;
-            let genesis = keyed_genesis(self.anchor(), &record, &receipt).map_err(corrupted)?;
-            return self.create(genesis).await;
+            match self
+                .append(
+                    key.namespace(),
+                    epoch,
+                    record.position(),
+                    vec![record.bytes().into()],
+                )
+                .await
+            {
+                Ok(committed) if committed == record.position() => return Ok(record),
+                Ok(_) => return Err(JournalError::Corrupted),
+                Err(JournalError::Conflict { .. }) => (),
+                Err(JournalError::Fenced { .. } | JournalError::Unavailable) => {
+                    rejected = Some(epoch)
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(JournalError::Unavailable)
     }
@@ -104,6 +120,56 @@ fn corrupted(_: journal_history::ProofError) -> JournalError {
 mod tests {
     use super::*;
     use crate::stream::testing::{Cluster, Options};
+
+    #[tokio::test]
+    async fn keyed_opener_reuses_its_seal_until_another_writer_takes_over() {
+        const FIRST: &str = "urn:logkeeper:client:first";
+        const SECOND: &str = "urn:logkeeper:client:second";
+        let cluster = Cluster::in_memory(Options::new([FIRST, SECOND]))
+            .await
+            .unwrap();
+        let first = cluster.journal(FIRST).unwrap();
+        let second = cluster.journal(SECOND).unwrap();
+        let namespace = first
+            .create(first.namespace_genesis().await.unwrap())
+            .await
+            .unwrap();
+        let key = |number: u8| {
+            StreamKey::new(first.anchor().journal().0, namespace, [number; 32]).unwrap()
+        };
+        let seals = |authority: &journal_history::Authority| {
+            authority
+                .links
+                .iter()
+                .filter(|link| matches!(link.link.kind, journal_history::LinkKind::Seal { .. }))
+                .count()
+        };
+
+        for number in 1..=3 {
+            let key = key(number);
+            assert_eq!(first.open_keyed(key).await.unwrap(), key.stream_id());
+        }
+        assert_eq!(first.head(namespace).await.unwrap(), Lsn(3));
+        assert_eq!(
+            seals(&first.verified_authority(namespace).await.unwrap().0),
+            1
+        );
+
+        second.open_keyed(key(4)).await.unwrap();
+        first.open_keyed(key(5)).await.unwrap();
+        assert_eq!(first.head(namespace).await.unwrap(), Lsn(5));
+        assert_eq!(
+            seals(&first.verified_authority(namespace).await.unwrap().0),
+            3
+        );
+        for number in 1..=5 {
+            assert_eq!(
+                second.open_keyed(key(number)).await.unwrap(),
+                key(number).stream_id()
+            );
+        }
+        assert_eq!(second.head(namespace).await.unwrap(), Lsn(5));
+    }
 
     #[tokio::test]
     async fn keyed_open_preserves_one_history_across_openers_and_owner_moves() {

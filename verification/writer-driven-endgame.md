@@ -268,6 +268,7 @@ A commissioned opening namespace uses a tagged stream whose records form an immu
 Keepers validate the new key and its changed index path when accepting a claim or copying the namespace to an incoming member.
 A namespace retains its claim records for the lifetime of the journal.
 `Writer::open_keyed` looks up or conditionally records the first placement in that namespace, then creates the directly addressed stream with the signed receipt.
+Each writer serializes its local opening decisions and reuses an active namespace seal until it is fenced or needs recovery.
 The keyed genesis binds the selected placement in its chain digest and carries the opening proof as separate evidence.
 Reconfiguration transfers the namespace's exact retained prefix and preserves the stable addresses and signed history of all its streams.
 
