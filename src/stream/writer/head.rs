@@ -52,7 +52,7 @@ pub(super) async fn check(io: &Io, stream: &Stream, active: Option<Arc<Active>>)
     }
 }
 
-async fn writer(io: &Io, stream: &Stream, active: &Active) -> Result<Lsn> {
+pub(super) async fn writer(io: &Io, stream: &Stream, active: &Active) -> Result<Lsn> {
     let opened = active.open_round();
     // Give append lanes an opportunity to issue a request after the round opens.
     tokio::task::yield_now().await;

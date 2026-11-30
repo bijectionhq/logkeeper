@@ -693,6 +693,63 @@ async fn observer_head_requires_quorum_commit_coverage() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn writer_head_confirms_the_sealed_proposer_even_when_the_head_stays_the_same() {
+    let (network, prior) = started().await;
+    assert_eq!(
+        prior
+            .append(*STREAM, E1, Lsn(1), vec![record("kept")])
+            .await,
+        Ok(Lsn(1))
+    );
+    assert_eq!(prior.confirm_writer_head(*STREAM, E1).await, Ok(Lsn(1)));
+
+    for keeper in &KEEPERS[1..3] {
+        network.down(*keeper, true);
+    }
+    assert_eq!(
+        prior.confirm_writer_head(*STREAM, E1).await,
+        Err(JournalError::Unavailable)
+    );
+    for keeper in &KEEPERS[1..3] {
+        network.down(*keeper, false);
+    }
+
+    let successor = writer(&network, 2);
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(prior.head(*STREAM).await, Ok(Lsn(1)));
+    assert_eq!(
+        prior.confirm_writer_head(*STREAM, E1).await,
+        Err(JournalError::Fenced { current: E2 })
+    );
+    assert_eq!(successor.confirm_writer_head(*STREAM, E2).await, Ok(Lsn(1)));
+
+    let reopened = writer(&network, 2);
+    assert_eq!(
+        reopened.confirm_writer_head(*STREAM, E2).await,
+        Err(JournalError::Fenced { current: E2 })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_head_refuses_while_the_ensemble_changes() {
+    let (network, writer) = started().await;
+    let learner = KEEPERS[3];
+    let gate = Gate::new();
+    network.fault(learner, Kind::Join, Fault::HoldRequest(gate.clone()));
+    let change = writer.reconfigure(*STREAM, 2, learner);
+    tokio::pin!(change);
+    assert!(poll!(&mut change).is_pending());
+    gate.reached().await;
+    assert_eq!(
+        writer.confirm_writer_head(*STREAM, E1).await,
+        Err(JournalError::Unavailable)
+    );
+    gate.release();
+    assert_eq!(change.await, Ok(()));
+    assert_eq!(writer.confirm_writer_head(*STREAM, E1).await, Ok(Lsn(0)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn read_long_poll_wakes_when_the_keeper_publishes_head() {
     let (network, writer) = started().await;
     let reader = self::writer(&network, 9);

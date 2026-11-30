@@ -166,6 +166,26 @@ impl Writer {
         self
     }
 
+    /// Confirm the published head with a fresh quorum for this writer's sealed
+    /// epoch. A successor at the same record position still fences this call.
+    pub async fn confirm_writer_head(&self, stream: StreamId, epoch: Epoch) -> Result<Lsn> {
+        let stream = self.stream(stream).await?;
+        let active = match self.active(&stream, epoch) {
+            Ok(active) => active,
+            Err(error) => return Err(self.authority(&stream, epoch, error).await),
+        };
+        let _placement = active
+            .reconfiguring
+            .try_read()
+            .map_err(|_| JournalError::Unavailable)?;
+        // A failed reconfiguration may have sent its link without settling it.
+        // Until that link resolves, the previous ensemble cannot prove authority.
+        if active.state.lock().proposer.governing() != stream.ensemble() {
+            return Err(JournalError::Unavailable);
+        }
+        head::writer(&self.io, &stream, &active).await
+    }
+
     /// The newest certified head of `stream` this writer assembled.
     #[cfg(test)]
     fn certified_head(&self, stream: StreamId) -> Option<journal_history::Certificate> {
@@ -383,9 +403,11 @@ impl Writer {
         while let Some(reply) = calls.next().await {
             match reply {
                 Ok(Reply::Checked(view)) => {
-                    if let Some((current, identity, _)) = view.promised {
+                    if let Some((current, identity, proposal)) = view.promised {
                         if current > epoch
-                            || (current == epoch && &identity != self.io.transport.identity())
+                            || (current == epoch
+                                && (&identity != self.io.transport.identity()
+                                    || proposal != self.io.proposal))
                         {
                             errors.push(JournalError::Fenced { current });
                         }

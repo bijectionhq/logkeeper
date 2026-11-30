@@ -1196,6 +1196,7 @@ Writer::new(transport: Arc<dyn Transport>, keepers: impl IntoIterator<Item = Kee
 impl Journal for Writer; impl History for Writer;
 async fn Writer::genesis(&self) -> Result<Genesis>        // refreshes the verified journal chain; fresh nonce, placement from its roster
 Writer::with_seal_policy(policy) -> Writer
+Writer::confirm_writer_head(&self, stream: StreamId, epoch: Epoch) -> Result<Lsn>
 Writer::with_timed_original(max_payload_bytes: usize) -> Writer
 Writer::append_timed_original(&self, original: TimedOriginal, payload: Bytes) -> Result<Inclusion>
 Writer::prove_timed_original(&self, original: TimedOriginal) -> Result<Inclusion>
@@ -1212,6 +1213,12 @@ Writer::stats(&self) -> WriterStats
 journal chain. `enroll` and `retire` append `Enroll` and `Retire` links to the journal
 stream, sealing it at `promised + 1` when the writer holds no epoch on it, so the
 operator needs no epoch.
+
+`confirm_writer_head` samples a fresh quorum for the calling writer's exact proposal
+and sealed epoch on a stable ensemble. A successful result covers both the published
+head and the writer's authority during the call. A higher seal fences the prior writer
+even if the head stays at the same position. Ordinary `head` can still observe the head
+after that fence.
 
 ---
 

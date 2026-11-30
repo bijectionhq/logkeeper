@@ -42,8 +42,8 @@ pub(super) struct Active {
     pub(super) recovery: Recovery,
     pub(super) state: Mutex<DriverState>,
     change: watch::Sender<()>,
-    /// One ensemble change at a time.
-    pub(super) reconfiguring: tokio::sync::Mutex<()>,
+    /// Ensemble changes are exclusive. Writer-bound checks observe a stable placement.
+    pub(super) reconfiguring: tokio::sync::RwLock<()>,
 }
 
 pub(super) struct DriverState {
@@ -92,7 +92,7 @@ impl Active {
             }),
             recovery,
             change: watch::channel(()).0,
-            reconfiguring: tokio::sync::Mutex::new(()),
+            reconfiguring: tokio::sync::RwLock::new(()),
         });
         for keeper in keepers {
             active.spawn_lane(keeper);

@@ -279,7 +279,7 @@ impl Writer {
             }
         };
         let epoch = active.epoch;
-        let _one = active.reconfiguring.lock().await;
+        let _one = active.reconfiguring.write().await;
         let tip = active
             .chain()
             .last()
@@ -456,7 +456,7 @@ async fn reconfigure(
     spare: KeeperId,
 ) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
-    let _one = active.reconfiguring.lock().await;
+    let _one = active.reconfiguring.write().await;
     writer.stats.in_progress.fetch_add(1, Relaxed);
     let result = change(writer, stream, active, slot, spare).await;
     writer.stats.in_progress.fetch_sub(1, Relaxed);
