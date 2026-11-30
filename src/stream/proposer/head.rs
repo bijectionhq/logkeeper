@@ -74,6 +74,7 @@ pub(in crate::stream) struct Observed {
     pub index: Lsn,
     pub through: Lsn,
     pub retained: Retained,
+    pub retained_bytes: Option<u64>,
 }
 
 pub(in crate::stream) struct Observer {
@@ -231,9 +232,16 @@ fn observed_head(
             return None;
         }
         let view = confirmed().max_by_key(|view| (view.floor, view.head))?;
+        let charges = || confirmed()
+            .filter(|other| other.floor == view.floor && other.head == view.head)
+            .filter_map(|other| other.retained_bytes);
+        let retained_bytes = charges().next();
         if require_retention {
             if confirmed().any(|other| other.floor == view.floor && other.bookmark != view.bookmark)
             {
+                return Some(Err(JournalError::Corrupted));
+            }
+            if charges().any(|bytes| Some(bytes) != retained_bytes) {
                 return Some(Err(JournalError::Corrupted));
             }
             if view.bookmark.is_some_and(|at| at > view.head) {
@@ -243,6 +251,7 @@ fn observed_head(
         Some(Ok(Observed {
             index,
             through: view.head,
+            retained_bytes,
             retained: view.retained().with_replay(
                 confirmed()
                     .filter_map(|other| other.replay)

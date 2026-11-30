@@ -558,6 +558,7 @@ pub(super) fn decide(
     Ok(match (decision, state) {
         (Decision::Reply(Reply::Checked(mut checked)), Some(state)) => {
             checked.idle_ms = state.idle_ms();
+            checked.retained_bytes = (checked.head == state.view.tail).then_some(state.bytes);
             Decision::Reply(Reply::Checked(checked))
         }
         (Decision::Reply(Reply::Sealed { mut view, shares }), Some(state)) => {
@@ -727,6 +728,7 @@ impl Default for Stream {
                 floor: Lsn(1),
                 bookmark: None,
                 replay: None,
+                retained_bytes: None,
                 chain_tail: LinkIndex(0),
                 chain_head: LinkIndex(0),
                 certified: None,

@@ -834,6 +834,7 @@ mod tests {
             floor: Lsn(1),
             bookmark: None,
             replay: None,
+            retained_bytes: None,
             chain_tail: LinkIndex(chain_tail),
             chain_head: LinkIndex(1),
             certified: None,

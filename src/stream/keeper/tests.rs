@@ -291,6 +291,7 @@ fn bare(reply: Reply) -> Reply {
         }
         Reply::Checked(mut view) => {
             view.idle_ms = 0;
+            view.retained_bytes = None;
             Reply::Checked(view)
         }
         Reply::Synced { tail, .. } => synced(tail),

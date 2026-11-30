@@ -802,6 +802,7 @@ async fn observed_bookmark_is_tied_to_the_retained_floor() {
             first_retained: Lsn(2),
             bookmark: Some(Lsn(3)),
             replay: None,
+            retained_bytes: Some(11),
         })
     );
     assert_eq!(network.view(third, *STREAM).unwrap().bookmark, Some(Lsn(3)));
@@ -1863,7 +1864,8 @@ async fn replay_bookmark_survives_takeover_without_advancing_the_floor() {
             through: Lsn(4),
             first_retained: Lsn(1),
             bookmark: None,
-            replay: Some(mark)
+            replay: Some(mark),
+            retained_bytes: Some(26)
         })
     );
     assert_eq!(
@@ -1885,7 +1887,8 @@ async fn replay_bookmark_survives_takeover_without_advancing_the_floor() {
             through: Lsn(4),
             first_retained: Lsn(4),
             bookmark: Some(Lsn(4)),
-            replay: None
+            replay: None,
+            retained_bytes: Some(6)
         })
     );
 }

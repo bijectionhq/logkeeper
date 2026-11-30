@@ -121,6 +121,7 @@ pub(super) async fn observed_head(io: &Io, stream: &Stream) -> Result<ObservedHe
         first_retained: head.retained.floor,
         bookmark: head.retained.bookmark,
         replay: head.retained.replay,
+        retained_bytes: head.retained_bytes,
     })
 }
 

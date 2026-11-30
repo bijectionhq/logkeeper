@@ -589,6 +589,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
                 floor: Lsn(1),
                 bookmark: None,
                 replay: None,
+                retained_bytes: None,
                 chain_tail: LinkIndex(0),
                 chain_head: LinkIndex(0),
                 certified: None,

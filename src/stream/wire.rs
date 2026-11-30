@@ -231,6 +231,8 @@ pub struct StreamView {
     pub bookmark: Option<Lsn>,
     /// Newest indexed replay checkpoint that still covers a retained suffix.
     pub replay: Option<ReplayBookmark>,
+    /// Charge of the published retained records when there is no accepted tail beyond the head.
+    pub retained_bytes: Option<u64>,
     pub chain_tail: LinkIndex,
     pub chain_head: LinkIndex,
     /// The newest certified head a writer piggybacked.

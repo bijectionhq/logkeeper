@@ -262,6 +262,7 @@ fn encode_view(view: &StreamView) -> View {
         floor: view.floor.0,
         bookmark: view.bookmark.map(|lsn| lsn.0),
         replay: view.replay.map(ReplayFrame::from),
+        retained_bytes: view.retained_bytes,
         chain_tail: view.chain_tail.0,
         chain_head: view.chain_head.0,
         certified: view.certified.as_ref().map(encode_certificate),
@@ -290,6 +291,7 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         floor: Lsn(view.floor),
         bookmark: view.bookmark.map(Lsn),
         replay: view.replay.map(ReplayBookmark::from),
+        retained_bytes: view.retained_bytes,
         chain_tail: LinkIndex(view.chain_tail),
         chain_head: LinkIndex(view.chain_head),
         certified: view.certified.map(decode_certificate).transpose()?,
@@ -573,6 +575,8 @@ struct View {
     bookmark: Option<u64>,
     #[prost(message, optional, tag = "15")]
     replay: Option<ReplayFrame>,
+    #[prost(fixed64, optional, tag = "16")]
+    retained_bytes: Option<u64>,
 }
 
 #[derive(Clone, Message)]
@@ -1729,6 +1733,7 @@ mod tests {
                 through: Lsn(0),
                 at: Lsn(1),
             }),
+            retained_bytes: Some(51),
             head: Lsn(1),
             chain_tail: LinkIndex(3),
             chain_head: LinkIndex(2),

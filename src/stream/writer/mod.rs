@@ -52,6 +52,7 @@ pub struct ObservedHead {
     pub first_retained: Lsn,
     pub bookmark: Option<Lsn>,
     pub replay: Option<ReplayBookmark>,
+    pub retained_bytes: Option<u64>,
 }
 
 /// Optional admission policy for seal. By default any authenticated identity can seal.
