@@ -681,6 +681,9 @@ fn trace_row(
         | Request::Enrollment => {
             unreachable!("the trace schema covers ordinary operations")
         }
+        Request::MarkReplay {
+            epoch, through, at, ..
+        } => ("mark_replay", format!("{} {} {}", epoch.0, through.0, at.0)),
         Request::Envelope(_) => unreachable!("the simulator delivers single requests"),
     };
     let mut row = format!(

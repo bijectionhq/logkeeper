@@ -188,6 +188,7 @@ fn kind(request: &Request) -> &'static str {
         Request::Sync { .. } => "sync",
         Request::Append { .. } => "append",
         Request::Trim { .. } => "trim",
+        Request::MarkReplay { .. } => "mark_replay",
         Request::Check { .. } => "check",
         Request::HeadShare { .. } => "head_share",
         Request::Recover { .. } => "recover",

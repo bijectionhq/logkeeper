@@ -41,7 +41,7 @@ use super::{
         refusal,
     },
     timed::Entry,
-    wire::{KeeperId, LinkIndex, Reply, Request, Transport},
+    wire::{KeeperId, LinkIndex, ReplayBookmark, Reply, Request, Transport},
 };
 
 /// A single retained-floor decision and the published prefix that covers it.
@@ -50,6 +50,7 @@ pub struct ObservedHead {
     pub through: Lsn,
     pub first_retained: Lsn,
     pub bookmark: Option<Lsn>,
+    pub replay: Option<ReplayBookmark>,
 }
 
 /// Optional admission policy for seal. By default any authenticated identity can seal.
@@ -318,6 +319,26 @@ impl Writer {
             .await
     }
 
+    /// Index a committed checkpoint without moving the retained floor.
+    pub async fn mark_replay(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        through: Lsn,
+        at: Lsn,
+    ) -> Result<()> {
+        let stream = self.stream(stream).await?;
+        self.update_retention(
+            &stream,
+            epoch,
+            Kind::MarkReplay {
+                epoch,
+                mark: ReplayBookmark { through, at },
+            },
+        )
+        .await
+    }
+
     async fn trim_stream(
         &self,
         stream: &Arc<Stream>,
@@ -325,6 +346,19 @@ impl Writer {
         through: Lsn,
         bookmark: Option<Lsn>,
     ) -> Result<()> {
+        self.update_retention(
+            stream,
+            epoch,
+            Kind::Trim {
+                epoch,
+                through,
+                bookmark,
+            },
+        )
+        .await
+    }
+
+    async fn update_retention(&self, stream: &Arc<Stream>, epoch: Epoch, kind: Kind) -> Result<()> {
         let _mutation = stream.mutation.lock().await;
         let active = match self.active(stream, epoch) {
             Ok(active) => active,
@@ -339,28 +373,26 @@ impl Writer {
         }
         let ensemble = stream.ensemble();
         let head = active.head();
-        let required = through.max(bookmark.unwrap_or(through));
-        if through <= head && required <= head {
+        let required = match &kind {
+            Kind::Trim {
+                through, bookmark, ..
+            } => (*through).max(bookmark.unwrap_or(*through)),
+            Kind::MarkReplay { mark, .. } => mark.at,
+            Kind::Create { .. } => unreachable!("creation establishes the stream"),
+        };
+        if required <= head {
             active.published(required).await?;
         }
         // Trim replies establish the current fence and cover the requested
         // head even if the local snapshot is behind.
         let floor = driver::run(
             &*self.io.transport,
-            Mutation::new(
-                Kind::Trim {
-                    epoch,
-                    through,
-                    bookmark,
-                },
-                stream.id,
-                ensemble,
-            ),
+            Mutation::new(kind, stream.id, ensemble),
             Some(driver::RPC_TIMEOUT),
         )
         .await
         .map_err(|error| match error {
-            JournalError::Conflict { .. } if through > head => JournalError::Conflict { head },
+            JournalError::Conflict { .. } if required > head => JournalError::Conflict { head },
             error => error,
         })?;
         active.trim(floor);

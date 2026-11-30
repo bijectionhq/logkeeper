@@ -115,6 +115,7 @@ pub enum Request {
         epoch: Epoch,
         floor: Lsn,
         bookmark: Option<Lsn>,
+        replay: Option<ReplayBookmark>,
         from: Lsn,
         entries: Vec<Entry>,
         leaves: Vec<Leaf>,
@@ -137,6 +138,13 @@ pub enum Request {
         epoch: Epoch,
         through: Lsn,
         bookmark: Option<Lsn>,
+    },
+    /// Index an already published record independently of retention.
+    MarkReplay {
+        stream: StreamId,
+        epoch: Epoch,
+        through: Lsn,
+        at: Lsn,
     },
     Check {
         stream: StreamId,
@@ -221,6 +229,8 @@ pub struct StreamView {
     pub floor: Lsn,
     /// Retained record named by the trim that established this floor.
     pub bookmark: Option<Lsn>,
+    /// Newest indexed replay checkpoint that still covers a retained suffix.
+    pub replay: Option<ReplayBookmark>,
     pub chain_tail: LinkIndex,
     pub chain_head: LinkIndex,
     /// The newest certified head a writer piggybacked.
@@ -231,10 +241,23 @@ pub struct StreamView {
     pub idle_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReplayBookmark {
+    pub through: Lsn,
+    pub at: Lsn,
+}
+
+impl ReplayBookmark {
+    pub(super) fn covers(self, floor: Lsn, head: Lsn) -> bool {
+        floor.0 != 0 && self.through.0 >= floor.0 - 1 && self.through < self.at && self.at <= head
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Retained {
     pub floor: Lsn,
     pub bookmark: Option<Lsn>,
+    pub replay: Option<ReplayBookmark>,
 }
 
 impl Retained {
@@ -242,7 +265,18 @@ impl Retained {
         Self {
             floor,
             bookmark: None,
+            replay: None,
         }
+    }
+
+    pub fn with_replay(mut self, replay: Option<ReplayBookmark>, head: Lsn) -> Self {
+        self.replay = self
+            .replay
+            .into_iter()
+            .chain(replay)
+            .filter(|mark| mark.covers(self.floor, head))
+            .max();
+        self
     }
 
     pub fn is_valid(self) -> bool {
@@ -258,6 +292,7 @@ impl StreamView {
         Retained {
             floor: self.floor,
             bookmark: self.bookmark,
+            replay: self.replay,
         }
     }
 }

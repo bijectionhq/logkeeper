@@ -243,7 +243,13 @@ fn observed_head(
         Some(Ok(Observed {
             index,
             through: view.head,
-            retained: view.retained(),
+            retained: view.retained().with_replay(
+                confirmed()
+                    .filter_map(|other| other.replay)
+                    .filter(|mark| mark.covers(view.floor, view.head))
+                    .max(),
+                view.head,
+            ),
         }))
     })
 }

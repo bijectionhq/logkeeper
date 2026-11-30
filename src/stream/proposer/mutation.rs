@@ -1,17 +1,21 @@
-//! Quorum completion for Create and Trim.
+//! Quorum completion for stream creation and retained metadata.
 
 use std::time::Duration;
 
 use journal_contract::{Epoch, Genesis, JournalError, Lsn, Result, StreamId};
 
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
-use crate::stream::wire::{CertifiedLink, KeeperId, Reply, Request, Retained};
+use crate::stream::wire::{CertifiedLink, KeeperId, ReplayBookmark, Reply, Request, Retained};
 
 #[derive(Clone)]
 pub(in crate::stream) enum Kind {
     Create {
         genesis: Genesis,
         roster: Vec<CertifiedLink>,
+    },
+    MarkReplay {
+        epoch: Epoch,
+        mark: ReplayBookmark,
     },
     Trim {
         epoch: Epoch,
@@ -47,6 +51,12 @@ impl Mutation {
                 genesis: genesis.clone(),
                 roster: roster.clone(),
             },
+            &Kind::MarkReplay { epoch, mark } => Request::MarkReplay {
+                stream,
+                epoch,
+                through: mark.through,
+                at: mark.at,
+            },
             &Kind::Trim {
                 epoch,
                 through,
@@ -64,6 +74,13 @@ impl Mutation {
     fn receive(&mut self, response: Response) -> Effects<Result<Retained>> {
         let reply = journal_reply(response).and_then(|reply| match (&self.kind, reply) {
             (Kind::Create { .. }, Reply::Created) => Ok(Retained::unmarked(Lsn(0))),
+            (Kind::MarkReplay { mark, .. }, Reply::Checked(view))
+                if view.replay.is_some_and(|current| {
+                    current >= *mark && current.covers(view.floor, view.head)
+                }) =>
+            {
+                Ok(view.retained())
+            }
             (
                 Kind::Trim {
                     through,
@@ -72,7 +89,11 @@ impl Mutation {
                 },
                 Reply::Trimmed { floor, bookmark },
             ) if floor > *through && (floor.0 - 1 != through.0 || bookmark == *requested) => {
-                let retained = Retained { floor, bookmark };
+                let retained = Retained {
+                    floor,
+                    bookmark,
+                    replay: None,
+                };
                 if !retained.is_valid() {
                     return Err(JournalError::Corrupted);
                 }
@@ -83,14 +104,17 @@ impl Mutation {
         match reply {
             Ok(retained) => {
                 if let Some(first) = self.first {
-                    if first.floor == retained.floor && first != retained {
+                    if first.floor == retained.floor && first.bookmark != retained.bookmark {
                         return Effects::Complete(Err(JournalError::Corrupted));
                     }
-                    return Effects::Complete(Ok(if first.floor > retained.floor {
+                    let newest = if first.floor > retained.floor {
                         first
                     } else {
                         retained
-                    }));
+                    };
+                    return Effects::Complete(Ok(
+                        newest.with_replay(first.replay.max(retained.replay), Lsn(u64::MAX))
+                    ));
                 }
                 self.first = Some(retained);
             }

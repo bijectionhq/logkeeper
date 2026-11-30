@@ -176,6 +176,7 @@ fn sync(
         epoch: Epoch(epoch),
         floor: Lsn(1),
         bookmark: None,
+        replay: None,
         from: Lsn(from),
         entries,
         head: Lsn(head),
@@ -461,6 +462,15 @@ fn retained_bookmark_survives_wal_replay_and_keeper_checkpoint() {
         }
     );
 
+    let replay = crate::stream::wire::ReplayBookmark {
+        through: Lsn(2),
+        at: Lsn(3),
+    };
+    assert!(matches!(
+        test.send(Request::MarkReplay { stream: *A, epoch: Epoch(1), through: replay.through, at: replay.at }),
+        Reply::Checked(view) if view.replay == Some(replay)
+    ));
+
     let Harness { engine, dir } = test;
     drop(engine);
     let engine =
@@ -468,7 +478,7 @@ fn retained_bookmark_survives_wal_replay_and_keeper_checkpoint() {
     let mut test = Harness { engine, dir };
     assert!(matches!(
         test.send(check(*A)),
-        Reply::Checked(view) if (view.floor, view.head, view.bookmark) == (Lsn(2), Lsn(3), Some(Lsn(3)))
+        Reply::Checked(view) if (view.floor, view.head, view.bookmark, view.replay) == (Lsn(2), Lsn(3), Some(Lsn(3)), Some(replay))
     ));
     test.engine.wal.rotate(&test.engine.streams).unwrap();
     test.engine.drain_checkpoints().unwrap();
@@ -480,7 +490,7 @@ fn retained_bookmark_survives_wal_replay_and_keeper_checkpoint() {
     let mut test = Harness { engine, dir };
     assert!(matches!(
         test.send(check(*A)),
-        Reply::Checked(view) if (view.floor, view.head, view.bookmark) == (Lsn(2), Lsn(3), Some(Lsn(3)))
+        Reply::Checked(view) if (view.floor, view.head, view.bookmark, view.replay) == (Lsn(2), Lsn(3), Some(Lsn(3)), Some(replay))
     ));
     assert_eq!(test.send(read(*A, 3)), page(2, 3, &[(3, b"bookmark")]));
 }
@@ -725,6 +735,7 @@ fn staged_floor_skips_the_retained_history_on_completion() {
         epoch: Epoch(2),
         floor: Lsn(5),
         bookmark: Some(Lsn(5)),
+        replay: None,
         from: Lsn(from),
         entries,
         head: Lsn(4),
@@ -796,6 +807,7 @@ fn complete_sync_can_skip_past_an_empty_keeper() {
         epoch: Epoch(1),
         floor: Lsn(2),
         bookmark: None,
+        replay: None,
         from: Lsn(2),
         entries: records_entries(vec![]),
         head: Lsn(1),
@@ -906,6 +918,7 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
         epoch: Epoch(epoch),
         floor: Lsn(2),
         bookmark: None,
+        replay: None,
         from: Lsn(2),
         entries: records_entries(vec![]),
         head: Lsn(1),

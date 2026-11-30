@@ -242,9 +242,12 @@ impl State {
     }
 
     pub(in crate::stream) fn trim(&mut self, retained: Retained) {
-        if retained.floor > self.retained.floor {
-            self.retained = retained;
-        }
+        let current = if retained.floor > self.retained.floor {
+            retained
+        } else {
+            self.retained
+        };
+        self.retained = current.with_replay(self.retained.replay.max(retained.replay), self.head);
         self.revision += 1;
     }
 

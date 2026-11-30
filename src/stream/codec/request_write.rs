@@ -158,6 +158,7 @@ async fn write_request(
             chain_head,
             certified,
             bookmark,
+            replay,
         })) => {
             encoding::bytes::encode(1, &frame.stream, control);
             encode_delimited_header(4, request.record_body_len, control);
@@ -179,6 +180,9 @@ async fn write_request(
             }
             if let Some(bookmark) = bookmark {
                 encoding::fixed64::encode(11, bookmark, control);
+            }
+            if let Some(replay) = replay {
+                encoding::message::encode(12, replay, control);
             }
         }
         _ => frame.encode(control).map_err(io::Error::other)?,

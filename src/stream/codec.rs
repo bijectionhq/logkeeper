@@ -45,6 +45,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Sync { stream, .. }
         | Request::Append { stream, .. }
         | Request::Trim { stream, .. }
+        | Request::MarkReplay { stream, .. }
         | Request::Check { stream, .. }
         | Request::HeadShare { stream }
         | Request::Recover { stream, .. }
@@ -260,6 +261,7 @@ fn encode_view(view: &StreamView) -> View {
         head: view.head.0,
         floor: view.floor.0,
         bookmark: view.bookmark.map(|lsn| lsn.0),
+        replay: view.replay.map(ReplayFrame::from),
         chain_tail: view.chain_tail.0,
         chain_head: view.chain_head.0,
         certified: view.certified.as_ref().map(encode_certificate),
@@ -287,6 +289,7 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         head: Lsn(view.head),
         floor: Lsn(view.floor),
         bookmark: view.bookmark.map(Lsn),
+        replay: view.replay.map(ReplayBookmark::from),
         chain_tail: LinkIndex(view.chain_tail),
         chain_head: LinkIndex(view.chain_head),
         certified: view.certified.map(decode_certificate).transpose()?,
@@ -568,6 +571,34 @@ struct View {
     idle_ms: u64,
     #[prost(fixed64, optional, tag = "14")]
     bookmark: Option<u64>,
+    #[prost(message, optional, tag = "15")]
+    replay: Option<ReplayFrame>,
+}
+
+#[derive(Clone, Message)]
+struct ReplayFrame {
+    #[prost(fixed64, tag = "1")]
+    through: u64,
+    #[prost(fixed64, tag = "2")]
+    at: u64,
+}
+
+impl From<ReplayBookmark> for ReplayFrame {
+    fn from(mark: ReplayBookmark) -> Self {
+        Self {
+            through: mark.through.0,
+            at: mark.at.0,
+        }
+    }
+}
+
+impl From<ReplayFrame> for ReplayBookmark {
+    fn from(mark: ReplayFrame) -> Self {
+        Self {
+            through: Lsn(mark.through),
+            at: Lsn(mark.at),
+        }
+    }
 }
 
 #[derive(Clone, Message)]
@@ -679,7 +710,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -810,6 +841,12 @@ macro_rules! request_field {
     (encode optional_position, $value:expr) => {
         $value.map(|lsn| lsn.0)
     };
+    (encode replay, $value:expr) => {
+        $value.map(ReplayFrame::from)
+    };
+    (decode replay, $value:expr) => {
+        $value.map(ReplayBookmark::from)
+    };
     (encode position, $value:expr) => {
         $value.0
     };
@@ -907,6 +944,8 @@ request_messages! {
         certified: Option<CertifiedFrame> => certified,
         #[prost(fixed64, optional, tag = "11")]
         bookmark: Option<u64> => optional_position,
+        #[prost(message, optional, tag = "12")]
+        replay: Option<ReplayFrame> => replay,
     },
     Append [stream] = "5" {
         #[prost(fixed64, tag = "1")]
@@ -929,6 +968,14 @@ request_messages! {
         through: u64 => position,
         #[prost(fixed64, optional, tag = "3")]
         bookmark: Option<u64> => optional_position,
+    },
+    MarkReplay [stream] = "28" {
+        #[prost(fixed64, tag = "1")]
+        epoch: u64 => epoch,
+        #[prost(fixed64, tag = "2")]
+        through: u64 => position,
+        #[prost(fixed64, tag = "3")]
+        at: u64 => position,
     },
     Check [stream] = "7" {
         #[prost(fixed64, tag = "1")]
@@ -1678,6 +1725,10 @@ mod tests {
             tail: Lsn(2),
             floor: Lsn(1),
             bookmark: Some(Lsn(1)),
+            replay: Some(ReplayBookmark {
+                through: Lsn(0),
+                at: Lsn(1),
+            }),
             head: Lsn(1),
             chain_tail: LinkIndex(3),
             chain_head: LinkIndex(2),
@@ -1731,6 +1782,10 @@ mod tests {
                 from: Lsn(1),
                 floor: Lsn(1),
                 bookmark: Some(Lsn(2)),
+                replay: Some(ReplayBookmark {
+                    through: Lsn(1),
+                    at: Lsn(2),
+                }),
                 entries: entries.clone(),
                 leaves: vec![leaf(stream, false), leaf(stream, true)],
                 head: Lsn(2),
@@ -2119,7 +2174,13 @@ mod tests {
         ] {
             assert!(encode_request(&malformed).is_err(), "encoded {malformed:?}");
         }
-        assert!(encode_request(&Request::Envelope(vec![check.clone(); MAX_ENVELOPE_REQUESTS + 1])).is_err());
+        assert!(
+            encode_request(&Request::Envelope(vec![
+                check.clone();
+                MAX_ENVELOPE_REQUESTS + 1
+            ]))
+            .is_err()
+        );
         assert!(encode_reply(&Reply::Envelope(Vec::new())).is_err());
         assert!(encode_reply(&Reply::Envelope(vec![replies.clone()])).is_err());
         // Hand-built frames that the encoder refuses must not decode either.

@@ -53,6 +53,7 @@ async fn wire_guards() {
         complete,
         floor: Lsn(1),
         bookmark: None,
+        replay: None,
         // A cut past the `Seal` link includes it.
         chain_head: LinkIndex(u64::from(sealed.is_some() && from.0 - 1 < head.0)),
         certified: None,

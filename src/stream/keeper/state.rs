@@ -725,6 +725,7 @@ impl Default for Stream {
                 head: Lsn(0),
                 floor: Lsn(1),
                 bookmark: None,
+                replay: None,
                 chain_tail: LinkIndex(0),
                 chain_head: LinkIndex(0),
                 certified: None,
@@ -1276,6 +1277,10 @@ impl Stream {
             self.bytes -= rules::record_charge(record.len());
         }
         self.view.floor = floor;
+        self.view.replay = self
+            .view
+            .replay
+            .filter(|mark| mark.covers(floor, self.view.tail));
     }
 
     fn truncate(&mut self, from: Lsn) {
@@ -1364,6 +1369,7 @@ impl Stream {
         self.bytes = 0;
         self.view.floor = Lsn(self.view.tail.0 + 1);
         self.view.bookmark = None;
+        self.view.replay = None;
     }
 
     /// Apply an admitted WAL entry. Replay uses the identical transition.
@@ -1443,6 +1449,7 @@ impl Stream {
                 self.view.synced = None;
                 self.view.floor = Lsn(self.view.tail.0 + 1);
                 self.view.bookmark = None;
+                self.view.replay = None;
                 Ok(Reply::Discarded)
             }
             Request::Seal {
@@ -1468,6 +1475,7 @@ impl Stream {
                 from,
                 floor,
                 bookmark,
+                replay,
                 entries,
                 head,
                 chain_head,
@@ -1539,6 +1547,13 @@ impl Stream {
                     }
                     self.view.synced = Some(epoch);
                     self.publish(head, chain_head, certified);
+                    if !self.deleted {
+                        self.view.replay = self
+                            .view
+                            .retained()
+                            .with_replay(replay, self.view.tail)
+                            .replay;
+                    }
                 } else {
                     self.staging = Some(staging);
                     self.publish(self.view.head, self.view.chain_head, certified);
@@ -1594,6 +1609,15 @@ impl Stream {
                     floor: self.view.floor,
                     bookmark: self.view.bookmark,
                 })
+            }
+            Request::MarkReplay { through, at, .. } => {
+                let mark = wire::ReplayBookmark { through, at };
+                self.view.replay = self
+                    .view
+                    .retained()
+                    .with_replay(Some(mark), self.view.head)
+                    .replay;
+                Ok(Reply::Checked(self.view.clone()))
             }
             _ => Err(invalid("nonmutation in stream WAL")),
         }

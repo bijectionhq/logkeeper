@@ -341,7 +341,10 @@ mod implementation {
     }
 
     fn capacity(lens: &[usize], retained: u64, floor: Lsn, limits: &Limits) -> Option<Decision> {
-        if lens.iter().any(|len| *len > limits.max_record_bytes as usize) {
+        if lens
+            .iter()
+            .any(|len| *len > limits.max_record_bytes as usize)
+        {
             return Some(refuse(Refusal::TooLarge {
                 max: limits.max_record_bytes,
             }));
@@ -415,6 +418,7 @@ mod implementation {
                 epoch,
                 floor,
                 bookmark,
+                replay,
                 from,
                 head,
                 complete,
@@ -450,6 +454,9 @@ mod implementation {
                     Err(refusal) => return refusal,
                 };
                 let tail = plan.tail;
+                if replay.is_some_and(|mark| *complete && !mark.covers(floor, tail)) {
+                    return refuse(Refusal::Conflict { head: state.head });
+                }
                 if !sync_head_valid(state.head.0, head.0, tail.0, floor.0) || !plan.cut {
                     return refuse(Refusal::AboveHead { head: state.head });
                 }
@@ -538,6 +545,28 @@ mod implementation {
                         floor: state.floor,
                         bookmark: state.bookmark,
                     })
+                } else {
+                    Decision::Persist
+                }
+            }
+            Request::MarkReplay {
+                epoch, through, at, ..
+            } => {
+                if !promised(*epoch) {
+                    return fenced(state);
+                }
+                if state.synced != Some(*epoch) {
+                    return refuse(Refusal::NotSynced);
+                }
+                let mark = wire::ReplayBookmark {
+                    through: *through,
+                    at: *at,
+                };
+                if !mark.covers(state.floor, state.head) {
+                    return refuse(Refusal::Conflict { head: state.head });
+                }
+                if state.replay.is_some_and(|current| current >= mark) {
+                    Decision::Reply(Reply::Checked(state.clone()))
                 } else {
                     Decision::Persist
                 }

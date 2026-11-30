@@ -627,6 +627,9 @@ impl Checkpoint {
                 .bookmark
                 .is_some_and(|at| at < view.floor || at.0 == u64::MAX)
                 || view
+                    .replay
+                    .is_some_and(|mark| !mark.covers(view.floor, view.tail))
+                || view
                     .tail
                     .0
                     .checked_add(1)

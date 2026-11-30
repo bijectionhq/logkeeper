@@ -190,7 +190,7 @@ impl Recovery {
         if !retained.is_valid()
             || views
                 .iter()
-                .any(|(_, view)| view.floor == retained.floor && view.retained() != retained)
+                .any(|(_, view)| view.floor == retained.floor && view.bookmark != retained.bookmark)
         {
             return Err(JournalError::Corrupted);
         }
@@ -205,7 +205,14 @@ impl Recovery {
         }
         Ok(Self {
             epoch: election.epoch,
-            retained,
+            retained: retained.with_replay(
+                views
+                    .iter()
+                    .filter_map(|(_, view)| view.replay)
+                    .filter(|mark| mark.covers(retained.floor, head))
+                    .max(),
+                head,
+            ),
             ensemble: election.ensemble,
             election,
             views,
@@ -502,7 +509,8 @@ impl<'a> SyncLane<'a> {
             self.requested
         } else {
             Retained::unmarked(floor)
-        };
+        }
+        .with_replay(self.requested.replay, tail);
         let head = target.head.max(Lsn(floor.0 - 1));
         if head > tail {
             return Err(JournalError::Unavailable);
@@ -576,6 +584,7 @@ impl<'a> SyncLane<'a> {
                 epoch: election.epoch,
                 floor: copy.retained.floor,
                 bookmark: copy.retained.bookmark,
+                replay: copy.retained.replay,
                 from: copy.from,
                 entries,
                 leaves: Vec::new(),
@@ -778,6 +787,7 @@ pub(in crate::stream) fn floor_request(
         epoch,
         floor,
         bookmark: retained.bookmark,
+        replay: retained.replay,
         from: floor,
         entries: Vec::new(),
         leaves: Vec::new(),
@@ -823,6 +833,7 @@ mod tests {
             head: Lsn(0),
             floor: Lsn(1),
             bookmark: None,
+            replay: None,
             chain_tail: LinkIndex(chain_tail),
             chain_head: LinkIndex(1),
             certified: None,

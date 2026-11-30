@@ -104,6 +104,7 @@ pub(super) enum Kind {
     Append,
     Publish,
     Trim,
+    MarkReplay,
     Check,
     HeadShare,
     Poll,
@@ -123,6 +124,7 @@ impl Kind {
             Request::Append { entries, .. } if entries.is_empty() => Self::Publish,
             Request::Append { .. } => Self::Append,
             Request::Trim { .. } => Self::Trim,
+            Request::MarkReplay { .. } => Self::MarkReplay,
             Request::Check { .. } => Self::Check,
             Request::HeadShare { .. } => Self::HeadShare,
             Request::Read { wait_ms, .. } if *wait_ms > 0 => Self::Poll,
@@ -281,7 +283,10 @@ impl Network {
     /// Enroll `member` in `zone`, or rotate its key, in the served journal.
     pub(super) fn enroll(&self, member: Member, zone: &str) {
         let mut state = self.state.lock();
-        let journal = state.journal.as_mut().expect("the network serves the journal");
+        let journal = state
+            .journal
+            .as_mut()
+            .expect("the network serves the journal");
         let mut chain = JournalChain::new(&ANCHOR);
         for link in journal.iter() {
             chain.extend(link).expect("the served journal verifies");

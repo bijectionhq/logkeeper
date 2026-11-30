@@ -444,6 +444,7 @@ pub fn forget(data: &Path, keeper: KeeperId, stream: StreamId) -> io::Result<u64
     state.view.synced = None;
     state.view.floor = Lsn(state.view.tail.0 + 1);
     state.view.bookmark = None;
+    state.view.replay = None;
     wal.dirty.insert(stream);
     persist(&mut wal, &streams, true)?;
     Ledger::open(data)?.remove(stream);

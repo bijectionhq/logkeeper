@@ -149,6 +149,7 @@ impl CatchUp {
             epoch: self.epoch,
             floor: self.retained.floor,
             bookmark: self.retained.bookmark,
+            replay: self.retained.replay,
             from,
             entries,
             leaves,

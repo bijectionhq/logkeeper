@@ -800,7 +800,8 @@ async fn observed_bookmark_is_tied_to_the_retained_floor() {
         Ok(ObservedHead {
             through: Lsn(3),
             first_retained: Lsn(2),
-            bookmark: Some(Lsn(3))
+            bookmark: Some(Lsn(3)),
+            replay: None,
         })
     );
     assert_eq!(network.view(third, *STREAM).unwrap().bookmark, Some(Lsn(3)));
@@ -1811,4 +1812,80 @@ async fn a_lane_retry_after_a_lost_batched_reply_resumes_from_the_keeper_tail() 
     for keeper in [lost, survivor] {
         assert_eq!(network.view(keeper, *STREAM).unwrap().tail, Lsn(8));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_bookmark_survives_takeover_without_advancing_the_floor() {
+    use crate::stream::wire::ReplayBookmark;
+
+    let (network, original) = started().await;
+    let [first, _, third] = KEEPERS[..3].try_into().unwrap();
+    network.down(third, true);
+    original
+        .append(
+            *STREAM,
+            E1,
+            Lsn(1),
+            vec![
+                record("held"),
+                record("prefix"),
+                record("checkpoint"),
+                record("suffix"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        original.mark_replay(*STREAM, E1, Lsn(3), Lsn(5)).await,
+        Err(JournalError::Conflict { head: Lsn(4) })
+    );
+    original
+        .mark_replay(*STREAM, E1, Lsn(2), Lsn(3))
+        .await
+        .unwrap();
+    original
+        .mark_replay(*STREAM, E1, Lsn(1), Lsn(4))
+        .await
+        .unwrap();
+
+    network.down(first, true);
+    network.down(third, false);
+    let successor = writer(&network, 2);
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(4)));
+    let mark = ReplayBookmark {
+        through: Lsn(2),
+        at: Lsn(3),
+    };
+    assert_eq!(network.view(third, *STREAM).unwrap().replay, Some(mark));
+    assert_eq!(
+        successor.observed_head(*STREAM).await,
+        Ok(ObservedHead {
+            through: Lsn(4),
+            first_retained: Lsn(1),
+            bookmark: None,
+            replay: Some(mark)
+        })
+    );
+    assert_eq!(
+        successor
+            .read(*STREAM, Lsn(1), 1, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        [(Lsn(1), record("held"))]
+    );
+
+    successor
+        .trim_with_bookmark(*STREAM, E2, Lsn(3), Lsn(4))
+        .await
+        .unwrap();
+    assert_eq!(
+        successor.observed_head(*STREAM).await,
+        Ok(ObservedHead {
+            through: Lsn(4),
+            first_retained: Lsn(4),
+            bookmark: Some(Lsn(4)),
+            replay: None
+        })
+    );
 }

@@ -99,6 +99,14 @@ async fn trim_waits_for_the_new_ensemble_to_govern() {
     for n in 1..=3 {
         assert_eq!(append(&writer, E1, n).await, Ok(Lsn(n)));
     }
+    let bookmark = crate::stream::wire::ReplayBookmark {
+        through: Lsn(2),
+        at: Lsn(3),
+    };
+    writer
+        .mark_replay(*STREAM, E1, bookmark.through, bookmark.at)
+        .await
+        .unwrap();
     let synced = Gate::new();
     network.fault(K[3], Kind::Sync, Fault::HoldReply(synced.clone()));
     let change = writer.reconfigure(*STREAM, 2, K[3]);
@@ -125,7 +133,9 @@ async fn trim_waits_for_the_new_ensemble_to_govern() {
     network
         .until(|| network.view(K[3], *STREAM).unwrap().bookmark == Some(Lsn(3)))
         .await;
-    assert_eq!(network.view(K[3], *STREAM).unwrap().floor, Lsn(2));
+    let view = network.view(K[3], *STREAM).unwrap();
+    assert_eq!(view.floor, Lsn(2));
+    assert_eq!(view.replay, Some(bookmark));
 }
 
 #[tokio::test(start_paused = true)]
