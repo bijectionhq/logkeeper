@@ -1262,6 +1262,7 @@ The keeper installs the floor and bookmark in the same durable trim transition.
 The consumer chooses the same bookmark for a given floor, including after an ambiguous trim or writer takeover.
 A later plain trim advances to an unmarked floor.
 Seal recovery and replica synchronization carry the bookmark of the selected floor.
+The completing `Sync` carries the selected floor and bookmark, and the keeper refuses completion below the greatest staged floor.
 A lagging keeper can learn the floor before fetching the record it names.
 
 `observed_head` uses a fresh observer quorum and reports `{ through, first_retained, bookmark }` from one eligible keeper's committed view.

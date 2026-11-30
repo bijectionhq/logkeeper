@@ -724,7 +724,7 @@ fn staged_floor_skips_the_retained_history_on_completion() {
         stream: *A,
         epoch: Epoch(2),
         floor: Lsn(5),
-        bookmark: None,
+        bookmark: Some(Lsn(5)),
         from: Lsn(from),
         entries,
         head: Lsn(4),
@@ -744,9 +744,15 @@ fn staged_floor_skips_the_retained_history_on_completion() {
     assert_eq!(test.send(check(*A)), voted);
     assert_eq!(
         test.send(sync(*A, 2, 6, &[], 4, true)),
-        synced(Lsn(5)),
-        "a later chunk keeps the staged floor"
+        Reply::Refused(Refusal::Conflict { head: Lsn(1) }),
+        "completion must carry the selected floor and bookmark"
     );
+    assert_eq!(test.send(check(*A)), voted);
+    assert_eq!(test.send(skip(6, vec![], true)), synced(Lsn(5)));
+    let Reply::Checked(view) = test.send(check(*A)) else {
+        panic!("expected a stream view");
+    };
+    assert_eq!((view.floor, view.bookmark), (Lsn(5), Some(Lsn(5))));
     assert_eq!(test.records(recover(*A, 2, 5)), page(5, 4, &[(5, b"kept")]));
 }
 
