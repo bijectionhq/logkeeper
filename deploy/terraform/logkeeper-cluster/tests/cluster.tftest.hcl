@@ -160,8 +160,12 @@ run "three_private_endpoints" {
   }
 
   assert {
-    condition     = output.journal_init.keeper_endpoints == "logkeeper+tls://keeper-1.fixture.internal:5448,keeper-2.fixture.internal:5448,keeper-3.fixture.internal:5448"
-    error_message = "journal init must reach the three stable endpoints in subnet order."
+    condition = (
+      output.journal_init.keeper_endpoints == "logkeeper+tls://keeper-1.fixture.internal:5448,keeper-2.fixture.internal:5448,keeper-3.fixture.internal:5448" &&
+      length(output.capacity_keepers) == 0 &&
+      toset(keys(aws_instance.keeper)) == toset(["1", "2", "3"])
+    )
+    error_message = "The default plan only creates the three bootstrap endpoints, in subnet order."
   }
 
   assert {
@@ -252,6 +256,71 @@ run "three_private_endpoints" {
     )
     error_message = "Client issuance must use the client TLS template and handoff, with secret reads restricted to keeper roles."
   }
+}
+
+run "add_stable_capacity_slots" {
+  command = plan
+
+  variables {
+    additional_keepers = { "4" = 2, "7" = 2, "9" = 1 }
+  }
+
+  override_resource {
+    target          = aws_secretsmanager_secret.keeper["7"]
+    override_during = plan
+    values          = { arn = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:logkeeper/fixture/keeper-7/key-asdfgh" }
+  }
+
+  assert {
+    condition = (
+      output.journal_init.keeper_endpoints == run.three_private_endpoints.journal_init.keeper_endpoints &&
+      output.anchor == run.three_private_endpoints.anchor &&
+      output.journal_url == run.three_private_endpoints.journal_url &&
+      toset(keys(aws_instance.keeper)) == toset(["1", "2", "3", "4", "7", "9"]) &&
+      toset(keys(output.capacity_keepers)) == toset(["4", "7", "9"])
+    )
+    error_message = "Adding sparse slot keys must preserve the bootstrap resources and discovery outputs."
+  }
+
+  assert {
+    condition = (
+      [for key in ["1", "2", "3", "4", "7", "9"] : aws_instance.keeper[key].subnet_id] == [
+        "subnet-a", "subnet-b", "subnet-c", "subnet-b", "subnet-b", "subnet-a"
+      ] &&
+      output.capacity_keepers["7"] == {
+        endpoint             = "keeper-7.fixture.internal:5448"
+        zone                 = "eu-north-1b"
+        availability_zone_id = "eun1-az2"
+      } &&
+      aws_route53_record.keeper["7"].name == "keeper-7.fixture.internal" &&
+      local.keeper_deployment["7"].zone == local.keeper_deployment["2"].zone &&
+      local.keeper_deployment["7"].image == local.keeper_deployment["2"].image &&
+      local.keeper_deployment["7"].key_secret == aws_secretsmanager_secret.keeper["7"].arn &&
+      aws_secretsmanager_secret.keeper["7"].name == "logkeeper/fixture/keeper-7/key" &&
+      aws_iam_role.keeper["7"].name == "fixture-keeper-7"
+    )
+    error_message = "Capacity must share the selected bootstrap AZ and image while keeping its own endpoint, role, and key secret."
+  }
+}
+
+run "bootstrap_key_cannot_be_reassigned_as_capacity" {
+  command = plan
+
+  variables {
+    additional_keepers = { "1" = 2 }
+  }
+
+  expect_failures = [var.additional_keepers]
+}
+
+run "too_many_keepers_in_one_az_is_refused" {
+  command = plan
+
+  variables {
+    additional_keepers = { "4" = 1, "5" = 1, "6" = 1 }
+  }
+
+  expect_failures = [var.additional_keepers]
 }
 
 run "x86_64_override_is_accepted" {

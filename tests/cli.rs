@@ -4,6 +4,7 @@
 #![cfg(feature = "testing")]
 
 use std::{
+    collections::BTreeMap,
     io::{BufRead as _, BufReader},
     process::{Command, Output, Stdio},
     time::Duration,
@@ -11,10 +12,11 @@ use std::{
 
 use bytes::Bytes;
 use journal_contract::{Epoch, Journal, Lsn, StreamId};
-use journal_history::Anchor;
+use journal_history::{Anchor, JournalChain, LinkKind};
 use logkeeper::stream::{
     testing::{Cluster, Options},
-    transport::{Credentials, TcpTransport, journal_url_entries},
+    transport::{Credentials, TcpTransport, journal_url_entries, named_url},
+    wire::{Reply, Request, Transport},
     writer::Writer,
 };
 
@@ -26,6 +28,19 @@ fn logkeeper(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("run logkeeper")
+}
+
+async fn journal_cli(args: &[&str]) -> Output {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_logkeeper"))
+            .arg("journal")
+            .args(args)
+            .output()
+            .expect("run logkeeper journal")
+    })
+    .await
+    .unwrap()
 }
 
 fn json(output: &Output) -> serde_json::Value {
@@ -132,13 +147,14 @@ async fn inspect_verify_and_forget_a_stopped_keeper() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn journal_init_builds_the_anchor_and_names_the_url() {
-    let cluster = Cluster::start(Options::new([APP]).uninitialized())
+async fn journal_capacity_enrolls_one_staged_route_and_rebalances_a_stream() {
+    let mut cluster = Cluster::start(Options::new([APP]).spares(1).uninitialized())
         .await
         .unwrap();
     cluster.credentials(APP).unwrap();
-    let unnamed = journal_url_entries(&cluster.url())
-        .unwrap()
+    let staged_url = cluster.url();
+    let entries = journal_url_entries(&staged_url).unwrap();
+    let unnamed = entries[..3]
         .iter()
         .map(|(_, address)| address.clone())
         .collect::<Vec<_>>()
@@ -147,7 +163,6 @@ async fn journal_init_builds_the_anchor_and_names_the_url() {
     let out = cluster.directory().join("init-anchor");
     let tls = cluster.credentials_dir(APP);
     let args = [
-        "journal",
         "init",
         "--url",
         &unnamed,
@@ -156,44 +171,166 @@ async fn journal_init_builds_the_anchor_and_names_the_url() {
         "--out",
         out.to_str().unwrap(),
     ];
-    let init = tokio::task::spawn_blocking({
-        let args = args.map(str::to_owned);
-        move || {
-            Command::new(env!("CARGO_BIN_EXE_logkeeper"))
-                .args(args)
-                .output()
-                .unwrap()
-        }
-    })
-    .await
-    .unwrap();
+    let mut expanded_init = args;
+    expanded_init[2] = &staged_url;
+    let refused = journal_cli(&expanded_init).await;
+    assert!(!refused.status.success());
+    assert!(!out.exists());
+
+    let init = journal_cli(&args).await;
     assert!(init.status.success(), "{init:?}");
     let url = String::from_utf8(init.stdout).unwrap().trim().to_owned();
-    assert_eq!(url, cluster.url());
-    let anchor = Anchor::read(&mut std::fs::File::open(&out).unwrap()).unwrap();
+    assert_eq!(url, named_url(&entries[..3]));
+    let anchor_bytes = std::fs::read(&out).unwrap();
+    let anchor = Anchor::from_bytes(&anchor_bytes).unwrap();
     assert_eq!(
         anchor.ensemble().map(|member| member.keeper).to_vec(),
-        cluster.keepers()
+        cluster.keepers()[..3]
     );
-    let again = tokio::task::spawn_blocking({
-        let args = args.map(str::to_owned);
-        move || {
-            Command::new(env!("CARGO_BIN_EXE_logkeeper"))
-                .args(args)
-                .output()
-                .unwrap()
-        }
-    })
-    .await
-    .unwrap();
+    let again = journal_cli(&args).await;
     assert!(!again.status.success(), "init never replaces an anchor");
 
-    // The new journal serves writers.
     let credentials = Credentials::from_directory(&tls);
-    let (transport, keepers) =
-        TcpTransport::open(&url, &credentials, Duration::from_secs(5)).unwrap();
-    let writer = Writer::new(std::sync::Arc::new(transport), keepers, anchor).unwrap();
-    stream_with(&writer, 1).await;
+    let open = || {
+        let (transport, keepers) =
+            TcpTransport::open(&staged_url, &credentials, Duration::from_secs(5)).unwrap();
+        Writer::new(std::sync::Arc::new(transport), keepers, anchor.clone()).unwrap()
+    };
+    let writer = open();
+    let stream = stream_with(&writer, 1).await;
+    let keeper = entries[3].0;
+    let keeper_uuid = uuid::Uuid::from_u128(keeper.0).to_string();
+    let source = entries[0].0;
+    let loads = BTreeMap::from([(source, 2), (keeper, 0)]);
+    assert!(!writer.ensemble(stream).await.unwrap().contains(&keeper));
+    assert!(
+        !writer
+            .rebalance(stream, E1, loads.clone(), 1)
+            .await
+            .unwrap()
+    );
+
+    let config = cluster.directory().join("capacity.json");
+    let configure = |url: &str| {
+        std::fs::write(
+            &config,
+            serde_json::to_vec(
+                &serde_json::json!({
+                    "tls": { "certificate": credentials.certificate, "private_key": credentials.private_key, "ca": credentials.ca },
+                    "journal_url": url,
+                    "anchor": out,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let mut enroll = [
+        "enroll",
+        "--config",
+        config.to_str().unwrap(),
+        "--keeper",
+        &keeper_uuid,
+        "--zone",
+        "zone-b",
+    ];
+    configure(&staged_url);
+    let refused = journal_cli(&enroll).await;
+    assert!(
+        !refused.status.success(),
+        "enrollment accepted the wrong zone"
+    );
+    enroll[6] = "zone-a";
+    let incomplete = named_url(&entries[1..]);
+    configure(&incomplete);
+    let refused = journal_cli(&enroll).await;
+    assert!(
+        !refused.status.success(),
+        "enrollment accepted incomplete routes"
+    );
+    let mut wrong_id = entries.clone();
+    wrong_id[0].0 = entries[3].0;
+    wrong_id[3].0 = entries[0].0;
+    configure(&named_url(&wrong_id));
+    let refused = journal_cli(&enroll).await;
+    assert!(
+        !refused.status.success(),
+        "enrollment accepted a different TLS identity"
+    );
+
+    configure(&staged_url);
+    for _ in 0..2 {
+        let admitted = journal_cli(&enroll).await;
+        assert!(admitted.status.success(), "{admitted:?}");
+        assert_eq!(
+            String::from_utf8(admitted.stdout).unwrap().trim(),
+            staged_url
+        );
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), anchor_bytes);
+    let cold = open();
+    let (authority, _) = cold.verified_authority(anchor.stream()).await.unwrap();
+    let mut journal = JournalChain::new(&anchor);
+    for link in &authority.journal {
+        journal.extend(link).unwrap();
+    }
+    assert_eq!(journal.roster_tip().get(keeper).unwrap().zone, "zone-a");
+    assert_eq!(
+        authority
+            .journal
+            .iter()
+            .filter(|link| matches!(link.link.kind, LinkKind::Enroll { .. }))
+            .count(),
+        1
+    );
+
+    assert!(writer.rebalance(stream, E1, loads, 1).await.unwrap());
+    let ensemble = writer.ensemble(stream).await.unwrap();
+    assert!(ensemble.contains(&keeper));
+    assert!(!ensemble.contains(&source));
+    cluster.stop(keeper).await.unwrap();
+    cluster.restart(keeper).await.unwrap();
+    let route =
+        TcpTransport::new(&credentials, [entries[3].clone()], Duration::from_secs(5)).unwrap();
+    let reply = route
+        .call(
+            keeper,
+            Request::Read {
+                stream,
+                from: Lsn(1),
+                max: 1,
+                wait_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let Reply::Records { records, .. } = reply else {
+        panic!("restarted keeper returned {reply:?}");
+    };
+    assert_eq!(records, [(Lsn(1), Bytes::from_static(b"record 1"))]);
+    assert_eq!(cold.seal(stream, Epoch(2)).await, Ok(Lsn(1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_init_requires_three_distinct_keeper_zones() {
+    let cluster = Cluster::start(Options::new([APP]).zones(["a", "b"]).uninitialized())
+        .await
+        .unwrap();
+    cluster.credentials(APP).unwrap();
+    let out = cluster.directory().join("rejected-anchor");
+    let rejected = journal_cli(&[
+        "init",
+        "--url",
+        &cluster.url(),
+        "--tls",
+        cluster.credentials_dir(APP).to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ])
+    .await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("three distinct keeper zones"));
+    assert!(!out.exists());
 }
 
 /// Kills a `logkeeper dev` child when the test ends.

@@ -14,12 +14,33 @@ variable "vpc_id" {
 }
 
 variable "private_subnet_ids" {
-  description = "Private subnets in three distinct AZs, in permanent keeper endpoint order."
+  description = "Private subnets in three distinct AZs, in permanent bootstrap slot order (1, 2, 3)."
   type        = tuple([string, string, string])
 
   validation {
     condition     = length(distinct(var.private_subnet_ids)) == 3
     error_message = "Supply three different private subnets."
+  }
+}
+
+variable "additional_keepers" {
+  description = "Additional keeper slots 4–9 mapped to a bootstrap subnet slot (1, 2, or 3). Keep each assigned slot and subnet fixed."
+  type        = map(number)
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for slot, subnet_slot in var.additional_keepers :
+      contains(["4", "5", "6", "7", "8", "9"], slot) && contains([1, 2, 3], subnet_slot)
+    ])
+    error_message = "Use additional slots 4–9, each assigned to bootstrap subnet slot 1, 2, or 3."
+  }
+
+  validation {
+    condition = alltrue([
+      for subnet_slot in [1, 2, 3] : length([for slot in values(var.additional_keepers) : slot if slot == subnet_slot]) <= 2
+    ])
+    error_message = "Use at most two additional keepers per bootstrap subnet, for three keepers per AZ."
   }
 }
 
@@ -102,7 +123,7 @@ variable "pki" {
 }
 
 variable "limits" {
-  description = "Keeper limits common to all three keepers."
+  description = "Keeper limits common to every keeper in the cluster."
   type = object({
     stream_quota_bytes     = number
     max_record_bytes       = number

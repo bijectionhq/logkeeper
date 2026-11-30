@@ -1,18 +1,21 @@
 //! The journal chain's genesis and roster entries (`writer-driven-endgame.md`,
 //! sections 4.1 and 12.2).
 //!
-//! `logkeeper journal init` asks the first three keepers of a journal URL for
+//! `logkeeper journal init` asks three keepers in distinct zones for
 //! their roster entries. Each answers `Enrollment` with its newest history
 //! key, its attestation key and its zone, and signs its admission over that
 //! member. The anchor is the journal genesis those three entries form under a
 //! fresh `JournalId`; init creates the journal stream on them and writes the
 //! anchor. Later keepers join the roster with `journal enroll`.
 
-use std::{io, time::Duration};
+use std::{collections::BTreeSet, io, time::Duration};
 
-use journal_history::{Anchor, Enrolled, JournalId, Member, Signer, Statement, sign_round};
+use journal_history::{
+    Anchor, Enrolled, JournalChain, JournalId, Member, Roster, Signer, Statement, sign_round,
+};
 
 use super::wire::{KeeperId, Refusal, Reply, Request, Transport};
+use super::{repair, transport, writer::Writer};
 
 /// What a keeper signs to show that it holds the history key of the member
 /// it enrolls: its admission before the journal's first link.
@@ -84,31 +87,124 @@ pub fn new_journal_id() -> JournalId {
     }
 }
 
-/// Builds the journal `journal` from the first three of `keepers`: their roster
+/// Builds the journal `journal` from three keepers in distinct zones: their roster
 /// entries form the anchor, and the journal stream is created on all three.
 /// Retries each keeper until `deadline` passes, so keepers may still be
-/// starting. Distinct zones are the operator's choice and are not required.
+/// starting.
 pub async fn init(
     transport: &dyn Transport,
-    keepers: &[KeeperId],
+    keepers: [KeeperId; 3],
     journal: JournalId,
     deadline: Duration,
 ) -> io::Result<Anchor> {
-    let [first, second, third, ..] = keepers else {
-        return Err(invalid("a journal needs at least three keepers"));
-    };
     let until = tokio::time::Instant::now() + deadline;
     let mut members = Vec::with_capacity(3);
-    for keeper in [*first, *second, *third] {
+    for keeper in keepers {
         members.push(retry(until, || enrolled(transport, keeper)).await?);
     }
     let members: [Enrolled; 3] = members.try_into().expect("three members");
+    if members
+        .iter()
+        .map(|e| &e.zone)
+        .collect::<BTreeSet<_>>()
+        .len()
+        != 3
+    {
+        return Err(invalid("journal init requires three distinct keeper zones"));
+    }
     let anchor = Anchor::new(journal, members)
         .map_err(|error| invalid(&format!("the keepers form no anchor: {error}")))?;
-    for keeper in [*first, *second, *third] {
+    for keeper in keepers {
         retry(until, || create(transport, keeper, &anchor)).await?;
     }
     Ok(anchor)
+}
+
+/// Certify one capacity addition against the pinned journal. The staged URL
+/// must cover the current roster plus exactly this keeper. An exact retry of a
+/// committed enrollment succeeds without writing a second link.
+pub async fn enroll_capacity(
+    config: &repair::Config,
+    keeper: KeeperId,
+    expected_zone: &str,
+) -> io::Result<()> {
+    let entries = transport::journal_url_entries(&config.journal_url)?;
+    let ids: BTreeSet<_> = entries.iter().map(|(id, _)| *id).collect();
+    let addresses: BTreeSet<_> = entries.iter().map(|(_, address)| address).collect();
+    if entries.len() > 9 || addresses.len() != entries.len() || !ids.contains(&keeper) {
+        return Err(invalid(
+            "capacity enrollment requires a unique staged route per keeper, including the candidate (at most nine)",
+        ));
+    }
+    let (routes, writer, _) = config.open()?;
+    transport::discover(&config.journal_url, &config.tls, Duration::from_secs(5)).await?;
+    let candidate = enrolled(&*routes, keeper).await?;
+    if candidate.zone != expected_zone {
+        return Err(invalid(&format!(
+            "candidate reported zone {:?}, expected {expected_zone:?}",
+            candidate.zone
+        )));
+    }
+
+    let roster = certified_roster(&writer).await?;
+    let mut expected_ids: BTreeSet<_> = roster.iter().map(|entry| entry.member.keeper).collect();
+    expected_ids.insert(keeper);
+    if ids != expected_ids {
+        return Err(invalid(
+            "staged routes must name the full certified roster plus the candidate",
+        ));
+    }
+    if let Some(current) = roster.get(keeper) {
+        return if current == &candidate {
+            Ok(())
+        } else {
+            Err(invalid(
+                "capacity enrollment cannot change an existing keeper's keys or zone",
+            ))
+        };
+    }
+
+    let bootstrap = writer.anchor().roster();
+    if !bootstrap.iter().any(|entry| entry.zone == candidate.zone)
+        || roster
+            .iter()
+            .filter(|entry| entry.zone == candidate.zone)
+            .count()
+            >= 3
+    {
+        return Err(invalid(
+            "capacity enrollment requires a bootstrap zone with fewer than three enrolled keepers",
+        ));
+    }
+    writer
+        .enroll(candidate.member, candidate.zone.clone())
+        .await
+        .map_err(io::Error::other)?;
+    let committed = certified_roster(&writer).await?;
+    if committed.get(keeper) != Some(&candidate)
+        || !roster
+            .iter()
+            .all(|entry| committed.get(entry.member.keeper) == Some(entry))
+        || committed.len() != ids.len()
+    {
+        return Err(invalid(
+            "the certified roster differs from the staged enrollment",
+        ));
+    }
+    Ok(())
+}
+
+async fn certified_roster(writer: &Writer) -> io::Result<Roster> {
+    let anchor = writer.anchor();
+    let (authority, _) = writer
+        .verified_authority(anchor.stream())
+        .await
+        .map_err(io::Error::other)?;
+    let mut journal = JournalChain::new(anchor);
+    for link in &authority.journal {
+        journal.extend(link).map_err(io::Error::other)?;
+    }
+    Ok(journal.roster_tip().clone())
 }
 
 async fn create(transport: &dyn Transport, keeper: KeeperId, anchor: &Anchor) -> io::Result<()> {

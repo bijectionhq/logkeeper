@@ -6,8 +6,12 @@
 locals {
   # Unnamed entries: `journal init` learns each keeper's ID from its TLS
   # certificate. Consumers need the named journal_url instead.
-  keeper_endpoints = "logkeeper+tls://${join(",", [for slot in local.slots : "${slot.host}:${local.port}"])}"
+  keeper_endpoints = "logkeeper+tls://${join(",", [for slot in keys(local.bootstrap_slots) : "${local.slots[slot].host}:${local.port}"])}"
   uninitialized    = "uninitialized"
+  bootstrap_published = (
+    aws_ssm_parameter.journal_url.insecure_value != local.uninitialized &&
+    aws_ssm_parameter.anchor.insecure_value != local.uninitialized
+  )
 }
 
 resource "aws_ssm_parameter" "journal_url" {

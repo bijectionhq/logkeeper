@@ -206,10 +206,9 @@ fn forget_keeper(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send
 #[cfg(feature = "stream")]
 const JOURNAL_INIT_USAGE: &str = "Usage: logkeeper journal init --url URL --tls DIR --out ANCHOR";
 #[cfg(feature = "stream")]
-const JOURNAL_ROSTER_USAGE: &str =
-    "Usage: logkeeper journal enroll|retire --config FILE --keeper UUID";
+const JOURNAL_ROSTER_USAGE: &str = "Usage: logkeeper journal enroll --config FILE --keeper UUID [--zone EXPECTED_ZONE]\n       logkeeper journal retire --config FILE --keeper UUID";
 
-/// `logkeeper journal init`: builds the journal genesis from the first three
+/// `logkeeper journal init`: builds the journal genesis from three
 /// keepers of `URL`, whose entries may omit the keeper UUIDs, writes the
 /// anchor to `ANCHOR` and prints the named journal URL. `DIR` holds a
 /// writer's `certificate.pem`, `private-key.pem` and `ca.pem`.
@@ -235,8 +234,18 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             };
             let credentials = transport::Credentials::from_directory(std::path::Path::new(tls));
             let deadline = Duration::from_secs(10);
-            let entries = transport::discover(url, &credentials, deadline).await?;
-            let keepers: Vec<_> = entries.iter().map(|(id, _)| *id).collect();
+            let endpoints = url
+                .strip_prefix("logkeeper+tls://")
+                .ok_or(JOURNAL_INIT_USAGE)?;
+            if endpoints.split(',').count() != 3 {
+                return Err("journal init requires exactly three bootstrap endpoints".into());
+            }
+            let entries: [(logkeeper::stream::wire::KeeperId, String); 3] =
+                transport::discover(url, &credentials, deadline)
+                    .await?
+                    .try_into()
+                    .map_err(|_| JOURNAL_INIT_USAGE)?;
+            let keepers = entries.each_ref().map(|(id, _)| *id);
             let routes = transport::TcpTransport::new(&credentials, entries.clone(), deadline)?;
             // Refuse to replace an existing anchor before creating anything.
             let mut file = std::fs::OpenOptions::new()
@@ -245,7 +254,7 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
                 .open(out)?;
             let anchor = match journal::init(
                 &routes,
-                &keepers,
+                keepers,
                 journal::new_journal_id(),
                 Duration::from_secs(60),
             )
@@ -260,36 +269,19 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             };
             anchor.write_to(&mut file)?;
             file.sync_all()?;
-            if keepers.len() > 3 {
-                // The first three form the anchor; the others join the roster.
-                let writer = logkeeper::stream::writer::Writer::new(
-                    std::sync::Arc::new(transport::TcpTransport::new(
-                        &credentials,
-                        entries.clone(),
-                        deadline,
-                    )?),
-                    keepers.clone(),
-                    anchor.clone(),
-                )
-                .map_err(|error| format!("{error}"))?;
-                for &keeper in &keepers[3..] {
-                    let enrolled = journal::enrolled(&routes, keeper).await?;
-                    writer
-                        .enroll(enrolled.member, enrolled.zone)
-                        .await
-                        .map_err(|error| format!("enroll: {error}"))?;
-                }
-            }
             println!("{}", transport::named_url(&entries));
             Ok(())
         }
         Some(verb @ ("enroll" | "retire")) => {
-            let (mut config, mut keeper) = (None, None);
+            let (mut config, mut keeper, mut zone) = (None, None, None);
             let mut iter = args[1..].iter();
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--config" => config = iter.next(),
                     "--keeper" => keeper = iter.next(),
+                    "--zone" if verb == "enroll" => {
+                        zone = Some(iter.next().ok_or(JOURNAL_ROSTER_USAGE)?);
+                    }
                     _ => return Err(JOURNAL_ROSTER_USAGE.into()),
                 }
             }
@@ -304,6 +296,11 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             // The repairer's configuration names the keepers, the TLS
             // identity and the anchor.
             let config = logkeeper::stream::repair::Config::read(std::path::Path::new(config))?;
+            if let Some(zone) = zone {
+                journal::enroll_capacity(&config, keeper, zone).await?;
+                println!("{}", config.journal_url);
+                return Ok(());
+            }
             let (transport, writer, _) = config.open()?;
             if verb == "enroll" {
                 // The keeper names its newest key and zone, and proves it holds the key.

@@ -1,14 +1,14 @@
 # Logkeeper stream journal deployment
 
-The module runs three keepers in the caller's VPC, with one keeper per AZ. The journal lives on EC2 NVMe instance store. Route 53 gives each endpoint a stable private DNS name. Give Bijection only the `journal_url`, the `anchor` and its client certificate, private key and CA bundle. Pass the URL and the anchor file unchanged to the journal client.
+The module bootstraps three keepers in the caller's VPC, with one keeper per AZ, and can provision up to six additional keepers across those AZs. The journal lives on EC2 NVMe instance store. Route 53 gives each slot a stable private DNS name. Give Bijection the current named route URL, the original journal anchor and its client certificate, private key and CA bundle.
 
-The journal URL names every keeper by the UUID its certificate carries:
+The initial URL names the three bootstrap keepers by the UUIDs in their certificates.
 
 ```text
 logkeeper+tls://6f1c…@keeper-1.journal.example.internal:5448,0b8e…@keeper-2.journal.example.internal:5448,d27a…@keeper-3.journal.example.internal:5448
 ```
 
-Each keeper mints its UUID and its Ed25519 history key on first boot, so Terraform cannot know them at plan time. The journal therefore comes into existence in two steps: Terraform boots the keepers, then [`deploy/init-journal.sh`](#initialize-the-journal) runs `logkeeper journal init` once. Init reaches the keepers at the module's unnamed `keeper_endpoints`, learns each UUID from its mutually authenticated certificate, and asks each keeper for its roster entry: its history key, its zone and a signature over them. Those three entries form the journal genesis, which is the anchor every proof verifies against. Init creates the journal stream on the three keepers and writes the named URL and the anchor to two SSM parameters. After a refresh, the module publishes them as its `journal_url` and `anchor` outputs; before that both are null.
+Each keeper mints its UUID and Ed25519 history key on first boot. After Terraform provisions the bootstrap slots, [`deploy/init-journal.sh`](#initialize-the-journal) runs `logkeeper journal init` against their three unnamed endpoints. Init learns the UUIDs over mTLS and reads each keeper's zone and proof of possession of its history key. The three members form the journal genesis and anchor every subsequent proof. The script publishes the initial URL and anchor to SSM. Terraform exposes both as `journal_url` and `anchor` after publication and refresh. Manage subsequent endpoint additions through the named route configuration used by the journal clients.
 
 ## Build the image
 
@@ -67,7 +67,7 @@ module "logkeeper" {
 ```
 
 5. Check `journalctl -u logkeeper.service` on all three keepers. Record each endpoint's keeper UUID, AZ and mount source in the operator inventory. Verify that `findmnt /mnt/logkeeper` reports XFS on the local NVMe device and that the certificate has the endpoint DNS SAN and `urn:logkeeper:keeper:UUID` URI SAN. Verify three distinct authenticated IDs from the client network. Run a disposable stream through create, seal, append, head and read before giving a consumer the production URL.
-6. Export the module's `journal_url`, `anchor`, `journal_init`, `ca_certificate` and `client_issuance` as root outputs for the operator. Attach the issued `issuer_policy_arn` to a trusted issuance role and use its AWS CLI profile with the script. The operator needs Bash, AWS CLI v2, jq and OpenSSL.
+6. Export the module's `journal_url`, `anchor`, `journal_init`, `capacity_keepers`, `ca_certificate` and `client_issuance` as root outputs for the operator. Attach the issued `issuer_policy_arn` to a trusted issuance role and use its AWS CLI profile with the script. The operator needs Bash, AWS CLI v2, jq and OpenSSL.
 
 ```sh
 terraform output -json client_issuance > client-issuance.json
@@ -83,13 +83,13 @@ Run this once per journal, after the three keepers serve. The operator needs a w
 ```sh
 terraform output -json journal_init > journal-init.json
 AWS_PROFILE=logkeeper-operator LOGKEEPER=/path/to/logkeeper \
-  deploy/init-journal.sh journal-init.json ./operator-credentials
+  deploy/init-journal.sh journal-init.json ./operator-credentials ./journal-bootstrap
 terraform apply -refresh-only
 terraform output -raw journal_url
 terraform output -raw anchor | base64 --decode > anchor
 ```
 
-The script refuses to run when either parameter is already set, so it never replaces a journal. `logkeeper journal init` itself refuses to overwrite an anchor file. The first three keepers of the URL form the journal ensemble. Keepers added later join the roster with `logkeeper journal enroll`. `deploy/tests/init-journal.sh` checks the script offline with mock `aws` and `logkeeper` commands.
+Run bootstrap with one operator and a new directory on durable storage. Keep its `anchor` and `url` files together. If SSM publication is interrupted, rerun with the same directory to finish writing the saved values. The script rejects a mismatched existing value or an attempt to initialize again from a new directory after publication starts. If the local files are incomplete, recover the original result before proceeding. `deploy/tests/init-journal.sh` exercises the publication path offline.
 
 The issuer puts the private key into that client's Secrets Manager secret and hands the same key to the client from the new private output directory. Deliver `certificate.pem`, `private-key.pem` and `ca.pem` through the client's credential channel, then remove the temporary issuer copy. The resource policy restricts secret reads to keeper roles and normal service roles have no grant to retrieve escrowed client keys. The issuer and consumer receive no read grant. To rotate a client, issue into a new directory and switch the consumer before the old certificate expires. For emergency removal, close that identity at every keeper and terminate existing sessions. Treat certificate revocation enforcement as a release gate if operations depend on it.
 
@@ -102,9 +102,35 @@ Local NVMe survives an EC2 reboot. EC2 stop, hibernation, termination and disk l
 3. Enroll the replacement with `logkeeper journal enroll --config REPAIR.json --keeper NEW_UUID`, which appends an `Enroll` link to the journal chain. Then run `logkeeper repair --config REPAIR.json --lost OLD_UUID`, or let the repairer daemon declare the old keeper lost after `lane_timeout_secs`. A live writer already replaces a lost member in each of its own streams. The repairer handles the idle streams: it seals each one, copies it to a spare as a learner while no one counts the learner toward quorum, and appends the `Reconfigure` link only once the learner holds the whole history. DNS discovery alone confers no vote on an existing stream. Then `logkeeper journal retire --config REPAIR.json --keeper OLD_UUID`.
 4. Watch `logkeeper_streams_degraded`, `logkeeper_repair_pending` and `logkeeper_streams_lost`. Check that each repaired ensemble contains the new ID and serves the committed prefix. Keep the survivors in service throughout. A second loss before repair completes loses the stream: it is not recovered from a minority, and RTDB salvages it from a survivor into a successor stream (see the [operator guide](../docs/operator-guide.md#lost-streams)). Stop the rollout if any affected stream is degraded or lost.
 
-## Scale and replace a release
+## Add keeper capacity
 
-Use the three endpoint slots in their original order. Add capacity by provisioning a separate three-keeper cluster and assigning new streams to its journal URL, or qualify a larger single-NVMe type and replace one keeper at a time. Use the replacement procedure for each instance-type, AMI or subnet replacement within the same release.
+The module supports three fixed bootstrap slots and up to two additional keepers per AZ, for at most nine keepers. Keep the three subnet inputs in their original order. Use `additional_keepers` to map each new slot number to a bootstrap subnet slot. For example, `additional_keepers = { "4" = 1, "5" = 2, "6" = 3 }` adds one keeper in each AZ. Each slot has its own DNS name, IAM role and key secret. Reboots retain the disk identity, and a replacement on a blank disk requires a new UUID and enrollment.
+
+1. Review an additive plan for the new slots and the policy update that covers their roles. Reject changes to existing instances, endpoint records, bootstrap inputs or trust parameters. Check that each new keeper serves from the local NVMe and that its instance, AZ, DNS, keeper UUID and image agree with the inventory. `terraform output -json capacity_keepers` gives each new slot's `endpoint`, `zone` and `availability_zone_id`. Read its UUID on the instance from `/mnt/logkeeper/keeper/id` through Session Manager. Install and check the timed-original profile before enrolling a keeper intended for staging.
+2. Append the candidate's `UUID@HOST:PORT` to the **current** named URL. Start from the existing repair configuration and keep the original `anchor` and TLS credentials. Roll the staged URL out to every writer, reader and repairer and confirm each has reopened its transport with the new route. The named URL supplies addresses. The signed journal roster controls selection for new streams, repair and healthy moves. Finish the route rollout before enrollment because new stream placement can use the member as soon as it is enrolled.
+3. Enroll exactly one keeper at a time. Use the configured zone from the Terraform output. The command checks mTLS identities for the staged routes and the candidate's enrollment proof and zone. It checks the full roster against the pinned anchor and prints the staged URL only after certifying the exact addition. It accepts an identical retry of a committed enrollment without changing keys or adding another enrollment link.
+
+   ```sh
+   jq --arg id "$KEEPER_UUID" --arg endpoint "$KEEPER_ENDPOINT" \
+     '.journal_url += "," + $id + "@" + $endpoint' repair.json > repair-staged.json
+   # Roll out the URL in repair-staged.json before running this command.
+   logkeeper journal enroll --config repair-staged.json --keeper "$KEEPER_UUID" --zone "$KEEPER_ZONE"
+   ```
+
+4. Record the certified URL as the current routing configuration. Keep the bootstrap URL and anchor in SSM as the genesis record. Begin with one healthy move at a time across the journal and refresh ensemble assignment counts after each move. Choose `max_copy_records` from catch-up qualification with representative records and trim history so the copy fits the existing five-second deadline at peak load. A keeper becomes a voter for an existing stream after durable learner catch-up and a certified `Reconfigure` link. [Healthy-stream redistribution](../docs/operator-guide.md#redistributing-healthy-streams).
+5. If enrollment may have committed, leave the route installed and retry the same configuration. Once enrolled, removal requires moving or repairing all affected ensembles, including the journal ensemble if it uses that keeper, and certifying retirement before dropping the route or deleting the slot. Treat disk loss separately using the replacement workflow.
+
+### N-1 headroom
+
+Keep one replica per stream in each of the three AZs. For each AZ separately, budget peak replica demand against the qualified capacity of the keepers that would survive loss of any one keeper in that AZ. Include live writes, retained bytes, WAL and checkpoint space, learner copy and reclaim work, and departed copies that still occupy disk. Check CPU, I/O, network and disk against the qualified limits, and check that the post-loss assignments fit on individual keepers. Spare CPU or disk in the other two AZs cannot restore three distinct replicas within this topology.
+
+With `k` equal-capacity keepers in an AZ and qualified per-keeper capacity `C` for a resource, the aggregate ceiling before placement skew and other reserves is `(k − 1) × C`. That gives zero same-AZ rebuild capacity at bootstrap, at most half of installed capacity with two keepers per AZ and at most two-thirds with three. These are sizing bounds. Qualify the workload at peak with one keeper absent and while copying a learner before raising admission. A whole AZ outage leaves the surviving two replicas of a healthy ensemble able to form a quorum. Restoring three distinct replicas requires a usable keeper in the missing AZ.
+
+Pause growth and healthy moves if any stream degrades, if a keeper fails storage or TLS checks, if survivor budgets are exhausted, or if append and sync latency exceed the qualified baseline. Resume when the roster, route inventory, stream placements and headroom agree. Use the existing failure-repair workflow during a failure.
+
+## Replace a release
+
+Use the replacement procedure for each instance-type, AMI or subnet replacement within the same release.
 
 The keeper launcher reads the immutable image reference from its launch configuration. Install a new release as a fresh cluster with one image digest for all keepers. Initialize a new journal and configure its clients with the matching release, journal URL and trust anchor. Replace only the development data belonging to that journal.
 
