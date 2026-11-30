@@ -20,10 +20,10 @@ def check(name, laws, *, variant="read_index", expected=None, bound=1):
 
 def verify_lean():
     command = compile_lean_modules(ROOT, (
-        "07-reference/Kernel.lean",
-        "12-quorum-membership/JournalRefinement.lean",
-        "27-prefix-consensus/PrefixAgreement.lean",
-        "28-ordered-application/OrderedApplication.lean",
+        "29-read-index/deps/Kernel.lean",
+        "29-read-index/deps/JournalRefinement.lean",
+        "29-read-index/deps/PrefixAgreement.lean",
+        "29-read-index/deps/OrderedApplication.lean",
     ))
     source = ROOT / "ReadIndexProof.lean"
     check_lean_mutation(ROOT, command, source, "reuse-old-round",

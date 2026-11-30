@@ -8,8 +8,8 @@ Can a quorum observation supply a fresh exact read cut without adding a read mar
 
 ## Sources
 
-Use the [requirements](../requirements.md), [membership quorums](../12-quorum-membership/report.md), [snapshot reservations](../18-snapshot-admission/report.md), [fixed-group agreement](../27-prefix-consensus/report.md), and [ordered marker](../28-ordered-application/report.md).
-Read RTDB Multi's `SealIsAPromise`, `SealsAreAnnounced` and `ReadIndexUsesTheActiveLoglet` at RTDB commit `fc6da3a4a3) and the incumbent [client](../../src/client/mod.rs) and [voter](../../src/server/state.rs) read-index paths at `85a594e`.
+Use the requirements, membership quorums, snapshot reservations, fixed-group agreement, and ordered marker.
+Read RTDB Multi's `SealIsAPromise`, `SealsAreAnnounced` and `ReadIndexUsesTheActiveLoglet` at RTDB commit `fc6da3a4a3) and the incumbent client and voter read-index paths at `85a594e`.
 
 ## Model
 

@@ -81,7 +81,7 @@ Durable basis and monotone same-scope histories are protocol premises at this bo
 The fixed-group consensus and journal studies give supporting results under their own premises.
 Actual read transport still needs authenticated replica and round identity, persisted activation and promises, and correct binding to certified application.
 Changing voter membership or stream placement during a round requires a separate refinement.
-The reconfiguration proof covers scoped voter changes and reservation within the same placement. [Read reservation across voter changes](../30-reconfigured-reads/report.md)
+The reconfiguration proof covers scoped voter changes and reservation within the same placement. Read reservation across voter changes
 Packing several invocations into one round needs a freshness argument for every admitted invocation.
 
 Snapshot service still needs the atomic checkpoint and replay reservation at the selected exact cut.
@@ -91,9 +91,9 @@ A product contract that requires a physical batch endpoint instead can use the m
 The current proof makes that semantic choice explicit.
 
 The incumbent samples the greatest held LSN of a quorum that confirms the active ensemble and waits for committed application through it.
-The formal scope and window obligations specify what that shape needs at the design level. [Client read index](../../src/client/mod.rs) · [Voter read index](../../src/server/state.rs)
+The formal scope and window obligations specify what that shape needs at the design level. Client read index · Voter read index
 
-Apply [A102–A105](../amendments.md#study-29--2026-11-22).
+Apply A102–A105.
 
 ## Reproduction
 
@@ -104,3 +104,6 @@ Set `LOGKEEPER_TLC_SCRATCH` to an existing directory with room for the state que
 ```sh
 JAVA_BIN=/path/to/jdk/bin/java LEAN_BIN=/path/to/elan/bin/lean python3 verification/29-read-index/run.py
 ```
+
+The Lean proof builds on the models in `deps/` (the kernel, journal refinement, prefix agreement
+and ordered application of the deleted ordered journal), which stay so that `run.py` checks it.

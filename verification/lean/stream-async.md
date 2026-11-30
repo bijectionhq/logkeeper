@@ -128,7 +128,7 @@ reuse it for their own retries. They require the returned view to echo it. Two
 proposals cannot both elect at one epoch on this roster because their promise quorums
 intersect. The model represents the pair of authenticated identity and proposal ID as
 one proposer. This projection uses distinct generated IDs and compliant senders. [Seal admission](../../src/stream/keeper/rules.rs) ·
-[Writer](../../src/stream/writer/mod.rs) · [Sweeper](../../src/stream/keeper/sweep.rs)
+[Writer](../../src/stream/writer/mod.rs) · Sweeper
 
 `issued_origins` tracks the originating epoch of each position in every issued
 history. `same_epoch_agrees` uses it to show equality through a position with
@@ -270,7 +270,7 @@ Append observation channels and head caller batching.
 - [Effect interpreter](../../src/stream/proposer/driver.rs)
 - [Append state](../../src/stream/proposer/append.rs)
 - [Election and Sync](../../src/stream/proposer/recovery.rs)
-- [Replacement](../../src/stream/proposer/sweep.rs)
+- Replacement
 
 `StreamProposer.Schedule` checks one slot of the interpreter's order. A
 matching outcome consumes its send, and a stale outcome leaves the slot
@@ -309,7 +309,7 @@ reuse an issued ticket and accept an outcome with a different ticket.
   the next roster supplies a reachable automaton state. The raw Seal, Recover, Sync
   and Replace RPC projections, learner activation in that state, concurrent moves,
   and a fresh head round that overlaps a switch remain open.
-  [Sweeper](../../src/stream/keeper/sweep.rs)
+  Sweeper
 - **WAL and transport.** Reopen rows check the durable image for every recorded reopen.
   The frame and extent links start from decoded length and offset fields and computed
   CRC values. They rely on the `crc32fast` implementation and successful filesystem
