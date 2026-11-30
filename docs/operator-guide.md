@@ -1,0 +1,226 @@
+# Operator guide
+
+This guide covers running a Logkeeper journal: configuring keepers and the repairer,
+starting a journal, replacing keepers, watching the metrics, inspecting a stopped keeper,
+developing against a local cluster and deploying on AWS. The specification is
+[`verification/target-journal.md`](../verification/target-journal.md). The exact command lines
+are in `logkeeper --help`.
+
+A **journal** is a set of streams over a roster of keepers. Each stream lives on three
+keepers, normally one per zone, and its writer (RTDB) drives every change. You run keepers,
+one repairer, and, once per journal, `journal init`.
+
+## Build
+
+```sh
+cargo build --locked --release --features stream          # keeper, repair, journal, inspect, verify, forget
+cargo build --locked --release --features testing         # adds `logkeeper dev`
+```
+
+Use Rust 1.94.1 or newer. The image build is in [`deploy/README.md`](../deploy/README.md).
+
+## Configure a keeper
+
+`logkeeper keeper --config FILE` reads one JSON file.
+
+```json
+{ "keeper": "UUID", "zone": "eu-north-1a",
+  "listen": "0.0.0.0:5448", "metrics_listen": "127.0.0.1:9448", "data": "/var/lib/logkeeper",
+  "tls": { "certificate": "PATH", "private_key": "PATH", "ca": "PATH" },
+  "history": { "keys": ["/etc/logkeeper/history-0000.pk8"] },
+  "clients": ["urn:logkeeper:client:NAME"], "writers": ["urn:logkeeper:client:NAME"],
+  "limits": { "stream_quota_bytes": 8589934592, "max_record_bytes": 33554432,
+              "round_bytes_per_stream": 4194304, "round_requests": 64 } }
+```
+
+- `keeper` is the UUID in the certificate's URI SAN `urn:logkeeper:keeper:UUID`. The keeper
+  refuses to start when they differ.
+- `tls` is mutual TLS 1.3. Clients present a certificate whose URI SAN is `urn:logkeeper:client:NAME`.
+  A name in `clients` may read, and a name in `writers` may also create, seal, append, trim
+  and delete. RTDB and the repairer need both.
+- `history.keys` are Ed25519 PKCS#8 files (DER). The last is the keeper's newest key, and the
+  keeper signs everything it commits with it. Keep older keys while any chain still names them.
+  A key equal to the TLS key or the attestation key is refused. Keep these files beside the
+  journal: a keeper that loses its disk is a new keeper, with a new UUID and key.
+- `data` holds the WAL, the packs, the index and the per-stream ledgers. Put it on a local
+  disk that honors `fsync`. Qualify the filesystem first ([qualification](../deploy/README.md#qualify-fsync)).
+- `limits` bound a stream's bytes, a record, the WAL bytes one stream may take in a round, and
+  the requests in a round.
+- `sync_mode` is `"full"` (default) or `"fsync"`. Only `"full"` survives power loss on macOS.
+- `clock` mounts the timed-original clock on a keeper that stages originals. See
+  [timed original keeper mounts](../deploy/README.md#timed-original-keeper-mounts). Leave it out
+  otherwise.
+- `metrics_listen` serves Prometheus text at `/metrics` over plain HTTP. Bind loopback and
+  scrape it with a node-local agent.
+
+## Run
+
+```sh
+logkeeper keeper --config /etc/logkeeper/keeper.json
+```
+
+The process serves until SIGINT or SIGTERM. A restart replays the WAL suffix after the last
+checkpoint before it serves, and it signs its committed links again if it restarted before
+a checkpoint. Upgrade one keeper at a time and check `logkeeper_streams` and the WAL round
+latency before the next. A rolling restart loses no committed data, and a keeper that is down
+leaves each stream with two copies, so do not stop a second keeper of any ensemble.
+
+## Start a journal
+
+Run once per journal, after every keeper serves.
+
+```sh
+logkeeper journal init --url URL --tls DIR --out anchor
+```
+
+- `URL` is `logkeeper+tls://HOST:PORT,HOST:PORT,...` or the same with `UUID@HOST:PORT`
+  entries. The UUIDs may be omitted: init learns each from the keeper's certificate.
+- `DIR` holds a writer's `certificate.pem`, `private-key.pem` and `ca.pem`.
+- The first three entries form the journal ensemble. Init asks each keeper for its roster entry
+  (its newest history key, attestation key and zone, signed by that key), builds the journal
+  genesis, creates the journal stream on the three keepers and writes the **anchor** file. It
+  never overwrites an existing anchor. Entries beyond the third join the roster as spares.
+- The command prints the named URL. Give consumers that URL and the anchor file unchanged;
+  every proof verifies against the anchor and a stream ID.
+
+Add or remove roster keepers afterwards, with the repairer's configuration:
+
+```sh
+logkeeper journal enroll --config repair.json --keeper UUID   # a new keeper, or a rotated key
+logkeeper journal retire --config repair.json --keeper UUID
+```
+
+To rotate a history key, add the new key file last in `history.keys`, restart the keeper and
+run `journal enroll` for it. Writers move each stream onto the new key. When the keeper's
+`logkeeper_history_keys{state="unreferenced"}` is nonzero for the old key, remove it from the
+configuration.
+
+## Repair
+
+A live writer replaces a lost keeper in its own streams, after 5 s without an answer. The
+repairer handles streams with no live writer.
+
+```json
+{ "tls": { "certificate": "PATH", "private_key": "PATH", "ca": "PATH" },
+  "journal_url": "logkeeper+tls://UUID@HOST:PORT,...", "anchor": "PATH",
+  "lane_timeout_secs": 5, "idle_after_secs": 60, "probe_secs": 1,
+  "metrics_listen": "127.0.0.1:9449" }
+```
+
+The certificate must be in every keeper's `writers` and `clients`. The URL names every roster
+keeper, spares included. Run one repairer.
+
+```sh
+logkeeper repair --config repair.json                  # probe loop
+logkeeper repair --config repair.json --lost UUID      # one pass for a declared keeper
+```
+
+The loop probes every keeper, declares one lost after `lane_timeout_secs` without a reply, and
+repairs its streams on every pass until none names it. For each stream that every reachable
+holder reports idle for `idle_after_secs`, it seals the stream above every promise, copies it to
+a spare chosen from the roster, and appends the `Reconfigure` link once the spare holds the
+whole history. It leaves an active stream to its writer. It then discards the departed copy and
+orphan learners. `--lost` runs one pass and fails while any stream still names the keeper.
+
+An outcome is one of: `reconfigured`, `discarded stale copies`, `no spare` (add a roster
+keeper in a zone with free capacity), `stream lost` (below), or `repair failed`, which a later
+pass retries. Replacing a keeper after a disk loss: start the replacement (it takes a new
+UUID), `journal enroll` it, run `repair --lost OLD`, then `journal retire OLD`.
+
+### Lost streams
+
+A stream that loses two of its three members is lost. Logkeeper does not recover it from a
+minority and never reuses its ID. Writers get `Unavailable`, `logkeeper_streams_lost` rises and
+`LogkeeperStreamLost` pages. A survivor holds the newest certified head a writer sent it,
+and serves its records, leaves and chain through that head. RTDB salvages into a successor
+stream, then you reclaim the survivor copy with `keeper forget` below.
+
+## Metrics and alerts
+
+Keeper series at `/metrics`:
+
+| Series | Meaning |
+| --- | --- |
+| `logkeeper_wal_round_seconds` | WAL round latency, sync and signature included |
+| `logkeeper_wal_uncheckpointed_bytes`, `..._limit_bytes` | WAL awaiting a checkpoint, and the limit that stops admission |
+| `logkeeper_disk_free_bytes`, `logkeeper_disk_total_bytes` | The data directory's file system |
+| `logkeeper_requests_total{kind,outcome}` | Requests by kind and outcome |
+| `logkeeper_streams{role}` | Streams held, by `member`, `learner`, `departed`, `deleted` and `lost` |
+| `logkeeper_stream_quota_used_ratio_max` | Fullest stream quota |
+| `logkeeper_ledger_incomplete_streams` | Streams whose ledger lacks leaves |
+| `logkeeper_certified_lag_records_max` | The most a stream's head leads its stored certified head |
+| `logkeeper_corrupt_total` | Corruption detected on read or replay |
+| `logkeeper_history_keys{state}` | Keys that are `newest`, `referenced` by a chain or `unreferenced` |
+
+The repairer exports `logkeeper_repair_keepers_lost`, `logkeeper_streams_degraded`,
+`logkeeper_streams_lost`, `logkeeper_repair_pending` and
+`logkeeper_reconfigurations_total{outcome}`. Scrape it as `job="logkeeper-repair"`.
+
+[`deploy/prometheus/logkeeper-alerts.yml`](../deploy/prometheus/logkeeper-alerts.yml) holds the
+alerts, and `logkeeper-alerts.test.yml` the `promtool test rules` cases. [`deploy/grafana/logkeeper.json`](../deploy/grafana/logkeeper.json)
+is the dashboard.
+
+| Alert | Do |
+| --- | --- |
+| `LogkeeperKeeperDown` | Restart it. Check the disk. Repair starts itself after `lane_timeout_secs`. |
+| `LogkeeperFsyncSlow` | The device is slow. Check it before it stalls admission. |
+| `LogkeeperNotAccepting` | Checkpoints lag the WAL. The keeper asks writers to retry. Check the disk. |
+| `LogkeeperDiskHeadroomLow`, `Critical` | Grow the disk or have the consumer trim. |
+| `LogkeeperStreamNearQuota` | Have the consumer trim. A full stream refuses appends with `Full`. |
+| `LogkeeperCorruption` | Run `keeper verify` on the keeper, then replace the keeper if it fails. |
+| `LogkeeperStreamsDegraded` | A stream has two copies. Check `logkeeper_repair_pending` and spare capacity. |
+| `LogkeeperStreamLost` | Page. Follow [lost streams](#lost-streams). |
+| `LogkeeperRepairStuck` | Streams wait on a writer that never repairs them. Check the repairer's log. |
+| `LogkeeperCertificationLagging` | Writers do not piggyback heads. A loss now would lose more than intended. |
+
+## Inspect, verify and forget
+
+These read a keeper's data directory directly. They take its directory lock, so they refuse a
+running keeper: stop it first. Each takes the keeper's configuration file.
+
+```sh
+logkeeper keeper inspect --config keeper.json [--stream UUID] [--json]
+logkeeper keeper verify  --config keeper.json [--json]
+logkeeper keeper forget  --config keeper.json --stream UUID
+```
+
+- `inspect` lists the streams with their view, role and chain tip. For one stream it prints its
+  chain, view, ledger and certified head.
+- `verify` checks WAL, pack and index checksums, each ledger root against its certified head
+  and the chain certificates. It exits nonzero when any check fails.
+- `forget` drops a lost stream's records and leaves on a stopped survivor and keeps the chain.
+  It refuses a copy that is already departed or deleted. Use it after the consumer has
+  salvaged the stream.
+
+## Develop locally
+
+```sh
+logkeeper dev --dir /tmp/lk [--keepers 3] [--principal urn:logkeeper:client:NAME]...
+```
+
+Needs a build with feature `testing`. It starts loopback keepers with a generated CA, runs
+`journal init`, writes `url`, `anchor` and `clients/NAME/{certificate.pem,private-key.pem,ca.pem}`
+under `DIR`, and prints the journal URL. A second run reuses them. The default principal is
+`urn:logkeeper:client:dev`. Stop it with SIGINT. In Rust tests use
+`logkeeper::stream::testing::Cluster` (`start`, or `in_memory` for a socketless cluster), which
+adds faults, a timed clock and `FaultJournal`.
+
+## Deploy
+
+[`deploy/terraform/logkeeper-cluster`](../deploy/terraform/logkeeper-cluster) runs three keepers,
+one per AZ, on EC2 NVMe instance store, with private DNS, AWS Private CA identities and a
+digest-pinned image. [`deploy/README.md`](../deploy/README.md) has the full procedure. In order:
+
+1. Build and push the image (`deploy/build-binaries.sh`, `deploy/tests/image.sh`).
+2. Instantiate the module and apply. The keepers mint their UUID and history key on first boot,
+   so Terraform cannot name them, and the module outputs the unnamed `keeper_endpoints`.
+3. Issue a writer identity with `deploy/issue-client.sh`.
+4. Run `deploy/init-journal.sh journal-init.json DIR` once. It runs `logkeeper journal init` and
+   writes the named URL and the anchor to two SSM parameters, which it refuses to overwrite.
+5. `terraform apply -refresh-only`. The module then outputs `journal_url` and `anchor`
+   (base64). Hand consumers those two and a client certificate, private key and CA.
+6. Wire the alerts and the dashboard, and run the repairer with a writer identity.
+
+To replace a keeper after a disk loss, replace only its instance, then follow the
+[repair](#repair) steps. A software upgrade changes one `image_digests` entry, restarts one
+host and checks the keeper before the next.
