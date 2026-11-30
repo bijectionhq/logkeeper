@@ -1,7 +1,7 @@
 # Study 119 · Stream journal
 
-[Target journal](../target-journal.md) sections 2, 3 and 6 specify the contract,
-the keeper protocol and the refinement mapping. This study checks when a
+[Target journal](../target-journal.md) sections 4 to 7, 10 and 16 specify the chained
+authority, reconfiguration, the keeper protocol, the contract and the refinement mapping. This study checks when a
 keeper acknowledgement can become visible to a caller. The
 [expected results](EXPECTED.md) give the bounds, witnesses and controls.
 

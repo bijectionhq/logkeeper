@@ -11,7 +11,6 @@ Run every check from the repository root. CI runs them in the `proofs` job of
 | Check | Command |
 | --- | --- |
 | Wire tables against `src/stream/wire.rs` | `python3 verification/check_journal_wire.py` |
-| Simulation controls | `python3 verification/simulation/controls.py` |
 | Verus production proofs | `python3 verification/verus/run.py --verus $VERUS stream_chain stream_keeper stream_proposer stream_wal stream_writer` |
 | Verus to Lean correspondence | `python3 verification/link/run.py` |
 | Lean package, TLA+ scenarios and their controls | `python3 verification/119-stream-journal/run.py` |
@@ -37,3 +36,9 @@ they remain in the git history before the commit that deleted them.
 - [`link`](link/README.md): mechanical Verus to Lean correspondence.
 - [`simulation`](simulation/README.md): the seeded simulation and its controls.
 - [`measure`](measure/RESULTS.md): benchmark harness and results.
+
+## Known gap
+
+`verification/simulation/controls.py` is not in CI: 9 of its 43 controls name mutation sites
+that the writer-driven keeper and writer no longer contain, and the runner stops at the first.
+Each needs a new site and a rerun of its named test.

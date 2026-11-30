@@ -34,7 +34,7 @@ docker buildx build --platform linux/arm64,linux/amd64 \
 docker buildx imagetools inspect "$RELEASE_IMAGE"
 ```
 
-Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digests` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration uses the JSON schema in [the stream journal spec](../verification/target-journal.md#formats-shared-by-the-keeper-writer-and-deployment).
+Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digests` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration uses the JSON schema in [the stream journal spec](../verification/target-journal.md#121-configuration).
 
 ## Bootstrap
 
@@ -130,7 +130,7 @@ Before a production rollout, qualify the default `i8g.large` on arm64 and every 
 
 Run a crash-and-recovery test with an independent observer that durably records each acknowledged append. Exercise process kill, abrupt host reset on the same disk, and torn writes around record and segment boundaries. After every recovery reconcile acknowledged records, their bytes and the reported floor with the observer. A graceful shutdown or a throughput benchmark cannot qualify power-loss behavior. Use AWS's documented persistence behavior as part of the evidence and obtain a failure-injection test or platform evidence covering device flush and abrupt power loss. Record any untested condition with the qualification result.
 
-Apply the [storage qualification matrix](../verification/target-journal.md#storage-premises-and-deployment-qualification)
+Apply the [storage qualification matrix](../verification/target-journal.md#151-storage-premises-and-deployment-qualification)
 at its named file sync, directory sync, and rename cut points. Capture the
 keeper's directory listing and compare every selected file against the
 observer before allowing background cleanup to run.

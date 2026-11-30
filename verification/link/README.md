@@ -100,6 +100,6 @@ are opaque byte slices at this boundary.
 The publication extractor covers the fallible calls in
 `new_segment`, `start_rotation`, `Pack::sync`, `Checkpoint::write`, and
 `atomic_file`. Lean checks their sequence against the WAL publication model.
-The [storage qualification matrix](../target-journal.md#storage-premises-and-deployment-qualification)
+The [storage qualification matrix](../target-journal.md#151-storage-premises-and-deployment-qualification)
 records the premises for file sync, directory sync, and atomic rename, and
 the CRC-32 dependency premise.

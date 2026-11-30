@@ -46,6 +46,12 @@ and enables one mutation per invocation of the named test.
 python3 verification/simulation/controls.py
 ```
 
+Nine of the 43 controls (`send-unassigned-retry`, `decode-missing-seal-proposal`,
+`charge-append-duplicate`, `sync-past-seed`, `append-gap`, `head-above-tail`, `learner-votes`,
+`early-wal-reply` and `retry-fills-gaps`) name mutation sites that the
+keeper and writer no longer contain, so the runner stops at the first of them until they are
+re-pointed.
+
 Each control changes one guard in a test build and requires the named
 assertion to fail. Logs are under `verification/simulation/.results/`.
 The [keeper I/O controls](../verus/stream_keeper/runtime-controls.py) cover

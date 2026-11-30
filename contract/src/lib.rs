@@ -1,7 +1,7 @@
 //! The journal contract: the whole interface a consumer of an ordered, fenced stream journal sees.
 //!
 //! A journal is a set of streams. A stream is a totally ordered, durable, fenced sequence of opaque records.
-//! The semantics of every verb and the five contract properties are in Logkeeper's `verification/target-journal.md`, section 2.
+//! The semantics of every verb and the five contract properties are in Logkeeper's `verification/target-journal.md`, section 10.1.
 //! Implementations: an in-memory reference, a single-file reference, and Logkeeper's writer client.
 
 use bytes::Bytes;

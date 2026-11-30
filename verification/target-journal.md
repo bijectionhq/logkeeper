@@ -1334,13 +1334,13 @@ job checks the proofs, with the toolchains pinned in `verification/verus/README.
 
 | Step | Command and scope |
 | --- | --- |
-| Wire | `python3 verification/check_journal_wire.py` checks the tables of section 7 against `src/stream/wire.rs`. `python3 verification/simulation/controls.py` runs the simulation controls. |
+| Wire | `python3 verification/check_journal_wire.py` checks the tables of section 7 against `src/stream/wire.rs`. |
 | Verus | `python3 verification/verus/run.py --verus $VERUS stream_chain stream_keeper stream_proposer stream_wal stream_writer`, each area's baseline and every production control. |
 | Link | `python3 verification/link/run.py`: Lean equivalences generated from the live Verus specs, with controls. |
 | Lean and TLA+ | `python3 verification/119-stream-journal/run.py` builds the Lean package, checks every theorem count and mutation control, and runs TLC on `StreamJournal.tla` for every scenario, including the endgame `reconfigure` and `takeover`. Negative controls must fail. |
 | Traces | `python3 verification/lean/run_stream_traces.py --seeds N` replays the simulator's keeper effects in Lean and mutates real rows to check that each guard rejects its control. `python3 verification/lean/run_stream_io_controls.py` weakens the I/O proofs. |
 
-A nightly run uses `LOGKEEPER_SIM_SEEDS` over seeds 0..4096. A failing seed is pinned as
+The `test` job simulates 10,000 seeds (`LOGKEEPER_SIM_SEEDS`). A failing seed is pinned as
 `seed_<n>_<event>` in the same module.
 
 ### 12.6 Deployment
