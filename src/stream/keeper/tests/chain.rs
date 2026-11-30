@@ -1224,6 +1224,139 @@ fn large_history_proofs_yield_to_an_unrelated_write_after_restart() {
 }
 
 #[test]
+fn the_first_append_after_restart_replays_only_the_torn_ledger_tail() {
+    const CHECKPOINTED: u64 = 3 * ledger::FRONTIER_INTERVAL;
+    const PUBLISHED: u64 = CHECKPOINTED + 37;
+    const SURVIVED: u64 = 11;
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    let first = seal_link(*A);
+    let bulk = vec![b"old".as_slice(); CHECKPOINTED as usize];
+    assert!(matches!(
+        test.send(entries(
+            *A,
+            1,
+            1,
+            vec![Entry::Link(first.clone()), records(&bulk)],
+            CHECKPOINTED,
+            1,
+        )),
+        Reply::Appended {
+            tail: Lsn(CHECKPOINTED),
+            ..
+        }
+    ));
+    assert_eq!(
+        test.send(trim(*A, 1, CHECKPOINTED)),
+        Reply::Trimmed {
+            floor: Lsn(CHECKPOINTED + 1)
+        }
+    );
+    let tail = [b"retained".as_slice(); (PUBLISHED - CHECKPOINTED) as usize];
+    assert!(matches!(
+        test.send(entries(
+            *A,
+            1,
+            CHECKPOINTED + 1,
+            vec![records(&tail)],
+            PUBLISHED,
+            1
+        )),
+        Reply::Appended {
+            tail: Lsn(PUBLISHED),
+            ..
+        }
+    ));
+    let path = test
+        .dir
+        .path()
+        .join("history")
+        .join(format!("{:032x}.leaves", A.0));
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    let record_bytes = file.metadata().unwrap().len() / PUBLISHED;
+    file.set_len((CHECKPOINTED + SURVIVED) * record_bytes + 1)
+        .unwrap();
+    drop(file);
+
+    let mut test = reopen(test);
+    let next = PUBLISHED + 1;
+    let reply = &test.signed([entries(*A, 1, next, vec![records(&[b"new"])], next, 1)])[0];
+    let mut payloads = bulk;
+    payloads.extend(tail);
+    payloads.push(b"new");
+    let expected = Statement::Head(TreeHead {
+        stream: *A,
+        size: next,
+        root: root(*A, &payloads),
+        link: LinkIndex(1),
+        digest: first.digest(),
+    });
+    assert!(matches!(reply, Reply::Appended { tail, .. } if *tail == Lsn(next)));
+    assert_eq!(statements(reply), vec![expected.clone()]);
+    assert_eq!(
+        shares(reply)[0].verify(&expected, &member(MEMBERS[0]).key),
+        Ok(())
+    );
+    assert_eq!(test.engine.ledger.replayed_leaves(*A), SURVIVED);
+    assert_eq!(fs::metadata(path).unwrap().len(), next * record_bytes);
+}
+
+#[test]
+fn a_failed_wal_round_cannot_publish_a_ledger_frontier() {
+    const SIZE: u64 = ledger::FRONTIER_INTERVAL;
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    let first = seal_link(*A);
+    let old = vec![b"interrupted".as_slice(); SIZE as usize];
+    let (pending, _replies): (VecDeque<_>, Vec<_>) = [
+        entries(
+            *A,
+            1,
+            1,
+            vec![Entry::Link(first.clone()), records(&old)],
+            SIZE,
+            1,
+        ),
+        Request::Leaves {
+            stream: *A,
+            from: Lsn(1),
+            max: 1,
+        },
+        trim(*A, 1, SIZE),
+    ]
+    .into_iter()
+    .map(|request| work(&CLIENT, request))
+    .unzip();
+    test.engine.wal.retain_unsynced = Some(0);
+    assert!(test.engine.process(pending).is_err());
+    let path = test
+        .dir
+        .path()
+        .join("history")
+        .join(format!("{:032x}.leaves", A.0));
+    assert!(fs::metadata(&path).unwrap().len() > 0);
+    assert!(!path.with_extension("frontier").exists());
+
+    let mut test = reopen(test);
+    let reply = &test.signed([entries(
+        *A,
+        1,
+        1,
+        vec![Entry::Link(first.clone()), records(&[b"replacement"])],
+        1,
+        1,
+    )])[0];
+    assert!(statements(reply).contains(&Statement::Head(TreeHead {
+        stream: *A,
+        size: 1,
+        root: root(*A, &[b"replacement"]),
+        link: LinkIndex(1),
+        digest: first.digest(),
+    })));
+    assert_eq!(test.engine.ledger.replayed_leaves(*A), 0);
+}
+
+#[test]
 fn sync_leaves_fill_the_ledger_against_the_certified_head() {
     let mut learner = harness(JOINER);
     let stream = *A;
@@ -1268,9 +1401,16 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
     let leaves = vec![leaf(stream, 1, b"a"), leaf(stream, 2, b"b")];
     let certified = head(root(stream, &payloads));
     // Leaves that disagree with the certified root stay out of the ledger.
-    learner.send(sync(
+    let rejected = learner.signed([sync(
         certified.clone(),
         vec![leaf(stream, 1, b"a"), leaf(stream, 2, b"forged")],
+    )]);
+    assert!(matches!(
+        &rejected[0],
+        Reply::Synced {
+            admission: None,
+            ..
+        }
     ));
     assert_eq!(
         learner.send(Request::Leaves {
@@ -1341,6 +1481,165 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         panic!("missing learner copy");
     };
     assert!(view.ledger_complete);
+}
+
+#[test]
+fn an_incremental_seed_admits_only_after_the_published_floor_is_durable() {
+    const HELD: u64 = 37;
+    const FLOOR: u64 = 2 * ledger::FRONTIER_INTERVAL + 719;
+    let stream = *A;
+    let first = seal_link(stream);
+    let mut learner = harness(JOINER);
+    assert_eq!(
+        learner.send(Request::Join {
+            stream,
+            authority: authority(stream, std::slice::from_ref(&first)),
+        }),
+        Reply::Joined
+    );
+    let seal = |epoch| Request::Seal {
+        stream,
+        epoch: Epoch(epoch),
+        proposal: 1,
+        chain_head: LinkIndex(1),
+        certified: None,
+    };
+    let sync = |epoch, floor, entries, leaves, head, complete, certified| Request::Sync {
+        stream,
+        epoch: Epoch(epoch),
+        floor: Lsn(floor),
+        from: Lsn(floor),
+        entries,
+        leaves,
+        head: Lsn(head),
+        chain_head: LinkIndex(1),
+        complete,
+        certified,
+    };
+    learner.send(seal(1));
+    learner.send(sync(
+        1,
+        1,
+        vec![records(&[b"history".as_slice(); HELD as usize])],
+        vec![],
+        HELD,
+        true,
+        None,
+    ));
+    assert_eq!(
+        learner.send(trim(stream, 1, 20)),
+        Reply::Trimmed { floor: Lsn(21) }
+    );
+    learner.send(seal(2));
+
+    let leaves_path = learner
+        .dir
+        .path()
+        .join("history")
+        .join(format!("{:032x}.leaves", stream.0));
+    let seed_path = leaves_path.with_extension("seed");
+    let record_bytes = fs::metadata(&leaves_path).unwrap().len() / HELD;
+    let prefix: Vec<Leaf> = (1..FLOOR).map(|at| leaf(stream, at, b"history")).collect();
+    for page in prefix.chunks(317) {
+        assert!(matches!(
+            &learner.signed([sync(
+                2,
+                FLOOR,
+                vec![],
+                page.to_vec(),
+                FLOOR - 1,
+                false,
+                None
+            )])[0],
+            Reply::Synced {
+                admission: None,
+                ..
+            }
+        ));
+    }
+    assert_eq!(
+        fs::metadata(&seed_path).unwrap().len(),
+        (FLOOR - 1 - HELD) * record_bytes
+    );
+    assert_eq!(
+        fs::metadata(&leaves_path).unwrap().len(),
+        HELD * record_bytes
+    );
+
+    let retained = leaf(stream, FLOOR, b"retained");
+    let hashes: Vec<_> = prefix.iter().chain([&retained]).map(Leaf::hash).collect();
+    let statement = Statement::Head(TreeHead {
+        stream,
+        size: FLOOR,
+        root: merkle::root(&hashes),
+        link: LinkIndex(1),
+        digest: first.digest(),
+    });
+    let certified = Certified {
+        head: Certificate {
+            shares: MEMBERS[..2]
+                .iter()
+                .map(|&keeper| {
+                    sign_round(
+                        &test_signer(keeper),
+                        keeper,
+                        std::slice::from_ref(&statement),
+                    )
+                    .pop()
+                    .unwrap()
+                })
+                .collect(),
+            statement,
+        },
+        links: vec![],
+    };
+    let complete = sync(
+        2,
+        FLOOR,
+        vec![records(&[b"retained"])],
+        vec![],
+        FLOOR,
+        true,
+        Some(certified),
+    );
+    let admission = Statement::Admission {
+        previous: first.digest(),
+        member: member(JOINER),
+    };
+    let check_admission = |reply: &Reply| {
+        let Reply::Synced {
+            tail: Lsn(FLOOR),
+            admission: Some(share),
+            ..
+        } = reply
+        else {
+            panic!("the exact seed is durable before the learner admits itself: {reply:?}");
+        };
+        assert_eq!(share.verify(&admission, &member(JOINER).key), Ok(()));
+    };
+    check_admission(&learner.signed([complete.clone()])[0]);
+    assert!(!seed_path.exists());
+
+    let file = OpenOptions::new().write(true).open(&leaves_path).unwrap();
+    file.set_len((FLOOR - 1) * record_bytes + 1).unwrap();
+    drop(file);
+    let mut learner = reopen(learner);
+    check_admission(&learner.signed([complete])[0]);
+    assert_eq!(learner.engine.ledger.replayed_leaves(stream), 0);
+    let mut expected = prefix;
+    expected.push(retained);
+    for page in expected.chunks(ledger::LEAF_PAGE) {
+        assert_eq!(
+            learner.send(Request::Leaves {
+                stream,
+                from: page[0].at,
+                max: page.len() as u32,
+            }),
+            Reply::Leaves {
+                leaves: page.to_vec()
+            }
+        );
+    }
 }
 
 #[test]
