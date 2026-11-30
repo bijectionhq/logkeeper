@@ -1163,7 +1163,7 @@ struct ReplyRecords {
 struct RefusalFrame {
     #[prost(
         oneof = "RefusalBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15"
     )]
     body: Option<RefusalBody>,
 }
@@ -1196,6 +1196,8 @@ enum RefusalBody {
     Stale(RefusalStale),
     #[prost(message, tag = "14")]
     Departed(Empty),
+    #[prost(message, tag = "15")]
+    Busy(Empty),
 }
 
 #[derive(Clone, Message)]
@@ -1480,6 +1482,7 @@ impl From<&Refusal> for RefusalFrame {
                 links: encode_links(links),
             }),
             Refusal::Departed => RefusalBody::Departed(Empty {}),
+            Refusal::Busy => RefusalBody::Busy(Empty {}),
         };
         Self { body: Some(body) }
     }
@@ -1521,6 +1524,7 @@ impl TryFrom<RefusalFrame> for Refusal {
                     links: decode_links(body.links)?,
                 },
                 RefusalBody::Departed(_) => Self::Departed,
+                RefusalBody::Busy(_) => Self::Busy,
             },
         )
     }
@@ -1869,6 +1873,7 @@ mod tests {
                 links: vec![certified_link(stream)],
             },
             Refusal::Departed,
+            Refusal::Busy,
         ]
     }
 

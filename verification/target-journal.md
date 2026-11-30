@@ -961,6 +961,7 @@ mutation. The keeper also persists its tombstone.
 | `Unauthorized` | The request failed authorization, policy or chain validation. |
 | `Stale { links: Vec<CertifiedLink> }` | This keeper's committed chain is newer: its certified links after the caller's follow (section 5.5). |
 | `Departed` | This keeper no longer serves the stream, except chain reads. |
+| `Busy` | The keeper has exhausted its ordinary `Read` or `Recover` payload budget. The caller can retry or use another keeper when its protocol allows. |
 
 `certified` in `Seal`, `Sync` and `Append` is the newest certified head and the link
 certificates a writer piggybacks (`Certified { head: Certificate, links: Vec<CertifiedLink> }`).
@@ -1339,6 +1340,8 @@ The keeper serves Prometheus text at `/metrics` on `metrics_listen`, over plain 
 | Keeper metric | Type |
 | --- | --- |
 | `logkeeper_wal_round_seconds` (sync and round signature included) | histogram |
+| `logkeeper_mutation_before_wal_seconds` (keeper queue entry to first WAL write) | histogram |
+| `logkeeper_payload_reads_outstanding`, `logkeeper_payload_read_charged_bytes` | gauge |
 | `logkeeper_wal_uncheckpointed_bytes`, `logkeeper_wal_uncheckpointed_limit_bytes` | gauge |
 | `logkeeper_disk_free_bytes`, `logkeeper_disk_total_bytes` | gauge |
 | `logkeeper_requests_total{kind, outcome}` | counter |
@@ -1478,6 +1481,32 @@ segments. One write and sync cover a round's mutations, and the round's signatur
 4.4) is computed after that sync and before the replies. Recovery cuts a torn final frame
 and discards incomplete entries. A continuation marker carries unfinished fragments across
 a physical rollover. A fresh segment opened after recovery starts without those fragments.
+
+The WAL thread authorizes ordinary `Read` and `Recover` in that same decision order and captures the exact floor, served head, record locations and recovery links at the decision.
+Only a successful round publishes the plans to the keeper's payload worker.
+The worker opens packs, reads contiguous runs, checks each record's checksum and assembles the reply.
+A page can stop at 4,096 records, 16 distinct packs or the page byte limit, and continues at the next LSN.
+Recover includes the links before the next returned record, plus the links at the tail when the page reaches it.
+The keeper handles empty replies and any Read watch on the decision thread.
+
+Requests still enter the shared envelope queue and count toward the ordinary round admission limit.
+The keeper attempts up to eight payload plans per WAL round and admits up to eight outstanding payload jobs across rounds.
+The keeper charges the stored record bytes, including timed evidence, 20 bytes per record and the recovery link metadata against a shared 256 MiB budget.
+Recover also reserves up to one frame of encoding scratch, scaled to the projected reply size.
+The projection of recovery links is capped at one frame of metadata charges.
+The slot and byte charges cover queued plans, worker buffers and completed replies through server egress, including pipelined and enveloped replies.
+An in-process call transfers ownership of the reply to its caller on return.
+A full budget yields `Busy` for that page, preserving every other reply in an envelope.
+Ordinary payload calls use exclusive pooled TCP connections, so a slow page and its egress do not hold the shared mutation connection.
+Explicit envelopes keep their request and reply ordering.
+The worker and checkpoint still share the keeper's underlying I/O resources.
+
+Page plans borrow pending bytes or pin immutable pack locations before releasing the record lock.
+The checkpoint installs the new locations before preserving an open handle for any pinned old pack and unlinking it.
+An admitted read can finish from that handle after a trim, replacement or deletion.
+New reads use the new view, and deletion still waits for durable retirement of pack names.
+Physical reclamation of an unlinked inode can wait for the admitted reads to release their handles.
+Proof work, certified-suffix validation and ledger I/O retain their existing admission paths.
 
 At a boundary between admissions, a background worker copies pending retained and staged
 records into a shared extent pack. The worker appends one checksummed row for each changed

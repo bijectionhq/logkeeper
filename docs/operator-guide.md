@@ -165,6 +165,8 @@ Keeper series at `/metrics`:
 | Series | Meaning |
 | --- | --- |
 | `logkeeper_wal_round_seconds` | WAL round latency, sync and signature included |
+| `logkeeper_mutation_before_wal_seconds` | Time from submission to the keeper queue to the mutation's first WAL write, including queue backpressure, admission and decisions |
+| `logkeeper_payload_reads_outstanding`, `logkeeper_payload_read_charged_bytes` | Payload slots and byte charges held through read execution and reply delivery |
 | `logkeeper_wal_uncheckpointed_bytes`, `..._limit_bytes` | WAL awaiting a checkpoint, and the limit that stops admission |
 | `logkeeper_disk_free_bytes`, `logkeeper_disk_total_bytes` | The data directory's file system |
 | `logkeeper_requests_total{kind,outcome}` | Requests by kind and outcome |
@@ -174,6 +176,11 @@ Keeper series at `/metrics`:
 | `logkeeper_certified_lag_records_max` | The most a stream's head leads its stored certified head |
 | `logkeeper_corrupt_total` | Corruption detected on read or replay |
 | `logkeeper_history_keys{state}` | Keys that are `newest`, `referenced` by a chain or `unreferenced` |
+
+Compare the p99 of `logkeeper_mutation_before_wal_seconds` with the p99 of `logkeeper_wal_round_seconds` on the same keeper.
+A rise in the first metric with a steady WAL histogram places the delay before the first WAL write.
+Check the payload gauges and `logkeeper_requests_total{kind=~"read|recover",outcome="busy"}` for read admission pressure.
+The first histogram counts each mutation that reaches its first WAL write, and the second counts rounds that finish writing, syncing and signing.
 
 The repairer exports `logkeeper_repair_keepers_lost`, `logkeeper_streams_degraded`,
 `logkeeper_streams_lost`, `logkeeper_repair_pending` and

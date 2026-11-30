@@ -66,6 +66,7 @@ struct IndexUsage {
 struct PackUsage {
     rows: usize,
     bytes: u64,
+    extent: Option<Arc<Extent>>,
 }
 
 impl IndexUsage {
@@ -89,8 +90,10 @@ impl IndexUsage {
         }
     }
 
-    fn set_pack_size(&mut self, seq: u64, bytes: u64) {
-        self.packs.get_mut(&seq).expect("indexed pack").bytes = bytes;
+    fn set_pack(&mut self, extent: Arc<Extent>, bytes: u64) {
+        let pack = self.packs.get_mut(&extent.sequence).expect("indexed pack");
+        pack.bytes = bytes;
+        pack.extent = Some(extent);
         self.packed_bytes += bytes;
     }
 }
@@ -447,10 +450,7 @@ impl Checkpoint {
             self.orphan_packs.retain(|orphan| orphan != &path);
         }
         let mut pack = Pack {
-            extent: Arc::new(Extent {
-                sequence: next,
-                path,
-            }),
+            extent: Arc::new(Extent::new(next, path)),
             output: None,
             offset: 0,
             rewrite,
@@ -494,7 +494,7 @@ impl Checkpoint {
             }
         }
         if pack.output.is_some() {
-            self.usage.set_pack_size(next, pack.offset);
+            self.usage.set_pack(pack.extent.clone(), pack.offset);
         }
         pack.sync(root)?;
 
@@ -551,7 +551,12 @@ impl Checkpoint {
             if let Entry::Occupied(entry) = self.usage.packs.entry(seq)
                 && entry.get().rows == 0
             {
-                fs::remove_file(pack_path(root, seq))?;
+                entry
+                    .get()
+                    .extent
+                    .as_ref()
+                    .expect("indexed extent")
+                    .retire()?;
                 self.usage.packed_bytes -= entry.remove().bytes;
                 removed = true;
             }
@@ -658,8 +663,8 @@ impl Checkpoint {
             index.usage.add(&usage);
             index.streams.insert(stream, Indexed { snapshot, usage });
         }
-        for (seq, (_, size)) in packs {
-            index.usage.set_pack_size(seq, size);
+        for (extent, size) in packs.into_values() {
+            index.usage.set_pack(extent, size);
         }
         Ok(Some((next, index, states)))
     }
@@ -694,13 +699,7 @@ impl PackReader<'_> {
                     Entry::Vacant(entry) => {
                         let path = pack_path(self.root, seq);
                         let size = fs::metadata(&path)?.len();
-                        entry.insert((
-                            Arc::new(Extent {
-                                sequence: seq,
-                                path,
-                            }),
-                            size,
-                        ))
+                        entry.insert((Arc::new(Extent::new(seq, path)), size))
                     }
                 };
                 if !extent_fits(seq, self.next, offset, len, MAX_FRAME_BYTES, *size) {

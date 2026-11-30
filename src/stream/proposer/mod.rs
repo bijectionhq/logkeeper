@@ -234,9 +234,11 @@ pub(in crate::stream) fn map_refusal(refusal: Refusal) -> JournalError {
         // A stale or departed member no longer governs the stream. The
         // election follows a stale refusal's verified links, and the writer
         // locates the stream again after `Unavailable`.
-        Refusal::NotSynced | Refusal::Unauthorized | Refusal::Stale { .. } | Refusal::Departed => {
-            JournalError::Unavailable
-        }
+        Refusal::NotSynced
+        | Refusal::Unauthorized
+        | Refusal::Stale { .. }
+        | Refusal::Departed
+        | Refusal::Busy => JournalError::Unavailable,
     }
 }
 

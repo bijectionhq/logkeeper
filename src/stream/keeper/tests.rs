@@ -305,16 +305,7 @@ fn bare(reply: Reply) -> Reply {
 }
 
 fn work(identity: &Identity, request: Request) -> (Work, oneshot::Receiver<Response>) {
-    let (done, result) = oneshot::channel();
-    (
-        Work {
-            request,
-            identity: identity.clone(),
-            done,
-            pending: None,
-        },
-        result,
-    )
+    Work::new(identity, request)
 }
 
 struct Harness {
@@ -1556,12 +1547,155 @@ fn corrupt_extent_cannot_supply_a_read() {
     file.seek(SeekFrom::End(-1)).unwrap();
     file.write_all(b"!").unwrap();
     let (work, mut result) = work(&CLIENT, read(*A, 1));
-    let error = test.engine.process(VecDeque::from([work])).unwrap_err();
-    assert_eq!(error.to_string(), "stream extent checksum mismatch");
+    test.engine.process(VecDeque::from([work])).unwrap();
+    assert_eq!(
+        result.try_recv().unwrap().0,
+        Err(TransportError::Unreachable)
+    );
+}
+
+#[test]
+fn blocked_payload_reads_keep_their_cut_across_trim_and_pack_retirement() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.writer(*B);
+    test.send(append(*A, 1, 1, &[b"committed", b"accepted"], 1));
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    let path = pack_files(test.dir.path()).pop().unwrap();
+
+    let (started, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    test.engine.reads.gate = Some((started, resume));
+    test.engine
+        .reads
+        .start(test.engine.metrics.clone())
+        .unwrap();
+    let mut reads = Vec::new();
+    let mut round = VecDeque::new();
+    for request in [read(*A, 1), recover(*A, 1, 1)]
+        .into_iter()
+        .cycle()
+        .take(read_io::READ_JOBS)
+    {
+        let (work, answer) = work(&CLIENT, request);
+        round.push_back(work);
+        reads.push(answer);
+    }
+    let (extra, mut refused) = work(&CLIENT, read(*A, 1));
+    let (write, mut ack) = work(&CLIENT, append(*B, 1, 1, &[b"independent"], 1));
+    round.extend([extra, write]);
+    let before = test.engine.wal.rounds.len();
+    test.engine.process(round).unwrap();
+    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(test.engine.wal.rounds.len(), before + 1);
     assert!(matches!(
-        result.try_recv(),
-        Err(oneshot::error::TryRecvError::Closed)
+        ack.try_recv().unwrap().0,
+        Ok(Reply::Appended { tail: Lsn(1), .. })
     ));
+    assert_eq!(
+        refused.try_recv().unwrap().0,
+        Ok(Reply::Refused(Refusal::Busy))
+    );
+    for read in &mut reads {
+        assert!(matches!(
+            read.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    assert!(matches!(
+        test.send(append(*B, 1, 2, &[b"later"], 2)),
+        Reply::Appended { tail: Lsn(2), .. }
+    ));
+
+    test.send(trim(*A, 1, 1));
+    assert_eq!(
+        test.send(read(*A, 1)),
+        Reply::Refused(Refusal::BelowFloor { floor: Lsn(2) })
+    );
+    test.send(delete_link(*A, 2));
+    test.send(deletion(*A, 2));
+    assert!(!path.exists());
+    assert_eq!(
+        test.send(recover(*A, 1, 2)),
+        Reply::Refused(Refusal::Deleted)
+    );
+
+    release.send(()).unwrap();
+    let mut held = Vec::new();
+    for (index, read) in reads.into_iter().enumerate() {
+        let (answer, _, credit) = read.blocking_recv().unwrap();
+        let expected = if index % 2 == 0 {
+            page(1, 1, &[(1, b"committed")])
+        } else {
+            Reply::Entries {
+                floor: Lsn(1),
+                head: Lsn(1),
+                entries: records_entries(vec![
+                    Bytes::from_static(b"committed"),
+                    Bytes::from_static(b"accepted"),
+                ]),
+            }
+        };
+        assert_eq!(answer.as_ref(), Ok(&expected));
+        held.push((answer, credit));
+    }
+    assert_eq!(test.engine.reads.outstanding().0, read_io::READ_JOBS);
+    assert_eq!(test.send(read(*B, 1)), Reply::Refused(Refusal::Busy));
+    drop(held);
+    assert_eq!(test.engine.reads.outstanding(), (0, 0));
+    let (work, answer) = work(&CLIENT, read(*B, 1));
+    test.engine.process(VecDeque::from([work])).unwrap();
+    assert_eq!(
+        answer.blocking_recv().unwrap().0,
+        Ok(page(1, 2, &[(1, b"independent"), (2, b"later")]))
+    );
+}
+
+#[test]
+fn payload_byte_budget_is_independent_of_worker_slots() {
+    let reads = read_io::Reads::default();
+    let budget = 4 * codec::MAX_FRAME_BYTES;
+    let held = reads.charge(reads.slot().unwrap(), budget).unwrap();
+    assert_eq!(reads.outstanding(), (1, budget));
+    assert!(reads.charge(reads.slot().unwrap(), 1).is_none());
+    assert_eq!(reads.outstanding(), (1, budget));
+    drop(held);
+    assert!(reads.charge(reads.slot().unwrap(), 1).is_some());
+    assert_eq!(reads.outstanding(), (0, 0));
+}
+
+#[test]
+fn recover_includes_tail_links_only_when_its_page_reaches_the_tail() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"first", b"last"], 2));
+    let request = delete_link(*A, 2);
+    let Request::Append { entries, .. } = &request else {
+        unreachable!();
+    };
+    let link = entries[0].clone();
+    assert!(matches!(test.send(request), Reply::Appended { .. }));
+
+    let mut recover = |from, max| {
+        test.signed([Request::Recover {
+            stream: *A,
+            epoch: Epoch(1),
+            from: Lsn(from),
+            max,
+        }])
+        .pop()
+        .unwrap()
+    };
+    let expected = |entries| Reply::Entries {
+        floor: Lsn(1),
+        head: Lsn(2),
+        entries,
+    };
+    let run = |bytes| Entry::Records(vec![Bytes::from_static(bytes)]);
+    assert_eq!(recover(1, 1), expected(vec![run(b"first")]));
+    assert_eq!(recover(2, 1), expected(vec![run(b"last"), link.clone()]));
+    assert_eq!(recover(3, 0), expected(vec![link]));
+    assert_eq!(recover(4, 1), expected(Vec::new()));
 }
 
 fn rounds_for_envelopes(batched: bool) -> usize {
