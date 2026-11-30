@@ -113,7 +113,10 @@ impl Writer {
             timing.exclusive_cutoff_micros == original.exclusive_cutoff_micros
                 && timing.receiver_certificate_sha256 == original.receiver_certificate_sha256
         });
-        if !timed || leaf.payload_sha256 != original.payload_sha256 {
+        if !timed
+            || leaf.writer_epoch != original.epoch
+            || leaf.payload_sha256 != original.payload_sha256
+        {
             return Err(JournalError::Unavailable);
         }
         Ok(inclusion)

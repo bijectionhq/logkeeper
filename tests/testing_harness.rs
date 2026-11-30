@@ -340,6 +340,39 @@ async fn h4_timed_originals_prove_and_miss_their_cutoff_on_demand() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_timed_original_proofs_bind_the_requested_epoch() {
+    let cluster = Cluster::in_memory(Options::new([APP]).timed())
+        .await
+        .unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 0).await;
+    let payload = record("timed original");
+    let original = timed_original(&cluster, stream, 1, &payload, now_micros() + 60_000_000);
+    let accepted = within(writer.append_timed_original(original, payload.clone()))
+        .await
+        .unwrap();
+
+    let successor = cluster.journal(APP).unwrap();
+    assert_eq!(within(successor.seal(stream, Epoch(2))).await, Ok(Lsn(1)));
+    let wrong_epoch = TimedOriginal {
+        epoch: Epoch(2),
+        ..original
+    };
+    assert_eq!(
+        within(successor.prove_timed_original(wrong_epoch)).await,
+        Err(JournalError::Unavailable)
+    );
+    assert_eq!(
+        within(successor.append_timed_original(wrong_epoch, payload)).await,
+        Err(JournalError::Unavailable)
+    );
+    let recovered = within(successor.prove_timed_original(original))
+        .await
+        .unwrap();
+    assert_eq!(recovered.verify(cluster.anchor()), Ok(&accepted.leaf));
+}
+
 // H5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h5_foreign_tampered_and_independent_anchors_are_refused() {

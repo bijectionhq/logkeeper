@@ -822,8 +822,8 @@ conflict rules and grow the contract.
 
 - `Writer::append_timed_original(original, payload) -> Inclusion` runs under the calling
   writer's sealed epoch. No session is involved.
-- `Writer::prove_timed_original(original) -> Inclusion` works from any reader, including
-  after the writer has been replaced, and verifies under the anchor.
+- `Writer::prove_timed_original(original) -> Inclusion` works from any reader, including after the writer has been replaced, and verifies under the anchor.
+  The verified leaf binds the requested stream, position, writer epoch, payload digest, cutoff and receiver certificate.
 - A timed original is its own entry, `Timed { evidence, payload }`. It is never part of a
   batch, because its evidence binds one payload, one position and one cutoff.
 - The writer reserves the position. Typically that position is `companion + 1`,
