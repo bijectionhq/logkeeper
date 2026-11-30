@@ -159,28 +159,40 @@ if cmp -s "$fixture/replacement/keeper/history-0000.pk8" "$fixture/first-history
 fi
 echo "Keeper JSON exactly matches the deployment format"
 
-project_timing() {
+project_clock() {
     bash -c '
         source "$1/keeper.sh"
-        timed_store=$2
-        sync() { [[ $1 == -f && $2 == "$timed_store" ]]; }
-        prepare_timed_original "$timed_store" "$fixture/runtime" "$fixture/timed"
-    ' bash "$module" "$fixture/replacement"
+        prepare_clock "$fixture/runtime" "$fixture/timed"
+    ' bash "$module"
 }
 
+clock='{
+    "signer_pkcs8_file": "/run/logkeeper-timed-original/signer.der",
+    "receiver_certificate_file": "/run/logkeeper-timed-original/receiver.json",
+    "receiver_issuer_key": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],
+    "deployment": "00000000-0000-4000-8000-0000000000d0",
+    "source": "00000000-0000-4000-8000-0000000000e0",
+    "cell": "cell-1",
+    "rtdb_image": "rtdb@sha256:fixture",
+    "service_scope": "scope",
+    "clock_socket": "/run/logkeeper-timed-clock/clock.sock",
+    "clock_verification_key": [32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1],
+    "clock_timeout_ms": 100
+}'
 mkdir "$fixture/timed"
-printf '%s\n' '{"trust_file":"/run/logkeeper-timed-original/trust.json"}' \
-    > "$fixture/timed/keeper-profile.json"
-project_timing
-[[ -f "$fixture/replacement/keeper/timed-original-required" ]]
-jq -e '.timed_original == {trust_file: "/run/logkeeper-timed-original/trust.json"}' \
+printf '%s\n' "$clock" > "$fixture/timed/keeper-profile.json"
+project_clock
+# The profile becomes the keeper's `clock` section and nothing else changes.
+jq -e --argjson clock "$clock" '.clock == $clock and (.history.keys | length) == 1 and (has("timed_original") | not)' \
     "$fixture/runtime/keeper.json" >/dev/null
 
 mv "$fixture/timed/keeper-profile.json" "$fixture/timed/recovered-profile.json"
-expect_failure "The keeper requires an installed timed-original profile" project_timing
-printf '%s\n' '{"trust_file":"/etc/logkeeper/deployment.json"}' \
+expect_failure "The keeper requires an installed clock profile" project_clock
+printf '%s\n' '{"trust_file":"/run/logkeeper-timed-original/trust.json"}' \
     > "$fixture/timed/keeper-profile.json"
-expect_failure "Invalid installed timed-original keeper profile" project_timing
+expect_failure "Invalid installed clock profile" project_clock
+printf '%s\n' "$clock" | jq '.clock_socket = "/tmp/clock.sock"' > "$fixture/timed/keeper-profile.json"
+expect_failure "Invalid installed clock profile" project_clock
 
 wrong_key="$fixture/keeper-key.$replacement" \
     expect_failure "Certificate does not match its private key" boot "$fixture/first" "$first"

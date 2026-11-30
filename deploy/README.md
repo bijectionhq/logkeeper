@@ -38,7 +38,7 @@ Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Diges
 
 ## Bootstrap
 
-1. Select three routed private subnets in a DNS-enabled VPC with three distinct AZ IDs. The journal clients and sweeper must resolve the private zone and reach TCP 5448 from the allowed security groups. Provide HTTPS egress to the AL2023 package repositories, ECR and its layer storage, SSM and its session channels, Secrets Manager and AWS Private CA. Use Session Manager for systemd and storage checks. Grant session access only to journal operators.
+1. Select three routed private subnets in a DNS-enabled VPC with three distinct AZ IDs. The journal clients and the repairer must resolve the private zone and reach TCP 5448 from the allowed security groups. Provide HTTPS egress to the AL2023 package repositories, ECR and its layer storage, SSM and its session channels, Secrets Manager and AWS Private CA. Use Session Manager for systemd and storage checks. Grant session access only to journal operators.
 2. Select a qualified Amazon Linux 2023 AMI with cloud-init and SSM Agent 3.3.40.0 or newer. The default `i8g.large` uses arm64 Graviton4 and has one 468 GB third-generation Nitro NVMe SSD. Its two vCPUs, 16 GiB of memory and disk capacity match the former default's sizing. AWS lists I8g in Stockholm (`eu-north-1`). Confirm the chosen size is offered in all three selected AZs. For an x86_64 deployment, explicitly set a qualified single-NVMe Nitro type such as `i4i.large` and supply a matching x86_64 AMI. The Terraform runner needs `ec2:DescribeImages` to check the AMI architecture. Complete [storage qualification](#qualify-fsync) before admitting production writes. [AWS I8g specifications](https://aws.amazon.com/ec2/instance-types/i8g/) · [AWS I4i specifications](https://aws.amazon.com/ec2/instance-types/i4i/) · [Stockholm availability](https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-ec2-i8g-instances-additional-aws-regions/) · [AWS Session Manager message endpoints](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-setting-up-messageAPIs.html)
 3. Use an active AWS Private CA dedicated to this journal in the module's region. Supply its CA ARN, a matching signing algorithm such as `SHA256WITHRSA` for an RSA CA, and the PEM trust bundle containing its root. If the issuer is subordinate, test the full chain on both TLS peers. The keeper role can issue server-auth leaves and the client issuer role can issue client-auth leaves. Both templates take their SANs from the CSR. Control access to both issuing roles and keep the issuing CA dedicated to this cluster. [AWS Private CA certificate templates](https://docs.aws.amazon.com/privateca/latest/userguide/template-definitions.html)
 4. Instantiate the module from a Terraform root. Fix the subnet order at bootstrap. Use the same initial image digest in all three entries and provide the client and writer names and byte limits. List an identity in both sets when it needs reads and mutations. Review the plan before provisioning. An example module call follows.
@@ -54,8 +54,8 @@ module "logkeeper" {
   dns_zone_name             = "journal.example.internal"
   image_repository_name     = "logkeeper"
   image_digests             = [var.image_digest, var.image_digest, var.image_digest]
-  client_names              = ["rtdb", "sweeper"]
-  writer_names              = ["rtdb", "sweeper"]
+  client_names              = ["rtdb", "repair"]
+  writer_names              = ["rtdb", "repair"]
   pki                       = var.journal_pki
   limits = {
     stream_quota_bytes     = 8589934592
@@ -99,18 +99,18 @@ Local NVMe survives an EC2 reboot. EC2 stop, hibernation, termination and disk l
 
 1. Identify the lost keeper UUID and affected streams. Confirm the two surviving keepers are healthy and suspend other keeper changes.
 2. Replace only the failed EC2 instance. In a reviewed Terraform plan, force replacement of `module.logkeeper.aws_instance.keeper["N"]` and include its Route 53 record. Target `module.logkeeper.aws_route53_record.keeper["N"]` when a broader pending change would otherwise touch other instances. Keep the secret container, endpoint name and AZ in place. Verify the replacement's local mount and that its TLS URI presents a new UUID after DNS converges.
-3. Give the Logkeeper learner sweeper the old and new keeper IDs and the affected streams. Enroll the replacement as a non-voting learner for each stream. Let its writer or the sweeper sync the stream from the two surviving ensemble members. Require the stream protocol's completed sync and membership transition before counting the learner toward quorum. DNS discovery alone confers no vote on an existing stream.
-4. Track the pending, synced and promoted streams to completion. Check that each repaired ensemble contains the new ID and can serve the committed prefix. Keep the survivors in service throughout. A second loss before repair completes requires the journal's recovery procedure. Stop the rollout if any affected stream lacks the surviving quorum. The sweeper's invocation and evidence of promotion depend on the stream-journal release. Validate them end to end before using this procedure in production.
+3. Enroll the replacement with `logkeeper journal enroll --config REPAIR.json --keeper NEW_UUID`, which appends an `Enroll` link to the journal chain. Then run `logkeeper repair --config REPAIR.json --lost OLD_UUID`, or let the repairer daemon declare the old keeper lost after `lane_timeout_secs`. A live writer already replaces a lost member in each of its own streams. The repairer handles the idle streams: it seals each one, copies it to a spare as a learner while no one counts the learner toward quorum, and appends the `Reconfigure` link only once the learner holds the whole history. DNS discovery alone confers no vote on an existing stream. Then `logkeeper journal retire --config REPAIR.json --keeper OLD_UUID`.
+4. Watch `logkeeper_streams_degraded`, `logkeeper_repair_pending` and `logkeeper_streams_lost`. Check that each repaired ensemble contains the new ID and serves the committed prefix. Keep the survivors in service throughout. A second loss before repair completes loses the stream: it is not recovered from a minority, and RTDB salvages it from a survivor into a successor stream (see the [operator guide](../docs/operator-guide.md#lost-streams)). Stop the rollout if any affected stream is degraded or lost.
 
 ## Scale and upgrade
 
-Use the three endpoint slots in their original order. Add capacity by provisioning a separate three-keeper cluster and assigning new streams to its journal URL, or qualify a larger single-NVMe type and replace one keeper at a time. Use the learner procedure for each instance-type, AMI or subnet replacement. Relocating a live stream to another cluster requires a stream migration procedure.
+Use the three endpoint slots in their original order. Add capacity by provisioning a separate three-keeper cluster and assigning new streams to its journal URL, or qualify a larger single-NVMe type and replace one keeper at a time. Use the replacement procedure for each instance-type, AMI or subnet replacement. Relocating a live stream to another cluster requires a stream migration procedure.
 
-For an existing x86_64 cluster that relied on the previous default, set `instance_type = "i4i.large"` before planning with this module. To migrate to Graviton, first stage the multi-platform image on the running cluster. After qualifying Graviton, change `instance_type` and `ami_id` together and replace one keeper at a time through the learner procedure. Confirm stream repair before replacing the next keeper.
+For an existing x86_64 cluster that relied on the previous default, set `instance_type = "i4i.large"` before planning with this module. To migrate to Graviton, first stage the multi-platform image on the running cluster. After qualifying Graviton, change `instance_type` and `ami_id` together and replace one keeper at a time through the replacement procedure. Confirm stream repair before replacing the next keeper.
 
 For a software upgrade, change one `image_digests` entry, review that Terraform updates only that endpoint's SSM image parameter, and restart `logkeeper.service` on the selected host. Keep the EC2 instance running. Verify that the UUID is unchanged, the expected digest is running, the journal replays and the keeper serves its existing ensembles. Check sync latency, the stream canary and errors before changing the next entry. Restore the previous digest and restart the same service for rollback if the WAL format remains compatible.
 
-Changes to bootstrap data, including the allowlists and limits, replace the affected EC2 instances. Stage them by targeting a single DNS record and its instance per operation, using the learner procedure between operations. Review the plan for exactly one instance replacement before proceeding. For certificate renewal, restart each healthy keeper in turn during the last 30 days of its 90-day certificate and verify that the UUID is unchanged and the new expiry has advanced. Retain the old image digest until the rollout passes.
+Changes to bootstrap data, including the allowlists and limits, replace the affected EC2 instances. Stage them by targeting a single DNS record and its instance per operation, using the replacement procedure between operations. Review the plan for exactly one instance replacement before proceeding. For certificate renewal, restart each healthy keeper in turn during the last 30 days of its 90-day certificate and verify that the UUID is unchanged and the new expiry has advanced. Retain the old image digest until the rollout passes.
 
 ## Monitor
 
@@ -135,31 +135,22 @@ at its named file sync, directory sync, and rename cut points. Capture the
 keeper's directory listing and compare every selected file against the
 observer before allowing background cleanup to run.
 
-As a negative control, run the same fault and recovery check on each stack with a keeper test build that replies before sync. Inject a fault after an acknowledgement and before persistence and require the acknowledged-record reconciliation to fail. Test whole-disk loss separately with the learner procedure, including refusal to count the new UUID before sync. Retain fault settings, the acknowledgement trace, recovery results and the failing control with the qualification record. [EC2 NVMe instance store](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ssd-instance-store.html)
+As a negative control, run the same fault and recovery check on each stack with a keeper test build that replies before sync. Inject a fault after an acknowledgement and before persistence and require the acknowledged-record reconciliation to fail. Test whole-disk loss separately with the replacement procedure, including refusal to count the new UUID before sync. Retain fault settings, the acknowledgement trace, recovery results and the failing control with the qualification record. [EC2 NVMe instance store](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ssd-instance-store.html)
 
 ## Timed original keeper mounts
 
-The private `keeper --config` daemon accepts an optional `timed_original`
-object. Omitting it selects ordinary operation. For verify-only operation,
-supply `trust_file` and omit `original`. A verify-only keeper can recover and
-replicate already signed timed records. A keeper reopening timed media needs
-the historical verifier even when it will never sign a fresh original.
-Proof reopening uses the retained keeper signatures and can proceed through
-restart and successor recovery without fresh clock evidence.
+A keeper that stages timed originals has a `clock` section in its
+`keeper --config` file. Omitting it selects ordinary operation: the keeper
+serves every other request and refuses `StageOriginal`. There is no trust
+file. Verifiers take each keeper's attestation key from the stream chain, so
+a keeper that stops signing needs no historical registry. Replace a signing
+key by enrolling a new attestation key (`logkeeper journal enroll`).
 
-The absolute `trust_file` path names the same JSON schema as the RTDB
-`RTDB_TIMED_ORIGINAL_TRUST_FILE`. Its `keepers` entries contain an `identity`
-UUID and a 32-byte Ed25519 `verification_key` array. The optional
-`maximum_payload_bytes` is interpreted by RTDB. Keep each historical key under
-its original keeper UUID for as long as its evidence can be retained. Use a
-new keeper identity when replacing the signing key. Omit the writer limit
-from the RTDB registry until the original keeper mounts qualify.
-
-A signing keeper also needs the following `timed_original.original` fields.
+The `clock` section has these fields, all required.
 
 | Field | Installed value |
 | --- | --- |
-| `signer_pkcs8_file` | Absolute path to this keeper's separate Ed25519 PKCS#8 DER private key, matching its registry entry. Mount read-only to the keeper UID or its private group. |
+| `signer_pkcs8_file` | Absolute path to this keeper's separate Ed25519 PKCS#8 DER attestation key. It must match the attestation key that the keeper's roster entry carries. Mount read-only to the keeper UID or its private group. |
 | `receiver_certificate_file` | Absolute path to the exact signed receiver certificate JSON envelope consumed by RTDB. |
 | `receiver_issuer_key` | Pinned 32-byte Ed25519 public key array for the receiver certificate issuer. |
 | `deployment`, `source` | The expected deployment and source UUIDs. The source UUID supplies the exact StreamId. |
@@ -197,21 +188,17 @@ certificate expiry. The error may be at most the signed certificate limit.
 
 The stock keeper launcher loads an operator-installed
 `/etc/logkeeper/timed-original/keeper-profile.json` after the host has its
-persistent keeper UUID. The file contains the exact `timed_original` object.
-Use `/run/logkeeper-timed-original/trust.json`, `signer.der` and
-`receiver.json` as container paths under the private profile mount. The
-clock service creates `/run/logkeeper-timed-clock/clock.sock` on the host and
-keeps its signing key outside both keeper mounts. Give the keeper UID or
-group 10001 read access to the required files and access to the socket.
-Both mounts are read-only and the stock launcher mounts the clock only for
-a signing profile. Keep signer and clock keys out of cloud-init, deployment
-JSON and Terraform state.
+persistent keeper UUID. The file contains the exact `clock` object. It must
+use `/run/logkeeper-timed-original/signer.der` and `receiver.json`, and
+`/run/logkeeper-timed-clock/clock.sock`, as container paths under the private
+profile and clock mounts; the launcher refuses any other path and adds the
+object to the keeper configuration as `clock`. The clock service creates the
+socket on the host and keeps its signing key outside both keeper mounts. Give
+the keeper UID or group 10001 read access to the required files and access to
+the socket. Both mounts are read-only. A host without a profile starts an
+ordinary keeper. Keep signer and clock keys out of cloud-init, deployment JSON
+and Terraform state.
 
-Install the profile and corresponding historical verification keys before
-restarting each keeper. After the first commissioning, the journal device
-requires a profile on restart. Use verify-only with the same retained trust
-registry when taking a signer offline. The remaining ordinary keepers can
-start without a profile before commissioning. Keep funded capability
-disabled until both original keeper slots supply live evidence, all stream
-participants carry the historical registry, and the paired RTDB route is
-qualified.
+Install the profile before restarting a keeper that should sign. Keep funded
+capability disabled until both original keeper slots supply live evidence and
+the paired RTDB route is qualified.

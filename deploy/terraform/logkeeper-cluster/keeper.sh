@@ -111,37 +111,28 @@ prepare_keeper() {
     echo "Keeper $id for $host"
 }
 
-prepare_timed_original() {
-    local store=$1 runtime=$2 profile_dir=$3
+# The keeper's `clock` section: the timed-original signer, receiver
+# certificate and clock socket mounts. The profile is the section itself, so
+# the launcher only pins the container paths that its mounts provide. A keeper
+# without a profile serves ordinary streams and refuses to stage originals.
+prepare_clock() {
+    local runtime=$1 profile_dir=$2
     local profile="$profile_dir/keeper-profile.json"
-    local marker="$store/keeper/timed-original-required"
 
     [[ -f $profile && ! -L $profile && ! -L $profile_dir ]] ||
-        fail "The keeper requires an installed timed-original profile"
+        fail "The keeper requires an installed clock profile"
     [[ $(wc -c < "$profile") -le 65536 ]] ||
-        fail "The timed-original keeper profile exceeds its size limit"
+        fail "The clock profile exceeds its size limit"
     jq -e --slurpfile profile "$profile" '
         if ($profile | length) != 1 or ($profile[0] | type) != "object"
-            or $profile[0].trust_file != "/run/logkeeper-timed-original/trust.json"
-            or ($profile[0].original != null and
-                ($profile[0].original | type) != "object")
-            or ($profile[0].original != null and (
-                $profile[0].original.signer_pkcs8_file != "/run/logkeeper-timed-original/signer.der"
-                or $profile[0].original.receiver_certificate_file != "/run/logkeeper-timed-original/receiver.json"
-                or $profile[0].original.clock_socket != "/run/logkeeper-timed-clock/clock.sock"
-            ))
-        then error("Invalid installed timed-original keeper profile")
-        else . + {timed_original: $profile[0]}
+            or $profile[0].signer_pkcs8_file != "/run/logkeeper-timed-original/signer.der"
+            or $profile[0].receiver_certificate_file != "/run/logkeeper-timed-original/receiver.json"
+            or $profile[0].clock_socket != "/run/logkeeper-timed-clock/clock.sock"
+        then error("Invalid installed clock profile")
+        else . + {clock: $profile[0]}
         end
-    ' "$runtime/keeper.json" > "$runtime/keeper.json.timed"
-    mv -f "$runtime/keeper.json.timed" "$runtime/keeper.json"
-
-    # After commissioning, restart must retain a verifier even if the keeper
-    # later stops signing. The marker is on the same device as the journal.
-    if [[ ! -e $marker ]]; then
-        printf 'timed-original-v1\n' > "$marker"
-        sync -f "$store"
-    fi
+    ' "$runtime/keeper.json" > "$runtime/keeper.json.clock"
+    mv -f "$runtime/keeper.json.clock" "$runtime/keeper.json"
 }
 
 start_keeper() {
@@ -169,14 +160,11 @@ start_keeper() {
 
     mount_instance_store "$store"
     prepare_keeper "$store" "$runtime" "$deployment" /etc/logkeeper/ca.pem
-    if [[ -e $timed_profile/keeper-profile.json || -L $timed_profile/keeper-profile.json ||
-        -e $store/keeper/timed-original-required ]]; then
-        prepare_timed_original "$store" "$runtime" "$timed_profile"
+    if [[ -e $timed_profile/keeper-profile.json || -L $timed_profile/keeper-profile.json ]]; then
+        prepare_clock "$runtime" "$timed_profile"
+        [[ -S $timed_clock/clock.sock ]] || fail "The timed-original clock socket is unavailable"
         timed_mounts+=(--mount "type=bind,source=$timed_profile,target=/run/logkeeper-timed-original,readonly")
-        if jq -e '.timed_original.original != null' "$runtime/keeper.json" >/dev/null; then
-            [[ -S $timed_clock/clock.sock ]] || fail "The timed-original clock socket is unavailable"
-            timed_mounts+=(--mount "type=bind,source=$timed_clock,target=/run/logkeeper-timed-clock,readonly")
-        fi
+        timed_mounts+=(--mount "type=bind,source=$timed_clock,target=/run/logkeeper-timed-clock,readonly")
     fi
     chown 10001:10001 "$store/keeper/data"
     chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8

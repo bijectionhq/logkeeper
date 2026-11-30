@@ -24,7 +24,7 @@ variable "private_subnet_ids" {
 }
 
 variable "client_security_group_ids" {
-  description = "Security groups permitted to connect to TCP 5448, including the learner sweeper."
+  description = "Security groups permitted to connect to TCP 5448, including the repairer."
   type        = set(string)
 
   validation {
