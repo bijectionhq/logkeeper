@@ -561,8 +561,8 @@ why this design uses pinned checkpoints (section 17, D4).
 and never its timed-original attestation key. TLS keys sign handshake transcripts, rotate
 with certificate renewal and may live in a terminator, whereas history signatures must
 outlive certificates and must never be producible by a TLS oracle. A keeper refuses a
-history key equal to either of the other two. It mints the history key on first boot,
-beside the journal, so a lost disk is a new keeper with a new key.
+history key equal to either of the other two. The deployment launcher mints the history key
+on first boot, beside the journal, so a lost disk is a new keeper with a new key.
 
 | Operation | How |
 | --- | --- |
@@ -1345,8 +1345,8 @@ The `test` job simulates 10,000 seeds (`LOGKEEPER_SIM_SEEDS`). A failing seed is
 
 ### 12.6 Deployment
 
-Keepers mint their UUID and history key on first boot, beside the journal on the
-instance store: a lost disk is a new keeper. The Terraform module
+The deployment launcher mints each keeper's UUID and history key on first boot, beside the
+journal on the instance store: a lost disk is a new keeper. The Terraform module
 (`deploy/terraform/logkeeper-cluster`) therefore cannot name them. It outputs
 `journal_init` (the unnamed `keeper_endpoints`, two SSM parameter names and an
 initializer policy). `deploy/init-journal.sh` runs `logkeeper journal init` once with
