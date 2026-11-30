@@ -290,19 +290,19 @@ impl Anchor {
         roster
     }
 
-    /// Whether the journals differ and no key of one genesis appears in the other.
+    /// Whether the journal IDs, keeper IDs, and signing keys are disjoint at genesis.
+    /// Deployment fault domains and later roster changes require separate checks.
     pub fn independent_of(&self, other: &Self) -> bool {
-        let keys = |anchor: &Self| {
-            anchor
-                .members
-                .iter()
-                .flat_map(|enrolled| {
-                    std::iter::once(enrolled.member.key).chain(enrolled.member.attestation)
+        self.journal != other.journal
+            && self.members.iter().all(|left| {
+                other.members.iter().all(|right| {
+                    let (left, right) = (left.member, right.member);
+                    left.keeper != right.keeper
+                        && std::iter::once(left.key)
+                            .chain(left.attestation)
+                            .all(|key| key != right.key && Some(key) != right.attestation)
                 })
-                .collect::<Vec<_>>()
-        };
-        let mine = keys(self);
-        self.journal != other.journal && keys(other).iter().all(|key| !mine.contains(key))
+            })
     }
 }
 

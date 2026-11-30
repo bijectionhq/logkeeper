@@ -826,35 +826,52 @@ fn verification_resumes_from_a_checkpoint() {
 
 #[test]
 fn anchors_round_trip_and_compare_independence() {
-    let fleet = Fleet::new(3);
+    let fleet = Fleet::new(6);
     let anchor = fleet.anchor();
     let mut bytes = Vec::new();
     anchor.write_to(&mut bytes).unwrap();
     assert_eq!(Anchor::read(&mut bytes.as_slice()).unwrap(), anchor);
     assert_eq!(anchor.journal(), JOURNAL);
     assert_eq!(anchor.stream(), anchor.genesis().stream_id());
-    // Same keys, other journal: not independent.
+    // Different keeper IDs still cannot reuse the other anchor's keys.
     let same_keys = Anchor::new(
         JournalId(0x20),
         [0, 1, 2].map(|index| Enrolled {
-            member: fleet.member(index),
+            member: Member {
+                keeper: fleet.id(index + 3),
+                ..fleet.member(index)
+            },
             zone: "z".into(),
         }),
     )
     .unwrap();
     assert!(!anchor.independent_of(&same_keys));
     assert!(!anchor.independent_of(&anchor));
-    let other = Fleet::new(3);
-    let disjoint = Anchor::new(
+    let other = Fleet::new(6);
+    let enrolled = |index| Enrolled {
+        member: other.member(index),
+        zone: "z".into(),
+    };
+    let shared_keeper = Anchor::new(JournalId(0x20), [0, 4, 5].map(enrolled)).unwrap();
+    assert!(!anchor.independent_of(&shared_keeper));
+    assert!(!shared_keeper.independent_of(&anchor));
+    let shared_attestation = Anchor::new(
         JournalId(0x20),
-        [0, 1, 2].map(|index| Enrolled {
-            member: other.member(index),
-            zone: "z".into(),
+        [3, 4, 5].map(|index| {
+            let mut member = enrolled(index);
+            if index == 3 {
+                member.member.attestation = Some(fleet.member(0).key);
+            }
+            member
         }),
     )
     .unwrap();
+    assert!(!anchor.independent_of(&shared_attestation));
+    assert!(!shared_attestation.independent_of(&anchor));
+    let disjoint = Anchor::new(JournalId(0x20), [3, 4, 5].map(enrolled)).unwrap();
     assert!(anchor.independent_of(&disjoint));
-    let same_journal = other.anchor();
+    assert!(disjoint.independent_of(&anchor));
+    let same_journal = Anchor::new(JOURNAL, [3, 4, 5].map(enrolled)).unwrap();
     assert!(!anchor.independent_of(&same_journal));
     // Duplicate keepers and trailing bytes are refused.
     let duplicate = Anchor::new(

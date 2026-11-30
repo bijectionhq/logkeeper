@@ -189,8 +189,9 @@ It carries links only, and no consumer records.
   each member also carries its `zone`. The **anchor** file holds these bytes. RTDB loads
   the file without parsing it.
   - `journal()` returns the `JournalId`.
-  - `independent_of(other)` holds when the journal IDs differ and the genesis keys are
-    disjoint (A6).
+  - `independent_of(other)` requires distinct journal IDs and disjoint genesis keeper
+    IDs, history keys, and attestation keys (A6). Physical fault domains and later
+    roster changes require separate checks.
 - **Links.** `Seal` (the operator's or repairer's tenure) and `Reconfigure` (changes the
   journal ensemble), plus two journal-only kinds:
   - `Enroll { member, zone }`: adds a keeper, or rotates its key or attestation key;
