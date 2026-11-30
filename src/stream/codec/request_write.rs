@@ -60,7 +60,7 @@ pub(in crate::stream) enum RequestWrite {
 impl RequestWrite {
     pub(in crate::stream) fn preflight(request: Request) -> io::Result<Self> {
         if !well_formed_envelope(&request) {
-            return Err(invalid("empty or nested keeper envelope"));
+            return Err(invalid("invalid keeper envelope"));
         }
         match request {
             Request::Envelope(requests) => {

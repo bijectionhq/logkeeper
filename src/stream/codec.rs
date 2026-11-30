@@ -19,6 +19,7 @@ mod reply_write;
 pub(super) use reply_write::PreparedReply;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_ENVELOPE_REQUESTS: usize = 4_096;
 pub(super) const PAGE_BYTES: usize = MAX_FRAME_BYTES - 64;
 
 pub(super) fn invalid(message: &str) -> io::Error {
@@ -78,7 +79,7 @@ pub(super) fn encode_request_after(
 
 fn checked_request_frame(request: &Request) -> io::Result<(RequestFrame, usize)> {
     if !well_formed_envelope(request) {
-        return Err(invalid("empty or nested keeper envelope"));
+        return Err(invalid("invalid keeper envelope"));
     }
     let message = RequestFrame::from(request);
     let len = message.encoded_len();
@@ -88,11 +89,12 @@ fn checked_request_frame(request: &Request) -> io::Result<(RequestFrame, usize)>
     Ok((message, len))
 }
 
-/// An envelope carries at least one request and never another envelope.
+/// An envelope carries a bounded, nonempty sequence of individual requests.
 fn well_formed_envelope(request: &Request) -> bool {
     match request {
         Request::Envelope(requests) => {
             !requests.is_empty()
+                && requests.len() <= MAX_ENVELOPE_REQUESTS
                 && !requests
                     .iter()
                     .any(|request| matches!(request, Request::Envelope(_)))
@@ -756,6 +758,7 @@ macro_rules! request_messages {
                 if !frame.envelope.is_empty() {
                     if frame.body.is_some()
                         || !frame.stream.is_empty()
+                        || frame.envelope.len() > MAX_ENVELOPE_REQUESTS
                         || frame.envelope.iter().any(|request| !request.envelope.is_empty())
                     {
                         return Err(invalid("malformed keeper envelope"));
@@ -2116,6 +2119,7 @@ mod tests {
         ] {
             assert!(encode_request(&malformed).is_err(), "encoded {malformed:?}");
         }
+        assert!(encode_request(&Request::Envelope(vec![check.clone(); MAX_ENVELOPE_REQUESTS + 1])).is_err());
         assert!(encode_reply(&Reply::Envelope(Vec::new())).is_err());
         assert!(encode_reply(&Reply::Envelope(vec![replies.clone()])).is_err());
         // Hand-built frames that the encoder refuses must not decode either.
@@ -2128,7 +2132,12 @@ mod tests {
             envelope: vec![RequestFrame::from(&check)],
             ..RequestFrame::from(&check)
         };
-        for frame in [nested, mixed] {
+        let oversized = RequestFrame {
+            stream: Bytes::new(),
+            body: None,
+            envelope: vec![RequestFrame::from(&check); MAX_ENVELOPE_REQUESTS + 1],
+        };
+        for frame in [nested, mixed, oversized] {
             assert!(decode_request(encode(&frame, MAX_FRAME_BYTES).unwrap()).is_err());
         }
         let nested = ReplyFrame {

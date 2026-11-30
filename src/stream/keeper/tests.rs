@@ -1261,6 +1261,7 @@ async fn read_waits_for_commit_and_times_out_at_the_end() {
     let (scrapes, _) = mpsc::channel(1);
     let keeper = Keeper {
         work,
+        admission: Admission::default(),
         scrapes,
         metrics: Arc::clone(&test.engine.metrics),
     };
@@ -1714,14 +1715,106 @@ fn blocked_payload_reads_keep_their_cut_across_trim_and_pack_retirement() {
 #[test]
 fn payload_byte_budget_is_independent_of_worker_slots() {
     let reads = read_io::Reads::default();
-    let budget = 4 * codec::MAX_FRAME_BYTES;
-    let held = reads.charge(reads.slot().unwrap(), budget).unwrap();
+    let read = read_io::Kind::Read;
+    let recover = read_io::Kind::Recover;
+    let budget = codec::MAX_FRAME_BYTES;
+    let held = reads.charge(read, reads.slot(read).unwrap(), budget).unwrap();
     assert_eq!(reads.outstanding(), (1, budget));
-    assert!(reads.charge(reads.slot().unwrap(), 1).is_none());
-    assert_eq!(reads.outstanding(), (1, budget));
+    assert!(reads.charge(read, reads.slot(read).unwrap(), 1).is_none());
+    let takeover = reads.charge(recover, reads.slot(recover).unwrap(), 3 * budget).unwrap();
+    assert!(reads.charge(recover, reads.slot(recover).unwrap(), 1).is_none());
+    assert_eq!(reads.outstanding(), (2, 4 * budget));
     drop(held);
-    assert!(reads.charge(reads.slot().unwrap(), 1).is_some());
+    assert!(reads.charge(read, reads.slot(read).unwrap(), 1).is_some());
+    drop(takeover);
     assert_eq!(reads.outstanding(), (0, 0));
+}
+
+#[tokio::test]
+async fn keeper_reserves_commit_and_takeover_credits_when_background_is_full() {
+    let dir = tempdir().unwrap();
+    let keeper = Keeper::open(dir.path(), MEMBERS[0], Limits::default(), test_history(MEMBERS[0])).unwrap();
+    let read = read(*A, 1);
+    let background = keeper.admission.admit(Traffic::Background, &vec![read.clone(); codec::MAX_ENVELOPE_REQUESTS]).unwrap();
+    assert_eq!(keeper.call(&CLIENT, read.clone()).await.unwrap(), Reply::Refused(Refusal::Busy));
+    assert_eq!(keeper.call(&CLIENT, Request::Envelope(vec![read.clone(), check(*A)])).await.unwrap(),
+        Reply::Envelope(vec![Reply::Refused(Refusal::Busy); 2]));
+    assert_eq!(keeper.call(&CLIENT, create(*A)).await.unwrap(), Reply::Created);
+    assert!(matches!(keeper.call(&CLIENT, check(*A)).await.unwrap(), Reply::Checked(_)));
+    drop(background);
+    assert_ne!(keeper.call(&CLIENT, read).await.unwrap(), Reply::Refused(Refusal::Busy));
+}
+
+#[test]
+fn keeper_services_admitted_commit_and_background_in_one_contended_round() {
+    let limits = Limits { round_requests: 4, ..Limits::default() };
+    let mut test = Harness::new(limits);
+    test.writer(*A);
+    let mut pending = VecDeque::new();
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        let (work, answer) = work(&CLIENT, read(*B, 1));
+        pending.push_back(work);
+        results.push(answer);
+    }
+    let (commit, mut acknowledged) = work(&CLIENT, append(*A, 1, 1, &[b"commit"], 1));
+    pending.push_back(commit);
+    test.engine.process_round(&mut pending).unwrap();
+    assert_eq!(acknowledged.try_recv().unwrap().0.map(bare), Ok(appended(Lsn(1))));
+    assert_eq!(results[0].try_recv().unwrap().0, Ok(Reply::Refused(Refusal::NotFound)));
+    assert_eq!(pending.len(), 2);
+    test.engine.process(pending).unwrap();
+    for result in &mut results[1..] {
+        assert_eq!(result.try_recv().unwrap().0, Ok(Reply::Refused(Refusal::NotFound)));
+    }
+}
+
+#[test]
+fn keeper_services_an_arriving_commit_during_fragmented_sync_before_checkpointing() {
+    let limits = Limits { round_bytes_per_stream: 256, ..Limits::default() };
+    let mut test = Harness::new(limits);
+    test.batch([create(*A), seal(*A, 1)]);
+    test.writer(*B);
+    let data = &[7u8; 1024];
+    let (sync, mut synced) = work(&CLIENT, sync(*A, 1, 1, &[data], 1, true));
+    let mut pending = VecDeque::from([sync]);
+    test.engine.process_round(&mut pending).unwrap();
+    assert!(pending.front().unwrap().pending.is_some());
+
+    test.engine.wal.uncheckpointed = wal::SEGMENT_BYTES;
+    let (commit, mut acknowledged) = work(&CLIENT, append(*B, 1, 1, &[b"commit"], 1));
+    pending.push_back(commit);
+    test.engine.process_round(&mut pending).unwrap();
+    assert_eq!(acknowledged.try_recv().unwrap().0.map(bare), Ok(appended(Lsn(1))));
+    assert!(pending.front().unwrap().pending.is_some());
+    assert!(!test.engine.wal.rotating());
+
+    test.engine.process(pending).unwrap();
+    assert!(matches!(synced.try_recv().unwrap().0, Ok(Reply::Synced { tail: Lsn(1), .. })));
+    test.engine.drain_checkpoints().unwrap();
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let mut reopened = Harness {
+        engine: Engine::open_test(dir.path(), MEMBERS[0], limits, Arc::new(Allow)).unwrap(),
+        dir,
+    };
+    assert_eq!(reopened.send(read(*A, 1)), page(1, 1, &[(1, data)]));
+    assert_eq!(reopened.send(read(*B, 1)), page(1, 1, &[(1, b"commit")]));
+}
+
+#[test]
+fn payload_page_advances_past_a_record_larger_than_its_quantum() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    let large = Bytes::from(vec![7; 5 * 1024 * 1024]);
+    let mut write = append(*A, 1, 1, &[], 2);
+    let Request::Append { entries, .. } = &mut write else { unreachable!() };
+    *entries = records_entries(vec![large.clone(), Bytes::from_static(b"next")]);
+    assert_eq!(test.send(write), appended(Lsn(2)));
+    assert_eq!(test.send(read(*A, 1)), Reply::Records {
+        floor: Lsn(1), head: Lsn(2), records: vec![(Lsn(1), large)],
+    });
+    assert_eq!(test.send(read(*A, 2)), page(1, 2, &[(2, b"next")]));
 }
 
 #[test]

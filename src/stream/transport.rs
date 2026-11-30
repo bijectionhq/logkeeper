@@ -42,6 +42,7 @@ use super::{
         request_write::{MeasuredRequest, RequestWrite},
     },
     keeper::{BufferedReply, History, Keeper, Limits},
+    traffic::Traffic,
     wire::*,
 };
 
@@ -54,7 +55,8 @@ const KEEPER_URI: &str = "urn:logkeeper:keeper:";
 const CLIENT_URI: &str = "urn:logkeeper:client:";
 const CONNECTIONS: usize = 256;
 const ROUTE_CONNECTIONS: usize = 64;
-const PAYLOAD_READS: usize = 16;
+const TAKEOVER_CONNECTIONS: usize = 16;
+const BACKGROUND_CONNECTIONS: usize = 16;
 const IDLE_CHANNELS: usize = 16;
 const IDLE_GRACE: Duration = Duration::from_millis(250);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
@@ -384,9 +386,11 @@ struct Route {
     keeper: KeeperId,
     address: String,
     shared: mux::Mux,
+    takeover_shared: mux::Mux,
     idle: Arc<Mutex<Idle>>,
     connections: Semaphore,
-    payload_reads: Semaphore,
+    takeover: Semaphore,
+    background: Semaphore,
 }
 
 struct Idle {
@@ -398,6 +402,7 @@ impl Route {
     fn new(keeper: KeeperId, address: String, tls: &TlsConnector, deadline: Duration) -> Self {
         Self {
             shared: mux::Mux::new(keeper, address.clone(), tls.clone(), deadline),
+            takeover_shared: mux::Mux::new(keeper, address.clone(), tls.clone(), deadline),
             keeper,
             address,
             idle: Arc::new(Mutex::new(Idle {
@@ -405,7 +410,8 @@ impl Route {
                 pruning: false,
             })),
             connections: Semaphore::new(ROUTE_CONNECTIONS),
-            payload_reads: Semaphore::new(PAYLOAD_READS),
+            takeover: Semaphore::new(TAKEOVER_CONNECTIONS),
+            background: Semaphore::new(BACKGROUND_CONNECTIONS),
         }
     }
 
@@ -517,28 +523,27 @@ impl TcpTransport {
             .routes
             .get(&keeper)
             .ok_or(TransportError::Unreachable)?;
-        // Payload pages can block on disk or at egress. Keep them off the
-        // ordered connection carrying shared mutation acknowledgements.
-        let payload_read = matches!(request, Request::Read { .. } | Request::Recover { .. });
-        let measured = if payload_read
+        // Takeover and background frames stay off the ordered commit connection.
+        let class = Traffic::of(&request);
+        let measured = if class == Traffic::Background
             || matches!(
                 request,
-                Request::StageOriginal { .. } | Request::Envelope(_)
+                Request::StageOriginal { .. } | Request::Recover { .. } | Request::Envelope(_)
             ) {
             None
         } else {
             let measured = MeasuredRequest::new(&request);
             if measured.enveloped_len() < SHARED_REQUEST_BYTES {
                 drop(request);
-                return route.shared.call(measured).await;
+                let mux = if class == Traffic::Commit { &route.shared } else { &route.takeover_shared };
+                return mux.call(measured).await;
             }
             Some(measured)
         };
-        // Leave capacity for mutations and checks while reads wait at the keeper.
-        let _read = if payload_read {
-            Some(route.payload_reads.acquire().await.expect("open route"))
-        } else {
-            None
+        let _lane = match class {
+            Traffic::Commit => None,
+            Traffic::Takeover => Some(route.takeover.acquire().await.expect("open route")),
+            Traffic::Background => Some(route.background.acquire().await.expect("open route")),
         };
         let _connection = route.connections.acquire().await.expect("open route");
         let request = match measured {

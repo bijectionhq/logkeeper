@@ -1,5 +1,6 @@
 //! A durable keeper for many streams. The keeper serializes decisions and WAL
 //! rounds, and signs each round's committed statements once.
+mod admission;
 mod chain;
 mod checkpoint;
 mod checkpoint_bytes;
@@ -37,6 +38,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use self::{
+    admission::{Admission, RoundBudget},
     ledger::proof::{Proof, ProofQuery},
     membership::Membership,
     rules::Decision,
@@ -48,6 +50,7 @@ use journal_history::Signer;
 use super::{
     codec,
     timed::TimedOriginalClock,
+    traffic::Traffic,
     wire::*,
 };
 
@@ -80,6 +83,7 @@ impl SealPolicy for Allow {
 pub struct Keeper {
     /// Each item is one envelope: a single request, or every request of a batch.
     work: mpsc::Sender<Vec<Work>>,
+    admission: Admission,
     /// Scrapes waiting for the WAL thread's gauges.
     scrapes: mpsc::Sender<oneshot::Sender<metrics::Gauges>>,
     metrics: Arc<metrics::Metrics>,
@@ -97,7 +101,7 @@ impl Keeper {
         history: History,
         policy: Arc<dyn SealPolicy>,
     ) -> io::Result<Self> {
-        Self::start(Engine::open(path, keeper, limits, history, policy, None)?, limits)
+        Self::start(Engine::open(path, keeper, limits, history, policy, None)?)
     }
 
     /// Mount the receiver clock and attestation key that sign this keeper's
@@ -112,11 +116,11 @@ impl Keeper {
         clock: Arc<dyn TimedOriginalClock>,
     ) -> io::Result<Self> {
         let engine = Engine::open(path, keeper, limits, history, policy, Some(clock))?;
-        Self::start(engine, limits)
+        Self::start(engine)
     }
 
-    fn start(mut engine: Engine, limits: Limits) -> io::Result<Self> {
-        let (work, incoming) = mpsc::channel::<Vec<Work>>(limits.round_requests);
+    fn start(mut engine: Engine) -> io::Result<Self> {
+        let (work, incoming) = mpsc::channel::<Vec<Work>>(admission::QUEUED_ENVELOPES);
         let (scrapes, scraped) = mpsc::channel(1);
         let metrics = Arc::clone(&engine.metrics);
         engine.reads.start(metrics.clone())?;
@@ -131,6 +135,7 @@ impl Keeper {
             })?;
         Ok(Self {
             work,
+            admission: Admission::default(),
             scrapes,
             metrics,
         })
@@ -168,8 +173,12 @@ impl Keeper {
         if matches!(request, Request::Enrollment) {
             return Ok(Reply::Refused(Refusal::Unauthorized).into());
         }
+        let class = Traffic::of(&request);
         let Request::Envelope(requests) = request else {
-            let (work, result) = Work::new(identity, request.clone());
+            let Some(credit) = self.admission.admit(class, std::slice::from_ref(&request)) else {
+                return Ok(Reply::Refused(Refusal::Busy).into());
+            };
+            let (work, result) = Work::admitted(identity, request.clone(), class, credit);
             self.work
                 .send(vec![work])
                 .await
@@ -181,6 +190,7 @@ impl Keeper {
             });
         };
         if requests.is_empty()
+            || requests.len() > codec::MAX_ENVELOPE_REQUESTS
             || requests
                 .iter()
                 .any(|r| {
@@ -192,10 +202,14 @@ impl Keeper {
         {
             return Ok(Reply::Refused(Refusal::Unauthorized).into());
         }
+        let Some(credit) = self.admission.admit(class, &requests) else {
+            return Ok(Reply::Envelope(vec![Reply::Refused(Refusal::Busy); requests.len()]).into());
+        };
         let (works, results): (Vec<_>, Vec<_>) = requests
             .iter()
-            .map(|request| Work::new(identity, request.clone()))
+            .map(|request| Work::admitted(identity, request.clone(), class, credit.clone()))
             .unzip();
+        drop(credit);
         self.work
             .send(works)
             .await
@@ -248,7 +262,11 @@ impl Keeper {
                     }
                 }
             }
-            let (work, next) = Work::new(identity, request.clone());
+            let class = Traffic::of(&request);
+            let Some(credit) = self.admission.admit(class, std::slice::from_ref(&request)) else {
+                return Ok((Reply::Refused(Refusal::Busy), None));
+            };
+            let (work, next) = Work::admitted(identity, request.clone(), class, credit);
             self.work
                 .send(vec![work])
                 .await
@@ -303,6 +321,8 @@ struct Work {
     done: Done,
     pending: Option<(Bytes, usize)>,
     queued: Instant,
+    class: Traffic,
+    _credit: Option<Arc<admission::Credit>>,
 }
 
 impl Work {
@@ -310,11 +330,22 @@ impl Work {
         let (done, result) = oneshot::channel();
         let work = Self {
             identity: identity.clone(),
+            class: Traffic::of(&request),
             request,
             done,
             pending: None,
             queued: Instant::now(),
+            _credit: None,
         };
+        (work, result)
+    }
+
+    fn admitted(
+        identity: &Identity, request: Request, class: Traffic, credit: Arc<admission::Credit>,
+    ) -> (Self, oneshot::Receiver<Response>) {
+        let (mut work, result) = Self::new(identity, request);
+        work.class = class;
+        work._credit = Some(credit);
         (work, result)
     }
 
@@ -506,16 +537,24 @@ impl Engine {
             Rotation,
             Scrape(oneshot::Sender<metrics::Gauges>),
             Work(Vec<Work>),
+            Continue,
             Proof,
         }
-        self.maintain()?;
+        let mut pending = VecDeque::new();
+        self.maintain(&pending)?;
         loop {
             let event = futures::executor::block_on(async {
                 tokio::select! {
                     biased;
                     _ = self.wal.rotation_ready() => Some(Event::Rotation),
                     Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
-                    first = incoming.recv() => first.map(Event::Work),
+                    first = incoming.recv() => match first {
+                        Some(work) => Some(Event::Work(work)),
+                        None if !pending.is_empty() => Some(Event::Continue),
+                        None if !self.proofs.is_empty() => Some(Event::Proof),
+                        None => None,
+                    },
+                    _ = std::future::ready(()), if !pending.is_empty() => Some(Event::Continue),
                     _ = std::future::ready(()), if !self.proofs.is_empty() => Some(Event::Proof),
                 }
             });
@@ -524,14 +563,16 @@ impl Engine {
                     let _ = scrape.send(self.gauges());
                 }
                 Some(Event::Work(first)) => {
-                    if first.iter().any(Work::is_mutation) {
+                    if pending.is_empty() && first.iter().any(Work::is_mutation) {
                         std::thread::sleep(Duration::from_micros(200));
                     }
-                    self.process(admit(first, &mut incoming, self.limits.round_requests))?;
+                    pending.extend(admit(first, &mut incoming, self.limits.round_requests));
+                    self.process_round(&mut pending)?;
                 }
+                Some(Event::Continue) => self.process_round(&mut pending)?,
                 Some(Event::Rotation) => {
                     self.complete_rotation()?;
-                    self.maintain()?;
+                    self.maintain(&pending)?;
                 }
                 Some(Event::Proof) => {}
                 None => return Ok(()),
@@ -585,19 +626,21 @@ impl Engine {
     fn drain_checkpoints(&mut self) -> io::Result<()> {
         while self.wal.rotating() {
             self.complete_rotation()?;
-            self.maintain()?;
+            self.maintain(&VecDeque::new())?;
         }
         Ok(())
     }
 
-    fn maintain(&mut self) -> io::Result<()> {
+    fn maintain(&mut self, pending: &VecDeque<Work>) -> io::Result<()> {
         if self.wal.rotation_finished() {
             self.complete_rotation()?;
         }
+        // A checkpoint starts a fresh WAL suffix, so every retained entry must have all its fragments.
         if !self.wal.rotating()
             && (self.wal.bootstrap
                 || !self.deletions.is_empty()
                 || self.wal.uncheckpointed >= wal::SEGMENT_BYTES - FRAME_OVERHEAD as u64)
+            && pending.iter().all(|work| work.pending.is_none())
         {
             self.recovering = self.wal.bootstrap;
             self.wal
@@ -607,12 +650,20 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(test)]
     fn process(&mut self, mut pending: VecDeque<Work>) -> io::Result<()> {
-        self.maintain()?;
+        while !pending.is_empty() {
+            self.process_round(&mut pending)?;
+        }
+        self.maintain(&pending)
+    }
+
+    fn process_round(&mut self, pending: &mut VecDeque<Work>) -> io::Result<()> {
+        self.maintain(pending)?;
         // Bound the WAL suffix even if compaction runs slowly. Finish the admitted
         // work, then ask new mutations to retry while observations keep advancing.
         let backlogged = self.wal.uncheckpointed >= wal::MAX_WAL_SUFFIX_BYTES;
-        while let Some(first) = pending.front() {
+        if let Some(first) = pending.front() {
             if let Request::HeadShare { stream } = first.request {
                 let work = pending.pop_front().expect("head proof request");
                 let proof = self.head_share(stream).map_err(|error| {
@@ -620,7 +671,7 @@ impl Engine {
                     TransportError::TimedOut
                 });
                 let _ = work.done.send((proof, None, None));
-                continue;
+                return self.maintain(pending);
             }
             if matches!(first.request, Request::StageOriginal { .. }) {
                 let work = pending.pop_front().expect("staged request");
@@ -649,19 +700,22 @@ impl Engine {
                     )?)
                 };
                 let _ = work.done.send((reply, None, None));
-                continue;
+                return self.maintain(pending);
             }
             if self.wal.remaining() <= FRAME_OVERHEAD {
                 self.wal.roll_segment()?;
             }
-            self.round(&mut pending, backlogged)?;
+            self.round(pending, backlogged)?;
         }
-        self.maintain()
+        self.maintain(pending)
     }
 
     /// Decide and buffer in arrival order per stream. Other streams can advance while a
     /// large mutation is fragmented. A round publishes all its results after one sync.
     fn round(&mut self, pending: &mut VecDeque<Work>, backlogged: bool) -> io::Result<()> {
+        let first = pending.front().expect("a pending round").class;
+        let contended = pending.iter().any(|work| work.class != first);
+        let mut admission = RoundBudget::new(contended, self.limits.round_requests);
         let mut buffer = Round::default();
         let mut charged = HashMap::<StreamId, usize>::new();
         let mut blocked = HashSet::new();
@@ -688,6 +742,12 @@ impl Engine {
                 pending.push_back(work);
                 pending.append(&mut admitted);
                 break;
+            }
+            let id = codec::stream(&work.request);
+            if blocked.contains(&id) || !admission.take_request(work.class) {
+                blocked.insert(id);
+                pending.push_back(work);
+                continue;
             }
             if let Request::List {
                 cursor,
@@ -728,11 +788,6 @@ impl Engine {
                         TransportError::TimedOut
                     });
                 replies.push(reply(work.done, (answer, None, None)));
-                continue;
-            }
-            let id = codec::stream(&work.request);
-            if blocked.contains(&id) {
-                pending.push_back(work);
                 continue;
             }
             let shared = matches!(
@@ -849,8 +904,9 @@ impl Engine {
                             continue;
                         }
                         let busy = || (Ok(Reply::Refused(Refusal::Busy)), None, None);
+                        let kind = if recover.is_some() { read_io::Kind::Recover } else { read_io::Kind::Read };
                         let Some(slot) = (plans < read_io::READ_JOBS)
-                            .then(|| self.reads.slot())
+                            .then(|| self.reads.slot(kind))
                             .flatten()
                         else {
                             replies.push(reply(work.done, busy()));
@@ -866,8 +922,9 @@ impl Engine {
                                 continue;
                             }
                         };
-                        if let Some(credit) = self.reads.charge(slot, page.charge()) {
+                        if let Some(credit) = self.reads.charge(kind, slot, page.charge()) {
                             pages.push(read_io::Job {
+                                kind,
                                 page,
                                 credit,
                                 done: work.done,
@@ -924,7 +981,8 @@ impl Engine {
 
             let charge = charged.entry(id).or_default();
             let budget = (self.limits.round_bytes_per_stream - *charge)
-                .min(self.wal.remaining() - buffer.len());
+                .min(self.wal.remaining() - buffer.len())
+                .min(admission.bytes_left(work.class));
             if budget <= FRAME_OVERHEAD {
                 blocked.insert(id);
                 pending.push_back(work);
@@ -950,7 +1008,9 @@ impl Engine {
                 first_writes.push(work.queued);
             }
             buffer.push(id, *offset == 0, last, entry.slice(*offset..end));
-            *charge += FRAME_OVERHEAD + end - *offset;
+            let bytes = FRAME_OVERHEAD + end - *offset;
+            *charge += bytes;
+            admission.write(work.class, bytes);
             *offset = end;
             if !last {
                 blocked.insert(id);

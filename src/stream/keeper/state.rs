@@ -174,6 +174,7 @@ impl ExtentRun {
 // A page can stop early and continue at the next LSN. These caps bound
 // foreground metadata work and the descriptors a queued read can pin.
 const PAGE_RECORDS: u32 = 4096;
+const PAGE_QUANTUM_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_EXTENTS: usize = 16;
 
 enum PagePayload {
@@ -867,7 +868,9 @@ impl Stream {
                 let at = Lsn(from.0 + index as u64);
                 let payload = record.payload.read();
                 let charge = 20 + payload.len();
-                if page.bytes + charge > PAGE_BYTES {
+                if page.bytes + charge > PAGE_BYTES
+                    || (page.bytes != 0 && page.bytes + charge > PAGE_QUANTUM_BYTES)
+                {
                     break;
                 }
                 match &*payload {

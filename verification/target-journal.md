@@ -1501,11 +1501,18 @@ One name per concept, in code, docs and on the wire:
 
 ## 15. Keeper storage and qualification
 
-One append-only segmented WAL per keeper carries all streams. A frame records length, CRC,
-stream and fragment boundaries. A round admits whole queued envelopes until it holds at
-least `round_requests` requests. A round uses at most `round_bytes_per_stream` WAL bytes
-per stream and fits in the current 64 MiB segment. Large entries can span rounds and
-segments. One write and sync cover a round's mutations, and the round's signature (section
+One append-only segmented WAL per keeper carries all streams.
+A frame records length, CRC, stream and fragment boundaries.
+Commit, takeover, and background envelopes reserve request slots and encoded bytes in independent ingress budgets before entering the ordered decision queue.
+Each class has 4,096 request slots and can hold four, two, or one maximum-size frames, respectively.
+A mixed envelope uses the lowest class of its requests and preserves their order.
+An envelope that cannot reserve both resources receives `Busy` for each request.
+A round takes new envelopes until it holds at least `round_requests` requests, and checks for new arrivals between physical WAL rounds while deferred work remains.
+Under contention the classes receive a 4:2:1 ratio of request opportunities and 32, 16, and 8 MiB of WAL bytes per round, respectively.
+Work deferred for one stream retains its place ahead of newer requests for that stream.
+A round also uses at most `round_bytes_per_stream` WAL bytes per stream and fits in the current 64 MiB segment.
+Large entries can span rounds and segments.
+One write and sync cover a round's mutations, and the round's signature (section
 4.4) is computed after that sync and before the replies. Recovery cuts a torn final frame
 and discards incomplete entries. A continuation marker carries unfinished fragments across
 a physical rollover. A fresh segment opened after recovery starts without those fragments.
@@ -1513,19 +1520,21 @@ a physical rollover. A fresh segment opened after recovery starts without those 
 The WAL thread authorizes ordinary `Read` and `Recover` in that same decision order and captures the exact floor, served head, record locations and recovery links at the decision.
 Only a successful round publishes the plans to the keeper's payload worker.
 The worker opens packs, reads contiguous runs, checks each record's checksum and assembles the reply.
-A page can stop at 4,096 records, 16 distinct packs or the page byte limit, and continues at the next LSN.
+A page can stop at 4,096 records, 16 distinct packs, or 4 MiB of charged records, and continues at the next LSN.
+A single larger record can still occupy a page up to the wire limit.
 Recover includes the links before the next returned record, plus the links at the tail when the page reaches it.
 The keeper handles empty replies and any Read watch on the decision thread.
 
-Requests still enter the shared envelope queue and count toward the ordinary round admission limit.
-The keeper attempts up to eight payload plans per WAL round and admits up to eight outstanding payload jobs across rounds.
-The keeper charges the stored record bytes, including timed evidence, 20 bytes per record and the recovery link metadata against a shared 256 MiB budget.
+Read and Recover still enter the ordered decision queue and count toward their round admission limits.
+Each payload class has four outstanding slots across rounds, with 64 MiB reserved for Read and 192 MiB for Recover.
+The keeper charges the stored record bytes, including timed evidence, 20 bytes per record and the recovery link metadata against the matching budget.
 Recover also reserves up to one frame of encoding scratch, scaled to the projected reply size.
 The projection of recovery links is capped at one frame of metadata charges.
 The slot and byte charges cover queued plans, worker buffers and completed replies through server egress, including pipelined and enveloped replies.
 An in-process call transfers ownership of the reply to its caller on return.
-A full budget yields `Busy` for that page, preserving every other reply in an envelope.
-Ordinary payload calls use exclusive pooled TCP connections, so a slow page and its egress do not hold the shared mutation connection.
+A full payload budget yields `Busy` for that page, preserving every other reply in an envelope.
+The payload worker advances covered Read and Recover bytes with weighted deficit scheduling, with twice the quantum for Recover.
+Payload calls use bounded exclusive pools, and small takeover control requests use a separate multiplexed connection from commits.
 Explicit envelopes keep their request and reply ordering.
 The worker and checkpoint still share the keeper's underlying I/O resources.
 
@@ -1536,7 +1545,7 @@ New reads use the new view, and deletion still waits for durable retirement of p
 Physical reclamation of an unlinked inode can wait for the admitted reads to release their handles.
 Proof work, certified-suffix validation and ledger I/O retain their existing admission paths.
 
-At a boundary between admissions, a background worker copies pending retained and staged
+At a boundary with no incomplete WAL entry, a background worker copies pending retained and staged
 records into a shared extent pack. The worker appends one checksummed row for each changed
 stream, carrying its view, extent references and chain. A checksummed `INDEX` manifest
 selects the row log, its committed length and the first WAL segment to replay. The segment

@@ -182,6 +182,9 @@ Keeper series at `/metrics`:
 Compare the p99 of `logkeeper_mutation_before_wal_seconds` with the p99 of `logkeeper_wal_round_seconds` on the same keeper.
 A rise in the first metric with a steady WAL histogram places the delay before the first WAL write.
 Check the payload gauges and `logkeeper_requests_total{kind=~"read|recover",outcome="busy"}` for read admission pressure.
+Commit, takeover, and background operations reserve separate request and byte budgets on the keeper.
+Use the `kind` label on `logkeeper_requests_total{outcome="busy"}` to see which operations reach their admission limits.
+Read and Recover also reserve separate payload slots and bytes through reply delivery.
 The first histogram counts each mutation that reaches its first WAL write, and the second counts rounds that finish writing, syncing and signing.
 
 The repairer exports `logkeeper_repair_keepers_lost`, `logkeeper_streams_degraded`,

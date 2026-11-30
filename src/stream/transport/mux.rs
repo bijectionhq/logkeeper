@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use super::{Channel, connect, connection_error, protocol};
 use crate::stream::{
     codec::{
-        decode_reply, read_frame,
+        MAX_ENVELOPE_REQUESTS, decode_reply, read_frame,
         request_write::{MeasuredRequest, RequestWrite},
     },
     wire::{KeeperId, Reply, TransportError},
@@ -31,7 +31,6 @@ use crate::stream::{
 const PIPELINE: usize = 64;
 /// Upper bounds for one envelope, well below the 64 MiB frame limit.
 pub(super) const ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
-const ENVELOPE_REQUESTS: usize = 4096;
 /// Close an unused connection before the keeper's 60 s idle limit can race a new call.
 const IDLE: Duration = Duration::from_secs(30);
 /// The least time a connection may wait for an answered frame before it is presumed lost.
@@ -214,7 +213,7 @@ async fn send(
         };
         let mut bytes = first.size;
         let mut envelope = vec![first];
-        while envelope.len() < ENVELOPE_REQUESTS {
+        while envelope.len() < MAX_ENVELOPE_REQUESTS {
             let Ok(call) = calls.try_recv() else { break };
             if bytes + call.size > ENVELOPE_BYTES {
                 *carry = Some(call);

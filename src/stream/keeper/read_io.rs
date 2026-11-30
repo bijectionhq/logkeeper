@@ -1,6 +1,7 @@
 //! Bounded payload work and reply buffers for ordinary Read and Recover.
 
 use std::{
+    collections::VecDeque,
     io,
     sync::{Arc, mpsc},
     thread,
@@ -15,12 +16,20 @@ use super::{
 };
 use crate::stream::{codec::MAX_FRAME_BYTES, wire::TransportError};
 
-pub(super) const READ_JOBS: usize = 8;
-const READ_BYTES: usize = 4 * MAX_FRAME_BYTES;
+const SLOTS: usize = 4;
+pub(super) const READ_JOBS: usize = 2 * SLOTS;
+const BYTES: [usize; 2] = [3 * MAX_FRAME_BYTES, MAX_FRAME_BYTES];
+const QUANTA: [usize; 2] = [8 * 1024 * 1024, 4 * 1024 * 1024];
+
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Recover,
+    Read,
+}
 
 pub(super) struct Reads {
-    slots: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    slots: [Arc<Semaphore>; 2],
+    bytes: [Arc<Semaphore>; 2],
     worker: Option<Worker>,
     #[cfg(test)]
     pub gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
@@ -29,8 +38,8 @@ pub(super) struct Reads {
 impl Default for Reads {
     fn default() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(READ_JOBS)),
-            bytes: Arc::new(Semaphore::new(READ_BYTES)),
+            slots: std::array::from_fn(|_| Arc::new(Semaphore::new(SLOTS))),
+            bytes: BYTES.map(|bytes| Arc::new(Semaphore::new(bytes))),
             worker: None,
             #[cfg(test)]
             gate: None,
@@ -44,6 +53,7 @@ pub(super) struct Credit {
 }
 
 pub(super) struct Job {
+    pub kind: Kind,
     pub page: PagePlan,
     pub credit: Credit,
     pub done: Done,
@@ -77,13 +87,13 @@ impl Reads {
         Ok(())
     }
 
-    pub fn slot(&self) -> Option<OwnedSemaphorePermit> {
-        self.slots.clone().try_acquire_owned().ok()
+    pub fn slot(&self, kind: Kind) -> Option<OwnedSemaphorePermit> {
+        self.slots[kind as usize].clone().try_acquire_owned().ok()
     }
 
-    pub fn charge(&self, slot: OwnedSemaphorePermit, bytes: usize) -> Option<Credit> {
+    pub fn charge(&self, kind: Kind, slot: OwnedSemaphorePermit, bytes: usize) -> Option<Credit> {
         let bytes = u32::try_from(bytes).ok()?;
-        let permits = self.bytes.clone().try_acquire_many_owned(bytes).ok()?;
+        let permits = self.bytes[kind as usize].clone().try_acquire_many_owned(bytes).ok()?;
         Some(Credit {
             _slot: slot,
             _bytes: permits,
@@ -92,8 +102,8 @@ impl Reads {
 
     pub fn outstanding(&self) -> (usize, usize) {
         (
-            READ_JOBS - self.slots.available_permits(),
-            READ_BYTES - self.bytes.available_permits(),
+            READ_JOBS - self.slots.iter().map(|lane| lane.available_permits()).sum::<usize>(),
+            BYTES.iter().zip(&self.bytes).map(|(limit, lane)| limit - lane.available_permits()).sum(),
         )
     }
 
@@ -120,6 +130,46 @@ struct Worker {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct Queue {
+    jobs: [VecDeque<Job>; 2],
+    deficit: [usize; 2],
+    next: usize,
+}
+
+impl Queue {
+    fn push(&mut self, job: Job) {
+        self.jobs[job.kind as usize].push_back(job);
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        while self.jobs.iter().any(|lane| !lane.is_empty()) {
+            let lane = self.next;
+            if let Some(front) = self.jobs[lane].front() {
+                let cost = front.page.charge();
+                if self.deficit[lane] < cost {
+                    self.deficit[lane] += QUANTA[lane];
+                }
+                if self.deficit[lane] >= cost {
+                    self.deficit[lane] -= cost;
+                    let job = self.jobs[lane].pop_front();
+                    if self.jobs[lane].front().is_none_or(|next| next.page.charge() > self.deficit[lane]) {
+                        if self.jobs[lane].is_empty() {
+                            self.deficit[lane] = 0;
+                        }
+                        self.next = (lane + 1) % self.jobs.len();
+                    }
+                    return job;
+                }
+            } else {
+                self.deficit[lane] = 0;
+            }
+            self.next = (lane + 1) % self.jobs.len();
+        }
+        None
+    }
+}
+
 impl Worker {
     fn start(
         metrics: Arc<Metrics>,
@@ -129,7 +179,16 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("stream-keeper-read".into())
             .spawn(move || {
-                while let Ok(job) = receive.recv() {
+                let mut queue = Queue::default();
+                loop {
+                    if queue.jobs.iter().all(VecDeque::is_empty) {
+                        let Ok(job) = receive.recv() else { break };
+                        queue.push(job);
+                    }
+                    while let Ok(job) = receive.try_recv() {
+                        queue.push(job);
+                    }
+                    let job = queue.pop().expect("an admitted payload job");
                     #[cfg(test)]
                     if let Some((entered, release)) = gate.take() {
                         let _ = entered.send(());
