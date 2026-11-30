@@ -308,6 +308,15 @@ impl Network {
         self.state.lock().keepers[slot(keeper)].set_history(history);
     }
 
+    pub(super) fn install_attestation(&self, keeper: KeeperId, key: [u8; 32]) {
+        let history = crate::stream::keeper::History::new(
+            vec![crate::stream::keeper::test_signer(keeper)],
+            Some(key),
+        )
+        .expect("one history key and a separate attestation key");
+        self.state.lock().keepers[slot(keeper)].set_history(history);
+    }
+
     /// Serve these certified links after the stream's genesis.
     pub(super) fn serve_links(
         &self,

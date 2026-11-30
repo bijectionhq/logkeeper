@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use journal_contract::{JournalError, Lsn, Result};
-use journal_history::Inclusion;
+use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
+use journal_history::{Inclusion, Member};
 
 use super::{Io, KeeperId, Reply, Request, Writer};
 use crate::stream::timed::{
@@ -37,6 +37,42 @@ impl Writer {
 
     pub fn maximum_timed_original_bytes(&self) -> Option<usize> {
         Some(self.timed_authority.as_ref()?.max_payload_bytes)
+    }
+
+    /// Confirms timed-original capacity for the stream's installed placement.
+    /// Both staging members must have attestation keys matching their roster
+    /// entries and confirm the verified chain tip under the same synced writer.
+    /// Timed append checks the live clock sample and receiver certificate.
+    pub async fn timed_original_capacity(&self, stream: StreamId) -> Result<Option<usize>> {
+        let Some(maximum) = self.maximum_timed_original_bytes() else {
+            return Ok(None);
+        };
+        let known = self.locate(stream).await?;
+        let [first, second] = staging_members(known.chain.checkpoint().ensemble);
+        let roster = self.roster();
+        if [first, second].iter().any(|member| {
+            member.attestation.is_none()
+                || roster
+                    .get(member.keeper)
+                    .is_none_or(|entry| entry.member != *member)
+        }) {
+            return Ok(None);
+        }
+        let check =
+            |member: Member| super::head::check_keeper(&self.io, stream, member.keeper, Epoch(0));
+        let (first, second) = tokio::try_join!(check(first), check(second))?;
+        let settled = [&first, &second]
+            .iter()
+            .all(|view| view.chain_head == known.head && view.chain_tail == known.head);
+        let writer = first.promised.as_ref().is_some_and(|(epoch, ..)| {
+            first.promised == second.promised
+                && first.synced == Some(*epoch)
+                && second.synced == Some(*epoch)
+        });
+        if !settled || !writer {
+            return Err(JournalError::Unavailable);
+        }
+        Ok(Some(maximum))
     }
 
     /// Append `payload` as the timed original `original` under the calling
@@ -77,7 +113,7 @@ impl Writer {
                 // The first two members of the governing ensemble stage it.
                 let ensemble = super::reconfigure::members(&stream, &active)
                     .ok_or(JournalError::Unavailable)?;
-                let staging = [ensemble[0].keeper, ensemble[1].keeper];
+                let staging = staging_members(ensemble).map(|member| member.keeper);
                 let sample = |keeper| stage(&self.io, keeper, original, payload.clone());
                 let (first, second) = tokio::try_join!(sample(staging[0]), sample(staging[1]))?;
                 let evidence = TimedEvidence {
@@ -121,6 +157,10 @@ impl Writer {
         }
         Ok(inclusion)
     }
+}
+
+fn staging_members([first, second, _]: [Member; 3]) -> [Member; 2] {
+    [first, second]
 }
 
 async fn stage(

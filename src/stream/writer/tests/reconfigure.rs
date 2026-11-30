@@ -435,6 +435,55 @@ async fn a_key_rotation_goes_through_reconfigure() {
     assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(2)));
 }
 
+#[tokio::test(start_paused = true)]
+async fn timed_capacity_follows_the_staging_keys_installed_in_the_stream() {
+    let (network, writer) = opened(5).await;
+    let observer = writer_of(&network, 2).with_timed_original(1024);
+    let [mut first, mut second, _] = observer.anchor().ensemble();
+    assert_eq!(observer.timed_original_capacity(*STREAM).await, Ok(None));
+
+    first.attestation = Some(Signer::from_seed(&[81; 32]).public_key());
+    second.attestation = Some(Signer::from_seed(&[82; 32]).public_key());
+    network.install_attestation(first.keeper, first.attestation.unwrap());
+    network.install_attestation(second.keeper, second.attestation.unwrap());
+    network.enroll(first, "a");
+    network.enroll(second, "b");
+    // The journal can name both keys before the stream has installed either.
+    assert_eq!(observer.timed_original_capacity(*STREAM).await, Ok(None));
+    writer.reconfigure(*STREAM, 0, first.keeper).await.unwrap();
+    assert_eq!(observer.timed_original_capacity(*STREAM).await, Ok(None));
+    writer.reconfigure(*STREAM, 1, second.keeper).await.unwrap();
+    let tip = observer.locate(*STREAM).await.unwrap().head;
+    network
+        .until(|| {
+            [first, second].iter().all(|member| {
+                network
+                    .view(member.keeper, *STREAM)
+                    .is_some_and(|view| view.chain_head == tip)
+            })
+        })
+        .await;
+    assert_eq!(
+        observer.timed_original_capacity(*STREAM).await,
+        Ok(Some(1024))
+    );
+
+    // Ordinary quorum health cannot stand in for the unavailable staging keeper.
+    network.down(first.keeper, true);
+    assert_eq!(observer.head(*STREAM).await, Ok(Lsn(0)));
+    assert_eq!(
+        observer.timed_original_capacity(*STREAM).await,
+        Err(JournalError::Unavailable)
+    );
+    network.down(first.keeper, false);
+
+    // A newer roster key is unusable until it is installed in this stream too.
+    first.attestation = Some(Signer::from_seed(&[83; 32]).public_key());
+    network.install_attestation(first.keeper, first.attestation.unwrap());
+    network.enroll(first, "a");
+    assert_eq!(observer.timed_original_capacity(*STREAM).await, Ok(None));
+}
+
 /// The writer rotates a member whose chain key differs from its roster key
 /// on its own.
 #[tokio::test(start_paused = true)]

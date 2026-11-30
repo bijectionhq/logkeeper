@@ -197,6 +197,10 @@ the socket. Both mounts are read-only. A host without a profile starts an
 ordinary keeper. Keep signer and clock keys out of cloud-init, deployment JSON
 and Terraform state.
 
-Install the profile before restarting a keeper that should sign. Keep funded
-capability disabled until both original keeper slots supply live evidence and
-the paired RTDB route is qualified.
+Install the profile before restarting a keeper that should sign. Enroll the
+keeper after installing or changing its attestation key. The application stream
+must then install that roster entry through reconfiguration. A client can query
+`Writer::timed_original_capacity` for that stream once its staging keepers are
+synced under the same writer. Keep funded capability disabled until both slots
+supply live evidence for the exact receiver certificate and the paired RTDB route
+is qualified.

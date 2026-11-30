@@ -4,7 +4,7 @@ use crate::stream::wire::Transport as _;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use journal_contract::{Epoch, JournalError, Lsn, Result};
+use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use tokio::sync::oneshot;
 
 use super::{Io, KeeperId, Request, Stream, append::Active};
@@ -67,7 +67,7 @@ pub(super) async fn writer(io: &Io, stream: &Stream, active: &Active) -> Result<
                     }
                 }
             }
-            let view = check_keeper(io, stream, keeper, active.epoch).await?;
+            let view = check_keeper(io, stream.id, keeper, active.epoch).await?;
             writer_tail(view, active.epoch, io.transport.identity(), io.proposal)
         }));
     let mut samples = Samples::new(active.epoch);
@@ -113,18 +113,9 @@ pub(super) async fn observe(io: &Io, stream: &Stream, index: Index) -> Result<Ls
 
 pub(super) async fn check_keeper(
     io: &Io,
-    stream: &Stream,
+    stream: StreamId,
     keeper: KeeperId,
     epoch: Epoch,
 ) -> Result<StreamView> {
-    checked_view(
-        io.call(
-            keeper,
-            Request::Check {
-                stream: stream.id,
-                epoch,
-            },
-        )
-        .await?,
-    )
+    checked_view(io.call(keeper, Request::Check { stream, epoch }).await?)
 }

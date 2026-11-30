@@ -350,6 +350,19 @@ async fn h4_the_test_clock_authorizes_the_supplied_receiver_digest() {
     assert_eq!(cluster.receiver_certificate_sha256(), Some(digest));
     let writer = cluster.journal(APP).unwrap();
     let stream = stream_with(&writer, 0).await;
+    let observer = cluster.journal(APP).unwrap();
+    let capacity = within(async {
+        loop {
+            match observer.timed_original_capacity(stream).await {
+                Err(JournalError::Unavailable) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                capacity => break capacity,
+            }
+        }
+    })
+    .await;
+    assert_eq!(capacity, Ok(writer.maximum_timed_original_bytes()));
     let payload = record("bound receiver");
     let original = timed_original(&cluster, stream, 1, &payload, now_micros() + 60_000_000);
     assert_eq!(original.receiver_certificate_sha256, digest);

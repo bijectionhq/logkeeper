@@ -842,6 +842,11 @@ with and without concurrent appends.
 
 ### 6.3 Timed originals (A4)
 
+- `Writer::timed_original_capacity(stream)` checks the verified stream chain and
+  current roster. The two staging members must have enrolled attestation keys
+  installed in that stream, and both must confirm the settled chain tip under
+  the same synced writer. This check describes the placement's capacity. Timed
+  append verifies the exact receiver certificate and live clock evidence.
 - `Writer::append_timed_original(original, payload) -> Inclusion` runs under the calling
   writer's sealed epoch. No session is involved.
 - `Writer::prove_timed_original(original) -> Inclusion` works from any reader, including after the writer has been replaced, and verifies under the anchor.

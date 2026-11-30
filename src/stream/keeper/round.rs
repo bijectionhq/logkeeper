@@ -201,8 +201,8 @@ pub(super) fn keep(
 }
 
 /// The admission a learner signs when it holds the whole assigned tail with a
-/// complete ledger: it joins after its chain tail. A member whose chain key
-/// is not its newest key signs one too, to rotate to that key.
+/// complete ledger: it joins after its chain tail. A member whose chain entry
+/// has different keys signs one too, to install its current entry.
 pub(super) fn admission(
     keeper: KeeperId,
     history: &History,
@@ -215,7 +215,7 @@ pub(super) fn admission(
     let member = history.member(keeper);
     let rotating = chain
         .member(chain.tail(), keeper)
-        .is_some_and(|held| held.key != member.key);
+        .is_some_and(|held| held != member);
     if !chain::may_admit(
         (state.learner(keeper) || rotating) && !state.deleted && !state.departed,
         ledger_complete,
