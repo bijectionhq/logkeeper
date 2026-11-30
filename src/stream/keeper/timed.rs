@@ -294,12 +294,12 @@ pub(super) fn verify_retained(
                 .map(move |(i, record)| (Lsn(stage.from.0 + i as u64), record))
         });
         for (at, record) in retained.chain(staged).filter(|(_, record)| record.timed) {
+            let chain = stream
+                .chain
+                .as_ref()
+                .ok_or_else(|| invalid("retained timed evidence has no stream chain"))?;
             let (evidence, _) = record.original(reader, id, at)?;
-            // Interim (P6 and P9 delete `CreateCopy`): a copy without a chain
-            // took its timed records from a synced history.
-            if let Some(chain) = &stream.chain
-                && !evidence.verify(&chain.ensemble_at(at))
-            {
+            if !evidence.verify(&chain.ensemble_at(at)) {
                 return Err(invalid("retained timed evidence does not verify"));
             }
         }

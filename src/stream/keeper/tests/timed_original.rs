@@ -293,6 +293,11 @@ fn recovery_returns_the_timed_original_as_its_own_entry() {
         test.send(read(*A, 1)),
         page(1, 3, &[(1, b"first"), (2, b"second"), (3, b"timed")]),
     );
+
+    test.engine.streams.get_mut(&*A).unwrap().chain = None;
+    let error =
+        timed::verify_retained(&test.engine.streams, &mut test.engine.wal.reader).unwrap_err();
+    assert_eq!(error.to_string(), "retained timed evidence has no stream chain");
 }
 
 #[tokio::test]

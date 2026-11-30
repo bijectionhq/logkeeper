@@ -19,9 +19,7 @@ pub(super) struct VerifiedJournal {
     chain: JournalChain,
     /// The verified journal links from link 1, with their certificates.
     links: Vec<CertifiedLink>,
-    /// Interim (P2 serves `Chain`): keepers that refuse to serve the journal
-    /// chain also never check genesis keys, so the writer checks a genesis
-    /// against its roster only once some keeper has served the chain.
+    /// A keeper has served the anchored journal stream.
     served: bool,
 }
 
@@ -233,9 +231,6 @@ impl Writer {
             self.refresh_journal().await;
         }
         let journal = self.journal.lock();
-        if !journal.served && journal.links.is_empty() && fields.roster_link == LinkIndex(0) {
-            return Ok(Chain::new(fields.journal, stream, genesis, fields.ensemble));
-        }
         journal
             .chain
             .genesis(stream, genesis)

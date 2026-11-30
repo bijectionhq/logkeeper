@@ -69,6 +69,28 @@ async fn create_refuses_a_genesis_whose_keys_are_not_the_rosters() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn create_checks_the_anchor_roster_when_keepers_have_no_journal_chain() {
+    let network = Arc::new(Network::default().with_journal_stream());
+    let writer = writer(&network, 1);
+    let identity = Identity::from_static("urn:logkeeper:client:1");
+    let mut members = ANCHOR.ensemble();
+    members[2].key = [7; 32];
+    let forged = journal_history::genesis(ANCHOR.journal(), &identity, 5, LinkIndex(0), &members);
+    assert_eq!(writer.create(forged).await, Err(JournalError::Unavailable));
+    assert!(network.calls(Kind::Create).is_empty());
+
+    let enrolled = journal_history::genesis(
+        ANCHOR.journal(),
+        &identity,
+        5,
+        LinkIndex(0),
+        &ANCHOR.ensemble(),
+    );
+    let stream = enrolled.stream_id();
+    assert_eq!(writer.create(enrolled).await, Ok(stream));
+}
+
 /// The consumer records the genesis before creating the stream. Whether the
 /// first writer crashed before or after `create`, re-creating the recorded
 /// genesis yields the one stream it names.

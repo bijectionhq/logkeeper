@@ -163,16 +163,20 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn of(stream: StreamId, state: &Stream) -> Self {
-        Self {
+    pub fn of(stream: StreamId, state: &Stream) -> io::Result<Self> {
+        let chain = state
+            .chain
+            .as_ref()
+            .ok_or_else(|| invalid("checkpoint row without a genesis"))?;
+        Ok(Self {
             stream,
             row: CheckpointStream {
                 view: state.view.clone(),
-                chain: state.chain.as_ref().map(|chain| CheckpointChain {
+                chain: CheckpointChain {
                     genesis: chain.genesis().clone(),
                     links: chain.links().to_vec(),
                     roster: chain.roster().to_vec(),
-                }),
+                },
                 staged: state
                     .staging
                     .as_ref()
@@ -185,7 +189,7 @@ impl Snapshot {
                 .staging
                 .as_ref()
                 .map(|s| (s.from, s.floor, s.records.clone())),
-        }
+        })
     }
 }
 fn pack_path(dir: &Path, seq: u64) -> PathBuf {
@@ -516,12 +520,8 @@ impl Checkpoint {
                 staged: staged_links,
                 departed,
             } = codec::decode_checkpoint_stream(body.slice_ref(row.view))?;
-            let chain = chain
-                .map(|chain| {
-                    Chain::restore(chain.genesis, chain.links, chain.roster)
-                        .ok_or_else(|| invalid("invalid chain in keeper index"))
-                })
-                .transpose()?;
+            let chain = Chain::restore(chain.genesis, chain.links, chain.roster)
+                .ok_or_else(|| invalid("invalid chain in keeper index"))?;
             let mut live = HashSet::new();
             let mut records = PackReader {
                 root,
@@ -557,7 +557,7 @@ impl Checkpoint {
                 .sum();
             let state = Stream {
                 view,
-                chain,
+                chain: Some(chain),
                 deleted,
                 departed,
                 records: retained,
@@ -565,7 +565,7 @@ impl Checkpoint {
                 bytes,
                 ..Stream::default()
             };
-            let snapshot = Snapshot::of(stream, &state);
+            let snapshot = Snapshot::of(stream, &state)?;
             let bytes = state
                 .records
                 .iter()

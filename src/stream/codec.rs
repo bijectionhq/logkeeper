@@ -147,7 +147,7 @@ pub fn decode_reply(body: Bytes) -> io::Result<Reply> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CheckpointStream {
     pub view: StreamView,
-    pub chain: Option<CheckpointChain>,
+    pub chain: CheckpointChain,
     pub staged: Vec<CertifiedLink>,
     pub departed: bool,
 }
@@ -162,20 +162,11 @@ pub(super) struct CheckpointChain {
 pub(super) fn encode_checkpoint_stream(stream: &CheckpointStream) -> io::Result<Bytes> {
     let frame = CheckpointFrame {
         view: Some(encode_view(&stream.view)),
-        genesis: stream
-            .chain
-            .as_ref()
-            .map(|chain| chain.genesis.as_bytes().clone()),
-        links: stream
-            .chain
-            .as_ref()
-            .map_or_else(Vec::new, |chain| encode_links(&chain.links)),
+        genesis: Some(stream.chain.genesis.as_bytes().clone()),
+        links: encode_links(&stream.chain.links),
         staged: encode_links(&stream.staged),
         departed: stream.departed,
-        roster: stream
-            .chain
-            .as_ref()
-            .map_or_else(Vec::new, |chain| encode_links(&chain.roster)),
+        roster: encode_links(&stream.chain.roster),
     };
     encode(&frame, u32::MAX as usize)
 }
@@ -187,16 +178,14 @@ pub(super) fn decode_checkpoint_stream(body: Bytes) -> io::Result<CheckpointStre
             .view
             .ok_or_else(|| invalid("checkpoint row without a view"))?,
     )?;
-    let links = decode_links(frame.links)?;
-    let roster = decode_links(frame.roster)?;
-    let chain = match frame.genesis {
-        Some(genesis) => Some(CheckpointChain {
-            genesis: Genesis::new(genesis),
-            links,
-            roster,
-        }),
-        None if links.is_empty() && roster.is_empty() => None,
-        None => return Err(invalid("checkpoint links without a genesis")),
+    let chain = CheckpointChain {
+        genesis: Genesis::new(
+            frame
+                .genesis
+                .ok_or_else(|| invalid("checkpoint row without a genesis"))?,
+        ),
+        links: decode_links(frame.links)?,
+        roster: decode_links(frame.roster)?,
     };
     Ok(CheckpointStream {
         view,
@@ -1907,11 +1896,11 @@ mod tests {
         }
         let stored = CheckpointStream {
             view: view(stream),
-            chain: Some(CheckpointChain {
+            chain: CheckpointChain {
                 genesis: Genesis::new(Bytes::from_static(b"genesis bytes")),
                 links: vec![certified_link(stream)],
                 roster: vec![certified_link(StreamId(0))],
-            }),
+            },
             staged: vec![certified_link(stream)],
             departed: true,
         };
@@ -1923,6 +1912,17 @@ mod tests {
             decode_reply(Bytes::from_static(&[0, 0])).is_err(),
             "accepted trailing reply bytes"
         );
+    }
+
+    #[test]
+    fn a_checkpoint_row_requires_its_genesis() {
+        let frame = CheckpointFrame {
+            view: Some(encode_view(&view(StreamId(6)))),
+            ..CheckpointFrame::default()
+        };
+        let body = encode(&frame, u32::MAX as usize).unwrap();
+        let error = decode_checkpoint_stream(body).unwrap_err();
+        assert_eq!(error.to_string(), "checkpoint row without a genesis");
     }
 
     #[test]

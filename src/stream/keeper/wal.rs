@@ -410,15 +410,16 @@ impl Wal {
         states: &HashMap<StreamId, Stream>,
         delete: bool,
     ) -> io::Result<()> {
+        let snapshots = self
+            .dirty
+            .iter()
+            .map(|&id| Snapshot::of(id, &states[&id]))
+            .collect::<io::Result<_>>()?;
         let mut index = self.index.take().expect("one checkpoint at a time");
-        let dirty = std::mem::take(&mut self.dirty);
         let rewrite = delete
             || index.compaction_due()
-            || dirty.iter().any(|id| states[id].deleted);
-        let snapshots = dirty
-            .into_iter()
-            .map(|id| Snapshot::of(id, &states[&id]))
-            .collect();
+            || self.dirty.iter().any(|id| states[id].deleted);
+        self.dirty.clear();
         // When startup already switched segments, its empty WAL can be the boundary.
         let next = if self.bytes == 0 && !(rewrite && index.references(self.sequence)) {
             self.sequence
