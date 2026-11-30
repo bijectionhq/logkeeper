@@ -38,7 +38,14 @@ impl Writer {
             if !owner.owns(key) || owner.frozen.len() != witnesses.len() {
                 return Err(JournalError::Corrupted);
             }
-            let record = match self.commit_opening(namespace, key, &witnesses).await? {
+            let opening = match self.commit_opening(namespace, key, &witnesses).await {
+                Err(JournalError::Full { .. }) => {
+                    let (at, split) = self.freeze_opening_namespace(namespace, owner).await?;
+                    Opening::Frozen(at, split)
+                }
+                result => result?,
+            };
+            let record = match opening {
                 Opening::Selected(record) => record,
                 Opening::Frozen(at, split) => {
                     let head = split.root.map_or(Lsn(0), |(head, _)| head);
@@ -312,6 +319,31 @@ fn corrupted(_: journal_history::ProofError) -> JournalError {
 mod tests {
     use super::*;
     use crate::stream::testing::{Cluster, Options};
+
+    #[tokio::test]
+    async fn opening_range_split_reserves_space_and_onboards_after_the_claim_budget_fills() {
+        const CLIENT: &str = "urn:logkeeper:client:opener";
+        let mut options = Options::new([CLIENT]);
+        options.limits.stream_quota_bytes = 4_096;
+        let cluster = Cluster::in_memory(options).await.unwrap();
+        let writer = cluster.journal(CLIENT).unwrap();
+        let namespace = writer.create(writer.namespace_genesis().await.unwrap()).await.unwrap();
+        let mut keys = Vec::new();
+        for number in 1..=32 {
+            let key = StreamKey::new(writer.anchor().journal().0, namespace, [number; 32]).unwrap();
+            assert_eq!(writer.open_keyed(key).await.unwrap(), key.stream_id());
+            keys.push(key);
+            let (_, last) = writer.opening_head(namespace).await.unwrap();
+            if OpeningSplit::is_record(&last.unwrap()) {
+                break;
+            }
+        }
+        assert!(keys.len() < 32);
+        let reopened = cluster.journal(CLIENT).unwrap();
+        for key in keys {
+            assert_eq!(reopened.open_keyed(key).await.unwrap(), key.stream_id());
+        }
+    }
 
     #[tokio::test]
     async fn opening_range_split_preserves_selection_across_keeper_replacement() {

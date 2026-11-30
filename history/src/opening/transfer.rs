@@ -69,8 +69,12 @@ pub struct OpeningSplit {
 }
 
 impl OpeningSplit {
+    pub fn is_record(bytes: &[u8]) -> bool {
+        bytes.starts_with(SPLIT)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Option<Self>, ProofError> {
-        if !bytes.starts_with(SPLIT) {
+        if !Self::is_record(bytes) {
             return Ok(None);
         }
         let mut input = Take::new(bytes);

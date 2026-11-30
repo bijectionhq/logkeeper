@@ -554,7 +554,18 @@ pub(super) fn decide(
         },
         certified: state.is_some_and(|state| state.learns(request)),
     };
-    let decision = rules::decide(&view, request, limits);
+    let mut limits = *limits;
+    if state.is_some_and(Stream::opening_namespace)
+        && let Request::Append { entries, .. } = request
+        && entries.iter().any(|entry| match entry {
+            Entry::Records(records) => records.iter().any(|bytes| !OpeningSplit::is_record(bytes)),
+            _ => false,
+        })
+    {
+        // Leave room for the terminal split even when a claim exhausts this range.
+        limits.stream_quota_bytes = limits.stream_quota_bytes.saturating_sub(1024);
+    }
+    let decision = rules::decide(&view, request, &limits);
     Ok(match (decision, state) {
         (Decision::Reply(Reply::Checked(mut checked)), Some(state)) => {
             checked.idle_ms = state.idle_ms();

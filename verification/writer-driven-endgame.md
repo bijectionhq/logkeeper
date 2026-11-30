@@ -1642,3 +1642,11 @@ wave (section 16).
 - **D11. Timed proofs are `Inclusion`.** `TimedCommitment` and `TimedOriginalProof` go,
   so RTDB's settlement code takes an `Inclusion`.
 - **D12. Tombstones keep the chain forever**, and `forget` exists for lost streams only.
+
+An opening namespace also reserves room for a terminal split.
+When ordinary claims reach that limit, a new open orders a split and proceeds in the child that owns its key.
+The split binds both child placements and the exact latest radix root in one certified source record.
+After that record the source cannot select a new key.
+A child validates absence against every inherited frozen root before deciding an opening.
+Existing selection and stream identities survive the split, including claims a previous opener committed without creating the stream.
+The frozen ancestors remain readable for opening witnesses.
