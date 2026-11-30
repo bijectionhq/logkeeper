@@ -41,7 +41,7 @@ use super::{
         PreparedReply, decode_reply, decode_request, invalid, read_frame,
         request_write::{MeasuredRequest, RequestWrite},
     },
-    keeper::{History, Keeper, Limits, SealPolicy},
+    keeper::{History, Keeper, Limits},
     wire::*,
 };
 
@@ -128,7 +128,7 @@ impl Config {
     }
 
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        self.run(listener, stop, None, None).await
+        self.run(listener, stop, None).await
     }
 
     /// Serve with an in-process timed-original clock and its attestation
@@ -141,24 +141,13 @@ impl Config {
         clock: Arc<dyn crate::stream::timed::TimedOriginalClock>,
         attestation: [u8; 32],
     ) -> io::Result<()> {
-        self.run(listener, stop, None, Some((clock, attestation)))
-            .await
-    }
-
-    pub async fn serve_with_policy(
-        self,
-        listener: TcpListener,
-        stop: CancellationToken,
-        policy: Arc<dyn SealPolicy>,
-    ) -> io::Result<()> {
-        self.run(listener, stop, Some(policy), None).await
+        self.run(listener, stop, Some((clock, attestation))).await
     }
 
     async fn run(
         self,
         listener: TcpListener,
         stop: CancellationToken,
-        policy: Option<Arc<dyn SealPolicy>>,
         mounted: Option<(Arc<dyn crate::stream::timed::TimedOriginalClock>, [u8; 32])>,
     ) -> io::Result<()> {
         self.sync_mode.install();
@@ -202,13 +191,12 @@ impl Config {
             let enrollment = Arc::new(super::journal::enrollment(id, newest, attestation, &zone)?);
             // History refuses an attestation key equal to a history key.
             let history = History::new(signers, attestation)?;
-            let policy =
-                policy.unwrap_or_else(|| Arc::new(|_: &Identity, _: StreamId, _: Epoch| true));
+            let policy = Arc::new(|_: &Identity, _: StreamId, _: Epoch| true);
             let keeper = match clock {
                 Some(clock) => {
                     Keeper::open_with_clock(&self.data, id, self.limits, history, policy, clock)
                 }
-                None => Keeper::open_with_policy(&self.data, id, self.limits, history, policy),
+                None => Keeper::open(&self.data, id, self.limits, history),
             }?;
             Ok::<_, io::Error>((keeper, enrollment))
         })
@@ -646,36 +634,20 @@ async fn probe(
 }
 
 async fn connect(tls: &TlsConnector, address: &str) -> io::Result<(KeeperId, Channel)> {
-    connect_protocol(tls, address, ALPN).await
-}
-
-pub(super) async fn connect_protocol(
-    tls: &TlsConnector,
-    address: &str,
-    protocol: &[u8],
-) -> io::Result<(KeeperId, Channel)> {
-    let (id, _, channel) = connect_protocols(tls, address, &[protocol]).await?;
-    Ok((id, channel))
-}
-
-pub(super) async fn connect_protocols(
-    tls: &TlsConnector,
-    address: &str,
-    protocols: &[&[u8]],
-) -> io::Result<(KeeperId, Vec<u8>, Channel)> {
     let socket = TcpStream::connect(address).await?;
     socket.set_nodelay(true)?;
     // The server verifier validates a keeper URI identity. SNI and DNS names are unused.
     let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
     let channel = tls.connect(name, socket).await?;
     let (_, peer) = channel.get_ref();
-    let negotiated = peer
-        .alpn_protocol()
-        .filter(|alpn| protocols.iter().any(|allowed| *allowed == *alpn))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "invalid keeper ALPN"))?
-        .to_vec();
+    if peer.alpn_protocol() != Some(ALPN) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "invalid keeper ALPN",
+        ));
+    }
     let id = keeper_id(leaf(peer.peer_certificates())?)?;
-    Ok((id, negotiated, channel))
+    Ok((id, channel))
 }
 
 impl Credentials {
@@ -690,19 +662,8 @@ impl Credentials {
     }
 
     fn server(&self, keeper: KeeperId) -> io::Result<(TlsAcceptor, Vec<u8>)> {
-        self.keyed_server(keeper, &[ALPN])
-    }
-
-    /// Builds a server for the given ALPN protocols and returns the keeper's
-    /// certificate public key alongside it.
-    fn keyed_server(
-        &self,
-        keeper: KeeperId,
-        protocols: &[&[u8]],
-    ) -> io::Result<(TlsAcceptor, Vec<u8>)> {
         Self::build_server(
             keeper,
-            protocols,
             certificates(&self.certificate)?,
             self.key()?,
             self.root_store()?,
@@ -711,7 +672,6 @@ impl Credentials {
 
     fn build_server(
         keeper: KeeperId,
-        protocols: &[&[u8]],
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
         roots: RootCertStore,
@@ -734,38 +694,22 @@ impl Credentials {
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
             .map_err(display_error)?;
-        config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+        config.alpn_protocols = vec![ALPN.to_vec()];
         config.send_tls13_tickets = 0;
         Ok((TlsAcceptor::from(Arc::new(config)), public_key))
     }
 
     fn client(&self) -> io::Result<(TlsConnector, Identity)> {
-        self.client_protocol(ALPN)
-    }
-
-    pub(super) fn client_protocol(&self, protocol: &[u8]) -> io::Result<(TlsConnector, Identity)> {
-        self.client_protocols(&[protocol])
-    }
-
-    pub(super) fn client_protocols(
-        &self,
-        protocols: &[&[u8]],
-    ) -> io::Result<(TlsConnector, Identity)> {
         let chain = certificates(&self.certificate)?;
         let identity = client_identity(leaf(Some(&chain))?)?;
-        Ok((self.connector(protocols, chain)?, identity))
+        Ok((self.connector(chain)?, identity))
     }
 
-    fn connector(
-        &self,
-        protocols: &[&[u8]],
-        chain: Vec<CertificateDer<'static>>,
-    ) -> io::Result<TlsConnector> {
-        Self::build_connector(protocols, chain, self.key()?, self.root_store()?)
+    fn connector(&self, chain: Vec<CertificateDer<'static>>) -> io::Result<TlsConnector> {
+        Self::build_connector(chain, self.key()?, self.root_store()?)
     }
 
     fn build_connector(
-        protocols: &[&[u8]],
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
         roots: RootCertStore,
@@ -782,7 +726,7 @@ impl Credentials {
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(chain, key)
             .map_err(display_error)?;
-        config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+        config.alpn_protocols = vec![ALPN.to_vec()];
         config.enable_sni = false;
         config.resumption = rustls::client::Resumption::disabled();
         Ok(TlsConnector::from(Arc::new(config)))
