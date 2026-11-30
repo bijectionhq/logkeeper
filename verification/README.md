@@ -42,3 +42,6 @@ they remain in the git history before the commit that deleted them.
 `verification/simulation/controls.py` is not in CI: 9 of its 43 controls name mutation sites
 that the writer-driven keeper and writer no longer contain, and the runner stops at the first.
 Each needs a new site and a rerun of its named test.
+`verification/verus/stream_keeper/runtime-controls.py` has the same problem: its
+`single-survivor` and `sync-activates-learner` controls, and others, mutate or test the deleted
+sweep and `Replace` paths, so it is not in CI either.
