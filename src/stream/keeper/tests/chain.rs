@@ -801,12 +801,12 @@ fn list_tracks_the_installed_ensemble_across_sync_and_reopen() {
             ..
         }
     ));
-    assert_eq!(replies[2], empty);
+    assert_eq!(replies[2], initial);
     assert_eq!(replies[3], accepted);
 
     let mut test = reopen(test);
     assert_eq!(list(&mut test, JOINER), accepted);
-    assert_eq!(list(&mut test, MEMBERS[2]), empty);
+    assert_eq!(list(&mut test, MEMBERS[2]), initial);
     assert!(matches!(test.send(seal(stream, 2)), Reply::Sealed { .. }));
     let sync = |entries, complete| Request::Sync {
         stream,
@@ -836,6 +836,13 @@ fn list_tracks_the_installed_ensemble_across_sync_and_reopen() {
     assert_eq!(list(&mut test, JOINER), accepted);
     assert_eq!(test.send(sync(vec![], true)), synced(Lsn(2)));
     assert_eq!(list(&mut test, JOINER), installed);
+    assert_eq!(list(&mut test, MEMBERS[0]), initial);
+    assert_eq!(list(&mut test, MEMBERS[2]), initial);
+
+    assert!(matches!(
+        test.send(entries(stream, 2, 3, vec![], 2, 2)),
+        Reply::Appended { .. }
+    ));
     assert_eq!(list(&mut test, MEMBERS[0]), empty);
     assert_eq!(list(&mut test, MEMBERS[2]), installed);
 

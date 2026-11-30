@@ -187,8 +187,8 @@ pub enum Request {
         original: TimedOriginal,
         payload: Bytes,
     },
-    /// Enumerate the keeper's copies whose chain names `member`, in ascending
-    /// stream order after the exclusive `cursor`. It only observes state.
+    /// Enumerate copies that name `member` in a committed or pending placement,
+    /// in ascending stream order after the exclusive `cursor`.
     List {
         cursor: StreamId,
         member: KeeperId,
@@ -284,7 +284,8 @@ pub enum Reply {
         path: Vec<Digest>,
     },
     OriginalSample(TimedSample),
-    /// Matching streams with their ensembles. Fewer than `max` entries ends the listing.
+    /// Matching streams with an ensemble naming the requested member, preferring
+    /// the committed placement. Fewer than `max` entries ends the listing.
     Listed {
         streams: Vec<(StreamId, [KeeperId; 3])>,
     },

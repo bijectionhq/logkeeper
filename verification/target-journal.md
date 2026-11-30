@@ -744,6 +744,11 @@ with no live writer, including the journal stream.
 1. Probe the roster. A keeper is lost after `lane_timeout_secs` (default 5) or at once
    with `--lost`.
 2. Send `List { member: lost }` to every reachable keeper.
+   Each keeper pages an ordered reverse index of its committed ensemble and every locally accepted reconfiguration above the committed chain head.
+   Accepting a reconfiguration can add members to discovery, and publication or replacement by a higher seal retires obsolete entries.
+   This keeps both possible configurations discoverable when a writer stops between acceptance and publication.
+   The index is rebuilt from the same WAL-backed chains used to maintain it.
+   A listed configuration is a candidate. The repairer verifies the stream's authority before changing membership or discarding a copy.
 3. Skip a stream unless every reachable member reports `idle_ms ≥ idle_after_secs × 1000`
    (default 60 s). `idle_ms` is a new `StreamView` field: the time since the promised
    proposer's last mutation.

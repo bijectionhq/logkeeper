@@ -242,6 +242,22 @@ mod implementation {
                 .map_or(self.first, |&(_, ensemble)| ensemble)
         }
 
+        pub(crate) fn ensembles_from(
+            &self,
+            index: LinkIndex,
+        ) -> impl Iterator<Item = Ensemble> + '_ {
+            let end = if self.placements.last().is_none_or(|&(at, _)| at <= index) {
+                self.placements.len()
+            } else {
+                self.placements.partition_point(|&(at, _)| at <= index)
+            };
+            let ensemble = self.placements[..end]
+                .last()
+                .map_or(self.first, |&(_, ensemble)| ensemble);
+            std::iter::once(ensemble)
+                .chain(self.placements[end..].iter().map(|&(_, ensemble)| ensemble))
+        }
+
         /// The ensemble governing the record at `at`: the one after the last
         /// link positioned before it.
         pub(crate) fn ensemble_at(&self, at: Lsn) -> Ensemble {
