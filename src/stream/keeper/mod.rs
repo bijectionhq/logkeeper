@@ -15,6 +15,7 @@ pub(crate) mod metrics;
 mod read_io;
 mod round;
 mod rules;
+mod scrub;
 mod state;
 mod timed;
 
@@ -24,6 +25,7 @@ mod wal_layout;
 
 pub use round::History;
 pub use rules::Limits;
+pub use scrub::Scrub;
 #[cfg(feature = "stream")]
 
 use std::{
@@ -86,6 +88,8 @@ pub struct Keeper {
     admission: Admission,
     /// Scrapes waiting for the WAL thread's gauges.
     scrapes: mpsc::Sender<oneshot::Sender<metrics::Gauges>>,
+    /// Scrub metadata requests for the WAL thread.
+    scrubs: scrub::Asks,
     metrics: Arc<metrics::Metrics>,
 }
 
@@ -122,13 +126,14 @@ impl Keeper {
     fn start(mut engine: Engine) -> io::Result<Self> {
         let (work, incoming) = mpsc::channel::<Vec<Work>>(admission::QUEUED_ENVELOPES);
         let (scrapes, scraped) = mpsc::channel(1);
+        let (scrubs, scrubbed) = mpsc::channel(1);
         let metrics = Arc::clone(&engine.metrics);
         engine.reads.start(metrics.clone())?;
         std::thread::Builder::new()
             .name("stream-keeper-wal".into())
             .spawn(move || {
                 let metrics = Arc::clone(&engine.metrics);
-                if let Err(error) = engine.run(incoming, scraped) {
+                if let Err(error) = engine.run(incoming, scraped, scrubbed) {
                     metrics.corrupt(&error);
                     eprintln!("stream keeper WAL stopped: {error}");
                 }
@@ -137,8 +142,16 @@ impl Keeper {
             work,
             admission: Admission::default(),
             scrapes,
+            scrubs,
             metrics,
         })
+    }
+
+    /// Start the background scrub of this keeper's acknowledged data. It only
+    /// reports damage, through the corruption metrics and the log, and stops
+    /// with the keeper.
+    pub fn start_scrub(&self, config: Scrub) -> io::Result<()> {
+        scrub::spawn(self.scrubs.clone(), Arc::clone(&self.metrics), config)
     }
 
     /// Process one request from an already authenticated identity. An `Envelope` is
@@ -532,10 +545,12 @@ impl Engine {
         mut self,
         mut incoming: mpsc::Receiver<Vec<Work>>,
         mut scrapes: mpsc::Receiver<oneshot::Sender<metrics::Gauges>>,
+        mut scrubs: scrub::Asked,
     ) -> io::Result<()> {
         enum Event {
             Rotation,
             Scrape(oneshot::Sender<metrics::Gauges>),
+            Scrub(scrub::Query, oneshot::Sender<scrub::Answer>),
             Work(Vec<Work>),
             Continue,
             Proof,
@@ -548,6 +563,7 @@ impl Engine {
                     biased;
                     _ = self.wal.rotation_ready() => Some(Event::Rotation),
                     Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
+                    Some((query, answer)) = scrubs.recv() => Some(Event::Scrub(query, answer)),
                     first = incoming.recv() => match first {
                         Some(work) => Some(Event::Work(work)),
                         None if !pending.is_empty() => Some(Event::Continue),
@@ -561,6 +577,9 @@ impl Engine {
             match event {
                 Some(Event::Scrape(scrape)) => {
                     let _ = scrape.send(self.gauges());
+                }
+                Some(Event::Scrub(query, answer)) => {
+                    let _ = answer.send(self.answer_scrub(query));
                 }
                 Some(Event::Work(first)) => {
                     if pending.is_empty() && first.iter().any(Work::is_mutation) {

@@ -444,6 +444,7 @@ impl Cluster {
                     history: HistoryConfig { keys },
                     clock: None,
                     sync_mode: SyncMode::current(),
+                    scrub: Default::default(),
                 };
                 let stop = CancellationToken::new();
                 let task = match clock {

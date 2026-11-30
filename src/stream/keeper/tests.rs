@@ -9,6 +9,7 @@ use super::*;
 
 #[cfg(feature = "stream")]
 mod chain;
+mod scrubbing;
 #[cfg(feature = "stream")]
 mod timed_original;
 
@@ -1370,10 +1371,12 @@ async fn read_waits_for_commit_and_times_out_at_the_end() {
     test.send(append(*A, 1, 1, &[b"x"], 0));
     let (work, mut incoming) = mpsc::channel(1);
     let (scrapes, _) = mpsc::channel(1);
+    let (scrubs, _) = mpsc::channel(1);
     let keeper = Keeper {
         work,
         admission: Admission::default(),
         scrapes,
+        scrubs,
         metrics: Arc::clone(&test.engine.metrics),
     };
     let process_read = |test: &mut Harness,

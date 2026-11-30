@@ -227,6 +227,52 @@ fn segment_files(dir: &Path, extension: &str) -> io::Result<BTreeMap<u64, PathBu
     Ok(paths)
 }
 
+/// The segments of the WAL in `data` the WAL thread no longer writes: every one
+/// but the newest.
+pub(super) fn closed_segments(data: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = segment_files(&data.join("segments"), "seg")?;
+    paths.pop_last();
+    Ok(paths.into_values().collect())
+}
+
+/// The offset of the first byte of a closed segment that replay would refuse, or
+/// `None` when the segment matches its durable end and every frame through it
+/// decodes. A missing or invalid durable end is refused at offset 0. `pace` sees
+/// each frame's length and stops the scan when it returns false.
+pub(super) fn first_damaged_frame(
+    path: &Path,
+    mut pace: impl FnMut(u64) -> bool,
+) -> io::Result<Option<u64>> {
+    let sequence = sequence(path)?;
+    let end = match read_durable_end(&path.with_extension("end"), sequence) {
+        Ok(end) => end,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(Some(0)),
+        Err(error) => return Err(error),
+    };
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    if length != end {
+        return Ok(Some(end.min(length)));
+    }
+    let mut input = BufReader::new(file.take(end));
+    let mut position = 0;
+    while let Some(body) = read_frame(
+        &mut input,
+        end - position,
+        MAX_ENTRY_BYTES + FRAME_OVERHEAD,
+    )? {
+        if wal_bytes::decode_fragment(&body).is_none() {
+            return Ok(Some(position));
+        }
+        let frame = FRAME_HEADER_BYTES as u64 + body.len() as u64;
+        position += frame;
+        if !pace(frame) {
+            return Ok(None);
+        }
+    }
+    Ok((position != end).then_some(position))
+}
+
 fn durable_end_path(dir: &Path, sequence: u64) -> PathBuf {
     segment_path(dir, sequence).with_extension("end")
 }

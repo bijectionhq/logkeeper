@@ -8,9 +8,9 @@ use std::{
     fmt::Write as _,
     future::Future,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use parking_lot::Mutex;
@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{Engine, Keeper, wal};
+use super::{Engine, Keeper, scrub::Finding, wal};
 use crate::stream::wire::{Refusal, Reply, Request, TransportError};
 
 /// Upper bounds of the WAL round histogram, in nanoseconds (0.5 ms .. 10 s).
@@ -59,6 +59,16 @@ pub(super) struct Metrics {
     before_wal: RoundHistogram,
     requests: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     corrupt: AtomicU64,
+    scrub: ScrubCounters,
+}
+
+/// The scrubber's progress and findings.
+#[derive(Default)]
+struct ScrubCounters {
+    bytes: AtomicU64,
+    passes: AtomicU64,
+    last_pass: AtomicU64,
+    findings: [AtomicU64; Finding::ALL.len()],
 }
 
 impl Metrics {
@@ -69,7 +79,12 @@ impl Metrics {
             before_wal: RoundHistogram::default(),
             requests: Mutex::default(),
             corrupt: AtomicU64::new(0),
+            scrub: ScrubCounters::default(),
         }
+    }
+
+    pub(super) fn data(&self) -> &Path {
+        &self.data
     }
 
     /// One WAL round that wrote, from its write through its sync and signature.
@@ -107,7 +122,27 @@ impl Metrics {
         }
     }
 
-    fn render(&self, gauges: Option<&Gauges>) -> String {
+    /// Bytes the scrubber has read and checked.
+    pub(super) fn scrubbed(&self, bytes: u64) {
+        self.scrub.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// One completed scrub pass, stamped with the wall clock.
+    pub(super) fn scrub_pass(&self) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        self.scrub.last_pass.store(now, Ordering::Relaxed);
+        self.scrub.passes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Damage the scrubber found: it also counts as corruption.
+    pub(super) fn scrub_finding(&self, finding: Finding) {
+        self.corrupt.fetch_add(1, Ordering::Relaxed);
+        self.scrub.findings[finding as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn render(&self, gauges: Option<&Gauges>) -> String {
         let mut out = String::new();
         self.round.render(
             &mut out,
@@ -139,6 +174,7 @@ impl Metrics {
             "logkeeper_corrupt_total {}",
             self.corrupt.load(Ordering::Relaxed)
         );
+        self.scrub.render(&mut out);
         // A failed statvfs leaves the disk families out, which the disk
         // alerts read as absent rather than as an empty volume.
         if let (Ok(free), Ok(total)) = (
@@ -162,6 +198,53 @@ impl Metrics {
             gauges.render(&mut out);
         }
         out
+    }
+}
+
+impl ScrubCounters {
+    fn render(&self, out: &mut String) {
+        family(
+            out,
+            "logkeeper_scrub_findings_total",
+            "counter",
+            "Damage the background scrub found in acknowledged data, by kind; each also counts in logkeeper_corrupt_total.",
+        );
+        for finding in Finding::ALL {
+            let _ = writeln!(
+                out,
+                "logkeeper_scrub_findings_total{{kind=\"{}\"}} {}",
+                finding.label(),
+                self.findings[finding as usize].load(Ordering::Relaxed)
+            );
+        }
+        family(
+            out,
+            "logkeeper_scrub_bytes_total",
+            "counter",
+            "Bytes of packed records, ledger leaves and closed WAL segments the background scrub checked.",
+        );
+        let _ = writeln!(
+            out,
+            "logkeeper_scrub_bytes_total {}",
+            self.bytes.load(Ordering::Relaxed)
+        );
+        family(
+            out,
+            "logkeeper_scrub_passes_total",
+            "counter",
+            "Completed background scrub passes.",
+        );
+        let _ = writeln!(
+            out,
+            "logkeeper_scrub_passes_total {}",
+            self.passes.load(Ordering::Relaxed)
+        );
+        gauge(
+            out,
+            "logkeeper_scrub_last_pass_timestamp_seconds",
+            "Unix time the last background scrub pass completed; 0 before the first.",
+            self.last_pass.load(Ordering::Relaxed),
+        );
     }
 }
 

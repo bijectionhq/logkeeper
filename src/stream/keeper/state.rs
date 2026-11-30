@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -131,6 +131,39 @@ impl ExtentReader {
             return Err(invalid("stream extent checksum mismatch"));
         }
         Ok(())
+    }
+}
+
+/// One retained record's pack location, pinned like a page plan's so that the
+/// scrubber can check it off the WAL thread across a concurrent checkpoint.
+pub(super) struct PackedRecord {
+    pub at: Lsn,
+    pub epoch: Epoch,
+    pub timed: bool,
+    extent: Arc<ReadExtent>,
+    offset: u64,
+    len: u32,
+    crc: u32,
+}
+
+impl PackedRecord {
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.extent.extent.path
+    }
+
+    /// The record's bytes, or `InvalidData` when they differ from their checksum.
+    pub fn read(&self, reader: &mut ExtentReader) -> io::Result<Bytes> {
+        let mut bytes = vec![0; self.len as usize];
+        let file = reader.file_with(&self.extent.extent, || self.extent.open())?;
+        read_at(file, &mut bytes, self.offset)?;
+        if !check_extent(self.crc, &bytes) {
+            return Err(invalid("stream extent checksum mismatch"));
+        }
+        Ok(Bytes::from(bytes))
     }
 }
 
@@ -356,7 +389,7 @@ impl Record {
     }
 }
 
-fn original(
+pub(super) fn original(
     bytes: Bytes,
     stream: StreamId,
     at: Lsn,
@@ -958,6 +991,42 @@ impl Stream {
             page.bytes += link_bytes;
         }
         Ok(page)
+    }
+
+    /// Pin the packed records among the `max` retained positions from `from`,
+    /// and the position after them. Records still pending in the WAL are skipped.
+    /// `None` when nothing is retained at or after `from`.
+    pub(super) fn packed(&self, from: Lsn, max: usize) -> Option<(Vec<PackedRecord>, Lsn)> {
+        let first = from.max(self.view.floor);
+        let skip = usize::try_from(first.0 - self.view.floor.0).ok()?;
+        if skip >= self.records.len() {
+            return None;
+        }
+        let mut packed = Vec::new();
+        let mut scanned = 0;
+        for record in self.records.iter().skip(skip).take(max) {
+            let at = Lsn(first.0 + scanned);
+            scanned += 1;
+            let payload = record.payload.read();
+            if let Payload::Extent {
+                extent,
+                offset,
+                len,
+                crc,
+            } = &*payload
+            {
+                packed.push(PackedRecord {
+                    at,
+                    epoch: record.epoch,
+                    timed: record.timed,
+                    extent: extent.pin(),
+                    offset: *offset,
+                    len: *len,
+                    crc: *crc,
+                });
+            }
+        }
+        Some((packed, Lsn(first.0 + scanned)))
     }
 
     pub(super) fn record(&self, at: Lsn) -> Option<&Record> {

@@ -32,14 +32,14 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     durability::{sync_data, sync_directory},
-    state::{ExtentReader, Stream},
+    state::{ExtentReader, Stream, original},
     wal::atomic_file,
 };
 use crate::stream::wire::*;
 
 const DIRECTORY: &str = "history";
 const LEAF_BYTES: usize = 129;
-const RECORD_BYTES: usize = 4 + LEAF_BYTES;
+pub(super) const RECORD_BYTES: usize = 4 + LEAF_BYTES;
 pub(super) const FRONTIER_INTERVAL: u64 = 4096;
 const FRONTIER_MAGIC: &[u8; 8] = b"LKFRTIER";
 const FRONTIER_HEADER: usize = 8 + 16 + 8;
@@ -236,6 +236,12 @@ impl Ledger {
         }
         let file = load(&mut self.files, &self.directory, id, state)?;
         Ok(file.durable + 1 >= state.view.floor.0)
+    }
+
+    /// How many leaves a loaded ledger has written for `id`. Those bytes stay
+    /// in place until the stream's ledger is removed.
+    pub(super) fn written(&self, id: StreamId) -> Option<u64> {
+        self.files.get(&id).map(|file| file.ingested)
     }
 
     /// Whether the stream's ledger is loaded and lacks leaves below its floor.
@@ -731,25 +737,72 @@ pub(super) fn leaf_of(
     let record = state
         .record(at)
         .ok_or_else(|| invalid("missing retained record for its leaf"))?;
-    if record.timed {
-        let (evidence, _) = record.original(reader, id, at)?;
+    leaf_from(id, at, record.epoch, record.timed, record.read(reader)?)
+}
+
+/// The leaf of the committed record at `at` whose stored bytes are `bytes`.
+pub(super) fn leaf_from(
+    id: StreamId,
+    at: Lsn,
+    epoch: Epoch,
+    timed: bool,
+    bytes: Bytes,
+) -> io::Result<Leaf> {
+    if timed {
+        let (evidence, _) = original(bytes, id, at, epoch)?;
         let original = evidence.origin.original;
         return Ok(Leaf {
             stream: id,
             at,
-            writer_epoch: record.epoch,
+            writer_epoch: epoch,
             payload_sha256: original.payload_sha256,
             timing: Some(evidence.timing()),
         });
     }
-    let payload: Bytes = record.read(reader)?;
     Ok(Leaf {
         stream: id,
         at,
-        writer_epoch: record.epoch,
-        payload_sha256: Sha256::digest(&payload).into(),
+        writer_epoch: epoch,
+        payload_sha256: Sha256::digest(&bytes).into(),
         timing: None,
     })
+}
+
+/// The stored leaves `from..=through` of `id` in the data directory `data`, for
+/// a reader outside the WAL thread. It reads the leaves the ledger reports it has
+/// written, `written`, or without that the leaves its published frontier covers:
+/// bytes past them may be a torn tail the next load cuts. A leaf that fails its
+/// checksum or names another position reads as `None`.
+pub(super) fn stored_leaves(
+    data: &Path,
+    id: StreamId,
+    from: u64,
+    through: u64,
+    written: Option<u64>,
+) -> io::Result<Vec<(u64, Option<Leaf>)>> {
+    let path = data.join(DIRECTORY).join(file_name(id, "leaves"));
+    let written = match written {
+        Some(written) => written,
+        None => read_frontier(&path, id)?.size(),
+    };
+    let through = through.min(written);
+    if from == 0 || from > through {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(&path)?;
+    file.seek(SeekFrom::Start(leaf_offset(from - 1)?))?;
+    let mut reader = BufReader::new(file);
+    let mut record = [0; RECORD_BYTES];
+    let mut leaves = Vec::new();
+    for at in from..=through {
+        let leaf = match reader.read_exact(&mut record) {
+            Ok(()) => decode_leaf(id, &record).filter(|leaf| leaf.at.0 == at),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => None,
+            Err(error) => return Err(error),
+        };
+        leaves.push((at, leaf));
+    }
+    Ok(leaves)
 }
 
 fn encode_leaf(leaf: &Leaf) -> [u8; RECORD_BYTES] {

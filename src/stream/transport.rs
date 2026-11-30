@@ -41,7 +41,7 @@ use super::{
         PreparedReply, decode_reply, decode_request, invalid, read_frame,
         request_write::{MeasuredRequest, RequestWrite},
     },
-    keeper::{BufferedReply, History, Keeper, Limits},
+    keeper::{BufferedReply, History, Keeper, Limits, Scrub},
     traffic::Traffic,
     wire::*,
 };
@@ -95,6 +95,10 @@ pub struct Config {
     /// `F_FULLFSYNC`, survives power loss; elsewhere both flush alike.
     #[serde(default)]
     pub sync_mode: SyncMode,
+    /// The background scrub of acknowledged data: on by default at 32 MiB/s,
+    /// one pass a day. It only reports damage.
+    #[serde(default)]
+    pub scrub: Scrub,
 }
 
 /// The keeper's Ed25519 history keys as PKCS#8 files, newest last. Older keys
@@ -200,6 +204,7 @@ impl Config {
                 }
                 None => Keeper::open(&self.data, id, self.limits, history),
             }?;
+            keeper.start_scrub(self.scrub)?;
             Ok::<_, io::Error>((keeper, enrollment))
         })
         .await??;

@@ -109,6 +109,10 @@ fn renders_every_keeper_family_once_with_help_and_type() {
         "logkeeper_ledger_incomplete_streams",
         "logkeeper_certified_lag_records_max",
         "logkeeper_corrupt_total",
+        "logkeeper_scrub_findings_total",
+        "logkeeper_scrub_bytes_total",
+        "logkeeper_scrub_passes_total",
+        "logkeeper_scrub_last_pass_timestamp_seconds",
         "logkeeper_history_keys",
     ];
     assert_eq!(
@@ -160,6 +164,7 @@ fn renders_every_keeper_family_once_with_help_and_type() {
     // Without the WAL thread the counters and the disk still render.
     let alone = families(&metrics.render(None));
     assert!(alone.contains("logkeeper_corrupt_total"));
+    assert!(alone.contains("logkeeper_scrub_passes_total"));
     assert!(alone.contains("logkeeper_disk_free_bytes"));
     assert!(!alone.contains("logkeeper_streams"));
 }

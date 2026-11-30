@@ -1335,6 +1335,8 @@ Keeper (`logkeeper keeper --config FILE`):
   rotation. A key equal to the TLS key or the attestation key is refused.
 - `sync_mode` (`"full"`, the default, or `"fsync"`) selects how durable writes reach stable
   storage. On Apple platforms only `"full"`, which issues `F_FULLFSYNC`, survives power loss.
+- `scrub` (`enabled`, `bytes_per_second`, `interval_secs`; on, 32 MiB/s and 86,400 by
+  default) sets the background scrub of section 15.
 
 Repairer:
 
@@ -1578,6 +1580,16 @@ next rotation rewrites them. Rounds continue during
 the copy, and an idempotent delete waits if its cleanup is outstanding. Reads after a
 keeper installs the tombstone are refused immediately. Removal is from the keeper's durable
 file namespace. RTDB completes cryptographic erasure.
+
+A background scrub finds damage to acknowledged data while the other members still hold
+good copies. On its own thread, at a configured byte rate (32 MiB/s and one pass a day by
+default), it checks every packed record against the checksum in its index entry and, where
+the ledger holds the record's committed leaf, against that leaf; then each WAL segment other than the one being written, as replay
+would: its length against its durable end, and every frame through that end. It takes from the WAL thread
+only the bounded, pinned record locations a page plan captures, so a concurrent checkpoint,
+trim or deletion leaves it the bytes it pinned or nothing, and a vanished file is not damage.
+It only reports, through `logkeeper_corrupt_total`, `logkeeper_scrub_findings_total{kind}`
+and one log line per finding: replies, voting and availability do not change.
 
 Startup loads the index and replays its suffix before serving. Index loading reads record
 metadata without scanning packed ciphertext. Startup schedules any resulting checkpoint
