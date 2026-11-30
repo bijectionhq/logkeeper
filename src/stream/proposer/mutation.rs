@@ -5,7 +5,7 @@ use std::time::Duration;
 use journal_contract::{Epoch, Genesis, JournalError, Lsn, Result, StreamId};
 
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
-use crate::stream::wire::{CertifiedLink, KeeperId, Reply, Request};
+use crate::stream::wire::{CertifiedLink, KeeperId, Reply, Request, Retained};
 
 #[derive(Clone)]
 pub(in crate::stream) enum Kind {
@@ -16,6 +16,7 @@ pub(in crate::stream) enum Kind {
     Trim {
         epoch: Epoch,
         through: Lsn,
+        bookmark: Option<Lsn>,
     },
 }
 
@@ -23,7 +24,7 @@ pub(in crate::stream) struct Mutation {
     kind: Kind,
     stream: StreamId,
     ensemble: [KeeperId; 3],
-    first: Option<Lsn>,
+    first: Option<Retained>,
     errors: Vec<JournalError>,
 }
 
@@ -46,27 +47,52 @@ impl Mutation {
                 genesis: genesis.clone(),
                 roster: roster.clone(),
             },
-            &Kind::Trim { epoch, through } => Request::Trim {
+            &Kind::Trim {
+                epoch,
+                through,
+                bookmark,
+            } => Request::Trim {
                 stream,
                 epoch,
                 through,
+                bookmark,
             },
         };
         Send::new(slot, ensemble[slot as usize], request)
     }
 
-    fn receive(&mut self, response: Response) -> Effects<Result<Lsn>> {
+    fn receive(&mut self, response: Response) -> Effects<Result<Retained>> {
         let reply = journal_reply(response).and_then(|reply| match (&self.kind, reply) {
-            (Kind::Create { .. }, Reply::Created) => Ok(Lsn(0)),
-            (Kind::Trim { through, .. }, Reply::Trimmed { floor }) if floor > *through => Ok(floor),
+            (Kind::Create { .. }, Reply::Created) => Ok(Retained::unmarked(Lsn(0))),
+            (
+                Kind::Trim {
+                    through,
+                    bookmark: requested,
+                    ..
+                },
+                Reply::Trimmed { floor, bookmark },
+            ) if floor > *through && (floor.0 - 1 != through.0 || bookmark == *requested) => {
+                let retained = Retained { floor, bookmark };
+                if !retained.is_valid() {
+                    return Err(JournalError::Corrupted);
+                }
+                Ok(retained)
+            }
             _ => Err(JournalError::Unavailable),
         });
         match reply {
-            Ok(floor) => {
+            Ok(retained) => {
                 if let Some(first) = self.first {
-                    return Effects::Complete(Ok(first.max(floor)));
+                    if first.floor == retained.floor && first != retained {
+                        return Effects::Complete(Err(JournalError::Corrupted));
+                    }
+                    return Effects::Complete(Ok(if first.floor > retained.floor {
+                        first
+                    } else {
+                        retained
+                    }));
                 }
-                self.first = Some(floor);
+                self.first = Some(retained);
             }
             Err(error) => self.errors.push(error),
         }
@@ -78,7 +104,7 @@ impl Mutation {
 }
 
 impl Operation for Mutation {
-    type Output = Result<Lsn>;
+    type Output = Result<Retained>;
 
     fn advance(&mut self, event: Event, _: Duration) -> Effects<Self::Output> {
         match event {

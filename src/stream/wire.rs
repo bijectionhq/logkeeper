@@ -114,6 +114,7 @@ pub enum Request {
         stream: StreamId,
         epoch: Epoch,
         floor: Lsn,
+        bookmark: Option<Lsn>,
         from: Lsn,
         entries: Vec<Entry>,
         leaves: Vec<Leaf>,
@@ -135,6 +136,7 @@ pub enum Request {
         stream: StreamId,
         epoch: Epoch,
         through: Lsn,
+        bookmark: Option<Lsn>,
     },
     Check {
         stream: StreamId,
@@ -217,6 +219,8 @@ pub struct StreamView {
     pub tail: Lsn,
     pub head: Lsn,
     pub floor: Lsn,
+    /// Retained record named by the trim that established this floor.
+    pub bookmark: Option<Lsn>,
     pub chain_tail: LinkIndex,
     pub chain_head: LinkIndex,
     /// The newest certified head a writer piggybacked.
@@ -225,6 +229,37 @@ pub struct StreamView {
     pub ledger_complete: bool,
     /// Time since the promised proposer's last mutation.
     pub idle_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Retained {
+    pub floor: Lsn,
+    pub bookmark: Option<Lsn>,
+}
+
+impl Retained {
+    pub const fn unmarked(floor: Lsn) -> Self {
+        Self {
+            floor,
+            bookmark: None,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.floor.0 != 0
+            && self
+                .bookmark
+                .is_none_or(|at| at >= self.floor && at.0 != u64::MAX)
+    }
+}
+
+impl StreamView {
+    pub(super) const fn retained(&self) -> Retained {
+        Retained {
+            floor: self.floor,
+            bookmark: self.bookmark,
+        }
+    }
 }
 
 /// The replies to `Seal`, `Sync` and `Append` carry `shares`: this keeper's
@@ -252,6 +287,7 @@ pub enum Reply {
     },
     Trimmed {
         floor: Lsn,
+        bookmark: Option<Lsn>,
     },
     Checked(StreamView),
     HeadShare(Certificate),

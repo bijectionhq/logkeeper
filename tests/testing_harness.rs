@@ -12,7 +12,7 @@ use logkeeper::stream::{
     testing::{Call, Cluster, Fault, FaultJournal, Options, tamper},
     timed::TimedOriginal,
     wire::{Reply, Request},
-    writer::Writer,
+    writer::{ObservedHead, Writer},
 };
 use sha2::{Digest as _, Sha256};
 
@@ -219,6 +219,51 @@ async fn h3_slow_keepers_delay_the_quorum() {
     );
     assert!(started.elapsed() >= delay, "a majority answered late");
     cluster.heal();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_replica_keeps_the_retained_bookmark_it_learned_over_tls() {
+    let mut cluster = Cluster::start(Options::new([APP]).spares(1)).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 3).await;
+    writer
+        .trim_with_bookmark(stream, E1, Lsn(1), Lsn(3))
+        .await
+        .unwrap();
+
+    let expected = ObservedHead {
+        through: Lsn(3),
+        first_retained: Lsn(2),
+        bookmark: Some(Lsn(3)),
+    };
+    assert_eq!(
+        cluster.journal(APP).unwrap().observed_head(stream).await,
+        Ok(expected)
+    );
+    assert_eq!(within(cluster.move_stream(stream)).await.unwrap(), Epoch(2));
+
+    let replacement = cluster.spares()[0];
+    cluster.stop(replacement).await.unwrap();
+    cluster.restart(replacement).await.unwrap();
+
+    let transport = cluster.transport(APP).unwrap();
+    let reply = transport
+        .call(
+            replacement,
+            Request::Check {
+                stream,
+                epoch: Epoch(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply,
+        Reply::Checked(view) if (view.head, view.floor, view.bookmark) == (Lsn(3), Lsn(2), Some(Lsn(3)))
+    ));
+    assert_eq!(
+        cluster.journal(APP).unwrap().observed_head(stream).await,
+        Ok(expected)
+    );
 }
 
 // H3: move_stream and repair_now.

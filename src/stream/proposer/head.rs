@@ -6,7 +6,7 @@ use journal_contract::{Epoch, Identity, JournalError, Lsn, Result, StreamId};
 
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
 use crate::stream::{
-    wire::{KeeperId, Reply, Request, StreamView},
+    wire::{KeeperId, Reply, Request, Retained, StreamView},
     writer::decision::{eligible_sample, head_quorum, sample_index},
 };
 
@@ -70,10 +70,17 @@ const RETRY: Duration = Duration::from_millis(1);
 const MAX_RETRY: Duration = Duration::from_millis(32);
 const SETTLE: Duration = Duration::from_secs(2);
 
+pub(in crate::stream) struct Observed {
+    pub index: Lsn,
+    pub through: Lsn,
+    pub retained: Retained,
+}
+
 pub(in crate::stream) struct Observer {
     stream: StreamId,
     ensemble: [KeeperId; 3],
     resamples: bool,
+    require_retention: bool,
     target: Option<Lsn>,
     pause: Duration,
     outstanding: usize,
@@ -91,6 +98,7 @@ impl Observer {
             stream,
             ensemble,
             resamples,
+            require_retention: false,
             target: None,
             pause: RETRY,
             outstanding: 0,
@@ -99,7 +107,12 @@ impl Observer {
         }
     }
 
-    fn open(&mut self) -> Effects<Result<Lsn>> {
+    pub(in crate::stream) fn with_retention(mut self) -> Self {
+        self.require_retention = true;
+        self
+    }
+
+    fn open(&mut self) -> Effects<Result<Observed>> {
         self.outstanding = 3;
         self.views.clear();
         self.errors.clear();
@@ -115,13 +128,13 @@ impl Observer {
         }))
     }
 
-    fn observe(&mut self, response: Response, elapsed: Duration) -> Effects<Result<Lsn>> {
+    fn observe(&mut self, response: Response, elapsed: Duration) -> Effects<Result<Observed>> {
         match journal_reply(response).and_then(|reply| checked_view(reply)) {
             Ok(view) => self.views.push(view),
             Err(error) => self.errors.push(error),
         }
-        if let Some(head) = observed_head(&self.views, self.target) {
-            return Effects::Complete(Ok(head));
+        if let Some(observed) = observed_head(&self.views, self.target, self.require_retention) {
+            return Effects::Complete(observed);
         }
         self.outstanding -= 1;
         if self.outstanding != 0 {
@@ -144,7 +157,7 @@ impl Observer {
 }
 
 impl Operation for Observer {
-    type Output = Result<Lsn>;
+    type Output = Result<Observed>;
 
     fn advance(&mut self, event: Event, elapsed: Duration) -> Effects<Self::Output> {
         match event {
@@ -162,7 +175,9 @@ impl Operation for Observer {
 pub(in crate::stream) fn checked_view(reply: Reply) -> Result<StreamView> {
     match reply {
         Reply::Checked(view)
-            if view.head <= view.tail && view.floor.0 > 0 && view.floor.0 - 1 <= view.head.0 =>
+            if view.head <= view.tail
+                && view.retained().is_valid()
+                && view.floor.0 - 1 <= view.head.0 =>
         {
             Ok(view)
         }
@@ -201,17 +216,34 @@ fn read_index(views: &[StreamView]) -> Option<Lsn> {
 
 /// Without a target, the eligible maximum tail must already be covered by a quorum of
 /// published heads. With a pinned target, a quorum of eligible heads must reach it.
-fn observed_head(views: &[StreamView], target: Option<Lsn>) -> Option<Lsn> {
+fn observed_head(
+    views: &[StreamView],
+    target: Option<Lsn>,
+    require_retention: bool,
+) -> Option<Result<Observed>> {
     views.iter().find_map(|candidate| {
         let index = match target {
             Some(target) => target,
             None => eligible(views, candidate).map(|view| view.tail).max()?,
         };
-        head_quorum(
-            eligible(views, candidate)
-                .filter(|view| view.head >= index)
-                .count(),
-        )
-        .then_some(index)
+        let confirmed = || eligible(views, candidate).filter(|view| view.head >= index);
+        if !head_quorum(confirmed().count()) {
+            return None;
+        }
+        let view = confirmed().max_by_key(|view| (view.floor, view.head))?;
+        if require_retention {
+            if confirmed().any(|other| other.floor == view.floor && other.bookmark != view.bookmark)
+            {
+                return Some(Err(JournalError::Corrupted));
+            }
+            if view.bookmark.is_some_and(|at| at > view.head) {
+                return None;
+            }
+        }
+        Some(Ok(Observed {
+            index,
+            through: view.head,
+            retained: view.retained(),
+        }))
     })
 }

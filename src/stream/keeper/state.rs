@@ -723,6 +723,7 @@ impl Default for Stream {
                 tail: Lsn(0),
                 head: Lsn(0),
                 floor: Lsn(1),
+                bookmark: None,
                 chain_tail: LinkIndex(0),
                 chain_head: LinkIndex(0),
                 certified: None,
@@ -1359,6 +1360,7 @@ impl Stream {
         self.staging = None;
         self.bytes = 0;
         self.view.floor = Lsn(self.view.tail.0 + 1);
+        self.view.bookmark = None;
     }
 
     /// Apply an admitted WAL entry. Replay uses the identical transition.
@@ -1379,12 +1381,16 @@ impl Stream {
         if rules::installs_floor(&self.view, &request)
             && let Request::Sync {
                 floor,
+                bookmark,
                 head,
                 certified,
                 ..
             } = request
         {
-            self.discard_before(floor);
+            if floor > self.view.floor {
+                self.discard_before(floor);
+                self.view.bookmark = bookmark;
+            }
             self.view.tail = self.view.tail.max(head);
             self.publish(head, self.view.chain_head, certified);
             return Ok(synced(self.view.tail));
@@ -1433,6 +1439,7 @@ impl Stream {
                 self.view.promised = None;
                 self.view.synced = None;
                 self.view.floor = Lsn(self.view.tail.0 + 1);
+                self.view.bookmark = None;
                 Ok(Reply::Discarded)
             }
             Request::Seal {
@@ -1457,6 +1464,7 @@ impl Stream {
                 epoch,
                 from,
                 floor,
+                bookmark,
                 entries,
                 head,
                 chain_head,
@@ -1521,7 +1529,11 @@ impl Stream {
                     );
                 }
                 if complete {
+                    let advance = staging.floor > self.view.floor;
                     self.install(staging, head)?;
+                    if advance {
+                        self.view.bookmark = bookmark;
+                    }
                     self.view.synced = Some(epoch);
                     self.publish(head, chain_head, certified);
                 } else {
@@ -1567,10 +1579,17 @@ impl Stream {
                     admission: None,
                 })
             }
-            Request::Trim { through, .. } => {
-                self.discard_before(Lsn(through.0 + 1));
+            Request::Trim {
+                through, bookmark, ..
+            } => {
+                let floor = Lsn(through.0 + 1);
+                if floor > self.view.floor {
+                    self.discard_before(floor);
+                    self.view.bookmark = bookmark;
+                }
                 Ok(Reply::Trimmed {
                     floor: self.view.floor,
+                    bookmark: self.view.bookmark,
                 })
             }
             _ => Err(invalid("nonmutation in stream WAL")),

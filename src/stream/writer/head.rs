@@ -7,7 +7,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use tokio::sync::oneshot;
 
-use super::{Io, KeeperId, Request, Stream, append::Active};
+use super::{Io, KeeperId, ObservedHead, Request, Stream, append::Active};
 use crate::stream::{
     proposer::{
         driver,
@@ -108,7 +108,19 @@ async fn observer(io: &Io, stream: &Stream) -> Result<Lsn> {
 
 pub(super) async fn observe(io: &Io, stream: &Stream, index: Index) -> Result<Lsn> {
     let operation = Observer::new(stream.id, stream.ensemble(), index.resamples());
-    driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT)).await
+    driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT))
+        .await
+        .map(|observed| observed.index)
+}
+
+pub(super) async fn observed_head(io: &Io, stream: &Stream) -> Result<ObservedHead> {
+    let operation = Observer::new(stream.id, stream.ensemble(), false).with_retention();
+    let head = driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT)).await?;
+    Ok(ObservedHead {
+        through: head.through,
+        first_retained: head.retained.floor,
+        bookmark: head.retained.bookmark,
+    })
 }
 
 pub(super) async fn check_keeper(

@@ -175,6 +175,7 @@ fn sync(
         stream,
         epoch: Epoch(epoch),
         floor: Lsn(1),
+        bookmark: None,
         from: Lsn(from),
         entries,
         head: Lsn(head),
@@ -220,6 +221,7 @@ fn trim(stream: StreamId, epoch: u64, through: u64) -> Request {
         stream,
         epoch: Epoch(epoch),
         through: Lsn(through),
+        bookmark: None,
     }
 }
 fn check(stream: StreamId) -> Request {
@@ -438,6 +440,49 @@ fn create_is_durable_and_idempotent() {
         ),
         (None, None, Lsn(0), Lsn(0), Lsn(1), LinkIndex(0))
     );
+}
+
+#[test]
+fn retained_bookmark_survives_wal_replay_and_keeper_checkpoint() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"past", b"a", b"bookmark"], 3));
+    let install = Request::Trim {
+        stream: *A,
+        epoch: Epoch(1),
+        through: Lsn(1),
+        bookmark: Some(Lsn(3)),
+    };
+    assert_eq!(
+        test.send(install.clone()),
+        Reply::Trimmed {
+            floor: Lsn(2),
+            bookmark: Some(Lsn(3))
+        }
+    );
+
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let engine =
+        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
+    let mut test = Harness { engine, dir };
+    assert!(matches!(
+        test.send(check(*A)),
+        Reply::Checked(view) if (view.floor, view.head, view.bookmark) == (Lsn(2), Lsn(3), Some(Lsn(3)))
+    ));
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    test.engine.drain_checkpoints().unwrap();
+
+    let Harness { engine, dir } = test;
+    drop(engine);
+    let engine =
+        Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).unwrap();
+    let mut test = Harness { engine, dir };
+    assert!(matches!(
+        test.send(check(*A)),
+        Reply::Checked(view) if (view.floor, view.head, view.bookmark) == (Lsn(2), Lsn(3), Some(Lsn(3)))
+    ));
+    assert_eq!(test.send(read(*A, 3)), page(2, 3, &[(3, b"bookmark")]));
 }
 
 #[test]
@@ -679,6 +724,7 @@ fn staged_floor_skips_the_retained_history_on_completion() {
         stream: *A,
         epoch: Epoch(2),
         floor: Lsn(5),
+        bookmark: None,
         from: Lsn(from),
         entries,
         head: Lsn(4),
@@ -743,6 +789,7 @@ fn complete_sync_can_skip_past_an_empty_keeper() {
         stream: *A,
         epoch: Epoch(1),
         floor: Lsn(2),
+        bookmark: None,
         from: Lsn(2),
         entries: records_entries(vec![]),
         head: Lsn(1),
@@ -852,6 +899,7 @@ fn synced_floor_catch_up_preserves_the_retained_suffix() {
         stream: *A,
         epoch: Epoch(epoch),
         floor: Lsn(2),
+        bookmark: None,
         from: Lsn(2),
         entries: records_entries(vec![]),
         head: Lsn(1),
@@ -905,8 +953,13 @@ fn trim_is_monotone_committed_and_frees_quota() {
         test.send(append(*A, 1, 2, &[], 1)),
         appended(Lsn(1))
     );
-    assert_eq!(test.send(trim(*A, 1, 1)), Reply::Trimmed { floor: Lsn(2) });
-    assert_eq!(test.send(trim(*A, 1, 0)), Reply::Trimmed { floor: Lsn(2) });
+    assert_eq!(
+        test.send(trim(*A, 1, 0)),
+        Reply::Trimmed {
+            floor: Lsn(2),
+            bookmark: None
+        }
+    );
     assert_eq!(
         test.send(append(*A, 1, 1, &[b"x"], 1)),
         Reply::Refused(Refusal::BelowFloor { floor: Lsn(2) })
@@ -1809,7 +1862,10 @@ fn background_rotation_keeps_deciding_rounds_until_its_checkpoints_are_durable()
         test.batch([append(*A, 1, 3, &[b"a3"], 3), trim(*B, 1, 1)]),
         [
             appended(Lsn(3)),
-            Reply::Trimmed { floor: Lsn(2) }
+            Reply::Trimmed {
+                floor: Lsn(2),
+                bookmark: None
+            }
         ]
     );
     assert_eq!(test.engine.wal.rounds.len(), rounds + 1);

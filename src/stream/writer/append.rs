@@ -27,7 +27,7 @@ pub(super) use crate::stream::proposer::append::APPEND_RECORDS;
 use crate::stream::{
     proposer::append::{Admission, Completions, State, Work},
     timed::{Entry, TimedOriginal},
-    wire::{self, Link, LinkIndex, Share},
+    wire::{self, Link, LinkIndex, Retained, Share},
 };
 type Observation = watch::Receiver<Option<Result<Lsn>>>;
 
@@ -75,7 +75,7 @@ impl Active {
             .seal_link()
             .cloned()
             .expect("an adopted recovery holds its Seal link");
-        let proposer = State::new(recovery.tail(), recovery.floor, ensemble, tip.index);
+        let proposer = State::new(recovery.tail(), recovery.retained, ensemble, tip.index);
         let keepers = proposer.keepers();
         let now = Instant::now();
         let active = Arc::new(Self {
@@ -196,8 +196,8 @@ impl Active {
         }
     }
 
-    pub(super) fn trim(&self, floor: Lsn) {
-        self.state.lock().proposer.trim(floor);
+    pub(super) fn trim(&self, retained: Retained) {
+        self.state.lock().proposer.trim(retained);
         self.wake();
     }
 
@@ -466,19 +466,23 @@ impl Active {
 
     async fn run(&self, keeper: KeeperId, work: Work) -> Result<Option<Lsn>> {
         match work {
-            Work::Sync { floor, .. } if self.ensemble.contains(&keeper) => {
-                recovery::sync(&self.io, &self.recovery, self.ensemble, keeper, floor)
+            Work::Sync { retained, .. } if self.ensemble.contains(&keeper) => {
+                recovery::sync(&self.io, &self.recovery, self.ensemble, keeper, retained)
                     .await
                     .map(Some)
             }
-            Work::Sync { floor, head, chain } => {
+            Work::Sync {
+                retained,
+                head,
+                chain,
+            } => {
                 let (tail, admission) =
-                    super::reconfigure::catch_up(self, keeper, floor, head, chain).await?;
+                    super::reconfigure::catch_up(self, keeper, retained, head, chain).await?;
                 self.admitted(keeper, tail, admission);
                 Ok(Some(tail))
             }
-            Work::InstallFloor(floor) => {
-                recovery::install_floor(&self.io, keeper, self.stream, self.epoch, floor)
+            Work::InstallFloor(retained) => {
+                recovery::install_floor(&self.io, keeper, self.stream, self.epoch, retained)
                     .await
                     .map(Some)
             }

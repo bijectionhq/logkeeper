@@ -12,7 +12,7 @@ use journal_contract::{Epoch, Lsn, StreamId};
 
 use crate::stream::{
     timed::Entry,
-    wire::{self, Leaf, Link, LinkIndex, Request},
+    wire::{self, Leaf, Link, LinkIndex, Request, Retained},
 };
 
 /// Leaves per Sync chunk: well inside one frame.
@@ -22,7 +22,7 @@ pub(in crate::stream) const LEAVES_PER_SYNC: usize = 65_536;
 pub(in crate::stream) struct CatchUp {
     stream: StreamId,
     epoch: Epoch,
-    floor: Lsn,
+    retained: Retained,
     /// The committed head the learner is synced through.
     head: Lsn,
     /// The committed links from link 1.
@@ -42,7 +42,7 @@ impl CatchUp {
     pub(in crate::stream) fn new(
         stream: StreamId,
         epoch: Epoch,
-        floor: Lsn,
+        retained: Retained,
         head: Lsn,
         links: Vec<Link>,
         held: LinkIndex,
@@ -51,12 +51,12 @@ impl CatchUp {
         Self {
             stream,
             epoch,
-            floor,
+            retained,
             head,
             links,
             sent: held,
             held_head,
-            next: floor,
+            next: retained.floor,
         }
     }
 
@@ -142,12 +142,13 @@ impl CatchUp {
         let head = if complete {
             self.head
         } else {
-            Lsn(self.floor.0 - 1).max(self.held_head)
+            Lsn(self.retained.floor.0 - 1).max(self.held_head)
         };
         Request::Sync {
             stream: self.stream,
             epoch: self.epoch,
-            floor: self.floor,
+            floor: self.retained.floor,
+            bookmark: self.retained.bookmark,
             from,
             entries,
             leaves,
@@ -195,7 +196,7 @@ mod tests {
         let mut catch_up = CatchUp::new(
             StreamId(7),
             Epoch(3),
-            Lsn(1),
+            Retained::unmarked(Lsn(1)),
             Lsn(3),
             links,
             LinkIndex(1),
@@ -254,7 +255,7 @@ mod tests {
         let mut catch_up = CatchUp::new(
             StreamId(7),
             Epoch(2),
-            Lsn(5),
+            Retained::unmarked(Lsn(5)),
             Lsn(4),
             links,
             LinkIndex(0),

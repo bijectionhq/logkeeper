@@ -9,7 +9,8 @@ use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refu
 use crate::stream::{
     timed::Entry,
     wire::{
-        self, CertifiedLink, Digest, KeeperId, Link, LinkIndex, Refusal, Reply, Request, StreamView,
+        self, CertifiedLink, Digest, KeeperId, Link, LinkIndex, Refusal, Reply, Request, Retained,
+        StreamView,
     },
     writer::decision::{QUORUM, can_sync_from, outranks, seal_quorum},
 };
@@ -142,7 +143,7 @@ impl Election {
 #[derive(Clone)]
 pub(in crate::stream) struct Recovery {
     pub(in crate::stream) epoch: Epoch,
-    pub(in crate::stream) floor: Lsn,
+    pub(in crate::stream) retained: Retained,
     election: Election,
     views: Vec<(KeeperId, StreamView)>,
     source: KeeperId,
@@ -181,14 +182,30 @@ impl Recovery {
                 }
             })
             .ok_or(JournalError::Unavailable)?;
-        let floor = views.iter().map(|(_, view)| view.floor).max().unwrap();
+        let retained = views
+            .iter()
+            .map(|(_, view)| view.retained())
+            .max_by_key(|retained| retained.floor)
+            .expect("a chosen history has a keeper view");
+        if !retained.is_valid()
+            || views
+                .iter()
+                .any(|(_, view)| view.floor == retained.floor && view.retained() != retained)
+        {
+            return Err(JournalError::Corrupted);
+        }
         let head = views.iter().map(|(_, view)| view.head).max().unwrap();
-        if history.tail < head || history.tail.0 == u64::MAX {
+        if history.tail < head
+            || retained
+                .bookmark
+                .is_some_and(|bookmark| bookmark > history.tail)
+            || history.tail.0 == u64::MAX
+        {
             return Err(JournalError::Unavailable);
         }
         Ok(Self {
             epoch: election.epoch,
-            floor,
+            retained,
             ensemble: election.ensemble,
             election,
             views,
@@ -401,14 +418,14 @@ pub(in crate::stream) struct SyncLane<'a> {
     recovery: &'a Recovery,
     target: Slot,
     keepers: [KeeperId; 3],
-    requested_floor: Lsn,
+    requested: Retained,
     phase: Phase,
 }
 
 #[derive(Clone, Copy)]
 struct Copy {
     from: Lsn,
-    floor: Lsn,
+    retained: Retained,
     head: Lsn,
     /// The target's committed chain head.
     committed: LinkIndex,
@@ -437,7 +454,7 @@ impl<'a> SyncLane<'a> {
         recovery: &'a Recovery,
         keepers: [KeeperId; 3],
         keeper: KeeperId,
-        requested_floor: Lsn,
+        requested: Retained,
     ) -> Result<Self> {
         let target = Slot::ALL
             .into_iter()
@@ -447,7 +464,7 @@ impl<'a> SyncLane<'a> {
             recovery,
             target,
             keepers,
-            requested_floor,
+            requested,
             phase: Phase::Seal,
         })
     }
@@ -474,10 +491,18 @@ impl<'a> SyncLane<'a> {
             if target.tail != tail || target.chain_tail != seal.index {
                 return Err(JournalError::Unavailable);
             }
-            return self.finish(self.requested_floor > target.floor, tail);
+            return self.finish(self.requested.floor > target.floor, tail);
         }
         // Install the elected seed before moving the floor past it.
-        let floor = self.requested_floor.min(Lsn(tail.0 + 1)).max(target.floor);
+        let tail_floor = Lsn(tail.0 + 1);
+        let floor = self.requested.floor.min(tail_floor).max(target.floor);
+        let retained = if floor == target.floor {
+            target.retained()
+        } else if floor == self.requested.floor {
+            self.requested
+        } else {
+            Retained::unmarked(floor)
+        };
         let head = target.head.max(Lsn(floor.0 - 1));
         if head > tail {
             return Err(JournalError::Unavailable);
@@ -490,7 +515,7 @@ impl<'a> SyncLane<'a> {
         }
         self.copy(Copy {
             from,
-            floor,
+            retained,
             head,
             committed: target.chain_head,
         })
@@ -549,7 +574,8 @@ impl<'a> SyncLane<'a> {
             Request::Sync {
                 stream: election.stream,
                 epoch: election.epoch,
-                floor: copy.floor,
+                floor: copy.retained.floor,
+                bookmark: copy.retained.bookmark,
                 from: copy.from,
                 entries,
                 leaves: Vec::new(),
@@ -581,7 +607,7 @@ impl<'a> SyncLane<'a> {
         Ok(Effects::Send(self.send(
             self.target,
             self.keepers[self.target as usize],
-            floor_request(election.stream, election.epoch, self.requested_floor),
+            floor_request(election.stream, election.epoch, self.requested),
         )))
     }
 
@@ -664,10 +690,10 @@ impl<'a> SyncLane<'a> {
                 if tail != self.recovery.tail() {
                     return Err(JournalError::Unavailable);
                 }
-                self.finish(self.requested_floor > copy.floor, tail)
+                self.finish(self.requested.floor > copy.retained.floor, tail)
             }
             Phase::Floor if slot == self.target => {
-                let tail = floor_reply(journal_reply(response)?, self.requested_floor)?;
+                let tail = floor_reply(journal_reply(response)?, self.requested.floor)?;
                 Ok(Effects::Complete(Ok(tail)))
             }
             phase => {
@@ -741,11 +767,17 @@ fn sync_tail(reply: Reply) -> Result<Lsn> {
     }
 }
 
-pub(in crate::stream) fn floor_request(stream: StreamId, epoch: Epoch, floor: Lsn) -> Request {
+pub(in crate::stream) fn floor_request(
+    stream: StreamId,
+    epoch: Epoch,
+    retained: Retained,
+) -> Request {
+    let floor = retained.floor;
     Request::Sync {
         stream,
         epoch,
         floor,
+        bookmark: retained.bookmark,
         from: floor,
         entries: Vec::new(),
         leaves: Vec::new(),
@@ -790,6 +822,7 @@ mod tests {
             tail: Lsn(tail),
             head: Lsn(0),
             floor: Lsn(1),
+            bookmark: None,
             chain_tail: LinkIndex(chain_tail),
             chain_head: LinkIndex(1),
             certified: None,

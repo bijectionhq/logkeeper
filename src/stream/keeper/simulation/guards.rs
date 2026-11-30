@@ -52,6 +52,7 @@ async fn wire_guards() {
         head,
         complete,
         floor: Lsn(1),
+        bookmark: None,
         // A cut past the `Seal` link includes it.
         chain_head: LinkIndex(u64::from(sealed.is_some() && from.0 - 1 < head.0)),
         certified: None,
@@ -61,6 +62,7 @@ async fn wire_guards() {
         stream: *STREAM,
         epoch,
         through,
+        bookmark: None,
     };
     let read = |from, max| Request::Read {
         stream: *STREAM,
@@ -227,7 +229,7 @@ async fn wire_guards() {
     );
     assert_eq!(
         other.call(keeper, trim(E2, head1)).await.unwrap(),
-        Reply::Trimmed { floor: second }
+        Reply::Trimmed { floor: second, bookmark: None }
     );
     assert_eq!(
         old.call(keeper, read(head1, 0)).await.unwrap(),

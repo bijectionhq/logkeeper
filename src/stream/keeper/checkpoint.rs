@@ -28,7 +28,7 @@ use crate::stream::{
 
 // Pack numbers occupy the low 63 bits. A timed extent uses the high bit.
 const TIMED_EXTENT: u64 = 1 << 63;
-const MANIFEST_MAGIC: &[u8; 8] = b"LKPACK03";
+const MANIFEST_MAGIC: &[u8; 8] = b"LKPACK04";
 const MANIFEST_BODY_BYTES: usize = 24;
 const MANIFEST_BYTES: usize = MANIFEST_MAGIC.len() + FRAME_HEADER_BYTES + MANIFEST_BODY_BYTES;
 
@@ -624,11 +624,14 @@ impl Checkpoint {
                 })
                 .transpose()?;
             if view
-                .tail
-                .0
-                .checked_add(1)
-                .and_then(|end| end.checked_sub(view.floor.0))
-                != Some(retained.len() as u64)
+                .bookmark
+                .is_some_and(|at| at < view.floor || at.0 == u64::MAX)
+                || view
+                    .tail
+                    .0
+                    .checked_add(1)
+                    .and_then(|end| end.checked_sub(view.floor.0))
+                    != Some(retained.len() as u64)
                 || ((deleted || departed) && (!retained.is_empty() || staging.is_some()))
             {
                 return Err(invalid("invalid retained range in keeper index"));

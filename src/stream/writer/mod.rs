@@ -44,6 +44,14 @@ use super::{
     wire::{KeeperId, LinkIndex, Reply, Request, Transport},
 };
 
+/// A single retained-floor decision and the published prefix that covers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedHead {
+    pub through: Lsn,
+    pub first_retained: Lsn,
+    pub bookmark: Option<Lsn>,
+}
+
 /// Optional admission policy for seal. By default any authenticated identity can seal.
 pub trait SealPolicy: Send + Sync {
     fn authorize(&self, stream: StreamId, epoch: Epoch, identity: &Identity) -> Result<()>;
@@ -289,21 +297,57 @@ impl Writer {
         }
     }
 
-    async fn trim_stream(&self, stream: &Arc<Stream>, epoch: Epoch, through: Lsn) -> Result<()> {
+    /// Read a fresh published prefix with its retained floor and bookmark.
+    pub async fn observed_head(&self, stream: StreamId) -> Result<ObservedHead> {
+        self.following(stream, |stream| async move {
+            head::observed_head(&self.io, &stream).await
+        })
+        .await
+    }
+
+    /// Advance the retained floor and name one published record at or above it.
+    pub async fn trim_with_bookmark(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        through: Lsn,
+        bookmark: Lsn,
+    ) -> Result<()> {
+        let stream = self.stream(stream).await?;
+        self.trim_stream(&stream, epoch, through, Some(bookmark))
+            .await
+    }
+
+    async fn trim_stream(
+        &self,
+        stream: &Arc<Stream>,
+        epoch: Epoch,
+        through: Lsn,
+        bookmark: Option<Lsn>,
+    ) -> Result<()> {
         let _mutation = stream.mutation.lock().await;
         let active = match self.active(stream, epoch) {
             Ok(active) => active,
             Err(error) => return Err(self.authority(stream, epoch, error).await),
         };
         let head = active.head();
-        if through <= head {
-            active.published(through).await?;
+        let required = through.max(bookmark.unwrap_or(through));
+        if through <= head && required <= head {
+            active.published(required).await?;
         }
         // Trim replies establish the current fence and cover the requested
         // head even if the local snapshot is behind.
         let floor = driver::run(
             &*self.io.transport,
-            Mutation::new(Kind::Trim { epoch, through }, stream.id, stream.ensemble()),
+            Mutation::new(
+                Kind::Trim {
+                    epoch,
+                    through,
+                    bookmark,
+                },
+                stream.id,
+                stream.ensemble(),
+            ),
             Some(driver::RPC_TIMEOUT),
         )
         .await
@@ -629,7 +673,7 @@ impl Journal for Writer {
     fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let stream = self.stream(stream).await?;
-            self.trim_stream(&stream, epoch, through).await
+            self.trim_stream(&stream, epoch, through, None).await
         })
     }
 

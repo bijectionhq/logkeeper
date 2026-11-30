@@ -8,7 +8,7 @@ use journal_history::LinkKind;
 use super::refusal;
 use crate::stream::{
     timed::{Entry, TimedOriginal},
-    wire::{KeeperId, Link, LinkIndex},
+    wire::{KeeperId, Link, LinkIndex, Retained},
     writer::decision::{
         QUORUM, accepted_tail, acknowledged, append_head, committed_across, reports_fenced,
         seal_quorum,
@@ -25,7 +25,7 @@ pub(in crate::stream) struct State {
     enabled: bool,
     closed: Option<JournalError>,
     head: Lsn,
-    floor: Lsn,
+    retained: Retained,
     pending: BTreeMap<Lsn, Pending>,
     timed_reservation: Option<TimedOriginal>,
     publishing: BTreeMap<Lsn, Vec<u64>>,
@@ -104,11 +104,11 @@ pub(in crate::stream) enum Work {
     /// the seal's chosen history, a learner to the committed history through
     /// `head` with the committed links through `chain`.
     Sync {
-        floor: Lsn,
+        retained: Retained,
         head: Lsn,
         chain: LinkIndex,
     },
-    InstallFloor(Lsn),
+    InstallFloor(Retained),
     /// `link`, when set, precedes the records. `payloads` is the contiguous
     /// known run from `at`, or `None` to fetch up to `limit` committed records
     /// that this lane lacks. `chain` is the committed link of the cut at `head`.
@@ -153,7 +153,7 @@ impl State {
     /// `ensemble`, and committed its `Seal` link `seal`.
     pub(in crate::stream) fn new(
         head: Lsn,
-        floor: Lsn,
+        retained: Retained,
         ensemble: [KeeperId; 3],
         seal: LinkIndex,
     ) -> Self {
@@ -161,7 +161,7 @@ impl State {
             enabled: false,
             closed: None,
             head,
-            floor,
+            retained,
             pending: BTreeMap::new(),
             timed_reservation: None,
             publishing: BTreeMap::new(),
@@ -241,8 +241,10 @@ impl State {
         self.closed.is_some()
     }
 
-    pub(in crate::stream) fn trim(&mut self, floor: Lsn) {
-        self.floor = self.floor.max(floor);
+    pub(in crate::stream) fn trim(&mut self, retained: Retained) {
+        if retained.floor > self.retained.floor {
+            self.retained = retained;
+        }
         self.revision += 1;
     }
 
@@ -297,8 +299,10 @@ impl State {
         if let Some(error) = &self.closed {
             return Admission::Refused(error.clone());
         }
-        if at < self.floor {
-            return Admission::Refused(JournalError::Trimmed { floor: self.floor });
+        if at < self.retained.floor {
+            return Admission::Refused(JournalError::Trimmed {
+                floor: self.retained.floor,
+            });
         }
         if at <= self.head {
             // A returning lane can catch up from the chosen payload.
@@ -422,8 +426,10 @@ impl State {
         target: KeeperId,
         limit: usize,
     ) -> Result<Vec<(KeeperId, u32)>> {
-        if at < self.floor {
-            return Err(JournalError::Trimmed { floor: self.floor });
+        if at < self.retained.floor {
+            return Err(JournalError::Trimmed {
+                floor: self.retained.floor,
+            });
         }
         let committed = (self.head.0 - at.0 + 1).min(limit.max(1) as u64);
         Ok(self
@@ -448,10 +454,13 @@ impl State {
     ) -> Option<(Work, Flight)> {
         let work = self.work(keeper, records)?;
         let (at, published, floor, chain) = match &work {
-            Work::Sync { floor, chain, .. } => (Lsn(0), None, Some(*floor), Some(*chain)),
-            Work::InstallFloor(floor) => {
+            Work::Sync {
+                retained, chain, ..
+            } => (Lsn(0), None, Some(retained.floor), Some(*chain)),
+            Work::InstallFloor(retained) => {
+                let floor = retained.floor;
                 let head = Lsn(floor.0 - 1);
-                (*floor, Some((head, LinkIndex(0))), Some(*floor), None)
+                (floor, Some((head, LinkIndex(0))), Some(floor), None)
             }
             Work::Append {
                 at,
@@ -763,7 +772,7 @@ impl State {
         }
         let Some(tail) = lane.accepted else {
             return Some(Work::Sync {
-                floor: self.floor,
+                retained: self.retained,
                 head: self.head,
                 chain: self.chain_head,
             });
@@ -772,8 +781,8 @@ impl State {
             return None;
         }
         let at = Lsn(tail.0 + 1);
-        if lane.floor.is_none_or(|floor| floor < self.floor) {
-            return Some(Work::InstallFloor(self.floor));
+        if lane.floor.is_none_or(|floor| floor < self.retained.floor) {
+            return Some(Work::InstallFloor(self.retained));
         }
         // Once a quorum of lanes is fenced no pending record can commit at this epoch.
         // A lane that is not itself fenced may still accept one, and a later sealer
@@ -883,7 +892,8 @@ impl State {
             .min()
             .unwrap_or(Lsn(0));
         while let Some((&lsn, payload)) = self.committed.first_key_value() {
-            if lsn > accepted && lsn >= self.floor && self.committed_bytes <= RETAIN_BYTES {
+            if lsn > accepted && lsn >= self.retained.floor && self.committed_bytes <= RETAIN_BYTES
+            {
                 break;
             }
             self.committed_bytes -= payload.len();
@@ -1180,7 +1190,7 @@ mod tests {
     const ENSEMBLE: [KeeperId; 3] = [KeeperId(1), KeeperId(2), KeeperId(3)];
 
     fn state(head: Lsn, floor: Lsn, lanes: [Lane; 3]) -> State {
-        let mut state = State::new(head, floor, ENSEMBLE, LinkIndex(1));
+        let mut state = State::new(head, Retained::unmarked(floor), ENSEMBLE, LinkIndex(1));
         state.lanes = ENSEMBLE.into_iter().zip(lanes).collect();
         state
     }
@@ -1276,7 +1286,7 @@ mod tests {
     #[test]
     fn a_change_commits_only_on_a_majority_of_both_ensembles() {
         let joiner = KeeperId(4);
-        let mut state = State::new(Lsn(2), Lsn(1), ENSEMBLE, LinkIndex(1));
+        let mut state = State::new(Lsn(2), Retained::unmarked(Lsn(1)), ENSEMBLE, LinkIndex(1));
         state.enabled = true;
         let accepted = |tail: u64, chain: u64| Lane {
             accepted: Some(Lsn(tail)),
@@ -1344,7 +1354,7 @@ mod tests {
     #[test]
     fn a_committed_link_that_no_majority_can_cover_is_not_awaited() {
         let joiner = KeeperId(4);
-        let mut state = State::new(Lsn(2), Lsn(1), ENSEMBLE, LinkIndex(1));
+        let mut state = State::new(Lsn(2), Retained::unmarked(Lsn(1)), ENSEMBLE, LinkIndex(1));
         state.enabled = true;
         let lane = |chain: u64, published_chain: u64| Lane {
             accepted: Some(Lsn(2)),
@@ -1399,7 +1409,7 @@ mod tests {
     #[test]
     fn the_barrier_holds_admissions_until_its_link_is_appended() {
         let learner = KeeperId(4);
-        let mut state = State::new(Lsn(0), Lsn(1), ENSEMBLE, LinkIndex(1));
+        let mut state = State::new(Lsn(0), Retained::unmarked(Lsn(1)), ENSEMBLE, LinkIndex(1));
         state.enabled = true;
         state.add_learner(learner, None);
         let payload = Entry::Ordinary(bytes::Bytes::from_static(b"record"));

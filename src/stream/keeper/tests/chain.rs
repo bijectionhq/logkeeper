@@ -812,6 +812,7 @@ fn list_tracks_the_installed_ensemble_across_sync_and_reopen() {
         stream,
         epoch: Epoch(2),
         floor: Lsn(1),
+        bookmark: None,
         from: Lsn(3),
         entries,
         leaves: Vec::new(),
@@ -912,6 +913,7 @@ fn a_joined_learner_accepts_appends_and_admits_itself() {
         stream,
         epoch: Epoch(1),
         floor: Lsn(1),
+        bookmark: None,
         from: Lsn(1),
         entries: vec![records(&[b"a", b"b"])],
         leaves: Vec::new(),
@@ -1139,7 +1141,10 @@ fn large_history_proofs_yield_to_an_unrelated_write_after_restart() {
     ));
     assert_eq!(
         test.send(trim(*A, 1, 900)),
-        Reply::Trimmed { floor: Lsn(901) }
+        Reply::Trimmed {
+            floor: Lsn(901),
+            bookmark: None
+        }
     );
     // The durable trimmed prefix is intact. A torn tail must be filled from
     // retained records when the proof is the first read after reopening.
@@ -1256,7 +1261,8 @@ fn the_first_append_after_restart_replays_only_the_torn_ledger_tail() {
     assert_eq!(
         test.send(trim(*A, 1, CHECKPOINTED)),
         Reply::Trimmed {
-            floor: Lsn(CHECKPOINTED + 1)
+            floor: Lsn(CHECKPOINTED + 1),
+            bookmark: None,
         }
     );
     let tail = [b"retained".as_slice(); (PUBLISHED - CHECKPOINTED) as usize];
@@ -1397,6 +1403,7 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         stream,
         epoch: Epoch(1),
         floor: Lsn(3),
+        bookmark: None,
         from: Lsn(3),
         entries: vec![records(&[b"c", b"d"])],
         leaves,
@@ -1447,6 +1454,7 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
         Request::Sync {
             stream,
             floor,
+            bookmark,
             from,
             entries,
             leaves,
@@ -1459,6 +1467,7 @@ fn sync_leaves_fill_the_ledger_against_the_certified_head() {
             stream,
             epoch: Epoch(2),
             floor,
+            bookmark,
             from,
             entries,
             leaves,
@@ -1515,6 +1524,7 @@ fn an_incremental_seed_admits_only_after_the_published_floor_is_durable() {
         stream,
         epoch: Epoch(epoch),
         floor: Lsn(floor),
+        bookmark: None,
         from: Lsn(floor),
         entries,
         leaves,
@@ -1535,7 +1545,10 @@ fn an_incremental_seed_admits_only_after_the_published_floor_is_durable() {
     ));
     assert_eq!(
         learner.send(trim(stream, 1, 20)),
-        Reply::Trimmed { floor: Lsn(21) }
+        Reply::Trimmed {
+            floor: Lsn(21),
+            bookmark: None
+        }
     );
     learner.send(seal(2));
 
@@ -1773,6 +1786,7 @@ fn sync_installs_adopted_links_after_checking_their_linkage() {
         stream,
         epoch: Epoch(2),
         floor: Lsn(1),
+        bookmark: None,
         from: Lsn(1),
         entries: [
             vec![Entry::Link(links[0].clone()), records(&[b"a", b"b"])],

@@ -880,10 +880,11 @@ async fn probe(active: &Active, keeper: KeeperId, assigned: Lsn) -> Option<Share
 pub(super) async fn catch_up(
     active: &Active,
     keeper: KeeperId,
-    floor: Lsn,
+    retained: wire::Retained,
     head: Lsn,
     chain: LinkIndex,
 ) -> Result<(Lsn, Option<Share>)> {
+    let floor = retained.floor;
     let io = &active.io;
     let election = active.recovery.election();
     let reply = tokio::time::timeout(
@@ -906,7 +907,7 @@ pub(super) async fn catch_up(
     let mut plan = CatchUp::new(
         active.stream,
         active.epoch,
-        floor,
+        retained,
         head,
         links,
         view.chain_head,

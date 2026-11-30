@@ -157,6 +157,7 @@ async fn write_request(
             leaves,
             chain_head,
             certified,
+            bookmark,
         })) => {
             encoding::bytes::encode(1, &frame.stream, control);
             encode_delimited_header(4, request.record_body_len, control);
@@ -175,6 +176,9 @@ async fn write_request(
             encode_fixed64(9, *chain_head, control);
             if let Some(certified) = certified {
                 encoding::message::encode(10, certified, control);
+            }
+            if let Some(bookmark) = bookmark {
+                encoding::fixed64::encode(11, bookmark, control);
             }
         }
         _ => frame.encode(control).map_err(io::Error::other)?,

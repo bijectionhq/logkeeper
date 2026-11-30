@@ -414,6 +414,7 @@ mod implementation {
             Request::Sync {
                 epoch,
                 floor,
+                bookmark,
                 from,
                 head,
                 complete,
@@ -421,6 +422,12 @@ mod implementation {
             } => {
                 if !promised(*epoch) {
                     return fenced(state);
+                }
+                if bookmark.is_some_and(|at| at < *floor || at.0 == u64::MAX)
+                    || (*floor == state.floor && *bookmark != state.bookmark)
+                    || (*complete && view.staged.is_some_and(|(staged, _)| staged > *floor))
+                {
+                    return refuse(Refusal::Conflict { head: state.head });
                 }
                 // A synced replica can skip a prefix that the writer has already trimmed.
                 // This Sync form never replaces the retained suffix or lowers the head.
@@ -506,7 +513,12 @@ mod implementation {
                 capacity(&plan.lens, view.retained_bytes, state.floor, limits)
                     .unwrap_or(Decision::Persist)
             }
-            Request::Trim { epoch, through, .. } => {
+            Request::Trim {
+                epoch,
+                through,
+                bookmark,
+                ..
+            } => {
                 if !promised(*epoch) {
                     return fenced(state);
                 }
@@ -516,8 +528,16 @@ mod implementation {
                 if !may_trim(through.0, state.head.0) {
                     return refuse(Refusal::AboveHead { head: state.head });
                 }
+                if bookmark.is_some_and(|at| at <= *through || at > state.head)
+                    || (through.0 + 1 == state.floor.0 && *bookmark != state.bookmark)
+                {
+                    return refuse(Refusal::Conflict { head: state.head });
+                }
                 if *through < state.floor {
-                    Decision::Reply(Reply::Trimmed { floor: state.floor })
+                    Decision::Reply(Reply::Trimmed {
+                        floor: state.floor,
+                        bookmark: state.bookmark,
+                    })
                 } else {
                     Decision::Persist
                 }

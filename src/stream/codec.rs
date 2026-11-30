@@ -257,6 +257,7 @@ fn encode_view(view: &StreamView) -> View {
         tail: view.tail.0,
         head: view.head.0,
         floor: view.floor.0,
+        bookmark: view.bookmark.map(|lsn| lsn.0),
         chain_tail: view.chain_tail.0,
         chain_head: view.chain_head.0,
         certified: view.certified.as_ref().map(encode_certificate),
@@ -283,6 +284,7 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         tail: Lsn(view.tail),
         head: Lsn(view.head),
         floor: Lsn(view.floor),
+        bookmark: view.bookmark.map(Lsn),
         chain_tail: LinkIndex(view.chain_tail),
         chain_head: LinkIndex(view.chain_head),
         certified: view.certified.map(decode_certificate).transpose()?,
@@ -562,6 +564,8 @@ struct View {
     ledger_complete: bool,
     #[prost(uint64, tag = "13")]
     idle_ms: u64,
+    #[prost(fixed64, optional, tag = "14")]
+    bookmark: Option<u64>,
 }
 
 #[derive(Clone, Message)]
@@ -800,6 +804,9 @@ macro_rules! request_field {
     (encode clone, $value:expr) => {
         $value.clone()
     };
+    (encode optional_position, $value:expr) => {
+        $value.map(|lsn| lsn.0)
+    };
     (encode position, $value:expr) => {
         $value.0
     };
@@ -838,6 +845,9 @@ macro_rules! request_field {
     };
     (decode clone, $value:expr) => {
         $value
+    };
+    (decode optional_position, $value:expr) => {
+        $value.map(Lsn)
     };
     (decode position, $value:expr) => {
         Lsn($value)
@@ -892,6 +902,8 @@ request_messages! {
         chain_head: u64 => link_index,
         #[prost(message, optional, tag = "10")]
         certified: Option<CertifiedFrame> => certified,
+        #[prost(fixed64, optional, tag = "11")]
+        bookmark: Option<u64> => optional_position,
     },
     Append [stream] = "5" {
         #[prost(fixed64, tag = "1")]
@@ -912,6 +924,8 @@ request_messages! {
         epoch: u64 => epoch,
         #[prost(fixed64, tag = "2")]
         through: u64 => position,
+        #[prost(fixed64, optional, tag = "3")]
+        bookmark: Option<u64> => optional_position,
     },
     Check [stream] = "7" {
         #[prost(fixed64, tag = "1")]
@@ -1000,7 +1014,7 @@ enum ReplyBody {
     #[prost(message, tag = "4")]
     Appended(AppendedFrame),
     #[prost(message, tag = "5")]
-    Trimmed(Position),
+    Trimmed(TrimmedFrame),
     #[prost(message, tag = "6")]
     Checked(View),
     #[prost(message, tag = "7")]
@@ -1150,6 +1164,14 @@ struct Position {
 }
 
 #[derive(Clone, Message)]
+struct TrimmedFrame {
+    #[prost(fixed64, tag = "1")]
+    floor: u64,
+    #[prost(fixed64, optional, tag = "2")]
+    bookmark: Option<u64>,
+}
+
+#[derive(Clone, Message)]
 struct ReplyRecords {
     #[prost(fixed64, tag = "1")]
     floor: u64,
@@ -1241,7 +1263,10 @@ impl From<&Reply> for ReplyFrame {
                 shares: shares.iter().map(encode_certificate).collect(),
                 admission: admission.as_ref().map(encode_share),
             }),
-            Reply::Trimmed { floor } => ReplyBody::Trimmed(Position { lsn: floor.0 }),
+            Reply::Trimmed { floor, bookmark } => ReplyBody::Trimmed(TrimmedFrame {
+                floor: floor.0,
+                bookmark: bookmark.map(|lsn| lsn.0),
+            }),
             Reply::Checked(view) => ReplyBody::Checked(encode_view(view)),
             Reply::HeadShare(share) => ReplyBody::HeadShare(encode_certificate(share)),
             Reply::Records {
@@ -1373,7 +1398,8 @@ impl TryFrom<ReplyFrame> for Reply {
                     admission: body.admission.map(decode_share).transpose()?,
                 },
                 ReplyBody::Trimmed(body) => Self::Trimmed {
-                    floor: Lsn(body.lsn),
+                    floor: Lsn(body.floor),
+                    bookmark: body.bookmark.map(Lsn),
                 },
                 ReplyBody::Checked(body) => Self::Checked(decode_view(body)?),
                 ReplyBody::HeadShare(body) => {
@@ -1648,6 +1674,7 @@ mod tests {
             synced: Some(Epoch(2)),
             tail: Lsn(2),
             floor: Lsn(1),
+            bookmark: Some(Lsn(1)),
             head: Lsn(1),
             chain_tail: LinkIndex(3),
             chain_head: LinkIndex(2),
@@ -1700,6 +1727,7 @@ mod tests {
                 epoch,
                 from: Lsn(1),
                 floor: Lsn(1),
+                bookmark: Some(Lsn(2)),
                 entries: entries.clone(),
                 leaves: vec![leaf(stream, false), leaf(stream, true)],
                 head: Lsn(2),
@@ -1729,6 +1757,7 @@ mod tests {
                 stream,
                 epoch,
                 through: Lsn(1),
+                bookmark: Some(Lsn(2)),
             },
             Request::Check { stream, epoch },
             Request::HeadShare { stream },
@@ -1805,7 +1834,10 @@ mod tests {
                 shares: vec![signed(stream, 2)],
                 admission: Some(share(4)),
             },
-            Reply::Trimmed { floor: Lsn(1) },
+            Reply::Trimmed {
+                floor: Lsn(1),
+                bookmark: Some(Lsn(2)),
+            },
             Reply::Checked(view(stream)),
             Reply::HeadShare(signed(stream, 1)),
             Reply::Records {

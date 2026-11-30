@@ -1020,7 +1020,7 @@ delete request.
   supplies member preference, and `call(keeper, request)` returns a reply or a
   `TransportError` (`Unreachable`, `TimedOut` or `Protocol(String)`). A capacity refusal
   ends delivery of that call. TLS 1.3 with client certificates uses ALPN
-  `logkeeper-stream`. A process shares one long-lived connection per keeper among all
+  `logkeeper-stream-v2`. A process shares one long-lived connection per keeper among all
   its streams. Requests queued while a frame is written are coalesced into one `Envelope`,
   up to 4 MiB, and frames are pipelined. The keeper decides a connection's frames
   concurrently and answers them in frame order. Waiting reads, deletes and requests of
@@ -1233,6 +1233,8 @@ impl Journal for Writer; impl History for Writer;
 async fn Writer::genesis(&self) -> Result<Genesis>        // refreshes the verified journal chain; fresh nonce, placement from its roster
 Writer::with_seal_policy(policy) -> Writer
 Writer::confirm_writer_head(&self, stream: StreamId, epoch: Epoch) -> Result<Lsn>
+Writer::observed_head(&self, stream: StreamId) -> Result<ObservedHead>
+Writer::trim_with_bookmark(&self, stream: StreamId, epoch: Epoch, through: Lsn, bookmark: Lsn) -> Result<()>
 Writer::with_timed_original(max_payload_bytes: usize) -> Writer
 Writer::append_timed_original(&self, original: TimedOriginal, payload: Bytes) -> Result<Inclusion>
 Writer::prove_timed_original(&self, original: TimedOriginal) -> Result<Inclusion>
@@ -1249,6 +1251,20 @@ Writer::stats(&self) -> WriterStats
 journal chain. `enroll` and `retire` append `Enroll` and `Retire` links to the journal
 stream, sealing it at `promised + 1` when the writer holds no epoch on it, so the
 operator needs no epoch.
+
+`trim_with_bookmark` advances the retained floor and attaches the LSN of one retained record already covered by the published head.
+The keeper installs the floor and bookmark in the same durable trim transition.
+The consumer chooses the same bookmark for a given floor, including after an ambiguous trim or writer takeover.
+A later plain trim advances to an unmarked floor.
+Seal recovery and replica synchronization carry the bookmark of the selected floor.
+A lagging keeper can learn the floor before fetching the record it names.
+
+`observed_head` uses a fresh observer quorum and reports `{ through, first_retained, bookmark }` from one eligible keeper's committed view.
+Of the views confirming the read index it selects the greatest floor, then the greatest head at that floor.
+It waits for that view to cover any bookmark before returning it.
+A disagreement at the selected floor fails closed.
+Consumers decide what the record means.
+A later trim can race further reads, which must re-observe the retained floor on `Trimmed`.
 
 `confirm_writer_head` samples a fresh quorum for the calling writer's exact proposal
 and sealed epoch on a stable ensemble. A successful result covers both the published

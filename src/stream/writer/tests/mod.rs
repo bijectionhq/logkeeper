@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::{future::join_all, poll};
 use journal_contract::{Epoch, Genesis, Identity, Journal, JournalError, Lsn, StreamId};
 
-use super::{SealPolicy, Writer};
+use super::{ObservedHead, SealPolicy, Writer};
 use crate::stream::wire::{KeeperId, LinkIndex, records_entries};
 use keeper::{Fault, Gate, KEEPERS, Kind, Network};
 
@@ -747,6 +747,71 @@ async fn writer_head_refuses_while_the_ensemble_changes() {
     gate.release();
     assert_eq!(change.await, Ok(()));
     assert_eq!(writer.confirm_writer_head(*STREAM, E1).await, Ok(Lsn(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn observed_bookmark_is_tied_to_the_retained_floor() {
+    let (network, original) = started().await;
+    let [first, _, third] = KEEPERS[..3].try_into().unwrap();
+    network.down(third, true);
+    original
+        .append(
+            *STREAM,
+            E1,
+            Lsn(1),
+            vec![record("old"), record("a"), record("checkpoint")],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        original
+            .trim_with_bookmark(*STREAM, E1, Lsn(1), Lsn(4))
+            .await,
+        Err(JournalError::Conflict { head: Lsn(3) })
+    );
+    assert_eq!(
+        original
+            .trim_with_bookmark(*STREAM, E1, Lsn(1), Lsn(1))
+            .await,
+        Err(JournalError::Conflict { head: Lsn(3) })
+    );
+    original
+        .trim_with_bookmark(*STREAM, E1, Lsn(1), Lsn(3))
+        .await
+        .unwrap();
+    original
+        .trim_with_bookmark(*STREAM, E1, Lsn(1), Lsn(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        original
+            .trim_with_bookmark(*STREAM, E1, Lsn(1), Lsn(2))
+            .await,
+        Err(JournalError::Conflict { head: Lsn(3) })
+    );
+
+    network.down(first, true);
+    network.down(third, false);
+    let successor = writer(&network, 2);
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(3)));
+    assert_eq!(
+        writer(&network, 9).observed_head(*STREAM).await,
+        Ok(ObservedHead {
+            through: Lsn(3),
+            first_retained: Lsn(2),
+            bookmark: Some(Lsn(3))
+        })
+    );
+    assert_eq!(network.view(third, *STREAM).unwrap().bookmark, Some(Lsn(3)));
+    assert_eq!(
+        successor
+            .read(*STREAM, Lsn(3), 1, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        [(Lsn(3), record("checkpoint"))]
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -29,7 +29,7 @@ const MAX_ENTRY_BYTES: usize = MAX_FRAME_BYTES + 4 + MAX_IDENTITY_BYTES;
 const START: u8 = 1;
 const END: u8 = 2;
 const CONTINUED: u8 = 4;
-const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP02";
+const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP03";
 
 pub(super) struct Wal {
     _lock: File,

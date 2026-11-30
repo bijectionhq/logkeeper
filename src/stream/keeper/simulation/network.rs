@@ -699,7 +699,7 @@ fn trace_row(
             }
             Reply::Synced { tail, .. } => write!(row, " 3 {}", tail.0).unwrap(),
             Reply::Appended { tail, .. } => write!(row, " 4 {}", tail.0).unwrap(),
-            Reply::Trimmed { floor } => write!(row, " 5 {}", floor.0).unwrap(),
+            Reply::Trimmed { floor, .. } => write!(row, " 5 {}", floor.0).unwrap(),
             Reply::Checked(view) => {
                 row.push_str(" 6");
                 trace_view(&mut row, view, state, packet.keeper, identities);

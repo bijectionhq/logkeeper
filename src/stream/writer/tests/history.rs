@@ -630,6 +630,7 @@ async fn proofs_cross_a_reconfiguration_and_a_key_rotation() {
         stream,
         epoch: E1,
         floor: Lsn(1),
+        bookmark: None,
         from: Lsn(1),
         entries,
         leaves: Vec::new(),

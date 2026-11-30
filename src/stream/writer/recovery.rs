@@ -11,7 +11,10 @@ use crate::stream::wire::Transport;
 pub(super) use crate::stream::proposer::recovery::{Chosen, Recovery};
 
 use super::{Io, KeeperId, LinkIndex, Reply, Stream};
-use crate::stream::{timed::Entry, wire};
+use crate::stream::{
+    timed::Entry,
+    wire::{self, Retained},
+};
 
 /// Elect the history to adopt at `epoch`, learn its links, and promise every
 /// ensemble those links name (section 5.5), re-ranking as promises arrive.
@@ -208,11 +211,11 @@ pub(super) async fn sync(
     recovery: &Recovery,
     keepers: [KeeperId; 3],
     keeper: KeeperId,
-    floor: Lsn,
+    retained: Retained,
 ) -> Result<Lsn> {
     driver::run(
         &*io.transport,
-        SyncLane::new(recovery, keepers, keeper, floor)?,
+        SyncLane::new(recovery, keepers, keeper, retained)?,
         Some(driver::RPC_TIMEOUT),
     )
     .await
@@ -223,11 +226,12 @@ pub(super) async fn install_floor(
     keeper: KeeperId,
     stream: StreamId,
     epoch: Epoch,
-    floor: Lsn,
+    retained: Retained,
 ) -> Result<Lsn> {
     floor_reply(
-        io.call(keeper, floor_request(stream, epoch, floor)).await?,
-        floor,
+        io.call(keeper, floor_request(stream, epoch, retained))
+            .await?,
+        retained.floor,
     )
 }
 
