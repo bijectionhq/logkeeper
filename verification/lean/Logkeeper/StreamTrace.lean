@@ -218,7 +218,8 @@ def syncEffect (row : Row) (epoch floor origin count head complete : Nat) : Exce
 def appendEffect (row : Row) (epoch position count head : Nat) : Except String Projection := do
   let before := row.before.view
   check (promisedTo row epoch) "append promise"
-  check (before.synced == epoch + 1 && !before.learner) "append requires a synced voter"
+  -- A learner accepts entries like a member; the proposer decides what counts.
+  check (before.synced == epoch + 1) "append requires a synced keeper"
   check (before.floor ≤ position && position ≤ before.tail + 1) "append position"
   let projection ← if position == before.tail + 1 && 0 < count then do
       let tail := before.tail + count
@@ -227,6 +228,24 @@ def appendEffect (row : Row) (epoch position count head : Nat) : Except String P
       let view := { before with tail, head := max before.head head, runs }
       check (row.after == { row.before with view }) "append effect"
       pure Projection.append
+    else if row.after.view.ensemble != before.ensemble then do
+      -- The append of a `Reconfigure` link moves exactly one slot. The ensemble is a
+      -- function of the chain, so the keeper's view changes with the accepted link.
+      check (count == 0 && head ≤ before.tail) "publication beyond tail"
+      let ensemble := row.after.view.ensemble
+      check ((List.zip before.ensemble ensemble).countP (fun pair => pair.1 != pair.2) == 1)
+        "reconfigure moves one slot"
+      let view := { before with head := max before.head head, ensemble,
+                                learner := !ensemble.contains row.keeper }
+      check (row.after == { row.before with view }) "reconfigure effect"
+      pure (if before.learner then Projection.promote else Projection.replace)
+    else if row.after.deleted && !row.before.deleted then do
+      -- The publication that commits a `Delete` link: the link's `at` is the final
+      -- size, so it publishes the whole tail, and the keeper retires every record.
+      check (count == 0 && head == before.tail) "delete publishes the whole tail"
+      let view := { before with floor := before.tail + 1, head := before.tail, runs := [] }
+      check (row.after == { row.before with deleted := true, view }) "delete installs a tombstone"
+      pure Projection.delete
     else do
       check (head ≤ before.tail) "publication beyond tail"
       check (row.after == { row.before with view := { before with head := max before.head head } })
@@ -240,7 +259,7 @@ def appendEffect (row : Row) (epoch position count head : Nat) : Except String P
 def trimEffect (row : Row) (epoch through : Nat) : Except String Projection := do
   let before := row.before.view
   check (promisedTo row epoch) "trim promise"
-  check (before.synced == epoch + 1 && !before.learner) "trim requires a synced voter"
+  check (before.synced == epoch + 1) "trim requires a synced keeper"
   check (through ≤ before.head) "trim beyond head"
   let floor := max before.floor (through + 1)
   let view := { before with floor, runs := clip before.runs floor before.tail }
@@ -348,9 +367,8 @@ def SweepProgress.advance (sweep : SweepProgress) (row : Row)
   | .promote =>
       let old := row.before.view.ensemble
       let next := row.after.view.ensemble
-      let survivors := old.filter next.contains
-      check (survivors.length == 2 && survivors.all (fun id =>
-        sweep.installed.contains (id, next))) "learner installs after both survivors"
+      check (sweep.lost.any (fun lost => old.contains lost && !next.contains lost))
+        "learner joins in place of the lost member"
       return sweep
   | _ => pure sweep
 

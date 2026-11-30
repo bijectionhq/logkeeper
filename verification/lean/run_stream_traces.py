@@ -17,8 +17,8 @@ ROOT = LEAN.parents[1]
 LAKE = Path.home() / ".elan/bin/lake"
 CARGO = ROOT.parent / "codesign-agents/guarded-cargo.py"
 
-FIXED = {"create": 3, "delete": 3, "seal": 4, "sync": 6, "append": 4, "trim": 2,
-         "check": 1, "read": 2, "recover": 3, "replace": 7}
+FIXED = {"create": 3, "seal": 4, "sync": 6, "append": 4, "trim": 2,
+         "check": 1, "read": 2, "recover": 3}
 VIEW = ["promised", "owner", "synced", "floor", "tail", "head", "learner", "e0", "e1", "e2"]
 
 
@@ -47,7 +47,7 @@ def image(tokens):
     return result
 
 
-REPLIES = {0: 0, 1: 0, 3: 1, 4: 1, 5: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 3}
+REPLIES = {0: 0, 1: 0, 3: 1, 4: 1, 5: 1, 10: 0, 11: 0}
 
 
 def parse(line):
@@ -147,6 +147,16 @@ def complete_sync(row):
     return row["fields"][5] == 1 and row["before"]["view"]["synced"] != row["fields"][0] + 1
 
 
+def delete_publication(row):
+    return row["after"]["deleted"] and not row["before"]["deleted"]
+
+
+def reconfigure(row):
+    return row["after"]["view"]["e1"] != row["before"]["view"]["e1"] \
+        or row["after"]["view"]["e0"] != row["before"]["view"]["e0"] \
+        or row["after"]["view"]["e2"] != row["before"]["view"]["e2"]
+
+
 def new_record(row):
     return row["fields"][2] > 0 and row["fields"][1] == row["before"]["view"]["tail"] + 1
 
@@ -211,8 +221,16 @@ CONTROLS = [
      "stutter changed the image"),
     ("create-wrong-ensemble", kind("create", lambda r: not r["before"]["present"]),
      lambda r: r["after"]["view"].update(e0=99), "create effect"),
-    ("delete-no-tombstone", kind("delete", lambda r: not r["before"]["deleted"]),
-     lambda r: r["after"].update(deleted=0), "delete installs a tombstone"),
+    # A `Delete` is a link, so its tombstone arrives in the publication that commits it.
+    ("delete-no-tombstone", kind("append", delete_publication),
+     lambda r: r["after"].update(deleted=0), "publication effect"),
+    ("delete-keeps-records", kind("append", delete_publication),
+     lambda r: r["after"]["view"].update(floor=r["before"]["view"]["floor"],
+                                         runs=r["before"]["view"]["runs"]),
+     "delete installs a tombstone"),
+    ("delete-publishes-short", kind("append", delete_publication),
+     lambda r: r["fields"].__setitem__(3, r["before"]["view"]["tail"] - 1),
+     "delete publishes the whole tail"),
     ("read-after-delete", kind("read"),
      lambda r: (r["before"].update(deleted=1), r["after"].update(deleted=1)), "request on an absent or deleted stream"),
     ("seal-lower-epoch", kind("seal", lambda r: r["before"]["view"]["promised"] < r["fields"][0] + 1),
@@ -255,21 +273,20 @@ CONTROLS = [
                                      and r["before"]["view"]["synced"] == r["fields"][0] + 1
                                      and r["after"] != r["before"]),
      lambda r: r.__setitem__("after", r["before"]), "floor installation effect"),
-    ("replace-unsynced", kind("replace", lambda r: r["reply"][0] == 9),
-     lambda r: both("synced", lambda r: 0)(r), "replace requires a synced promise"),
-    ("replace-two-members", kind("replace", lambda r: r["before"]["view"]["e0"] != r["fields"][4]
-                                 or r["before"]["view"]["e1"] != r["fields"][5]),
-     lambda r: (r["fields"].__setitem__(4, 97), r["fields"].__setitem__(5, 98)), "replace ensemble"),
-    ("replace-keeps-learner", kind("replace", lambda r: r["after"] != r["before"]),
-     lambda r: r["after"]["view"].update(learner=1), "replace effect"),
-    ("wrong-ensemble-reports-stale-route", lambda r: r.get("reply", [0])[0] == 12,
-     lambda r: r["reply"].__setitem__(1, 97), "WrongEnsemble reports current ensemble"),
+    ("reconfigure-two-slots", kind("append", reconfigure),
+     lambda r: r["after"]["view"].update(e0=r["after"]["view"]["e0"] + 90,
+                                         e1=r["after"]["view"]["e1"] + 90),
+     "reconfigure moves one slot"),
+    ("reconfigure-keeps-learner", kind("append", lambda r: reconfigure(r) and r["before"]["view"]["learner"]),
+     lambda r: r["after"]["view"].update(learner=1), "reconfigure effect"),
+    ("reconfigure-forgets-learner", kind("append", lambda r: reconfigure(r) and not r["before"]["view"]["learner"]
+                                         and r["after"]["view"]["learner"] == 0),
+     lambda r: r["after"]["view"].update(learner=1), "reconfigure effect"),
     ("disk-loss-keeps-image", kind("lose"), lambda r: r.__setitem__("after", r["before"]),
      "disk loss clears the image"),
     ("append-stale-promise", kind("append"), lambda r: both("promised", lambda r: r["fields"][0] + 2)(r),
      "append promise"),
-    ("append-unsynced", kind("append"), lambda r: both("synced", lambda r: 0)(r), "append requires a synced voter"),
-    ("append-learner", kind("append"), lambda r: both("learner", lambda r: 1)(r), "append requires a synced voter"),
+    ("append-unsynced", kind("append"), lambda r: both("synced", lambda r: 0)(r), "append requires a synced keeper"),
     ("append-gap", kind("append", new_record), lambda r: r["fields"].__setitem__(1, r["fields"][1] + 1),
      "append position"),
     ("append-head-beyond-tail", kind("append", new_record),
@@ -284,7 +301,6 @@ CONTROLS = [
     ("append-reply-tail", kind("append", lambda r: r["reply"][0] == 4),
      lambda r: r["reply"].__setitem__(1, r["reply"][1] + 1), "append reply tail"),
     ("trim-stale-promise", kind("trim"), lambda r: both("promised", lambda r: r["fields"][0] + 2)(r), "trim promise"),
-    ("trim-learner", kind("trim"), lambda r: both("learner", lambda r: 1)(r), "trim requires a synced voter"),
     ("trim-above-head", kind("trim"), lambda r: r["fields"].__setitem__(1, r["before"]["view"]["head"] + 1),
      "trim beyond head"),
     ("trim-keeps-floor", kind("trim", lambda r: r["after"]["view"]["floor"] > r["before"]["view"]["floor"]),
@@ -311,23 +327,16 @@ def controls(trace, evidence):
         path = evidence / f"{name}.trace"
         path.write_text(f"seed {seed}\n{mutated}\n")
         check_trace(path, error=error)
-    seed, row = first(trace, kind("replace", lambda r: r["before"]["view"]["learner"] and
-                                 not r["after"]["view"]["learner"]))
-    path = evidence / "learner-without-survivor-installs.trace"
+    seed, row = first(trace, kind("append", lambda r: reconfigure(r) and r["before"]["view"]["learner"]
+                                 and not r["after"]["view"]["learner"]))
+    path = evidence / "learner-joins-without-a-loss.trace"
     path.write_text(f"seed {seed}\n{text(row)}\n")
-    check_trace(path, error="learner installs after both survivors")
+    check_trace(path, error="learner joins in place of the lost member")
     seed, row = first(trace, kind("lose"))
     reopened = {**row, "verb": "reopen", "before": row["after"]}
     path = evidence / "lost-identity-returns.trace"
     path.write_text(f"seed {seed}\n{text(row)}\n{text(reopened)}\n")
     check_trace(path, error="lost keeper identity cannot return", line=3)
-    seed, row = first(trace, kind("replace", lambda r: r["after"] != r["before"]))
-    before = row["after"]
-    _, *rosters = row["fields"]
-    reinstalled = {**row, "before": before, "reply": [12] + rosters[3:]}
-    path = evidence / "wrong-ensemble-rejects-replace-retry.trace"
-    path.write_text(f"seed {seed}\n{text(reinstalled)}\n")
-    check_trace(path, error="WrongEnsemble follows Replace promise and retry checks")
     seed, row = first(trace, kind("append", inherited))
     print(f"inherited publication: seed {seed}, RPC {row['serial']}, keeper {row['keeper']} "
           "is a Study 119 publication step", flush=True)
@@ -348,8 +357,11 @@ def main():
     subprocess.run([LAKE, "build", "Logkeeper.StreamTrace"], cwd=LEAN, check=True)
     if args.trace is None:
         trace = evidence / "stream.trace"
+        # The co-design machine serializes builds through its guarded launcher. Elsewhere
+        # (CI) cargo runs directly.
+        launcher = [CARGO, "logkeeper"] if CARGO.is_file() else ["cargo", "+1.94.1"]
         subprocess.run(
-            [CARGO, "logkeeper", "test", "--locked", "--all-features", "--lib",
+            [*launcher, "test", "--locked", "--all-features", "--lib",
              "seeded_stream_journal", "--", "--nocapture"],
             cwd=ROOT, check=True, env={**os.environ, "LOGKEEPER_SIM_FIRST_SEED": "0",
                                       "LOGKEEPER_SIM_SEEDS": str(args.seeds),
