@@ -183,10 +183,11 @@ run "three_private_endpoints" {
 
   assert {
     condition = alltrue([
-      for deployment in values(local.keeper_deployment) :
-      deployment.image == "123456789012.dkr.ecr.eu-north-1.amazonaws.com/logkeeper@${var.image_digest}"
+      for slot, deployment in local.keeper_deployment :
+      deployment.image == "123456789012.dkr.ecr.eu-north-1.amazonaws.com/logkeeper@${var.image_digest}" &&
+      aws_instance.keeper[slot].tags.LogkeeperImage == deployment.image
     ])
-    error_message = "Every keeper launch configuration must embed the cluster image reference."
+    error_message = "Every keeper's launch configuration and LogkeeperImage tag must match the pinned cluster image."
   }
 
   assert {

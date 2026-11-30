@@ -36,6 +36,7 @@ locals {
   registry     = "${local.account}.dkr.ecr.${local.region}.${data.aws_partition.current.dns_suffix}"
   repository   = "${local.registry}/${var.image_repository_name}"
   registry_arn = "arn:${local.partition}:ecr:${local.region}:${local.account}:repository/${var.image_repository_name}"
+  keeper_image = "${local.repository}@${var.image_digest}"
 }
 
 resource "aws_security_group" "keeper" {
@@ -81,7 +82,7 @@ locals {
       host       = slot.host
       zone       = data.aws_subnet.keeper[key].availability_zone
       registry   = local.registry
-      image      = "${local.repository}@${var.image_digest}"
+      image      = local.keeper_image
       key_secret = aws_secretsmanager_secret.keeper[key].arn
       pki        = local.keeper_pki
       listen     = "0.0.0.0:${local.port}"
@@ -127,7 +128,10 @@ resource "aws_instance" "keeper" {
     ]
   })}")
 
-  tags = { Name = "${var.name}-keeper-${each.key}" }
+  tags = {
+    Name           = "${var.name}-keeper-${each.key}"
+    LogkeeperImage = local.keeper_image
+  }
 
   depends_on = [
     aws_iam_role_policy.keeper,
