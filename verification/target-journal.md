@@ -1012,16 +1012,16 @@ delete request.
   supplies member preference, and `call(keeper, request)` returns a reply or a
   `TransportError` (`Unreachable`, `TimedOut` or `Protocol(String)`). A capacity refusal
   ends delivery of that call. TLS 1.3 with client certificates uses ALPN
-  `logkeeper-stream/2`. A process shares one long-lived connection per keeper among all
+  `logkeeper-stream`. A process shares one long-lived connection per keeper among all
   its streams. Requests queued while a frame is written are coalesced into one `Envelope`,
   up to 4 MiB, and frames are pipelined. The keeper decides a connection's frames
   concurrently and answers them in frame order. Waiting reads, deletes and requests of
   1 MiB or more use separate pooled connections, so they never delay the shared
   connection's replies.
 - **Journal URL.** `logkeeper+tls://ENTRY,ENTRY,...` with three or more entries. An entry is
-  `HOST:PORT`, whose identity comes from the certificate and which must be reachable at
-  startup, or `UUID@HOST:PORT`, which connects lazily and is checked against the
-  certificate on first use. A keeper's identity (`KeeperId`) is the UUID in the URI SAN
+  `UUID@HOST:PORT`, which connects lazily and is checked against the certificate on first
+  use. `journal init` can discover an unnamed `HOST:PORT` using the keeper's certificate
+  and emits a named URL. A keeper's identity (`KeeperId`) is the UUID in the URI SAN
   `urn:logkeeper:keeper:UUID`. Spares appear in the URL like every other roster keeper;
   the roster itself comes from the journal chain.
 

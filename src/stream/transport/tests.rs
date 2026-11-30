@@ -248,6 +248,15 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
             head: Lsn(1),
         }
     );
+    let (tls, _) = writer.client().unwrap();
+    let retired = tls.with_alpn(vec![b"logkeeper-stream/2".to_vec()]);
+    let socket = TcpStream::connect(&address).await.unwrap();
+    let name = ServerName::try_from("logkeeper").unwrap();
+    let handshake = timeout(Duration::from_secs(5), retired.connect(name, socket))
+        .await
+        .unwrap();
+    assert!(handshake.is_err(), "negotiated the retired stream protocol");
+
     let wrong_roots = Credentials {
         ca: other_roots,
         ..writer.clone()

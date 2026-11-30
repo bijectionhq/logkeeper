@@ -49,7 +49,7 @@ mod timed_original;
 pub use crate::stream::keeper::durability::SyncMode;
 pub use timed_original::ClockConfig;
 
-const ALPN: &[u8] = b"logkeeper-stream/2";
+const ALPN: &[u8] = b"logkeeper-stream";
 const KEEPER_URI: &str = "urn:logkeeper:keeper:";
 const CLIENT_URI: &str = "urn:logkeeper:client:";
 const CONNECTIONS: usize = 256;
