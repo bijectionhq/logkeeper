@@ -954,6 +954,13 @@ fn trim_is_monotone_committed_and_frees_quota() {
         appended(Lsn(1))
     );
     assert_eq!(
+        test.send(trim(*A, 1, 1)),
+        Reply::Trimmed {
+            floor: Lsn(2),
+            bookmark: None,
+        }
+    );
+    assert_eq!(
         test.send(trim(*A, 1, 0)),
         Reply::Trimmed {
             floor: Lsn(2),
