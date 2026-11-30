@@ -44,9 +44,9 @@ pub trait TimedOriginalClock: Send + Sync + 'static {
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]>;
 }
 
-pub(crate) const ORIGINAL_BYTES: usize = 104;
+const ORIGINAL_BYTES: usize = 104;
 pub(crate) const SAMPLE_BYTES: usize = 72;
-const ORIGIN_BYTES: usize = ORIGINAL_BYTES + 2 * 16;
+pub(super) const ORIGIN_BYTES: usize = ORIGINAL_BYTES + 2 * 16;
 pub(crate) const EVIDENCE_BYTES: usize = ORIGIN_BYTES + 2 * SAMPLE_BYTES;
 /// Room for the retained evidence in one wire page.
 pub(crate) const MAX_TIMED_PAYLOAD: usize = super::codec::PAGE_BYTES - 2 * EVIDENCE_BYTES;

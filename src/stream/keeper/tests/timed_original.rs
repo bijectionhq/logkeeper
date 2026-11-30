@@ -226,6 +226,67 @@ impl Fixture {
 }
 
 #[test]
+fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    let path = test.dir.path();
+    let streams = &test.engine.streams;
+    let stage_path = path
+        .join("timed-original")
+        .join(format!("{:032x}.stage", (*A).0));
+    let keeper = MEMBERS[0];
+    let clock = Clock { pair: attestation_pair(1), stream: *A };
+    let attestation = attestation_key(1);
+    let payload = Bytes::from_static(b"timed");
+    let original = TimedOriginal {
+        stream: *A,
+        epoch: Epoch(1),
+        at: Lsn(1),
+        payload_sha256: Sha256::digest(&payload).into(),
+        exclusive_cutoff_micros: SAMPLE_UPPER_MICROS + 1,
+        receiver_certificate_sha256: CERTIFICATE,
+    };
+    let ordinary = append(*A, 1, 1, &[b"ordinary"], 1);
+    for exclusive_cutoff_micros in [SAMPLE_UPPER_MICROS, SAMPLE_UPPER_MICROS + 1] {
+        let origin = TimedOrigin {
+            original: TimedOriginal { exclusive_cutoff_micros, ..original },
+            staging: [MEMBERS[0], MEMBERS[1]],
+        };
+        let mut stages = timed::Stages::open(path, streams, true).unwrap();
+        let reply = stages
+            .write(keeper, origin, payload.clone(), &clock, &attestation)
+            .unwrap();
+        if exclusive_cutoff_micros == SAMPLE_UPPER_MICROS {
+            assert_eq!(reply, Reply::Refused(Refusal::Unauthorized));
+        } else {
+            assert!(matches!(&reply, Reply::OriginalSample(_)));
+        }
+        let mut reopened = timed::Stages::open(path, streams, false).unwrap();
+        assert!(reopened.blocks(&ordinary));
+        assert_eq!(
+            reopened
+                .write(keeper, origin, payload.clone(), &clock, &attestation)
+                .unwrap(),
+            reply
+        );
+        fs::remove_file(&stage_path).unwrap();
+    }
+
+    // The retired origin stored the full ensemble and the writer proposal.
+    let mut retired = original.encode().to_vec();
+    for member in MEMBERS {
+        retired.extend_from_slice(&member.0.to_be_bytes());
+    }
+    retired.extend_from_slice(&1_u128.to_be_bytes());
+    retired.extend_from_slice(&payload);
+    fs::write(&stage_path, retired).unwrap();
+    assert!(matches!(
+        timed::Stages::open(path, streams, false),
+        Err(error) if error.to_string() == "invalid original stage file"
+    ));
+}
+
+#[test]
 fn recovery_returns_the_timed_original_as_its_own_entry() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);

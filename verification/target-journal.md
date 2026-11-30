@@ -1040,6 +1040,10 @@ delete request.
 - **Chain**: the stream's genesis, its signed roster prefix and its own links live in its checkpoint row and in the WAL frames that installed them.
   Trim leaves these intact, so a lone survivor can supply every link needed to verify a proof against the anchor.
   A tombstone or departed copy keeps its row.
+- **Timed stages** (`DATA/timed-original/<stream>.stage`): `LKSTAGED`, the two-member
+  origin, the payload and, after sampling, the keeper's signed sync bound. Recovery
+  keeps the reservation before and after sampling. A stage without a bound is never
+  sampled again.
 - **Round signing** needs no storage. A round's signature is computed after its sync and
   before its replies.
 

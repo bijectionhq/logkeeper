@@ -21,11 +21,14 @@ use super::{
 use crate::stream::{
     codec::invalid,
     timed::{
-        EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, ORIGINAL_BYTES, SAMPLE_BYTES, TimedOrigin,
+        EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, ORIGIN_BYTES, SAMPLE_BYTES, TimedOrigin,
         TimedOriginal, TimedOriginalClock, TimedSample,
     },
     wire::*,
 };
+
+const STAGE_MAGIC: &[u8; 8] = b"LKSTAGED";
+const STAGE_HEADER_BYTES: usize = STAGE_MAGIC.len() + ORIGIN_BYTES;
 
 pub(super) struct Stages {
     root: PathBuf,
@@ -57,11 +60,14 @@ impl Stages {
                 fs::remove_file(path)?;
                 continue;
             }
-            let mut header = [0; ORIGINAL_BYTES];
+            let mut header = [0; STAGE_HEADER_BYTES];
             File::open(&path)?.read_exact(&mut header)?;
-            let original = TimedOriginal::decode(&header)
-                .filter(|original| path == stages.path(original.stream))
+            let origin = header
+                .strip_prefix(STAGE_MAGIC)
+                .and_then(TimedOrigin::decode)
+                .filter(|origin| path == stages.path(origin.original.stream))
                 .ok_or_else(|| invalid("invalid original stage file"))?;
+            let original = origin.original;
             stages.originals.insert(original.stream, original);
         }
         let ids: Vec<_> = stages.originals.keys().copied().collect();
@@ -146,7 +152,9 @@ impl Stages {
     ) -> io::Result<Reply> {
         let original = origin.original;
         let path = self.path(original.stream);
-        let header = origin.encode();
+        let mut header = [0; STAGE_HEADER_BYTES];
+        header[..STAGE_MAGIC.len()].copy_from_slice(STAGE_MAGIC);
+        header[STAGE_MAGIC.len()..].copy_from_slice(&origin.encode());
         if let Some(prior) = self.originals.get(&original.stream) {
             if *prior != original {
                 return Ok(Reply::Refused(Refusal::Unauthorized));
