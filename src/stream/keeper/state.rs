@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use journal_history::LinkKind;
+use journal_history::{LinkKind, OpeningLookup, OpeningRecord, StreamGenesis};
 use tokio::{sync::watch, time::Instant};
 
 use super::{
@@ -676,6 +676,7 @@ fn decide_chain(
             },
         })),
         _ if state.is_some_and(|state| state.departed) => refuse(Refusal::Departed),
+        Request::Trim { .. } if state.is_some_and(Stream::opening_namespace) => refuse(Refusal::Unauthorized),
         _ => None,
     }
 }
@@ -684,7 +685,7 @@ fn decide_chain(
 /// chain from its genesis. A keeper holds no anchor: the journal links and the
 /// genesis keys against the roster are the verifier's to check.
 fn verify_authority(stream: StreamId, authority: &Authority) -> Option<Vec<CertifiedLink>> {
-    if authority.genesis.stream_id() != stream {
+    if authority.genesis.stream_id() != stream || journal_history::verify_opening(&authority.genesis, None).is_err() {
         return None;
     }
     match journal_history::StreamGenesis::parse(&authority.genesis) {
@@ -969,6 +970,36 @@ impl Stream {
             && *stored == record.read(reader)?)
     }
 
+    fn opening_namespace(&self) -> bool {
+        self.chain.as_ref().is_some_and(|chain| StreamGenesis::is_namespace(chain.genesis()))
+    }
+
+    fn valid_opening(
+        &self, at: Lsn, bytes: &Bytes, accepted: &HashMap<Lsn, &Bytes>, staged_prefix: Option<usize>, reader: &mut ExtentReader,
+    ) -> io::Result<bool> {
+        let Ok(proposed) = OpeningRecord::decode(at, bytes) else { return Ok(false); };
+        let namespace = self.chain.as_ref().and_then(|chain| StreamGenesis::parse(chain.genesis()).ok());
+        if proposed.key().namespace() != self.stream_id()
+            || namespace.is_none_or(|fields| fields.journal.0 != proposed.key().journal())
+        {
+            return Ok(false);
+        }
+        let mut lookup = OpeningLookup::new(proposed.key(), Lsn(at.0 - 1));
+        while let Some(position) = lookup.next_position() {
+            if let Some(record) = accepted.get(&position) {
+                if lookup.read(record).is_err() { return Ok(false); }
+                continue;
+            }
+            let staged = self.staging.as_ref().and_then(|staging| {
+                let offset = usize::try_from(position.0.checked_sub(staging.from.0)?).ok()?;
+                (offset < staged_prefix?).then(|| staging.records.get(offset)).flatten()
+            });
+            let Some(record) = staged.or_else(|| self.record(position)) else { return Ok(false); };
+            if lookup.read(&record.read(reader)?).is_err() { return Ok(false); }
+        }
+        Ok(lookup.insert(proposed.placement().clone()).is_ok_and(|record| record.bytes() == bytes.as_ref()))
+    }
+
     /// Check an Append's or Sync's entries against the held history and chain.
     fn plan(
         &self,
@@ -1056,6 +1087,8 @@ impl Stream {
         let mut tail = view.tail;
         let mut extends = false;
         let mut lens = Vec::new();
+        let opening_namespace = self.opening_namespace();
+        let mut openings = HashMap::new();
         // The held records a retry repeats, which must all be identical.
         let mut held: Option<(Lsn, bool)> = None;
         for item in items {
@@ -1072,6 +1105,12 @@ impl Stream {
                     }
                     if chain.delete().is_some() {
                         return Ok(Err(Refusal::Deleted));
+                    }
+                    if opening_namespace {
+                        if evidence.is_some() || !self.valid_opening(*at, stored, &openings, None, reader)? {
+                            return Ok(Err(Refusal::Unauthorized));
+                        }
+                        openings.insert(*at, stored);
                     }
                     if let Some(evidence) = evidence
                         && !timed_entry_valid(
@@ -1090,6 +1129,7 @@ impl Stream {
                     lens.push(stored.len());
                 }
                 Item::Link(link) => {
+                    if opening_namespace && link.kind == LinkKind::Delete { return Ok(Err(Refusal::Unauthorized)); }
                     if link.index <= chain.tail() && !extends {
                         if chain.link(link.index).is_none_or(|held| held.link != *link) {
                             return Ok(Err(conflict));
@@ -1165,6 +1205,10 @@ impl Stream {
                 Item::Record { .. } => None,
             })
             .collect();
+        let opening_namespace = self.opening_namespace();
+        if opening_namespace && (floor != Lsn(1) || links.iter().any(|link| link.kind == LinkKind::Delete)) {
+            return Ok(Err(Refusal::Unauthorized));
+        }
         let Some(chain) = &self.chain else {
             return Ok(Err(Refusal::Unauthorized));
         };
@@ -1187,6 +1231,10 @@ impl Stream {
         };
         let mut identical = true;
         let mut lens = Vec::new();
+        let mut openings = HashMap::new();
+        let start = rules::sync_start(from.0, floor.0, view.floor.0, view.head.0);
+        let staged_prefix = self.staging.as_ref()
+            .and_then(|staging| rules::staged_prefix(staging.from.0, staging.records.len(), start));
         for item in items {
             let Item::Record { at, stored, evidence } = item else {
                 continue;
@@ -1196,6 +1244,12 @@ impl Stream {
             };
             if record_epoch > epoch {
                 return Ok(Err(conflict));
+            }
+            if opening_namespace && at.0 >= start {
+                if evidence.is_some() || !self.valid_opening(*at, stored, &openings, staged_prefix, reader)? {
+                    return Ok(Err(Refusal::Unauthorized));
+                }
+                openings.insert(*at, stored);
             }
             if let Some(evidence) = evidence {
                 let ensemble = image.ensemble_at(*at);

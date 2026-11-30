@@ -370,7 +370,7 @@ impl Chain {
 
 /// The digest of link 0.
 pub(crate) fn genesis_digest(genesis: &Genesis) -> Digest {
-    Sha256::digest(genesis.as_bytes()).into()
+    Sha256::digest(genesis.binding_bytes()).into()
 }
 
 /// The verified journal chain: the journal stream's chain plus the roster at
@@ -429,6 +429,7 @@ impl JournalChain {
         if genesis.stream_id() != stream {
             return Err(ProofError::Genesis);
         }
+        crate::verify_opening(genesis, Some(&self.anchor))?;
         let fields = StreamGenesis::parse(genesis)?;
         let roster = self.roster(fields.roster_link).ok_or(ProofError::Genesis)?;
         if fields.journal != self.anchor.journal()

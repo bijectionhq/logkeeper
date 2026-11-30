@@ -6,6 +6,7 @@ mod certify;
 pub(super) mod decision;
 mod head;
 mod history;
+mod opening;
 mod read;
 mod reconfigure;
 mod recovery;

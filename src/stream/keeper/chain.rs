@@ -146,6 +146,7 @@ mod implementation {
     impl Chain {
         /// The chain `[genesis]` of a stream or journal genesis.
         pub(crate) fn new(genesis: Genesis, roster: Vec<CertifiedLink>) -> Option<Self> {
+            journal_history::verify_opening(&genesis, None).ok()?;
             let (first, journal) = match StreamGenesis::parse(&genesis) {
                 Ok(fields) if fields.roster_link.0 == roster.len() as u64 => {
                     (fields.ensemble, false)
@@ -157,7 +158,7 @@ mod implementation {
                 _ => return None,
             };
             Some(Self {
-                genesis_digest: Sha256::digest(genesis.as_bytes()).into(),
+                genesis_digest: Sha256::digest(genesis.binding_bytes()).into(),
                 genesis,
                 first,
                 journal,

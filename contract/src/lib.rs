@@ -6,7 +6,13 @@
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{fmt, future::Future, pin::Pin, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    hash::{Hash, Hasher},
+    pin::Pin,
+    time::Duration,
+};
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
@@ -17,7 +23,7 @@ pub mod reference;
 mod state;
 mod timer;
 
-pub use key::StreamKey;
+pub use key::{KeyedGenesis, StreamKey};
 
 /// A stream's identity. Never reused after `delete`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -64,7 +70,7 @@ pub struct Lsn(pub u64);
 /// genesis, so the consumer knows the ID before any I/O, and one ID can never
 /// name two histories. The structure belongs to `journal-history`; reference
 /// journals accept any bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct Genesis(Bytes);
 
 impl Genesis {
@@ -76,14 +82,47 @@ impl Genesis {
         &self.0
     }
 
-    /// `StreamId = u128(SHA-256(genesis)[0..16])`.
+    /// Opaque geneses use the digest of their bytes. A keyed genesis keeps the
+    /// address of its stable key across changes in who certified its opening.
     pub fn stream_id(&self) -> StreamId {
+        if let Some(keyed) = self.keyed() {
+            return keyed.key.stream_id();
+        }
         let digest = Sha256::digest(&self.0);
         StreamId(u128::from_be_bytes(
             digest[..16]
                 .try_into()
                 .expect("a SHA-256 digest has 32 bytes"),
         ))
+    }
+
+    pub fn from_opening(key: StreamKey, placement: &Genesis, opening: &[u8]) -> Option<Self> {
+        Some(Self(key::encode(key, placement.as_bytes(), opening)?))
+    }
+
+    pub fn keyed(&self) -> Option<KeyedGenesis<'_>> {
+        key::decode(self.as_bytes())
+    }
+
+    /// The bytes bound by a chain's first link. A retry can carry different
+    /// valid shares authenticating the same exact opening.
+    pub fn binding_bytes(&self) -> &[u8] {
+        self.keyed()
+            .map_or_else(|| self.as_bytes().as_ref(), |keyed| keyed.binding_bytes())
+    }
+}
+
+impl PartialEq for Genesis {
+    fn eq(&self, other: &Self) -> bool {
+        self.binding_bytes() == other.binding_bytes()
+    }
+}
+
+impl Eq for Genesis {}
+
+impl Hash for Genesis {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.binding_bytes().hash(state);
     }
 }
 

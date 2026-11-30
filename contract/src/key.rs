@@ -2,6 +2,8 @@ use sha2::{Digest, Sha256};
 
 use super::StreamId;
 
+const KEYED: &[u8] = b"logkeeper/keyed-genesis/v1\0";
+
 /// An exact address within a commissioned opening namespace.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StreamKey {
@@ -51,4 +53,51 @@ impl StreamKey {
             hash.finalize()[..16].try_into().unwrap(),
         ))
     }
+}
+use bytes::Bytes;
+
+/// A keyed genesis and its separately authenticated opening evidence.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyedGenesis<'a> {
+    pub key: StreamKey,
+    pub placement: &'a [u8],
+    pub opening: &'a [u8],
+    binding: &'a [u8],
+}
+
+impl<'a> KeyedGenesis<'a> {
+    pub(super) fn binding_bytes(self) -> &'a [u8] {
+        self.binding
+    }
+}
+
+pub(super) fn encode(key: StreamKey, placement: &[u8], opening: &[u8]) -> Option<Bytes> {
+    if placement.is_empty() || opening.is_empty() {
+        return None;
+    }
+    let length = u32::try_from(placement.len()).ok()?;
+    let mut bytes = KEYED.to_vec();
+    bytes.extend_from_slice(&key.bytes());
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(placement);
+    bytes.extend_from_slice(opening);
+    Some(bytes.into())
+}
+
+pub(super) fn decode(bytes: &[u8]) -> Option<KeyedGenesis<'_>> {
+    let rest = bytes.strip_prefix(KEYED)?;
+    let (key, rest) = rest.split_at_checked(64)?;
+    let key = StreamKey::from_bytes(key.try_into().ok()?)?;
+    let (length, rest) = rest.split_at_checked(4)?;
+    let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
+    let (placement, opening) = rest.split_at_checked(length)?;
+    if placement.is_empty() || opening.is_empty() {
+        return None;
+    }
+    Some(KeyedGenesis {
+        key,
+        placement,
+        opening,
+        binding: &bytes[..bytes.len() - opening.len()],
+    })
 }

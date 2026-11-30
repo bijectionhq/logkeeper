@@ -1,7 +1,13 @@
 use sha2::{Digest as _, Sha256};
 
-use crate::{Anchor, Digest, Inclusion, ProofError, StreamGenesis, StreamKey, encoding::Take};
+use crate::{
+    Anchor, Digest, Inclusion, ProofError, StreamGenesis, StreamKey,
+    encoding::{Take, put_long},
+};
 use journal_contract::Genesis;
+
+mod index;
+pub use index::{OpeningLookup, OpeningRecord};
 
 const CLAIM: &[u8] = b"logkeeper/opening-claim/v1\0";
 
@@ -17,7 +23,10 @@ pub struct OpeningClaim {
 impl OpeningClaim {
     pub fn new(key: StreamKey, placement: &Genesis) -> Result<Self, ProofError> {
         let fields = StreamGenesis::parse(placement)?;
-        if fields.journal.0 != key.journal() {
+        if fields.journal.0 != key.journal()
+            || placement.keyed().is_some()
+            || StreamGenesis::is_namespace(placement)
+        {
             return Err(ProofError::Genesis);
         }
         Ok(Self {
@@ -64,4 +73,62 @@ impl OpeningClaim {
         }
         Ok(())
     }
+}
+
+pub fn keyed_genesis(
+    anchor: &Anchor,
+    record: &OpeningRecord,
+    receipt: &Inclusion,
+) -> Result<Genesis, ProofError> {
+    let bytes = record.bytes();
+    verify_record(anchor, record, &bytes, receipt)?;
+    let mut evidence = Vec::new();
+    put_long(&mut evidence, anchor.genesis().as_bytes());
+    put_long(&mut evidence, &bytes);
+    put_long(&mut evidence, &receipt.bytes());
+    Genesis::from_opening(record.key(), record.placement(), &evidence).ok_or(ProofError::Encoding)
+}
+
+/// Verify that the keyed chain starts with the exact placement selected by its namespace.
+pub fn verify_opening(
+    genesis: &Genesis,
+    expected_anchor: Option<&Anchor>,
+) -> Result<(), ProofError> {
+    let Some(parts) = genesis.keyed() else {
+        return Ok(());
+    };
+    let mut evidence = Take::new(parts.opening);
+    let anchor = Anchor::from_bytes(evidence.long()?)?;
+    if expected_anchor.is_some_and(|expected| expected != &anchor) {
+        return Err(ProofError::Anchor);
+    }
+    let record_bytes = evidence.long()?;
+    let receipt = Inclusion::decode(evidence.long()?)?;
+    evidence.finish()?;
+    let record = OpeningRecord::decode(receipt.leaf.at, record_bytes)?;
+    if record.key() != parts.key || record.placement().as_bytes().as_ref() != parts.placement {
+        return Err(ProofError::Genesis);
+    }
+    verify_record(&anchor, &record, record_bytes, &receipt)
+}
+
+fn verify_record(
+    anchor: &Anchor,
+    record: &OpeningRecord,
+    bytes: &[u8],
+    receipt: &Inclusion,
+) -> Result<(), ProofError> {
+    if anchor.journal().0 != record.key().journal()
+        || !StreamGenesis::is_namespace(&receipt.cut.authority.genesis)
+    {
+        return Err(ProofError::Genesis);
+    }
+    let leaf = receipt.verify(anchor)?;
+    if leaf.stream != record.key().namespace()
+        || leaf.at != record.position()
+        || leaf.payload_sha256 != Digest::from(Sha256::digest(bytes))
+    {
+        return Err(ProofError::Leaf);
+    }
+    Ok(())
 }

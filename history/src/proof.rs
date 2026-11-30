@@ -291,6 +291,23 @@ pub struct Inclusion {
 }
 
 impl Inclusion {
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_long(&mut out, &self.leaf.bytes());
+        put_path(&mut out, &self.path);
+        self.cut.put(&mut out);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
+        let mut input = Take::new(bytes);
+        let leaf = Leaf::decode(input.long()?)?;
+        let path = input.path()?;
+        let cut = Cut::take(&mut input)?;
+        input.finish()?;
+        Ok(Self { leaf, path, cut })
+    }
+
     pub fn verify(&self, anchor: &Anchor) -> Result<&Leaf, ProofError> {
         let chain = self.cut.verified(anchor)?;
         if self.leaf.stream != self.cut.stream() || !self.leaf.valid() {

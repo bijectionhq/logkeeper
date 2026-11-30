@@ -264,6 +264,12 @@ genesis and ID live in the RTDB binding, next to the anchor.
 Its stream ID is the first 128 bits of `SHA-256("logkeeper/stream-key/v1\0" ‖ journal ‖ namespace ‖ key)`, independent of the chosen placement.
 `OpeningClaim` binds that address to the full initial placement descriptor and verifies its exact signed inclusion under the namespace's stream and the journal anchor.
 Keepers must enforce a single opening decision for each key before issuing its proof.
+A commissioned opening namespace uses a tagged stream whose records form an immutable point index of placement claims.
+Keepers validate the new key and its changed index path when accepting a claim or copying the namespace to an incoming member.
+A namespace retains its claim records for the lifetime of the journal.
+`Writer::open_keyed` looks up or conditionally records the first placement in that namespace, then creates the directly addressed stream with the signed receipt.
+The keyed genesis binds the selected placement in its chain digest and carries the opening proof as separate evidence.
+Reconfiguration transfers the namespace's exact retained prefix and preserves the stable addresses and signed history of all its streams.
 
 All integers are big-endian, all hashes are SHA-256 and all signatures are Ed25519. Each
 domain string ends in a NUL byte.

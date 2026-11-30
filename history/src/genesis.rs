@@ -11,6 +11,7 @@ use crate::{
 };
 
 const GENESIS: &[u8] = b"logkeeper/genesis\0";
+const NAMESPACE: &[u8] = b"logkeeper/opening-namespace/v1\0";
 const JOURNAL: &[u8] = b"logkeeper/journal\0";
 /// Largest anchor file: three members with the longest zones.
 const MAX_ANCHOR_BYTES: u64 = 1024;
@@ -100,7 +101,21 @@ pub fn genesis(
     roster_link: LinkIndex,
     ensemble: &Ensemble,
 ) -> Genesis {
-    let mut out = GENESIS.to_vec();
+    placed_genesis(GENESIS, journal, creator, nonce, roster_link, ensemble)
+}
+
+pub fn namespace_genesis(
+    journal: JournalId,
+    creator: &Identity,
+    nonce: u128,
+    roster_link: LinkIndex,
+    ensemble: &Ensemble,
+) -> Genesis {
+    placed_genesis(NAMESPACE, journal, creator, nonce, roster_link, ensemble)
+}
+
+fn placed_genesis(prefix: &[u8], journal: JournalId, creator: &Identity, nonce: u128, roster_link: LinkIndex, ensemble: &Ensemble) -> Genesis {
+    let mut out = prefix.to_vec();
     put_u128(&mut out, journal.0);
     put_short(&mut out, creator.as_str().as_bytes());
     put_u128(&mut out, nonce);
@@ -121,8 +136,9 @@ pub struct StreamGenesis {
 
 impl StreamGenesis {
     pub fn parse(genesis: &Genesis) -> Result<Self, ProofError> {
-        let mut input = Take::new(genesis.as_bytes());
-        input.expect(GENESIS).map_err(|_| ProofError::Genesis)?;
+        let bytes = genesis.keyed().map_or_else(|| genesis.as_bytes().as_ref(), |parts| parts.placement);
+        let rest = bytes.strip_prefix(GENESIS).or_else(|| bytes.strip_prefix(NAMESPACE)).ok_or(ProofError::Genesis)?;
+        let mut input = Take::new(rest);
         let journal = JournalId(input.u128()?);
         let creator = std::str::from_utf8(input.short()?).map_err(|_| ProofError::Genesis)?;
         let creator = Identity::from(creator);
@@ -137,6 +153,10 @@ impl StreamGenesis {
             roster_link,
             ensemble,
         })
+    }
+
+    pub fn is_namespace(genesis: &Genesis) -> bool {
+        genesis.as_bytes().starts_with(NAMESPACE)
     }
 }
 

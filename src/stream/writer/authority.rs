@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Genesis, JournalError, Result, StreamId};
-use journal_history::{Anchor, Chain, JournalChain, Link, LinkIndex, StreamGenesis, genesis};
+use journal_history::{Anchor, Chain, Ensemble, JournalChain, JournalId, Link, LinkIndex, StreamGenesis, genesis, namespace_genesis};
 
 use super::{KeeperId, Reply, Request, Writer};
 use crate::stream::{
@@ -141,6 +141,17 @@ impl Writer {
     /// a random nonce, and one keeper per zone of the newest verified roster,
     /// chosen by a rendezvous hash of the nonce. Record it before `create`.
     pub async fn genesis(&self) -> Result<Genesis> {
+        self.place_genesis(genesis).await
+    }
+
+    /// A commissioned namespace whose stream serializes opening decisions for its exact keys.
+    pub async fn namespace_genesis(&self) -> Result<Genesis> {
+        self.place_genesis(namespace_genesis).await
+    }
+
+    async fn place_genesis(
+        &self, build: fn(JournalId, &journal_contract::Identity, u128, LinkIndex, &Ensemble) -> Genesis,
+    ) -> Result<Genesis> {
         self.refresh_journal().await;
         let (roster, link) = {
             let journal = self.journal.lock();
@@ -149,7 +160,7 @@ impl Writer {
         };
         let nonce = uuid::Uuid::new_v4().as_u128();
         let ensemble = placement::place(roster.iter(), nonce).ok_or(JournalError::Unavailable)?;
-        Ok(genesis(
+        Ok(build(
             self.anchor.journal(),
             self.io.transport.identity(),
             nonce,
@@ -299,6 +310,9 @@ impl Writer {
                     links,
                     roster,
                 }) if genesis.stream_id() == stream => {
+                    if start.as_ref().is_some_and(|(selected, _)| selected != &genesis) {
+                        continue;
+                    }
                     if let Some(last) = roster.last() {
                         let mut journal = self.journal.lock();
                         if last.link.index > journal.chain.chain().checkpoint().index {

@@ -24,9 +24,9 @@ pub use chain::{
     CertifiedLink, Chain, Checkpoint, JournalChain, Link, LinkIndex, LinkKind, next_link,
 };
 pub use genesis::{
-    Anchor, Enrolled, Ensemble, Member, Roster, StreamGenesis, genesis, valid_ensemble,
+    Anchor, Enrolled, Ensemble, Member, Roster, StreamGenesis, genesis, namespace_genesis, valid_ensemble,
 };
-pub use opening::OpeningClaim;
+pub use opening::{OpeningClaim, OpeningLookup, OpeningRecord, keyed_genesis, verify_opening};
 pub use proof::{Archive, Authority, Consistency, Cut, Inclusion, Leaf, Timing};
 pub use share::{
     CERTIFICATE_SIGNERS, Certificate, Share, Signer, Statement, TreeHead, sign_round,
