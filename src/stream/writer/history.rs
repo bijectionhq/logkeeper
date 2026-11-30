@@ -14,7 +14,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{BoxFuture, Epoch, JournalError, Lsn, Page, Result, StreamId};
 use journal_history::{
     Anchor, Archive, Authority, Certificate, Consistency, Cut, History, Inclusion, KeeperRef, Leaf,
-    LinkIndex, StreamGenesis, Survivor, merkle::Tree,
+    LinkIndex, Survivor, merkle::Tree,
 };
 
 use super::{Writer, authority::Known, head};
@@ -63,9 +63,8 @@ impl Writer {
     /// The authority a head under `link` rests on: the journal links through
     /// the genesis's roster link, the genesis, and the stream links through `link`.
     fn authority_through(&self, known: &Known, link: LinkIndex) -> Result<Authority> {
-        let fields = StreamGenesis::parse(&known.genesis).map_err(|_| JournalError::Unavailable)?;
         Ok(Authority {
-            journal: self.journal_links(fields.roster_link),
+            journal: self.roster_prefix(&known.genesis)?,
             genesis: known.genesis.clone(),
             links: known
                 .certified

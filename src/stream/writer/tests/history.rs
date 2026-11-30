@@ -551,7 +551,8 @@ async fn proofs_cross_a_reconfiguration_and_a_key_rotation() {
                 .send(
                     id,
                     Request::Create {
-                        genesis: genesis.clone()
+                        genesis: genesis.clone(),
+                        roster: Vec::new(),
                     }
                 )
                 .await,

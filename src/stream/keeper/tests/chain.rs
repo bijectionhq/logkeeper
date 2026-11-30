@@ -512,6 +512,7 @@ fn served(test: &mut Harness, stream: StreamId) -> Vec<(Link, Vec<KeeperId>)> {
     let Reply::Chain {
         genesis: served,
         links,
+        ..
     } = test.send(Request::Chain {
         stream,
         from: LinkIndex(0),
@@ -607,13 +608,17 @@ fn create_checks_the_genesis_keys_and_derives_the_id() {
     assert_eq!(id, genesis.stream_id());
     assert_eq!(
         test.send(Request::Create {
-            genesis: genesis.clone()
+            genesis: genesis.clone(),
+            roster: Vec::new(),
         }),
         Reply::Created
     );
     assert!(matches!(test.send(check(id)), Reply::Checked(_)));
     assert_eq!(
-        test.send(Request::Create { genesis }),
+        test.send(Request::Create {
+            genesis,
+            roster: Vec::new()
+        }),
         Reply::Created,
         "an identical genesis creates the same stream"
     );
@@ -627,13 +632,19 @@ fn create_checks_the_genesis_keys_and_derives_the_id() {
         &wrong,
     );
     assert_eq!(
-        test.send(Request::Create { genesis: wrong }),
+        test.send(Request::Create {
+            genesis: wrong,
+            roster: Vec::new()
+        }),
         Reply::Refused(Refusal::Unauthorized),
         "a genesis naming this keeper under a key it does not hold"
     );
     let outside = test_genesis(79, [MEMBERS[1], MEMBERS[2], JOINER]);
     assert_eq!(
-        test.send(Request::Create { genesis: outside }),
+        test.send(Request::Create {
+            genesis: outside,
+            roster: Vec::new()
+        }),
         Reply::Refused(Refusal::Unauthorized),
         "a genesis that does not name this keeper"
     );
@@ -854,6 +865,7 @@ fn a_departed_copy_refuses_everything_except_chain_reads() {
         Reply::Chain {
             genesis: genesis(stream),
             links: tip.links,
+            roster: Vec::new(),
         }
     );
     assert_eq!(
@@ -1090,6 +1102,53 @@ fn link_frames_and_certified_heads_survive_replay_and_checkpoints() {
     test.engine.drain_checkpoints().unwrap();
     let mut test = reopen(test);
     expect(&mut test);
+}
+
+#[test]
+fn roster_prefix_survives_wal_replay_and_checkpoint() {
+    let mut test = Harness::new(Limits::default());
+    let anchor = crate::stream::wire::test_anchor();
+    let roster = vec![certify(
+        &link(
+            anchor.stream(),
+            1,
+            Sha256::digest(anchor.genesis().as_bytes()).into(),
+            1,
+            0,
+            seal_kind(),
+        ),
+        &MEMBERS[..2],
+    )];
+    let genesis = journal_history::genesis(
+        anchor.journal(),
+        &CLIENT,
+        10,
+        LinkIndex(1),
+        &anchor.ensemble(),
+    );
+    assert_eq!(
+        test.send(Request::Create {
+            genesis: genesis.clone(),
+            roster: roster.clone(),
+        }),
+        Reply::Created
+    );
+
+    let request = Request::Chain {
+        stream: genesis.stream_id(),
+        from: LinkIndex(0),
+    };
+    let expected = Reply::Chain {
+        genesis,
+        links: Vec::new(),
+        roster,
+    };
+    let mut test = reopen(test);
+    assert_eq!(test.send(request.clone()), expected);
+
+    test.engine.wal.rotate(&test.engine.streams).unwrap();
+    test.engine.drain_checkpoints().unwrap();
+    assert_eq!(reopen(test).send(request), expected);
 }
 
 #[test]

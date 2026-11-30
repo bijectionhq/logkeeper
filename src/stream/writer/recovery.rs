@@ -113,7 +113,7 @@ async fn adopted(
     );
     let mut start = None;
     for keeper in asked {
-        let Ok(Reply::Chain { genesis, links }) = io
+        let Ok(Reply::Chain { genesis, links, .. }) = io
             .call(
                 keeper,
                 wire::Request::Chain {

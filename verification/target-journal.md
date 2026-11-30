@@ -873,8 +873,8 @@ mutation. The keeper also persists its tombstone.
 
 | Request | Keeper rule |
 | --- | --- |
-| `Create { genesis: Genesis }` | This keeper is a genesis member, and the keys match its enrolled keys. Derives the ID and persists chain `[genesis]`. Idempotent. Refused for a tombstoned or departed copy. |
-| `Join { stream: StreamId, authority: Authority }` | Verifies the authority: the genesis digest against the stream ID and each link certificate along the chain from the genesis. A keeper holds no anchor, so the journal links and the genesis keys against the roster are the verifier's to check. Persists a learner. Replies `Joined` or `Stale { links }`. |
+| `Create { genesis: Genesis, roster: Vec<CertifiedLink> }` | This keeper is a genesis member, and the keys match its enrolled keys. Derives the ID and persists `[genesis]` with the signed journal prefix through the genesis's roster link. Idempotent. Refused for a tombstoned or departed copy. |
+| `Join { stream: StreamId, authority: Authority }` | Verifies the genesis digest against the stream ID and each stream link certificate from that genesis. A reader checks the roster against its own anchor. Persists a learner with the genesis, roster prefix and stream chain. Replies `Joined` or `Stale { links }`. |
 | `Seal { stream: StreamId, epoch: Epoch, proposal: u128, chain_head: LinkIndex, certified: Option<Certified> }` | Promise `epoch` to this proposer, which needs a higher epoch, or the same epoch, identity and proposal ID, and policy approval. Refuses `Stale { links }` when a link this keeper committed after `chain_head` is a `Reconfigure` (section 5.5). Learners accept. `certified` is stored, not verified. |
 | `Sync { stream: StreamId, epoch: Epoch, floor: Lsn, from: Lsn, entries: Vec<Entry>, leaves: Vec<Leaf>, head: Lsn, chain_head: LinkIndex, complete: bool, certified: Option<Certified> }` | Installs a range of the chosen history over entries, and its leaves. Its links are the chosen history's from an index at or below the keeper's `chain_head + 1`; links before the first record may sit below `from`. The keeper keeps its committed links, checks that any it repeats are identical, and replaces its uncommitted ones; a Sync with no link drops them. A record takes the epoch of the last `Seal` link before it. `leaves` fills the ledger from its first missing leaf and installs once the root over them and the keeper's own records equals the stored certified head's; leaves are not written to the WAL. Staged data and a floor change nothing visible until the complete Sync installs the history, sets `synced` and publishes `head`. A synced keeper accepts only a floor installation or an identical complete retry. A learner's complete reply includes its admission share. |
 | `Append { stream: StreamId, epoch: Epoch, at: Lsn, entries: Vec<Entry>, head: Lsn, chain_head: LinkIndex, certified: Option<Certified> }` | Requires the promise and `synced`. A synced learner accepts, and the proposer decides what counts. Extends at `tail + 1` or verifies the whole retry range, and applies the link rules of section 4.5. An empty append can publish `head` (and `chain_head`) without adding an entry. The published cut must fit the resulting tail and chain. The publication that commits a `Delete` is answered after the stream's files are durably retired. |
@@ -905,7 +905,7 @@ mutation. The keeper also persists its tombstone.
 | `Checked(StreamView)` | The keeper's durable view. |
 | `Records { floor: Lsn, records: Vec<(Lsn, Bytes)>, head: Lsn }` | One keeper's retained slice. For `Read`, every position is at or below the served head. |
 | `Entries { floor: Lsn, entries: Vec<Entry>, head: Lsn }` | The accepted entries answering `Recover`, from its `from`. Can reach the tail. |
-| `Chain { genesis: Genesis, links: Vec<CertifiedLink> }` | The genesis and the certified links from `from`. |
+| `Chain { genesis: Genesis, links: Vec<CertifiedLink>, roster: Vec<CertifiedLink> }` | The genesis, the stream links after `from`, and the journal prefix through the genesis's roster link. For the journal stream itself, its links are in `links` and `roster` is empty. |
 | `Leaves { leaves: Vec<Leaf> }` | Committed leaves. |
 | `Path { leaf: Leaf, path: Vec<Digest> }` | A leaf and its inclusion path. |
 | `Consistency { root: Digest, path: Vec<Digest> }` | The root of the earlier tree and the path to the later one. |
@@ -1008,10 +1008,9 @@ delete request.
   leaves only, so no rollback is needed. Leaves are ingested after each round (no sync),
   and the leaves a `Trim` discards are synced first. A torn tail is cut on load and
   recomputed from the retained records. Departed and deleted streams remove it.
-- **Chain**: the genesis and every link with the shares held for it live in the stream's
-  checkpoint row, beside its view, and in the WAL frames that carried them. A tombstone
-  or departed copy keeps its row, so the chain is kept forever at about 300 bytes per
-  link with no separate cache file.
+- **Chain**: the stream's genesis, its signed roster prefix and its own links live in its checkpoint row and in the WAL frames that installed them.
+  Trim leaves these intact, so a lone survivor can supply every link needed to verify a proof against the anchor.
+  A tombstone or departed copy keeps its row.
 - **Round signing** needs no storage. A round's signature is computed after its sync and
   before its replies.
 

@@ -5,12 +5,18 @@ use std::time::Duration;
 use journal_contract::{Epoch, Genesis, JournalError, Lsn, Result, StreamId};
 
 use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
-use crate::stream::wire::{KeeperId, Reply, Request};
+use crate::stream::wire::{CertifiedLink, KeeperId, Reply, Request};
 
 #[derive(Clone)]
 pub(in crate::stream) enum Kind {
-    Create(Genesis),
-    Trim { epoch: Epoch, through: Lsn },
+    Create {
+        genesis: Genesis,
+        roster: Vec<CertifiedLink>,
+    },
+    Trim {
+        epoch: Epoch,
+        through: Lsn,
+    },
 }
 
 pub(in crate::stream) struct Mutation {
@@ -36,8 +42,9 @@ impl Mutation {
         let stream = self.stream;
         let ensemble = self.ensemble;
         let request = match &self.kind {
-            Kind::Create(genesis) => Request::Create {
+            Kind::Create { genesis, roster } => Request::Create {
                 genesis: genesis.clone(),
+                roster: roster.clone(),
             },
             &Kind::Trim { epoch, through } => Request::Trim {
                 stream,
@@ -50,7 +57,7 @@ impl Mutation {
 
     fn receive(&mut self, response: Response) -> Effects<Result<Lsn>> {
         let reply = journal_reply(response).and_then(|reply| match (&self.kind, reply) {
-            (Kind::Create(_), Reply::Created) => Ok(Lsn(0)),
+            (Kind::Create { .. }, Reply::Created) => Ok(Lsn(0)),
             (Kind::Trim { through, .. }, Reply::Trimmed { floor }) if floor > *through => Ok(floor),
             _ => Err(JournalError::Unavailable),
         });

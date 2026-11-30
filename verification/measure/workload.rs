@@ -587,6 +587,7 @@ async fn park(io: &Measured, id: u64) -> Result<()> {
                 let requests = [
                     Request::Create {
                         genesis: genesis(id),
+                        roster: Vec::new(),
                     },
                     Request::Seal {
                         stream,
@@ -668,6 +669,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
                                 keeper,
                                 Request::Create {
                                     genesis: genesis(id),
+                                    roster: Vec::new(),
                                 },
                             )
                             .await

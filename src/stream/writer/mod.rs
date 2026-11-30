@@ -495,6 +495,11 @@ impl Journal for Writer {
         Box::pin(async move {
             let id = genesis.stream_id();
             let chain = self.verify_genesis(id, &genesis).await?;
+            let roster = if id == self.anchor.stream() {
+                Vec::new()
+            } else {
+                self.roster_prefix(&genesis)?
+            };
             let stream = self
                 .streams
                 .lock()
@@ -511,7 +516,11 @@ impl Journal for Writer {
             let _mutation = stream.mutation.lock().await;
             driver::run_detached(
                 self.io.transport.clone(),
-                Mutation::new(Kind::Create(genesis), stream.id, stream.ensemble()),
+                Mutation::new(
+                    Kind::Create { genesis, roster },
+                    stream.id,
+                    stream.ensemble(),
+                ),
             )
             .await
             .map(|_| id)

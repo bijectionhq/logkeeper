@@ -134,7 +134,13 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
     let genesis = crate::stream::wire::test_genesis(11, [id, KeeperId(2), KeeperId(3)]);
     let stream = genesis.stream_id();
     let epoch = Epoch(1);
-    let create = transport.call(id, Request::Create { genesis });
+    let create = transport.call(
+        id,
+        Request::Create {
+            genesis,
+            roster: Vec::new(),
+        },
+    );
     let created = tokio::select! {
         reply = create => reply.unwrap(),
         server = &mut task => panic!("keeper stopped before serving create: {server:?}"),
@@ -218,6 +224,7 @@ async fn loopback_mtls_checks_certificate_authority_uri_and_route() {
     for request in [
         Request::Create {
             genesis: crate::stream::wire::test_genesis(12, [id, KeeperId(2), KeeperId(3)]),
+            roster: Vec::new(),
         },
         Request::Seal {
             stream,
@@ -488,6 +495,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
             id,
             Request::Create {
                 genesis: genesis(n as u128),
+                roster: Vec::new(),
             },
         )
     }))

@@ -115,6 +115,8 @@ pub(super) use implementation::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod implementation {
+    use std::sync::Arc;
+
     use sha2::{Digest as _, Sha256};
 
     use journal_history::{
@@ -131,25 +133,30 @@ mod implementation {
         genesis_digest: Digest,
         first: Ensemble,
         journal: bool,
+        roster: Arc<[CertifiedLink]>,
         links: Vec<CertifiedLink>,
         digests: Vec<Digest>,
     }
 
     impl Chain {
         /// The chain `[genesis]` of a stream or journal genesis.
-        pub(crate) fn new(genesis: Genesis) -> Option<Self> {
+        pub(crate) fn new(genesis: Genesis, roster: Vec<CertifiedLink>) -> Option<Self> {
             let (first, journal) = match StreamGenesis::parse(&genesis) {
-                Ok(fields) => (fields.ensemble, false),
-                Err(_) => (
+                Ok(fields) if fields.roster_link.0 == roster.len() as u64 => {
+                    (fields.ensemble, false)
+                }
+                Err(_) if roster.is_empty() => (
                     Anchor::from_bytes(genesis.as_bytes()).ok()?.ensemble(),
                     true,
                 ),
+                _ => return None,
             };
             Some(Self {
                 genesis_digest: Sha256::digest(genesis.as_bytes()).into(),
                 genesis,
                 first,
                 journal,
+                roster: roster.into(),
                 links: Vec::new(),
                 digests: Vec::new(),
             })
@@ -157,8 +164,12 @@ mod implementation {
 
         /// A chain from stored parts. The links are trusted: they were
         /// checked before they were persisted.
-        pub(crate) fn restore(genesis: Genesis, links: Vec<CertifiedLink>) -> Option<Self> {
-            let mut chain = Self::new(genesis)?;
+        pub(crate) fn restore(
+            genesis: Genesis,
+            links: Vec<CertifiedLink>,
+            roster: Vec<CertifiedLink>,
+        ) -> Option<Self> {
+            let mut chain = Self::new(genesis, roster)?;
             for link in links {
                 chain.push(link);
             }
@@ -180,6 +191,10 @@ mod implementation {
 
         pub(crate) fn links(&self) -> &[CertifiedLink] {
             &self.links
+        }
+
+        pub(crate) fn roster(&self) -> &[CertifiedLink] {
+            &self.roster
         }
 
         pub(crate) fn tail(&self) -> LinkIndex {

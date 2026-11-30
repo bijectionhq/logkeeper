@@ -33,6 +33,22 @@ impl VerifiedJournal {
             served: false,
         }
     }
+
+    fn learn(&mut self, reports: &[Vec<CertifiedLink>]) {
+        loop {
+            let chain = self.chain.chain();
+            let next = LinkIndex(chain.checkpoint().index.0 + 1);
+            let Some(link) = candidates(reports, next)
+                .into_iter()
+                .filter_map(|link| certify(chain, link))
+                .find(|link| self.chain.clone().extend(link).is_ok())
+            else {
+                break;
+            };
+            self.chain.extend(&link).expect("the link verified");
+            self.links.push(link);
+        }
+    }
 }
 
 /// A stream's authority as the writer knows it: the longest chain whose
@@ -161,7 +177,7 @@ impl Writer {
         // shares every journal member served before verifying.
         let mut reports: Vec<Vec<CertifiedLink>> = Vec::new();
         while let Some(reply) = calls.next().await {
-            let Ok(Reply::Chain { genesis, links }) = reply else {
+            let Ok(Reply::Chain { genesis, links, .. }) = reply else {
                 continue;
             };
             if &genesis != self.anchor.genesis() {
@@ -174,32 +190,20 @@ impl Writer {
         }
         let mut journal = self.journal.lock();
         journal.served = true;
-        loop {
-            let next = LinkIndex(journal.chain.chain().checkpoint().index.0 + 1);
-            let candidates = candidates(&reports, next);
-            let chain = journal.chain.chain().clone();
-            let Some(link) = candidates
-                .into_iter()
-                .filter_map(|link| certify(&chain, link))
-                .find(|link| journal.chain.clone().extend(link).is_ok())
-            else {
-                break;
-            };
-            journal.chain.extend(&link).expect("the link verified");
-            journal.links.push(link);
-        }
+        journal.learn(&reports);
     }
 
-    /// The verified journal links through `through`: the journal part of a
-    /// proof's authority.
-    pub(super) fn journal_links(&self, through: LinkIndex) -> Vec<CertifiedLink> {
+    /// The verified journal links through the genesis's roster link.
+    pub(super) fn roster_prefix(&self, genesis: &Genesis) -> Result<Vec<CertifiedLink>> {
+        let fields = StreamGenesis::parse(genesis).map_err(|_| JournalError::Unavailable)?;
+        let through =
+            usize::try_from(fields.roster_link.0).map_err(|_| JournalError::Unavailable)?;
         self.journal
             .lock()
             .links
-            .iter()
-            .take_while(|link| link.link.index <= through)
-            .cloned()
-            .collect()
+            .get(..through)
+            .map(<[_]>::to_vec)
+            .ok_or(JournalError::Unavailable)
     }
 
     /// The chain a genesis starts, checked against the stream ID, this
@@ -229,7 +233,7 @@ impl Writer {
             self.refresh_journal().await;
         }
         let journal = self.journal.lock();
-        if !journal.served {
+        if !journal.served && journal.links.is_empty() && fields.roster_link == LinkIndex(0) {
             return Ok(Chain::new(fields.journal, stream, genesis, fields.ensemble));
         }
         journal
@@ -295,14 +299,22 @@ impl Writer {
         let mut errors = Vec::new();
         while let Some(reply) = calls.next().await {
             match reply {
-                Ok(Reply::Chain { genesis, links }) => {
+                Ok(Reply::Chain {
+                    genesis,
+                    links,
+                    roster,
+                }) if genesis.stream_id() == stream => {
+                    if let Some(last) = roster.last() {
+                        let mut journal = self.journal.lock();
+                        if last.link.index > journal.chain.chain().checkpoint().index {
+                            journal.learn(&[roster]);
+                        }
+                    }
                     if start.is_none() {
                         match self.verify_genesis(stream, &genesis).await {
                             Ok(chain) => start = Some((genesis, chain)),
                             Err(_) => continue,
                         }
-                    } else if genesis.stream_id() != stream {
-                        continue;
                     }
                     reports.push(links);
                 }

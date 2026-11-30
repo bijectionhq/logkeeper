@@ -102,6 +102,7 @@ fn wal_round_keeps_exact_frame_bytes_across_short_vectored_writes() {
 fn create(stream: StreamId) -> Request {
     Request::Create {
         genesis: genesis(stream),
+        roster: Vec::new(),
     }
 }
 fn seal(stream: StreamId, epoch: u64) -> Request {

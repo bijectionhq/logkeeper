@@ -21,7 +21,7 @@ use super::{
 };
 use super::chain::Chain;
 use crate::stream::{
-    codec::{self, CheckpointStream, MAX_FRAME_BYTES, invalid},
+    codec::{self, CheckpointChain, CheckpointStream, MAX_FRAME_BYTES, invalid},
     wire::{Epoch, Lsn, StreamId},
 };
 
@@ -169,10 +169,11 @@ impl Snapshot {
             stream,
             row: CheckpointStream {
                 view: state.view.clone(),
-                chain: state
-                    .chain
-                    .as_ref()
-                    .map(|chain| (chain.genesis().clone(), chain.links().to_vec())),
+                chain: state.chain.as_ref().map(|chain| CheckpointChain {
+                    genesis: chain.genesis().clone(),
+                    links: chain.links().to_vec(),
+                    roster: chain.roster().to_vec(),
+                }),
                 staged: state
                     .staging
                     .as_ref()
@@ -517,8 +518,8 @@ impl Checkpoint {
                 departed,
             } = codec::decode_checkpoint_stream(body.slice_ref(row.view))?;
             let chain = chain
-                .map(|(genesis, links)| {
-                    Chain::restore(genesis, links)
+                .map(|chain| {
+                    Chain::restore(chain.genesis, chain.links, chain.roster)
                         .ok_or_else(|| invalid("invalid chain in keeper index"))
                 })
                 .transpose()?;

@@ -88,9 +88,11 @@ pub(crate) fn test_anchor() -> journal_history::Anchor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// Persist chain `[genesis]` on a genesis member. The stream is the genesis digest.
+    /// Persist the genesis and its roster prefix on a genesis member.
+    /// The stream is the genesis digest.
     Create {
         genesis: Genesis,
+        roster: Vec<CertifiedLink>,
     },
     /// Verify `authority` and persist a learner copy.
     Join {
@@ -152,7 +154,7 @@ pub enum Request {
         max: u32,
         wait_ms: u32,
     },
-    /// The genesis and the certified links from `from`.
+    /// Fetch the genesis, its roster prefix and the certified links after `from`.
     Chain {
         stream: StreamId,
         from: LinkIndex,
@@ -262,6 +264,7 @@ pub enum Reply {
     Chain {
         genesis: Genesis,
         links: Vec<CertifiedLink>,
+        roster: Vec<CertifiedLink>,
     },
     Leaves {
         leaves: Vec<Leaf>,

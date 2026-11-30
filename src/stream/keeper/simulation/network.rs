@@ -620,7 +620,7 @@ fn trace_row(
     use std::fmt::Write;
     let ensemble = |e: &[KeeperId; 3]| format!("{} {} {}", e[0].0, e[1].0, e[2].0);
     let (verb, fields) = match request {
-        Request::Create { genesis } => (
+        Request::Create { genesis, .. } => (
             "create",
             ensemble(
                 &journal_history::StreamGenesis::parse(genesis)
@@ -753,6 +753,7 @@ impl Transport for Client {
                 if *stream == anchor.stream() && !state.journal.is_empty() {
                     return Ok(Reply::Chain {
                         genesis: anchor.genesis().clone(),
+                        roster: Vec::new(),
                         links: state
                             .journal
                             .iter()

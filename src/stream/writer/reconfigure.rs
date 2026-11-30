@@ -260,7 +260,7 @@ impl Writer {
     pub async fn verified_authority(&self, stream: StreamId) -> Result<(Authority, [KeeperId; 3])> {
         let known = self.chain_of(stream).await?;
         let ensemble = known.ensemble;
-        Ok((authority_of(self, stream, known), ensemble))
+        Ok((authority_of(self, stream, known)?, ensemble))
     }
 
     /// The ensemble that governs `stream`'s next entry, as this writer knows it.
@@ -588,22 +588,22 @@ async fn join(writer: &Writer, stream: &Stream, spare: KeeperId) -> Result<()> {
 /// The stream's verified authority: its genesis and the certified links
 /// every member keeps a share of. The journal stream's links are journal links.
 async fn authority(writer: &Writer, stream: StreamId) -> Result<Authority> {
-    Ok(authority_of(writer, stream, writer.chain_of(stream).await?))
+    authority_of(writer, stream, writer.chain_of(stream).await?)
 }
 
-fn authority_of(writer: &Writer, stream: StreamId, known: Known) -> Authority {
+fn authority_of(writer: &Writer, stream: StreamId, known: Known) -> Result<Authority> {
     if stream == writer.anchor.stream() {
-        Authority {
+        Ok(Authority {
             journal: known.certified,
             genesis: known.genesis,
             links: Vec::new(),
-        }
+        })
     } else {
-        Authority {
-            journal: Vec::new(),
+        Ok(Authority {
+            journal: writer.roster_prefix(&known.genesis)?,
             genesis: known.genesis,
             links: known.certified,
-        }
+        })
     }
 }
 

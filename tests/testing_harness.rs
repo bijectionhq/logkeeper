@@ -6,11 +6,12 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::{Epoch, Journal, JournalError, Lsn, StreamId};
-use journal_history::{Anchor, History};
+use journal_contract::{Epoch, Identity, Journal, JournalError, Lsn, StreamId};
+use journal_history::{Anchor, History, LinkIndex, StreamGenesis};
 use logkeeper::stream::{
     testing::{Call, Cluster, Fault, FaultJournal, Options, tamper},
     timed::TimedOriginal,
+    wire::{Reply, Request},
     writer::Writer,
 };
 use sha2::{Digest as _, Sha256};
@@ -462,6 +463,75 @@ async fn h8_conformance_passes_on_a_tls_cluster() {
 async fn h8_conformance_passes_on_an_in_memory_cluster() {
     let cluster = Cluster::in_memory(Options::conformance()).await.unwrap();
     cluster.conformance().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h9_a_restarted_replacement_proves_a_trimmed_timed_original() {
+    let mut cluster = Cluster::in_memory(Options::new([APP]).timed().spares(1))
+        .await
+        .unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let anchor = cluster.anchor().clone();
+    let fields = StreamGenesis::parse(&writer.genesis().await.unwrap()).unwrap();
+    assert!(fields.roster_link > LinkIndex(0));
+    let genesis = journal_history::genesis(
+        fields.journal,
+        &Identity::from_static(APP),
+        fields.nonce,
+        fields.roster_link,
+        &anchor.ensemble(),
+    );
+    let stream = writer.create(genesis).await.unwrap();
+    assert_eq!(within(writer.seal(stream, E1)).await, Ok(Lsn(0)));
+
+    let payload = record("timed original");
+    let original = timed_original(&cluster, stream, 1, &payload, now_micros() + 60_000_000);
+    let accepted = within(writer.append_timed_original(original, payload))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(writer.append(stream, E1, Lsn(2), vec![record("retained")])).await,
+        Ok(Lsn(2))
+    );
+    certified(&writer, stream, 3, 2).await;
+    let transport = cluster.transport(APP).unwrap();
+    let Reply::Chain { roster, .. } = transport
+        .call(
+            anchor.ensemble()[0].keeper,
+            Request::Chain {
+                stream,
+                from: LinkIndex(0),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a genesis member serves the chain");
+    };
+    assert_eq!(roster, accepted.cut.authority.journal);
+
+    assert_eq!(within(writer.trim(stream, E1, Lsn(1))).await, Ok(()));
+    assert_eq!(within(cluster.move_stream(stream)).await.unwrap(), Epoch(2));
+    for keeper in cluster.keepers() {
+        cluster.stop(keeper).await.unwrap();
+    }
+    let replacement = cluster.spares()[0];
+    cluster.restart(replacement).await.unwrap();
+
+    let reader = cluster.journal(APP).unwrap();
+    let survivors = within(reader.survivors(stream)).await.unwrap();
+    let [survivor] = survivors.as_slice() else {
+        panic!("expected one survivor, got {survivors:?}");
+    };
+    assert_eq!(survivor.keeper.keeper(), replacement);
+    assert_eq!(survivor.cut.end(), Lsn(2));
+    assert_eq!(
+        within(reader.salvage_read(stream, survivor.keeper, Lsn(1), 1)).await,
+        Err(JournalError::Trimmed { floor: Lsn(2) })
+    );
+    let proof = within(reader.prove_timed_original(original)).await.unwrap();
+    cluster.stop(replacement).await.unwrap();
+    assert_eq!(proof.verify(&anchor), Ok(&accepted.leaf));
 }
 
 // H9

@@ -114,6 +114,7 @@ pub async fn init(
 async fn create(transport: &dyn Transport, keeper: KeeperId, anchor: &Anchor) -> io::Result<()> {
     let request = Request::Create {
         genesis: anchor.genesis().clone(),
+        roster: Vec::new(),
     };
     match transport.call(keeper, request).await {
         Ok(Reply::Created) => Ok(()),

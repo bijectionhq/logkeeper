@@ -444,7 +444,7 @@ fn decide_chain(
 ) -> Option<Decision> {
     let refuse = |refusal| Some(Decision::Reply(Reply::Refused(refusal)));
     match request {
-        Request::Create { genesis } => {
+        Request::Create { genesis, roster } => {
             if let Some(state) = state {
                 return if state.departed {
                     refuse(Refusal::Departed)
@@ -457,7 +457,7 @@ fn decide_chain(
                 };
             }
             // A genesis member creates the stream only under a key it holds.
-            let member = Chain::new(genesis.clone())
+            let member = Chain::new(genesis.clone(), roster.clone())
                 .and_then(|chain| chain.member(LinkIndex(0), keeper));
             if rules::may_create(
                 member.is_some(),
@@ -538,6 +538,7 @@ fn decide_chain(
             }) => Reply::Chain {
                 genesis: chain.genesis().clone(),
                 links: chain.after(*from, view.chain_head),
+                roster: chain.roster().to_vec(),
             },
         })),
         _ if state.is_some_and(|state| state.departed) => refuse(Refusal::Departed),
@@ -554,6 +555,9 @@ fn verify_authority(stream: StreamId, authority: &Authority) -> Option<Vec<Certi
     }
     match journal_history::StreamGenesis::parse(&authority.genesis) {
         Ok(fields) => {
+            if fields.roster_link.0 != authority.journal.len() as u64 {
+                return None;
+            }
             let mut chain = journal_history::Chain::new(
                 fields.journal,
                 stream,
@@ -1267,8 +1271,9 @@ impl Stream {
             return Ok(synced(self.view.tail));
         }
         match request {
-            Request::Create { genesis } => {
-                let chain = Chain::new(genesis).ok_or_else(|| invalid("invalid stream genesis"))?;
+            Request::Create { genesis, roster } => {
+                let chain =
+                    Chain::new(genesis, roster).ok_or_else(|| invalid("invalid stream genesis"))?;
                 self.chain = Some(chain);
                 Ok(Reply::Created)
             }
@@ -1276,9 +1281,18 @@ impl Stream {
                 let joined = self.chain.is_none();
                 let chain = match self.chain.as_mut() {
                     Some(chain) => chain,
-                    None => self.chain.insert(
-                        Chain::new(authority.genesis.clone()).ok_or_else(|| invalid("invalid stream genesis"))?,
-                    ),
+                    None => {
+                        let roster =
+                            if journal_history::StreamGenesis::parse(&authority.genesis).is_ok() {
+                                authority.journal.clone()
+                            } else {
+                                Vec::new()
+                            };
+                        self.chain.insert(
+                            Chain::new(authority.genesis.clone(), roster)
+                                .ok_or_else(|| invalid("invalid stream genesis"))?,
+                        )
+                    }
                 };
                 adopt(chain, self.view.chain_head, stream_links(authority));
                 self.view.chain_tail = chain.tail();

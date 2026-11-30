@@ -501,7 +501,7 @@ fn emulate(
     before: Option<journal_contract::Lsn>,
 ) -> Reply {
     match (request, &reply) {
-        (Request::Create { genesis }, Reply::Created) => {
+        (Request::Create { genesis, .. }, Reply::Created) => {
             state
                 .geneses
                 .insert((keeper, genesis.stream_id()), genesis.clone());
@@ -511,6 +511,7 @@ fn emulate(
         {
             return Reply::Chain {
                 genesis: ANCHOR.genesis().clone(),
+                roster: Vec::new(),
                 links: state
                     .journal
                     .iter()
@@ -525,6 +526,7 @@ fn emulate(
             if let Some(genesis) = state.geneses.get(&(keeper, *stream)) {
                 return Reply::Chain {
                     genesis: genesis.clone(),
+                    roster: Vec::new(),
                     links: state
                         .links
                         .get(&(keeper, *stream))

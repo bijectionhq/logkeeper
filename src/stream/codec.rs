@@ -38,7 +38,7 @@ pub(super) async fn read_frame(channel: &mut (impl AsyncRead + Unpin)) -> io::Re
 
 pub(super) fn stream(request: &Request) -> StreamId {
     match *request {
-        Request::Create { ref genesis } => genesis.stream_id(),
+        Request::Create { ref genesis, .. } => genesis.stream_id(),
         Request::List { cursor, .. } => cursor,
         Request::Seal { stream, .. }
         | Request::Sync { stream, .. }
@@ -146,9 +146,16 @@ pub fn decode_reply(body: Bytes) -> io::Result<Reply> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CheckpointStream {
     pub view: StreamView,
-    pub chain: Option<(Genesis, Vec<CertifiedLink>)>,
+    pub chain: Option<CheckpointChain>,
     pub staged: Vec<CertifiedLink>,
     pub departed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CheckpointChain {
+    pub genesis: Genesis,
+    pub links: Vec<CertifiedLink>,
+    pub roster: Vec<CertifiedLink>,
 }
 
 pub(super) fn encode_checkpoint_stream(stream: &CheckpointStream) -> io::Result<Bytes> {
@@ -157,13 +164,17 @@ pub(super) fn encode_checkpoint_stream(stream: &CheckpointStream) -> io::Result<
         genesis: stream
             .chain
             .as_ref()
-            .map(|(genesis, _)| genesis.as_bytes().clone()),
+            .map(|chain| chain.genesis.as_bytes().clone()),
         links: stream
             .chain
             .as_ref()
-            .map_or_else(Vec::new, |(_, links)| encode_links(links)),
+            .map_or_else(Vec::new, |chain| encode_links(&chain.links)),
         staged: encode_links(&stream.staged),
         departed: stream.departed,
+        roster: stream
+            .chain
+            .as_ref()
+            .map_or_else(Vec::new, |chain| encode_links(&chain.roster)),
     };
     encode(&frame, u32::MAX as usize)
 }
@@ -176,9 +187,14 @@ pub(super) fn decode_checkpoint_stream(body: Bytes) -> io::Result<CheckpointStre
             .ok_or_else(|| invalid("checkpoint row without a view"))?,
     )?;
     let links = decode_links(frame.links)?;
+    let roster = decode_links(frame.roster)?;
     let chain = match frame.genesis {
-        Some(genesis) => Some((Genesis::new(genesis), links)),
-        None if links.is_empty() => None,
+        Some(genesis) => Some(CheckpointChain {
+            genesis: Genesis::new(genesis),
+            links,
+            roster,
+        }),
+        None if links.is_empty() && roster.is_empty() => None,
         None => return Err(invalid("checkpoint links without a genesis")),
     };
     Ok(CheckpointStream {
@@ -570,6 +586,8 @@ struct CheckpointFrame {
     staged: Vec<CertifiedLinkFrame>,
     #[prost(bool, tag = "5")]
     departed: bool,
+    #[prost(message, repeated, tag = "6")]
+    roster: Vec<CertifiedLinkFrame>,
 }
 
 #[derive(Clone, Message)]
@@ -689,6 +707,8 @@ macro_rules! request_messages {
             pub(super) struct Create {
                 #[prost(bytes = "bytes", tag = "1")]
                 pub(super) genesis: Bytes,
+                #[prost(message, repeated, tag = "2")]
+                pub(super) roster: Vec<CertifiedLinkFrame>,
             }
 
             $(
@@ -718,8 +738,9 @@ macro_rules! request_messages {
                             envelope: requests.iter().map(Self::from).collect(),
                         };
                     }
-                    Request::Create { genesis } => RequestBody::Create(request::Create {
+                    Request::Create { genesis, roster } => RequestBody::Create(request::Create {
                         genesis: genesis.as_bytes().clone(),
+                        roster: encode_links(roster),
                     }),
                     Request::Enrollment => RequestBody::Enrollment(Empty {}),
                     $(Request::$variant { $key: _, $($field),* } =>
@@ -756,7 +777,7 @@ macro_rules! request_messages {
                         if genesis.stream_id() != stream {
                             return Err(invalid("create names another stream"));
                         }
-                        Self::Create { genesis }
+                        Self::Create { genesis, roster: decode_links(body.roster)? }
                     }
                     RequestBody::Enrollment(_) if stream == StreamId(0) => Self::Enrollment,
                     RequestBody::Enrollment(_) => {
@@ -1078,6 +1099,8 @@ struct ChainFrame {
     genesis: Bytes,
     #[prost(message, repeated, tag = "2")]
     links: Vec<CertifiedLinkFrame>,
+    #[prost(message, repeated, tag = "3")]
+    roster: Vec<CertifiedLinkFrame>,
 }
 
 #[derive(Clone, Message)]
@@ -1246,9 +1269,14 @@ impl From<&Reply> for ReplyFrame {
                 entries: encode_entries(entries),
                 head: head.0,
             }),
-            Reply::Chain { genesis, links } => ReplyBody::Chain(ChainFrame {
+            Reply::Chain {
+                genesis,
+                links,
+                roster,
+            } => ReplyBody::Chain(ChainFrame {
                 genesis: genesis.as_bytes().clone(),
                 links: encode_links(links),
+                roster: encode_links(roster),
             }),
             Reply::Leaves { leaves } => ReplyBody::Leaves(LeavesFrame {
                 leaves: encode_leaves(leaves),
@@ -1366,6 +1394,7 @@ impl TryFrom<ReplyFrame> for Reply {
                 ReplyBody::Chain(body) => Self::Chain {
                     genesis: Genesis::new(body.genesis),
                     links: decode_links(body.links)?,
+                    roster: decode_links(body.roster)?,
                 },
                 ReplyBody::Leaves(body) => Self::Leaves {
                     leaves: decode_leaves(body.leaves)?,
@@ -1636,7 +1665,10 @@ mod tests {
         });
         let genesis = Genesis::new(Bytes::from_static(b"genesis bytes"));
         vec![
-            Request::Create { genesis },
+            Request::Create {
+                genesis,
+                roster: vec![certified_link(stream)],
+            },
             Request::Join {
                 stream,
                 authority: authority(stream),
@@ -1782,6 +1814,7 @@ mod tests {
             Reply::Chain {
                 genesis: Genesis::new(Bytes::from_static(b"genesis")),
                 links: vec![certified_link(stream)],
+                roster: vec![certified_link(StreamId(0))],
             },
             Reply::Leaves {
                 leaves: vec![leaf(stream, true)],
@@ -1857,10 +1890,11 @@ mod tests {
         }
         let stored = CheckpointStream {
             view: view(stream),
-            chain: Some((
-                Genesis::new(Bytes::from_static(b"genesis bytes")),
-                vec![certified_link(stream)],
-            )),
+            chain: Some(CheckpointChain {
+                genesis: Genesis::new(Bytes::from_static(b"genesis bytes")),
+                links: vec![certified_link(stream)],
+                roster: vec![certified_link(StreamId(0))],
+            }),
             staged: vec![certified_link(stream)],
             departed: true,
         };
@@ -1879,6 +1913,7 @@ mod tests {
         let genesis = Genesis::new(Bytes::from_static(b"genesis bytes"));
         let request = Request::Create {
             genesis: genesis.clone(),
+            roster: Vec::new(),
         };
         assert_eq!(stream(&request), genesis.stream_id());
         let mut frame = RequestFrame::from(&request);

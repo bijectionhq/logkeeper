@@ -8,6 +8,7 @@ async fn wire_guards() {
     let keeper = ENSEMBLE[0];
     let create = Request::Create {
         genesis: STREAM_GENESIS.clone(),
+        roster: Vec::new(),
     };
     let seal = |epoch| Request::Seal {
         stream: *STREAM,
