@@ -165,7 +165,7 @@ def verify_lean(shared_wal):
     check_lean_theorems(ROOT, command, source, count=21)
     for model, count in (("StreamIO", 21), ("StreamIOWitness", 3),
                          ("StreamReplacement", 15), ("StreamReconfiguration", 23),
-                         ("StreamWAL", 20),
+                         ("StreamWAL", 21),
                          ("StreamWriter", 11), ("StreamHead", 4)):
         check_lean_theorems(ROOT, command, LEAN / f"Logkeeper/{model}.lean",
                             count=count, case=f"lean-{model}")
