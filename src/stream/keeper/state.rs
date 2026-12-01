@@ -633,11 +633,8 @@ pub(super) fn decide(
         // Leave room for the terminal split even when a claim exhausts this range.
         limits.stream_quota_bytes = limits.stream_quota_bytes.saturating_sub(1024);
     }
-    if let Request::Trim { epoch, through, .. } = request
-        && let Some(state) = state.filter(|state| !state.deleted)
-        && rules::promised(&state.view, *epoch, identity)
-        && state.view.synced == Some(*epoch)
-        && state.chain.as_ref().and_then(Chain::closed_cut).is_some_and(|(_, floor)| *through >= floor)
+    if let Some(state) = state.filter(|state| !state.deleted)
+        && state.advances_closed_floor(request, identity)
     {
         return Ok(Decision::Reply(Reply::Refused(Refusal::Conflict { head: state.view.head })));
     }
@@ -1147,6 +1144,20 @@ impl Stream {
         }
         Ok(lookup.insert_with_witnesses(proposed.placement().clone(), proposed.witnesses().to_vec())
             .is_ok_and(|record| record.bytes() == bytes.as_ref()))
+    }
+
+    fn advances_closed_floor(&self, request: &Request, identity: &Identity) -> bool {
+        let (epoch, requested) = match request {
+            Request::Trim { epoch, through, .. } => (*epoch, through.0.saturating_add(1)),
+            Request::Sync { epoch, floor, .. } if rules::installs_floor(&self.view, request) => {
+                (*epoch, floor.0)
+            }
+            _ => return false,
+        };
+        self.view.synced == Some(epoch)
+            && rules::promised(&self.view, epoch, identity)
+            && self.chain.as_ref().and_then(Chain::closed_cut)
+                .is_some_and(|(_, floor)| requested > floor.0)
     }
 
     /// Check an Append's or Sync's entries against the held history and chain.

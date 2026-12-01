@@ -281,8 +281,15 @@ impl Recovery {
         let closed = links.iter().find(|link| matches!(link.kind, LinkKind::Close { .. }));
         if let Some(link) = closed {
             let LinkKind::Close { floor, .. } = link.kind else { unreachable!() };
-            if link.at != self.history.tail || self.retained.floor > floor {
+            if link.at != self.history.tail {
                 return Err(JournalError::Corrupted);
+            }
+            if self.retained.floor != floor {
+                self.retained = self.views.iter()
+                    .map(|(_, view)| view.retained())
+                    .find(|retained| retained.floor == floor)
+                    .ok_or(JournalError::Unavailable)?
+                    .with_replay(self.retained.replay, self.history.head);
             }
         }
         let proposal = self.election.proposal;

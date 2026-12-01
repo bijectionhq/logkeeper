@@ -168,6 +168,12 @@ async fn closing_a_stream_pins_its_readable_cut_across_restart_and_new_epochs() 
             head: cut, chain_head: LinkIndex(0), certified: None,
         }).await.unwrap();
         if matches!(reply, Reply::Refused(Refusal::Conflict { head }) if head == cut) {
+            let retention = transport.call(keeper, Request::Sync {
+                stream, epoch, floor: Lsn(3), bookmark: None, replay: None, from: Lsn(3),
+                entries: Vec::new(), leaves: Vec::new(), head: Lsn(2), chain_head: LinkIndex(0),
+                complete: false, certified: None,
+            }).await.unwrap();
+            assert!(matches!(retention, Reply::Refused(Refusal::Conflict { head }) if head == cut));
             refusals += 1;
         }
     }
