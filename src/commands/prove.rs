@@ -1,7 +1,13 @@
 //! Read a signed entry from a live development journal with separate TLS credentials.
 
 use std::{
-    collections::BTreeMap, fs::File, io, num::NonZeroU64, path::Path, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Write as _},
+    num::NonZeroU64,
+    path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
 use journal_history::{Anchor, History};
@@ -13,8 +19,7 @@ use logkeeper::stream::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) const USAGE: &str =
-    "Usage: logkeeper journal prove --url URL --tls DIR --anchor FILE --stream HEX --position N";
+pub(super) const USAGE: &str = "Usage: logkeeper journal prove --url URL --tls DIR --anchor FILE --stream HEX --position N [--proof-out FILE]";
 
 pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut values = BTreeMap::new();
@@ -23,13 +28,17 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let flag = args[0].as_str();
         if !matches!(
             flag,
-            "--url" | "--tls" | "--anchor" | "--stream" | "--position"
+            "--url" | "--tls" | "--anchor" | "--stream" | "--position" | "--proof-out"
         ) || values.insert(flag, args[1].as_str()).is_some()
         {
             return Err(USAGE.into());
         }
     }
-    if !pairs.remainder().is_empty() || values.len() != 5 {
+    if !pairs.remainder().is_empty()
+        || ["--url", "--tls", "--anchor", "--stream", "--position"]
+            .iter()
+            .any(|flag| !values.contains_key(flag))
+    {
         return Err(USAGE.into());
     }
     let anchor = Anchor::read(&mut File::open(values["--anchor"])?)?;
@@ -44,6 +53,11 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let leaf = proof.verify(&anchor)?;
     if leaf.stream != stream || leaf.at != at || proof.cut.end() != at {
         return Err(io::Error::other("the journal proof names another entry or cut").into());
+    }
+    if let Some(output) = values.get("--proof-out") {
+        let mut file = File::options().create_new(true).write(true).open(output)?;
+        file.write_all(&proof.bytes())?;
+        file.sync_all()?;
     }
     let certificate = Sha256::digest(proof.cut.head.bytes());
     println!(

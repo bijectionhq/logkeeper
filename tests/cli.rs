@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use journal_contract::{Epoch, Journal, Lsn, StreamId};
-use journal_history::{Anchor, JournalChain, Leaf, LinkKind};
+use journal_history::{Anchor, Inclusion, JournalChain, Leaf, LinkKind};
 use logkeeper::stream::{
     testing::{Cluster, Options},
     transport::{Credentials, TcpTransport, journal_url_entries, named_url},
@@ -94,9 +94,12 @@ async fn prove_a_live_append_as_an_independent_principal() {
         payload_sha256: Sha256::digest(b"record 1").into(),
         timing: None,
     };
+    let evidence = tempfile::tempdir().unwrap();
+    let proof_file = evidence.path().join("record.proof");
     let output = journal_cli(&[
         "prove", "--url", &cluster.url(), "--tls", cluster.credentials_dir(observer).to_str().unwrap(),
         "--anchor", cluster.anchor_file().to_str().unwrap(), "--stream", &name, "--position", "1",
+        "--proof-out", proof_file.to_str().unwrap(),
     ]).await;
     assert!(output.status.success(), "{output:?}");
     let hex = |digest: [u8; 32]| digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
@@ -106,9 +109,9 @@ async fn prove_a_live_append_as_an_independent_principal() {
     assert_eq!(proof["epoch"], 1);
     assert_eq!(proof["payload_sha256"], hex(leaf.payload_sha256));
     assert_eq!(proof["leaf_sha256"], hex(leaf.hash()));
-    let certificate = proof["certificate_sha256"].as_str().unwrap();
-    assert_eq!(certificate.len(), 64);
-    assert!(certificate.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    let retained = Inclusion::decode(&std::fs::read(proof_file).unwrap()).unwrap();
+    assert_eq!(retained.verify(cluster.anchor()).unwrap(), &leaf);
+    assert_eq!(proof["certificate_sha256"], hex(Sha256::digest(retained.cut.head.bytes()).into()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
