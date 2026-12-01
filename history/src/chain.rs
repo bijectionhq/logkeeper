@@ -454,6 +454,14 @@ impl JournalChain {
             .expect("a journal chain holds its genesis roster")
     }
 
+    /// The last verified enrollment of this exact member and signing key.
+    pub fn member_zone(&self, member: Member) -> Option<&str> {
+        self.rosters.iter().rev().find_map(|roster| {
+            roster.get(member.keeper).filter(|enrolled| enrolled.member == member)
+                .map(|enrolled| enrolled.zone.as_str())
+        })
+    }
+
     /// Checks a stream genesis against this journal: its ID, its journal and
     /// its keys at its roster link. Returns the stream's chain at link 0.
     pub fn genesis(&self, stream: StreamId, genesis: &Genesis) -> Result<Chain, ProofError> {

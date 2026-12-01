@@ -602,6 +602,11 @@ async fn change(
     if !rotation && members.iter().any(|member| member.keeper == spare) {
         return Err(JournalError::Unavailable);
     }
+    let mut proposed = members;
+    proposed[slot] = member;
+    if !writer.preserves_failure_domains(members, proposed)? {
+        return Err(JournalError::Unavailable);
+    }
     let learner = if rotation {
         None
     } else {

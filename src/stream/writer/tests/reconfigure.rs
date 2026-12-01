@@ -55,6 +55,22 @@ async fn opened(keepers: usize) -> (Arc<Network>, Writer) {
     (network, writer)
 }
 
+#[tokio::test(start_paused = true)]
+async fn reconfiguration_keeps_the_quorum_readable_after_one_zone_is_gone() {
+    let (network, writer) = opened(6).await;
+    assert_eq!(append(&writer, E1, 1).await, Ok(Lsn(1)));
+    assert_eq!(writer.reconfigure(*STREAM, 2, K[4]).await, Err(JournalError::Unavailable));
+    assert_eq!(governing(&writer, *STREAM), OLD);
+
+    network.down(K[0], true);
+    network.down(K[4], true);
+    let successor = writer_of(&network, 2);
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
+    let page = successor.read(*STREAM, Lsn(1), 1, Duration::ZERO).await.unwrap();
+    assert_eq!(page.records, [(Lsn(1), record(1))]);
+    assert_eq!(append(&successor, E2, 2).await, Ok(Lsn(2)));
+}
+
 async fn append(writer: &Writer, epoch: Epoch, n: u64) -> journal_contract::Result<Lsn> {
     writer.append(*STREAM, epoch, Lsn(n), vec![record(n)]).await
 }

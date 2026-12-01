@@ -377,6 +377,16 @@ impl Writer {
     pub(super) fn roster(&self) -> journal_history::Roster {
         self.journal.lock().chain.roster_tip().clone()
     }
+
+    pub(super) fn preserves_failure_domains(&self, current: Ensemble, proposed: Ensemble) -> Result<bool> {
+        let journal = self.journal.lock();
+        let distinct = |[a, b, c]: Ensemble| {
+            let zone = |member| journal.chain.member_zone(member).ok_or(JournalError::Unavailable);
+            let (a, b, c) = (zone(a)?, zone(b)?, zone(c)?);
+            Ok::<_, JournalError>(a != b && b != c && a != c)
+        };
+        Ok(!distinct(current)? || distinct(proposed)?)
+    }
 }
 
 /// The keeper IDs of a verified chain's newest ensemble.
