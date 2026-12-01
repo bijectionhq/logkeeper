@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use journal_contract::{Journal, JournalError, Lsn, MAX_APPEND_RECORDS};
+use journal_contract::{Epoch, Journal, JournalError, Lsn, MAX_APPEND_RECORDS};
 
 use super::{
     E1, STREAM,
     keeper::{Fault, KEEPERS, Kind},
-    record, started, started_with_append_records,
+    record, started, started_with_append_records, writer,
 };
 
 fn batch(values: &[&'static str]) -> Vec<Bytes> {
@@ -181,4 +181,23 @@ async fn batch_limits_refuse_before_any_record_is_sent() {
         Err(JournalError::Conflict { head: Lsn(0) })
     );
     assert_eq!(network.calls(Kind::Append).len(), sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fenced_writer_refuses_subsequent_batches_with_the_current_epoch() {
+    let (network, zombie) = started().await;
+    assert_eq!(
+        zombie.append(*STREAM, E1, Lsn(1), batch(&["prior"])).await,
+        Ok(Lsn(1))
+    );
+    let successor = writer(&network, 2);
+    assert_eq!(successor.seal(*STREAM, Epoch(2)).await, Ok(Lsn(1)));
+    assert_eq!(
+        zombie.append(*STREAM, E1, Lsn(2), batch(&["a", "b"])).await,
+        Err(JournalError::Fenced { current: Epoch(2) })
+    );
+    assert_eq!(
+        zombie.append(*STREAM, E1, Lsn(2), batch(&["c", "d"])).await,
+        Err(JournalError::Fenced { current: Epoch(2) })
+    );
 }
