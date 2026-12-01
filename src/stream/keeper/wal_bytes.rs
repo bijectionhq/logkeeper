@@ -6,8 +6,11 @@ use super::wal_layout::{checksum_matches, frame_body_fits, stored_length};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const FRAME_HEADER_BYTES: usize = 8;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const FRAGMENT_PREFIX_BYTES: usize = 17;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const DURABLE_END_BYTES: usize = 28;
 pub(super) const DURABLE_END_MAGIC: [u8; 8] = [b'L', b'K', b'W', b'E', b'N', b'D', b'0', b'1'];
 

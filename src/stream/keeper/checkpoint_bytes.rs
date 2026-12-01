@@ -16,6 +16,7 @@ use super::wal_bytes::{
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const EXTENT_BYTES: usize = 32;
 
 #[derive(Clone, Copy)]

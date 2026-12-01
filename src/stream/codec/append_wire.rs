@@ -10,7 +10,9 @@ pub(super) const HEAD: u8 = 0x21;
 pub(super) const CHAIN_HEAD: u8 = 0x29;
 pub(super) const CERTIFIED: u8 = 0x32;
 pub(super) const RECORD: u8 = 0x0a;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const REQUEST_PREFIX_BYTES: usize = 19;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const LENGTH_BYTES: usize = 4;
 
 #[cfg(verus_keep_ghost)]
