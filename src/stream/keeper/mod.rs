@@ -209,7 +209,10 @@ impl Keeper {
                 .any(|r| {
                     matches!(
                         r,
-                        Request::Envelope(_) | Request::StageOriginal { .. } | Request::Enrollment
+                        Request::Envelope(_)
+                            | Request::StageOriginal { .. }
+                            | Request::SampleClock { .. }
+                            | Request::Enrollment
                     )
                 })
         {
@@ -371,6 +374,7 @@ impl Work {
             self.request,
             Request::Check { .. }
                 | Request::HeadShare { .. }
+                | Request::SampleClock { .. }
                 | Request::Read { .. }
                 | Request::Recover { .. }
                 | Request::List { .. }
@@ -692,6 +696,18 @@ impl Engine {
                 let _ = work.done.send((proof, None, None));
                 return self.maintain(pending);
             }
+            if let Request::SampleClock { stream, challenge } = first.request {
+                let work = pending.pop_front().expect("clock request");
+                let reply = timed::sample_clock(
+                    self.clock.as_deref(),
+                    self.keeper,
+                    self.streams.get(&stream),
+                    stream,
+                    &challenge,
+                );
+                let _ = work.done.send((Ok(reply), None, None));
+                return self.maintain(pending);
+            }
             if matches!(first.request, Request::StageOriginal { .. }) {
                 let work = pending.pop_front().expect("staged request");
                 let Request::StageOriginal {
@@ -756,7 +772,9 @@ impl Engine {
             // Sample only after the preceding WAL work is durable.
             if matches!(
                 work.request,
-                Request::StageOriginal { .. } | Request::HeadShare { .. }
+                Request::StageOriginal { .. }
+                    | Request::SampleClock { .. }
+                    | Request::HeadShare { .. }
             ) {
                 pending.push_back(work);
                 pending.append(&mut admitted);

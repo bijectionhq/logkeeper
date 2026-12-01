@@ -9,7 +9,7 @@ use bytes::Bytes;
 use journal_contract::{Epoch, Identity, Journal, JournalError, Lsn, StreamId};
 use journal_history::{Anchor, History, LinkIndex, StreamGenesis};
 use logkeeper::stream::{
-    testing::{Call, Cluster, Fault, FaultJournal, Options, tamper},
+    testing::{BOUND_ERROR_MICROS, Call, Cluster, Fault, FaultJournal, Options, tamper},
     timed::TimedOriginal,
     wire::{Reply, Request},
     writer::Writer,
@@ -451,6 +451,47 @@ async fn h4_timed_original_proofs_bind_the_requested_epoch() {
         .await
         .unwrap();
     assert_eq!(recovered.verify(cluster.anchor()), Ok(&accepted.leaf));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_a_majority_of_signed_clock_bounds_brackets_keeper_time() {
+    let mut cluster = Cluster::start(Options::new([APP]).timed()).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 0).await;
+    let minute = 60_000_000;
+
+    let before = now_micros();
+    let clock = within(writer.sample_clock(stream)).await.unwrap();
+    let after = now_micros();
+    assert_eq!(clock.quorum(), 2);
+    assert_eq!(clock.bounds().len(), 3);
+    for bound in clock.bounds() {
+        assert!(bound.lower_micros <= after && before <= bound.upper_micros);
+        assert!(bound.upper_micros - bound.lower_micros <= 2 * BOUND_ERROR_MICROS);
+    }
+
+    cluster.shift_timed_clock(minute);
+    let shifted = within(writer.sample_clock(stream)).await.unwrap();
+    assert!(shifted.bounds().iter().all(|bound| bound.lower_micros > after + minute / 2));
+    cluster.shift_timed_clock(-minute);
+
+    // A majority still answers with one keeper down.
+    let down = cluster.keepers()[0];
+    cluster.stop(down).await.unwrap();
+    let majority = within(writer.sample_clock(stream)).await.unwrap();
+    assert_eq!(majority.bounds().len(), 2);
+    assert!(majority.bounds().iter().all(|bound| bound.keeper != down));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_keepers_without_a_clock_mount_refuse_clock_samples() {
+    let cluster = Cluster::in_memory(Options::new([APP])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 0).await;
+    assert_eq!(
+        within(writer.sample_clock(stream)).await,
+        Err(JournalError::Unavailable)
+    );
 }
 
 // H5

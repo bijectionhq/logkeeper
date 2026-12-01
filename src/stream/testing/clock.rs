@@ -7,7 +7,13 @@ use std::sync::{
 
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
-use crate::stream::timed::{TimedOriginal, TimedOriginalClock};
+use crate::stream::{
+    timed::{TimedOriginal, TimedOriginalClock},
+    wire::StreamId,
+};
+
+/// The error each test keeper claims around its clock sample.
+pub const BOUND_ERROR_MICROS: i64 = 1_000;
 
 /// What every keeper's clock of one cluster shares: the receiver certificate
 /// it authorizes, the offset added to wall time, and late samples to come.
@@ -57,6 +63,17 @@ impl TimedOriginalClock for Clock {
         i64::try_from(now)
             .ok()?
             .checked_add(self.shared.offset.load(Ordering::SeqCst))
+    }
+
+    fn bounds_micros(&self, _: StreamId, _: &[u8; 32]) -> Option<(i64, i64)> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_micros();
+        let now = i64::try_from(now)
+            .ok()?
+            .checked_add(self.shared.offset.load(Ordering::SeqCst))?;
+        Some((now - BOUND_ERROR_MICROS, now + BOUND_ERROR_MICROS))
     }
 
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> {

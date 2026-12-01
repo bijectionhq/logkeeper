@@ -255,7 +255,14 @@ pub(super) fn kinds(request: &Request) -> Vec<&'static str> {
             if !requests.is_empty()
                 && !requests
                     .iter()
-                    .any(|r| matches!(r, Request::Envelope(_) | Request::StageOriginal { .. })) =>
+                    .any(|r| {
+                        matches!(
+                            r,
+                            Request::Envelope(_)
+                                | Request::StageOriginal { .. }
+                                | Request::SampleClock { .. }
+                        )
+                    }) =>
         {
             requests.iter().map(kind).collect()
         }
@@ -281,6 +288,7 @@ fn kind(request: &Request) -> &'static str {
         Request::Path { .. } => "path",
         Request::Consistency { .. } => "consistency",
         Request::StageOriginal { .. } => "stage_original",
+        Request::SampleClock { .. } => "sample_clock",
         Request::List { .. } => "list",
         Request::Discard { .. } => "discard",
         Request::Enrollment => "enrollment",

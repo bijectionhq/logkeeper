@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::timed::{TimedEvidence, TimedOriginal, TimedSample};
+use super::{
+    clock::ClockSample,
+    timed::{TimedEvidence, TimedOriginal, TimedSample},
+};
 
 pub use journal_contract::{Epoch, Genesis, Identity, Lsn, StreamId};
 pub use journal_history::{
@@ -191,6 +194,11 @@ pub enum Request {
         earlier: Lsn,
         later: Lsn,
     },
+    /// Sample this keeper's commissioned clock for `challenge`, outside any round.
+    SampleClock {
+        stream: StreamId,
+        challenge: [u8; 32],
+    },
     /// Write exact original bytes to an original keeper's protected staging area.
     StageOriginal {
         stream: StreamId,
@@ -357,6 +365,7 @@ pub enum Reply {
         path: Vec<Digest>,
     },
     OriginalSample(TimedSample),
+    ClockSample(ClockSample),
     /// Matching streams with an ensemble naming the requested member, preferring
     /// the committed placement. Fewer than `max` entries ends the listing.
     Listed {

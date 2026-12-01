@@ -39,6 +39,11 @@ pub trait TimedOriginalClock: Send + Sync + 'static {
     /// keeper, in the original certificate's guarded journal clock scale.
     fn sync_upper_micros(&self, original: &TimedOriginal) -> Option<i64>;
 
+    /// Sample a lower and an upper bound on true time, in the same clock
+    /// scale, for the writer of `stream` answering `challenge`. The bounds must
+    /// hold for some instant while this call runs.
+    fn bounds_micros(&self, stream: StreamId, challenge: &[u8; 32]) -> Option<(i64, i64)>;
+
     /// Signs a keeper-generated stage sample with this keeper's attestation
     /// key, the one its chain names.
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]>;

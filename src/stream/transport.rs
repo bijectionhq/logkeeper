@@ -533,7 +533,10 @@ impl TcpTransport {
         let measured = if class == Traffic::Background
             || matches!(
                 request,
-                Request::StageOriginal { .. } | Request::Recover { .. } | Request::Envelope(_)
+                Request::StageOriginal { .. }
+                    | Request::SampleClock { .. }
+                    | Request::Recover { .. }
+                    | Request::Envelope(_)
             ) {
             None
         } else {

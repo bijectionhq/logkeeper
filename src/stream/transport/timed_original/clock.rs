@@ -28,6 +28,7 @@ const RECEIVER_PURPOSE: &str = "bijection.rtdb.durable-acceptance-clock.v4";
 const MAX_RECEIVER_CERTIFICATE_BYTES: u64 = 4096;
 const MAX_SIGNER_BYTES: u64 = 256;
 const CLOCK_CHALLENGE_DOMAIN: &[u8] = b"logkeeper/stream/original-clock/v1\0";
+const QUORUM_CHALLENGE_DOMAIN: &[u8] = b"logkeeper/stream/quorum-clock/v1\0";
 const NANOS_PER_MICRO: u64 = 1000;
 const CLOCK_READING_BYTES: usize = 16;
 const CLOCK_SIGNATURE_BYTES: usize = 64;
@@ -195,11 +196,37 @@ impl Clock {
 
         // Called immediately after the original local sync. The clock must
         // sample after receiving this unpredictable challenge.
-        let mut nonce = [0; 32];
-        SystemRandom::new().fill(&mut nonce).ok()?;
         let mut request = CLOCK_CHALLENGE_DOMAIN.to_vec();
         request.extend_from_slice(&self.keeper.0.to_be_bytes());
         request.extend_from_slice(&original.encode());
+        let (sampled_ns, error_ns) = self.read(request)?;
+        let upper_ns = sampled_ns.checked_add(error_ns)?;
+        let upper = i64::try_from(upper_ns.div_ceil(NANOS_PER_MICRO)).ok()?;
+        (upper_ns < self.receiver.expires_ns && upper < original.exclusive_cutoff_micros)
+            .then_some(upper)
+    }
+
+    fn clock_bounds(&self, stream: StreamId, challenge: &[u8; 32]) -> Option<(i64, i64)> {
+        if stream != self.receiver.stream {
+            return None;
+        }
+        let mut request = QUORUM_CHALLENGE_DOMAIN.to_vec();
+        request.extend_from_slice(&self.keeper.0.to_be_bytes());
+        request.extend_from_slice(&stream.0.to_be_bytes());
+        request.extend_from_slice(challenge);
+        let (sampled_ns, error_ns) = self.read(request)?;
+        let upper_ns = sampled_ns.checked_add(error_ns)?;
+        let lower_ns = sampled_ns.checked_sub(error_ns)?;
+        let lower = i64::try_from(lower_ns / NANOS_PER_MICRO).ok()?;
+        let upper = i64::try_from(upper_ns.div_ceil(NANOS_PER_MICRO)).ok()?;
+        (upper_ns < self.receiver.expires_ns && lower > 0).then_some((lower, upper))
+    }
+
+    /// One fresh reading of the private clock for `request`, verified under
+    /// the clock key: the sample and its error, both in nanoseconds.
+    fn read(&self, mut request: Vec<u8>) -> Option<(u64, u64)> {
+        let mut nonce = [0; 32];
+        SystemRandom::new().fill(&mut nonce).ok()?;
         request.extend_from_slice(&self.receiver.evidence_sha256);
         request.extend_from_slice(&nonce);
         let mut reply = [0; CLOCK_READING_BYTES + CLOCK_SIGNATURE_BYTES];
@@ -225,10 +252,7 @@ impl Clock {
         if sampled_ns == 0 || !(1..=self.receiver.max_error_ns).contains(&error_ns) {
             return None;
         }
-        let upper_ns = sampled_ns.checked_add(error_ns)?;
-        let upper = i64::try_from(upper_ns.div_ceil(NANOS_PER_MICRO)).ok()?;
-        (upper_ns < self.receiver.expires_ns && upper < original.exclusive_cutoff_micros)
-            .then_some(upper)
+        Some((sampled_ns, error_ns))
     }
 }
 
@@ -239,6 +263,10 @@ impl TimedOriginalClock for Clock {
 
     fn sync_upper_micros(&self, original: &TimedOriginal) -> Option<i64> {
         self.clock_upper(original)
+    }
+
+    fn bounds_micros(&self, stream: StreamId, challenge: &[u8; 32]) -> Option<(i64, i64)> {
+        self.clock_bounds(stream, challenge)
     }
 
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> {

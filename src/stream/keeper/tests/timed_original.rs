@@ -33,6 +33,10 @@ impl TimedOriginalClock for Clock {
         Some(SAMPLE_UPPER_MICROS)
     }
 
+    fn bounds_micros(&self, stream: StreamId, _: &[u8; 32]) -> Option<(i64, i64)> {
+        (stream == self.stream).then_some((SAMPLE_UPPER_MICROS - 10, SAMPLE_UPPER_MICROS))
+    }
+
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> {
         self.pair.sign(statement).as_ref().try_into().ok()
     }

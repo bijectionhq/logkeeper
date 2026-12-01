@@ -132,6 +132,7 @@ impl Kind {
             Request::List { .. } => Self::List,
             Request::Chain { .. } => Self::Chain,
             Request::StageOriginal { .. }
+            | Request::SampleClock { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }

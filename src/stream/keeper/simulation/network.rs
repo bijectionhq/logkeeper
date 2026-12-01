@@ -785,6 +785,7 @@ fn trace_row(
         Request::Read { from, max, .. } => ("read", format!("{} {}", from.0, max)),
         Request::List { .. } => unreachable!("listings observe no stream and are not traced"),
         Request::StageOriginal { .. }
+        | Request::SampleClock { .. }
         | Request::Join { .. }
         | Request::Chain { .. }
         | Request::Leaves { .. }
@@ -839,6 +840,7 @@ fn trace_row(
             }
             Reply::Listed { .. } => unreachable!("listings are not traced"),
             Reply::OriginalSample(_)
+            | Reply::ClockSample(_)
             | Reply::Joined
             | Reply::Chain { .. }
             | Reply::HeadShare(_)

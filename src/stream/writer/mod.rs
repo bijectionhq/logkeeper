@@ -3,6 +3,7 @@
 mod append;
 mod authority;
 mod certify;
+mod clock;
 pub(super) mod decision;
 mod head;
 mod history;

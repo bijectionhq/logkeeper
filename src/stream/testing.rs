@@ -41,5 +41,6 @@ mod fault_journal;
 mod faults;
 mod pki;
 
+pub use clock::BOUND_ERROR_MICROS;
 pub use cluster::{Cluster, HARNESS_PRINCIPAL, Options, TIMED_PAYLOAD_BYTES, Tamper, tamper};
 pub use fault_journal::{AppendReplyGate, Call, Fault, FaultJournal, PausedAppendReply};

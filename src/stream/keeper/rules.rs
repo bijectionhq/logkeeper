@@ -607,7 +607,8 @@ mod implementation {
             | Request::Consistency { .. }
             | Request::List { .. }
             | Request::Enrollment
-            | Request::StageOriginal { .. } => refuse(Refusal::Unauthorized),
+            | Request::StageOriginal { .. }
+            | Request::SampleClock { .. } => refuse(Refusal::Unauthorized),
         }
     }
 

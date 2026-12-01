@@ -879,6 +879,20 @@ with and without concurrent appends.
   whose staging member is lost fails `Unavailable` under the existing supersession
   rules.
 
+### 6.4 Quorum clock samples
+
+A consumer's writer can judge its own clock against the keepers' instead of trusting one machine's.
+- `Writer::sample_clock(stream) -> QuorumClock` sends one fresh 32-byte challenge to every member of the stream's governing ensemble as `SampleClock`.
+- A keeper answers only from its configured `clock` mount, and only for the stream its receiver certificate names.
+  The mount reads the private clock service under its own challenge domain and returns `lower = sample - error` and `upper = sample + error`, so the keeper's true time lies within them at some instant while it handled the request.
+- The keeper signs `logkeeper/stream/clock-sample\0 || stream || keeper || challenge || lower || upper` under the attestation key its chain names for it in the governing ensemble.
+  It writes nothing, runs outside any WAL round, and is never part of an envelope.
+- The writer keeps each bound whose signature verifies under the attestation key its verified chain names for that member.
+  `QuorumClock` holds bounds from distinct ensemble members, at least a majority of them, and reports that majority as `quorum()`; otherwise `sample_clock` fails `Unavailable`.
+- Logkeeper does not judge the consumer's clock.
+  The consumer reads its own clock before and after the call and requires a `quorum()` of bounds to agree with it, so one drifting keeper can neither admit a skewed consumer clock nor refuse a correct one.
+- Keepers without a `clock` mount refuse `SampleClock` as `Unauthorized`, and a writer then sees `Unavailable`.
+
 ---
 
 ## 7. Keeper protocol
@@ -926,6 +940,7 @@ mutation. The keeper also persists its tombstone.
 | `Leaves { stream: StreamId, from: Lsn, max: u32 }` | Proof read. Committed leaves from `from`. |
 | `Path { stream: StreamId, at: Lsn, size: Lsn }` | Proof read. The leaf at `at` and its inclusion path in the tree of `size`. |
 | `Consistency { stream: StreamId, earlier: Lsn, later: Lsn }` | Proof read. The root at `earlier` and the consistency path to `later`. |
+| `SampleClock { stream: StreamId, challenge: [u8; 32] }` | Section 6.4. Signs a bound on this keeper's true time for the challenge, from its `clock` mount, under the attestation key its chain names for it. Writes no state and is refused in an envelope. |
 | `StageOriginal { stream: StreamId, original: TimedOriginal, payload: Bytes }` | Writes exact original bytes to the protected staging area of one of the two staging members its evidence names, and signs a timed sample under the attestation key the chain names. |
 | `List { cursor: StreamId, member: KeeperId, max: u32 }` | Observes only. Lists in stream order, after the exclusive `cursor`, the copies whose chain names `member`, learners and departed copies included (flagged). |
 | `Enrollment` | Answered by the node, not a stream, for any authorized client: the keeper's newest history key, attestation key and zone, and its share over `Statement::Admission { previous: [0; 32], member }`, which proves it holds that key. `journal init` builds the anchor from it, and `journal enroll` the `Enroll` link. |
@@ -951,6 +966,7 @@ mutation. The keeper also persists its tombstone.
 | `Path { leaf: Leaf, path: Vec<Digest> }` | A leaf and its inclusion path. |
 | `Consistency { root: Digest, path: Vec<Digest> }` | The root of the earlier tree and the path to the later one. |
 | `OriginalSample(TimedSample)` | The timed sample for a staged original. |
+| `ClockSample(ClockSample)` | A signed bound on the keeper's true time for a `SampleClock` challenge. |
 | `Listed { streams: Vec<(StreamId, [KeeperId; 3])> }` | Matching streams with their ensembles. Fewer than `max` entries ends the listing. |
 | `Discarded` | The copy is dropped; its chain is kept. |
 | `Enrollment { enrolled: journal_history::Enrolled, admission: Share }` | The answer to `Enrollment`. |
@@ -1244,6 +1260,7 @@ Writer::trim_with_bookmark(&self, stream: StreamId, epoch: Epoch, through: Lsn, 
 Writer::with_timed_original(max_payload_bytes: usize) -> Writer
 Writer::append_timed_original(&self, original: TimedOriginal, payload: Bytes) -> Result<Inclusion>
 Writer::prove_timed_original(&self, original: TimedOriginal) -> Result<Inclusion>
+Writer::sample_clock(&self, stream: StreamId) -> Result<QuorumClock>  // section 6.4
 Writer::with_lane_timeout(Duration) -> Writer
 Writer::with_certify_interval(Duration) -> Writer
 Writer::reconfigure(&self, stream: StreamId, slot: usize, spare: KeeperId) -> Result<()>

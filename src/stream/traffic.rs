@@ -25,6 +25,7 @@ impl Traffic {
         match request {
             Request::Append { .. }
             | Request::StageOriginal { .. }
+            | Request::SampleClock { .. }
             | Request::Check { .. }
             | Request::HeadShare { .. } => Self::Commit,
             Request::Create { .. }

@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use journal_history::{Statement, Timing};
 
 use super::{
+    clock::ClockSample,
     timed::{TimedEvidence, TimedOriginal, TimedSample},
     wire::*,
 };
@@ -56,6 +57,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Path { stream, .. }
         | Request::Consistency { stream, .. }
         | Request::Discard { stream, .. }
+        | Request::SampleClock { stream, .. }
         | Request::StageOriginal { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
         Request::Envelope(_) => StreamId(0),
@@ -714,7 +716,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -835,6 +837,12 @@ macro_rules! request_field {
     };
     (decode original, $value:expr) => {
         TimedOriginal::decode(&$value).ok_or_else(|| invalid("invalid timed original"))?
+    };
+    (encode challenge, $value:expr) => {
+        Bytes::copy_from_slice($value)
+    };
+    (decode challenge, $value:expr) => {
+        <[u8; 32]>::try_from($value.as_ref()).map_err(|_| invalid("invalid clock challenge"))?
     };
     (encode copy, $value:expr) => {
         *$value
@@ -1007,6 +1015,10 @@ request_messages! {
         #[prost(bytes = "bytes", tag = "2")]
         payload: Bytes => clone,
     },
+    SampleClock [stream] = "29" {
+        #[prost(bytes = "bytes", tag = "1")]
+        challenge: Bytes => challenge,
+    },
     List [cursor] = "17" {
         #[prost(bytes = "bytes", tag = "1")]
         member: Bytes => keeper,
@@ -1049,7 +1061,7 @@ request_messages! {
 struct ReplyFrame {
     #[prost(
         oneof = "ReplyBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25"
+        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
     )]
     body: Option<ReplyBody>,
     /// A `Reply::Envelope`. Exclusive with `body`.
@@ -1097,6 +1109,14 @@ enum ReplyBody {
     Enrollment(EnrollmentFrame),
     #[prost(message, tag = "25")]
     HeadShare(CertificateFrame),
+    #[prost(message, tag = "26")]
+    ClockSample(ClockSampleFrame),
+}
+
+#[derive(Clone, Message)]
+struct ClockSampleFrame {
+    #[prost(bytes = "bytes", tag = "1")]
+    sample: Bytes,
 }
 
 /// A keeper's roster entry and its admission over the member.
@@ -1371,6 +1391,9 @@ impl From<&Reply> for ReplyFrame {
                 evidence: Bytes::copy_from_slice(&sample.encode()),
                 payload: Bytes::new(),
             }),
+            Reply::ClockSample(sample) => ReplyBody::ClockSample(ClockSampleFrame {
+                sample: Bytes::copy_from_slice(&sample.encode()),
+            }),
             Reply::Discarded => ReplyBody::Discarded(Empty {}),
             Reply::Enrollment {
                 enrolled,
@@ -1500,6 +1523,10 @@ impl TryFrom<ReplyFrame> for Reply {
                 ReplyBody::OriginalSample(_) => {
                     return Err(invalid("unexpected timed sample payload"));
                 }
+                ReplyBody::ClockSample(body) => Self::ClockSample(
+                    ClockSample::decode(&body.sample)
+                        .ok_or_else(|| invalid("invalid clock sample"))?,
+                ),
                 ReplyBody::Discarded(_) => Self::Discarded,
                 ReplyBody::Enrollment(body) => {
                     let key = |bytes: &[u8]| -> io::Result<[u8; 32]> {
@@ -1860,6 +1887,10 @@ mod tests {
                 original: evidence(stream).origin.original,
                 payload: Bytes::from_static(b"timed"),
             },
+            Request::SampleClock {
+                stream,
+                challenge: [9; 32],
+            },
             Request::List {
                 cursor: stream,
                 member: KeeperId(3),
@@ -1936,6 +1967,11 @@ mod tests {
             Reply::Listed {
                 streams: vec![(stream, [KeeperId(1), KeeperId(2), KeeperId(3)])],
             },
+            Reply::ClockSample(ClockSample {
+                lower_micros: 10,
+                upper_micros: 12,
+                signature: [8; 64],
+            }),
             Reply::Discarded,
             Reply::Enrollment {
                 enrolled: journal_history::Enrolled {

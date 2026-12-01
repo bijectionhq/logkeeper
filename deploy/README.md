@@ -220,6 +220,16 @@ bytes. The keeper adds the error, rounds the upper bound up to microseconds,
 and requires it to precede both the original exclusive cutoff and the
 certificate expiry. The error may be at most the signed certificate limit.
 
+A quorum clock sample (`SampleClock`, target-journal section 6.4) uses the same
+exchange with the domain `logkeeper/stream/quorum-clock/v1` followed by a NUL,
+the 16-byte keeper UUID, the 16-byte source StreamId, the writer's 32-byte
+challenge, the 32-byte certificate `evidenceSha256`, and a fresh 32-byte nonce.
+The reply is unchanged. The keeper subtracts and adds the error, rounding the
+lower bound down and the upper bound up to microseconds, and requires the upper
+bound to precede the certificate expiry. A clock service that does not serve
+this domain leaves the keeper refusing quorum clock samples while timed
+originals continue to work.
+
 The stock keeper launcher loads an operator-installed
 `/etc/logkeeper/timed-original/keeper-profile.json` after the host has its
 persistent keeper UUID. The file contains the exact `clock` object. It must
