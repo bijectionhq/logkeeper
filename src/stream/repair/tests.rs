@@ -911,4 +911,5 @@ async fn a_damaged_record_is_restored_from_another_member_and_reads_back() {
     assert_eq!(cluster.restore_now().await.unwrap(), Default::default());
 }
 
+mod pressure;
 mod retained;

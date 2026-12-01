@@ -5,6 +5,7 @@ mod playback;
 mod reconfigure;
 mod recovery;
 mod repair;
+mod semantic;
 
 use std::{
     env,

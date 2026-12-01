@@ -78,6 +78,45 @@ The receipt counts only witnessed stages. The opaque receipt record here models
 the bytes owned by Journal. The Flight integration covers receipt interpretation
 and return through RTDB and Bijection.
 
+### Editable recovery workloads
+
+The semantic reducer works on named workload and fault steps. A deletion makes a
+new execution through the shipped writer and keeper rather than editing the
+packet tape. It keeps a deletion only if the rerun reports the same first failing
+invariant and stable operation IDs, original signed leaf and cut, and physically
+audited surviving keeper media. The saved schedule schema supports up to 64
+steps. The pass tests individual deletions until none preserve the same failure.
+
+```sh
+LOGKEEPER_SIM_SEMANTIC_ARTIFACTS=/tmp/logkeeper-recovery-reduction \
+  cargo test --locked --features testing --lib \
+    stream::keeper::simulation::semantic::reduce_unrelated_work_and_fault_intervals_without_losing_the_first_failure \
+    -- --exact --nocapture
+```
+
+This records the original and smaller input, their observations and how many
+candidates ran. Use `LOGKEEPER_SIM_SEMANTIC_IN=<file>` with either this test to
+reduce another saved failure or the exact `stream::keeper::simulation::semantic::replay_semantic_recovery_schedule`
+test to replay it. A replay of the saved deliberate receipt corruption exits
+nonzero after writing `observation.json` to `LOGKEEPER_SIM_SEMANTIC_ARTIFACTS`.
+Use a fresh output directory for each invocation. The original, reduced and
+unmutated cases all execute the certified append with a lost reply and the
+successor's real seal and proof read. The fixture separately distinguishes a
+missing prerequisite and a deadline missed after an independently witnessed
+recovery core.
+
+`stream::repair::tests::pressure::bounded_reply_direction_serves_foreground_and_eligible_repair`
+adds pressure to one shared keeper-to-client direction after real keeper
+execution. It holds a repair probe and a foreground read, checks the saturated
+lane drops a third reply, and verifies three foreground appends still commit
+while repair is held. After releasing repair it checks the exact surviving leaf
+under the original certified cut and that the pipe returns all capacity. The
+receipt reports the reached decisions, observed service gaps, and actual encoded
+repair Sync requests and bytes. Only the test's selected reply direction has
+this queue limit. The observed wall-clock gaps are retained as measurements,
+while the occupied slots, rejected reply, completed work and repair bounds are
+assertions.
+
 `seeded_stream_journal` runs one stream on three keepers (ensemble slots 1 to 3) with two
 writer identities plus an observer. Each seed picks a fault profile by its remainder modulo
 12. In order, the profiles cover request loss, reply loss, duplication, delay, partition,
