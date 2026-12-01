@@ -113,7 +113,7 @@ impl Transport for Faulty {
                 && self.faults.held_publication.lock().get(&(principal, keeper, *stream))
                     .is_some_and(|through| head > through)
             {
-                return Err(TransportError::TimedOut);
+                return std::future::pending().await;
             }
             let delay = self.faults.slow.lock().get(&keeper).copied();
             if let Some(delay) = delay {
