@@ -2166,7 +2166,8 @@ fn rotation_sync_count_is_independent_of_dirty_streams() {
         one, many,
         "rotation sync count depends on dirty stream count"
     );
-    assert_eq!(many, 9);
+    // Publishing the new segment's durable end syncs the marker and directory.
+    assert_eq!(many, 11);
 }
 
 #[test]
