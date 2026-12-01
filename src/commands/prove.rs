@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::File,
+    fs::{self, File},
     io::{self, Write as _},
     num::NonZeroU64,
     path::Path,
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use journal_history::{Anchor, History};
+use journal_history::{Anchor, History, Inclusion, Leaf};
 use logkeeper::stream::{
     keeper::offline::parse_stream,
     transport::{Credentials, TcpTransport},
@@ -20,27 +20,39 @@ use logkeeper::stream::{
 use sha2::{Digest, Sha256};
 
 pub(super) const USAGE: &str = "Usage: logkeeper journal prove --url URL --tls DIR --anchor FILE --stream HEX --position N [--proof-out FILE]";
+pub(super) const VERIFY_USAGE: &str =
+    "Usage: logkeeper journal verify-proof --anchor FILE --proof FILE";
 
-pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn arguments<'a>(
+    args: &'a [String],
+    required: &[&str],
+    optional: Option<&str>,
+    usage: &'static str,
+) -> io::Result<BTreeMap<&'a str, &'a str>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, usage);
     let mut values = BTreeMap::new();
     let mut pairs = args.chunks_exact(2);
     for args in &mut pairs {
         let flag = args[0].as_str();
-        if !matches!(
-            flag,
-            "--url" | "--tls" | "--anchor" | "--stream" | "--position" | "--proof-out"
-        ) || values.insert(flag, args[1].as_str()).is_some()
+        if (!required.contains(&flag) && optional != Some(flag))
+            || values.insert(flag, args[1].as_str()).is_some()
         {
-            return Err(USAGE.into());
+            return Err(invalid());
         }
     }
-    if !pairs.remainder().is_empty()
-        || ["--url", "--tls", "--anchor", "--stream", "--position"]
-            .iter()
-            .any(|flag| !values.contains_key(flag))
-    {
-        return Err(USAGE.into());
+    if !pairs.remainder().is_empty() || required.iter().any(|flag| !values.contains_key(flag)) {
+        return Err(invalid());
     }
+    Ok(values)
+}
+
+pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let values = arguments(
+        args,
+        &["--url", "--tls", "--anchor", "--stream", "--position"],
+        Some("--proof-out"),
+        USAGE,
+    )?;
     let anchor = Anchor::read(&mut File::open(values["--anchor"])?)?;
     let credentials = Credentials::from_directory(Path::new(values["--tls"]));
     let stream = parse_stream(values["--stream"])?;
@@ -59,6 +71,20 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         file.write_all(&proof.bytes())?;
         file.sync_all()?;
     }
+    emit(&proof, leaf);
+    Ok(())
+}
+
+pub(super) fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let values = arguments(args, &["--anchor", "--proof"], None, VERIFY_USAGE)?;
+    let anchor = Anchor::read(&mut File::open(values["--anchor"])?)?;
+    let proof = Inclusion::decode(&fs::read(values["--proof"])?)?;
+    let leaf = proof.verify(&anchor)?;
+    emit(&proof, leaf);
+    Ok(())
+}
+
+fn emit(proof: &Inclusion, leaf: &Leaf) {
     let certificate = Sha256::digest(proof.cut.head.bytes());
     println!(
         "{}",
@@ -71,7 +97,6 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "certificate_sha256": format!("{certificate:x}"),
         })
     );
-    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

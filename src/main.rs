@@ -41,6 +41,8 @@ async fn main() -> ExitCode {
         println!("       {}", &JOURNAL_ROSTER_USAGE["Usage: ".len()..]);
         #[cfg(feature = "testing")]
         println!("       {}", &prove::USAGE["Usage: ".len()..]);
+        #[cfg(feature = "testing")]
+        println!("       {}", &prove::VERIFY_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
         println!("       {}", &DEV_USAGE["Usage: ".len()..]);
         return ExitCode::SUCCESS;
@@ -244,6 +246,8 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     match args.first().map(String::as_str) {
         #[cfg(feature = "testing")]
         Some("prove") => prove::run(&args[1..]).await,
+        #[cfg(feature = "testing")]
+        Some("verify-proof") => prove::verify(&args[1..]),
         Some("init") => {
             let (mut url, mut tls, mut out) = (None, None, None);
             let mut iter = args[1..].iter();

@@ -82,7 +82,7 @@ fn find<'a>(inspection: &'a serde_json::Value, stream: &str) -> &'a serde_json::
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prove_a_live_append_as_an_independent_principal() {
     let observer = "urn:logkeeper:client:observer";
-    let cluster = Cluster::start(Options::new([APP, observer])).await.unwrap();
+    let mut cluster = Cluster::start(Options::new([APP, observer])).await.unwrap();
     cluster.credentials(observer).unwrap();
     let writer = cluster.journal(APP).unwrap();
     let stream = stream_with(&writer, 2).await;
@@ -109,9 +109,21 @@ async fn prove_a_live_append_as_an_independent_principal() {
     assert_eq!(proof["epoch"], 1);
     assert_eq!(proof["payload_sha256"], hex(leaf.payload_sha256));
     assert_eq!(proof["leaf_sha256"], hex(leaf.hash()));
-    let retained = Inclusion::decode(&std::fs::read(proof_file).unwrap()).unwrap();
+    let mut retained = Inclusion::decode(&std::fs::read(&proof_file).unwrap()).unwrap();
     assert_eq!(retained.verify(cluster.anchor()).unwrap(), &leaf);
     assert_eq!(proof["certificate_sha256"], hex(Sha256::digest(retained.cut.head.bytes()).into()));
+    let anchor = evidence.path().join("anchor");
+    std::fs::copy(cluster.anchor_file(), &anchor).unwrap();
+    cluster.shutdown().await.unwrap();
+    let args = ["verify-proof", "--anchor", anchor.to_str().unwrap(), "--proof", proof_file.to_str().unwrap()];
+    let offline = journal_cli(&args).await;
+    assert!(offline.status.success(), "{offline:?}");
+    assert_eq!(json(&offline), proof);
+    retained.leaf.payload_sha256[0] ^= 1;
+    std::fs::write(&proof_file, retained.bytes()).unwrap();
+    let forged = journal_cli(&args).await;
+    assert!(!forged.status.success());
+    assert!(forged.stdout.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
