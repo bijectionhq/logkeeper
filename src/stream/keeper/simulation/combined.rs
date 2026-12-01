@@ -603,11 +603,13 @@ fn seeded_combined_faults() {
     let count = env::var("LOGKEEPER_SIM_COMBINED_SEEDS")
         .or_else(|_| env::var("LOGKEEPER_SIM_SEEDS"))
         .map_or(DEFAULT_SEEDS, |value| value.parse::<u64>().unwrap());
+    assert!(count > 0);
+    let last = first.checked_add(count).expect("simulation seed range overflows");
     let mut coverage = Coverage::new();
     let mut combinations = BTreeMap::<String, usize>::new();
     let mut pairs = BTreeMap::<(&str, &str), usize>::new();
     let mut kinds = BTreeMap::<&str, usize>::new();
-    for seed in first..first + count {
+    for seed in first..last {
         let (observed, fired) = super::simulation_runtime(seed)
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(300), seed_run(seed)).await
@@ -668,8 +670,10 @@ fn seeded_combined_faults() {
         }
     }
     eprintln!(
-        "combined fault seeds {first}..{}: {} combinations fired; kinds {kinds:?}; pairs {pairs:?}; {coverage:?}",
-        first + count,
+        "combined fault seeds {first}..{last}: {} combinations fired; kinds {kinds:?}; pairs {pairs:?}; {coverage:?}",
         combinations.len()
+    );
+    eprintln!(
+        "DST_RESULT {{\"schema_version\":1,\"suite\":\"logkeeper-combined\",\"status\":\"passed\",\"seed_first\":{first},\"seed_count\":{count}}}"
     );
 }

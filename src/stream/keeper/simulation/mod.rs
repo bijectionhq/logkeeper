@@ -2,6 +2,7 @@ mod combined;
 mod guards;
 mod network;
 mod reconfigure;
+mod recovery;
 mod repair;
 
 use std::{
@@ -25,6 +26,7 @@ use parking_lot::Mutex;
 use super::Limits;
 use crate::stream::{wire::*, writer::Writer};
 use network::{Coverage, Damage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep};
+use recovery::{Outcome as RecoveryOutcome, Witness};
 
 static STREAM_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(1, ENSEMBLE));
 static STREAM: LazyLock<StreamId> = LazyLock::new(|| STREAM_GENESIS.stream_id());
@@ -35,6 +37,9 @@ const E1: Epoch = Epoch(1);
 const E2: Epoch = Epoch(2);
 const E3: Epoch = Epoch(3);
 const SEED_BUDGET: Duration = Duration::from_secs(90);
+// Let the keeper consume each individual RPC deadline while keeping the
+// lane's first delivery outside the entire recovery budget.
+const SLOW_LANE_MS: u64 = 100_000;
 const LIMITS: ContractLimits = ContractLimits {
     max_record_bytes: 96,
     stream_quota_bytes: 512,
@@ -225,7 +230,7 @@ fn payload(seed: u64, tag: u8) -> Bytes {
     Bytes::from(bytes)
 }
 
-async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) {
+async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) -> RecoveryOutcome {
     let mut rng = seed;
     let target = ENSEMBLE[(random(&mut rng) % 3) as usize];
     let profile = seed % (FAULTS.len() as u64 + 2);
@@ -386,6 +391,8 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
     }
 
     let mut core = ensemble.to_vec();
+    let mut stage = None;
+    let mut slow_since = None;
     if recover_with_quorum {
         // Keep the faulted member out of the recovery quorum. If it was
         // already replaced, additionally isolate one member of the new
@@ -397,8 +404,46 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
         };
         core.retain(|keeper| *keeper != outsider);
         assert_eq!(core.len(), 2);
-        network.isolate(Some(outsider));
-        network.hit("recovery keeps one voter isolated");
+        let profile = (seed / (FAULTS.len() as u64 + 2)) % 3;
+        let condition = match profile {
+            1 => {
+                network.slow(outsider, SLOW_LANE_MS);
+                slow_since = Some(tokio::time::Instant::now());
+                "fail-slow outside recovery core"
+            }
+            2 => {
+                network.isolate(Some(outsider));
+                sleep(50_000).await;
+                "recovery after idle interval"
+            }
+            _ => {
+                network.isolate(Some(outsider));
+                "recovery keeps one voter isolated"
+            }
+        };
+        network.hit(condition);
+        network.hit("recovery excludes a voter");
+        let fault_stage = network.event(
+            "recovery_core_selected",
+            None,
+            serde_json::json!({
+                "stream_id": format!("{:032x}", STREAM.0),
+                "fault": fault.map(Fault::name), "target": target.0,
+                "ensemble": ensemble.map(|keeper| keeper.0), "outsider": outsider.0,
+                "condition": condition,
+            }),
+        );
+        let witness = Witness::observe(network, &core, &history.acknowledged());
+        assert!(
+            witness.recoverable(),
+            "offline recoverability premise (seed {seed}): {witness:?}"
+        );
+        network.hit("recoverable media audited");
+        stage = Some(network.event(
+            "recoverable_media_audited",
+            Some(fault_stage),
+            serde_json::json!(witness),
+        ));
     }
     for (at, bytes) in history.acknowledged() {
         assert!(
@@ -407,7 +452,17 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
         );
     }
     let epoch = if replacing { E3 } else { E2 };
+    let sealing = network.event(
+        "recovery_seal_started",
+        stage,
+        serde_json::json!({"epoch": epoch.0}),
+    );
     let end = position(history.call(&new, &NEW, Op::Seal(epoch)).await);
+    let sealed = network.event(
+        "recovery_sealed",
+        Some(sealing),
+        serde_json::json!({"epoch": epoch.0, "position": end.0}),
+    );
     assert!(
         history.acknowledged().iter().all(|(at, _)| *at <= end),
         "seal head missed an acknowledged append (seed {seed})"
@@ -422,6 +477,21 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
             "durability: recovered core {core:?} omitted acknowledged record {at:?} (seed {seed})"
         );
     }
+    let restored = if recover_with_quorum {
+        let witness = Witness::observe(network, &core, &history.acknowledged());
+        assert!(
+            witness.restored(),
+            "offline recovered quorum omitted acknowledged bytes (seed {seed}): {witness:?}"
+        );
+        network.hit("restored media audited");
+        network.event(
+            "restored_media_audited",
+            Some(sealed),
+            serde_json::json!(witness),
+        )
+    } else {
+        sealed
+    };
 
     let at = Lsn(end.0 + 1);
     let record = payload(seed, 3);
@@ -442,9 +512,25 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
         "recovered writer must append (seed {seed})"
     );
     if recover_with_quorum {
+        if let Some(started) = slow_since {
+            assert!(network.coverage().contains_key("fail-slow packet"),
+                "the fail-slow lane received no recovery traffic (seed {seed})");
+            assert!(started.elapsed() < Duration::from_millis(SLOW_LANE_MS),
+                "the fail-slow lane had time to deliver a recovery packet (seed {seed})");
+        }
         assert_eq!(network.copies(&core, *STREAM, at, &record, true), 2);
+        let witness = Witness::observe(network, &core, &[(at, record.clone())]);
+        assert!(
+            witness.restored(),
+            "offline audit missed the core's new probe (seed {seed}): {witness:?}"
+        );
         network.hit("probe append committed on recovery quorum");
     }
+    let probe = network.event(
+        "recovery_probe_committed",
+        Some(restored),
+        serde_json::json!({"epoch": epoch.0, "position": at.0}),
+    );
     let (retried, _, _) = tokio::join!(
         history.call(&new, &NEW, Op::Append(epoch, at, vec![record])),
         history.call(&new, &NEW, Op::Append(epoch, at, vec![payload(seed, 4)])),
@@ -471,10 +557,19 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
         .unwrap();
     history.call(&new, &NEW, Op::Delete).await.unwrap();
     history.call(&reader, &READER, Op::Head).await.ok();
-    history.call(&new, &NEW, Op::Create(STREAM_GENESIS.clone())).await.ok();
+    history
+        .call(&new, &NEW, Op::Create(STREAM_GENESIS.clone()))
+        .await
+        .ok();
     history.check(seed);
     // Let detached copies of a final quorum request finish before the next seed.
     sleep(20).await;
+    network.event(
+        "recovery_finished",
+        Some(probe),
+        serde_json::json!({"outcome": RecoveryOutcome::Converged}),
+    );
+    RecoveryOutcome::Converged
 }
 
 #[test]
@@ -495,6 +590,8 @@ fn seeded_stream_journal() {
         .map(|path| BufWriter::new(File::create(path).unwrap()));
     let mut schedule = env::var_os("LOGKEEPER_SIM_DECISION_TRACE")
         .map(|path| BufWriter::new(File::create(path).unwrap()));
+    let mut events = env::var_os("LOGKEEPER_SIM_EVENT_TRACE")
+        .map(|path| BufWriter::new(File::create(path).unwrap()));
     assert!(
         cfg!(tokio_unstable) || (schedule.is_none() && !recover_with_quorum),
         "exact replay requires Tokio seeding; use the repository Cargo configuration"
@@ -502,17 +599,24 @@ fn seeded_stream_journal() {
     for seed in first..last {
         let runtime = simulation_runtime(seed);
         let network = runtime.block_on(async { stream_network(seed) });
-        if trace.is_some() || schedule.is_some() || failure_dir.is_some() {
+        if trace.is_some() || schedule.is_some() || events.is_some() || failure_dir.is_some() {
             network.record_trace();
         }
         let run = || {
             runtime.block_on(async {
-                tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, recover_with_quorum)).await
+                tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, recover_with_quorum))
+                    .await
             })
         };
         match panic::catch_unwind(AssertUnwindSafe(run)) {
-            Ok(Ok(())) => {}
+            Ok(Ok(outcome)) => assert_eq!(outcome, RecoveryOutcome::Converged),
             Ok(Err(_)) => {
+                let _runtime = runtime.enter();
+                network.event(
+                    "recovery_finished",
+                    None,
+                    serde_json::json!({"outcome": RecoveryOutcome::Timeout}),
+                );
                 record_failure(
                     &network,
                     seed,
@@ -528,6 +632,12 @@ fn seeded_stream_journal() {
                     .map(String::as_str)
                     .or_else(|| error.downcast_ref::<&str>().copied())
                     .unwrap_or("non-text panic");
+                let _runtime = runtime.enter();
+                network.event(
+                    "recovery_invariant_failed",
+                    None,
+                    serde_json::json!({"message": message}),
+                );
                 record_failure(
                     &network,
                     seed,
@@ -543,6 +653,9 @@ fn seeded_stream_journal() {
         }
         if let Some(schedule) = &mut schedule {
             network.write_schedule(seed, schedule).unwrap();
+        }
+        if let Some(events) = &mut events {
+            network.write_events(events).unwrap();
         }
         for (event, count) in network.coverage() {
             *coverage.entry(event).or_default() += count;
@@ -573,7 +686,25 @@ fn seeded_stream_journal() {
     }
     if recover_with_quorum {
         let expected = usize::try_from(count).unwrap();
-        assert_eq!(coverage.get("recovery keeps one voter isolated"), Some(&expected));
+        for event in [
+            "recovery excludes a voter",
+            "recoverable media audited",
+            "restored media audited",
+        ] {
+            assert_eq!(coverage.get(event), Some(&expected));
+        }
+        if first == 0 && count >= 36 {
+            for event in [
+                "recovery keeps one voter isolated",
+                "fail-slow packet",
+                "recovery after idle interval",
+            ] {
+                assert!(
+                    coverage.contains_key(event),
+                    "the campaign did not cover {event}"
+                );
+            }
+        }
         assert_eq!(
             coverage.get("probe append committed on recovery quorum"),
             Some(&expected),
@@ -600,24 +731,28 @@ fn stream_network(seed: u64) -> Arc<Network> {
 #[test]
 #[cfg(tokio_unstable)]
 fn replay_keeps_packet_schedule_and_keeper_effects() {
-    let seed = 22;
-    let replay = || {
+    let replay = |seed| {
         simulation_runtime(seed).block_on(async {
             let network = stream_network(seed);
             network.record_trace();
-            tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, true))
+            let outcome = tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, true))
                 .await
-                .expect("seed 22 converges");
+                .expect("seed converges");
+            assert_eq!(outcome, RecoveryOutcome::Converged);
             let mut schedule = Vec::new();
             let mut keeper = Vec::new();
+            let mut events = Vec::new();
             network.write_schedule(seed, &mut schedule).unwrap();
             network.write_trace(seed, &mut keeper).unwrap();
-            [String::from_utf8(schedule).unwrap(), String::from_utf8(keeper).unwrap()]
+            network.write_events(&mut events).unwrap();
+            [schedule, keeper, events].map(|trace| String::from_utf8(trace).unwrap())
         })
     };
-    for (first, second) in replay().into_iter().zip(replay()) {
-        let next = first.lines().zip(second.lines()).position(|(a, b)| a != b);
-        assert!(first == second, "seed {seed} replay diverged at {next:?}");
+    for seed in [11, 22, 33] {
+        for (first, second) in replay(seed).into_iter().zip(replay(seed)) {
+            let next = first.lines().zip(second.lines()).position(|(a, b)| a != b);
+            assert!(first == second, "seed {seed} replay diverged at {next:?}");
+        }
     }
 }
 
@@ -653,6 +788,9 @@ fn record_failure(
         let mut schedule = BufWriter::new(File::create(directory.join("schedule.trace"))?);
         network.write_schedule(seed, &mut schedule)?;
         schedule.flush()?;
+        let mut events = BufWriter::new(File::create(directory.join("events.jsonl"))?);
+        network.write_events(&mut events)?;
+        events.flush()?;
         Ok(directory)
     };
     match save() {

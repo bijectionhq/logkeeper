@@ -68,6 +68,8 @@ pub(super) struct Network {
     state: Mutex<State>,
     limits: Limits,
     root: TempDir,
+    seed: u64,
+    started: tokio::time::Instant,
 }
 
 struct State {
@@ -76,6 +78,7 @@ struct State {
     /// enrollments of the spares, certified by two journal members.
     journal: Vec<CertifiedLink>,
     isolated: Option<KeeperId>,
+    slow: Option<(KeeperId, u64)>,
     /// Keepers lost for good. A second loss follows a repair of the first.
     lost: Vec<KeeperId>,
     /// Faults armed on keepers, at most one per keeper.
@@ -93,6 +96,7 @@ struct State {
 struct Trace {
     rows: Vec<String>,
     schedule: Vec<String>,
+    events: Vec<serde_json::Value>,
     identities: Vec<Identity>,
     /// The durable images of a crashed keeper, compared with its reopened images.
     durable: [Option<BTreeMap<StreamId, String>>; KEEPERS],
@@ -111,10 +115,13 @@ impl Network {
         let mut network = Self {
             root: tempfile::tempdir().unwrap(),
             limits,
+            seed,
+            started: tokio::time::Instant::now(),
             state: Mutex::new(State {
                 nodes: [None, None, None, None, None],
                 journal: Vec::new(),
                 isolated: None,
+                slow: None,
                 lost: Vec::new(),
                 faults: Vec::new(),
                 random: seed,
@@ -266,6 +273,7 @@ impl Network {
         let mut state = self.state.lock();
         state.faults.clear();
         state.isolated = None;
+        state.slow = None;
     }
 
     pub(super) fn isolate(&self, keeper: Option<KeeperId>) {
@@ -274,10 +282,19 @@ impl Network {
         state.isolated = keeper;
     }
 
+    /// Delay both sides of every packet on this lane across the whole phase.
+    pub(super) fn slow(&self, keeper: KeeperId, milliseconds: u64) {
+        let mut state = self.state.lock();
+        state.note(format_args!("slow {} {milliseconds}", keeper.0));
+        state.slow = Some((keeper, milliseconds));
+    }
+
     pub(super) fn lose_disk(&self, keeper: KeeperId) {
         let mut state = self.state.lock();
         state.note(format_args!("lose_disk {}", keeper.0));
-        let lost = state.nodes[slot(keeper)].take().expect("lost keeper was running");
+        let lost = state.nodes[slot(keeper)]
+            .take()
+            .expect("lost keeper was running");
         let images = state.trace.as_mut().map(|trace| trace.images(&lost));
         drop(lost);
         fs::remove_dir_all(self.root.path().join(keeper.0.to_string())).unwrap();
@@ -471,6 +488,72 @@ impl Network {
             writeln!(out, "{step}")?;
         }
         Ok(())
+    }
+
+    pub(super) fn event(
+        &self,
+        event: &'static str,
+        prior: Option<u64>,
+        evidence: serde_json::Value,
+    ) -> u64 {
+        let mut state = self.state.lock();
+        let Some(trace) = state.trace.as_mut() else {
+            return 0;
+        };
+        let seq = trace.events.len() as u64 + 1;
+        let prior = prior.or_else(|| seq.checked_sub(1).filter(|&value| value != 0));
+        trace.events.push(serde_json::json!({
+            "schema_version": 1, "suite": "logkeeper", "seed": self.seed, "seq": seq,
+            "owner": "logkeeper", "event": event, "operation_id": "healthy-core-recovery",
+            "tick_ms": self.started.elapsed().as_millis() as u64,
+            "stream_id": format!("{:032x}", super::STREAM.0),
+            "actor": evidence.get("epoch").map_or("keeper-core", |_| "recovery-writer"),
+            "epoch": evidence.get("epoch"), "position": evidence.get("position"),
+            "prior": prior.into_iter().collect::<Vec<_>>(), "evidence": evidence,
+        }));
+        seq
+    }
+
+    pub(super) fn write_events(&self, out: &mut impl Write) -> io::Result<()> {
+        for event in &self.state.lock().trace.as_ref().unwrap().events {
+            serde_json::to_writer(&mut *out, event)?;
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+
+    /// Close a keeper before the independent offline audit opens its media.
+    /// No packet can reach the keeper until its serving engine is restored.
+    pub(super) fn audit_offline(
+        &self,
+        keeper: KeeperId,
+        stream: StreamId,
+        positions: &[Lsn],
+    ) -> io::Result<Option<Vec<Option<journal_history::Leaf>>>> {
+        use super::super::offline;
+
+        let mut state = self.state.lock();
+        let Some(mut node) = state.nodes[slot(keeper)].take() else {
+            return Ok(None);
+        };
+        if let Err(error) = node.drain_checkpoints() {
+            state.nodes[slot(keeper)] = Some(node);
+            return Err(error);
+        }
+        drop(node);
+        let data = self.root.path().join(keeper.0.to_string());
+        let audited = (|| {
+            let report = offline::verify(&data, keeper)?;
+            if !report.ok {
+                return Err(io::Error::other(format!(
+                    "offline verification failed for {keeper:?}: {:?}",
+                    report.problems
+                )));
+            }
+            offline::retained_leaves(&data, keeper, stream, positions)
+        })();
+        state.nodes[slot(keeper)] = Some(self.open(keeper));
+        audited
     }
 
     /// Read the payload from the actual keeper state or extent, even before its
@@ -958,8 +1041,15 @@ impl Transport for Client {
                 };
                 let jitter = random(&mut state.random);
                 let serial = state.sent;
-                let delivery = 1 + jitter % 7;
-                let response = 1 + (jitter >> 8) % 7;
+                let slow = state
+                    .slow
+                    .filter(|(target, _)| *target == keeper)
+                    .map_or(0, |(_, ms)| ms);
+                if slow != 0 {
+                    state.hit("fail-slow packet");
+                }
+                let delivery = 1 + jitter % 7 + slow;
+                let response = 1 + (jitter >> 8) % 7 + slow;
                 let cut = 1 + (jitter % 120) as usize;
                 state.note(format_args!(
                     "send {serial} {} {delivery} {response} {cut} {fault:?}",

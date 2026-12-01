@@ -151,6 +151,34 @@ fn open(data: &Path, keeper: KeeperId) -> io::Result<(Wal, HashMap<StreamId, Str
     Wal::open(data, keeper)
 }
 
+/// Observe exact retained leaves from the stopped media, including the
+/// durable tail that a prospective seal may still have to adopt.
+#[cfg(test)]
+pub(super) fn retained_leaves(
+    data: &Path,
+    keeper: KeeperId,
+    stream: StreamId,
+    positions: &[Lsn],
+) -> io::Result<Option<Vec<Option<journal_history::Leaf>>>> {
+    let (mut wal, streams) = open(data, keeper)?;
+    let Some(state) = streams
+        .get(&stream)
+        .filter(|state| matches!(role(keeper, state), Role::Member))
+    else {
+        return Ok(None);
+    };
+    positions
+        .iter()
+        .map(|&at| {
+            state
+                .record(at)
+                .map(|_| ledger::leaf_of(state, stream, at, &mut wal.reader))
+                .transpose()
+        })
+        .collect::<io::Result<_>>()
+        .map(Some)
+}
+
 fn tip(state: &Stream) -> Option<(&Chain, Ensemble)> {
     let chain = state.chain.as_ref()?;
     Some((chain, chain.ensemble(chain.tail())))

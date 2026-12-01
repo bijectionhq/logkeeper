@@ -44,3 +44,24 @@ logkeeper = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>"
 The caller owns checkpoint publication and sets the safe trim boundary.
 The journal owns the persisted promise, commit position and record retention for each stream.
 The keeper, the writer and the journal formats ship together.
+
+## Recovery simulation
+
+Run the keeper simulation with the repository's Cargo configuration. The recovery
+core campaign audits stopped media before a seal, after recovery, and after a
+fresh append. It runs with one voter isolated, fail-slow, or isolated across an
+idle interval. The tests also exercise loss beyond the recoverability boundary.
+
+```sh
+LOGKEEPER_SIM_RECOVERABLE_CORE=1 LOGKEEPER_SIM_FIRST_SEED=0 LOGKEEPER_SIM_SEEDS=72 \
+  cargo test --locked --features testing --lib stream::keeper::simulation -- --test-threads=1
+```
+
+`LOGKEEPER_SIM_EVENT_TRACE` writes the recovery milestones as JSON Lines.
+`LOGKEEPER_SIM_FAILURE_ARTIFACTS` retains the seed, events, packet decisions,
+and keeper publication trace when the stream campaign fails.
+
+A CLI built with `testing` can read an authenticated entry with `logkeeper
+journal prove`. Save the public anchor and the canonical inclusion proof
+from `--proof-out` to recheck the entry offline with `logkeeper journal
+verify-proof`.
