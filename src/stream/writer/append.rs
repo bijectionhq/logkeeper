@@ -324,7 +324,7 @@ impl Active {
                     }
                 }
                 Some(Admission::Refused(JournalError::Fenced { current })) if next == 0 => {
-                    let ensemble = self.state.lock().proposer.ensemble(position);
+                    let ensemble = self.state.lock().proposer.ensemble(at);
                     return Err(self.io.current_fence(self.stream, ensemble, current).await);
                 }
                 Some(Admission::Refused(error)) if next == 0 => return Err(error),
