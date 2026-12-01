@@ -520,11 +520,15 @@ impl Writer {
         epoch: Epoch,
         fallback: JournalError,
     ) -> JournalError {
-        if matches!(
-            fallback,
-            JournalError::Fenced { .. } | JournalError::Deleted
-        ) {
-            return fallback;
+        match fallback {
+            JournalError::Deleted => return fallback,
+            JournalError::Fenced { current } => {
+                return self
+                    .io
+                    .current_fence(stream.id, stream.ensemble(), current)
+                    .await;
+            }
+            _ => {}
         }
         let mut calls = FuturesUnordered::from_iter(stream.ensemble().map(|keeper| {
             self.io.call(
@@ -819,6 +823,24 @@ impl Writer {
 }
 
 impl Io {
+    /// The fence to report, raised from `known` to the newest promise a quorum of
+    /// `ensemble` holds now. A fence learned before the call can predate a
+    /// newer seal, and every completed seal holds promises from a majority.
+    async fn current_fence(
+        &self,
+        stream: StreamId,
+        ensemble: [KeeperId; 3],
+        known: Epoch,
+    ) -> JournalError {
+        match self.promised(stream, ensemble).await {
+            Ok(promised) => JournalError::Fenced {
+                current: known.max(promised),
+            },
+            Err(JournalError::Deleted) => JournalError::Deleted,
+            Err(_) => JournalError::Unavailable,
+        }
+    }
+
     /// The highest epoch a quorum of `ensemble` reports promised for `stream`.
     async fn promised(&self, stream: StreamId, ensemble: [KeeperId; 3]) -> Result<Epoch> {
         let mut calls = FuturesUnordered::from_iter(ensemble.map(|keeper| {

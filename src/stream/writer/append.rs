@@ -285,6 +285,10 @@ impl Active {
                         Err(_) => return Err(JournalError::Unavailable),
                     }
                 }
+                Some(Admission::Refused(JournalError::Fenced { current })) if next == 0 => {
+                    let ensemble = self.state.lock().proposer.ensemble(position);
+                    return Err(self.io.current_fence(self.stream, ensemble, current).await);
+                }
                 Some(Admission::Refused(error)) if next == 0 => return Err(error),
                 Some(Admission::Refused(_)) => {
                     // Earlier records of this batch may still commit.

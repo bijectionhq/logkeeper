@@ -1192,6 +1192,53 @@ async fn an_append_fenced_on_retry_after_a_lost_reply_is_unavailable() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_fence_learned_before_a_newer_seal_reports_the_newer_epoch() {
+    let (network, writer) = started().await;
+    for &keeper in &KEEPERS[..3] {
+        network.down(keeper, true);
+    }
+    assert_eq!(
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("uncertain")])
+            .await,
+        Err(JournalError::Unavailable)
+    );
+    for &keeper in &KEEPERS[..3] {
+        network.down(keeper, false);
+    }
+    assert_eq!(self::writer(&network, 2).seal(*STREAM, E2).await, Ok(Lsn(0)));
+    // The retry's lanes learn the fence at epoch 2.
+    assert_eq!(
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("uncertain")])
+            .await,
+        Err(JournalError::Unavailable)
+    );
+    assert_eq!(
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("stale")])
+            .await,
+        Err(JournalError::Fenced { current: E2 })
+    );
+    assert_eq!(self::writer(&network, 3).seal(*STREAM, E3).await, Ok(Lsn(0)));
+    assert_eq!(
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("stale")])
+            .await,
+        Err(JournalError::Fenced { current: E3 })
+    );
+    // Without a quorum to ask, a fence learned earlier is no evidence of the newest seal.
+    network.down(KEEPERS[0], true);
+    network.down(KEEPERS[1], true);
+    assert_eq!(
+        writer
+            .append(*STREAM, E1, Lsn(1), vec![record("stale")])
+            .await,
+        Err(JournalError::Unavailable)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_quorum_fence_waits_for_a_lane_still_sending_the_record() {
     let (network, writer) = started().await;
     let [first, second, third] = KEEPERS[..3].try_into().unwrap();
