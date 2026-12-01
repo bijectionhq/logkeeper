@@ -422,11 +422,30 @@ async fn journal_init_requires_three_distinct_keeper_zones() {
 async fn real_keeper_processes_recover_interrupted_publication() {
     const RECOVERY: &str = "urn:logkeeper:client:recovery";
     let mut cluster = Cluster::start(Options::new([APP, RECOVERY])).await.unwrap();
-    let writer = cluster.journal(APP).unwrap();
-    let stream = stream_with(&writer, 1).await;
     let [publisher, lagging, absent] = cluster.keepers().try_into().unwrap();
     let configs = [publisher, lagging, absent].map(|keeper| cluster.config_file(keeper).unwrap());
+    cluster.shutdown().await.unwrap();
+    let start_keeper = |slot: usize| {
+        Child(Command::new(env!("CARGO_BIN_EXE_logkeeper"))
+            .args(["keeper", "--config"])
+            .arg(&configs[slot])
+            .stdout(Stdio::null())
+            .spawn().unwrap())
+    };
+    let [_publisher, lagging_process, absent_process] = [0, 1, 2].map(start_keeper);
     let transport = cluster.transport(RECOVERY).unwrap();
+    for keeper in [publisher, lagging, absent] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(transport.call(keeper, Request::Enrollment).await, Ok(Reply::Enrollment { .. })) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+    }
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 1).await;
     let wait = |keeper, tail, head| {
         let transport = transport.clone();
         async move {
@@ -440,25 +459,13 @@ async fn real_keeper_processes_recover_interrupted_publication() {
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-            }).await.unwrap();
+            }).await.unwrap_or_else(|_| panic!("keeper {keeper:?} did not reach tail {tail:?} and head {head:?}"));
         }
     };
     for keeper in [publisher, lagging, absent] {
         wait(keeper, Lsn(1), Lsn(1)).await;
     }
-    cluster.shutdown().await.unwrap();
-
-    let start_keeper = |slot: usize| {
-        Child(Command::new(env!("CARGO_BIN_EXE_logkeeper"))
-            .args(["keeper", "--config"])
-            .arg(&configs[slot])
-            .stdout(Stdio::null())
-            .spawn().unwrap())
-    };
-    let _publisher = start_keeper(0);
-    let lagging_process = start_keeper(1);
-    wait(publisher, Lsn(1), Lsn(1)).await;
-    wait(lagging, Lsn(1), Lsn(1)).await;
+    drop(absent_process);
     cluster.hold_publication(APP, lagging, stream, Lsn(1));
     let payload = Bytes::from_static(b"chosen before process restart");
     assert_eq!(
@@ -673,7 +680,10 @@ async fn dev_stop_file_leaves_a_verified_quorum() {
     let outcome: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let lines = std::fs::read_to_string(&log).unwrap();
-            if let Some(marker) = lines.lines().find_map(|line| line.strip_prefix("LOGKEEPER_DST_CORE ")) {
+            if let Some(marker) = lines.split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+                .find_map(|line| line.strip_prefix("LOGKEEPER_DST_CORE "))
+            {
                 break serde_json::from_str(marker).unwrap();
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

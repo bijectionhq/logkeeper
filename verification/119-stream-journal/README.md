@@ -241,9 +241,20 @@ read-visibility check rejects it.
 
 ## Independent recovery ballot prototype
 
-`python3 run.py --recovery-ballot` checks two scenarios with three voters and a single record slot.
-After a sole publisher disappears, the surviving voter with the record and a voter without it can recover and publish it while keeping the application writer epoch.
-In the renewal race, the ordered conditional seal preserves the writer epoch when the inspected cut no longer covers the committed lease.
-The controls remove accepted-history selection or the cut comparison and must produce distinct safety violations.
-This prototype abstracts durable promises and acceptances as model state and checks a fixed ensemble.
-The shipped matching-copy repair still uses the original keeper protocol.
+Run `python3 run.py --recovery-ballot` to check two protocol prototypes for a
+fixed ensemble of three voters. [RecoveryBallot](RecoveryBallot.tla) checks one
+slot. The surviving voter with the record and a voter without it can recover
+and publish after the sole publisher disappears. A conditional seal preserves
+the incumbent when its inspected cut omits a chosen renewal.
+
+[OrderedGrants](OrderedGrants.tla) checks up to three ordered commands across two
+ballots. It witnesses the incumbent writing after a rejected stale acquisition,
+a named successor claiming after an outsider's refusal, and one applied write
+when the same operation is submitted in two ballots. The model retains a stable
+outcome for each operation. Refusals occupy an internal position and leave the
+visible application cut untouched. Mutation controls bypass the cut comparison,
+the destination check, or lookup of the recorded outcome.
+
+Both models represent durable promises and accepted history as state. The bounds
+omit WAL framing, network encoding, time proofs, membership changes and retention.
+The runtime currently uses the original keeper protocol for writer acquisition.

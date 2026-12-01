@@ -142,3 +142,13 @@ witness takes 19.
 | Discard after two replies | `DiscardSafe` | 19 |
 | Discard with an unanswered request | `DiscardSafe` | 20 |
 | Check capacity on a duplicate | `CapacityDuplicate` | 13 |
+
+## Independent ballot and ordered grants
+
+| Scenario | Distinct states | Witness transitions | Mutation caught |
+| --- | ---: | ---: | --- |
+| Sole publisher lost | 1,208 | 3 | Ignoring accepted history chooses conflicting values. |
+| Renewal race | 105,274 | 6 | Ignoring the exact cut grants ownership over a still-live renewal. |
+| Incumbent continues in another ballot | 16,759 | 13 | Skipping the ordered cut comparison replaces a renewed incumbent. |
+| Named handoff across ballots | 16,759 | 13 | Skipping the destination check lets an outsider claim. |
+| Retry the same operation across ballots | 2,443 | 10 | Forgetting the ordered outcome applies the write twice. |
