@@ -536,3 +536,7 @@ pub(super) fn encode_entry(identity: &[u8], request: &[u8]) -> Option<Vec<u8>> {
     append_bytes(&mut bytes, request);
     Some(bytes)
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[path = "wal_fuzz.rs"]
+mod fuzz;
