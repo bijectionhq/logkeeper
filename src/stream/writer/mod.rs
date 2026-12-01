@@ -272,21 +272,23 @@ impl Writer {
     async fn seal_stream(&self, stream: &Arc<Stream>, epoch: Epoch) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
         let active = stream.active.lock().clone();
-        if let Some(active) = active {
-            if active.epoch > epoch {
-                return Err(JournalError::Fenced {
-                    current: active.epoch,
-                });
-            }
-            if active.epoch == epoch {
+        let newer = match &active {
+            Some(active) if active.epoch > epoch => Some(active.epoch),
+            Some(active) if active.epoch == epoch => {
                 active.retry_lanes();
-                return head::check(&self.io, stream, Some(active)).await;
+                return head::check(&self.io, stream, Some(active.clone())).await;
             }
-        }
-        if let Some(recovery) = recovery.as_ref().filter(|r| r.epoch > epoch) {
-            return Err(JournalError::Fenced {
-                current: recovery.epoch,
-            });
+            _ => recovery
+                .as_ref()
+                .map(|recovery| recovery.epoch)
+                .filter(|known| *known > epoch),
+        };
+        if let Some(known) = newer {
+            drop(recovery);
+            return Err(self
+                .io
+                .current_fence(stream.id, stream.ensemble(), known)
+                .await);
         }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
             match recovery::choose(&self.io, stream, epoch).await? {

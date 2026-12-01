@@ -1239,6 +1239,24 @@ async fn a_fence_learned_before_a_newer_seal_reports_the_newer_epoch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_seal_behind_this_writers_newer_epoch_reports_a_newer_seal_elsewhere() {
+    let (network, writer) = started().await;
+    assert_eq!(writer.seal(*STREAM, E2).await, Ok(Lsn(0)));
+    assert_eq!(
+        writer.seal(*STREAM, E1).await,
+        Err(JournalError::Fenced { current: E2 })
+    );
+    assert_eq!(self::writer(&network, 2).seal(*STREAM, E3).await, Ok(Lsn(0)));
+    assert_eq!(
+        writer.seal(*STREAM, E1).await,
+        Err(JournalError::Fenced { current: E3 })
+    );
+    network.down(KEEPERS[0], true);
+    network.down(KEEPERS[1], true);
+    assert_eq!(writer.seal(*STREAM, E1).await, Err(JournalError::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_quorum_fence_waits_for_a_lane_still_sending_the_record() {
     let (network, writer) = started().await;
     let [first, second, third] = KEEPERS[..3].try_into().unwrap();
