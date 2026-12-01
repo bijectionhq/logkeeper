@@ -82,6 +82,7 @@ pub(in crate::stream) struct Observer {
     ensemble: [KeeperId; 3],
     resamples: bool,
     require_retention: bool,
+    frontier: fn(&StreamView) -> Lsn,
     target: Option<Lsn>,
     pause: Duration,
     outstanding: usize,
@@ -100,6 +101,7 @@ impl Observer {
             ensemble,
             resamples,
             require_retention: false,
+            frontier: |view| view.tail,
             target: None,
             pause: RETRY,
             outstanding: 0,
@@ -110,6 +112,11 @@ impl Observer {
 
     pub(in crate::stream) fn with_retention(mut self) -> Self {
         self.require_retention = true;
+        self
+    }
+
+    pub(in crate::stream) fn with_published_index(mut self) -> Self {
+        self.frontier = |view| view.head;
         self
     }
 
@@ -134,7 +141,7 @@ impl Observer {
             Ok(view) => self.views.push(view),
             Err(error) => self.errors.push(error),
         }
-        if let Some(observed) = observed_head(&self.views, self.target, self.require_retention) {
+        if let Some(observed) = observed_head(&self.views, self.target, self.require_retention, self.frontier) {
             return Effects::Complete(observed);
         }
         self.outstanding -= 1;
@@ -142,7 +149,7 @@ impl Observer {
             return Effects::Pending;
         }
         if self.target.is_none() {
-            self.target = read_index(&self.views);
+            self.target = read_index(&self.views, self.frontier);
         }
         let error = refusal(&self.errors);
         if error != JournalError::Unavailable || elapsed >= SETTLE {
@@ -206,26 +213,27 @@ fn eligible<'a>(
     })
 }
 
-/// The maximum tail of an eligible quorum, if the views contain one.
-fn read_index(views: &[StreamView]) -> Option<Lsn> {
+/// The maximum sampled frontier of an eligible quorum, if the views contain one.
+fn read_index(views: &[StreamView], frontier: fn(&StreamView) -> Lsn) -> Option<Lsn> {
     views.iter().find_map(|candidate| {
         head_quorum(eligible(views, candidate).count())
-            .then(|| eligible(views, candidate).map(|view| view.tail).max())
+            .then(|| eligible(views, candidate).map(frontier).max())
             .flatten()
     })
 }
 
-/// Without a target, the eligible maximum tail must already be covered by a quorum of
+/// Without a target, the eligible maximum frontier must already be covered by a quorum of
 /// published heads. With a pinned target, a quorum of eligible heads must reach it.
 fn observed_head(
     views: &[StreamView],
     target: Option<Lsn>,
     require_retention: bool,
+    frontier: fn(&StreamView) -> Lsn,
 ) -> Option<Result<Observed>> {
     views.iter().find_map(|candidate| {
         let index = match target {
             Some(target) => target,
-            None => eligible(views, candidate).map(|view| view.tail).max()?,
+            None => eligible(views, candidate).map(frontier).max()?,
         };
         let confirmed = || eligible(views, candidate).filter(|view| view.head >= index);
         if !head_quorum(confirmed().count()) {

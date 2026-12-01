@@ -1058,6 +1058,10 @@ delete request.
   from its first complete round. It requires quorum head coverage for that position and
   returns it. Later rounds wait for coverage of the same index and do not resample it, so
   continuing appends cannot starve the call. The freshness and quorum rules use no leases.
+- **Published recovery index.** Writer recovery can sample published heads on the same eligible
+  quorum and require quorum coverage of their maximum. This index covers every append acknowledged
+  before the call. The successor checks its application's lease at this cut, then seals to recover
+  the accepted suffix before admitting writes.
 - **Read.** Try the nearest keeper first. Each successful page comes from one keeper, with
   the first reply's head bounding any later chunk. Fall back to the next keeper, without
   waiting, if the keeper cannot supply the requested records. TCP discovery ranks the

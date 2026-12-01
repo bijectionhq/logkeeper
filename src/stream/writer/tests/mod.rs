@@ -1015,6 +1015,7 @@ async fn fresh_head_requires_publication_after_quorum_acceptance_and_writer_loss
         }
 
         let observer = writer(&network, 2);
+        assert_eq!(observer.published_head(*STREAM).await, Ok(published));
         if publication_delivered {
             assert_eq!(observer.head(*STREAM).await, Ok(Lsn(1)));
         } else {
@@ -1032,6 +1033,7 @@ async fn fresh_head_requires_publication_after_quorum_acceptance_and_writer_loss
             gate.release();
         }
         assert_eq!(observer.head(*STREAM).await, Ok(Lsn(1)));
+        assert_eq!(observer.published_head(*STREAM).await, Ok(Lsn(1)));
         let page = observer
             .read(*STREAM, Lsn(1), 1, Duration::ZERO)
             .await

@@ -125,6 +125,13 @@ pub(super) async fn observed_head(io: &Io, stream: &Stream) -> Result<ObservedHe
     })
 }
 
+pub(super) async fn published_head(io: &Io, stream: &Stream) -> Result<Lsn> {
+    let operation = Observer::new(stream.id, stream.ensemble(), false).with_published_index();
+    driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT))
+        .await
+        .map(|observed| observed.index)
+}
+
 pub(super) async fn check_keeper(
     io: &Io,
     stream: StreamId,

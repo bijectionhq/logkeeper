@@ -448,6 +448,16 @@ impl Writer {
         .await
     }
 
+    /// Returns a fresh quorum-confirmed published index for writer recovery.
+    /// Every acknowledged append was published to a quorum. Accepted entries
+    /// beyond this index are resolved by the next seal.
+    pub async fn published_head(&self, stream: StreamId) -> Result<Lsn> {
+        self.following(stream, |stream| async move {
+            head::published_head(&self.io, &stream).await
+        })
+        .await
+    }
+
     /// Advance the retained floor and name one published record at or above it.
     pub async fn trim_with_bookmark(
         &self,
