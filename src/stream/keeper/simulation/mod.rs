@@ -1,3 +1,4 @@
+mod combined;
 mod guards;
 mod network;
 mod reconfigure;
@@ -23,7 +24,7 @@ use parking_lot::Mutex;
 
 use super::Limits;
 use crate::stream::{wire::*, writer::Writer};
-use network::{Coverage, ENSEMBLE, Fault, LEARNER, Network, random, sleep};
+use network::{Coverage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep};
 
 static STREAM_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(1, ENSEMBLE));
 static STREAM: LazyLock<StreamId> = LazyLock::new(|| STREAM_GENESIS.stream_id());
@@ -68,26 +69,59 @@ type Outcome = journal_contract::Result<Value>;
 
 struct History {
     network: Arc<Network>,
+    limits: ContractLimits,
     inner: Mutex<(usize, Vec<Call>)>,
 }
 
 impl History {
     fn new(network: &Arc<Network>) -> Self {
+        Self::with_limits(network, LIMITS)
+    }
+
+    fn with_limits(network: &Arc<Network>, limits: ContractLimits) -> Self {
         Self {
             network: network.clone(),
+            limits,
             inner: Mutex::default(),
         }
     }
+
     async fn call(&self, writer: &Writer, caller: &Identity, op: Op) -> Outcome {
         let invocation = self.tick();
         let result = op.call(writer, *STREAM).await;
+        self.respond(caller, op, invocation, result)
+    }
+
+    /// Like `call`, but the caller crashes after `after` milliseconds unless the call
+    /// finished first. A crashed call is unavailable: it may take effect at any point
+    /// after its invocation, or never. Returns `None` when the caller crashed.
+    async fn crash_during(
+        &self,
+        writer: &Writer,
+        caller: &Identity,
+        op: Op,
+        after: u64,
+    ) -> Option<Outcome> {
+        let invocation = self.tick();
+        tokio::select! {
+            result = op.call(writer, *STREAM) => {
+                Some(self.respond(caller, op, invocation, result))
+            }
+            () = sleep(after) => {
+                let _ = self.respond(caller, op, invocation, Err(JournalError::Unavailable));
+                None
+            }
+        }
+    }
+
+    fn respond(&self, caller: &Identity, op: Op, invocation: usize, result: Outcome) -> Outcome {
         if let (Op::Append(_, at, records), Ok(Value::Position(_))) = (&op, &result) {
             let [payload] = records.as_slice() else {
                 unreachable!("the simulation appends one record per call");
             };
             assert!(
                 self.network.copies(
-                    &[ENSEMBLE[0], ENSEMBLE[1], ENSEMBLE[2], LEARNER],
+                    &[ENSEMBLE[0], ENSEMBLE[1], ENSEMBLE[2], LEARNER, SPARE],
                     *STREAM,
                     *at,
                     payload,
@@ -143,7 +177,7 @@ impl History {
     fn check(&self, seed: u64) {
         let inner = self.inner.lock();
         assert!(
-            linearizable(&inner.1, LIMITS),
+            linearizable(&inner.1, self.limits),
             "journal contract violated in seed {seed}: {:#?}",
             inner.1
         );

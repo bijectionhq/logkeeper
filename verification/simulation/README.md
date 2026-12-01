@@ -58,6 +58,42 @@ the repairer, including the discard of an orphan learner. Every acknowledged rec
 durable on two members of the final ensemble, and a successor that knows only the first
 ensemble must find the stream and read it back.
 
+`seeded_combined_faults` (`keeper/simulation/combined.rs`) injects several faults in one seed.
+Each seed draws two to four distinct kinds from the table below; every eighth seed (seed 0 modulo 8)
+draws a damaged synced frame, request loss or delay, a writer crash or competing seal, and a torn
+or lost unsynced write together, and every eighth seed from seed 4 loses two keepers for good, one to
+a damaged frame and one to a lost disk, beside one other kind.
+
+| Kind | Injection |
+| --- | --- |
+| Request loss, reply loss, duplication, delay, partition | Armed on one keeper, fired by the next append it receives |
+| Crash before WAL write, lost unsynced write, torn WAL write, crash after WAL sync | Armed on one keeper; the keeper stays down until the phase heals |
+| Writer crash | The first writer is dropped during one of its appends; the call is unavailable |
+| Fenced append | A second writer seals while the first appends |
+| Damaged synced WAL frame | A bit flips in a WAL frame of an acknowledged record; the keeper must refuse to open and is lost |
+| Disk loss | A member's directory is removed |
+
+Each transient fault is placed in a phase: before any loss (on distinct keepers of the first
+ensemble), in the window after a permanent loss (on the two survivors), or after every repair (on
+the final ensemble). Several keepers may be down at once, which only stalls the stream. Each phase
+ends by healing: armed faults are dropped, partitions end, and every member that is not lost
+restarts, replaying its WAL and cutting any torn tail. A permanent loss is followed by appends on
+the survivors, a seal and a reconfiguration onto a spare (the learner, then the second spare). A
+second permanent loss starts only once every acknowledged record has three copies on the repaired
+ensemble, so the run never exceeds one lost member of three.
+
+Every acknowledged record keeps two copies after each heal and three after each repair, every
+seal head covers the records acknowledged before it and never falls below an earlier seal head,
+and the history of the writers and an observer is checked for linearizability. After the last
+heal the stream must seal, serve every record, and accept the next append at the position after
+the seal head. The first writer's append after the takeover must be refused; it is checked outside
+the history because of the defect `combined_stale_fence_epoch` reproduces (ignored): a fenced
+writer can report a fence epoch older than a seal that already completed. The run prints the
+kinds that fired, every pair of fired kinds, and the number of distinct fired combinations, and with
+the default 48 seeds it requires every kind and the pinned combinations. It runs the number of seeds
+in `LOGKEEPER_SIM_COMBINED_SEEDS`, or `LOGKEEPER_SIM_SEEDS` when that is unset; CI runs 1,000, since
+a combined seed costs about three ordinary ones.
+
 Each seed gets a fresh current-thread Tokio executor with paused time and a
 seeded runtime RNG. The repository Cargo configuration enables Tokio's
 seeding API. Keep that configuration when replaying. The simulated network
@@ -68,8 +104,8 @@ loses the entire round. The surviving keeper files are then opened by the
 shipped replay code. The simulation uses ordinary fsync and injects its own
 media faults. The test inspects both the exact journal history and the
 number of physical copies of acknowledged bytes, including coverage of the
-published head at the reply. Async socket handling, file metadata crash
-points, and arbitrary combinations of faults are outside this bounded run.
+published head at the reply. Async socket handling and file metadata crash
+points are outside these bounded runs, and the combined run draws at most four fault kinds per seed.
 
 Run the controls in the worktree. The runner builds an isolated test executable
 and enables one mutation per invocation of the named test.

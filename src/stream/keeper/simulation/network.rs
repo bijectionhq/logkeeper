@@ -67,8 +67,10 @@ struct State {
     /// enrollments of the spares, certified by two journal members.
     journal: Vec<CertifiedLink>,
     isolated: Option<KeeperId>,
-    lost: Option<KeeperId>,
-    fault: Option<(KeeperId, Fault)>,
+    /// Keepers lost for good. A second loss follows a repair of the first.
+    lost: Vec<KeeperId>,
+    /// Faults armed on keepers, at most one per keeper.
+    faults: Vec<(KeeperId, Fault)>,
     random: u64,
     proposals: u128,
     sent: u64,
@@ -104,8 +106,8 @@ impl Network {
                 nodes: [None, None, None, None, None],
                 journal: Vec::new(),
                 isolated: None,
-                lost: None,
-                fault: None,
+                lost: Vec::new(),
+                faults: Vec::new(),
                 random: seed,
                 proposals: 0,
                 sent: 0,
@@ -156,7 +158,7 @@ impl Network {
             })
             .collect();
         state.journal.push(CertifiedLink { link, shares });
-        if state.nodes[slot(keeper)].is_none() && state.lost != Some(keeper) {
+        if state.nodes[slot(keeper)].is_none() && !state.lost.contains(&keeper) {
             state.nodes[slot(keeper)] = Some(self.open(keeper));
         }
     }
@@ -243,10 +245,18 @@ impl Network {
     pub(super) fn arm(&self, keeper: KeeperId, fault: Fault) {
         let mut state = self.state.lock();
         state.note(format_args!("arm {} {fault:?}", keeper.0));
-        assert!(state.fault.replace((keeper, fault)).is_none());
+        assert!(state.faults.iter().all(|(armed, _)| *armed != keeper));
+        state.faults.push((keeper, fault));
         if matches!(fault, Fault::Partition) {
             assert!(state.isolated.replace(keeper).is_none());
         }
+    }
+
+    /// Drop the armed faults that no request fired, and end any partition.
+    pub(super) fn heal(&self) {
+        let mut state = self.state.lock();
+        state.faults.clear();
+        state.isolated = None;
     }
 
     pub(super) fn isolate(&self, keeper: Option<KeeperId>) {
@@ -276,17 +286,7 @@ impl Network {
         let images = state.trace.as_mut().map(|trace| trace.images(&running));
         drop(running);
         let dir = self.root.path().join(keeper.0.to_string());
-        let mut frames = Vec::new();
-        for entry in fs::read_dir(dir.join("segments")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "seg") {
-                continue;
-            }
-            let bytes = fs::read(&path).unwrap();
-            let holding = frames_holding(&bytes, payload);
-            frames.extend(holding.into_iter().map(|body| (path.clone(), body)));
-        }
-        frames.sort_by_key(|(path, body)| (path.clone(), body.start));
+        let frames = wal_frames(&dir, payload);
         assert!(!frames.is_empty(), "no synced WAL frame holds the record to damage");
         let (path, body) = &frames[(pick % frames.len() as u64) as usize];
         let mut bytes = fs::read(path).unwrap();
@@ -314,6 +314,22 @@ impl Network {
         }
     }
 
+    /// Whether a WAL frame of `keeper` carries the entry that holds `payload`. A checkpoint
+    /// moves records out of the WAL.
+    /// Finish every running keeper's checkpoint, whose worker retires WAL segments off the
+    /// simulated schedule. Until a keeper next processes a request, its WAL files stay put.
+    pub(super) fn settle_checkpoints(&self) {
+        let mut state = self.state.lock();
+        for engine in state.nodes.iter_mut().flatten() {
+            engine.drain_checkpoints().unwrap();
+        }
+    }
+
+    pub(super) fn wal_holds(&self, keeper: KeeperId, payload: &Bytes) -> bool {
+        let _state = self.state.lock();
+        !wal_frames(&self.root.path().join(keeper.0.to_string()), payload).is_empty()
+    }
+
     /// Count `keeper`, whose durable images were `images`, as lost for good and start the learner.
     fn mark_lost(
         &self,
@@ -321,7 +337,8 @@ impl Network {
         keeper: KeeperId,
         images: Option<BTreeMap<StreamId, String>>,
     ) {
-        assert!(state.lost.replace(keeper).is_none(), "one lost keeper per run");
+        assert!(!state.lost.contains(&keeper), "{keeper:?} was lost twice");
+        state.lost.push(keeper);
         if let (Some(trace), Some(images)) = (&mut state.trace, images) {
             let absent = trace_image(None, KeeperId(0), &mut Vec::new());
             for before in images.values() {
@@ -329,15 +346,21 @@ impl Network {
             }
             trace.durable[slot(keeper)] = None;
         }
-        if state.nodes[slot(LEARNER)].is_none() {
+        if state.nodes[slot(LEARNER)].is_none() && !state.lost.contains(&LEARNER) {
             state.nodes[slot(LEARNER)] = Some(self.open(LEARNER));
         }
     }
 
     pub(super) fn restart_survivors(&self) {
+        self.restart(&ENSEMBLE);
+    }
+
+    /// Crash and reopen every keeper of `keepers` that is not lost, including one that
+    /// a fault already stopped.
+    pub(super) fn restart(&self, keepers: &[KeeperId]) {
         let mut state = self.state.lock();
-        for keeper in ENSEMBLE {
-            if state.lost == Some(keeper) {
+        for &keeper in keepers {
+            if state.lost.contains(&keeper) {
                 continue;
             }
             state.note(format_args!("restart {}", keeper.0));
@@ -443,7 +466,7 @@ impl Network {
             state.hit("reordering");
         }
         state.newest = state.newest.max(*serial);
-        if state.isolated == Some(*keeper) || state.lost == Some(*keeper) {
+        if state.isolated == Some(*keeper) || state.lost.contains(keeper) {
             return Err(TransportError::Unreachable);
         }
         let state = &mut *state;
@@ -859,10 +882,11 @@ impl Transport for Client {
             let (mut packet, delivery, response) = {
                 let mut state = network.state.lock();
                 state.sent += 1;
-                let fault = if state.fault.is_some_and(|(target, _)| target == keeper)
+                let armed = state.faults.iter().position(|(target, _)| *target == keeper);
+                let fault = if let Some(armed) = armed
                     && matches!(&request, Request::Append { entries, .. } if !entries.is_empty())
                 {
-                    let fault = state.fault.take().unwrap().1;
+                    let fault = state.faults.remove(armed).1;
                     state.hit(fault.name());
                     Some(fault)
                 } else {
@@ -946,6 +970,26 @@ pub(super) fn random(seed: &mut u64) -> u64 {
     bits ^ (bits >> 31)
 }
 
+
+/// The frames in the WAL segments under `dir` that carry an entry holding `payload`, in
+/// WAL order.
+fn wal_frames(dir: &std::path::Path, payload: &[u8]) -> Vec<(std::path::PathBuf, std::ops::Range<usize>)> {
+    let mut frames = Vec::new();
+    for entry in fs::read_dir(dir.join("segments")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "seg") {
+            continue;
+        }
+        // A finishing checkpoint retires segments.
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let holding = frames_holding(&bytes, payload);
+        frames.extend(holding.into_iter().map(|body| (path.clone(), body)));
+    }
+    frames.sort_by_key(|(path, body)| (path.clone(), body.start));
+    frames
+}
 
 /// The body ranges of the frames in `segment` that carry an entry holding `payload`.
 fn frames_holding(segment: &[u8], payload: &[u8]) -> Vec<std::ops::Range<usize>> {
