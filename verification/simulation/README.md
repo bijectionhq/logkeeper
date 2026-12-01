@@ -78,6 +78,25 @@ The receipt counts only witnessed stages. The opaque receipt record here models
 the bytes owned by Journal. The Flight integration covers receipt interpretation
 and return through RTDB and Bijection.
 
+### Portable reduced-core recovery record
+
+Use `LOGKEEPER_SIM_RECOVERY_RECORD_DIR=<new directory>` with the same exact
+retained-snapshot test to emit `logkeeper-recovery-record`. Its `record.json`
+names the original certified cut, the governing roster and the protected
+checkpoint, receipt and retained tail. Both observations use the same cut,
+eligible keeper IDs and surviving inventory except the single receipt copy
+removed in the refusal case. Recovery repairs the remaining checkpoint in both
+cases. The refusal case cannot restore or read the receipt.
+
+The record links the public `anchor.bin`, original and recovered inclusion proofs,
+and exact synthetic payload bytes returned by each eligible keeper. Authenticate
+an inclusion with `logkeeper journal verify-proof --anchor anchor.bin --proof FILE
+--cut 4` and independently compare the response's leaf and payload digests, cut
+root and certified ensemble. The original signed ensemble is at the head's
+`cut_authority_link`. Recovery evidence names the actual reachable subset and
+keeps the original and recovered certificates available for separate verification.
+The append bridge records both canonical signed cuts and the consistency path.
+
 ### Editable recovery workloads
 
 The semantic reducer works on named workload and fault steps. A deletion makes a

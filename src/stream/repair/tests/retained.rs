@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::stream::testing::FaultJournal;
 
+mod witness;
+
 const SNAPSHOT: &[u8] = b"checkpoint-at-1/independent-snapshot-bytes";
 const RECEIPT: &[u8] = b"receipt-only-at-3/original-registered-decision";
 const TAIL: &[u8] = b"tail-at-4/successor-needs-this-entry";
@@ -110,13 +112,26 @@ fn read_request(stream: StreamId, at: Lsn) -> Request {
 async fn committed_floor_on(cluster: &Cluster, stream: StreamId, keepers: &[KeeperId]) {
     let transport = cluster.transport(HARNESS_PRINCIPAL).unwrap();
     for &keeper in keepers {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if matches!(transport.call(keeper, Request::Check { stream, epoch: Epoch(0) }).await,
-                Ok(Reply::Checked(view)) if view.head == Lsn(4) && view.floor == Lsn(2)
+            let reply = transport
+                .call(
+                    keeper,
+                    Request::Check {
+                        stream,
+                        epoch: Epoch(0),
+                    },
+                )
+                .await;
+            if matches!(&reply, Ok(Reply::Checked(view)) if view.head == Lsn(4) && view.floor == Lsn(2)
                     && view.bookmark == Some(Lsn(2)) && view.replay == Some(ReplayBookmark { through: Lsn(1), at: Lsn(2) }))
             {
                 break;
             }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "eligible keeper {keeper:?} did not publish the retained cut: {reply:?}"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -124,7 +139,7 @@ async fn committed_floor_on(cluster: &Cluster, stream: StreamId, keepers: &[Keep
 
 /// Alter only this record's packed copies on a stopped keeper, then let its
 /// shipped scrub path discover the bad extent after reopening the index.
-async fn corrupt_packed_record(cluster: &mut Cluster, keeper: KeeperId, payload: &[u8]) {
+async fn corrupt_packed_records(cluster: &mut Cluster, keeper: KeeperId, payloads: &[&[u8]]) {
     cluster.stop(keeper).await.unwrap();
     cluster.restart(keeper).await.unwrap();
     let data = cluster.data_directory(keeper);
@@ -133,34 +148,43 @@ async fn corrupt_packed_record(cluster: &mut Cluster, keeper: KeeperId, payload:
             .unwrap()
             .map(|item| item.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
-            .filter(|path| {
-                fs::read(path)
-                    .is_ok_and(|bytes| bytes.windows(payload.len()).any(|window| window == payload))
-            })
+            .filter_map(|path| fs::read(&path).ok().map(|bytes| (path, bytes)))
             .collect();
-        if !packs.is_empty() {
-            break packs;
+        if payloads.iter().all(|payload| {
+            packs.iter().any(|(_, bytes)| {
+                bytes
+                    .windows(payload.len())
+                    .any(|window| window == *payload)
+            })
+        }) {
+            break packs.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     cluster.stop(keeper).await.unwrap();
-    let mut damaged = 0;
+    let mut damaged = vec![false; payloads.len()];
     for pack in packs {
         let Ok(mut bytes) = fs::read(&pack) else {
             continue;
         };
-        if let Some(at) = bytes
-            .windows(payload.len())
-            .position(|window| window == payload)
-        {
-            bytes[at] ^= 1;
+        let mut changed = false;
+        for (index, payload) in payloads.iter().enumerate() {
+            if let Some(at) = bytes
+                .windows(payload.len())
+                .position(|window| window == *payload)
+            {
+                bytes[at] ^= 1;
+                damaged[index] = true;
+                changed = true;
+            }
+        }
+        if changed {
             fs::write(pack, bytes).unwrap();
-            damaged += 1;
         }
     }
     assert!(
-        damaged > 0,
-        "a packed record must be damaged on the stopped medium"
+        damaged.into_iter().all(|was_damaged| was_damaged),
+        "every targeted record must be damaged"
     );
     cluster.restart(keeper).await.unwrap();
     while cluster.scrub_now(keeper).await.unwrap() == 0 {
@@ -168,19 +192,24 @@ async fn corrupt_packed_record(cluster: &mut Cluster, keeper: KeeperId, payload:
     }
 }
 
-async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize> {
-    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1).zones(ZONES).seed(seed))
+async fn retained_case(seed: u64, lose_receipt: bool) -> (BTreeMap<String, usize>, witness::Case) {
+    // Both histories use one original topology and one authenticated cut.
+    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1).zones(ZONES).seed(0))
         .await
         .unwrap();
     let writer = Arc::new(cluster.journal(APP).unwrap());
     let observer = cluster.journal(HARNESS_PRINCIPAL).unwrap();
+    let [a, b, lost] = cluster.anchor().ensemble().map(|member| member.keeper);
+    // Pin the chosen writer quorum, so third-lane publication can remain
+    // incomplete without changing which data can survive in either history.
+    cluster.partition(APP, lost);
     let stream = writer.create(cluster.genesis(700)).await.unwrap();
     let mut evidence = Evidence {
         seed,
         stream,
         events: Vec::new(),
     };
-    let voters = writer.ensemble(stream).await.unwrap();
+    assert_eq!(writer.ensemble(stream).await.unwrap(), [a, b, lost]);
     assert_eq!(writer.seal(stream, E1).await, Ok(Lsn(0)));
     assert_eq!(
         writer
@@ -236,6 +265,7 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
     );
 
     let mut original = Vec::new();
+    let mut original_proofs = Vec::new();
     for (at, payload) in [(2, SNAPSHOT), (3, RECEIPT), (4, TAIL)] {
         let proof = observer.inclusion(stream, Lsn(at), Lsn(4)).await.unwrap();
         let leaf = *proof.verify(cluster.anchor()).unwrap();
@@ -244,13 +274,14 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
             <[u8; 32]>::from(Sha256::digest(payload))
         );
         original.push(leaf);
+        original_proofs.push(proof);
     }
     let cut = observer.cut(stream, Lsn(4)).await.unwrap();
     writer
         .trim_with_bookmark(stream, E1, Lsn(1), Lsn(2))
         .await
         .unwrap();
-    committed_floor_on(&cluster, stream, &voters).await;
+    committed_floor_on(&cluster, stream, &[a, b]).await;
     assert_eq!(
         observer.read(stream, Lsn(1), 1, Duration::ZERO).await,
         Err(JournalError::Trimmed { floor: Lsn(2) })
@@ -259,7 +290,6 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
     drop(writer);
 
     // The core retains all required bytes collectively only in the positive case.
-    let [a, b, lost] = voters;
     cluster.lose(&[lost]).await.unwrap();
     cluster.stop(a).await.unwrap();
     cluster.restart(a).await.unwrap();
@@ -282,38 +312,36 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
         json!({"keeper": format!("{:032x}", a.0), "first": 2, "through": 4}),
     );
 
-    let corrupted_at_a = if lose_receipt {
-        (Lsn(3), RECEIPT)
+    let payloads_on_a: &[&[u8]] = if lose_receipt {
+        &[SNAPSHOT, RECEIPT]
     } else {
-        (Lsn(2), SNAPSHOT)
+        &[SNAPSHOT]
     };
-    corrupt_packed_record(&mut cluster, a, corrupted_at_a.1).await;
-    corrupt_packed_record(&mut cluster, b, RECEIPT).await;
+    corrupt_packed_records(&mut cluster, a, payloads_on_a).await;
+    corrupt_packed_records(&mut cluster, b, &[RECEIPT]).await;
     let transport = cluster.transport(HARNESS_PRINCIPAL).unwrap();
-    for (keeper, at) in [(a, corrupted_at_a.0), (b, Lsn(3))] {
-        let request = Request::Damaged {
-            cursor: StreamId(0),
-            max: DAMAGED_MAX,
-        };
-        assert_eq!(
-            transport.call(keeper, request).await,
-            Ok(Reply::Damaged {
-                streams: vec![(stream, vec![at])]
-            })
-        );
-        assert!(
-            !matches!(transport.call(keeper, read_request(stream, at)).await, Ok(Reply::Records { records, .. }) if !records.is_empty())
-        );
+    let core = witness::Core::observe(
+        &*transport,
+        &cut,
+        cluster.anchor(),
+        [a, b],
+        &original_proofs,
+    )
+    .await;
+    let missing = core.missing();
+    if lose_receipt {
+        assert_eq!(missing, [Lsn(3)]);
+    } else {
+        assert!(missing.is_empty());
     }
-    if !lose_receipt {
-        for (keeper, at, payload) in [(a, Lsn(3), RECEIPT), (b, Lsn(2), SNAPSHOT)] {
-            assert!(
-                matches!(transport.call(keeper, read_request(stream, at)).await,
-                Ok(Reply::Records { records, .. }) if records == [(at, Bytes::from_static(payload))])
-            );
-        }
-    }
-    evidence.reach("cold_media_damage_witnessed", json!({"checkpoint_and_receipt_recoverable": !lose_receipt, "missing_on_first": corrupted_at_a.0.0, "missing_on_second": 3}));
+    evidence.reach(
+        "cold_media_damage_witnessed",
+        json!({
+            "checkpoint_and_receipt_recoverable": missing.is_empty(),
+            "missing_on_first": if lose_receipt { json!([2, 3]) } else { json!([2]) },
+            "missing_on_second": 3,
+        }),
+    );
 
     let restored = cluster.restore_now().await.unwrap();
     let common = [
@@ -324,7 +352,7 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
         "cold_media_damage_witnessed",
     ];
     if lose_receipt {
-        assert_eq!(restored.restored, 0, "{restored:?}");
+        assert_eq!(restored.restored, 1, "{restored:?}");
         assert_eq!(restored.unrestored.len(), 2, "{restored:?}");
         assert!(
             restored
@@ -333,15 +361,33 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
                 .all(|(_, id, at, _)| *id == stream && *at == Lsn(3))
         );
         let cold = cluster.journal(APP).unwrap();
-        assert!(matches!(
-            cold.read(stream, Lsn(3), 1, Duration::ZERO).await,
-            Err(JournalError::Unavailable | JournalError::Corrupted)
-        ));
+        let refusal_code = match cold.read(stream, Lsn(3), 1, Duration::ZERO).await {
+            Err(JournalError::Unavailable) => "unavailable",
+            Err(JournalError::Corrupted) => "corrupted",
+            other => panic!("a missing authenticated receipt was not refused: {other:?}"),
+        };
         evidence.reach(
             "missing_receipt_refused",
-            json!({"outcome": "unrecoverable", "restored": 0, "position": 3}),
+            json!({
+                "outcome": "unrecoverable", "restored": restored.restored,
+                "position": 3, "refusal_code": refusal_code,
+            }),
         );
-        return evidence.require(&[common.as_slice(), &["missing_receipt_refused"]].concat());
+        let coverage =
+            evidence.require(&[common.as_slice(), &["missing_receipt_refused"]].concat());
+        return (
+            coverage,
+            witness::Case {
+                core,
+                cut,
+                anchor: cluster.anchor().clone(),
+                original: original_proofs,
+                recovered: vec![],
+                advance: None,
+                restored_records: restored.restored,
+                refusal_code: Some(refusal_code),
+            },
+        );
     }
     assert_eq!(restored.restored, 2, "{restored:?}");
     assert!(restored.unrestored.is_empty(), "{restored:?}");
@@ -382,20 +428,17 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
         "replacement_reopened_exact_cut",
         json!({"through": 4, "floor": 2, "bookmark": 2, "epoch": epoch.0}),
     );
+    let mut recovered_proofs = Vec::new();
     for ((at, payload), expected) in [(2, SNAPSHOT), (3, RECEIPT), (4, TAIL)]
         .into_iter()
         .zip(&original)
     {
         let page = cold.read(stream, Lsn(at), 1, Duration::ZERO).await.unwrap();
         assert_eq!(page.records, [(Lsn(at), Bytes::from_static(payload))]);
-        assert_eq!(
-            cold.inclusion(stream, Lsn(at), Lsn(4))
-                .await
-                .unwrap()
-                .verify(cluster.anchor())
-                .unwrap(),
-            expected
-        );
+        let proof = cold.inclusion(stream, Lsn(at), Lsn(4)).await.unwrap();
+        assert!(proof.cut.same_prefix(&cut));
+        assert_eq!(proof.verify(cluster.anchor()).unwrap(), expected);
+        recovered_proofs.push(proof);
     }
     evidence.reach(
         "exact_original_inclusions_recovered",
@@ -412,16 +455,13 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
         Ok(Lsn(5))
     );
     let advanced = cold.cut(stream, Lsn(5)).await.unwrap();
-    cold.consistency(cut, advanced)
-        .await
-        .unwrap()
-        .verify(cluster.anchor())
-        .unwrap();
+    let bridge = cold.consistency(cut.clone(), advanced).await.unwrap();
+    bridge.verify(cluster.anchor()).unwrap();
     evidence.reach(
         "new_append_bridges_original_cut",
         json!({"outcome": "converged", "position": 5}),
     );
-    evidence.require(
+    let coverage = evidence.require(
         &[
             common.as_slice(),
             &[
@@ -432,24 +472,47 @@ async fn retained_case(seed: u64, lose_receipt: bool) -> BTreeMap<String, usize>
             ],
         ]
         .concat(),
+    );
+    (
+        coverage,
+        witness::Case {
+            core,
+            cut,
+            anchor: cluster.anchor().clone(),
+            original: original_proofs,
+            recovered: recovered_proofs,
+            advance: Some(bridge),
+            restored_records: restored.restored,
+            refusal_code: None,
+        },
     )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpoint_and_retained_tail_have_exact_cluster_recovery_evidence() {
     let mut coverage = BTreeMap::<String, usize>::new();
+    let mut cases = Vec::new();
     for (seed, missing) in [(0, false), (1, true)] {
-        for (stage, count) in tokio::time::timeout(BUDGET, retained_case(seed, missing))
+        let (stages, case) = tokio::time::timeout(BUDGET, retained_case(seed, missing))
             .await
-            .unwrap_or_else(|_| panic!("retained snapshot seed {seed} timed out"))
-        {
+            .unwrap_or_else(|_| panic!("retained snapshot seed {seed} timed out"));
+        for (stage, count) in stages {
             *coverage.entry(stage).or_default() += count;
         }
+        cases.push(case);
     }
+    let [recovered, refused] = cases.try_into().ok().unwrap();
+    let bundle = std::env::var_os("LOGKEEPER_SIM_RECOVERY_RECORD_DIR").map(PathBuf::from);
+    witness::finish_pair(recovered, refused, bundle.as_deref());
+    let suite = if bundle.is_some() {
+        "logkeeper-recovery-record"
+    } else {
+        "logkeeper-retained-snapshot"
+    };
     eprintln!(
         "DST_RESULT {}",
         json!({
-            "schema_version": 1, "suite": "logkeeper-retained-snapshot", "status": "passed",
+            "schema_version": 1, "suite": suite, "status": "passed",
             "seed_first": 0, "seed_count": 2, "converged": 1, "unrecoverable": 1, "coverage": coverage,
         })
     );
