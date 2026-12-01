@@ -922,13 +922,13 @@ impl Engine {
                 observations.push(work);
                 continue;
             }
-            if let Request::FinishPublication { epoch, proposal, published, .. } = &work.request {
+            if let Request::FinishPublication { epoch, proposal, published, records, .. } = &work.request {
                 if changed.contains(&id) {
                     blocked.insert(id);
                     pending.push_back(work);
                     continue;
                 }
-                match self.finish_publication(id, *epoch, *proposal, published) {
+                match self.finish_publication(id, *epoch, *proposal, published, records) {
                     Ok(Ok((request, identity))) => {
                         work.request = request;
                         work.identity = identity;
@@ -1365,6 +1365,7 @@ impl Engine {
         epoch: Epoch,
         proposal: u128,
         published: &journal_history::Certificate,
+        records: &[Bytes],
     ) -> io::Result<Result<(Request, Identity), Reply>> {
         let Some(state) = self.streams.get(&stream) else {
             return Ok(Err(Reply::Refused(Refusal::NotFound)));
@@ -1408,12 +1409,12 @@ impl Engine {
             return Ok(Err(Reply::Checked(view.clone())));
         }
         if self.stages.blocks_publication(stream, epoch, through)
-            || self.ledger.accepted_root(stream, state, through, &mut self.wal.reader)?
+            || self.ledger.accepted_root(stream, state, through, (epoch, records), &mut self.wal.reader)?
                 != Some(head.root)
         {
             return Ok(Err(conflict()));
         }
-        let Some(at) = through.0.checked_add(1).map(Lsn) else {
+        let Some(at) = (through.0 - records.len() as u64).checked_add(1).map(Lsn) else {
             return Ok(Err(conflict()));
         };
         // Log the existing publication transition once its extra admission checks pass.
@@ -1421,7 +1422,7 @@ impl Engine {
             stream,
             epoch,
             at,
-            entries: Vec::new(),
+            entries: records_entries(records.to_vec()),
             head: through,
             chain_head: head.link,
             certified: None,

@@ -1081,6 +1081,8 @@ request_messages! {
         proposal: Bytes => id,
         #[prost(message, optional, tag = "3")]
         published: Option<CertificateFrame> => certificate,
+        #[prost(bytes = "bytes", repeated, tag = "4")]
+        records: Vec<Bytes> => clone,
     },
     Restore [stream] = "31" {
         #[prost(fixed64, tag = "1")]
@@ -1933,6 +1935,7 @@ mod tests {
                 epoch,
                 proposal: 7,
                 published: signed(stream, 1),
+                records: vec![Bytes::from_static(b"record")],
             },
             Request::Recover {
                 stream,

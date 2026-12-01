@@ -163,12 +163,14 @@ pub enum Request {
     HeadShare {
         stream: StreamId,
     },
-    /// Finish publication of a matching accepted prefix under an unchanged promise.
+    /// Finish publication of a proved prefix under an unchanged promise.
+    /// `records` holds the missing ordinary records at the end of the cut.
     FinishPublication {
         stream: StreamId,
         epoch: Epoch,
         proposal: u128,
         published: Certificate,
+        records: Vec<Bytes>,
     },
     /// Fetch accepted history under the current promise, including above `head`.
     Recover {

@@ -153,7 +153,7 @@ pub(super) async fn recover_published_prefix(io: &Io, stream: &Stream) -> Result
                 && other.synced == view.synced
                 && other.chain_head == view.chain_head
                 && other.chain_tail == view.chain_tail
-                && other.head < view.head && other.tail >= view.head
+                && other.head < view.head
         }).collect::<Vec<_>>();
         if targets.is_empty() {
             continue;
@@ -170,13 +170,18 @@ pub(super) async fn recover_published_prefix(io: &Io, stream: &Stream) -> Result
         }
 
         // HeadShare came from the enrolled publisher's live connection.
-        let mut finish = FuturesUnordered::from_iter(targets.into_iter().map(|(target, _)| {
-            io.call(*target, Request::FinishPublication {
-                stream: stream.id,
-                epoch: *epoch,
-                proposal: *proposal,
-                published: published.clone(),
-            })
+        let mut finish = FuturesUnordered::from_iter(targets.into_iter().map(|(target, other)| {
+            let published = &published;
+            async move {
+                let records = copy_published_tail(io, stream.id, *keeper, other.tail, view.head).await?;
+                io.call(*target, Request::FinishPublication {
+                    stream: stream.id,
+                    epoch: *epoch,
+                    proposal: *proposal,
+                    published: published.clone(),
+                    records,
+                }).await
+            }
         }));
         while let Some(reply) = finish.next().await {
             if matches!(reply, Ok(Reply::Appended { .. } | Reply::Checked(_))) {
@@ -185,6 +190,36 @@ pub(super) async fn recover_published_prefix(io: &Io, stream: &Stream) -> Result
         }
     }
     Err(JournalError::Unavailable)
+}
+
+async fn copy_published_tail(
+    io: &Io,
+    stream: StreamId,
+    publisher: KeeperId,
+    accepted: Lsn,
+    through: Lsn,
+) -> Result<Vec<bytes::Bytes>> {
+    let count = through.0.saturating_sub(accepted.0);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let count = u32::try_from(count).ok().filter(|count| *count <= 4096)
+        .ok_or(JournalError::Unavailable)?;
+    let from = Lsn(accepted.0 + 1);
+    let Reply::Records { records, .. } = io.call(publisher, Request::Read {
+        stream,
+        from,
+        max: count,
+        wait_ms: 0,
+    }).await? else {
+        return Err(JournalError::Unavailable);
+    };
+    if records.len() != count as usize || records.iter().enumerate()
+        .any(|(i, (at, _))| at.0 != from.0 + i as u64)
+    {
+        return Err(JournalError::Unavailable);
+    }
+    Ok(records.into_iter().map(|(_, record)| record).collect())
 }
 
 async fn retained(io: &Io, operation: Observer) -> Result<ObservedHead> {

@@ -1045,15 +1045,20 @@ async fn fresh_head_requires_publication_after_quorum_acceptance_and_writer_loss
 
 #[tokio::test]
 async fn recover_split_publication_over_tls() {
-    check_split_publication(true).await;
+    check_split_publication(true, false).await;
 }
 
 #[tokio::test]
 async fn recover_split_publication_after_restarting_the_lagging_keeper() {
-    check_split_publication(false).await;
+    check_split_publication(false, false).await;
 }
 
-async fn check_split_publication(tls: bool) {
+#[tokio::test]
+async fn recover_split_publication_when_the_new_quorum_lacks_a_copy() {
+    check_split_publication(true, true).await;
+}
+
+async fn check_split_publication(tls: bool, missing_bytes: bool) {
     use crate::stream::{testing::{Cluster, Options}, wire::{Reply, Request}};
     use journal_history::History;
 
@@ -1088,27 +1093,62 @@ async fn check_split_publication(tls: bool) {
     let Ok(Reply::Checked(b)) = transport.call(lagging, check.clone()).await else { panic!("lagging view") };
     assert_eq!((a.tail, a.head, b.tail, b.head), (Lsn(1), Lsn(1), Lsn(1), Lsn(0)));
     assert_eq!(candidate.published_prefix(stream).await.err(), Some(JournalError::Unavailable));
-    if !tls {
+    let old = if missing_bytes {
+        drop(old);
+        None
+    } else {
+        Some(old)
+    };
+    let lagging = if missing_bytes {
         cluster.stop(lagging).await.unwrap();
-        cluster.restart(lagging).await.unwrap();
-    }
+        cluster.restart(absent).await.unwrap();
+        assert_eq!(cluster.keeper_frontiers(absent, stream).await.unwrap(), (Lsn(0), Lsn(0)));
+        absent
+    } else {
+        if !tls {
+            cluster.stop(lagging).await.unwrap();
+            cluster.restart(lagging).await.unwrap();
+        }
+        lagging
+    };
 
     let Ok(Reply::HeadShare(published)) = transport.call(publisher, Request::HeadShare { stream }).await else {
         panic!("publisher has its share")
     };
     let proposal = a.promised.as_ref().unwrap().2;
-    let stale = Request::FinishPublication { stream, epoch: E1, proposal: proposal ^ 1, published };
+    let stale = Request::FinishPublication {
+        stream,
+        epoch: E1,
+        proposal: proposal ^ 1,
+        published: published.clone(),
+        records: Vec::new(),
+    };
     assert!(matches!(transport.call(lagging, stale).await, Ok(Reply::Refused(_))));
+    if missing_bytes {
+        let wrong = Request::FinishPublication {
+            stream,
+            epoch: E1,
+            proposal,
+            published,
+            records: vec![record("different bytes")],
+        };
+        assert!(matches!(transport.call(lagging, wrong).await, Ok(Reply::Refused(_))));
+        assert_eq!(cluster.keeper_frontiers(lagging, stream).await.unwrap(), (Lsn(0), Lsn(0)));
+    }
     assert_eq!(candidate.recover_published_prefix(stream).await.unwrap().through, Lsn(1));
-    let Ok(Reply::Checked(b)) = transport.call(lagging, check).await else { panic!("repaired view") };
+    let fresh = cluster.transport(CANDIDATE).unwrap();
+    let result = fresh.call(lagging, check).await;
+    let Ok(Reply::Checked(b)) = result else { panic!("repaired view: {result:?}") };
     assert_eq!((b.head, b.promised), (Lsn(1), a.promised));
     assert_eq!(candidate.head(stream).await, Ok(Lsn(1)));
     assert_eq!(candidate.read(stream, Lsn(1), 1, Duration::ZERO).await.unwrap().records, [(Lsn(1), entry.clone())]);
     assert!(candidate.cut(stream, Lsn(1)).await.is_ok());
 
-    cluster.heal();
-    assert_eq!(old.append(stream, E1, Lsn(1), vec![entry]).await, Ok(Lsn(1)));
-    assert_eq!(old.append(stream, E1, Lsn(2), vec![record("continued")]).await, Ok(Lsn(2)));
+    if let Some(old) = old {
+        cluster.heal();
+        assert_eq!(old.append(stream, E1, Lsn(1), vec![entry]).await, Ok(Lsn(1)));
+        assert_eq!(old.append(stream, E1, Lsn(2), vec![record("continued")]).await, Ok(Lsn(2)));
+    }
     cluster.stop(publisher).await.unwrap();
     assert_eq!(candidate.recover_published_prefix(stream).await.err(), Some(JournalError::Unavailable));
 }

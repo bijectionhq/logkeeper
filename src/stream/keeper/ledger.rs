@@ -293,16 +293,21 @@ impl Ledger {
         Ok(Some(frontier.root()))
     }
 
-    /// Extend the durable published frontier with the exact accepted leaves.
+    /// Extend the published frontier with retained acceptances and the proposed repair bytes.
     pub(super) fn accepted_root(
         &mut self,
         id: StreamId,
         state: &Stream,
         through: Lsn,
+        repair: (Epoch, &[Bytes]),
         reader: &mut ExtentReader,
     ) -> io::Result<Option<Digest>> {
+        let (epoch, copied) = repair;
         let span = through.0.saturating_sub(state.view.head.0);
-        if span == 0 || span > FRONTIER_INTERVAL || through > state.view.tail {
+        if span == 0
+            || span > FRONTIER_INTERVAL
+            || through.0.saturating_sub(state.view.tail.0) != copied.len() as u64
+        {
             return Ok(None);
         }
         self.ingest_durable(id, state, reader)?;
@@ -312,14 +317,24 @@ impl Ledger {
         }
         let mut roots = file.frontiers.clone();
         let mut bytes = 0usize;
-        for at in state.view.head.0 + 1..=through.0 {
-            let at = Lsn(at);
-            let Some(record) = state.record(at) else { return Ok(None); };
-            bytes = bytes.saturating_add(record.len());
-            if bytes > codec::PAGE_BYTES {
-                return Ok(None);
-            }
-            roots.push(&leaf_of(state, id, at, reader)?);
+        for position in state.view.head.0 + 1..=through.0 {
+            let at = Lsn(position);
+            let leaf = if at <= state.view.tail {
+                let Some(record) = state.record(at) else { return Ok(None); };
+                bytes = bytes.saturating_add(record.len());
+                if bytes > codec::PAGE_BYTES {
+                    return Ok(None);
+                }
+                leaf_of(state, id, at, reader)?
+            } else {
+                let record = &copied[(position - state.view.tail.0 - 1) as usize];
+                bytes = bytes.saturating_add(record.len());
+                if bytes > codec::PAGE_BYTES {
+                    return Ok(None);
+                }
+                leaf_from(id, at, epoch, false, record.clone())?
+            };
+            roots.push(&leaf);
         }
         Ok(Some(roots.history.root()))
     }
