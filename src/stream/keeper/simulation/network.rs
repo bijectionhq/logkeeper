@@ -851,6 +851,8 @@ fn trace_row(
         | Request::Consistency { .. }
         | Request::HeadShare { .. }
         | Request::Discard { .. }
+        | Request::Damaged { .. }
+        | Request::Restore { .. }
         | Request::Enrollment => {
             unreachable!("the trace schema covers ordinary operations")
         }
@@ -906,6 +908,8 @@ fn trace_row(
             | Reply::Path { .. }
             | Reply::Consistency { .. }
             | Reply::Discarded
+            | Reply::Damaged { .. }
+            | Reply::Restored
             | Reply::Enrollment { .. } => {
                 unreachable!("the trace schema covers ordinary operations")
             }

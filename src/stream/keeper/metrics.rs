@@ -60,6 +60,7 @@ pub(super) struct Metrics {
     requests: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     corrupt: AtomicU64,
     scrub: ScrubCounters,
+    repaired: AtomicU64,
 }
 
 /// The scrubber's progress and findings.
@@ -80,6 +81,7 @@ impl Metrics {
             requests: Mutex::default(),
             corrupt: AtomicU64::new(0),
             scrub: ScrubCounters::default(),
+            repaired: AtomicU64::new(0),
         }
     }
 
@@ -142,6 +144,11 @@ impl Metrics {
         self.scrub.findings[finding as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One damaged record rewritten durably from a restored copy.
+    pub(super) fn repaired(&self) {
+        self.repaired.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn render(&self, gauges: Option<&Gauges>) -> String {
         let mut out = String::new();
         self.round.render(
@@ -175,6 +182,17 @@ impl Metrics {
             self.corrupt.load(Ordering::Relaxed)
         );
         self.scrub.render(&mut out);
+        family(
+            &mut out,
+            "logkeeper_repaired_records_total",
+            "counter",
+            "Damaged committed records rewritten durably from a copy whose leaf matched the ledger.",
+        );
+        let _ = writeln!(
+            out,
+            "logkeeper_repaired_records_total {}",
+            self.repaired.load(Ordering::Relaxed)
+        );
         // A failed statvfs leaves the disk families out, which the disk
         // alerts read as absent rather than as an empty volume.
         if let (Ok(free), Ok(total)) = (
@@ -291,6 +309,8 @@ fn kind(request: &Request) -> &'static str {
         Request::SampleClock { .. } => "sample_clock",
         Request::List { .. } => "list",
         Request::Discard { .. } => "discard",
+        Request::Damaged { .. } => "damaged",
+        Request::Restore { .. } => "restore",
         Request::Enrollment => "enrollment",
         Request::Envelope(_) => "envelope",
     }
@@ -389,6 +409,7 @@ pub(super) struct Gauges {
     ledger_incomplete: u64,
     certified_lag_max: u64,
     quarantined: u64,
+    damaged: u64,
     /// Newest, referenced and unreferenced history keys.
     keys: [u64; 3],
 }
@@ -399,6 +420,7 @@ impl Engine {
         let mut used_max = 0;
         let mut ledger_incomplete = 0;
         let mut certified_lag_max = 0;
+        let mut damaged = 0;
         let mut named = HashSet::new();
         for (&id, state) in &self.streams {
             let role = if state.deleted {
@@ -417,6 +439,7 @@ impl Engine {
                 continue;
             }
             used_max = used_max.max(state.bytes);
+            damaged += state.damaged.len() as u64;
             ledger_incomplete += u64::from(self.ledger.known_incomplete(id, state));
             let certified = match state.view.certified.as_ref().map(|c| &c.statement) {
                 Some(journal_history::Statement::Head(head)) => head.size,
@@ -446,6 +469,7 @@ impl Engine {
             ledger_incomplete,
             certified_lag_max,
             quarantined: self.wal.quarantined.len() as u64,
+            damaged,
             keys: [1, referenced, older.len() as u64 - referenced],
         }
     }
@@ -514,6 +538,12 @@ impl Gauges {
             "logkeeper_quarantined_streams",
             "Streams this keeper lost to a damaged WAL frame and answers NotFound for.",
             self.quarantined,
+        );
+        gauge(
+            out,
+            "logkeeper_damaged_records",
+            "Committed records the scrub found damaged that no client has restored yet.",
+            self.damaged,
         );
         family(
             out,

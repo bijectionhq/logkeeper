@@ -84,6 +84,7 @@ fn sample_gauges() -> Gauges {
         ledger_incomplete: 1,
         certified_lag_max: 9,
         quarantined: 1,
+        damaged: 4,
         keys: [1, 1, 2],
     }
 }
@@ -115,6 +116,8 @@ fn renders_every_keeper_family_once_with_help_and_type() {
         "logkeeper_scrub_bytes_total",
         "logkeeper_scrub_passes_total",
         "logkeeper_scrub_last_pass_timestamp_seconds",
+        "logkeeper_repaired_records_total",
+        "logkeeper_damaged_records",
         "logkeeper_history_keys",
     ];
     assert_eq!(
@@ -159,6 +162,8 @@ fn renders_every_keeper_family_once_with_help_and_type() {
         2.0
     );
     assert_eq!(value(&text, "logkeeper_stream_quota_used_ratio_max"), 0.25);
+    assert_eq!(value(&text, "logkeeper_damaged_records"), 4.0);
+    assert_eq!(value(&text, "logkeeper_repaired_records_total"), 0.0);
     assert_eq!(
         value(&text, "logkeeper_wal_uncheckpointed_limit_bytes"),
         wal::MAX_WAL_SUFFIX_BYTES as f64

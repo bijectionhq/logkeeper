@@ -96,7 +96,7 @@ pub struct Config {
     #[serde(default)]
     pub sync_mode: SyncMode,
     /// The background scrub of acknowledged data: on by default at 32 MiB/s,
-    /// one pass a day. It only reports damage.
+    /// one pass a day. It reports damage and changes no data.
     #[serde(default)]
     pub scrub: Scrub,
 }
@@ -329,7 +329,7 @@ impl Access {
             // Public keys and a zone: any authorized client may build a roster.
             Request::Enrollment => self.can_read || self.can_write,
             // Listing exposes every stream ID on the keeper, so only writers may enumerate.
-            Request::List { .. } => self.can_write,
+            Request::List { .. } | Request::Damaged { .. } => self.can_write,
             Request::Envelope(_) => false,
             _ => self.can_write,
         }

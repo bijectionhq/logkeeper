@@ -309,6 +309,12 @@ impl Writer {
         }
     }
 
+    /// The leaf of the committed record at `at`, verified against the anchor
+    /// under the smallest certified head that covers it.
+    pub(crate) async fn certified_leaf(&self, stream: StreamId, at: Lsn) -> Result<Leaf> {
+        Ok(self.inclusion_covering(stream, at).await?.leaf)
+    }
+
     /// The leaf at `at` and its path under `cut`, from the first keeper whose
     /// answer verifies.
     async fn prove(&self, known: &Known, cut: &Cut, at: Lsn) -> Result<Inclusion> {

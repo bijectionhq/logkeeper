@@ -6,16 +6,16 @@ use crate::stream::keeper::{
     state::Payload,
 };
 
-fn scrub_pass(test: &mut Harness) -> scrub::Pass {
+pub(super) fn scrub_pass(test: &mut Harness) -> scrub::Pass {
     let metrics = Arc::clone(&test.engine.metrics);
     scrub::pass(&mut test.engine, test.dir.path(), &metrics, &mut Pacer::unpaced())
 }
 
-fn exposition(test: &Harness) -> String {
+pub(super) fn exposition(test: &Harness) -> String {
     test.engine.metrics.render(None)
 }
 
-fn sample(text: &str, series: &str) -> u64 {
+pub(super) fn sample(text: &str, series: &str) -> u64 {
     text.lines()
         .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
         .unwrap_or_else(|| panic!("no sample {series} in\n{text}"))
@@ -24,7 +24,7 @@ fn sample(text: &str, series: &str) -> u64 {
 }
 
 /// Flip one bit of the first occurrence of `needle` in the file at `path`.
-fn flip(path: &Path, needle: &[u8]) -> Vec<u8> {
+pub(super) fn flip(path: &Path, needle: &[u8]) -> Vec<u8> {
     let mut bytes = fs::read(path).unwrap();
     let at = bytes
         .windows(needle.len())

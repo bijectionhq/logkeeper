@@ -606,6 +606,8 @@ mod implementation {
             | Request::Path { .. }
             | Request::Consistency { .. }
             | Request::List { .. }
+            | Request::Damaged { .. }
+            | Request::Restore { .. }
             | Request::Enrollment
             | Request::StageOriginal { .. }
             | Request::SampleClock { .. } => refuse(Refusal::Unauthorized),

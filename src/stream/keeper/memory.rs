@@ -60,6 +60,8 @@ impl Memory {
                 | Request::Path { .. }
                 | Request::Consistency { .. }
                 | Request::HeadShare { .. }
+                | Request::Damaged { .. }
+                | Request::Restore { .. }
         ) {
             return Reply::Refused(Refusal::Unauthorized);
         }

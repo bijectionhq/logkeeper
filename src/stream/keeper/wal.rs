@@ -679,8 +679,10 @@ impl Wal {
             || index.compaction_due()
             || self.dirty.iter().any(|id| states[id].deleted);
         self.dirty.clear();
-        // When startup already switched segments, its empty WAL can be the boundary.
-        let next = if self.bytes == 0 && !(rewrite && index.references(self.sequence)) {
+        // When startup already switched segments, its empty WAL can be the
+        // boundary, unless a pack already took its number: a rewrite or a
+        // restored record writes a new pack without new WAL bytes.
+        let next = if self.bytes == 0 && !index.references(self.sequence) {
             self.sequence
         } else {
             self.open_next_segment(false)?

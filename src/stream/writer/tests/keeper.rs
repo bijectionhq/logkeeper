@@ -137,6 +137,8 @@ impl Kind {
             | Request::Path { .. }
             | Request::Consistency { .. }
             | Request::Discard { .. }
+            | Request::Damaged { .. }
+            | Request::Restore { .. }
             | Request::Enrollment => {
                 unreachable!("this fixture exercises ordinary operations")
             }

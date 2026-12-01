@@ -41,7 +41,7 @@ pub(super) async fn read_frame(channel: &mut (impl AsyncRead + Unpin)) -> io::Re
 pub(super) fn stream(request: &Request) -> StreamId {
     match *request {
         Request::Create { ref genesis, .. } => genesis.stream_id(),
-        Request::List { cursor, .. } => cursor,
+        Request::List { cursor, .. } | Request::Damaged { cursor, .. } => cursor,
         Request::Seal { stream, .. }
         | Request::Sync { stream, .. }
         | Request::Append { stream, .. }
@@ -58,6 +58,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::Consistency { stream, .. }
         | Request::Discard { stream, .. }
         | Request::SampleClock { stream, .. }
+        | Request::Restore { stream, .. }
         | Request::StageOriginal { stream, .. } => stream,
         // An envelope names no stream. The keeper splits it before any per-stream rule.
         Request::Envelope(_) => StreamId(0),
@@ -716,7 +717,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -1055,13 +1056,23 @@ request_messages! {
         #[prost(message, optional, tag = "1")]
         authority: Option<AuthorityFrame> => authority,
     },
+    Damaged [cursor] = "30" {
+        #[prost(uint32, tag = "1")]
+        max: u32 => copy,
+    },
+    Restore [stream] = "31" {
+        #[prost(fixed64, tag = "1")]
+        at: u64 => position,
+        #[prost(bytes = "bytes", tag = "2")]
+        record: Bytes => clone,
+    },
 }
 
 #[derive(Clone, Message)]
 struct ReplyFrame {
     #[prost(
         oneof = "ReplyBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "1, 2, 3, 4, 5, 6, 7, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     body: Option<ReplyBody>,
     /// A `Reply::Envelope`. Exclusive with `body`.
@@ -1111,6 +1122,10 @@ enum ReplyBody {
     HeadShare(CertificateFrame),
     #[prost(message, tag = "26")]
     ClockSample(ClockSampleFrame),
+    #[prost(message, tag = "27")]
+    Damaged(DamagedListing),
+    #[prost(message, tag = "28")]
+    Restored(Empty),
 }
 
 #[derive(Clone, Message)]
@@ -1221,6 +1236,20 @@ struct Listed {
     stream: Bytes,
     #[prost(bytes = "bytes", repeated, tag = "2")]
     ensemble: Vec<Bytes>,
+}
+
+#[derive(Clone, Message)]
+struct DamagedListing {
+    #[prost(message, repeated, tag = "1")]
+    streams: Vec<DamagedStream>,
+}
+
+#[derive(Clone, Message)]
+struct DamagedStream {
+    #[prost(bytes = "bytes", tag = "1")]
+    stream: Bytes,
+    #[prost(fixed64, repeated, tag = "2")]
+    positions: Vec<u64>,
 }
 
 #[derive(Clone, Message)]
@@ -1395,6 +1424,16 @@ impl From<&Reply> for ReplyFrame {
                 sample: Bytes::copy_from_slice(&sample.encode()),
             }),
             Reply::Discarded => ReplyBody::Discarded(Empty {}),
+            Reply::Damaged { streams } => ReplyBody::Damaged(DamagedListing {
+                streams: streams
+                    .iter()
+                    .map(|(stream, positions)| DamagedStream {
+                        stream: encode_id(stream.0),
+                        positions: positions.iter().map(|at| at.0).collect(),
+                    })
+                    .collect(),
+            }),
+            Reply::Restored => ReplyBody::Restored(Empty {}),
             Reply::Enrollment {
                 enrolled,
                 admission,
@@ -1528,6 +1567,22 @@ impl TryFrom<ReplyFrame> for Reply {
                         .ok_or_else(|| invalid("invalid clock sample"))?,
                 ),
                 ReplyBody::Discarded(_) => Self::Discarded,
+                ReplyBody::Damaged(body) => Self::Damaged {
+                    streams: body
+                        .streams
+                        .into_iter()
+                        .map(|damaged| {
+                            if damaged.positions.len() > DAMAGED_PER_STREAM {
+                                return Err(invalid("too many damaged positions"));
+                            }
+                            Ok((
+                                StreamId(decode_id(&damaged.stream)?),
+                                damaged.positions.into_iter().map(Lsn).collect(),
+                            ))
+                        })
+                        .collect::<io::Result<_>>()?,
+                },
+                ReplyBody::Restored(_) => Self::Restored,
                 ReplyBody::Enrollment(body) => {
                     let key = |bytes: &[u8]| -> io::Result<[u8; 32]> {
                         bytes
@@ -1900,6 +1955,15 @@ mod tests {
                 stream,
                 authority: authority(stream),
             },
+            Request::Damaged {
+                cursor: stream,
+                max: 64,
+            },
+            Request::Restore {
+                stream,
+                at: Lsn(4),
+                record: Bytes::from_static(b"restored"),
+            },
             Request::Enrollment,
         ]
     }
@@ -1973,6 +2037,10 @@ mod tests {
                 signature: [8; 64],
             }),
             Reply::Discarded,
+            Reply::Damaged {
+                streams: vec![(stream, vec![Lsn(2), Lsn(9)]), (StreamId(7), vec![Lsn(1)])],
+            },
+            Reply::Restored,
             Reply::Enrollment {
                 enrolled: journal_history::Enrolled {
                     member: journal_history::Member {

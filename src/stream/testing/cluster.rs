@@ -25,7 +25,7 @@ use super::{
 use crate::stream::{
     journal,
     keeper::{self, Keeper, Limits},
-    repair::{Repairer, Report},
+    repair::{Repairer, Report, Restorations},
     timed::TimedOriginalClock,
     transport::{self, Credentials, HistoryConfig, SyncMode, TcpTransport},
     wire::{KeeperId, Reply, Request, Transport},
@@ -785,6 +785,31 @@ impl Cluster {
         let writer = self.journal(HARNESS_PRINCIPAL)?;
         let repairer = Repairer::new(transport, writer, self.ids(), Duration::ZERO);
         Ok(repairer.repair(lost, &[]).await)
+    }
+
+    /// One repairer pass that restores every damaged record a keeper lists
+    /// from another member.
+    pub async fn restore_now(&self) -> io::Result<Restorations> {
+        let transport = self.transport(HARNESS_PRINCIPAL)?;
+        let writer = self.journal(HARNESS_PRINCIPAL)?;
+        let repairer = Repairer::new(transport, writer, self.ids(), Duration::ZERO);
+        Ok(repairer.restore_damaged(&[]).await)
+    }
+
+    /// One unpaced scrub pass on the in-memory `keeper` now, returning its
+    /// findings. Each damaged committed record it finds is listed by
+    /// `Damaged` until it is restored.
+    pub async fn scrub_now(&self, keeper: KeeperId) -> io::Result<u64> {
+        let Backend::Memory(nodes) = &self.backend else {
+            return Err(invalid("scrub_now needs the in-memory cluster"));
+        };
+        let keeper = nodes
+            .keepers
+            .lock()
+            .get(&keeper)
+            .and_then(|node| node.keeper.clone())
+            .ok_or_else(|| invalid("the keeper is not running"))?;
+        keeper.scrub_now().await
     }
 
     /// Takes `stream` over with the harness identity at a fresh epoch, so

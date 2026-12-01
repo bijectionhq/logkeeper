@@ -18,6 +18,12 @@ pub use journal_history::{
 /// Most entries in one `Reply::Listed`.
 pub const LIST_MAX: u32 = 4096;
 
+/// Most streams in one `Reply::Damaged`.
+pub const DAMAGED_MAX: u32 = 256;
+
+/// Most damaged positions a keeper keeps, and reports, for one stream.
+pub const DAMAGED_PER_STREAM: usize = 1024;
+
 /// The keeper log's unit of acceptance. A run of records takes one LSN per
 /// record; a link takes none and records `at`, the LSN of the record before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +227,20 @@ pub enum Request {
         stream: StreamId,
         authority: Authority,
     },
+    /// Enumerate the committed records this keeper found damaged and has not
+    /// restored, in ascending stream order after the exclusive `cursor`.
+    Damaged {
+        cursor: StreamId,
+        max: u32,
+    },
+    /// Replace the stored bytes of the committed record at `at` with `record`,
+    /// its stored form. Accepted only when `record`'s leaf equals the leaf this
+    /// keeper's ledger holds for that position.
+    Restore {
+        stream: StreamId,
+        at: Lsn,
+        record: Bytes,
+    },
     /// Node-level envelope: independent single-stream requests from one client process,
     /// decided in arrival order in one durable keeper round. Never nested or empty.
     Envelope(Vec<Request>),
@@ -372,6 +392,13 @@ pub enum Reply {
         streams: Vec<(StreamId, [KeeperId; 3])>,
     },
     Discarded,
+    /// Streams with damaged committed records, each with its damaged positions in
+    /// ascending order. Fewer than `max` streams ends the listing.
+    Damaged {
+        streams: Vec<(StreamId, Vec<Lsn>)>,
+    },
+    /// The record holds the restored bytes durably.
+    Restored,
     /// The answer to `Enrollment`: the keeper's newest history key, its
     /// attestation key and zone, and its signature over
     /// `Statement::Admission { previous: [0; 32], member }`.

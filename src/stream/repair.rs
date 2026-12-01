@@ -8,14 +8,20 @@
 //! mechanism, not two. It then sends `Discard` to the orphan learners that a
 //! failed change left behind and to the departed member.
 //!
+//! It also restores the records a keeper's scrub found damaged: it lists them
+//! with `Damaged`, reads each from another member, checks the copy against
+//! the record's certified leaf and sends it back with `Restore`.
+//!
 //! Safety rests on the keeper rules alone: epochs fence other proposers,
-//! including a live writer that was only quiet, and a keeper accepts a
-//! `Discard` only against a verified chain that excludes it. Time only
-//! decides when to start. The repairer keeps no state between passes.
+//! including a live writer that was only quiet, a keeper accepts a
+//! `Discard` only against a verified chain that excludes it, and a `Restore`
+//! only for bytes whose leaf equals its own ledger's. Time only decides when
+//! to start. The repairer keeps no state between passes.
 
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use futures::{StreamExt, future::join_all, stream, stream::FuturesUnordered};
+use sha2::{Digest as _, Sha256};
 use journal_contract::{Journal, JournalError};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
@@ -81,6 +87,17 @@ impl Report {
             })
             .count()
     }
+}
+
+/// What one restoration pass did with the damaged records keepers listed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Restorations {
+    /// Records a keeper now holds again durably.
+    pub restored: usize,
+    /// Records still damaged, each with the keeper and why.
+    pub unrestored: Vec<(KeeperId, StreamId, Lsn, String)>,
+    /// Keepers whose listing could not be completed this pass.
+    pub incomplete_listings: Vec<KeeperId>,
 }
 
 /// The repairer's gauges (section 12.3): the snapshot of its latest passes.
@@ -423,6 +440,105 @@ impl Repairer {
         .into_iter()
         .flatten()
         .all(|view| view.idle_ms >= idle_ms)
+    }
+
+    /// One restoration pass over every keeper but `unavailable`: list the
+    /// records each found damaged and restore each from another member.
+    pub async fn restore_damaged(&self, unavailable: &[KeeperId]) -> Restorations {
+        let mut report = Restorations::default();
+        for &keeper in self.keepers.iter().filter(|keeper| !unavailable.contains(keeper)) {
+            let mut cursor = StreamId(0);
+            loop {
+                let request = Request::Damaged {
+                    cursor,
+                    max: DAMAGED_MAX,
+                };
+                let reply = tokio::time::timeout(
+                    driver::RPC_TIMEOUT,
+                    self.transport.call(keeper, request),
+                )
+                .await;
+                let Ok(Ok(Reply::Damaged { streams })) = reply else {
+                    report.incomplete_listings.push(keeper);
+                    break;
+                };
+                for (stream, positions) in &streams {
+                    for &at in positions {
+                        match self.restore(keeper, *stream, at, unavailable).await {
+                            Ok(()) => report.restored += 1,
+                            Err(why) => report.unrestored.push((keeper, *stream, at, why)),
+                        }
+                    }
+                }
+                match streams.last() {
+                    Some((last, _)) if streams.len() >= DAMAGED_MAX as usize && *last > cursor => {
+                        cursor = *last;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        report
+    }
+
+    /// Restore the record at `at` on `keeper` from the first other member
+    /// whose copy matches the record's certified leaf.
+    async fn restore(
+        &self,
+        keeper: KeeperId,
+        stream: StreamId,
+        at: Lsn,
+        unavailable: &[KeeperId],
+    ) -> Result<(), String> {
+        let leaf = self
+            .writer
+            .certified_leaf(stream, at)
+            .await
+            .map_err(|error| format!("leaf: {error}"))?;
+        if leaf.timing.is_some() {
+            // `Read` serves a timed original without the evidence its leaf covers.
+            return Err("timed original".into());
+        }
+        let (_, governing) = self
+            .writer
+            .verified_authority(stream)
+            .await
+            .map_err(|error| format!("chain: {error}"))?;
+        for peer in governing
+            .into_iter()
+            .filter(|peer| *peer != keeper && !unavailable.contains(peer))
+        {
+            let request = Request::Read {
+                stream,
+                from: at,
+                max: 1,
+                wait_ms: 0,
+            };
+            let reply =
+                tokio::time::timeout(driver::RPC_TIMEOUT, self.transport.call(peer, request)).await;
+            let Ok(Ok(Reply::Records { records, .. })) = reply else {
+                continue;
+            };
+            let Some((_, record)) = records.into_iter().find(|(lsn, _)| *lsn == at) else {
+                continue;
+            };
+            if <[u8; 32]>::from(Sha256::digest(&record)) != leaf.payload_sha256 {
+                continue;
+            }
+            let request = Request::Restore { stream, at, record };
+            return match tokio::time::timeout(
+                driver::RPC_TIMEOUT,
+                self.transport.call(keeper, request),
+            )
+            .await
+            {
+                Ok(Ok(Reply::Restored)) => Ok(()),
+                Ok(Ok(reply)) => Err(format!("restore: {reply:?}")),
+                Ok(Err(error)) => Err(format!("restore: {error:?}")),
+                Err(_) => Err("restore: timed out".into()),
+            };
+        }
+        Err("no member served a copy matching the certified leaf".into())
     }
 
     /// Use one discard lane per lost keeper and close it on the first unanswered

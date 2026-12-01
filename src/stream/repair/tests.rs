@@ -686,3 +686,100 @@ async fn the_repairer_owns_the_epoch_it_reports_while_the_writer_replaces_the_me
     }
     assert!(owned > 0, "no round raced the writer to a repaired epoch");
 }
+
+/// The record bytes of `keeper`'s `Read` page from `from`.
+async fn served(transport: &dyn Transport, keeper: KeeperId, stream: StreamId) -> Vec<Bytes> {
+    let request = Request::Read {
+        stream,
+        from: Lsn(1),
+        max: 16,
+        wait_ms: 0,
+    };
+    match transport.call(keeper, request).await {
+        Ok(Reply::Records { records, .. }) => records.into_iter().map(|(_, bytes)| bytes).collect(),
+        reply => panic!("{reply:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_record_is_restored_from_another_member_and_reads_back() {
+    let mut cluster = Cluster::in_memory(Options::new([APP])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = writer.create(writer.genesis().await.unwrap()).await.unwrap();
+    assert_eq!(writer.seal(stream, E1).await, Ok(Lsn(0)));
+    let records: Vec<Bytes> = [&b"alpha"[..], b"beta-record", b"gamma"]
+        .into_iter()
+        .map(Bytes::from_static)
+        .collect();
+    assert_eq!(writer.append(stream, E1, Lsn(1), records.clone()).await, Ok(Lsn(3)));
+    let damaged = writer.ensemble(stream).await.unwrap()[0];
+    let transport = cluster.transport(HARNESS_PRINCIPAL).unwrap();
+    let committed = async {
+        loop {
+            let check = Request::Check { stream, epoch: E1 };
+            if let Ok(Reply::Checked(view)) = transport.call(damaged, check).await
+                && view.head >= Lsn(3)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), committed).await.unwrap();
+
+    // The restart's checkpoint packs the records.
+    cluster.stop(damaged).await.unwrap();
+    cluster.restart(damaged).await.unwrap();
+    let data = cluster.data_directory(damaged);
+    let packed = async {
+        loop {
+            let pack = std::fs::read_dir(&data)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.extension().is_some_and(|ext| ext == "pack")
+                        && std::fs::read(path).is_ok_and(|bytes| {
+                            bytes.windows(11).any(|window| window == b"beta-record")
+                        })
+                });
+            if let Some(pack) = pack {
+                break pack;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let pack = tokio::time::timeout(Duration::from_secs(5), packed).await.unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let at = bytes.windows(11).position(|window| window == b"beta-record").unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&pack, &bytes).unwrap();
+
+    // The checkpoint that wrote the pack installs its locations after the index.
+    let found = async {
+        while cluster.scrub_now(damaged).await.unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), found).await.unwrap();
+    let listing = Request::Damaged {
+        cursor: StreamId(0),
+        max: DAMAGED_MAX,
+    };
+    assert_eq!(
+        transport.call(damaged, listing.clone()).await,
+        Ok(Reply::Damaged {
+            streams: vec![(stream, vec![Lsn(2)])]
+        })
+    );
+
+    let restorations = cluster.restore_now().await.unwrap();
+    assert_eq!(restorations.restored, 1, "{restorations:?}");
+    assert!(restorations.unrestored.is_empty(), "{restorations:?}");
+    assert_eq!(
+        transport.call(damaged, listing).await,
+        Ok(Reply::Damaged { streams: vec![] })
+    );
+    assert_eq!(served(&*transport, damaged, stream).await, records);
+    assert_eq!(cluster.scrub_now(damaged).await.unwrap(), 0);
+    assert_eq!(cluster.restore_now().await.unwrap(), Default::default());
+}

@@ -745,6 +745,7 @@ it judged idle, at most once per move.
 
 `logkeeper repair --config FILE [--lost UUID]` handles only what a writer cannot: streams
 with no live writer, including the journal stream.
+It also restores the damaged records keepers list (step 7).
 
 1. Probe the roster. A keeper is lost after `lane_timeout_secs` (default 5) or at once
    with `--lost`.
@@ -764,6 +765,11 @@ with no live writer, including the journal stream.
    call `Writer::reconfigure`. The `Seal` link records the repairer's tenure.
 5. Report each stream as `Reconfigured`, `Degraded` (no spare), `Lost`, or `Active` (step 3 skipped it).
 6. Send `Discard` to orphan learners and departed copies.
+7. Restore damaged records, independently of lost keepers.
+   On every probe the daemon pages `Damaged` from each reachable keeper.
+   For each listed record it fetches the record's leaf with an inclusion proof under a certified head and verifies it against the anchor, then reads the record from another member of the stream's verified ensemble with `Read`.
+   It sends the first copy whose SHA-256 equals the leaf's payload digest to the damaged keeper with `Restore`.
+   A timed original is left listed: `Read` serves its payload without the evidence its leaf covers.
 
 Run one repairer. Two are safe but can fence each other's passes. The idle test only
 decides when to act. If a quiet writer is actually live:
@@ -900,7 +906,7 @@ A consumer's writer can judge its own clock against the keepers' instead of trus
 
 The wire is one protobuf schema (`src/stream/codec.rs`). Each frame is a big-endian `u32`
 length and a protobuf request or reply, at most 64 MiB. All successful mutations are
-durable before their replies. `Check`, `Read`, `Recover` and the proof reads only observe
+durable before their replies. `Check`, `Read`, `Recover`, `List`, `Damaged` and the proof reads only observe
 state. `Check` and the proof reads need client authorization, every other request writer
 authorization. The tables list every variant of `Request`, `Reply` and `Refusal` in
 `src/stream/wire.rs`; `verification/check_journal_wire.py` fails when a row and a variant
@@ -946,6 +952,8 @@ mutation. The keeper also persists its tombstone.
 | `List { cursor: StreamId, member: KeeperId, max: u32 }` | Observes only. Lists in stream order, after the exclusive `cursor`, the copies whose chain names `member`, learners and departed copies included (flagged). |
 | `Enrollment` | Answered by the node, not a stream, for any authorized client: the keeper's newest history key, attestation key and zone, and its share over `Statement::Admission { previous: [0; 32], member }`, which proves it holds that key. `journal init` builds the anchor from it, and `journal enroll` the `Enroll` link. |
 | `Discard { stream: StreamId, authority: Authority }` | Section 5.7. Drops a copy that `authority` shows this keeper no longer serves. |
+| `Damaged { cursor: StreamId, max: u32 }` | Observes only. Lists in stream order, after the exclusive `cursor`, at most `min(max, 256)` live streams with committed records the keeper found damaged and has not restored, each with at most 1,024 positions (section 15). |
+| `Restore { stream: StreamId, at: Lsn, record: Bytes }` | Replaces the stored bytes of the retained committed record at `at` (`floor ≤ at ≤ head`) with `record`, its stored form, only when the leaf derived from `record` with the retained record's epoch and kind equals the leaf the keeper's ledger holds for `at` (section 15). A record already intact in its pack is answered at once; otherwise the reply follows the checkpoint that packs `record`. Anything else is refused and changes nothing: `NotFound`, `Deleted`, `Departed`, `AboveHead` above the head, `BelowFloor` below the floor, `Gap` without a stored leaf and `Conflict` for a different leaf. |
 | `Envelope(Vec<Request>)` | A node-level envelope of independent single-stream requests from one client process. Each is authorized and decided separately, in arrival order, in one durable WAL round, and keeps its own rule, refusal and fence. Never empty or nested. |
 
 ### Replies
@@ -970,6 +978,8 @@ mutation. The keeper also persists its tombstone.
 | `ClockSample(ClockSample)` | A signed bound on the keeper's true time for a `SampleClock` challenge. |
 | `Listed { streams: Vec<(StreamId, [KeeperId; 3])> }` | Matching streams with their ensembles. Fewer than `max` entries ends the listing. |
 | `Discarded` | The copy is dropped; its chain is kept. |
+| `Damaged { streams: Vec<(StreamId, Vec<Lsn>)> }` | Streams with damaged committed records, each with its damaged positions in ascending order. Fewer than `max` streams ends the listing. |
+| `Restored` | The record holds the restored bytes durably. |
 | `Enrollment { enrolled: journal_history::Enrolled, admission: Share }` | The answer to `Enrollment`. |
 | `Refused(Refusal)` | The keeper refused the request. |
 | `Envelope(Vec<Reply>)` | One reply per request of an `Envelope`, in request order. |
@@ -1402,6 +1412,8 @@ The keeper serves Prometheus text at `/metrics` on `metrics_listen`, over plain 
 | `logkeeper_certified_lag_records_max` (head minus stored certified size) | gauge |
 | `logkeeper_quarantined_streams` (streams lost to a damaged WAL frame, section 15.2) | gauge |
 | `logkeeper_corrupt_total` | counter |
+| `logkeeper_damaged_records` (committed records the scrub found damaged and no client restored) | gauge |
+| `logkeeper_repaired_records_total` (damaged records rewritten durably by `Restore`) | counter |
 | `logkeeper_history_keys{state = newest \| referenced \| unreferenced}` | gauge |
 
 The repairer exports the gauges `logkeeper_repair_keepers_lost`,
@@ -1610,8 +1622,27 @@ would: its length against its durable end, and every frame through that end, rep
 that would stop recovery and one whose damaged body would quarantine its stream (section 15.2). It takes from the WAL thread
 only the bounded, pinned record locations a page plan captures, so a concurrent checkpoint,
 trim or deletion leaves it the bytes it pinned or nothing, and a vanished file is not damage.
-It only reports, through `logkeeper_corrupt_total`, `logkeeper_scrub_findings_total{kind}`
-and one log line per finding: replies, voting and availability do not change.
+It reports through `logkeeper_corrupt_total`, `logkeeper_scrub_findings_total{kind}`
+and one log line per finding, and changes no data: replies, voting and availability do not change.
+
+The scrub also marks each committed record it found damaged, in its pack or against its leaf, so that a client can restore it from a peer (section 5.6, step 7).
+The marks live in memory, at most 1,024 per stream, and `Damaged` lists them.
+A restart loses them and the next pass finds the same records again, so they need no durable format; they only steer a client, and `Restore` does not depend on them.
+Raising the floor, replacing records by a Sync, a tombstone or a departure drops the marks they cover.
+`logkeeper_damaged_records` counts the marks.
+
+`Restore` accepts a copy only when its leaf, derived as the ledger derives leaves (`Leaf { stream, at, writer_epoch, SHA-256 of the payload, timing }`, with the retained record's epoch and kind), equals the leaf the keeper's own ledger holds for `at`.
+The ledger holds leaves of committed records only, and their root is the one the keeper signs and a majority certifies, so the keeper checks the copy against history it already holds rather than against the caller.
+Leaf equality gives byte equality under SHA-256: an ordinary record's leaf carries the digest of its bytes, and a timed original's carries the digest of its payload and of its evidence, which must also be canonically encoded.
+The copy must have the record's length.
+A `Restore` therefore never adds, removes or reorders a record, and never changes a position's content: it touches neither the WAL, the view, the promise, the vote, the head nor the ledger.
+The caller is not trusted for content, and the daemon's own check against the certified leaf only spares a keeper copies it would refuse.
+
+The keeper installs the copy in memory as a pending record and answers after the next checkpoint has packed it and durably replaced the manifest.
+The checkpoint writes the copy to a new pack and never writes into an existing one, so a crash before the manifest is replaced leaves the old index authoritative, with the damaged copy still referenced and found again by the next scrub, and a crash after it leaves the restored copy.
+Neither leaves a mixture of the two.
+The damaged bytes stay in their old pack until regular compaction reclaims it, unreferenced by the record.
+`logkeeper_repaired_records_total` counts the copies made durable.
 
 Startup loads the index and replays its suffix before serving. Index loading reads record
 metadata without scanning packed ciphertext. Startup schedules any resulting checkpoint
@@ -1658,7 +1689,7 @@ The quarantined set is stored in `DATA/QUARANTINE`, a magic, the sorted stream I
 Recovery publishes it atomically before the keeper serves, and so before any checkpoint can retire the damaged segment.
 A crash before that publication finds the damage again.
 A damaged `QUARANTINE` file stops recovery.
-From then on the keeper answers every request naming a quarantined stream with `NotFound`, including `Create`, `Join`, `Seal`, `Chain`, `Discard`, proof reads and `StageOriginal`, under its identity for good.
+From then on the keeper answers every request naming a quarantined stream with `NotFound`, including `Create`, `Join`, `Seal`, `Chain`, `Discard`, proof reads, `StageOriginal` and `Restore`, under its identity for good, and leaves it out of `List` and `Damaged`.
 `logkeeper_quarantined_streams` counts them.
 
 **Safety.** Let `K` be the keeper and `X` a stream that a body-damaged frame names.

@@ -13,6 +13,7 @@ pub mod offline;
 pub(super) mod memory;
 pub(crate) mod metrics;
 mod read_io;
+mod restore;
 mod round;
 mod rules;
 mod scrub;
@@ -147,11 +148,25 @@ impl Keeper {
         })
     }
 
-    /// Start the background scrub of this keeper's acknowledged data. It only
-    /// reports damage, through the corruption metrics and the log, and stops
-    /// with the keeper.
+    /// Start the background scrub of this keeper's acknowledged data. It
+    /// reports damage through the corruption metrics and the log, marks the
+    /// damaged committed records for `Damaged`, and stops with the keeper.
     pub fn start_scrub(&self, config: Scrub) -> io::Result<()> {
         scrub::spawn(self.scrubs.clone(), Arc::clone(&self.metrics), config)
+    }
+
+    /// One unpaced scrub pass now, returning its findings.
+    #[cfg(feature = "testing")]
+    pub(crate) async fn scrub_now(&self) -> io::Result<u64> {
+        let asks = self.scrubs.clone();
+        let metrics = Arc::clone(&self.metrics);
+        tokio::task::spawn_blocking(move || {
+            let data = metrics.data().to_owned();
+            let mut pacer = scrub::Pacer::unpaced();
+            scrub::pass(&mut scrub::Remote(asks), &data, &metrics, &mut pacer).findings
+        })
+        .await
+        .map_err(io::Error::other)
     }
 
     /// Process one request from an already authenticated identity. An `Envelope` is
@@ -378,6 +393,7 @@ impl Work {
                 | Request::Read { .. }
                 | Request::Recover { .. }
                 | Request::List { .. }
+                | Request::Damaged { .. }
                 | Request::Chain { .. }
                 | Request::Leaves { .. }
                 | Request::Path { .. }
@@ -470,6 +486,10 @@ struct Engine {
     /// publication that commits a `Delete` link.
     deletions: HashMap<StreamId, Vec<(Done, Response)>>,
     rotating_deletions: HashMap<StreamId, Vec<(Done, Response)>>,
+    /// `Restore` replies waiting for a checkpoint, and those its running
+    /// checkpoint makes durable.
+    restorations: Vec<restore::Waiting>,
+    rotating_restorations: Vec<restore::Waiting>,
     recovering: bool,
     clock: Option<Arc<dyn TimedOriginalClock>>,
     stages: timed::Stages,
@@ -525,6 +545,8 @@ impl Engine {
             membership,
             deletions: HashMap::new(),
             rotating_deletions: HashMap::new(),
+            restorations: Vec::new(),
+            rotating_restorations: Vec::new(),
             recovering: false,
             clock,
             stages,
@@ -642,6 +664,12 @@ impl Engine {
         {
             let _ = done.send(response);
         }
+        for waiting in std::mem::take(&mut self.rotating_restorations) {
+            if waiting.rewritten {
+                self.metrics.repaired();
+            }
+            let _ = waiting.done.send((Ok(Reply::Restored), None, None));
+        }
         Ok(())
     }
 
@@ -662,6 +690,7 @@ impl Engine {
         if !self.wal.rotating()
             && (self.wal.bootstrap
                 || !self.deletions.is_empty()
+                || !self.restorations.is_empty()
                 || self.wal.uncheckpointed >= wal::SEGMENT_BYTES - FRAME_OVERHEAD as u64)
             && pending.iter().all(|work| work.pending.is_none())
         {
@@ -669,6 +698,7 @@ impl Engine {
             self.wal
                 .start_rotation(&self.streams, !self.deletions.is_empty())?;
             self.rotating_deletions = std::mem::take(&mut self.deletions);
+            self.rotating_restorations = std::mem::take(&mut self.restorations);
         }
         Ok(())
     }
@@ -677,7 +707,10 @@ impl Engine {
     /// It answers as a keeper that never held the stream, and never again
     /// promises, accepts, joins or signs for it (section 15.2).
     fn quarantines(&self, request: &Request) -> bool {
-        !matches!(request, Request::List { .. } | Request::Envelope(_) | Request::Enrollment)
+        !matches!(
+            request,
+            Request::List { .. } | Request::Damaged { .. } | Request::Envelope(_) | Request::Enrollment
+        )
             && self.wal.quarantined.contains(&codec::stream(request))
     }
 
@@ -773,6 +806,7 @@ impl Engine {
         let mut pages = Vec::new();
         let mut plans = 0;
         let mut first_writes = Vec::new();
+        let mut restoring = Vec::new();
         let mut admitted = std::mem::take(pending);
         let reply = |done, response| Pending {
             done,
@@ -811,6 +845,25 @@ impl Engine {
             {
                 let listed = self.membership.list(&self.streams, cursor, member, max);
                 replies.push(reply(work.done, (Ok(listed), None, None)));
+                continue;
+            }
+            if let Request::Damaged { cursor, max } = work.request {
+                let listed = self.damaged(cursor, max);
+                replies.push(reply(work.done, (Ok(listed), None, None)));
+                continue;
+            }
+            if let Request::Restore { stream, at, ref record } = work.request {
+                match self.restore(stream, at, record.clone()) {
+                    restore::Restoration::Reply(answer) => {
+                        replies.push(reply(work.done, (Ok(answer), None, None)));
+                    }
+                    restore::Restoration::Durable { rewritten } => {
+                        restoring.push(restore::Waiting {
+                            done: work.done,
+                            rewritten,
+                        });
+                    }
+                }
                 continue;
             }
             if let Some((stream, query)) = ProofQuery::of(&work.request) {
@@ -1139,6 +1192,7 @@ impl Engine {
         for page in pages {
             self.reads.submit(page, &self.metrics);
         }
+        self.restorations.extend(restoring);
         Ok(())
     }
 

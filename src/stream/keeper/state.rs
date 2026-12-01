@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -523,6 +523,40 @@ fn timed_entry_valid(
         && evidence.verify(ensemble)
 }
 
+/// Committed positions whose stored bytes this keeper found damaged and has
+/// not restored. Not persisted: the scrub finds them again after a restart.
+#[derive(Default)]
+pub(super) struct Damage(BTreeSet<Lsn>);
+
+impl Damage {
+    /// Mark `at`, up to [`DAMAGED_PER_STREAM`] positions.
+    pub fn mark(&mut self, at: Lsn) {
+        if self.0.len() < DAMAGED_PER_STREAM {
+            self.0.insert(at);
+        }
+    }
+
+    pub fn clear(&mut self, at: Lsn) {
+        self.0.remove(&at);
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn positions(&self) -> Vec<Lsn> {
+        self.0.iter().copied().collect()
+    }
+
+    fn drop_below(&mut self, floor: Lsn) {
+        self.0 = self.0.split_off(&floor);
+    }
+
+    fn drop_from(&mut self, from: Lsn) {
+        self.0.split_off(&from);
+    }
+}
+
 pub(super) struct Stream {
     pub view: wire::StreamView,
     /// `None` only before the `Create` or `Join` that makes the copy applies.
@@ -540,6 +574,7 @@ pub(super) struct Stream {
     /// The durable cut at the end of the previous journal round, used as the
     /// baseline for round statements.
     pub signed: (Lsn, LinkIndex),
+    pub damaged: Damage,
 }
 
 /// The public history keys this keeper holds, newest last.
@@ -788,6 +823,7 @@ impl Default for Stream {
             changed: watch::channel(()).0,
             touched: Instant::now(),
             signed: (Lsn(0), LinkIndex(0)),
+            damaged: Damage::default(),
         }
     }
 }
@@ -1435,6 +1471,7 @@ impl Stream {
         for record in self.records.drain(..count) {
             self.bytes -= rules::record_charge(record.len());
         }
+        self.damaged.drop_below(floor);
         self.view.floor = floor;
         self.view.replay = self
             .view
@@ -1447,6 +1484,7 @@ impl Stream {
         for record in self.records.drain(keep..) {
             self.bytes -= rules::record_charge(record.len());
         }
+        self.damaged.drop_from(from);
         self.view.tail = Lsn(from.0 - 1);
     }
 
@@ -1524,6 +1562,7 @@ impl Stream {
     fn erase(&mut self) {
         self.deleted = rules::tombstone(self.deleted, true);
         self.records.clear();
+        self.damaged = Damage::default();
         self.staging = None;
         self.bytes = 0;
         self.view.floor = Lsn(self.view.tail.0 + 1);
@@ -1602,6 +1641,7 @@ impl Stream {
                 self.view.chain_head = chain.tail();
                 self.departed = true;
                 self.records.clear();
+                self.damaged = Damage::default();
                 self.staging = None;
                 self.bytes = 0;
                 self.view.promised = None;

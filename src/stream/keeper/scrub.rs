@@ -1,8 +1,9 @@
 //! Background scrub of acknowledged data (section 15). A pass checks every
 //! packed record against its stored checksum and, where the ledger holds the
 //! record's leaf, against that leaf; then every closed WAL segment frame by
-//! frame, as replay would. It reports damage and changes nothing: replies,
-//! voting and availability are as they were.
+//! frame, as replay would. It reports damage and marks the damaged committed
+//! records for a client to restore; it changes no data, and replies, voting
+//! and availability are as they were.
 //!
 //! The scrub runs on its own thread at a byte rate. It asks the WAL thread only
 //! for metadata a page plan also captures, a bounded chunk at a time, and reads
@@ -97,12 +98,18 @@ pub(super) enum Query {
         from: Lsn,
         max: usize,
     },
+    /// Mark committed records whose stored bytes are damaged.
+    Mark {
+        stream: StreamId,
+        damaged: Vec<Lsn>,
+    },
 }
 
 pub(super) enum Answer {
     Streams(Vec<StreamId>),
     /// `None` when nothing is retained at or after the requested position.
     Records(Option<Chunk>),
+    Marked,
 }
 
 pub(super) struct Chunk {
@@ -116,8 +123,8 @@ pub(super) type Asks = mpsc::Sender<(Query, oneshot::Sender<Answer>)>;
 pub(super) type Asked = mpsc::Receiver<(Query, oneshot::Sender<Answer>)>;
 
 impl Engine {
-    /// Answer on the WAL thread, between rounds: metadata and pins only.
-    pub(super) fn answer_scrub(&self, query: Query) -> Answer {
+    /// Answer on the WAL thread, between rounds: metadata, pins and marks only.
+    pub(super) fn answer_scrub(&mut self, query: Query) -> Answer {
         let live = |id: &StreamId| {
             self.streams
                 .get(id)
@@ -142,6 +149,10 @@ impl Engine {
                     })
                 },
             )),
+            Query::Mark { stream, damaged } => {
+                self.mark_damaged(stream, &damaged);
+                Answer::Marked
+            }
         }
     }
 }
@@ -157,7 +168,7 @@ impl Source for Engine {
     }
 }
 
-struct Remote(Asks);
+pub(super) struct Remote(pub Asks);
 
 impl Source for Remote {
     fn ask(&mut self, query: Query) -> Option<Answer> {
@@ -175,7 +186,7 @@ pub(super) struct Pacer {
 }
 
 impl Pacer {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn unpaced() -> Self {
         Self {
             seconds_per_byte: 0.0,
@@ -232,6 +243,7 @@ pub(super) fn pass(
         pacer,
         pass: Pass::default(),
         damaged_frontier: None,
+        damaged: Vec::new(),
     };
     let complete = scan.streams(source).is_some() && scan.segments().is_some();
     if complete {
@@ -302,6 +314,8 @@ struct Scan<'a> {
     pacer: &'a mut Pacer,
     pass: Pass,
     damaged_frontier: Option<StreamId>,
+    /// The current chunk's damaged records.
+    damaged: Vec<Lsn>,
 }
 
 impl Scan<'_> {
@@ -335,6 +349,10 @@ impl Scan<'_> {
                 };
                 let Some(chunk) = chunk else { break };
                 self.chunk(id, &chunk)?;
+                if !self.damaged.is_empty() {
+                    let damaged = std::mem::take(&mut self.damaged);
+                    source.ask(Query::Mark { stream: id, damaged })?;
+                }
                 from = chunk.next;
             }
         }
@@ -355,6 +373,7 @@ impl Scan<'_> {
                         let derived =
                             ledger::leaf_from(id, record.at, record.epoch, record.timed, bytes);
                         if derived.as_ref().ok() != Some(stored) {
+                            self.damaged.push(record.at);
                             self.found(
                                 Finding::Leaf,
                                 format_args!(
@@ -367,15 +386,18 @@ impl Scan<'_> {
                         }
                     }
                 }
-                Err(error) if damaged(&error) => self.found(
-                    Finding::Pack,
-                    format_args!(
-                        "stream {} LSN {} in {}: {error}",
-                        uuid(id),
-                        record.at.0,
-                        record.path().display()
-                    ),
-                ),
+                Err(error) if damaged(&error) => {
+                    self.damaged.push(record.at);
+                    self.found(
+                        Finding::Pack,
+                        format_args!(
+                            "stream {} LSN {} in {}: {error}",
+                            uuid(id),
+                            record.at.0,
+                            record.path().display()
+                        ),
+                    )
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => eprintln!(
                     "stream keeper scrub skipped stream {} LSN {}: {error}",

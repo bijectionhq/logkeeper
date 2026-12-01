@@ -244,6 +244,16 @@ impl Ledger {
         self.files.get(&id).map(|file| file.ingested)
     }
 
+    /// The stored leaf at `at`, or `None` when the ledger has not written it.
+    /// A leaf that fails its checksum is `InvalidData`.
+    pub(super) fn leaf(&mut self, id: StreamId, state: &Stream, at: Lsn) -> io::Result<Option<Leaf>> {
+        let file = load(&mut self.files, &self.directory, id, state)?;
+        if at.0 == 0 || at.0 > file.ingested {
+            return Ok(None);
+        }
+        Ok(read_leaves(&file.path, id, at.0, at.0)?.pop())
+    }
+
     /// Whether the stream's ledger is loaded and lacks leaves below its floor.
     /// It never loads one, so a scrape costs no I/O; a ledger loads on its
     /// stream's first round or proof read after a restart.

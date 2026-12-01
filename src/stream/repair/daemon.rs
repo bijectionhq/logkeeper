@@ -2,7 +2,7 @@
 //! (`writer-driven-endgame.md`, section 5.6).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::SocketAddr,
     num::NonZeroUsize,
@@ -15,7 +15,7 @@ use futures::future::join_all;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{DEFAULT_CONCURRENCY, Gauges, Outcome, Repairer, Report};
+use super::{DEFAULT_CONCURRENCY, Gauges, Outcome, Repairer, Report, Restorations};
 use crate::stream::{
     keeper::metrics,
     proposer::driver::RPC_TIMEOUT,
@@ -139,15 +139,19 @@ impl Config {
         let probe = Duration::from_secs(self.probe_secs);
         let start = Instant::now();
         let mut seen: BTreeMap<KeeperId, Instant> = ids.iter().map(|id| (*id, start)).collect();
+        let mut unrestored = BTreeSet::new();
         loop {
             let answers = join_all(ids.iter().map(|&id| {
                 let transport = &transport;
                 async move { (id, reachable(&**transport, id).await) }
             }))
             .await;
+            let mut unanswered = Vec::new();
             for (id, answered) in answers {
                 if answered {
                     seen.insert(id, Instant::now());
+                } else {
+                    unanswered.push(id);
                 }
             }
             let lost: Vec<_> = seen
@@ -159,6 +163,8 @@ impl Config {
             for (&keeper, report) in lost.iter().zip(&reports) {
                 log(keeper, report);
             }
+            let restorations = repairer.restore_damaged(&unanswered).await;
+            log_restorations(&restorations, &mut unrestored);
             let gauges = Gauges::of(lost.len(), &reports);
             *exported.lock() = gauges.render(&repairer.writer().stats());
             tokio::select! {
@@ -217,6 +223,27 @@ fn log(lost: KeeperId, report: &Report) {
             report.pending()
         );
     }
+}
+
+/// Print restored records, and each record that stays damaged once until it
+/// is restored or no longer listed.
+fn log_restorations(report: &Restorations, unrestored: &mut BTreeSet<(KeeperId, StreamId, Lsn)>) {
+    if report.restored != 0 {
+        println!("restored damaged records count={}", report.restored);
+    }
+    let current: BTreeSet<_> = report
+        .unrestored
+        .iter()
+        .map(|(keeper, stream, at, _)| (*keeper, *stream, *at))
+        .collect();
+    for (keeper, stream, at, why) in &report.unrestored {
+        if !unrestored.contains(&(*keeper, *stream, *at)) {
+            let keeper = uuid::Uuid::from_u128(keeper.0);
+            let stream = uuid::Uuid::from_u128(stream.0);
+            eprintln!("damaged record not restored keeper={keeper} stream={stream} lsn={}: {why}", at.0);
+        }
+    }
+    *unrestored = current;
 }
 
 /// Run one checked pass with `--lost`, or probe and repair until `stop`.

@@ -10,6 +10,7 @@ use super::*;
 #[cfg(feature = "stream")]
 mod chain;
 mod scrubbing;
+mod restoring;
 #[cfg(feature = "stream")]
 mod timed_original;
 
