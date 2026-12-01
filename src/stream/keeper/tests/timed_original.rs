@@ -654,6 +654,70 @@ async fn a_held_timed_sample_does_not_block_another_streams_wal() {
 }
 
 #[tokio::test]
+async fn a_held_quorum_clock_sample_does_not_block_another_sample_or_the_wal() {
+    struct PausedBounds {
+        clock: Clock,
+        gate: parking_lot::Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    impl TimedOriginalClock for PausedBounds {
+        fn authorize(&self, original: &TimedOriginal) -> bool { self.clock.authorize(original) }
+        fn sync_upper_micros(&self, original: &TimedOriginal) -> Option<i64> {
+            self.clock.sync_upper_micros(original)
+        }
+        fn bounds_micros(&self, stream: StreamId, challenge: &[u8; 32]) -> Option<(i64, i64)> {
+            let gate = self.gate.lock().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                release.recv_timeout(Duration::from_secs(10)).ok()?;
+            }
+            self.clock.bounds_micros(stream, challenge)
+        }
+        fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> { self.clock.sign(statement) }
+    }
+
+    let (entered, wait) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut pause = Some((entered, resume));
+    let fixture = Fixture::with_clocks(46, [1, 2, 3], |keeper, clock| {
+        if keeper == MEMBERS[0] {
+            Arc::new(PausedBounds { clock, gate: parking_lot::Mutex::new(pause.take()) })
+        } else {
+            Arc::new(clock)
+        }
+    });
+    let writer = fixture.writer(&Arc::new(Gates::default()));
+    let stream = writer.create(fixture.genesis.clone()).await.unwrap();
+    let other = writer.create(journal_history::genesis(
+        JournalId(1), &CLIENT, 47, LinkIndex(0), &attesting_members(),
+    )).await.unwrap();
+    writer.seal(stream, Epoch(1)).await.unwrap();
+    writer.seal(other, Epoch(1)).await.unwrap();
+    fixture.wait_synced(&MEMBERS[..2], 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(fixture.live.call(MEMBERS[0], check(other)).await,
+                Ok(Reply::Checked(view)) if view.synced == Some(Epoch(1))) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+
+    let held = tokio::spawn({
+        let live = fixture.live.clone();
+        async move { live.call(MEMBERS[0], Request::SampleClock { stream, challenge: [1; 32] }).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let sample = fixture.live.call(MEMBERS[0], Request::SampleClock { stream, challenge: [2; 32] }).await;
+        assert!(matches!(sample, Ok(Reply::ClockSample(_))));
+        assert!(matches!(fixture.live.call(MEMBERS[0], append(other, 1, 1, &[b"ordinary"], 0)).await, Ok(Reply::Appended { .. })));
+    }).await.unwrap();
+    assert!(!held.is_finished());
+    release.send(()).unwrap();
+    assert!(matches!(held.await.unwrap(), Ok(Reply::ClockSample(_))));
+}
+
+#[tokio::test]
 async fn a_stage_is_signed_only_under_the_chain_attestation_key() {
     // The first staging member's clock signs with a key its chain does not name.
     let fixture = Fixture::new(42, [9, 2, 3]);

@@ -38,7 +38,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{runtime::Handle, sync::{mpsc, oneshot, watch}, task::{JoinError, JoinSet}};
 
 use self::{
     admission::{Admission, RoundBudget},
@@ -60,6 +60,7 @@ use super::{
 type CallResult = Result<Reply, TransportError>;
 
 const MAX_PENDING_PROOFS: usize = 64;
+const MAX_CLOCK_SAMPLES_IN_FLIGHT: usize = 64;
 
 /// Optional policy for the authenticated certificate identity.
 pub trait SealPolicy: Send + Sync + 'static {
@@ -130,6 +131,9 @@ impl Keeper {
         let (scrubs, scrubbed) = mpsc::channel(1);
         let metrics = Arc::clone(&engine.metrics);
         engine.reads.start(metrics.clone())?;
+        if engine.clock.is_some() {
+            engine.clock_queries = Some(JoinSet::new());
+        }
         std::thread::Builder::new()
             .name("stream-keeper-wal".into())
             .spawn(move || {
@@ -354,11 +358,13 @@ struct Work {
     queued: Instant,
     class: Traffic,
     _credit: Option<Arc<admission::Credit>>,
+    clock_runtime: Option<Handle>,
 }
 
 impl Work {
     fn new(identity: &Identity, request: Request) -> (Self, oneshot::Receiver<Response>) {
         let (done, result) = oneshot::channel();
+        let clock_runtime = matches!(request, Request::SampleClock { .. }).then(Handle::try_current).and_then(Result::ok);
         let work = Self {
             identity: identity.clone(),
             class: Traffic::of(&request),
@@ -367,6 +373,7 @@ impl Work {
             pending: None,
             queued: Instant::now(),
             _credit: None,
+            clock_runtime,
         };
         (work, result)
     }
@@ -478,6 +485,8 @@ struct StageRound {
     replies: Vec<(Done, Option<Arc<admission::Credit>>)>,
 }
 
+type CompletedClockSample = (timed::ClockQuery, Work, Reply);
+
 struct Engine {
     keeper: KeeperId,
     limits: Limits,
@@ -500,6 +509,7 @@ struct Engine {
     rotating_restorations: Vec<restore::Waiting>,
     recovering: bool,
     clock: Option<Arc<dyn TimedOriginalClock>>,
+    clock_queries: Option<JoinSet<CompletedClockSample>>,
     stages: timed::Stages,
     ledger: ledger::Ledger,
     proofs: VecDeque<(Proof, Done)>,
@@ -560,6 +570,7 @@ impl Engine {
             rotating_restorations: Vec::new(),
             recovering: false,
             clock,
+            clock_queries: None,
             stages,
             ledger: ledger::Ledger::open(path)?,
             proofs: VecDeque::new(),
@@ -587,6 +598,7 @@ impl Engine {
         enum Event {
             Rotation,
             TimedStage(io::Result<timed::WrittenBatch>),
+            ClockSample(Result<CompletedClockSample, JoinError>),
             Scrape(oneshot::Sender<metrics::Gauges>),
             Scrub(scrub::Query, oneshot::Sender<scrub::Answer>),
             Work(Vec<Work>),
@@ -597,7 +609,8 @@ impl Engine {
         self.maintain(&pending)?;
         let mut closed = false;
         loop {
-            if closed && pending.is_empty() && self.stage_round.is_none() && self.proofs.is_empty() {
+            if closed && pending.is_empty() && self.stage_round.is_none() && self.proofs.is_empty()
+                && self.clock_queries.as_ref().is_none_or(JoinSet::is_empty) {
                 return Ok(());
             }
             let runnable = pending.iter().any(|work| !self.waits_for_stage(&work.request));
@@ -606,6 +619,7 @@ impl Engine {
                     biased;
                     result = Self::stage_ready(&mut self.stage_round) => Some(Event::TimedStage(result)),
                     _ = self.wal.rotation_ready() => Some(Event::Rotation),
+                    result = Self::clock_ready(&mut self.clock_queries) => Some(Event::ClockSample(result)),
                     Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
                     Some((query, answer)) = scrubs.recv() => Some(Event::Scrub(query, answer)),
                     first = incoming.recv(), if !closed => first.map(Event::Work),
@@ -629,6 +643,10 @@ impl Engine {
                 }
                 Some(Event::Continue) => self.process_round(&mut pending)?,
                 Some(Event::TimedStage(result)) => self.complete_stage(result?)?,
+                Some(Event::ClockSample(Ok((query, work, answer)))) => {
+                    let _ = work.done.send((Ok(query.finish(&self.streams, answer)), None, None));
+                }
+                Some(Event::ClockSample(Err(_))) => {}
                 Some(Event::Rotation) => {
                     self.complete_rotation()?;
                     self.maintain(&pending)?;
@@ -648,6 +666,42 @@ impl Engine {
         } else {
             std::future::pending().await
         }
+    }
+
+    async fn clock_ready(queries: &mut Option<JoinSet<CompletedClockSample>>) -> Result<CompletedClockSample, JoinError> {
+        if let Some(queries) = queries && let Some(result) = queries.join_next().await {
+            return result;
+        }
+        std::future::pending().await
+    }
+
+    fn sample_clock(&mut self, work: Work, stream: StreamId, challenge: [u8; 32]) {
+        if work.done.is_closed() { return; }
+        let Some(clock) = self.clock.clone() else {
+            let _ = work.done.send((Ok(Reply::Refused(Refusal::Unauthorized)), None, None));
+            return;
+        };
+        let query = match timed::ClockQuery::prepare(self.keeper, self.streams.get(&stream), stream, challenge) {
+            Ok(query) => query,
+            Err(error) => {
+                let _ = work.done.send((Ok(Reply::Refused(error)), None, None));
+                return;
+            }
+        };
+        if let Some(tasks) = self.clock_queries.as_mut() {
+            if tasks.len() >= MAX_CLOCK_SAMPLES_IN_FLIGHT {
+                let _ = work.done.send((Ok(Reply::Refused(Refusal::Busy)), None, None));
+                return;
+            }
+            if let Some(runtime) = work.clock_runtime.clone() {
+                tasks.spawn_blocking_on(move || {
+                    let answer = query.sample(clock.as_ref());
+                    (query, work, answer)
+                }, &runtime);
+                return;
+            }
+        }
+        let _ = work.done.send((Ok(query.sample(clock.as_ref())), None, None));
     }
 
     fn waits_for_stage(&self, request: &Request) -> bool {
@@ -1219,9 +1273,10 @@ impl Engine {
                     self.metrics.corrupt(&error);
                     TransportError::TimedOut
                 }),
-                Request::SampleClock { stream, challenge } => Ok(timed::sample_clock(
-                    self.clock.as_deref(), self.keeper, self.streams.get(&stream), stream, &challenge,
-                )),
+                Request::SampleClock { stream, challenge } => {
+                    self.sample_clock(work, stream, challenge);
+                    continue;
+                }
                 _ => unreachable!("a durable-head observation"),
             };
             let _ = work.done.send((answer, None, None));

@@ -621,51 +621,54 @@ pub(super) fn verify_retained(
     Ok(())
 }
 
-/// Answer `SampleClock` from the commissioned clock mount, signed with the
-/// attestation key the stream's governing ensemble names for this keeper.
-pub(super) fn sample_clock(
-    clock: Option<&dyn TimedOriginalClock>,
+#[derive(Clone, Copy)]
+pub(super) struct ClockQuery {
     keeper: KeeperId,
-    state: Option<&Stream>,
     stream: StreamId,
-    challenge: &[u8; 32],
-) -> Reply {
-    let refused = Reply::Refused;
-    let Some(clock) = clock else {
-        return refused(Refusal::Unauthorized);
-    };
-    let Some(state) = state else {
-        return refused(Refusal::NotFound);
-    };
-    if state.deleted {
-        return refused(Refusal::Deleted);
+    challenge: [u8; 32],
+    attestation: [u8; 32],
+}
+
+impl ClockQuery {
+    pub(super) fn prepare(keeper: KeeperId, state: Option<&Stream>, stream: StreamId, challenge: [u8; 32]) -> Result<Self, Refusal> {
+        let attestation = Self::attestation(keeper, state)?;
+        Ok(Self { keeper, stream, challenge, attestation })
     }
-    let Some(attestation) = state.chain.as_ref().and_then(|chain| {
-        chain
-            .ensemble(chain.tail())
-            .iter()
-            .find(|member| member.keeper == keeper)
-            .and_then(|member| member.attestation)
-    }) else {
-        return refused(Refusal::Unauthorized);
-    };
-    let Some((lower_micros, upper_micros)) = clock
-        .bounds_micros(stream, challenge)
-        .filter(|(lower, upper)| ClockSample::valid_bounds(*lower, *upper))
-    else {
-        return refused(Refusal::Unauthorized);
-    };
-    let statement = ClockSample::statement(stream, keeper, challenge, lower_micros, upper_micros);
-    let Some(signature) = clock.sign(&statement) else {
-        return refused(Refusal::Unauthorized);
-    };
-    let sample = ClockSample {
-        lower_micros,
-        upper_micros,
-        signature,
-    };
-    if !sample.verifies(stream, keeper, challenge, &attestation) {
-        return refused(Refusal::Unauthorized);
+
+    fn attestation(keeper: KeeperId, state: Option<&Stream>) -> Result<[u8; 32], Refusal> {
+        let state = state.ok_or(Refusal::NotFound)?;
+        if state.deleted {
+            return Err(Refusal::Deleted);
+        }
+        state.chain.as_ref().and_then(|chain| {
+            chain.ensemble(chain.tail()).iter()
+                .find(|member| member.keeper == keeper)
+                .and_then(|member| member.attestation)
+        }).ok_or(Refusal::Unauthorized)
     }
-    Reply::ClockSample(sample)
+
+    pub(super) fn sample(self, clock: &dyn TimedOriginalClock) -> Reply {
+        let Self { keeper, stream, challenge, attestation } = self;
+        let Some((lower_micros, upper_micros)) = clock.bounds_micros(stream, &challenge)
+            .filter(|(lower, upper)| ClockSample::valid_bounds(*lower, *upper)) else {
+            return Reply::Refused(Refusal::Unauthorized);
+        };
+        let statement = ClockSample::statement(stream, keeper, &challenge, lower_micros, upper_micros);
+        let Some(signature) = clock.sign(&statement) else {
+            return Reply::Refused(Refusal::Unauthorized);
+        };
+        let sample = ClockSample { lower_micros, upper_micros, signature };
+        if !sample.verifies(stream, keeper, &challenge, &attestation) {
+            return Reply::Refused(Refusal::Unauthorized);
+        }
+        Reply::ClockSample(sample)
+    }
+
+    pub(super) fn finish(self, streams: &HashMap<StreamId, Stream>, reply: Reply) -> Reply {
+        match Self::attestation(self.keeper, streams.get(&self.stream)) {
+            Ok(current) if current == self.attestation => reply,
+            Ok(_) => Reply::Refused(Refusal::Unauthorized),
+            Err(refusal) => Reply::Refused(refusal),
+        }
+    }
 }
