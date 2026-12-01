@@ -42,7 +42,8 @@ pub struct Config {
     /// How long a keeper must stay unreachable before it is declared lost.
     #[serde(default = "default_lane_timeout")]
     pub lane_timeout_secs: u64,
-    /// How long every reachable holder must report a stream idle before the
+    /// How long a majority of a stream's governing ensemble must report it
+    /// idle, with no answering keeper reporting it active, before the
     /// repairer acts on it.
     #[serde(default = "default_idle_after")]
     pub idle_after_secs: u64,

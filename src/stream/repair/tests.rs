@@ -381,8 +381,8 @@ async fn a_round_owns_each_stream_once_and_keeps_separate_keeper_reports() {
     assert_eq!(Gauges::of(2, [&first_report, &second_report]).pending, 3);
 }
 
-/// Hides every `Check` that `survivor` would answer, as if it dropped out
-/// between the repairer's seal and its change.
+/// Hides every `Check` under an epoch that `survivor` would answer, as if it
+/// dropped out between the repairer's idle probe and its change.
 struct Blind {
     inner: Arc<dyn Transport>,
     survivor: KeeperId,
@@ -398,7 +398,9 @@ impl Transport for Blind {
         keeper: KeeperId,
         request: Request,
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
-        if keeper == self.survivor && matches!(request, Request::Check { .. }) {
+        if keeper == self.survivor
+            && matches!(request, Request::Check { epoch, .. } if epoch != Epoch(0))
+        {
             return Box::pin(async { Err(TransportError::Unreachable) });
         }
         self.inner.call(keeper, request)
@@ -406,7 +408,7 @@ impl Transport for Blind {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stream_is_repaired_only_once_every_holder_reports_it_idle() {
+async fn a_stream_is_repaired_only_once_its_keepers_report_it_idle() {
     let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1).zones(ZONES))
         .await
         .unwrap();
@@ -450,6 +452,89 @@ async fn a_stream_is_repaired_only_once_every_holder_reports_it_idle() {
     ));
     let successor = cluster.journal(APP).unwrap();
     assert_eq!(successor.seal(stream, Epoch(3)).await, Ok(Lsn(2)));
+    assert!(!successor.ensemble(stream).await.unwrap().contains(&lost));
+}
+
+/// The epoch `keeper` has promised for `stream`, asked as the harness.
+async fn promised(cluster: &Cluster, keeper: KeeperId, stream: StreamId) -> Option<Epoch> {
+    let check = Request::Check {
+        stream,
+        epoch: Epoch(0),
+    };
+    let transport = cluster.transport(HARNESS_PRINCIPAL).unwrap();
+    match transport.call(keeper, check).await {
+        Ok(Reply::Checked(view)) => view.promised.map(|(epoch, ..)| epoch),
+        reply => panic!("{keeper:?} answered {reply:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committing_writer_is_not_fenced_by_a_repairer_that_reaches_only_an_idle_member() {
+    let cluster = Cluster::in_memory(Options::new([APP]).spares(1).zones(ZONES))
+        .await
+        .unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with_record(&writer).await;
+    let [lost, near, far] = writer.ensemble(stream).await.unwrap();
+    // The writer commits on `lost` and `near`. The repairer reaches only
+    // `far`, which has seen nothing from the writer for the threshold.
+    cluster.partition(APP, far);
+    cluster.partition(HARNESS_PRINCIPAL, lost);
+    cluster.partition(HARNESS_PRINCIPAL, near);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        writer
+            .append(stream, E1, Lsn(2), vec![Bytes::from_static(b"quiet")])
+            .await,
+        Ok(Lsn(2))
+    );
+
+    let report = repairer(&cluster, Duration::from_millis(300))
+        .repair(lost, &[])
+        .await;
+    assert_eq!(outcome(&report, stream), &Outcome::Active);
+    assert_eq!(
+        writer
+            .append(stream, E1, Lsn(3), vec![Bytes::from_static(b"live")])
+            .await,
+        Ok(Lsn(3))
+    );
+    cluster.heal();
+    for member in [lost, near, far] {
+        assert_eq!(promised(&cluster, member, stream).await, Some(E1));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gone_writer_is_sealed_only_once_a_majority_reports_it_idle() {
+    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1).zones(ZONES))
+        .await
+        .unwrap();
+    let stream = {
+        let writer = cluster.journal(APP).unwrap();
+        stream_with_record(&writer).await
+    };
+    let [lost, near, far] = cluster.journal(APP).unwrap().ensemble(stream).await.unwrap();
+    cluster.stop(lost).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Only `far` answers: one idle report out of three members is not a majority.
+    cluster.partition(HARNESS_PRINCIPAL, near);
+    let report = repairer(&cluster, Duration::from_millis(300))
+        .repair(lost, &[])
+        .await;
+    assert_eq!(outcome(&report, stream), &Outcome::Active);
+    assert!(report.pending() >= 1, "{report:?}");
+    cluster.heal();
+    assert_eq!(promised(&cluster, far, stream).await, Some(E1));
+    assert_eq!(promised(&cluster, near, stream).await, Some(E1));
+
+    let report = repairer(&cluster, Duration::from_millis(300))
+        .repair(lost, &[])
+        .await;
+    assert_eq!(outcome(&report, stream), &Outcome::Reconfigured { epoch: Epoch(2) });
+    let successor = cluster.journal(APP).unwrap();
+    assert_eq!(successor.seal(stream, Epoch(3)).await, Ok(Lsn(1)));
     assert!(!successor.ensemble(stream).await.unwrap().contains(&lost));
 }
 

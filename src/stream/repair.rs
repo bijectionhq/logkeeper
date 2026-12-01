@@ -2,8 +2,9 @@
 //!
 //! It handles only what a writer cannot: streams with no live writer,
 //! including the journal stream. For a lost keeper it lists the copies that
-//! name it, leaves every stream alone unless each reachable holder reports it
-//! idle, then seals the stream above every promise it observed and calls the
+//! name it, leaves every stream alone unless a majority of its governing
+//! ensemble reports it idle and no keeper that answers reports it active,
+//! then seals the stream above every promise it observed and calls the
 //! same `Writer::reconfigure_lost` a live writer uses. There is one
 //! mechanism, not two. It then sends `Discard` to the orphan learners that a
 //! failed change left behind and to the departed member.
@@ -51,8 +52,9 @@ pub enum Outcome {
     /// The stream's chain already excludes the lost keeper; only stale
     /// copies named it, and the repairer discarded them.
     Discarded,
-    /// A holder reported activity within `idle_after`: a writer may be live
-    /// and replaces the member itself, so the repairer left the stream alone.
+    /// A writer may be live and replaces the member itself, so the repairer
+    /// left the stream alone: a keeper reported activity within `idle_after`,
+    /// or fewer than a majority of the governing ensemble reported it idle.
     Active,
     /// No roster keeper qualifies as a spare.
     Degraded,
@@ -204,8 +206,9 @@ pub struct Repairer {
 
 impl Repairer {
     /// `keepers` are the keepers to list streams on, spares included.
-    /// `writer` must send through `transport`. A stream is acted on only
-    /// when every reachable holder reports it idle for `idle_after`.
+    /// `writer` must send through `transport`. A stream is sealed only when
+    /// a majority of its governing ensemble reports it idle for `idle_after`
+    /// and no keeper that answers reports it active.
     pub fn new(
         transport: Arc<dyn Transport>,
         writer: Writer,
@@ -318,20 +321,22 @@ impl Repairer {
     ) -> (Outcome, usize) {
         let reachable = |keeper: &KeeperId| *keeper != lost && !unavailable.contains(keeper);
         let holders: Vec<_> = copies.holders.into_iter().filter(reachable).collect();
-        if !self.idle(stream, &holders).await {
+        let mut views = self.idleness(stream, &holders).await;
+        if views.iter().any(|(_, idle)| !idle) {
             return (Outcome::Active, 0);
         }
         let outcome = match self.writer.verified_authority(stream).await {
             Ok((_, governing)) if !governing.contains(&lost) => Outcome::Discarded,
             Ok((_, governing)) => {
                 // A prior target for this stream may have changed the ensemble
-                // since listing. Include any new reachable members in the idle test.
+                // since listing, so probe its members the listing missed.
                 let added: Vec<_> = governing
                     .into_iter()
                     .filter(reachable)
                     .filter(|keeper| !holders.contains(keeper))
                     .collect();
-                if !added.is_empty() && !self.idle(stream, &added).await {
+                views.extend(self.idleness(stream, &added).await);
+                if !gone(&governing, &views) {
                     return (Outcome::Active, 0);
                 }
                 repair_stream(&*self.transport, &self.writer, &self.keepers, lost, stream).await
@@ -428,18 +433,19 @@ impl Repairer {
         (keeper, valid.then_some(streams))
     }
 
-    /// Whether every reachable holder reports `stream` idle for `idle_after`.
-    async fn idle(&self, stream: StreamId, holders: &[KeeperId]) -> bool {
+    /// Each keeper of `keepers` that answers, and whether it reports `stream`
+    /// idle for `idle_after`.
+    async fn idleness(&self, stream: StreamId, keepers: &[KeeperId]) -> Vec<(KeeperId, bool)> {
         let idle_ms = u64::try_from(self.idle_after.as_millis()).unwrap_or(u64::MAX);
-        join_all(
-            holders
-                .iter()
-                .map(|&keeper| check(&*self.transport, keeper, stream)),
-        )
+        join_all(keepers.iter().map(|&keeper| async move {
+            check(&*self.transport, keeper, stream)
+                .await
+                .map(|view| (keeper, view.idle_ms >= idle_ms))
+        }))
         .await
         .into_iter()
         .flatten()
-        .all(|view| view.idle_ms >= idle_ms)
+        .collect()
     }
 
     /// One restoration pass over every keeper but `unavailable`: list the
@@ -581,6 +587,20 @@ impl Repairer {
             _ => None,
         }
     }
+}
+
+/// Whether `views` show the writer of a stream governed by `governing` gone:
+/// no keeper that answered saw it act within `idle_after`, and a majority of
+/// `governing` answered. A keeper that did not answer is no evidence. Every
+/// commit reaches a majority, which overlaps this one, so a writer that
+/// committed within `idle_after` keeps its stream whichever keepers the
+/// repairer can reach.
+fn gone(governing: &[KeeperId], views: &[(KeeperId, bool)]) -> bool {
+    let idle = governing
+        .iter()
+        .filter(|member| views.iter().any(|(keeper, idle)| keeper == *member && *idle))
+        .count();
+    views.iter().all(|(_, idle)| *idle) && idle > governing.len() / 2
 }
 
 fn needs_cleanup(outcome: &Outcome) -> bool {

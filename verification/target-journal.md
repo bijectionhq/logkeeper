@@ -758,9 +758,10 @@ It also restores the damaged records keepers list (step 7).
    Listing pages run concurrently within the repair concurrency limit.
    A failed or invalid page marks discovery incomplete for that keeper, while the pass can still repair the streams it found.
    The one-shot command reports incomplete discovery as failure.
-3. Skip a stream unless every reachable member reports `idle_ms ≥ idle_after_secs × 1000`
-   (default 60 s). `idle_ms` is a new `StreamView` field: the time since the promised
-   proposer's last mutation.
+3. Skip a stream unless a majority of its governing ensemble answers `Check` with `idle_ms ≥ idle_after_secs × 1000` (default 60 s), and no keeper that answers reports less.
+   A keeper that does not answer, including the lost one, is no evidence that the writer is gone, and the repairer's own view never is.
+   `idle_ms` is a `StreamView` field: the time since the keeper last accepted a proposer's mutation of the stream.
+   Reads, `Create`, `Discard` and a `Join` to an existing copy do not count, and a keeper restart resets it.
 4. Seal at `max(promised) + 1` with the repairer identity, using the same `Writer`, then
    call `Writer::reconfigure`. The `Seal` link records the repairer's tenure.
 5. Report each stream as `Reconfigured`, `Degraded` (no spare), `Lost`, or `Active` (step 3 skipped it).
@@ -771,8 +772,9 @@ It also restores the damaged records keepers list (step 7).
    It sends the first copy whose SHA-256 equals the leaf's payload digest to the damaged keeper with `Restore`.
    A timed original is left listed: `Read` serves its payload without the evidence its leaf covers.
 
-Run one repairer. Two are safe but can fence each other's passes. The idle test only
-decides when to act. If a quiet writer is actually live:
+Run one repairer. Two are safe but can fence each other's passes.
+Every commit reaches a majority of the governing ensemble, which overlaps any majority the repairer hears from, so a writer that committed within `idle_after` keeps its stream however the repairer is partitioned from it.
+The idle test only decides when to act. If a quiet writer is actually live:
 - the repairer's seal fences it;
 - none of its committed appends report `Fenced`;
 - it re-seals at `current + 1`.
@@ -925,8 +927,8 @@ which can include uncommitted entries. Its **head** and **chain head** are the l
 knows to be committed. `StreamView` is
 `{ promised, synced: Option<Epoch>, tail, head, floor, chain_tail, chain_head, certified: Option<Certificate>, ledger_complete: bool, idle_ms: u64 }`.
 The promise is `promised: Option<(Epoch, Identity, u128)>`: the epoch, the authenticated
-identity and the proposal ID. `idle_ms` is the time since the promised proposer's last
-mutation. The keeper also persists its tombstone.
+identity and the proposal ID. `idle_ms` is the time since the keeper last accepted a
+proposer's mutation of the stream (section 5.6). The keeper also persists its tombstone.
 
 ### Requests
 
@@ -1796,7 +1798,7 @@ Run everything from the repository root; section 12.5 lists what CI runs.
 - **D5 (decided). Detection.**
   - A live writer reconfigures after a lane has been unresponsive for `lane_timeout`
     (default 5 s).
-  - The repairer handles streams idle for `idle_after` (default 60 s).
+  - The repairer handles streams that a majority of their ensemble reports idle for `idle_after` (default 60 s).
   - A writer-replacement timeout is RTDB's policy, so Logkeeper has none.
   - Cost of the short timeout: a lane outage longer than 5 s copies the stream to a
     spare, which is bounded by the stream's retained bytes. The copy needs no fence and

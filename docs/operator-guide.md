@@ -147,7 +147,7 @@ logkeeper repair --config repair.json --lost UUID      # one pass for a declared
 The loop probes every keeper, declares one lost after `lane_timeout_secs` without a reply, and
 repairs its streams on every pass until none names it.
 `repair_concurrency` bounds simultaneous keeper listing requests during discovery and simultaneous stream jobs during repair, and defaults to 8.
-For each stream that every reachable holder reports idle for `idle_after_secs`, the repairer seals
+For each stream that a majority of its ensemble reports idle for `idle_after_secs`, with no keeper that answers reporting it active, the repairer seals
 the stream above every promise, copies it to a spare chosen from the roster, and appends the
 `Reconfigure` link once the spare holds the whole history. It leaves an active stream to its
 writer. It then discards the departed copy and

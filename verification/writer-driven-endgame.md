@@ -761,14 +761,16 @@ with no live writer, including the journal stream.
 1. Probe the roster. A keeper is lost after `lane_timeout_secs` (default 5) or at once
    with `--lost`.
 2. Send `List { member: lost }` to every reachable keeper.
-3. Skip a stream unless every reachable member reports `idle_ms ≥ idle_after_secs × 1000`
-   (default 60 s). `idle_ms` is a new `StreamView` field: the time since the promised
-   proposer's last mutation.
+3. Skip a stream unless a majority of its governing ensemble answers `Check` with `idle_ms ≥ idle_after_secs × 1000` (default 60 s), and no keeper that answers reports less.
+   A keeper that does not answer, including the lost one, is no evidence that the writer is gone, and the repairer's own view never is.
+   `idle_ms` is a `StreamView` field: the time since the keeper last accepted a proposer's mutation of the stream.
+   Reads, `Create`, `Discard` and a `Join` to an existing copy do not count, and a keeper restart resets it.
 4. Seal at `max(promised) + 1` with the repairer identity, using the same `Writer`, then
    call `Writer::reconfigure`. The `Seal` link records the repairer's tenure.
 5. Report each stream as `Reconfigured`, `Degraded` (no spare), `Lost`, or `Active` (step 3 skipped it).
 6. Send `Discard` to orphan learners and departed copies.
 
+Every commit reaches a majority of the governing ensemble, which overlaps any majority the repairer hears from, so a writer that committed within `idle_after` keeps its stream however the repairer is partitioned from it.
 The idle test only decides when to act. If a quiet writer is actually live:
 - the repairer's seal fences it;
 - none of its committed appends report `Fenced`;
@@ -1617,7 +1619,7 @@ wave (section 16).
 - **D5 (decided). Detection.**
   - A live writer reconfigures after a lane has been unresponsive for `lane_timeout`
     (default 5 s).
-  - The repairer handles streams idle for `idle_after` (default 60 s).
+  - The repairer handles streams that a majority of their ensemble reports idle for `idle_after` (default 60 s).
   - A writer-replacement timeout is RTDB's policy, so Logkeeper has none.
   - Cost of the short timeout: a lane outage longer than 5 s copies the stream to a
     spare, which is bounded by the stream's retained bytes. The copy needs no fence and
