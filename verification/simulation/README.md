@@ -1,5 +1,19 @@
 # Stream journal simulation
 
+## Shared in-process effect scheduler
+
+The `testing` feature exposes `stream::testing::dst::{Scheduler, Io}` for an embedded caller.
+Construct a `Scheduler` inside the caller's seeded, paused, current-thread Tokio runtime.
+Pass its `Io` to `Cluster::scheduled` and to the caller's own adapters, then drive the workload from that scheduler.
+The trace carries the complete ready set, selected effect, outcome, and virtual tick at every decision.
+Replay supplies those decisions to the same workload and rejects the first differing ready set, tick, or premature end.
+
+The scheduled cluster runs the production keeper admission and writer paths on the caller's executor.
+Its gates cover keeper lifecycle, request and reply delivery, batch admission, payload reads, WAL data writes and syncs, durable-end publication, and checkpoint publication and WAL retirement.
+The keeper uses temporary files, exercises production replay on cold open, and models failures between those named effects.
+The durable-end publication is one scheduled effect, including its rename and directory sync.
+Use `stream::testing::dst::tests` for the cross-owner queue replay and a real quorum recovery across a lost WAL publication.
+
 Run the test in the Logkeeper worktree with the same seed count as CI.
 
 ```sh

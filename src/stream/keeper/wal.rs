@@ -39,6 +39,30 @@ const DURABLE_END_MAGIC: &[u8; 8] = b"LKWEND01";
 const DURABLE_END_BYTES: usize = 28;
 const QUARANTINE_MAGIC: &[u8; 8] = b"LKQUAR01";
 
+#[cfg(feature = "testing")]
+#[derive(Clone)]
+pub(super) struct ScheduledIo {
+    endpoint: String,
+    io: crate::stream::testing::dst::Io,
+}
+
+#[cfg(feature = "testing")]
+impl ScheduledIo {
+    pub(super) fn new(keeper: KeeperId, io: crate::stream::testing::dst::Io) -> Self {
+        Self {
+            endpoint: format!("{:032x}", keeper.0),
+            io,
+        }
+    }
+
+    pub(super) async fn wait(&self, operation: &str) -> io::Result<()> {
+        use crate::stream::testing::dst::{Effect, Owner};
+        self.io
+            .complete(Effect::new(Owner::Logkeeper, &self.endpoint, operation))
+            .await
+    }
+}
+
 pub(super) struct Wal {
     _lock: File,
     segments: PathBuf,
@@ -55,6 +79,8 @@ pub(super) struct Wal {
     /// for them under this identity for good.
     pub quarantined: HashSet<StreamId>,
     rotation: Option<Rotation>,
+    #[cfg(feature = "testing")]
+    effects: Option<ScheduledIo>,
     /// Holds the checkpoint worker until the test releases it.
     #[cfg(test)]
     pub rotation_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -592,6 +618,8 @@ impl Wal {
             reader: ExtentReader::default(),
             quarantined,
             rotation: None,
+            #[cfg(feature = "testing")]
+            effects: None,
             #[cfg(test)]
             rotation_gate: None,
             #[cfg(test)]
@@ -622,11 +650,31 @@ impl Wal {
         self.open_next_segment(true).map(|_| ())
     }
 
-    pub fn write_round(&mut self, buffer: &Round) -> io::Result<()> {
+    #[cfg(feature = "testing")]
+    pub fn schedule(&mut self, io: ScheduledIo) {
+        self.effects = Some(io);
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn effects(&self) -> Option<&ScheduledIo> {
+        self.effects.as_ref()
+    }
+
+    #[cfg(feature = "testing")]
+    async fn wait(&mut self, operation: &str) -> io::Result<()> {
+        match &self.effects {
+            Some(io) => io.wait(operation).await,
+            None => Ok(()),
+        }
+    }
+
+    pub async fn write_round(&mut self, buffer: &Round) -> io::Result<()> {
         if buffer.len() == 0 {
             return Ok(());
         }
         debug_assert!(buffer.len() <= self.remaining());
+        #[cfg(feature = "testing")]
+        self.wait("wal.write").await?;
         buffer.write_to(&mut self.file)?;
         #[cfg(test)]
         if let Some(retain) = self.retain_unsynced.take() {
@@ -638,11 +686,17 @@ impl Wal {
         if self.fail_sync {
             return Err(io::Error::other("injected sync failure"));
         }
+        #[cfg(feature = "testing")]
+        self.wait("wal.sync").await?;
         sync_file(&self.file)?;
         // A reply cannot be acknowledged until the synced segment length has
         // itself been atomically published and made durable.
         let end = self.bytes + buffer.len() as u64;
+        #[cfg(feature = "testing")]
+        self.wait("wal.publish_end").await?;
         write_durable_end(&self.segments, self.sequence, end)?;
+        #[cfg(feature = "testing")]
+        self.wait("wal.durable").await?;
         self.bytes = end;
         self.uncheckpointed += buffer.len() as u64;
         #[cfg(test)]
@@ -674,7 +728,7 @@ impl Wal {
             .iter()
             .map(|&id| Snapshot::of(id, &states[&id]))
             .collect::<io::Result<_>>()?;
-        let mut index = self.index.take().expect("one checkpoint at a time");
+        let index = self.index.take().expect("one checkpoint at a time");
         let rewrite = delete
             || index.compaction_due()
             || self.dirty.iter().any(|id| states[id].deleted);
@@ -692,6 +746,32 @@ impl Wal {
         let (done, ready) = tokio::sync::oneshot::channel();
         #[cfg(test)]
         let gate = self.rotation_gate.take();
+        let checkpoint = persist_checkpoint(
+            index,
+            root,
+            segment_dir,
+            next,
+            snapshots,
+            rewrite,
+            #[cfg(feature = "testing")]
+            self.effects.clone(),
+        );
+        #[cfg(feature = "testing")]
+        if self.effects.is_some() {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let result = checkpoint.await;
+                let _ = send.send(result);
+                let _ = done.send(());
+            });
+            self.rotation = Some(Rotation {
+                worker: RotationWorker::Scheduled(task, receive),
+                ready,
+                covered: self.uncheckpointed,
+            });
+            self.bootstrap = false;
+            return Ok(());
+        }
         let worker = std::thread::Builder::new()
             .name("stream-keeper-checkpoint".into())
             .spawn(move || {
@@ -699,20 +779,12 @@ impl Wal {
                 if let Some(gate) = gate {
                     let _ = gate.recv();
                 }
-                let result = (|| {
-                    index.write(&root, next, snapshots, rewrite)?;
-                    retire_segments(&segment_dir, next)?;
-                    #[cfg(test)]
-                    {
-                        index.syncs = super::durability::syncs();
-                    }
-                    Ok(index)
-                })();
+                let result = futures::executor::block_on(checkpoint);
                 let _ = done.send(());
                 result
             })?;
         self.rotation = Some(Rotation {
-            worker,
+            worker: RotationWorker::Thread(worker),
             ready,
             covered: self.uncheckpointed,
         });
@@ -728,12 +800,7 @@ impl Wal {
 
     pub fn finish_rotation(&mut self) -> io::Result<()> {
         let rotation = self.rotation.take().expect("checkpoint in progress");
-        self.index = Some(
-            rotation
-                .worker
-                .join()
-                .map_err(|_| io::Error::other("keeper checkpoint worker panicked"))??,
-        );
+        self.index = Some(rotation.worker.finish()?);
         self.uncheckpointed -= rotation.covered;
         self.reader = ExtentReader::default();
         Ok(())
@@ -770,6 +837,32 @@ impl Wal {
     }
 }
 
+async fn persist_checkpoint(
+    mut index: Checkpoint,
+    root: PathBuf,
+    segment_dir: PathBuf,
+    next: u64,
+    snapshots: Vec<Snapshot>,
+    rewrite: bool,
+    #[cfg(feature = "testing")] effects: Option<ScheduledIo>,
+) -> io::Result<Checkpoint> {
+    #[cfg(feature = "testing")]
+    if let Some(io) = &effects {
+        io.wait("checkpoint.write").await?;
+    }
+    index.write(&root, next, snapshots, rewrite)?;
+    #[cfg(feature = "testing")]
+    if let Some(io) = &effects {
+        io.wait("checkpoint.retire").await?;
+    }
+    retire_segments(&segment_dir, next)?;
+    #[cfg(test)]
+    {
+        index.syncs = super::durability::syncs();
+    }
+    Ok(index)
+}
+
 fn retire_segments(dir: &Path, next: u64) -> io::Result<()> {
     let paths = segment_files(dir, "seg")?;
     let ends = segment_files(dir, "end")?;
@@ -787,15 +880,54 @@ impl Drop for Wal {
     fn drop(&mut self) {
         // Hold the directory lock until its checkpoint worker stops using the files.
         if let Some(rotation) = self.rotation.take() {
-            let _ = rotation.worker.join();
+            rotation.worker.stop();
         }
     }
 }
 
 struct Rotation {
-    worker: std::thread::JoinHandle<io::Result<Checkpoint>>,
+    worker: RotationWorker,
     ready: tokio::sync::oneshot::Receiver<()>,
     covered: u64,
+}
+
+enum RotationWorker {
+    Thread(std::thread::JoinHandle<io::Result<Checkpoint>>),
+    #[cfg(feature = "testing")]
+    Scheduled(
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<io::Result<Checkpoint>>,
+    ),
+}
+
+impl RotationWorker {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Thread(task) => task.is_finished(),
+            #[cfg(feature = "testing")]
+            Self::Scheduled(task, _) => task.is_finished(),
+        }
+    }
+
+    fn finish(self) -> io::Result<Checkpoint> {
+        match self {
+            Self::Thread(task) => task
+                .join()
+                .map_err(|_| io::Error::other("keeper checkpoint worker panicked"))?,
+            #[cfg(feature = "testing")]
+            Self::Scheduled(_, mut result) => result.try_recv().map_err(io::Error::other)?,
+        }
+    }
+
+    fn stop(self) {
+        match self {
+            Self::Thread(task) => {
+                let _ = task.join();
+            }
+            #[cfg(feature = "testing")]
+            Self::Scheduled(task, _) => task.abort(),
+        }
+    }
 }
 
 /// Authenticated frame owners for one continued request.

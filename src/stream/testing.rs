@@ -35,6 +35,8 @@
 //! result and holds it independently of the keeper state so a scenario can
 //! inspect durable evidence before delivering or losing the reply.
 
+pub mod dst;
+
 mod clock;
 mod cluster;
 mod fault_journal;

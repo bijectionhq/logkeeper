@@ -31,6 +31,8 @@ pub(super) struct Reads {
     slots: [Arc<Semaphore>; 2],
     bytes: [Arc<Semaphore>; 2],
     worker: Option<Worker>,
+    #[cfg(feature = "testing")]
+    scheduled: Option<Scheduled>,
     #[cfg(test)]
     pub gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
@@ -41,6 +43,8 @@ impl Default for Reads {
             slots: std::array::from_fn(|_| Arc::new(Semaphore::new(SLOTS))),
             bytes: BYTES.map(|bytes| Arc::new(Semaphore::new(bytes))),
             worker: None,
+            #[cfg(feature = "testing")]
+            scheduled: None,
             #[cfg(test)]
             gate: None,
         }
@@ -87,6 +91,29 @@ impl Reads {
         Ok(())
     }
 
+    #[cfg(feature = "testing")]
+    pub fn start_scheduled(&mut self, metrics: Arc<Metrics>, io: super::wal::ScheduledIo) {
+        let (send, mut receive) = tokio::sync::mpsc::channel(READ_JOBS);
+        let task = tokio::spawn(async move {
+            let mut queue = Queue::default();
+            loop {
+                if queue.jobs.iter().all(VecDeque::is_empty) {
+                    let Some(job) = receive.recv().await else { break };
+                    queue.push(job);
+                }
+                let permission = io.wait("payload.read").await;
+                while let Ok(job) = receive.try_recv() {
+                    queue.push(job);
+                }
+                let job = queue.pop().expect("admitted payload job");
+                if permission.is_ok() {
+                    job.run(&metrics);
+                }
+            }
+        });
+        self.scheduled = Some(Scheduled { send, task });
+    }
+
     pub fn slot(&self, kind: Kind) -> Option<OwnedSemaphorePermit> {
         self.slots[kind as usize].clone().try_acquire_owned().ok()
     }
@@ -117,11 +144,34 @@ impl Reads {
             }
             return;
         }
+        #[cfg(feature = "testing")]
+        if let Some(worker) = &self.scheduled {
+            match worker.send.try_send(job) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    unreachable!("payload job holds a slot")
+                }
+            }
+            return;
+        }
         // Direct reducer tests and simulation advance deterministically.
         #[cfg(test)]
         job.run(_metrics);
         #[cfg(not(test))]
         unreachable!("keeper payload worker started before WAL admission");
+    }
+}
+
+#[cfg(feature = "testing")]
+struct Scheduled {
+    send: tokio::sync::mpsc::Sender<Job>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "testing")]
+impl Drop for Scheduled {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

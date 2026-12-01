@@ -276,8 +276,12 @@
     "theorem": "link_publication",
     "edits": [
       {
-        "find": "                    index.write(&root, next, snapshots, rewrite)?;\n                    retire_segments(&segment_dir, next)?;",
-        "replace": "                    retire_segments(&segment_dir, next)?;\n                    index.write(&root, next, snapshots, rewrite)?;"
+        "find": "    index.write(&root, next, snapshots, rewrite)?;",
+        "replace": "    retire_segments(&segment_dir, next)?;\n    index.write(&root, next, snapshots, rewrite)?;"
+      },
+      {
+        "find": "    retire_segments(&segment_dir, next)?;\n    #[cfg(test)]",
+        "replace": "    #[cfg(test)]"
       }
     ]
   },

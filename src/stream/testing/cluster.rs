@@ -4,7 +4,10 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     clock::{Clock, Shared},
+    dst::{Effect, Io, Owner, is_loss},
     faults::{Faults, Faulty, Memory, Node, Nodes},
     pki::{Pki, derive, derive_id, ed25519_pkcs8, write_private},
 };
@@ -193,7 +197,7 @@ enum Running {
         stop: CancellationToken,
         task: JoinHandle<io::Result<()>>,
     },
-    Memory,
+    Memory(Option<JoinHandle<io::Result<()>>>),
 }
 
 struct Slot {
@@ -217,12 +221,14 @@ pub struct Cluster {
     anchor: Option<Anchor>,
     faults: Arc<Faults>,
     clock: Option<Arc<Shared>>,
+    scheduled: Option<Io>,
+    proposals: AtomicU64,
 }
 
 impl Cluster {
     /// Keepers on loopback TLS (H1).
     pub async fn start(options: Options) -> io::Result<Self> {
-        Self::launch(options, false, None).await
+        Self::launch(options, false, None, None).await
     }
 
     /// Timed loopback keepers whose test clock reads a signed decimal offset
@@ -231,20 +237,29 @@ impl Cluster {
         if !options.timed {
             return Err(invalid("a clock offset file requires timed keepers"));
         }
-        Self::launch(options, false, Some(path)).await
+        Self::launch(options, false, Some(path), None).await
     }
 
     /// The same keepers behind a socketless in-memory transport (H2). Its
     /// keepers keep their WAL in a temporary directory, as a test cluster
     /// does; a seed fixes every identity, key and the journal ID.
     pub async fn in_memory(options: Options) -> io::Result<Self> {
-        Self::launch(options, true, None).await
+        Self::launch(options, true, None, None).await
+    }
+
+    /// Start socketless signed keepers whose journal operations use the caller's effect queue.
+    pub async fn scheduled(options: Options, io: Io) -> io::Result<Self> {
+        if options.timed {
+            return Err(invalid("the scheduled cluster serves ordinary appends"));
+        }
+        Self::launch(options, true, None, Some(io)).await
     }
 
     async fn launch(
         mut options: Options,
         memory: bool,
         clock_offset_file: Option<PathBuf>,
+        scheduled: Option<Io>,
     ) -> io::Result<Self> {
         if options.keepers < 3 || options.zones.is_empty() {
             return Err(invalid("a cluster needs three keepers and a zone"));
@@ -284,6 +299,8 @@ impl Cluster {
             anchor: None,
             faults: Arc::default(),
             clock,
+            scheduled,
+            proposals: AtomicU64::new(0),
             backend,
             options,
             root,
@@ -430,6 +447,9 @@ impl Cluster {
     async fn boot(&mut self, index: usize) -> io::Result<()> {
         let (id, zone) = (self.slots[index].id, self.slots[index].zone.clone());
         let data = self.data_directory(id);
+        if let Some(io) = &self.scheduled {
+            io.complete(Effect::new(Owner::Logkeeper, format!("{:032x}", id.0), "keeper.open")).await?;
+        }
         std::fs::create_dir_all(&data)?;
         let keys = self.history_keys(id)?;
         let clock = self.clock_for(id);
@@ -487,14 +507,16 @@ impl Cluster {
                 let limits = self.options.limits;
                 let policy: Arc<dyn keeper::SealPolicy> =
                     Arc::new(|_: &Identity, _: StreamId, _: Epoch| true);
-                let keeper = tokio::task::spawn_blocking(move || match clock {
-                    Some((clock, _)) => {
-                        Keeper::open_with_clock(&data, id, limits, history, policy, clock)
-                    }
-                    None => Keeper::open_with_policy(&data, id, limits, history, policy),
-                })
-                .await
-                .map_err(io::Error::other)??;
+                let (keeper, task) = if let Some(io) = self.scheduled.clone() {
+                    let (keeper, task) = Keeper::open_scheduled(&data, id, limits, history, io)?;
+                    (keeper, Some(task))
+                } else {
+                    let keeper = tokio::task::spawn_blocking(move || match clock {
+                        Some((clock, _)) => Keeper::open_with_clock(&data, id, limits, history, policy, clock),
+                        None => Keeper::open_with_policy(&data, id, limits, history, policy),
+                    }).await.map_err(io::Error::other)??;
+                    (keeper, None)
+                };
                 nodes.keepers.lock().insert(
                     id,
                     Node {
@@ -502,7 +524,7 @@ impl Cluster {
                         enrollment,
                     },
                 );
-                self.slots[index].running = Some(Running::Memory);
+                self.slots[index].running = Some(Running::Memory(task));
             }
         }
         Ok(())
@@ -617,6 +639,7 @@ impl Cluster {
         Ok(Arc::new(Faulty {
             inner,
             faults: self.faults.clone(),
+            scheduled: self.scheduled.clone(),
         }))
     }
 
@@ -627,8 +650,15 @@ impl Cluster {
             .anchor
             .clone()
             .ok_or_else(|| invalid("the cluster has no journal yet"))?;
-        let writer = Writer::new(self.transport(principal)?, self.ids(), anchor)
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let transport = self.transport(principal)?;
+        let writer = if self.scheduled.is_some() {
+            let nonce = self.proposals.fetch_add(1, Ordering::Relaxed);
+            let proposal = derive_id(self.options.seed, &format!("proposal/{principal}/{nonce}"));
+            Writer::new_with_proposal(transport, self.ids(), anchor, proposal)
+        } else {
+            Writer::new(transport, self.ids(), anchor)
+        }
+        .map_err(|error| io::Error::other(format!("{error:?}")))?;
         Ok(if self.clock.is_some() {
             writer.with_timed_original(TIMED_PAYLOAD_BYTES)
         } else {
@@ -700,6 +730,14 @@ impl Cluster {
     /// Stops `keeper` and waits until it released its media (H3).
     pub async fn stop(&mut self, keeper: KeeperId) -> io::Result<()> {
         let index = self.index(keeper)?;
+        if let Some(io) = &self.scheduled {
+            io.complete(Effect::new(
+                Owner::Logkeeper,
+                format!("{:032x}", keeper.0),
+                "keeper.stop",
+            ))
+            .await?;
+        }
         let running = self.slots[index]
             .running
             .take()
@@ -709,11 +747,23 @@ impl Cluster {
                 stop.cancel();
                 task.await.map_err(io::Error::other)??;
             }
-            Running::Memory => {
+            Running::Memory(task) => {
                 if let Backend::Memory(nodes) = &self.backend
                     && let Some(node) = nodes.keepers.lock().get_mut(&keeper)
                 {
                     node.keeper = None;
+                }
+                if let Some(task) = task {
+                    task.abort();
+                    match task.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) if is_loss(&error) => {}
+                        Err(error) if error.is_cancelled() => {}
+                        Ok(Err(error)) => return Err(error),
+                        Err(error) => return Err(io::Error::other(error)),
+                    }
+                    // Awaiting the scheduled actor also drops its WAL lock.
+                    return Ok(());
                 }
             }
         }
@@ -1037,8 +1087,10 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         for slot in &self.slots {
-            if let Some(Running::Tls { stop, .. }) = &slot.running {
-                stop.cancel();
+            match &slot.running {
+                Some(Running::Tls { stop, .. }) => stop.cancel(),
+                Some(Running::Memory(Some(task))) => task.abort(),
+                Some(Running::Memory(None)) | None => {}
             }
         }
     }

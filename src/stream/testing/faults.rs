@@ -3,13 +3,17 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use journal_contract::{BoxFuture, Identity};
 use parking_lot::Mutex;
 
+use super::dst::{Effect, Io, Owner};
 use crate::stream::{
     keeper::Keeper,
     wire::{KeeperId, Reply, Request, StreamId, Transport, TransportError},
@@ -18,6 +22,7 @@ use crate::stream::{
 /// The cluster's injected faults, shared by every journal it opened.
 #[derive(Default)]
 pub(super) struct Faults {
+    packets: AtomicU64,
     /// Principal and keeper pairs that cannot reach each other.
     pub partitions: Mutex<HashSet<(String, KeeperId)>>,
     /// Delay added to every call to a keeper.
@@ -38,6 +43,7 @@ impl Faults {
 pub(super) struct Faulty {
     pub inner: Arc<dyn Transport>,
     pub faults: Arc<Faults>,
+    pub scheduled: Option<Io>,
 }
 
 impl Transport for Faulty {
@@ -55,6 +61,21 @@ impl Transport for Faulty {
         mut request: Request,
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
         Box::pin(async move {
+            let endpoint = self.scheduled.as_ref().map(|_| {
+                let serial = self.faults.packets.fetch_add(1, Ordering::Relaxed);
+                let stream = crate::stream::codec::stream(&request);
+                format!(
+                    "{:032x}/{serial}/{:032x}/{:?}",
+                    keeper.0,
+                    stream.0,
+                    std::mem::discriminant(&request),
+                )
+            });
+            if let (Some(io), Some(endpoint)) = (&self.scheduled, &endpoint) {
+                io.complete(Effect::new(Owner::Logkeeper, endpoint, "packet.request"))
+                    .await
+                    .map_err(|_| TransportError::TimedOut)?;
+            }
             let principal = self.identity().as_str().to_owned();
             if self.faults.partitions.lock().contains(&(principal, keeper)) {
                 return Err(TransportError::Unreachable);
@@ -64,7 +85,13 @@ impl Transport for Faulty {
                 tokio::time::sleep(delay).await;
             }
             strip(&self.faults.uncertified.lock(), &mut request);
-            self.inner.call(keeper, request).await
+            let result = self.inner.call(keeper, request).await;
+            if let (Some(io), Some(endpoint)) = (&self.scheduled, &endpoint) {
+                io.complete(Effect::new(Owner::Logkeeper, endpoint, "packet.reply"))
+                    .await
+                    .map_err(|_| TransportError::TimedOut)?;
+            }
+            result
         })
     }
 }

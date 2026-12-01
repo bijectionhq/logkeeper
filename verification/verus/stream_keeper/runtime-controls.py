@@ -31,14 +31,14 @@ CONTROLS = [
     (
         "one-sync-per-request", "keeper/mod.rs",
         "            let identity = work.seal_identity().cloned();",
-        "            self.wal.write_round(&buffer)?;\n            buffer = Round::default();\n"
+        "            self.wal.write_round(&buffer).await?;\n            buffer = Round::default();\n"
         "            let identity = work.seal_identity().cloned();",
         KEEPER_TEST + "group_commit_covers_multiple_streams_in_one_sync", "two streams must share one covering sync",
     ),
     (
         "ignore-failed-sync", "keeper/mod.rs",
-        "        self.wal.write_round(&buffer)?;\n        for &id in &changed {",
-        "        let covering_sync = self.wal.write_round(&buffer);\n        for &id in &changed {",
+        "        self.wal.write_round(&buffer).await?;\n        for &id in &changed {",
+        "        let covering_sync = self.wal.write_round(&buffer).await;\n        for &id in &changed {",
         KEEPER_TEST + "sync_failure_publishes_neither_the_ack_nor_a_read_of_staged_data",
         "reply escaped a failed sync",
     ),
@@ -159,10 +159,14 @@ CONTROLS = [
     ),
     (
         "retire-wal-before-index", "keeper/wal.rs",
-        "                    index.write(&root, next, snapshots, rewrite)?;\n"
-        "                    retire_segments(&segment_dir, next)?;",
-        "                    retire_segments(&segment_dir, next)?;\n"
-        "                    index.write(&root, next, snapshots, rewrite)?;",
+        "    index.write(&root, next, snapshots, rewrite)?;\n"
+        "    #[cfg(feature = \"testing\")]\n"
+        "    if let Some(io) = &effects {\n"
+        "        io.wait(\"checkpoint.retire\").await?;\n"
+        "    }\n"
+        "    retire_segments(&segment_dir, next)?;",
+        "    retire_segments(&segment_dir, next)?;\n"
+        "    index.write(&root, next, snapshots, rewrite)?;",
         KEEPER_TEST + "failed_index_publication_leaves_covered_wal_for_recovery",
         "covered WAL was retired before index publication",
     ),

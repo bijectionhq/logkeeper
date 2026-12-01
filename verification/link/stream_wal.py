@@ -36,7 +36,7 @@ def publication_events(read):
     calls(function(wal, "    fn open_next_segment("), [
         ("(self.file, self.bytes) = new_segment(&self.segments, next, continuation)?;", []),
     ])
-    round_sync = calls(function(wal, "    pub fn write_round("), [
+    round_sync = calls(function(wal, "    pub async fn write_round("), [
         ("sync_file(&self.file)?;", ["syncRound"]),
         ("write_durable_end(&self.segments, self.sequence, end)?;", ["publishRoundEnd"]),
     ])
@@ -73,10 +73,13 @@ def publication_events(read):
     if checkpoint_write.index("durableRows") > checkpoint_write.index("syncIndexFile"):
         raise ValueError("stream WAL projection: row log must be durable before publication")
     checkpoint_write.remove("durableRows")
-    return calls(function(wal, "    pub fn start_rotation("), [
-        ("self.open_next_segment(false)?", segment),
+    rotation = calls(function(wal, "async fn persist_checkpoint("), [
         ("index.write(&root, next, snapshots, rewrite)?;", checkpoint_write),
         ("retire_segments(&segment_dir, next)?;", ["retireFiles"]),
+    ])
+    return calls(function(wal, "    pub fn start_rotation("), [
+        ("self.open_next_segment(false)?", segment),
+        ("let checkpoint = persist_checkpoint(", rotation),
     ])
 
 

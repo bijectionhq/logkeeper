@@ -95,6 +95,12 @@ pub struct Keeper {
     metrics: Arc<metrics::Metrics>,
 }
 
+struct Inputs {
+    incoming: mpsc::Receiver<Vec<Work>>,
+    scraped: mpsc::Receiver<oneshot::Sender<metrics::Gauges>>,
+    scrubbed: scrub::Asked,
+}
+
 impl Keeper {
     pub fn open(path: &Path, keeper: KeeperId, limits: Limits, history: History) -> io::Result<Self> {
         Self::open_with_policy(path, keeper, limits, history, Arc::new(Allow))
@@ -125,11 +131,23 @@ impl Keeper {
         Self::start(engine)
     }
 
-    fn start(mut engine: Engine) -> io::Result<Self> {
-        let (work, incoming) = mpsc::channel::<Vec<Work>>(admission::QUEUED_ENVELOPES);
+    fn channels(metrics: Arc<metrics::Metrics>) -> (Self, Inputs) {
+        let (work, incoming) = mpsc::channel(admission::QUEUED_ENVELOPES);
         let (scrapes, scraped) = mpsc::channel(1);
         let (scrubs, scrubbed) = mpsc::channel(1);
-        let metrics = Arc::clone(&engine.metrics);
+        let keeper = Self {
+            work,
+            admission: Admission::default(),
+            scrapes,
+            scrubs,
+            metrics,
+        };
+        (keeper, Inputs { incoming, scraped, scrubbed })
+    }
+
+    fn start(mut engine: Engine) -> io::Result<Self> {
+        let metrics = engine.metrics.clone();
+        let (keeper, inputs) = Self::channels(metrics.clone());
         engine.reads.start(metrics.clone())?;
         if engine.clock.is_some() {
             engine.clock_queries = Some(JoinSet::new());
@@ -137,19 +155,28 @@ impl Keeper {
         std::thread::Builder::new()
             .name("stream-keeper-wal".into())
             .spawn(move || {
-                let metrics = Arc::clone(&engine.metrics);
-                if let Err(error) = engine.run(incoming, scraped, scrubbed) {
+                if let Err(error) = futures::executor::block_on(engine.run(inputs)) {
                     metrics.corrupt(&error);
                     eprintln!("stream keeper WAL stopped: {error}");
                 }
             })?;
-        Ok(Self {
-            work,
-            admission: Admission::default(),
-            scrapes,
-            scrubs,
-            metrics,
-        })
+        Ok(keeper)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn open_scheduled(
+        path: &Path,
+        keeper_id: KeeperId,
+        limits: Limits,
+        history: History,
+        effects: super::testing::dst::Io,
+    ) -> io::Result<(Self, tokio::task::JoinHandle<io::Result<()>>)> {
+        let mut engine = Engine::open(path, keeper_id, limits, history, Arc::new(Allow), None)?;
+        let (keeper, inputs) = Self::channels(engine.metrics.clone());
+        let port = wal::ScheduledIo::new(keeper_id, effects);
+        engine.reads.start_scheduled(engine.metrics.clone(), port.clone());
+        engine.wal.schedule(port);
+        Ok((keeper, tokio::spawn(engine.run(inputs))))
     }
 
     /// Start the background scrub of this keeper's acknowledged data. It
@@ -589,12 +616,8 @@ impl Engine {
         Self::open(path, keeper, limits, test_history(keeper), policy, None)
     }
 
-    fn run(
-        mut self,
-        mut incoming: mpsc::Receiver<Vec<Work>>,
-        mut scrapes: mpsc::Receiver<oneshot::Sender<metrics::Gauges>>,
-        mut scrubs: scrub::Asked,
-    ) -> io::Result<()> {
+    async fn run(mut self, inputs: Inputs) -> io::Result<()> {
+        let Inputs { mut incoming, mut scraped, mut scrubbed } = inputs;
         enum Event {
             Rotation,
             TimedStage(io::Result<timed::WrittenBatch>),
@@ -614,19 +637,17 @@ impl Engine {
                 return Ok(());
             }
             let runnable = pending.iter().any(|work| !self.waits_for_stage(&work.request));
-            let event = futures::executor::block_on(async {
-                tokio::select! {
-                    biased;
-                    result = Self::stage_ready(&mut self.stage_round) => Some(Event::TimedStage(result)),
-                    _ = self.wal.rotation_ready() => Some(Event::Rotation),
-                    result = Self::clock_ready(&mut self.clock_queries) => Some(Event::ClockSample(result)),
-                    Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
-                    Some((query, answer)) = scrubs.recv() => Some(Event::Scrub(query, answer)),
-                    first = incoming.recv(), if !closed => first.map(Event::Work),
-                    _ = std::future::ready(()), if runnable => Some(Event::Continue),
-                    _ = std::future::ready(()), if !self.proofs.is_empty() => Some(Event::Proof),
-                }
-            });
+            let event = tokio::select! {
+                biased;
+                result = Self::stage_ready(&mut self.stage_round) => Some(Event::TimedStage(result)),
+                _ = self.wal.rotation_ready() => Some(Event::Rotation),
+                result = Self::clock_ready(&mut self.clock_queries) => Some(Event::ClockSample(result)),
+                Some(scrape) = scraped.recv() => Some(Event::Scrape(scrape)),
+                Some((query, answer)) = scrubbed.recv() => Some(Event::Scrub(query, answer)),
+                first = incoming.recv(), if !closed => first.map(Event::Work),
+                _ = std::future::ready(()), if runnable => Some(Event::Continue),
+                _ = std::future::ready(()), if !self.proofs.is_empty() => Some(Event::Proof),
+            };
             match event {
                 Some(Event::Scrape(scrape)) => {
                     let _ = scrape.send(self.gauges());
@@ -636,12 +657,12 @@ impl Engine {
                 }
                 Some(Event::Work(first)) => {
                     if pending.is_empty() && first.iter().any(Work::is_mutation) {
-                        std::thread::sleep(Duration::from_micros(200));
+                        self.batch().await?;
                     }
                     pending.extend(admit(first, &mut incoming, self.limits.round_requests));
-                    self.process_round(&mut pending)?;
+                    self.advance_round(&mut pending).await?;
                 }
-                Some(Event::Continue) => self.process_round(&mut pending)?,
+                Some(Event::Continue) => self.advance_round(&mut pending).await?,
                 Some(Event::TimedStage(result)) => self.complete_stage(result?)?,
                 Some(Event::ClockSample(Ok((query, work, answer)))) => {
                     let _ = work.done.send((Ok(query.finish(&self.streams, answer)), None, None));
@@ -658,6 +679,15 @@ impl Engine {
             // newly admitted writes before running another slice.
             self.advance_proof();
         }
+    }
+
+    async fn batch(&mut self) -> io::Result<()> {
+        #[cfg(feature = "testing")]
+        if let Some(io) = self.wal.effects() {
+            return io.wait("batch").await;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+        Ok(())
     }
 
     async fn stage_ready(stage: &mut Option<StageRound>) -> io::Result<timed::WrittenBatch> {
@@ -819,7 +849,15 @@ impl Engine {
         self.maintain(&pending)
     }
 
+    #[cfg(test)]
     fn process_round(&mut self, pending: &mut VecDeque<Work>) -> io::Result<()> {
+        use futures::FutureExt as _;
+        self.advance_round(pending)
+            .now_or_never()
+            .expect("a direct keeper round completes synchronously")
+    }
+
+    async fn advance_round(&mut self, pending: &mut VecDeque<Work>) -> io::Result<()> {
         self.maintain(pending)?;
         // Bound the WAL suffix even if compaction runs slowly. Finish the admitted
         // work, then ask new mutations to retry while observations keep advancing.
@@ -828,14 +866,14 @@ impl Engine {
             if self.wal.remaining() <= FRAME_OVERHEAD {
                 self.wal.roll_segment()?;
             }
-            self.round(pending, backlogged)?;
+            self.round(pending, backlogged).await?;
         }
         self.maintain(pending)
     }
 
     /// Decide and buffer in arrival order per stream. Other streams can advance while a
     /// large mutation is fragmented. A round publishes its results after the WAL and its durable end are synced.
-    fn round(&mut self, pending: &mut VecDeque<Work>, backlogged: bool) -> io::Result<()> {
+    async fn round(&mut self, pending: &mut VecDeque<Work>, backlogged: bool) -> io::Result<()> {
         let first = pending.front().expect("a pending round").class;
         let contended = pending.iter().any(|work| work.class != first);
         let mut admission = RoundBudget::new(contended, self.limits.round_requests);
@@ -1225,7 +1263,7 @@ impl Engine {
             self.metrics.before_wal(before_wal.duration_since(queued));
         }
         let started = Instant::now();
-        self.wal.write_round(&buffer)?;
+        self.wal.write_round(&buffer).await?;
         for &id in &changed {
             let state = &self.streams[&id];
             self.stages.retire(id, state);
