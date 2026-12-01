@@ -1135,6 +1135,25 @@ async fn check_split_publication(tls: bool, missing_bytes: bool) {
         assert!(matches!(transport.call(lagging, wrong).await, Ok(Reply::Refused(_))));
         assert_eq!(cluster.keeper_frontiers(lagging, stream).await.unwrap(), (Lsn(0), Lsn(0)));
     }
+    if tls && !missing_bytes {
+        let Ok(Reply::HeadShare(published)) = transport.call(publisher, Request::HeadShare { stream }).await else {
+            panic!("publisher has its share")
+        };
+        cluster.stop(publisher).await.unwrap();
+        let detached_share = Request::FinishPublication {
+            stream,
+            epoch: E1,
+            proposal,
+            published,
+            records: Vec::new(),
+        };
+        assert_eq!(
+            transport.call(lagging, detached_share).await.unwrap(),
+            Reply::Refused(crate::stream::wire::Refusal::Unauthorized),
+        );
+        assert_eq!(cluster.keeper_frontiers(lagging, stream).await.unwrap(), (Lsn(1), Lsn(0)));
+        cluster.restart(publisher).await.unwrap();
+    }
     assert_eq!(candidate.recover_published_prefix(stream).await.unwrap().through, Lsn(1));
     let fresh = cluster.transport(CANDIDATE).unwrap();
     let result = fresh.call(lagging, check).await;

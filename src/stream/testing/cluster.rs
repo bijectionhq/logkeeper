@@ -322,9 +322,25 @@ impl Cluster {
                 })
                 .collect(),
         };
-        for index in 0..cluster.slots.len() {
-            if !cluster.slots[index].lost {
-                cluster.boot(index).await?;
+        let mut listeners = Vec::new();
+        if matches!(cluster.backend, Backend::Tls(_)) {
+            for (index, slot) in cluster.slots.iter_mut().enumerate() {
+                if !slot.lost {
+                    let listener = bind(slot.address).await?;
+                    slot.address = listener.local_addr()?;
+                    listeners.push((index, listener));
+                }
+            }
+        }
+        if listeners.is_empty() {
+            for index in 0..cluster.slots.len() {
+                if !cluster.slots[index].lost {
+                    cluster.boot(index).await?;
+                }
+            }
+        } else {
+            for (index, listener) in listeners {
+                cluster.boot_at(index, Some(listener)).await?;
             }
         }
         cluster.save_state()?;
@@ -445,6 +461,10 @@ impl Cluster {
 
     /// Start the keeper of slot `index` on its media and address.
     async fn boot(&mut self, index: usize) -> io::Result<()> {
+        self.boot_at(index, None).await
+    }
+
+    async fn boot_at(&mut self, index: usize, listener: Option<TcpListener>) -> io::Result<()> {
         let (id, zone) = (self.slots[index].id, self.slots[index].zone.clone());
         let data = self.data_directory(id);
         if let Some(io) = &self.scheduled {
@@ -456,7 +476,10 @@ impl Cluster {
         match &self.backend {
             Backend::Tls(pki) => {
                 let tls = pki.keeper(id, &self.slot_dir(id).join("tls"))?;
-                let listener = bind(self.slots[index].address).await?;
+                let listener = match listener {
+                    Some(listener) => listener,
+                    None => bind(self.slots[index].address).await?,
+                };
                 let address = listener.local_addr()?;
                 self.slots[index].address = address;
                 // The keeper binds its exporter itself: keep one free port per slot.
@@ -474,6 +497,7 @@ impl Cluster {
                     tls,
                     clients: self.options.principals.clone(),
                     writers: self.options.principals.clone(),
+                    publication_peers: Some(self.publication_peers()?),
                     limits: self.options.limits,
                     history: HistoryConfig { keys },
                     clock: None,
@@ -707,6 +731,13 @@ impl Cluster {
         .await;
     }
 
+    fn publication_peers(&self) -> io::Result<transport::PublicationPeers> {
+        Ok(transport::PublicationPeers {
+            url: self.url(),
+            tls: self.credentials(HARNESS_PRINCIPAL)?,
+        })
+    }
+
     /// Writes `keeper`'s configuration as `logkeeper keeper --config` reads
     /// it, for running the CLI on its media. Over TLS only.
     pub fn config_file(&self, keeper: KeeperId) -> io::Result<PathBuf> {
@@ -726,6 +757,7 @@ impl Cluster {
             },
             "clients": self.options.principals,
             "writers": self.options.principals,
+            "publication_peers": self.publication_peers()?,
             "limits": {
                 "stream_quota_bytes": limits.stream_quota_bytes,
                 "max_record_bytes": limits.max_record_bytes,

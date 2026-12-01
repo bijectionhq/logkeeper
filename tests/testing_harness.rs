@@ -61,6 +61,53 @@ async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
         .expect("the call finished")
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn historical_cut_reads_two_voters_after_an_abandoned_promise() {
+    let candidate = "urn:logkeeper:client:historical-cut";
+    let mut cluster = Cluster::start(Options::new([APP, OTHER, candidate])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let [a, b, offline] = writer.ensemble(stream).await.unwrap();
+    within(async {
+        loop {
+            let mut ready = true;
+            for keeper in [a, b, offline] {
+                ready &= cluster.keeper_frontiers(keeper, stream).await
+                    .is_ok_and(|frontiers| frontiers == (Lsn(1), Lsn(1)));
+            }
+            if ready { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    cluster.stop(offline).await.unwrap();
+    cluster.partition(OTHER, b);
+    let interrupted = cluster.journal(OTHER).unwrap();
+    assert_eq!(interrupted.seal(stream, Epoch(2)).await, Err(JournalError::Unavailable));
+    drop(interrupted);
+    cluster.stop(a).await.unwrap();
+    cluster.restart(a).await.unwrap();
+
+    let observer = cluster.journal(candidate).unwrap();
+    assert_eq!(observer.recover_published_prefix(stream).await.err(), Some(JournalError::Unavailable));
+    let cut = observer.historical_published_cut(stream).await.unwrap();
+    assert_eq!(cut.prefix.through, Lsn(1));
+    assert_eq!(cut.prefix.first_retained, Lsn(1));
+    assert_eq!(cut.highest_observed_promise, Some(Epoch(2)));
+    assert_eq!(cut.proof.end, Lsn(1));
+    cut.proof.verify(&cluster.anchor()).unwrap();
+    let (payload, leaf) = observer.read_historical_record(&cut.proof, Lsn(1)).await.unwrap();
+    assert_eq!(payload, record("record 1"));
+    assert_eq!(leaf.writer_epoch, E1);
+    assert_eq!(
+        cut.proof.head.statement.head().unwrap().link,
+        LinkIndex(1),
+    );
+    assert_eq!(observer.head(stream).await, Err(JournalError::Unavailable));
+
+    cluster.stop(b).await.unwrap();
+    assert_eq!(observer.historical_published_cut(stream).await.err(), Some(JournalError::Unavailable));
+}
+
 // H1
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h1_tls_cluster_serves_a_named_url_an_anchor_and_journals() {

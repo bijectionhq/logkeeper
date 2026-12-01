@@ -10,14 +10,17 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
-use journal_contract::{BoxFuture, Epoch, JournalError, Lsn, Page, Result, StreamId};
+use journal_contract::{BoxFuture, Epoch, Journal, JournalError, Lsn, Page, Result, StreamId};
 use journal_history::{
     Anchor, Archive, Authority, CERTIFICATE_SIGNERS, Certificate, Chain, Consistency, Cut, History,
     Inclusion, KeeperRef, Leaf, LinkIndex, Share, Statement, Survivor, TreeHead, merkle::Tree,
 };
 
-use super::{Writer, authority::Known, head};
+use sha2::{Digest, Sha256};
+
+use super::{HistoricalPublishedCut, ObservedHead, Writer, authority::Known, head};
 use crate::stream::{
     proposer::driver,
     wire::{KeeperId, Reply, Request, Transport as _},
@@ -96,6 +99,84 @@ fn assemble_head(chain: &Chain, shares: Vec<(TreeHead, Share)>, size: Lsn) -> Op
 }
 
 impl Writer {
+    /// Read an exact historical prefix from two governing voters, including
+    /// when their current promises differ. This is separate from fresh head.
+    pub async fn historical_published_cut(&self, stream: StreamId) -> Result<HistoricalPublishedCut> {
+        let known = self.chain_of(stream).await?;
+        let mut calls = FuturesUnordered::from_iter(known.ensemble.iter().copied().map(|keeper| async move {
+            let (view, share) = futures::join!(
+                head::check_keeper(&self.io, stream, keeper, Epoch(0)),
+                self.io.call(keeper, Request::HeadShare { stream }),
+            );
+            (keeper, view, share)
+        }));
+        let mut witnesses = Vec::new();
+        let mut highest_observed_promise = None;
+        while let Some((keeper, view, share)) = calls.next().await {
+            let Ok(view) = view else { continue; };
+            highest_observed_promise = highest_observed_promise.max(
+                view.promised.as_ref().map(|promise| promise.0),
+            );
+            let Ok(Reply::HeadShare(certificate)) = share else { continue; };
+            let (Some(tree), [share]) = (certificate.statement.head(), certificate.shares.as_slice())
+            else { continue; };
+            if share.keeper != keeper
+                || tree.stream != stream
+                || tree.size != view.head.0
+                || view.head != view.tail
+                || tree.link != known.head
+                || tree.link != view.chain_head
+                || view.chain_head != view.chain_tail
+            {
+                continue;
+            }
+            let retained = view.retained();
+            let prefix = ObservedHead {
+                through: view.head,
+                first_retained: retained.floor,
+                bookmark: retained.bookmark,
+                replay: retained.replay.filter(|mark| mark.covers(retained.floor, view.head)),
+                retained_bytes: view.retained_bytes,
+            };
+            witnesses.push((prefix, *tree, share.clone()));
+        }
+        for (index, (prefix, tree, share)) in witnesses.iter().enumerate() {
+            for (_, _, other) in witnesses[index + 1..].iter().filter(|(candidate, head, _)| {
+                *candidate == *prefix && *head == *tree
+            }) {
+                let certificate = Certificate {
+                    statement: Statement::Head(*tree),
+                    shares: vec![share.clone(), other.clone()],
+                };
+                if known.chain.verify_head(&certificate).is_err() {
+                    continue;
+                }
+                let proof = self.cut_under(&known, certificate, prefix.through, &known.ensemble).await?;
+                return Ok(HistoricalPublishedCut { proof, prefix: *prefix, highest_observed_promise });
+            }
+        }
+        Err(JournalError::Unavailable)
+    }
+
+    /// Read and verify a retained record against the exact historical cut.
+    pub async fn read_historical_record(&self, cut: &Cut, at: Lsn) -> Result<(Bytes, Leaf)> {
+        cut.verify(&self.anchor).map_err(|_| JournalError::Corrupted)?;
+        if at.0 == 0 || at > cut.end {
+            return Err(JournalError::Conflict { head: cut.end });
+        }
+        let (page, proof) = futures::try_join!(
+            self.read(cut.stream(), at, 1, Duration::ZERO),
+            self.inclusion(cut.stream(), at, cut.end),
+        )?;
+        let [(position, bytes)] = page.records.as_slice() else { return Err(JournalError::Unavailable); };
+        let leaf = proof.verify(&self.anchor).map_err(|_| JournalError::Corrupted)?;
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if *position != at || leaf.at != at || leaf.payload_sha256 != digest || !proof.cut().same_prefix(cut) {
+            return Err(JournalError::Corrupted);
+        }
+        Ok((bytes.clone(), *leaf))
+    }
+
     /// The authority a head under `link` rests on: the journal links through
     /// the genesis's roster link, the genesis, and the stream links through `link`.
     fn authority_through(&self, known: &Known, link: LinkIndex) -> Result<Authority> {

@@ -61,6 +61,15 @@ pub struct ObservedHead {
     pub retained_bytes: Option<u64>,
 }
 
+/// A quorum-certified historical cut and an observed retention view for replay.
+/// The promise is an election hint. This result grants no writer authority.
+#[derive(Clone, Debug)]
+pub struct HistoricalPublishedCut {
+    pub proof: journal_history::Cut,
+    pub prefix: ObservedHead,
+    pub highest_observed_promise: Option<Epoch>,
+}
+
 /// Optional admission policy for seal. By default any authenticated identity can seal.
 pub trait SealPolicy: Send + Sync {
     fn authorize(&self, stream: StreamId, epoch: Epoch, identity: &Identity) -> Result<()>;

@@ -1070,12 +1070,19 @@ delete request.
   The caller can supply ordinary records the target lacks, taken directly from
   the publishing voter's retained data.
   The target checks the full root before incorporating those records in its WAL.
-  The request is admitted on a writer-authorized connection, and the receiving
-  keeper rechecks the proposal, link digest and local prefix before using the
-  standard durable publication transition.
+  The request is admitted on a writer-authorized connection. A networked
+  receiver independently retrieves the exact published statement from the
+  named keeper over authenticated peer TLS, then rechecks the proposal, link
+  digest and local prefix before using the standard durable publication transition.
   Only a target that advertises support in its view receives this request.
   A fresh quorum observation still determines the returned recovery cut.
   This path covers up to one ledger ingest window and one page of record bytes.
+  A historical published cut can be read across mismatched current promises
+  when two live governing voters hold the same complete published prefix and
+  matching retention metadata. The caller verifies both signatures over the
+  same head and governing link. The returned maximum promise is a ballot
+  hint. The cut carries evidence of historical publication for replay, and
+  conveys no linearizable-head, lease, or writer authority.
   Repair of a copied timed original requires the original durable timing evidence
   and remains a responsibility of ordinary seal recovery.
 - **Read.** Try the nearest keeper first. Each successful page comes from one keeper, with

@@ -250,3 +250,13 @@ must then install that roster entry through reconfiguration. A client can query
 synced under the same writer. Keep funded capability disabled until both slots
 supply live evidence for the exact receiver certificate and the paired RTDB route
 is qualified.
+
+
+### Peer verification for publication repair
+
+Configure `publication_peers` on each keeper that should accept publication repair.
+Set `url` to the named `logkeeper+tls://` routes of the possible publishing keepers.
+Set `tls` to a separate client credential with read access on those peers.
+The receiving keeper fetches the published statement over its own authenticated connection.
+Provision the routes and credentials before enabling repair and update the routes when changing membership.
+A keeper with omitted configuration continues to serve the ordinary journal protocol.

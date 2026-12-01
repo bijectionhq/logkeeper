@@ -63,7 +63,7 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 /// Frames a keeper connection decides concurrently and answers in order.
 const SERVER_PIPELINE: usize = 64;
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
     pub certificate: PathBuf,
@@ -85,6 +85,9 @@ pub struct Config {
     pub tls: Credentials,
     pub clients: Vec<String>,
     pub writers: Vec<String>,
+    /// Read-only keeper routes for independently verifying publication repair.
+    #[serde(default)]
+    pub publication_peers: Option<PublicationPeers>,
     pub limits: Limits,
     /// The keeper's history keys. Every keeper signs its committed heads.
     pub history: HistoryConfig,
@@ -99,6 +102,13 @@ pub struct Config {
     /// one pass a day. It reports damage and changes no data.
     #[serde(default)]
     pub scrub: Scrub,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationPeers {
+    pub url: String,
+    pub tls: Credentials,
 }
 
 /// The keeper's Ed25519 history keys as PKCS#8 files, newest last. Older keys
@@ -174,6 +184,14 @@ impl Config {
         };
         let clients: Arc<HashSet<String>> = Arc::new(self.clients.into_iter().collect());
         let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
+        let publication_peers = self.publication_peers.as_ref().map(|peers| {
+            let routes = parse_journal_url(&peers.url)?;
+            TcpTransport::new(
+                &peers.tls,
+                routes.into_iter().map(|(keeper, address)| (keeper, address.to_owned())),
+                Duration::from_secs(2),
+            ).map(Arc::new)
+        }).transpose()?;
         let runtime = tokio::runtime::Handle::current();
         let zone = self.zone.clone();
         let (keeper, enrollment) = tokio::task::spawn_blocking(move || {
@@ -228,9 +246,10 @@ impl Config {
                     let clients = Arc::clone(&clients);
                     let writers = Arc::clone(&writers);
                     let enrollment = Arc::clone(&enrollment);
+                    let publication_peers = publication_peers.clone();
                     tasks.spawn(async move {
                         let _ = serve_connection(
-                            socket, acceptor, clients, writers, keeper, enrollment,
+                            socket, acceptor, clients, writers, keeper, enrollment, publication_peers,
                         )
                         .await;
                     });
@@ -252,6 +271,7 @@ async fn serve_connection(
     writers: Arc<HashSet<String>>,
     keeper: Keeper,
     enrollment: Arc<Reply>,
+    publication_peers: Option<Arc<TcpTransport>>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
@@ -272,6 +292,7 @@ async fn serve_connection(
         can_read,
         can_write,
         enrollment,
+        publication_peers,
     };
     // Pipeline frames: decide them concurrently, so the keeper can group them into one
     // round, and write the replies in frame order.
@@ -314,6 +335,7 @@ struct Access {
     can_write: bool,
     /// This keeper's answer to `Enrollment`, fixed at startup.
     enrollment: Arc<Reply>,
+    publication_peers: Option<Arc<TcpTransport>>,
 }
 
 impl Access {
@@ -330,22 +352,62 @@ impl Access {
             Request::Enrollment => self.can_read || self.can_write,
             // Listing exposes every stream ID on the keeper, so only writers may enumerate.
             Request::List { .. } | Request::Damaged { .. } => self.can_write,
+            Request::FinishPublication { .. } => self.can_write && self.publication_peers.is_some(),
             Request::Envelope(_) => false,
             _ => self.can_write,
         }
     }
 
+    async fn corroborate_publication(&self, request: &mut Request) -> bool {
+        let Request::FinishPublication { stream, published, .. } = request else {
+            return true;
+        };
+        let (Some(peers), [share]) = (&self.publication_peers, published.shares.as_slice()) else {
+            return false;
+        };
+        let publisher = share.keeper;
+        let Ok(Reply::HeadShare(actual)) = peers.call(publisher, Request::HeadShare { stream: *stream }).await
+        else {
+            return false;
+        };
+        if actual.statement != published.statement
+            || !matches!(actual.shares.as_slice(), [live] if live.keeper == publisher)
+        {
+            return false;
+        }
+        *published = actual;
+        true
+    }
+
+    fn report_publication_capability(&self, reply: &mut Reply) {
+        match reply {
+            Reply::Checked(view) | Reply::Sealed { view, .. } => {
+                view.can_finish_publication &= self.can_write && self.publication_peers.is_some();
+            }
+            Reply::Envelope(replies) => {
+                for reply in replies {
+                    self.report_publication_capability(reply);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Authorize each request of an envelope separately and submit the admitted ones together.
-    async fn answer(&self, request: Request) -> io::Result<BufferedReply> {
+    async fn answer(&self, mut request: Request) -> io::Result<BufferedReply> {
         let failed = |error| io::Error::other(format!("{error:?}"));
         if matches!(request, Request::Enrollment) && self.allowed(&request) {
             return Ok((*self.enrollment).clone().into());
         }
         let Request::Envelope(requests) = request else {
-            return if self.allowed(&request) {
+            return if self.allowed(&request) && self.corroborate_publication(&mut request).await {
                 self.keeper
                     .call_buffered(&self.identity, request)
                     .await
+                    .map(|mut answer| {
+                        self.report_publication_capability(&mut answer.reply);
+                        answer
+                    })
                     .map_err(failed)
             } else {
                 Ok(Reply::Refused(Refusal::Unauthorized).into())
@@ -355,7 +417,9 @@ impl Access {
         let (positions, admitted): (Vec<_>, Vec<_>) = requests
             .into_iter()
             .enumerate()
-            .filter(|(_, request)| self.allowed(request))
+            .filter(|(_, request)| {
+                self.allowed(request) && !matches!(request, Request::FinishPublication { .. })
+            })
             .unzip();
         if admitted.is_empty() {
             return Ok(Reply::Envelope(replies.into_iter().flatten().collect()).into());
@@ -365,6 +429,7 @@ impl Access {
             .call_buffered(&self.identity, Request::Envelope(admitted))
             .await
             .map_err(failed)?;
+        self.report_publication_capability(&mut answer.reply);
         let Reply::Envelope(decided) = &mut answer.reply else {
             return Err(invalid("keeper refused an envelope"));
         };
@@ -536,6 +601,7 @@ impl TcpTransport {
                 Request::StageOriginal { .. }
                     | Request::SampleClock { .. }
                     | Request::Recover { .. }
+                    | Request::FinishPublication { .. }
                     | Request::Envelope(_)
             ) {
             None
