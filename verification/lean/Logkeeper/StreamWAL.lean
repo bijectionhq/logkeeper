@@ -248,10 +248,9 @@ theorem longer_durable_end_fails (newest : Bool) (endOffset : Nat) (bytes : Byte
   have tooShort : ¬ endOffset ≤ bytes.length := by omega
   simp [durablePrefix, tooShort]
 
-theorem unpublished_suffix_is_outside_replay (prefix suffix : Bytes) :
-    durablePrefix true prefix.length (prefix ++ suffix) = some prefix := by
-  have within : prefix.length ≤ (prefix ++ suffix).length := by simp
-  simp [durablePrefix, within, List.take_append_of_le_length (Nat.le_refl prefix.length)]
+theorem unpublished_suffix_is_outside_replay (published suffix : Bytes) :
+    durablePrefix true published.length (published ++ suffix) = some published := by
+  simp [durablePrefix, List.take_append_of_le_length (Nat.le_refl published.length)]
 
 /-- Each chunk is taken from the range protected by the published durable end.
     An undecodable chunk in that range is damaged regardless of its declared length. -/
@@ -277,6 +276,7 @@ theorem encoded_frame_replays (word : WordCodec) (crc : Bytes → Nat) (limit : 
     simp [byteFrame, encoded_frame_decodes word crc body limit size fits checksumBound]
   rw [decoded]
 
+omit [DecidableEq Stream] in
 theorem truncated_durable_frame_is_damage (word : WordCodec) (crc : Bytes → Nat)
     (limit cut : Nat) (classify : Bytes → Frame Stream Image) (body : Bytes)
     (bounded : body.length < 2 ^ 32) (truncated : cut < 8 + body.length) :
