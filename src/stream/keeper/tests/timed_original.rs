@@ -142,6 +142,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(nonce: u128, seeds: [u8; 3]) -> Self {
+        Self::with_clocks(nonce, seeds, |_, clock| Arc::new(clock))
+    }
+
+    fn with_clocks(
+        nonce: u128,
+        seeds: [u8; 3],
+        mut mount: impl FnMut(KeeperId, Clock) -> Arc<dyn TimedOriginalClock>,
+    ) -> Self {
         let genesis = journal_history::genesis(
             JournalId(1),
             &CLIENT,
@@ -157,7 +165,7 @@ impl Fixture {
                 .zip(&directories)
                 .zip(seeds)
                 .map(|((id, directory), seed)| {
-                    let clock = Arc::new(Clock {
+                    let clock = mount(id, Clock {
                         pair: attestation_pair(seed),
                         stream,
                     });
@@ -235,9 +243,6 @@ fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
     test.writer(*A);
     let path = test.dir.path();
     let streams = &test.engine.streams;
-    let stage_path = path
-        .join("timed-original")
-        .join(format!("{:032x}.stage", (*A).0));
     let keeper = MEMBERS[0];
     let clock = Clock { pair: attestation_pair(1), stream: *A };
     let attestation = attestation_key(1);
@@ -256,6 +261,8 @@ fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
             original: TimedOriginal { exclusive_cutoff_micros, ..original },
             staging: [MEMBERS[0], MEMBERS[1]],
         };
+        let dir = tempdir().unwrap();
+        let path = dir.path();
         let mut stages = timed::Stages::open(path, streams, true).unwrap();
         let reply = stages
             .write(keeper, origin, payload.clone(), &clock, &attestation)
@@ -273,7 +280,6 @@ fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
                 .unwrap(),
             reply
         );
-        fs::remove_file(&stage_path).unwrap();
     }
 
     // The retired origin stored the full ensemble and the writer proposal.
@@ -283,11 +289,123 @@ fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
     }
     retired.extend_from_slice(&1_u128.to_be_bytes());
     retired.extend_from_slice(&payload);
+    let stage_path = path
+        .join("timed-original")
+        .join(format!("{:032x}.stage", (*A).0));
+    fs::create_dir_all(stage_path.parent().unwrap()).unwrap();
     fs::write(&stage_path, retired).unwrap();
     assert!(matches!(
         timed::Stages::open(path, streams, false),
         Err(error) if error.to_string() == "invalid original stage file"
     ));
+}
+
+#[test]
+fn independent_timed_stages_share_syncs_and_recovery_cannot_resample() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.writer(*B);
+    let streams = &test.engine.streams;
+    let dir = tempdir().unwrap();
+    let mut stages = timed::Stages::open(dir.path(), streams, true).unwrap();
+    let payload = Bytes::from_static(b"timed");
+    let keeper = MEMBERS[0];
+    let attestation = attestation_key(1);
+    let clock = Clock { pair: attestation_pair(1), stream: *A };
+    let origins = [*A, *B].map(|stream| TimedOrigin {
+        original: TimedOriginal {
+            stream,
+            epoch: Epoch(1),
+            at: Lsn(1),
+            payload_sha256: Sha256::digest(&payload).into(),
+            exclusive_cutoff_micros: SAMPLE_UPPER_MICROS + 1,
+            receiver_certificate_sha256: CERTIFICATE,
+        },
+        staging: [MEMBERS[0], MEMBERS[1]],
+    });
+    let requests = origins.map(|origin| {
+        let clock = Clock {
+            pair: attestation_pair(1),
+            stream: origin.original.stream,
+        };
+        stages.prepare(keeper, origin, payload.clone(), &clock, attestation).unwrap()
+    });
+    let before = crate::stream::keeper::durability::syncs();
+    let replies = stages.persist_group(keeper, &clock, Vec::from(requests)).unwrap();
+    assert_eq!(crate::stream::keeper::durability::syncs() - before, 3);
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().all(|reply| matches!(reply, Reply::OriginalSample(_))));
+
+    let mut reopened = timed::Stages::open(dir.path(), streams, false).unwrap();
+    for (origin, reply) in origins.into_iter().zip(&replies) {
+        assert_eq!(
+            &reopened.write(keeper, origin, payload.clone(), &clock, &attestation).unwrap(),
+            reply,
+        );
+    }
+
+    let path = dir.path().join("timed-original/0000000000000000.batch");
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    let samples = 2 * (16 + crate::stream::timed::SAMPLE_BYTES) as u64;
+    file.set_len(file.metadata().unwrap().len() - samples + 1).unwrap();
+    let mut reopened = timed::Stages::open(dir.path(), streams, false).unwrap();
+    for origin in origins {
+        assert!(reopened.blocks(&append(origin.original.stream, 1, 1, &[b"ordinary"], 1)));
+        assert_eq!(
+            reopened.write(keeper, origin, payload.clone(), &clock, &attestation).unwrap(),
+            Reply::Refused(Refusal::Unauthorized),
+        );
+    }
+}
+
+#[test]
+fn deletion_erases_a_retired_payload_without_losing_other_timed_witnesses() {
+    let mut test = Harness::new(Limits::default());
+    let third = stream(30);
+    let streams = [*A, *B, third];
+    for stream in streams {
+        test.writer(stream);
+    }
+    let dir = tempdir().unwrap();
+    let mut stages = timed::Stages::open(dir.path(), &test.engine.streams, true).unwrap();
+    let payloads = [b"private timed payload".as_slice(), b"second stage".as_slice(), b"third stage".as_slice()];
+    let attestation = attestation_key(1);
+    let keeper = MEMBERS[0];
+    let origins = streams.map(|stream| TimedOrigin {
+        original: TimedOriginal {
+            stream,
+            epoch: Epoch(1),
+            at: Lsn(1),
+            payload_sha256: Sha256::digest(payloads[streams.iter().position(|&id| id == stream).unwrap()]).into(),
+            exclusive_cutoff_micros: SAMPLE_UPPER_MICROS + 1,
+            receiver_certificate_sha256: CERTIFICATE,
+        },
+        staging: [MEMBERS[0], MEMBERS[1]],
+    });
+    let requests = origins.into_iter().zip(payloads).map(|(origin, payload)| {
+        let clock = Clock { pair: attestation_pair(1), stream: origin.original.stream };
+        stages.prepare(keeper, origin, Bytes::copy_from_slice(payload), &clock, attestation).unwrap()
+    }).collect();
+    let clock = Clock { pair: attestation_pair(1), stream: *A };
+    let replies = stages.persist_group(keeper, &clock, requests).unwrap();
+    let path = dir.path().join("timed-original/0000000000000000.batch");
+
+    assert_eq!(test.send(append(*A, 1, 1, &[b"finished"], 1)), appended(Lsn(1)));
+    stages.retire(*A, &test.engine.streams[&*A]);
+    stages.reap().unwrap();
+    assert!(fs::read(&path).unwrap().windows(payloads[0].len()).any(|window| window == payloads[0]));
+
+    assert!(matches!(test.send(delete_link(*A, 1)), Reply::Appended { .. }));
+    test.send(deletion(*A, 1));
+    assert!(test.engine.streams[&*A].deleted);
+    stages.retire(*A, &test.engine.streams[&*A]);
+    stages.reap().unwrap();
+    assert!(!fs::read(&path).unwrap().windows(payloads[0].len()).any(|window| window == payloads[0]));
+    let mut reopened = timed::Stages::open(dir.path(), &test.engine.streams, false).unwrap();
+    for index in 1..streams.len() {
+        let reply = reopened.write(keeper, origins[index], Bytes::copy_from_slice(payloads[index]), &clock, &attestation).unwrap();
+        assert_eq!(reply, replies[index]);
+    }
 }
 
 #[test]
@@ -470,6 +588,73 @@ async fn a_timed_entry_is_never_coalesced_with_a_batch() {
             assert_eq!(entries.len(), 1, "a timed entry shared an append to {keeper:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_held_timed_sample_does_not_block_another_streams_wal() {
+    struct PausedClock {
+        clock: Clock,
+        gate: parking_lot::Mutex<Option<(
+            oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>>,
+    }
+
+    impl TimedOriginalClock for PausedClock {
+        fn authorize(&self, original: &TimedOriginal) -> bool { self.clock.authorize(original) }
+        fn sync_upper_micros(&self, original: &TimedOriginal) -> Option<i64> {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                release.recv_timeout(Duration::from_secs(10)).ok()?;
+            }
+            self.clock.sync_upper_micros(original)
+        }
+        fn bounds_micros(&self, stream: StreamId, challenge: &[u8; 32]) -> Option<(i64, i64)> {
+            self.clock.bounds_micros(stream, challenge)
+        }
+        fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> { self.clock.sign(statement) }
+    }
+
+    let (entered, wait) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut pause = Some((entered, resume));
+    let fixture = Fixture::with_clocks(44, [1, 2, 3], |keeper, clock| {
+        if keeper == MEMBERS[0] {
+            Arc::new(PausedClock { clock, gate: parking_lot::Mutex::new(pause.take()) })
+        } else {
+            Arc::new(clock)
+        }
+    });
+    let writer = fixture.writer(&Arc::new(Gates::default()));
+    let stream = writer.create(fixture.genesis.clone()).await.unwrap();
+    let other = writer.create(journal_history::genesis(
+        JournalId(1), &CLIENT, 45, LinkIndex(0), &attesting_members(),
+    )).await.unwrap();
+    writer.seal(stream, Epoch(1)).await.unwrap();
+    writer.seal(other, Epoch(1)).await.unwrap();
+    fixture.wait_synced(&MEMBERS[..2], 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(fixture.live.call(MEMBERS[0], check(other)).await,
+                Ok(Reply::Checked(view)) if view.synced == Some(Epoch(1))) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+
+    let live = fixture.live.clone();
+    let payload = Bytes::from_static(b"timed");
+    let original = fixture.original(1, 1, &payload, SAMPLE_UPPER_MICROS + 1);
+    let stage = tokio::spawn(async move {
+        live.call(MEMBERS[0], Request::StageOriginal { stream, original, payload }).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap().unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2),
+        fixture.live.call(MEMBERS[0], append(other, 1, 1, &[b"ordinary"], 0)),
+    ).await.unwrap().unwrap();
+    assert!(matches!(reply, Reply::Appended { .. }));
+    assert!(!stage.is_finished());
+    release.send(()).unwrap();
+    assert!(matches!(stage.await.unwrap(), Ok(Reply::OriginalSample(_))));
 }
 
 #[tokio::test]

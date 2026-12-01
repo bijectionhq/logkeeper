@@ -906,7 +906,7 @@ A consumer's writer can judge its own clock against the keepers' instead of trus
 - A keeper answers only from its configured `clock` mount, and only for the stream its receiver certificate names.
   The mount reads the private clock service under its own challenge domain and returns `lower = sample - error` and `upper = sample + error`, so the keeper's true time lies within them at some instant while it handled the request.
 - The keeper signs `logkeeper/stream/clock-sample\0 || stream || keeper || challenge || lower || upper` under the attestation key its chain names for it in the governing ensemble.
-  It writes nothing, runs outside any WAL round, and is never part of an envelope.
+  It writes nothing, observes the state after preceding WAL writes are durable, and is never part of an envelope.
 - The writer keeps each bound whose signature verifies under the attestation key its verified chain names for that member.
   `QuorumClock` holds bounds from distinct ensemble members, at least a majority of them, and reports that majority as `quorum()`; otherwise `sample_clock` fails `Unavailable`.
 - Logkeeper does not judge the consumer's clock.
@@ -1102,10 +1102,15 @@ delete request.
 - **Chain**: the stream's genesis, its signed roster prefix and its own links live in its checkpoint row and in the WAL frames that installed them.
   Trim leaves these intact, so a lone survivor can supply every link needed to verify a proof against the anchor.
   A tombstone or departed copy keeps its row.
-- **Timed stages** (`DATA/timed-original/<stream>.stage`): `LKSTAGED`, the two-member
-  origin, the payload and, after sampling, the keeper's signed sync bound. Recovery
-  keeps the reservation before and after sampling. A stage without a bound is never
-  sampled again.
+- **Timed stages** (`DATA/timed-original/<sequence>.batch`): a pack holds independently admitted origins and payloads, with each signed sync bound appended after the payload pack is durable.
+  A completed bound is durable before the corresponding reply.
+  A keeper processes unrelated streams while a timed pack waits for storage or clock samples.
+  A stage holds its stream position until the application WAL records the timed effect or a superseding change.
+  Recovery preserves each such reservation and returns only a retained, verified bound.
+  A stage without a complete bound is never sampled again.
+  The keeper removes retired packs and compacts partial packs while preserving their live reservations and original bounds.
+  Stream erasure waits for reclamation of its retired stage payloads.
+  Existing `LKSTAGED` stage files are read until their reservations retire.
 - **Round signing** needs no storage. A round's signature is computed after its sync and
   before its replies.
 

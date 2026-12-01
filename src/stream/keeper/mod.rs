@@ -472,6 +472,12 @@ pub(crate) fn test_history(keeper: KeeperId) -> History {
     History::new(vec![test_signer(keeper)], None).expect("a test history key")
 }
 
+struct StageRound {
+    streams: HashSet<StreamId>,
+    ready: oneshot::Receiver<io::Result<timed::WrittenBatch>>,
+    replies: Vec<(Done, Option<Arc<admission::Credit>>)>,
+}
+
 struct Engine {
     keeper: KeeperId,
     limits: Limits,
@@ -479,6 +485,8 @@ struct Engine {
     history: History,
     // Join the payload worker before releasing the WAL directory lock.
     reads: read_io::Reads,
+    stage_round: Option<StageRound>,
+    stage_writer: Option<timed::StageWriter>,
     wal: Wal,
     streams: HashMap<StreamId, Stream>,
     membership: Membership,
@@ -534,12 +542,15 @@ impl Engine {
         timed::verify_retained(&streams, &mut wal.reader)?;
         let stages = timed::Stages::open(path, &streams, clock.is_some())?;
         let membership = Membership::rebuild(&streams);
+        let stage_writer = clock.as_ref().map(|clock| timed::StageWriter::spawn(keeper, Arc::clone(clock))).transpose()?;
         Ok(Self {
             keeper,
             limits,
             policy,
             history,
             reads: read_io::Reads::default(),
+            stage_round: None,
+            stage_writer,
             wal,
             streams,
             membership,
@@ -575,6 +586,7 @@ impl Engine {
     ) -> io::Result<()> {
         enum Event {
             Rotation,
+            TimedStage(io::Result<timed::WrittenBatch>),
             Scrape(oneshot::Sender<metrics::Gauges>),
             Scrub(scrub::Query, oneshot::Sender<scrub::Answer>),
             Work(Vec<Work>),
@@ -583,20 +595,21 @@ impl Engine {
         }
         let mut pending = VecDeque::new();
         self.maintain(&pending)?;
+        let mut closed = false;
         loop {
+            if closed && pending.is_empty() && self.stage_round.is_none() && self.proofs.is_empty() {
+                return Ok(());
+            }
+            let runnable = pending.iter().any(|work| !self.waits_for_stage(&work.request));
             let event = futures::executor::block_on(async {
                 tokio::select! {
                     biased;
+                    result = Self::stage_ready(&mut self.stage_round) => Some(Event::TimedStage(result)),
                     _ = self.wal.rotation_ready() => Some(Event::Rotation),
                     Some(scrape) = scrapes.recv() => Some(Event::Scrape(scrape)),
                     Some((query, answer)) = scrubs.recv() => Some(Event::Scrub(query, answer)),
-                    first = incoming.recv() => match first {
-                        Some(work) => Some(Event::Work(work)),
-                        None if !pending.is_empty() => Some(Event::Continue),
-                        None if !self.proofs.is_empty() => Some(Event::Proof),
-                        None => None,
-                    },
-                    _ = std::future::ready(()), if !pending.is_empty() => Some(Event::Continue),
+                    first = incoming.recv(), if !closed => first.map(Event::Work),
+                    _ = std::future::ready(()), if runnable => Some(Event::Continue),
                     _ = std::future::ready(()), if !self.proofs.is_empty() => Some(Event::Proof),
                 }
             });
@@ -615,17 +628,42 @@ impl Engine {
                     self.process_round(&mut pending)?;
                 }
                 Some(Event::Continue) => self.process_round(&mut pending)?,
+                Some(Event::TimedStage(result)) => self.complete_stage(result?)?,
                 Some(Event::Rotation) => {
                     self.complete_rotation()?;
                     self.maintain(&pending)?;
                 }
                 Some(Event::Proof) => {}
-                None => return Ok(()),
+                None => closed = true,
             }
             // Give proofs a slice even under steady writes, and check for
             // newly admitted writes before running another slice.
             self.advance_proof();
         }
+    }
+
+    async fn stage_ready(stage: &mut Option<StageRound>) -> io::Result<timed::WrittenBatch> {
+        if let Some(stage) = stage {
+            (&mut stage.ready).await.map_err(io::Error::other)?
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    fn waits_for_stage(&self, request: &Request) -> bool {
+        self.stage_round.as_ref().is_some_and(|round| {
+            matches!(request, Request::StageOriginal { .. })
+                || round.streams.contains(&codec::stream(request))
+        })
+    }
+
+    fn complete_stage(&mut self, written: timed::WrittenBatch) -> io::Result<()> {
+        let round = self.stage_round.take().expect("active timed stage writer");
+        let answers = self.stages.install(written)?;
+        for ((reply, _credit), answer) in round.replies.into_iter().zip(answers) {
+            let _ = reply.send((Ok(answer), None, None));
+        }
+        Ok(())
     }
 
     fn advance_proof(&mut self) {
@@ -716,8 +754,13 @@ impl Engine {
 
     #[cfg(test)]
     fn process(&mut self, mut pending: VecDeque<Work>) -> io::Result<()> {
-        while !pending.is_empty() {
-            self.process_round(&mut pending)?;
+        while !pending.is_empty() || self.stage_round.is_some() {
+            if pending.iter().any(|work| !self.waits_for_stage(&work.request)) {
+                self.process_round(&mut pending)?;
+            } else {
+                let written = futures::executor::block_on(Self::stage_ready(&mut self.stage_round))?;
+                self.complete_stage(written)?;
+            }
         }
         self.maintain(&pending)
     }
@@ -727,62 +770,7 @@ impl Engine {
         // Bound the WAL suffix even if compaction runs slowly. Finish the admitted
         // work, then ask new mutations to retry while observations keep advancing.
         let backlogged = self.wal.uncheckpointed >= wal::MAX_WAL_SUFFIX_BYTES;
-        if let Some(first) = pending.front() {
-            if self.quarantines(&first.request) {
-                let work = pending.pop_front().expect("quarantined request");
-                let _ = work.done.send((Ok(Reply::Refused(Refusal::NotFound)), None, None));
-                return self.maintain(pending);
-            }
-            if let Request::HeadShare { stream } = first.request {
-                let work = pending.pop_front().expect("head proof request");
-                let proof = self.head_share(stream).map_err(|error| {
-                    self.metrics.corrupt(&error);
-                    TransportError::TimedOut
-                });
-                let _ = work.done.send((proof, None, None));
-                return self.maintain(pending);
-            }
-            if let Request::SampleClock { stream, challenge } = first.request {
-                let work = pending.pop_front().expect("clock request");
-                let reply = timed::sample_clock(
-                    self.clock.as_deref(),
-                    self.keeper,
-                    self.streams.get(&stream),
-                    stream,
-                    &challenge,
-                );
-                let _ = work.done.send((Ok(reply), None, None));
-                return self.maintain(pending);
-            }
-            if matches!(first.request, Request::StageOriginal { .. }) {
-                let work = pending.pop_front().expect("staged request");
-                let Request::StageOriginal {
-                    stream,
-                    original,
-                    payload,
-                } = work.request
-                else {
-                    unreachable!();
-                };
-                let reply = if original.stream != stream {
-                    Ok(Reply::Refused(Refusal::Unauthorized))
-                } else if backlogged {
-                    Err(TransportError::TimedOut)
-                } else {
-                    Ok(timed::stage(
-                        &mut self.stages,
-                        self.clock.as_deref(),
-                        self.keeper,
-                        self.streams.get(&stream),
-                        &work.identity,
-                        original,
-                        payload,
-                        &self.limits,
-                    )?)
-                };
-                let _ = work.done.send((reply, None, None));
-                return self.maintain(pending);
-            }
+        if !pending.is_empty() {
             if self.wal.remaining() <= FRAME_OVERHEAD {
                 self.wal.roll_segment()?;
             }
@@ -807,6 +795,8 @@ impl Engine {
         let mut plans = 0;
         let mut first_writes = Vec::new();
         let mut restoring = Vec::new();
+        let mut timed = Vec::new();
+        let mut observations = Vec::new();
         let mut admitted = std::mem::take(pending);
         let reply = |done, response| Pending {
             done,
@@ -816,18 +806,12 @@ impl Engine {
             erased: None,
         };
         while let Some(mut work) = admitted.pop_front() {
-            // Sample only after the preceding WAL work is durable.
-            if matches!(
-                work.request,
-                Request::StageOriginal { .. }
-                    | Request::SampleClock { .. }
-                    | Request::HeadShare { .. }
-            ) {
-                pending.push_back(work);
-                pending.append(&mut admitted);
-                break;
-            }
             let id = codec::stream(&work.request);
+            if self.waits_for_stage(&work.request) {
+                blocked.insert(id);
+                pending.push_back(work);
+                continue;
+            }
             if self.quarantines(&work.request) {
                 replies.push(reply(work.done, (Ok(Reply::Refused(Refusal::NotFound)), None, None)));
                 continue;
@@ -835,6 +819,43 @@ impl Engine {
             if blocked.contains(&id) || !admission.take_request(work.class) {
                 blocked.insert(id);
                 pending.push_back(work);
+                continue;
+            }
+            if matches!(work.request, Request::SampleClock { .. } | Request::HeadShare { .. }) {
+                blocked.insert(id);
+                observations.push(work);
+                continue;
+            }
+            if let Request::StageOriginal { stream, original, payload } = &work.request {
+                if changed.contains(&id) {
+                    blocked.insert(id);
+                    pending.push_back(work);
+                    continue;
+                }
+                if backlogged {
+                    replies.push(reply(work.done, (Err(TransportError::TimedOut), None, None)));
+                    continue;
+                }
+                let prepared = if *stream != original.stream {
+                    Err(Reply::Refused(Refusal::Unauthorized))
+                } else {
+                    timed::prepare(
+                        &self.stages, self.clock.as_deref(), self.keeper, self.streams.get(&id),
+                        &work.identity, *original, payload.clone(), &self.limits,
+                    )
+                };
+                match prepared {
+                    Err(answer) => replies.push(reply(work.done, (Ok(answer), None, None))),
+                    Ok(stage) if stage.bytes() > admission.bytes_left(work.class) => {
+                        blocked.insert(id);
+                        pending.push_back(work);
+                    }
+                    Ok(stage) => {
+                        admission.write(work.class, stage.bytes());
+                        blocked.insert(id);
+                        timed.push((stage, work.done, work._credit));
+                    }
+                }
                 continue;
             }
             if let Request::List {
@@ -1153,7 +1174,7 @@ impl Engine {
         self.wal.write_round(&buffer)?;
         for &id in &changed {
             let state = &self.streams[&id];
-            self.stages.retire(id, Some(state))?;
+            self.stages.retire(id, state);
             // Leaves of retained records can be recomputed, so a failure here only
             // defers ingestion to the next round, trim or proof read. A durable
             // tombstone or departure retires the stream's ledger.
@@ -1192,6 +1213,28 @@ impl Engine {
         for page in pages {
             self.reads.submit(page, &self.metrics);
         }
+        for work in observations {
+            let answer = match work.request {
+                Request::HeadShare { stream } => self.head_share(stream).map_err(|error| {
+                    self.metrics.corrupt(&error);
+                    TransportError::TimedOut
+                }),
+                Request::SampleClock { stream, challenge } => Ok(timed::sample_clock(
+                    self.clock.as_deref(), self.keeper, self.streams.get(&stream), stream, &challenge,
+                )),
+                _ => unreachable!("a durable-head observation"),
+            };
+            let _ = work.done.send((answer, None, None));
+        }
+        if !timed.is_empty() {
+            let (stages, replies): (Vec<_>, Vec<_>) = timed.into_iter()
+                .map(|(stage, reply, credit)| (stage, (reply, credit))).unzip();
+            let streams = stages.iter().map(timed::Staging::stream).collect();
+            let batch = self.stages.allocate(stages)?;
+            let ready = self.stage_writer.as_ref().expect("clock admitted the timed stages").submit(batch)?;
+            self.stage_round = Some(StageRound { streams, ready, replies });
+        }
+        self.stages.reap()?;
         self.restorations.extend(restoring);
         Ok(())
     }

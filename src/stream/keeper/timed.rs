@@ -3,9 +3,9 @@
 //! the chain's attestation keys enters the log (section 6.3).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -16,14 +16,14 @@ use super::{
     durability::sync_directory,
     rules,
     state::{ExtentReader, Stream},
-    wal::{atomic_file, directories},
+    wal::directories,
 };
 use crate::stream::{
     clock::ClockSample,
     codec::invalid,
     timed::{
-        EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, ORIGIN_BYTES, SAMPLE_BYTES, TimedOrigin,
-        TimedOriginal, TimedOriginalClock, TimedSample,
+        EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, ORIGIN_BYTES, SAMPLE_BYTES, TimedOrigin, TimedOriginal,
+        TimedOriginalClock, TimedSample,
     },
     wire::*,
 };
@@ -31,9 +31,59 @@ use crate::stream::{
 const STAGE_MAGIC: &[u8; 8] = b"LKSTAGED";
 const STAGE_HEADER_BYTES: usize = STAGE_MAGIC.len() + ORIGIN_BYTES;
 
+mod pack;
+
+#[derive(Clone, Copy)]
+enum Location {
+    Legacy(Option<TimedSample>),
+    Pack(u64),
+}
+
+#[derive(Clone, Copy)]
+struct ActiveStage {
+    origin: TimedOrigin,
+    location: Location,
+}
+
+pub(super) struct Staging {
+    origin: TimedOrigin,
+    payload: Bytes,
+    attestation: [u8; 32],
+}
+
+impl Staging {
+    pub fn stream(&self) -> StreamId {
+        self.origin.original.stream
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.payload.len() + pack::STAGE_OVERHEAD
+    }
+
+    fn sample(&self, keeper: KeeperId, clock: &dyn TimedOriginalClock) -> Option<TimedSample> {
+        let upper_micros = clock.sync_upper_micros(&self.origin.original)?;
+        if !self.origin.timely(upper_micros) {
+            return None;
+        }
+        let signature = clock.sign(&self.origin.statement(keeper, upper_micros))?;
+        let sample = TimedSample {
+            upper_micros,
+            signature,
+        };
+        self.origin
+            .verifies(keeper, sample, &self.attestation)
+            .then_some(sample)
+    }
+}
+
 pub(super) struct Stages {
     root: PathBuf,
-    originals: HashMap<StreamId, TimedOriginal>,
+    originals: HashMap<StreamId, ActiveStage>,
+    packs: BTreeMap<u64, pack::Pack>,
+    next_pack: u64,
+    reclaim: BTreeSet<u64>,
+    retired_packs: HashMap<StreamId, BTreeSet<u64>>,
+    retired_legacy: Vec<StreamId>,
 }
 
 impl Stages {
@@ -49,6 +99,11 @@ impl Stages {
         let mut stages = Self {
             root,
             originals: HashMap::new(),
+            packs: BTreeMap::new(),
+            next_pack: 0,
+            reclaim: BTreeSet::new(),
+            retired_packs: HashMap::new(),
+            retired_legacy: Vec::new(),
         };
         let files = match fs::read_dir(&stages.root) {
             Ok(files) => files,
@@ -57,51 +112,127 @@ impl Stages {
         };
         for file in files {
             let path = file?.path();
-            if path.extension().is_some_and(|ext| ext == "tmp") {
-                fs::remove_file(path)?;
-                continue;
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("tmp") => fs::remove_file(path)?,
+                Some("stage") => {
+                    let (origin, sample) = read_legacy(&path)?;
+                    let stream = origin.original.stream;
+                    if path != stages.legacy_path(stream) {
+                        return Err(invalid("invalid original stage file"));
+                    }
+                    if is_live(origin.original, streams.get(&stream)) {
+                        stages.insert(origin, Location::Legacy(sample))?;
+                    } else {
+                        stages.retired_legacy.push(stream);
+                    }
+                }
+                Some("batch") => {
+                    let number = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|stem| u64::from_str_radix(stem, 16).ok())
+                        .filter(|&number| path == stages.pack_path(number))
+                        .ok_or_else(|| invalid("invalid timed stage pack name"))?;
+                    let mut pack = pack::Pack::open(&path)?;
+                    for stream in pack.streams() {
+                        let origin = pack.slot(stream).origin();
+                        if is_live(origin.original, streams.get(&stream)) {
+                            stages.insert(origin, Location::Pack(number))?;
+                        } else {
+                            pack.remove(stream);
+                            stages.reclaim.insert(number);
+                        }
+                    }
+                    stages.packs.insert(number, pack);
+                    stages.next_pack = stages.next_pack.max(
+                        number
+                            .checked_add(1)
+                            .ok_or_else(|| invalid("timed stage pack sequence exhausted"))?,
+                    );
+                }
+                _ => return Err(invalid("unexpected timed stage file")),
             }
-            let mut header = [0; STAGE_HEADER_BYTES];
-            File::open(&path)?.read_exact(&mut header)?;
-            let origin = header
-                .strip_prefix(STAGE_MAGIC)
-                .and_then(TimedOrigin::decode)
-                .filter(|origin| path == stages.path(origin.original.stream))
-                .ok_or_else(|| invalid("invalid original stage file"))?;
-            let original = origin.original;
-            stages.originals.insert(original.stream, original);
         }
-        let ids: Vec<_> = stages.originals.keys().copied().collect();
-        for id in ids {
-            stages.retire(id, streams.get(&id))?;
-        }
+        stages.reap()?;
         sync_directory(&stages.root)?;
         Ok(stages)
     }
 
-    fn path(&self, stream: StreamId) -> PathBuf {
+    fn insert(&mut self, origin: TimedOrigin, location: Location) -> io::Result<()> {
+        if self
+            .originals
+            .insert(origin.original.stream, ActiveStage { origin, location })
+            .is_some()
+        {
+            return Err(invalid("multiple live timed stages for one stream"));
+        }
+        Ok(())
+    }
+
+    fn legacy_path(&self, stream: StreamId) -> PathBuf {
         self.root.join(format!("{:032x}.stage", stream.0))
     }
 
-    /// Retire a stage only after the superseding journal change is durable.
-    pub fn retire(&mut self, id: StreamId, stream: Option<&Stream>) -> io::Result<()> {
-        let Some(original) = self.originals.get(&id) else {
-            return Ok(());
-        };
-        if stream.is_some_and(|state| {
-            !state.deleted
-                && original.at > state.view.tail
-                && state
-                    .view
-                    .promised
-                    .as_ref()
-                    .is_some_and(|(epoch, ..)| *epoch == original.epoch)
-        }) {
-            return Ok(());
+    fn pack_path(&self, number: u64) -> PathBuf {
+        self.root.join(format!("{number:016x}.batch"))
+    }
+
+    pub fn retire(&mut self, id: StreamId, stream: &Stream) {
+        if let Some(stage) = self
+            .originals
+            .get(&id)
+            .copied()
+            .filter(|stage| !is_live(stage.origin.original, Some(stream)))
+        {
+            self.originals.remove(&id);
+            match stage.location {
+                Location::Legacy(_) => self.retired_legacy.push(id),
+                Location::Pack(number) => {
+                    let pack = self.packs.get_mut(&number).expect("known timed stage pack");
+                    pack.remove(id);
+                    self.retired_packs.entry(id).or_default().insert(number);
+                    if pack.should_compact() {
+                        self.reclaim.insert(number);
+                    }
+                }
+            }
         }
-        fs::remove_file(self.path(id))?;
-        sync_directory(&self.root)?;
-        self.originals.remove(&id);
+        if stream.deleted
+            && let Some(packs) = self.retired_packs.get(&id)
+        {
+            self.reclaim.extend(packs);
+        }
+    }
+
+    pub fn reap(&mut self) -> io::Result<()> {
+        let mut removed = false;
+        for stream in std::mem::take(&mut self.retired_legacy) {
+            fs::remove_file(self.legacy_path(stream))?;
+            removed = true;
+        }
+        for number in std::mem::take(&mut self.reclaim) {
+            let path = self.pack_path(number);
+            let pack = self.packs.get_mut(&number).expect("known timed stage pack");
+            let retired = std::mem::take(&mut pack.retired);
+            if pack.is_empty() {
+                fs::remove_file(path)?;
+                self.packs.remove(&number);
+                removed = true;
+            } else {
+                pack.compact(&path)?;
+            }
+            for id in retired {
+                if let Some(packs) = self.retired_packs.get_mut(&id) {
+                    packs.remove(&number);
+                    if packs.is_empty() {
+                        self.retired_packs.remove(&id);
+                    }
+                }
+            }
+        }
+        if removed {
+            sync_directory(&self.root)?;
+        }
         Ok(())
     }
 
@@ -116,9 +247,10 @@ impl Stages {
         else {
             return false;
         };
-        let Some(original) = self.originals.get(stream) else {
+        let Some(stage) = self.originals.get(stream) else {
             return false;
         };
+        let original = stage.origin.original;
         if original.epoch != *epoch {
             return false;
         }
@@ -129,7 +261,7 @@ impl Stages {
                 Entry::Records(records) => records.len() as u64,
                 Entry::Timed { evidence, .. } => {
                     if next == original.at {
-                        return evidence.origin.original != *original;
+                        return evidence.origin.original != original;
                     }
                     1
                 }
@@ -143,6 +275,77 @@ impl Stages {
         false
     }
 
+    pub(in crate::stream::keeper) fn prepare(
+        &self,
+        keeper: KeeperId,
+        origin: TimedOrigin,
+        payload: Bytes,
+        clock: &dyn TimedOriginalClock,
+        attestation: [u8; 32],
+    ) -> Result<Staging, Reply> {
+        let original = origin.original;
+        if !original.matches(&payload) {
+            return Err(Reply::Refused(Refusal::Unauthorized));
+        }
+        if let Some(stage) = self.originals.get(&original.stream) {
+            if stage.origin != origin {
+                return Err(Reply::Refused(Refusal::Unauthorized));
+            }
+            let sample = match stage.location {
+                Location::Legacy(sample) => sample,
+                Location::Pack(number) => self.packs[&number].slot(original.stream).sample,
+            };
+            return Err(sample
+                .filter(|&sample| origin.verifies(keeper, sample, &attestation))
+                .map_or(Reply::Refused(Refusal::Unauthorized), Reply::OriginalSample));
+        }
+        if !clock.authorize(&original) {
+            return Err(Reply::Refused(Refusal::Unauthorized));
+        }
+        Ok(Staging {
+            origin,
+            payload,
+            attestation,
+        })
+    }
+
+    pub fn allocate(&mut self, requests: Vec<Staging>) -> io::Result<StageBatch> {
+        let number = self.next_pack;
+        self.next_pack = number
+            .checked_add(1)
+            .ok_or_else(|| invalid("timed stage pack sequence exhausted"))?;
+        Ok(StageBatch {
+            number,
+            path: self.pack_path(number),
+            requests,
+        })
+    }
+
+    pub fn install(&mut self, written: WrittenBatch) -> io::Result<Vec<Reply>> {
+        let WrittenBatch {
+            number,
+            pack,
+            replies,
+        } = written;
+        for stream in pack.streams() {
+            self.insert(pack.slot(stream).origin(), Location::Pack(number))?;
+        }
+        self.packs.insert(number, pack);
+        Ok(replies)
+    }
+
+    #[cfg(test)]
+    pub fn persist_group(
+        &mut self,
+        keeper: KeeperId,
+        clock: &dyn TimedOriginalClock,
+        requests: Vec<Staging>,
+    ) -> io::Result<Vec<Reply>> {
+        let batch = self.allocate(requests)?;
+        self.install(batch.write(keeper, clock)?)
+    }
+
+    #[cfg(test)]
     pub fn write(
         &mut self,
         keeper: KeeperId,
@@ -151,70 +354,153 @@ impl Stages {
         clock: &dyn TimedOriginalClock,
         attestation: &[u8; 32],
     ) -> io::Result<Reply> {
-        let original = origin.original;
-        let path = self.path(original.stream);
-        let mut header = [0; STAGE_HEADER_BYTES];
-        header[..STAGE_MAGIC.len()].copy_from_slice(STAGE_MAGIC);
-        header[STAGE_MAGIC.len()..].copy_from_slice(&origin.encode());
-        if let Some(prior) = self.originals.get(&original.stream) {
-            if *prior != original {
-                return Ok(Reply::Refused(Refusal::Unauthorized));
-            }
-            let mut stored = Vec::new();
-            File::open(&path)?
-                .take((header.len() + payload.len() + SAMPLE_BYTES + 1) as u64)
-                .read_to_end(&mut stored)?;
-            let witness = stored
-                .strip_prefix(header.as_slice())
-                .and_then(|bytes| bytes.strip_prefix(payload.as_ref()))
-                .and_then(TimedSample::decode);
-            // A crash after the first sync can leave the bytes without a bound.
-            // Recovery must never sample that write again.
-            return Ok(match witness {
-                Some(sample) if origin.verifies(keeper, sample, attestation) => {
-                    Reply::OriginalSample(sample)
-                }
-                _ => Reply::Refused(Refusal::Unauthorized),
-            });
+        match self.prepare(keeper, origin, payload, clock, *attestation) {
+            Ok(request) => Ok(self
+                .persist_group(keeper, clock, vec![request])?
+                .pop()
+                .unwrap()),
+            Err(reply) => Ok(reply),
         }
-        if !clock.authorize(&original) {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
-        }
-        atomic_file(&path, |file| {
-            file.write_all(&header)?;
-            file.write_all(&payload)
-        })?;
-        self.originals.insert(original.stream, original);
-
-        let Some(upper_micros) = clock
-            .sync_upper_micros(&original)
-            .filter(|upper| origin.timely(*upper))
-        else {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
-        };
-        let Some(signature) = clock.sign(&origin.statement(keeper, upper_micros)) else {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
-        };
-        let sample = TimedSample {
-            upper_micros,
-            signature,
-        };
-        if !origin.verifies(keeper, sample, attestation) {
-            return Ok(Reply::Refused(Refusal::Unauthorized));
-        }
-        // Publish the witness only after the exact stage was synced and sampled.
-        // Both files at the atomic replacement boundary hold the original bytes.
-        atomic_file(&path, |file| {
-            file.write_all(&header)?;
-            file.write_all(&payload)?;
-            file.write_all(&sample.encode())
-        })?;
-        Ok(Reply::OriginalSample(sample))
     }
 }
 
-pub(super) fn stage(
-    stages: &mut Stages,
+pub(super) struct StageBatch {
+    number: u64,
+    path: PathBuf,
+    requests: Vec<Staging>,
+}
+
+pub(super) struct WrittenBatch {
+    number: u64,
+    pack: pack::Pack,
+    replies: Vec<Reply>,
+}
+
+impl StageBatch {
+    pub fn write(
+        self,
+        keeper: KeeperId,
+        clock: &dyn TimedOriginalClock,
+    ) -> io::Result<WrittenBatch> {
+        let Self {
+            number,
+            path,
+            requests,
+        } = self;
+        let mut pack = pack::Pack::stage(&path, &requests)?;
+        let mut replies = Vec::with_capacity(requests.len());
+        // A sample can attest only to an already durable payload.
+        for request in &requests {
+            let sample = request.sample(keeper, clock);
+            pack.attach(request.stream(), sample);
+            replies
+                .push(sample.map_or(Reply::Refused(Refusal::Unauthorized), Reply::OriginalSample));
+        }
+        pack.publish(&path)?;
+        Ok(WrittenBatch {
+            number,
+            pack,
+            replies,
+        })
+    }
+}
+
+pub(super) struct StageWriter {
+    submit: Option<std::sync::mpsc::SyncSender<StageJob>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+struct StageJob {
+    batch: StageBatch,
+    result: tokio::sync::oneshot::Sender<io::Result<WrittenBatch>>,
+}
+
+impl StageWriter {
+    pub fn spawn(
+        keeper: KeeperId,
+        clock: std::sync::Arc<dyn TimedOriginalClock>,
+    ) -> io::Result<Self> {
+        let (submit, jobs) = std::sync::mpsc::sync_channel::<StageJob>(1);
+        let worker = std::thread::Builder::new()
+            .name("keeper-timed-stage".into())
+            .spawn(move || {
+                while let Ok(StageJob { batch, result }) = jobs.recv() {
+                    let written = batch.write(keeper, clock.as_ref());
+                    let failed = written.is_err();
+                    let _ = result.send(written);
+                    if failed {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            submit: Some(submit),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn submit(
+        &self,
+        batch: StageBatch,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<WrittenBatch>>> {
+        let (result, ready) = tokio::sync::oneshot::channel();
+        self.submit
+            .as_ref()
+            .expect("timed stage worker is running")
+            .try_send(StageJob { batch, result })
+            .map_err(|_| {
+                io::Error::other("timed stage worker did not accept its reserved batch")
+            })?;
+        Ok(ready)
+    }
+}
+
+impl Drop for StageWriter {
+    fn drop(&mut self) {
+        drop(self.submit.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn is_live(original: TimedOriginal, stream: Option<&Stream>) -> bool {
+    stream.is_some_and(|state| {
+        !state.deleted
+            && original.at > state.view.tail
+            && state
+                .view
+                .promised
+                .as_ref()
+                .is_some_and(|(epoch, ..)| *epoch == original.epoch)
+    })
+}
+
+fn read_legacy(path: &Path) -> io::Result<(TimedOrigin, Option<TimedSample>)> {
+    let bad = || invalid("invalid original stage file");
+    let mut file = File::open(path)?;
+    let mut header = [0; STAGE_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    let origin = header
+        .strip_prefix(STAGE_MAGIC)
+        .and_then(TimedOrigin::decode)
+        .ok_or_else(bad)?;
+    let mut rest = Vec::new();
+    file.take((MAX_TIMED_PAYLOAD + SAMPLE_BYTES + 1) as u64)
+        .read_to_end(&mut rest)?;
+    if rest.len() <= MAX_TIMED_PAYLOAD && origin.original.matches(&rest) {
+        return Ok((origin, None));
+    }
+    let payload_length = rest.len().checked_sub(SAMPLE_BYTES).ok_or_else(bad)?;
+    let (payload, sample) = rest.split_at(payload_length);
+    if payload.len() > MAX_TIMED_PAYLOAD || !origin.original.matches(payload) {
+        return Err(bad());
+    }
+    Ok((origin, TimedSample::decode(sample)))
+}
+
+pub(super) fn prepare(
+    stages: &Stages,
     clock: Option<&dyn TimedOriginalClock>,
     keeper: KeeperId,
     state: Option<&Stream>,
@@ -222,8 +508,8 @@ pub(super) fn stage(
     original: TimedOriginal,
     payload: Bytes,
     limits: &Limits,
-) -> io::Result<Reply> {
-    let refused = |refusal| Ok(Reply::Refused(refusal));
+) -> Result<Staging, Reply> {
+    let refused = |refusal| Err(Reply::Refused(refusal));
     let Some(clock) = clock else {
         return refused(Refusal::Unauthorized);
     };
@@ -276,11 +562,8 @@ pub(super) fn stage(
     {
         return refused(Refusal::Full { floor: view.floor });
     }
-    if !original.matches(&payload) {
-        return refused(Refusal::Unauthorized);
-    }
     let origin = TimedOrigin { original, staging };
-    stages.write(keeper, origin, payload, clock, &attestation)
+    stages.prepare(keeper, origin, payload, clock, attestation)
 }
 
 /// A keeper fails closed when it reopens timed evidence that does not verify

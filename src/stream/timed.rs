@@ -30,7 +30,7 @@ pub struct TimedOriginal {
 }
 
 /// Privileged keeper mount for the scope and clock scale of a verified receiver
-/// certificate. Called on the keeper's WAL thread. Implementations must fail
+/// certificate. Calls can overlap across the keeper and its staging worker. Implementations must fail
 /// closed if their authorization or conservative clock bound is unavailable.
 pub trait TimedOriginalClock: Send + Sync + 'static {
     fn authorize(&self, original: &TimedOriginal) -> bool;
