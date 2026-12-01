@@ -904,6 +904,9 @@ with and without concurrent appends.
 A consumer's writer can judge its own clock against the keepers' instead of trusting one machine's.
 - `Writer::sample_clock(stream) -> QuorumClock` sends one fresh 32-byte challenge to every member of the stream's governing ensemble as `SampleClock`.
 - A keeper answers only from its configured `clock` mount, and only for the stream its receiver certificate names.
+  A shared keeper can resolve a receiver certificate from its protected mount by the application stream ID.
+  The mounted certificate binds the exact stream, cell, engine image and receiver scope, and must verify against the configured issuer.
+  The keeper checks the current certificate and its exact digest before sampling a timed original.
   The mount reads the private clock service under its own challenge domain and returns `lower = sample - error` and `upper = sample + error`, so the keeper's true time lies within them at some instant while it handled the request.
 - The keeper signs `logkeeper/stream/clock-sample\0 || stream || keeper || challenge || lower || upper` under the attestation key its chain names for it in the governing ensemble.
   It writes nothing, observes the state after preceding WAL writes are durable, and is never part of an envelope.

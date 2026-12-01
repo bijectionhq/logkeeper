@@ -50,6 +50,10 @@ Use Rust 1.94.1 or newer. The image build is in [`deploy/README.md`](../deploy/R
 - `clock` mounts the timed-original clock on a keeper that stages originals. See
   [timed original keeper mounts](../deploy/README.md#timed-original-keeper-mounts). Leave it out
   otherwise.
+  For a shared keeper, set `clock.receiver_certificates_directory` to an absolute, protected directory and publish each issuer-signed certificate as `<application-stream-uuid>.json`.
+  Keep `clock.cell`, `clock.rtdb_image`, and the independent issuer and clock keys at the keeper.
+  The shared form uses the deployment, source and service scope in each signed certificate.
+  Replace certificates atomically and provision the private clock service to answer the corresponding evidence scopes.
 - `metrics_listen` serves Prometheus text at `/metrics` over plain HTTP. Bind loopback and
   scrape it with a node-local agent.
 - `scrub` sets the background scrub of acknowledged data, on by default:

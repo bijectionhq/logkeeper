@@ -60,8 +60,13 @@ impl Staging {
         self.payload.len() + pack::STAGE_OVERHEAD
     }
 
-    fn sample(&self, keeper: KeeperId, clock: &dyn TimedOriginalClock) -> Option<TimedSample> {
-        let upper_micros = clock.sync_upper_micros(&self.origin.original)?;
+    fn sample(
+        &self,
+        keeper: KeeperId,
+        clock: &dyn TimedOriginalClock,
+        upper: Option<i64>,
+    ) -> Option<TimedSample> {
+        let upper_micros = upper?;
         if !self.origin.timely(upper_micros) {
             return None;
         }
@@ -280,7 +285,6 @@ impl Stages {
         keeper: KeeperId,
         origin: TimedOrigin,
         payload: Bytes,
-        clock: &dyn TimedOriginalClock,
         attestation: [u8; 32],
     ) -> Result<Staging, Reply> {
         let original = origin.original;
@@ -298,9 +302,6 @@ impl Stages {
             return Err(sample
                 .filter(|&sample| origin.verifies(keeper, sample, &attestation))
                 .map_or(Reply::Refused(Refusal::Unauthorized), Reply::OriginalSample));
-        }
-        if !clock.authorize(&original) {
-            return Err(Reply::Refused(Refusal::Unauthorized));
         }
         Ok(Staging {
             origin,
@@ -327,10 +328,12 @@ impl Stages {
             pack,
             replies,
         } = written;
-        for stream in pack.streams() {
-            self.insert(pack.slot(stream).origin(), Location::Pack(number))?;
+        if let Some(pack) = pack {
+            for stream in pack.streams() {
+                self.insert(pack.slot(stream).origin(), Location::Pack(number))?;
+            }
+            self.packs.insert(number, pack);
         }
-        self.packs.insert(number, pack);
         Ok(replies)
     }
 
@@ -354,7 +357,7 @@ impl Stages {
         clock: &dyn TimedOriginalClock,
         attestation: &[u8; 32],
     ) -> io::Result<Reply> {
-        match self.prepare(keeper, origin, payload, clock, *attestation) {
+        match self.prepare(keeper, origin, payload, *attestation) {
             Ok(request) => Ok(self
                 .persist_group(keeper, clock, vec![request])?
                 .pop()
@@ -372,7 +375,7 @@ pub(super) struct StageBatch {
 
 pub(super) struct WrittenBatch {
     number: u64,
-    pack: pack::Pack,
+    pack: Option<pack::Pack>,
     replies: Vec<Reply>,
 }
 
@@ -387,16 +390,35 @@ impl StageBatch {
             path,
             requests,
         } = self;
-        let mut pack = pack::Pack::stage(&path, &requests)?;
-        let mut replies = Vec::with_capacity(requests.len());
-        // A sample can attest only to an already durable payload.
-        for request in &requests {
-            let sample = request.sample(keeper, clock);
-            pack.attach(request.stream(), sample);
-            replies
-                .push(sample.map_or(Reply::Refused(Refusal::Unauthorized), Reply::OriginalSample));
-        }
-        pack.publish(&path)?;
+        let mut replies = vec![Reply::Refused(Refusal::Unauthorized); requests.len()];
+        let (indices, accepted): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .enumerate()
+            .filter(|(_, request)| clock.authorize(&request.origin.original))
+            .unzip();
+        let pack = if accepted.is_empty() {
+            None
+        } else {
+            let mut pack = pack::Pack::stage(&path, &accepted)?;
+            let originals: Vec<_> = accepted
+                .iter()
+                .map(|request| request.origin.original)
+                .collect();
+            // The samples attest only to already durable payloads, and each
+            // witness still binds one original and its own cutoff.
+            let bounds = clock.sync_upper_micros_group(&originals);
+            if bounds.len() != accepted.len() {
+                return Err(invalid("clock result does not cover the staged originals"));
+            }
+            for ((request, index), bound) in accepted.iter().zip(indices).zip(bounds) {
+                let sample = request.sample(keeper, clock, bound);
+                pack.attach(request.stream(), sample);
+                replies[index] =
+                    sample.map_or(Reply::Refused(Refusal::Unauthorized), Reply::OriginalSample);
+            }
+            pack.publish(&path)?;
+            Some(pack)
+        };
         Ok(WrittenBatch {
             number,
             pack,
@@ -510,9 +532,9 @@ pub(super) fn prepare(
     limits: &Limits,
 ) -> Result<Staging, Reply> {
     let refused = |refusal| Err(Reply::Refused(refusal));
-    let Some(clock) = clock else {
+    if clock.is_none() {
         return refused(Refusal::Unauthorized);
-    };
+    }
     let Some(state) = state else {
         return refused(Refusal::NotFound);
     };
@@ -563,7 +585,7 @@ pub(super) fn prepare(
         return refused(Refusal::Full { floor: view.floor });
     }
     let origin = TimedOrigin { original, staging };
-    stages.prepare(keeper, origin, payload, clock, attestation)
+    stages.prepare(keeper, origin, payload, attestation)
 }
 
 /// A keeper fails closed when it reopens timed evidence that does not verify

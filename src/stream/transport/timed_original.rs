@@ -25,13 +25,14 @@ mod clock;
 #[serde(deny_unknown_fields)]
 pub struct ClockConfig {
     signer_pkcs8_file: PathBuf,
-    receiver_certificate_file: PathBuf,
+    receiver_certificate_file: Option<PathBuf>,
+    receiver_certificates_directory: Option<PathBuf>,
     receiver_issuer_key: [u8; 32],
-    deployment: uuid::Uuid,
-    source: uuid::Uuid,
+    deployment: Option<uuid::Uuid>,
+    source: Option<uuid::Uuid>,
     cell: String,
     rtdb_image: String,
-    service_scope: String,
+    service_scope: Option<String>,
     clock_socket: PathBuf,
     clock_verification_key: [u8; 32],
     clock_timeout_ms: u64,

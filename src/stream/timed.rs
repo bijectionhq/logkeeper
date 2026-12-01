@@ -39,6 +39,11 @@ pub trait TimedOriginalClock: Send + Sync + 'static {
     /// keeper, in the original certificate's guarded journal clock scale.
     fn sync_upper_micros(&self, original: &TimedOriginal) -> Option<i64>;
 
+    /// Samples independently bound originals whose payloads have all reached durability.
+    fn sync_upper_micros_group(&self, originals: &[TimedOriginal]) -> Vec<Option<i64>> {
+        originals.iter().map(|original| self.sync_upper_micros(original)).collect()
+    }
+
     /// Sample a lower and an upper bound on true time, in the same clock
     /// scale, for the writer of `stream` answering `challenge`. The bounds must
     /// hold for some instant while this call runs.

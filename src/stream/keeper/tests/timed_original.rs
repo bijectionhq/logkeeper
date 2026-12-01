@@ -26,7 +26,8 @@ struct Clock {
 
 impl TimedOriginalClock for Clock {
     fn authorize(&self, original: &TimedOriginal) -> bool {
-        original.stream == self.stream && original.receiver_certificate_sha256 == CERTIFICATE
+        (self.stream == StreamId(0) || original.stream == self.stream)
+            && original.receiver_certificate_sha256 == CERTIFICATE
     }
 
     fn sync_upper_micros(&self, _: &TimedOriginal) -> Option<i64> {
@@ -311,7 +312,7 @@ fn independent_timed_stages_share_syncs_and_recovery_cannot_resample() {
     let payload = Bytes::from_static(b"timed");
     let keeper = MEMBERS[0];
     let attestation = attestation_key(1);
-    let clock = Clock { pair: attestation_pair(1), stream: *A };
+    let clock = Clock { pair: attestation_pair(1), stream: StreamId(0) };
     let origins = [*A, *B].map(|stream| TimedOrigin {
         original: TimedOriginal {
             stream,
@@ -324,11 +325,7 @@ fn independent_timed_stages_share_syncs_and_recovery_cannot_resample() {
         staging: [MEMBERS[0], MEMBERS[1]],
     });
     let requests = origins.map(|origin| {
-        let clock = Clock {
-            pair: attestation_pair(1),
-            stream: origin.original.stream,
-        };
-        stages.prepare(keeper, origin, payload.clone(), &clock, attestation).unwrap()
+        stages.prepare(keeper, origin, payload.clone(), attestation).unwrap()
     });
     let before = crate::stream::keeper::durability::syncs();
     let replies = stages.persist_group(keeper, &clock, Vec::from(requests)).unwrap();
@@ -383,10 +380,9 @@ fn deletion_erases_a_retired_payload_without_losing_other_timed_witnesses() {
         staging: [MEMBERS[0], MEMBERS[1]],
     });
     let requests = origins.into_iter().zip(payloads).map(|(origin, payload)| {
-        let clock = Clock { pair: attestation_pair(1), stream: origin.original.stream };
-        stages.prepare(keeper, origin, Bytes::copy_from_slice(payload), &clock, attestation).unwrap()
+        stages.prepare(keeper, origin, Bytes::copy_from_slice(payload), attestation).unwrap()
     }).collect();
-    let clock = Clock { pair: attestation_pair(1), stream: *A };
+    let clock = Clock { pair: attestation_pair(1), stream: StreamId(0) };
     let replies = stages.persist_group(keeper, &clock, requests).unwrap();
     let path = dir.path().join("timed-original/0000000000000000.batch");
 
