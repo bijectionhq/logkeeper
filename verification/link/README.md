@@ -94,8 +94,13 @@ encoder into the byte decoder and the recovery scan. `StreamWAL.lean` proves
 that every proper frame prefix is rejected and that a torn newest frame
 preserves the completed entries. The semantic classifier consumes the exact
 decoded fragment bodies. The Rust proofs cover the fragment and index
-parsers, the bounded reads, and the exact extent bytes. The protobuf fields
-are opaque byte slices at this boundary.
+parsers, the bounded reads, and the exact extent bytes.
+The WAL framing proofs treat the protobuf request as opaque bytes.
+The Append wire links project the registered protobuf schema and the actual
+WAL reader's field keys and order into the same Lean layout.
+The Verus Append wire area proves the reader's bounded lengths and scalar
+decoding. Nested timed messages, links and certificates keep their existing
+codec boundary.
 
 The publication extractor covers the fallible calls in
 `new_segment`, `start_rotation`, `Pack::sync`, `Checkpoint::write`, and

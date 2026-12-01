@@ -14,6 +14,10 @@ use super::{
     wire::*,
 };
 
+mod append_replay;
+mod append_wire;
+pub(super) use append_replay::decode as decode_wal_request;
+
 #[cfg(feature = "stream")]
 mod reply_write;
 #[cfg(feature = "stream")]
@@ -2082,6 +2086,7 @@ mod tests {
         for request in requests(stream) {
             let body = encode_request(&request).unwrap();
             assert_eq!(decode_request(body.clone()).unwrap(), request);
+            assert_eq!(decode_wal_request(body.clone()).unwrap(), request);
             assert!(
                 decode_request(body.slice(..body.len() - 1)).is_err(),
                 "decoded a truncated {request:?}"

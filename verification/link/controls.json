@@ -396,5 +396,29 @@
     "theorem": "link_next_record_at",
     "find": "ensures out == (tail as int + 1 == at as int && at < 18446744073709551615),",
     "replace": "ensures out == (tail as int + 1 <= at as int && at < 18446744073709551615),"
+  },
+  {
+    "name": "stream-append-reader-substitutes-epoch-key",
+    "file": "src/stream/codec/append_replay.rs",
+    "area": "stream_wal",
+    "theorem": "link_append_reader",
+    "find": "let epoch = Epoch(scalar(&mut body, EPOCH)?);",
+    "replace": "let epoch = Epoch(scalar(&mut body, HEAD)?);"
+  },
+  {
+    "name": "stream-append-reader-substitutes-record-key",
+    "file": "src/stream/codec/append_wire.rs",
+    "area": "stream_wal",
+    "theorem": "link_append_reader",
+    "find": "const RECORD: u8 = 0x0a;",
+    "replace": "const RECORD: u8 = 0x12;"
+  },
+  {
+    "name": "stream-append-writer-substitutes-chain-head-key",
+    "file": "src/stream/codec.rs",
+    "area": "stream_wal",
+    "theorem": "link_append_writer",
+    "find": "head: u64 => position,\n        #[prost(fixed64, tag = \"5\")]\n        chain_head: u64 => link_index,",
+    "replace": "head: u64 => position,\n        #[prost(fixed64, tag = \"7\")]\n        chain_head: u64 => link_index,"
   }
 ]

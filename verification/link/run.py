@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from mappings import ENUMS, SHAPES
+from append_wire import generated_append_wire
 from stream_wal import generated_publication, generated_words
 from translate import Emitter, Parser, Unsupported, declarations, postcondition
 
@@ -78,6 +79,7 @@ def generate(replacements=None):
         return source(path, replacements)
 
     out.append(generated_publication(read))
+    out.append(generated_append_wire(read))
     out.append(generated_words(read))
     out.append("end\nend Logkeeper.Generated\n")
     return "\n".join(out)
@@ -145,6 +147,8 @@ def audit_module():
     for generated, reference in (
         ("publication", "PublicationOrder"),
         ("round_publication", "RoundPublicationOrder"),
+        ("append_writer", "AppendWireLayout"),
+        ("append_reader", "AppendWireLayout"),
         ("encode_word32", "EncodeWord32"),
         ("decode_word32", "DecodeWord32"),
     ):

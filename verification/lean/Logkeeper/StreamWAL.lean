@@ -301,6 +301,12 @@ def ReplayRoute (frameStream requestStream : Nat) (hasIdentity isSeal : Bool) : 
 def NextRecord (tail atLsn : Nat) : Prop :=
   tail + 1 = atLsn ∧ atLsn < 18446744073709551615
 
+/-- Fields of one canonical WAL Append, followed by the field repeated in
+    each ordinary record run. The codes include their protobuf wire types. -/
+def AppendWireLayout : List (String × Nat) :=
+  [("stream", 10), ("append", 42), ("epoch", 9), ("at", 17), ("entries", 26),
+    ("head", 33), ("chain_head", 41), ("certified", 50), ("record", 10)]
+
 /-- The published end has already been decoded and checked. A closed segment
     must match it exactly. Only the newest segment may contain an uncommitted suffix. -/
 def durablePrefix (newest : Bool) (endOffset : Nat) (bytes : Bytes) : Option Bytes :=

@@ -1037,7 +1037,7 @@ impl ContinuedEntry {
             return Err(invalid("oversized WAL identity"));
         }
         let identity = decode_identity(&self.copy_to_bytes(len))?;
-        Ok((identity, codec::decode_request_buf(self)?))
+        Ok((identity, codec::decode_wal_request(self)?))
     }
 }
 
@@ -1153,7 +1153,7 @@ fn replay(
             (Entry::Vacant(_), ReplayFragment::Whole) => {
                 let (identity, request) = wal_bytes::decode_field(&payload)
                     .ok_or_else(|| invalid("short keeper WAL entry"))?;
-                (decode_identity(identity)?, codec::decode_request(payload.slice_ref(request))?)
+                (decode_identity(identity)?, codec::decode_wal_request(payload.slice_ref(request))?)
             }
             (Entry::Vacant(entry), ReplayFragment::First) => {
                 entry.insert(ContinuedEntry::new(payload));

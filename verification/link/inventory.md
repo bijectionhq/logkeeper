@@ -128,3 +128,5 @@ the module named in each Verus area's README.
 | `verification/verus/stream_wal_replay/laws.rs` | `a_split_read_copies_each_prefix_once` | — | Verus byte law for reads across fragment boundaries |
 | `verification/verus/stream_wal_replay/laws.rs` | `write_fragments_advance_to_the_last_byte` | — | Verus executable fragment-boundary law |
 | `verification/verus/stream_wal_replay/laws.rs` | `decoded_stream_and_position_must_match_the_replay_target` | See `replay_routes` and `next_record_at` | Verus executable replay law |
+| `verification/verus/stream_append_wire/laws.rs` | `canonical_lengths_stay_within_their_same_enclosing_field` | — | Verus executable protobuf span law |
+| `verification/verus/stream_append_wire/laws.rs` | `append_prefix_preserves_the_full_stream_id` | See `StreamWAL.AppendWireLayout` | Verus executable stream and request-tag law |

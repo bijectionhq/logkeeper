@@ -1,0 +1,138 @@
+{
+  "summary": "Verify the canonical protobuf boundaries used by the WAL Append decoder.",
+  "flags": [
+    "--crate-type=lib",
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 17,
+  "controls": {
+    "skip_the_append_discriminator": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": " || prefix[18] != APPEND",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "append_stream",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 16
+    },
+    "read_the_stream_from_the_wrong_offset": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "prefix.as_slice().split_at(2)",
+          "replace": "prefix.as_slice().split_at(3)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "append_stream",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 16
+    },
+    "permit_length_past_the_parent": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "if len > remaining {",
+          "replace": "if len > remaining.saturating_add(1) {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "length",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 16
+    },
+    "permit_padded_length": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "2 if first >= 128 && second > 0 && second < 128",
+          "replace": "2 if first >= 128 && second < 128"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "length",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 16
+    },
+    "substitute_the_second_varint_weight": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "(second % 128) as u32 * 128",
+          "replace": "(second % 128) as u32 * 127"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "length",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "length",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 16
+    },
+    "substitute_the_first_scalar_octet": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "    (a as u64) | ((b as u64) << 8)",
+          "replace": "    (b as u64) | ((b as u64) << 8)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "fixed64",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 16
+    },
+    "accept_trailing_request_bytes": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "    declared == remaining\n",
+          "replace": "    declared <= remaining\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "exact_body",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 16
+    }
+  }
+}
