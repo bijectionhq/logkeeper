@@ -19,14 +19,14 @@ use logkeeper::stream::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) const USAGE: &str = "Usage: logkeeper journal prove --url URL --tls DIR --anchor FILE --stream HEX --position N [--proof-out FILE]";
+pub(super) const USAGE: &str = "Usage: logkeeper journal prove --url URL --tls DIR --anchor FILE --stream HEX --position N [--cut N] [--proof-out FILE]";
 pub(super) const VERIFY_USAGE: &str =
-    "Usage: logkeeper journal verify-proof --anchor FILE --proof FILE";
+    "Usage: logkeeper journal verify-proof --anchor FILE --proof FILE [--cut N]";
 
 fn arguments<'a>(
     args: &'a [String],
     required: &[&str],
-    optional: Option<&str>,
+    optional: &[&str],
     usage: &'static str,
 ) -> io::Result<BTreeMap<&'a str, &'a str>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, usage);
@@ -34,7 +34,7 @@ fn arguments<'a>(
     let mut pairs = args.chunks_exact(2);
     for args in &mut pairs {
         let flag = args[0].as_str();
-        if (!required.contains(&flag) && optional != Some(flag))
+        if (!required.contains(&flag) && !optional.contains(&flag))
             || values.insert(flag, args[1].as_str()).is_some()
         {
             return Err(invalid());
@@ -50,20 +50,25 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let values = arguments(
         args,
         &["--url", "--tls", "--anchor", "--stream", "--position"],
-        Some("--proof-out"),
+        &["--proof-out", "--cut"],
         USAGE,
     )?;
     let anchor = Anchor::read(&mut File::open(values["--anchor"])?)?;
     let credentials = Credentials::from_directory(Path::new(values["--tls"]));
     let stream = parse_stream(values["--stream"])?;
     let at = Lsn(values["--position"].parse::<NonZeroU64>()?.get());
+    let cut = values
+        .get("--cut")
+        .map(|cut| cut.parse::<NonZeroU64>())
+        .transpose()?
+        .map_or(at, |cut| Lsn(cut.get()));
     let (transport, keepers) =
         TcpTransport::open(values["--url"], &credentials, Duration::from_secs(5))?;
     let observer = Writer::new(Arc::new(transport), keepers, anchor.clone())?;
-    let proof =
-        tokio::time::timeout(Duration::from_secs(15), observer.inclusion(stream, at, at)).await??;
+    let proof = tokio::time::timeout(Duration::from_secs(15), observer.inclusion(stream, at, cut))
+        .await??;
     let leaf = proof.verify(&anchor)?;
-    if leaf.stream != stream || leaf.at != at || proof.cut.end() != at {
+    if leaf.stream != stream || leaf.at != at || proof.cut.end() != cut {
         return Err(io::Error::other("the journal proof names another entry or cut").into());
     }
     if let Some(output) = values.get("--proof-out") {
@@ -71,32 +76,39 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         file.write_all(&proof.bytes())?;
         file.sync_all()?;
     }
-    emit(&proof, leaf);
+    emit(&proof, leaf, values.contains_key("--cut"));
     Ok(())
 }
 
 pub(super) fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let values = arguments(args, &["--anchor", "--proof"], None, VERIFY_USAGE)?;
+    let values = arguments(args, &["--anchor", "--proof"], &["--cut"], VERIFY_USAGE)?;
     let anchor = Anchor::read(&mut File::open(values["--anchor"])?)?;
     let proof = Inclusion::decode(&fs::read(values["--proof"])?)?;
     let leaf = proof.verify(&anchor)?;
-    emit(&proof, leaf);
+    if let Some(cut) = values.get("--cut")
+        && proof.cut.end() != Lsn(cut.parse::<NonZeroU64>()?.get())
+    {
+        return Err(io::Error::other("the journal proof names another cut").into());
+    }
+    emit(&proof, leaf, values.contains_key("--cut"));
     Ok(())
 }
 
-fn emit(proof: &Inclusion, leaf: &Leaf) {
+fn emit(proof: &Inclusion, leaf: &Leaf, include_cut: bool) {
     let certificate = Sha256::digest(proof.cut.head.bytes());
-    println!(
-        "{}",
-        serde_json::json!({
+    let mut result = serde_json::json!({
             "stream_id": format!("{:032x}", leaf.stream.0),
             "position": leaf.at.0,
             "epoch": leaf.writer_epoch.0,
             "payload_sha256": hex(&leaf.payload_sha256),
             "leaf_sha256": hex(&leaf.hash()),
             "certificate_sha256": format!("{certificate:x}"),
-        })
-    );
+    });
+    if include_cut {
+        result["cut_position"] = serde_json::json!(proof.cut.end().0);
+        result["cut_root_sha256"] = serde_json::json!(hex(&proof.cut.root()));
+    }
+    println!("{result}");
 }
 
 fn hex(bytes: &[u8]) -> String {

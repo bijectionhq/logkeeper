@@ -100,6 +100,7 @@ async fn prove_a_live_append_as_an_independent_principal() {
         "prove", "--url", &cluster.url(), "--tls", cluster.credentials_dir(observer).to_str().unwrap(),
         "--anchor", cluster.anchor_file().to_str().unwrap(), "--stream", &name, "--position", "1",
         "--proof-out", proof_file.to_str().unwrap(),
+        "--cut", "2",
     ]).await;
     assert!(output.status.success(), "{output:?}");
     let hex = |digest: [u8; 32]| digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
@@ -110,15 +111,27 @@ async fn prove_a_live_append_as_an_independent_principal() {
     assert_eq!(proof["payload_sha256"], hex(leaf.payload_sha256));
     assert_eq!(proof["leaf_sha256"], hex(leaf.hash()));
     let mut retained = Inclusion::decode(&std::fs::read(&proof_file).unwrap()).unwrap();
+    assert_eq!(retained.cut.end(), Lsn(2));
+    assert_eq!(proof["cut_position"], 2);
+    assert_eq!(proof["cut_root_sha256"], hex(retained.cut.root()));
     assert_eq!(retained.verify(cluster.anchor()).unwrap(), &leaf);
     assert_eq!(proof["certificate_sha256"], hex(Sha256::digest(retained.cut.head.bytes()).into()));
     let anchor = evidence.path().join("anchor");
     std::fs::copy(cluster.anchor_file(), &anchor).unwrap();
     cluster.shutdown().await.unwrap();
-    let args = ["verify-proof", "--anchor", anchor.to_str().unwrap(), "--proof", proof_file.to_str().unwrap()];
+    let args = ["verify-proof", "--anchor", anchor.to_str().unwrap(), "--proof", proof_file.to_str().unwrap(), "--cut", "2"];
     let offline = journal_cli(&args).await;
     assert!(offline.status.success(), "{offline:?}");
     assert_eq!(json(&offline), proof);
+    let without_cut = journal_cli(&args[..5]).await;
+    assert!(without_cut.status.success(), "{without_cut:?}");
+    assert!(json(&without_cut).get("cut_position").is_none());
+    let mut wrong_cut = args;
+    wrong_cut[6] = "1";
+    let wrong = journal_cli(&wrong_cut).await;
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("another cut"));
     retained.leaf.payload_sha256[0] ^= 1;
     std::fs::write(&proof_file, retained.bytes()).unwrap();
     let forged = journal_cli(&args).await;
