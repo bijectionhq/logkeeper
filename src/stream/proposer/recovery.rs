@@ -865,6 +865,7 @@ mod tests {
             certified: None,
             ledger_complete: true,
             idle_ms: 0,
+            can_finish_publication: false,
         }
     }
 

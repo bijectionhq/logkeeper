@@ -278,6 +278,8 @@ pub struct StreamView {
     pub ledger_complete: bool,
     /// Time since the promised proposer's last mutation.
     pub idle_ms: u64,
+    /// This keeper can receive FinishPublication on this connection.
+    pub can_finish_publication: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

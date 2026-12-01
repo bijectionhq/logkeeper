@@ -279,6 +279,7 @@ fn encode_view(view: &StreamView) -> View {
         certified: view.certified.as_ref().map(encode_certificate),
         ledger_complete: view.ledger_complete,
         idle_ms: view.idle_ms,
+        can_finish_publication: view.can_finish_publication,
     }
 }
 
@@ -308,6 +309,7 @@ fn decode_view(view: View) -> io::Result<StreamView> {
         certified: view.certified.map(decode_certificate).transpose()?,
         ledger_complete: view.ledger_complete,
         idle_ms: view.idle_ms,
+        can_finish_publication: view.can_finish_publication,
     })
 }
 
@@ -588,6 +590,8 @@ struct View {
     replay: Option<ReplayFrame>,
     #[prost(fixed64, optional, tag = "16")]
     retained_bytes: Option<u64>,
+    #[prost(bool, tag = "17")]
+    can_finish_publication: bool,
 }
 
 #[derive(Clone, Message)]
@@ -1846,6 +1850,7 @@ mod tests {
             certified: Some(certificate(stream)),
             ledger_complete: true,
             idle_ms: 1500,
+            can_finish_publication: true,
         }
     }
 

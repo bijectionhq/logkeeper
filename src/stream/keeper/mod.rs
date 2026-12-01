@@ -1527,6 +1527,7 @@ impl Engine {
                 {
                     view.ledger_complete = self.ledger.complete(id, state)?;
                     view.idle_ms = state.idle_ms();
+                    view.can_finish_publication = true;
                 }
             }
         }

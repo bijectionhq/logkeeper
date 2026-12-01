@@ -418,7 +418,72 @@ async fn journal_init_requires_three_distinct_keeper_zones() {
     assert!(!out.exists());
 }
 
-/// Kills a `logkeeper dev` child when the test ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_keeper_processes_recover_interrupted_publication() {
+    const RECOVERY: &str = "urn:logkeeper:client:recovery";
+    let mut cluster = Cluster::start(Options::new([APP, RECOVERY])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let [publisher, lagging, absent] = cluster.keepers().try_into().unwrap();
+    let configs = [publisher, lagging, absent].map(|keeper| cluster.config_file(keeper).unwrap());
+    let transport = cluster.transport(RECOVERY).unwrap();
+    let wait = |keeper, tail, head| {
+        let transport = transport.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let request = Request::Check { stream, epoch: Epoch(0) };
+                    if let Ok(Reply::Checked(view)) = transport.call(keeper, request).await
+                        && view.synced == Some(E1) && (view.tail, view.head) == (tail, head)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+        }
+    };
+    for keeper in [publisher, lagging, absent] {
+        wait(keeper, Lsn(1), Lsn(1)).await;
+    }
+    cluster.shutdown().await.unwrap();
+
+    let start_keeper = |slot: usize| {
+        Child(Command::new(env!("CARGO_BIN_EXE_logkeeper"))
+            .args(["keeper", "--config"])
+            .arg(&configs[slot])
+            .stdout(Stdio::null())
+            .spawn().unwrap())
+    };
+    let _publisher = start_keeper(0);
+    let lagging_process = start_keeper(1);
+    wait(publisher, Lsn(1), Lsn(1)).await;
+    wait(lagging, Lsn(1), Lsn(1)).await;
+    cluster.hold_publication(APP, lagging, stream, Lsn(1));
+    let payload = Bytes::from_static(b"chosen before process restart");
+    assert_eq!(
+        writer.append(stream, E1, Lsn(2), vec![payload.clone()]).await,
+        Err(journal_contract::JournalError::Unavailable),
+    );
+    drop(writer);
+    wait(publisher, Lsn(2), Lsn(2)).await;
+    wait(lagging, Lsn(2), Lsn(1)).await;
+
+    drop(lagging_process);
+    let lagging_process = start_keeper(1);
+    wait(lagging, Lsn(2), Lsn(1)).await;
+    let recovery = cluster.journal(RECOVERY).unwrap();
+    assert_eq!(recovery.recover_published_prefix(stream).await.unwrap().through, Lsn(2));
+    let recovered = recovery.cut(stream, Lsn(2)).await.unwrap();
+    assert_eq!(recovery.read(stream, Lsn(2), 1, Duration::ZERO).await.unwrap().records, [(Lsn(2), payload)]);
+    drop(lagging_process);
+    let _lagging = start_keeper(1);
+    wait(lagging, Lsn(2), Lsn(2)).await;
+    let reopened = cluster.journal(RECOVERY).unwrap();
+    assert_eq!(reopened.cut(stream, Lsn(2)).await.unwrap().root(), recovered.root());
+}
+
+/// Kills a logkeeper child when the test ends.
 struct Child(std::process::Child);
 
 impl Drop for Child {

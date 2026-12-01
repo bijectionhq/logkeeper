@@ -1073,6 +1073,7 @@ delete request.
   The request is admitted on a writer-authorized connection, and the receiving
   keeper rechecks the proposal, link digest and local prefix before using the
   standard durable publication transition.
+  Only a target that advertises support in its view receives this request.
   A fresh quorum observation still determines the returned recovery cut.
   This path covers up to one ledger ingest window and one page of record bytes.
   Repair of a copied timed original requires the original durable timing evidence

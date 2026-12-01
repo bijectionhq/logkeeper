@@ -618,6 +618,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
                 certified: None,
                 ledger_complete: true,
                 idle_ms: 0,
+                can_finish_publication: true,
             }),
             Reply::Refused(Refusal::Unauthorized),
             Reply::Records {

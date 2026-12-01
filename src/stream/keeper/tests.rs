@@ -1120,7 +1120,10 @@ fn group_commit_shares_one_durable_round_across_streams() {
         [
             appended(Lsn(1)),
             appended(Lsn(1)),
-            Reply::Checked(test.engine.streams[&A].view.clone())
+            Reply::Checked(StreamView {
+                can_finish_publication: true,
+                ..test.engine.streams[&A].view.clone()
+            })
         ]
     );
     assert_eq!(

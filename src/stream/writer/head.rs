@@ -149,7 +149,8 @@ pub(super) async fn recover_published_prefix(io: &Io, stream: &Stream) -> Result
             continue;
         }
         let targets = views.iter().filter(|(_, other)| {
-            other.promised == view.promised
+            other.can_finish_publication
+                && other.promised == view.promised
                 && other.synced == view.synced
                 && other.chain_head == view.chain_head
                 && other.chain_tail == view.chain_tail

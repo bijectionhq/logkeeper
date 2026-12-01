@@ -818,6 +818,7 @@ impl Default for Stream {
                 certified: None,
                 ledger_complete: true,
                 idle_ms: 0,
+                can_finish_publication: false,
             },
             chain: None,
             deleted: false,
