@@ -454,6 +454,50 @@ async fn h4_timed_original_proofs_bind_the_requested_epoch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_cold_recovery_proves_acknowledged_timed_writes_after_each_zone_loss() {
+    for zone in 0..3 {
+        // The three journal keepers and three spares are spread over three zones.
+        let mut cluster = Cluster::start(Options::new([APP]).spares(3).timed())
+            .await
+            .unwrap();
+        let writer = cluster.journal(APP).unwrap();
+        let stream = stream_with(&writer, 1).await;
+        let payload = record("timed original");
+        let original = timed_original(&cluster, stream, 2, &payload, now_micros() + 60_000_000);
+        let accepted = within(writer.append_timed_original(original, payload.clone()))
+            .await
+            .unwrap();
+        drop(writer);
+
+        let keepers = cluster.keepers();
+        for &keeper in &keepers {
+            cluster.stop(keeper).await.unwrap();
+        }
+        for (index, &keeper) in keepers.iter().enumerate() {
+            if index % 3 != zone {
+                cluster.restart(keeper).await.unwrap();
+            }
+        }
+
+        let successor = cluster.journal(APP).unwrap();
+        let epoch = Epoch(2);
+        assert_eq!(within(successor.seal(stream, epoch)).await, Ok(Lsn(2)));
+        let page = within(successor.read(stream, Lsn(1), 2, Duration::ZERO))
+            .await
+            .unwrap();
+        assert_eq!(page.records, [(Lsn(1), record("record 1")), (Lsn(2), payload.clone())]);
+        let recovered = within(successor.append_timed_original(original, payload))
+            .await
+            .unwrap();
+        assert_eq!(recovered.verify(cluster.anchor()), Ok(&accepted.leaf));
+        assert_eq!(
+            within(successor.append(stream, epoch, Lsn(3), vec![record("successor")])).await,
+            Ok(Lsn(3)),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h4_a_majority_of_signed_clock_bounds_brackets_keeper_time() {
     let mut cluster = Cluster::start(Options::new([APP]).timed()).await.unwrap();
     let writer = cluster.journal(APP).unwrap();
