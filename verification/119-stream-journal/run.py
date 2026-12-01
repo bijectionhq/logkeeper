@@ -236,12 +236,32 @@ def verify_lean(shared_wal):
     check_lean_theorems(ROOT, bridge_command, ROOT / "WALBridge.lean", count=1, case="lean-wal-bridge")
 
 
+def verify_recovery_ballot():
+    invariants = [("INVARIANT", law) for law in ("OneChosenValue", "SealRespectsCurrentLease")]
+    for scenario, witness, switch, counterexample in (
+        ("publisher_lost", "NoRecoveryWitness", "IgnoreAccepted", "OneChosenValue"),
+        ("renewal_race", "NoConditionalRejectionWitness", "IgnoreCut", "SealRespectsCurrentLease"),
+    ):
+        constants = {"Scenario": f'"{scenario}"', "IgnoreAccepted": "FALSE", "IgnoreCut": "FALSE"}
+        check_tla(ROOT, "RecoveryBallot", f"recovery-ballot-{scenario}", "Spec", constants, invariants)
+        check_tla(ROOT, "RecoveryBallot", f"recovery-ballot-{scenario}-witness", "Spec", constants,
+                  [*invariants, ("INVARIANT", witness)], expected=witness)
+        check_tla(ROOT, "RecoveryBallot", f"recovery-ballot-{scenario}-control", "Spec",
+                  {**constants, switch: "TRUE"}, invariants, expected=counterexample)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=BASELINES, help="only check one TLC scenario")
     parser.add_argument("--lean-only", action="store_true", help="only build and check Lean")
+    parser.add_argument("--recovery-ballot", action="store_true", help="only check the recovery-ballot prototype")
     parser.add_argument("--shared-wal", type=Path, default=STUDY_117, help="Study 117 source directory")
     args = parser.parse_args()
+    if args.recovery_ballot:
+        if args.scenario or args.lean_only:
+            parser.error("--recovery-ballot runs independently")
+        verify_recovery_ballot()
+        return
     if args.lean_only and args.scenario:
         parser.error("--lean-only and --scenario cannot be combined")
     if not args.scenario:

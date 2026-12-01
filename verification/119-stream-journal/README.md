@@ -237,3 +237,13 @@ The other two keepers seal epoch 2 with an empty history and choose another
 payload at the same position. The Rust witness reaches each step. Its
 negative control publishes the append's tail on the first accept and the
 read-visibility check rejects it.
+
+
+## Independent recovery ballot prototype
+
+`python3 run.py --recovery-ballot` checks two scenarios with three voters and a single record slot.
+After a sole publisher disappears, the surviving voter with the record and a voter without it can recover and publish it while keeping the application writer epoch.
+In the renewal race, the ordered conditional seal preserves the writer epoch when the inspected cut no longer covers the committed lease.
+The controls remove accepted-history selection or the cut comparison and must produce distinct safety violations.
+This prototype abstracts durable promises and acceptances as model state and checks a fixed ensemble.
+The shipped matching-copy repair still uses the original keeper protocol.
