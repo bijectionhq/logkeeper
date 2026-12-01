@@ -12,13 +12,14 @@ use std::{
 
 use bytes::Bytes;
 use journal_contract::{Epoch, Journal, Lsn, StreamId};
-use journal_history::{Anchor, JournalChain, LinkKind};
+use journal_history::{Anchor, JournalChain, Leaf, LinkKind};
 use logkeeper::stream::{
     testing::{Cluster, Options},
     transport::{Credentials, TcpTransport, journal_url_entries, named_url},
     wire::{Reply, Request, Transport},
     writer::Writer,
 };
+use sha2::{Digest, Sha256};
 
 const APP: &str = "urn:logkeeper:client:app";
 const E1: Epoch = Epoch(1);
@@ -76,6 +77,38 @@ fn find<'a>(inspection: &'a serde_json::Value, stream: &str) -> &'a serde_json::
         .iter()
         .find(|entry| entry["stream"] == stream)
         .unwrap_or_else(|| panic!("stream {stream} in {inspection}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prove_a_live_append_as_an_independent_principal() {
+    let observer = "urn:logkeeper:client:observer";
+    let cluster = Cluster::start(Options::new([APP, observer])).await.unwrap();
+    cluster.credentials(observer).unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 2).await;
+    let name = format!("{:032x}", stream.0);
+    let leaf = Leaf {
+        stream,
+        at: Lsn(1),
+        writer_epoch: E1,
+        payload_sha256: Sha256::digest(b"record 1").into(),
+        timing: None,
+    };
+    let output = journal_cli(&[
+        "prove", "--url", &cluster.url(), "--tls", cluster.credentials_dir(observer).to_str().unwrap(),
+        "--anchor", cluster.anchor_file().to_str().unwrap(), "--stream", &name, "--position", "1",
+    ]).await;
+    assert!(output.status.success(), "{output:?}");
+    let hex = |digest: [u8; 32]| digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let proof = json(&output);
+    assert_eq!(proof["stream_id"], name);
+    assert_eq!(proof["position"], 1);
+    assert_eq!(proof["epoch"], 1);
+    assert_eq!(proof["payload_sha256"], hex(leaf.payload_sha256));
+    assert_eq!(proof["leaf_sha256"], hex(leaf.hash()));
+    let certificate = proof["certificate_sha256"].as_str().unwrap();
+    assert_eq!(certificate.len(), 64);
+    assert!(certificate.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -197,6 +197,13 @@ impl Certificate {
         verify_shares(&self.statement, &self.shares, ensemble)
     }
 
+    /// The canonical certificate encoding used inside a proof.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.put(&mut out);
+        out
+    }
+
     pub(crate) fn put(&self, out: &mut Vec<u8>) {
         crate::encoding::put_long(out, &self.statement.bytes());
         put_shares(out, &self.shares);
