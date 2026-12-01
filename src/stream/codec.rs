@@ -10,6 +10,7 @@ use journal_history::{Statement, Timing};
 
 use super::{
     clock::ClockSample,
+    keeper::{decode_u128, encode_u128},
     timed::{TimedEvidence, TimedOriginal, TimedSample},
     wire::*,
 };
@@ -18,6 +19,7 @@ mod append_replay;
 mod append_wire;
 mod append_write;
 pub(super) use append_replay::decode as decode_wal_request;
+pub(super) use append_write::encode as encode_wal_request_after;
 
 #[cfg(feature = "stream")]
 mod reply_write;
@@ -83,26 +85,6 @@ fn encode_request_after(
     let (message, len) = checked_request_frame(request)?;
     let mut body = prefix(len)?;
     message.encode(&mut body).map_err(io::Error::other)?;
-    Ok(Bytes::from(body))
-}
-
-pub(super) fn encode_wal_request_after(
-    request: &Request,
-    prefix: impl FnOnce(usize) -> io::Result<Vec<u8>>,
-) -> io::Result<Bytes> {
-    if !matches!(request, Request::Append { .. }) {
-        return encode_request_after(request, prefix);
-    }
-    let (message, len) = checked_request_frame(request)?;
-    let Some(RequestBody::Append(append)) = &message.body else {
-        return Err(invalid("unexpected WAL append variant"));
-    };
-    let mut body = prefix(len)?;
-    let start = body.len();
-    append_write::write(&mut body, &message.stream, append)?;
-    if !append_wire::exact_body(len, body.len() - start) {
-        return Err(invalid("WAL append request length differs from its body"));
-    }
     Ok(Bytes::from(body))
 }
 
@@ -244,7 +226,7 @@ fn decode<M: Message + Default>(body: Bytes) -> io::Result<M> {
 }
 
 fn encode_id(id: u128) -> Bytes {
-    Bytes::copy_from_slice(&id.to_be_bytes())
+    Bytes::copy_from_slice(&encode_u128(id))
 }
 
 fn decode_digest(digest: &[u8]) -> io::Result<Digest> {
@@ -254,7 +236,7 @@ fn decode_digest(digest: &[u8]) -> io::Result<Digest> {
 }
 
 fn decode_id(id: &[u8]) -> io::Result<u128> {
-    Ok(u128::from_be_bytes(
+    Ok(decode_u128(
         id.try_into().map_err(|_| invalid("invalid ID length"))?,
     ))
 }

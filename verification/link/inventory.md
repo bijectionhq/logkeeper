@@ -121,6 +121,7 @@ the module named in each Verus area's README.
 | `verification/verus/stream_wal/laws.rs` | `accepted_extent_reencodes_exactly` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `wal_entry_round_trip` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `accepted_wal_entry_reencodes_exactly` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `request_and_fragment_share_the_exact_stream_id` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte equality and round trip of the shared stream codec |
 | `verification/verus/stream_wal/laws.rs` | `fragment_round_trip` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `accepted_fragment_reencodes_exactly` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `framed_checkpoint_row_round_trip` | `Logkeeper.StreamWAL.StreamIndexWire` | Composed Verus byte law |
@@ -132,3 +133,5 @@ the module named in each Verus area's README.
 | `verification/verus/stream_append_wire/laws.rs` | `append_prefix_preserves_the_full_stream_id` | See `StreamWAL.AppendWireLayout` | Verus executable stream and request-tag law |
 | `verification/verus/stream_append_wire/laws.rs` | `written_length_decodes_its_original_size` | See `StreamWAL.AppendWireLayout` | Verus encoder and decoder composition |
 | `verification/verus/stream_append_wire/laws.rs` | `written_record_keeps_its_original_bytes` | See `StreamWAL.AppendWireLayout` | Verus byte law for the payload supplied to emission |
+| `verification/verus/stream_append_wire/laws.rs` | `measured_scalar_size_matches_emission` | See `StreamWAL.AppendWireLayout` | Verus exact size law for omitted and present scalars |
+| `verification/verus/stream_append_wire/laws.rs` | `measured_record_size_matches_emission` | See `StreamWAL.AppendWireLayout` | Verus exact size law for length-delimited records |

@@ -98,8 +98,11 @@ parsers, the bounded reads, and the exact extent bytes.
 The WAL framing proofs treat the protobuf request as opaque bytes.
 The Append wire links project the registered protobuf schema and the actual
 WAL writer's and reader's field keys and order into the same Lean layout.
-The Verus Append wire area verifies the bounded lengths, scalar encoding
-and decoding, and the original payload spans emitted by the writer.
+The writer projection follows the domain field bindings and the ordinary
+record runs from preparation to emission. Both WAL replay paths and the
+writer use the shared stream codec. Verus checks the stream round trip,
+the exact size and encoding of bounded fields, and the original payload
+spans supplied to emission.
 Nested timed messages, links and certificates keep their protocol codecs.
 
 The publication extractor covers the fallible calls in

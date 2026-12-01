@@ -8,7 +8,7 @@ use prost::Message;
 use super::{
     CertifiedFrame, Entry, EntryFrame, Epoch, LinkIndex, Lsn, MAX_FRAME_BYTES, Request, StreamId,
     append_wire::{self, AT, CERTIFIED, CHAIN_HEAD, ENTRY, EPOCH, HEAD, LENGTH_BYTES, RECORD, REQUEST_PREFIX_BYTES},
-    decode_certified, decode_entry, decode_id, decode_request_buf, invalid,
+    decode_certified, decode_entry, decode_request_buf, decode_u128, invalid,
 };
 
 pub(in crate::stream) fn decode(mut body: impl Buf) -> io::Result<Request> {
@@ -21,7 +21,7 @@ pub(in crate::stream) fn decode(mut body: impl Buf) -> io::Result<Request> {
     let mut prefix = [0; REQUEST_PREFIX_BYTES];
     body.copy_to_slice(&mut prefix);
     match append_wire::append_stream(&prefix) {
-        Some(stream) => decode_append(StreamId(decode_id(&stream)?), body),
+        Some(stream) => decode_append(StreamId(decode_u128(stream)), body),
         None => decode_other(prefix.as_slice().chain(body)),
     }
 }

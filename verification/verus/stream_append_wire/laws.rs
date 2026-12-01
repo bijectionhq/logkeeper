@@ -1,4 +1,7 @@
-use super::production::{append_stream, encode_length, exact_body, length, length_fits, write_bytes};
+use super::production::{
+    append_stream, delimited_size, encode_length, exact_body, length,
+    length_fits, scalar_size, wire_length, write_bytes, write_scalar,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -39,5 +42,26 @@ verus! {
         let written = write_bytes(&mut out, 10, payload);
         assert(written);
         assert(out@.skip(out@.len() as int - payload@.len() as int) =~= payload@);
+    }
+
+    fn measured_scalar_size_matches_emission(value: u64) {
+        let size = scalar_size(value);
+        let mut out = Vec::new();
+        write_scalar(&mut out, 9, value);
+        assert(out@.len() == size);
+    }
+
+    fn measured_record_size_matches_emission(payload: &[u8])
+        requires payload@.len() < 268435456,
+    {
+        let size = delimited_size(payload.len()).unwrap();
+        let mut out = Vec::new();
+        let written = write_bytes(&mut out, 10, payload);
+        assert(written);
+        let ghost (bytes, used) = choose|bytes: Seq<u8>, used: usize| bytes.len() == 4
+            && wire_length(payload@.len() as usize, bytes, used)
+            && out@ == seq![10u8] + bytes.take(used as int) + payload@;
+        assert(bytes.take(used as int).len() == used);
+        assert(out@.len() == size);
     }
 }

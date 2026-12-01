@@ -248,6 +248,15 @@ fn accepted_wal_entry_reencodes_exactly(bytes: &[u8]) {
     }
 }
 
+fn request_and_fragment_share_the_exact_stream_id(stream: u128, flags: u8) {
+    let request_id = encode_u128(stream);
+    let fragment = encode_fragment_prefix(stream, flags);
+    let replayed = decode_u128(request_id);
+    proof! { be128_inverse(stream, request_id@); }
+    assert(fragment@.take(16) =~= request_id@);
+    assert(replayed == stream);
+}
+
 fn fragment_round_trip(stream: u128, flags: u8, payload: &[u8], slice: &[u8])
     requires fragment_valid(stream, flags, payload@),
         slice@ == fragment_prefix(stream, flags) + payload@,

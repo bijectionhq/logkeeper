@@ -8,7 +8,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 26,
+  "min_verified_functions": 30,
   "controls": {
     "skip_the_append_discriminator": {
       "mutate": [
@@ -25,7 +25,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "read_the_stream_from_the_wrong_offset": {
       "mutate": [
@@ -42,7 +42,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "permit_length_past_the_parent": {
       "mutate": [
@@ -59,7 +59,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "permit_padded_length": {
       "mutate": [
@@ -76,7 +76,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "substitute_the_second_varint_weight": {
       "mutate": [
@@ -98,7 +98,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "substitute_the_first_scalar_octet": {
       "mutate": [
@@ -115,7 +115,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "accept_trailing_request_bytes": {
       "mutate": [
@@ -132,7 +132,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "emit_the_wrong_second_length_digit": {
       "mutate": [
@@ -149,7 +149,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "emit_a_different_field_key": {
       "mutate": [
@@ -166,7 +166,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "emit_a_record_without_its_bytes": {
       "mutate": [
@@ -183,7 +183,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "substitute_the_high_scalar_octet": {
       "mutate": [
@@ -200,7 +200,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
     },
     "omit_nonzero_scalar": {
       "mutate": [
@@ -217,7 +217,41 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 25
+      "min_verified_functions": 29
+    },
+    "omit_the_delimited_field_key_from_its_size": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "Some(1 + used + len)",
+          "replace": "Some(used + len)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "delimited_size",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 29
+    },
+    "measure_a_nonzero_scalar_without_its_key": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "if value == 0 { 0 } else { 9 }",
+          "replace": "if value == 0 { 0 } else { 8 }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "scalar_size",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 29
     }
   }
 }

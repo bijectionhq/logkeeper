@@ -25,6 +25,9 @@ mod wal_bytes;
 mod wal_layout;
 mod wal_replay;
 
+#[cfg(feature = "stream")]
+pub(super) use wal_bytes::{decode_u128, encode_u128};
+
 pub use round::History;
 pub use rules::Limits;
 pub use scrub::Scrub;

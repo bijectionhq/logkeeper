@@ -206,3 +206,19 @@ pub(super) fn write_scalar(out: &mut Vec<u8>, key: u8, value: u64) {
     out.push(key);
     out.extend_from_slice(&bytes);
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(size =>
+    ensures size == if value == 0 { 0usize } else { 9usize },
+))]
+pub(super) fn scalar_size(value: u64) -> usize {
+    if value == 0 { 0 } else { 9 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(size =>
+    ensures size.is_some() == length_fits(len),
+        size matches Some(bytes) ==> bytes as int == 1 + length_size(len) as int + len as int,
+))]
+pub(super) fn delimited_size(len: usize) -> Option<usize> {
+    let (_, used) = encode_length(len)?;
+    Some(1 + used + len)
+}

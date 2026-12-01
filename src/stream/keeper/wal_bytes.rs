@@ -289,7 +289,7 @@ pub(super) proof fn be128_inverse(value: u128, bytes: Seq<u8>)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == be128(value)))]
-pub(super) fn encode_u128(value: u128) -> [u8; 16] {
+pub(crate) fn encode_u128(value: u128) -> [u8; 16] {
     let [a, b, c, d, e, f, g, h] = encode_u64((value >> 64) as u64);
     let [i, j, k, l, m, n, o, p] = encode_u64(value as u64);
     let output = [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p];
@@ -299,7 +299,7 @@ pub(super) fn encode_u128(value: u128) -> [u8; 16] {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == read_be128(bytes@)))]
-pub(super) fn decode_u128(bytes: [u8; 16]) -> u128 {
+pub(crate) fn decode_u128(bytes: [u8; 16]) -> u128 {
     let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
     let high = [a, b, c, d, e, f, g, h];
     let low = [i, j, k, l, m, n, o, p];

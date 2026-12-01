@@ -426,8 +426,8 @@
     "file": "src/stream/codec/append_write.rs",
     "area": "stream_wal",
     "theorem": "link_append_wal_writer",
-    "find": "write_scalar(out, EPOCH, append.epoch);",
-    "replace": "write_scalar(out, EPOCH, append.head);"
+    "find": "write_scalar(&mut out, EPOCH, epoch.0);",
+    "replace": "write_scalar(&mut out, EPOCH, head.0);"
   },
   {
     "name": "stream-append-wal-writer-substitutes-record-key",
@@ -436,5 +436,13 @@
     "theorem": "link_append_wal_writer",
     "find": "checked_bytes(out, RECORD, record)?;",
     "replace": "checked_bytes(out, ENTRY, record)?;"
+  },
+  {
+    "name": "stream-append-wal-writer-discards-domain-records",
+    "file": "src/stream/codec/append_write.rs",
+    "area": "stream_wal",
+    "theorem": "link_append_wal_writer",
+    "find": "Ok((EntryBody::Records(records), size))",
+    "replace": "Ok((EntryBody::Records(&[]), size))"
   }
 ]

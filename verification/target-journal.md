@@ -1586,7 +1586,7 @@ A frame whose header check holds and whose body fails its CRC quarantines its st
 Only the newest segment may have bytes past its published end, which recovery discards without interpreting any frame lengths.
 A continuation marker carries unfinished fragments across a physical rollover.
 A fresh segment opened after recovery starts without those fragments.
-The WAL Append encoder and replay decoder preserve the stream, scalar coordinates and ordinary record runs in canonical bounded protobuf fields.
+The WAL Append encoder borrows fields and ordinary record runs from the domain request and emits canonical bounded protobuf fields. The replay decoder recovers the scalar coordinates and ordinary record runs. The request and its WAL fragment header use the same big-endian stream codec.
 Nested timing evidence, links and certificates use their protocol decoders.
 Keeper format `LKKEEP05` requires these durable ends and header checks, and fresh storage.
 
