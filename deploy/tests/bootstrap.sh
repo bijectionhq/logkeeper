@@ -194,6 +194,29 @@ expect_failure "Invalid installed clock profile" project_clock
 printf '%s\n' "$clock" | jq '.clock_socket = "/tmp/clock.sock"' > "$fixture/timed/keeper-profile.json"
 expect_failure "Invalid installed clock profile" project_clock
 
+project_publication() {
+    bash -c '
+        source "$1/keeper.sh"
+        prepare_publication_peers "$fixture/runtime" "$fixture/publication"
+    ' bash "$module"
+}
+
+peers="logkeeper+tls://$first@keeper-1:5448,$replacement@keeper-2:5448,00000000-0000-4000-8000-000000000003@keeper-3:5448"
+mkdir "$fixture/publication"
+jq -n --arg url "$peers" '{url: $url}' > "$fixture/publication/keeper-profile.json"
+cp "$fixture/runtime/certificate.pem" "$fixture/publication/certificate.pem"
+cp "$fixture/runtime/private-key.pem" "$fixture/publication/private-key.pem"
+expect_failure "Missing publication peer credential: ca.pem" project_publication
+cp "$fixture/ca.pem" "$fixture/publication/ca.pem"
+project_publication
+jq -e --arg url "$peers" '.publication_peers == {url: $url, tls: {
+    certificate: "/run/logkeeper-publication-peers/certificate.pem",
+    private_key: "/run/logkeeper-publication-peers/private-key.pem",
+    ca: "/run/logkeeper-publication-peers/ca.pem"
+}}' "$fixture/runtime/keeper.json" >/dev/null
+jq -n --arg url "$peers" '{url: $url, tls: {private_key: "/tmp/key.pem"}}' > "$fixture/publication/keeper-profile.json"
+expect_failure "Invalid installed publication peer profile" project_publication
+
 wrong_key="$fixture/keeper-key.$replacement" \
     expect_failure "Certificate does not match its private key" boot "$fixture/first" "$first"
 mv "$fixture/replacement/keeper/history-0000.pk8" "$fixture/replacement/history-away"

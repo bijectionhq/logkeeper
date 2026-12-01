@@ -258,6 +258,26 @@ run "three_private_endpoints" {
   }
 }
 
+run "publication_repair_allows_only_keeper_peer_routes" {
+  command = plan
+
+  variables {
+    publication_repair_enabled = true
+  }
+
+  assert {
+    condition = (
+      aws_vpc_security_group_ingress_rule.publication_peer[0].from_port == 5448 &&
+      aws_vpc_security_group_ingress_rule.publication_peer[0].to_port == 5448 &&
+      aws_vpc_security_group_ingress_rule.publication_peer[0].ip_protocol == "tcp" &&
+      aws_vpc_security_group_egress_rule.publication_peer[0].from_port == 5448 &&
+      aws_vpc_security_group_egress_rule.publication_peer[0].to_port == 5448 &&
+      aws_vpc_security_group_egress_rule.publication_peer[0].ip_protocol == "tcp"
+    )
+    error_message = "Publication peer traffic must only admit the keeper TCP port."
+  }
+}
+
 run "add_stable_capacity_slots" {
   command = plan
 

@@ -41,6 +41,7 @@ use crate::stream::{
 /// [`Cluster::move_stream`] and [`Cluster::uncertified_tail`]. Every keeper
 /// authorizes it.
 pub const HARNESS_PRINCIPAL: &str = "urn:logkeeper:client:logkeeper-harness";
+const PUBLICATION_READER: &str = "urn:logkeeper:client:logkeeper-peer-verifier";
 
 /// The timed-original payload limit of the harness's journals.
 pub const TIMED_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -266,6 +267,9 @@ impl Cluster {
         }
         if options.principals.iter().any(|p| !valid_principal(p)) {
             return Err(invalid("principals are urn:logkeeper:client:NAME URIs"));
+        }
+        if options.principals.iter().any(|p| p == PUBLICATION_READER) {
+            return Err(invalid("the publication peer verifier principal is reserved"));
         }
         if !options.principals.iter().any(|p| p == HARNESS_PRINCIPAL) {
             options.principals.push(HARNESS_PRINCIPAL.to_owned());
@@ -495,7 +499,7 @@ impl Cluster {
                     data,
                     zone,
                     tls,
-                    clients: self.options.principals.clone(),
+                    clients: self.client_allowlist(),
                     writers: self.options.principals.clone(),
                     publication_peers: Some(self.publication_peers()?),
                     limits: self.options.limits,
@@ -731,10 +735,16 @@ impl Cluster {
         .await;
     }
 
+    fn client_allowlist(&self) -> Vec<String> {
+        let mut readers = self.options.principals.clone();
+        readers.push(PUBLICATION_READER.to_owned());
+        readers
+    }
+
     fn publication_peers(&self) -> io::Result<transport::PublicationPeers> {
         Ok(transport::PublicationPeers {
             url: self.url(),
-            tls: self.credentials(HARNESS_PRINCIPAL)?,
+            tls: self.credentials(PUBLICATION_READER)?,
         })
     }
 
@@ -755,7 +765,7 @@ impl Cluster {
                 "private_key": tls.private_key,
                 "ca": tls.ca,
             },
-            "clients": self.options.principals,
+            "clients": self.client_allowlist(),
             "writers": self.options.principals,
             "publication_peers": self.publication_peers()?,
             "limits": {

@@ -186,11 +186,16 @@ impl Config {
         let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
         let publication_peers = self.publication_peers.as_ref().map(|peers| {
             let routes = parse_journal_url(&peers.url)?;
-            TcpTransport::new(
+            let transport = TcpTransport::new(
                 &peers.tls,
                 routes.into_iter().map(|(keeper, address)| (keeper, address.to_owned())),
                 Duration::from_secs(2),
-            ).map(Arc::new)
+            )?;
+            let principal = transport.identity.as_str();
+            if !clients.contains(principal) || writers.contains(principal) {
+                return Err(invalid("publication peers require a registered read-only client"));
+            }
+            Ok(Arc::new(transport))
         }).transpose()?;
         let runtime = tokio::runtime::Handle::current();
         let zone = self.zone.clone();

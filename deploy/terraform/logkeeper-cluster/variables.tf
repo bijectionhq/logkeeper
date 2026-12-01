@@ -113,6 +113,12 @@ variable "writer_names" {
   }
 }
 
+variable "publication_repair_enabled" {
+  description = "Allow keeper-to-keeper mTLS for publication verification. Install a read-only publication peer profile on each participating keeper."
+  type        = bool
+  default     = false
+}
+
 variable "pki" {
   description = "Dedicated AWS Private CA in this region, its signing algorithm and its PEM trust bundle."
   type = object({

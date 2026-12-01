@@ -135,11 +135,43 @@ prepare_clock() {
     mv -f "$runtime/keeper.json.clock" "$runtime/keeper.json"
 }
 
+# The optional profile contains only named routes. Its client certificate and
+# private key come from the separate read-only mount alongside the profile.
+prepare_publication_peers() {
+    local runtime=$1 profile_dir=$2
+    local profile="$profile_dir/keeper-profile.json"
+
+    [[ -f $profile && ! -L $profile && ! -L $profile_dir ]] ||
+        fail "The keeper requires an installed publication peer profile"
+    [[ $(wc -c < "$profile") -le 16384 ]] ||
+        fail "The publication peer profile exceeds its size limit"
+    local credential
+    for credential in certificate.pem private-key.pem ca.pem; do
+        [[ -s $profile_dir/$credential && ! -L $profile_dir/$credential ]] ||
+            fail "Missing publication peer credential: $credential"
+    done
+    jq -e --slurpfile profile "$profile" '
+        if ($profile | length) != 1 or ($profile[0] | type) != "object"
+            or ($profile[0] | keys) != ["url"]
+            or (($profile[0].url | type) != "string")
+            or ($profile[0].url | startswith("logkeeper+tls://") | not)
+        then error("Invalid installed publication peer profile")
+        else . + {publication_peers: {url: $profile[0].url, tls: {
+            certificate: "/run/logkeeper-publication-peers/certificate.pem",
+            private_key: "/run/logkeeper-publication-peers/private-key.pem",
+            ca: "/run/logkeeper-publication-peers/ca.pem"
+        }}}
+        end
+    ' "$runtime/keeper.json" > "$runtime/keeper.json.peers"
+    mv -f "$runtime/keeper.json.peers" "$runtime/keeper.json"
+}
+
 start_keeper() {
     local store=/mnt/logkeeper runtime=/run/logkeeper deployment=/etc/logkeeper/deployment.json
     local region registry image auth
     local timed_profile=/etc/logkeeper/timed-original timed_clock=/run/logkeeper-timed-clock
-    local -a timed_mounts=()
+    local publication_profile=/etc/logkeeper/publication-peers
+    local -a profile_mounts=()
     # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
     source /usr/local/lib/logkeeper/pki.sh
 
@@ -162,8 +194,12 @@ start_keeper() {
     if [[ -e $timed_profile/keeper-profile.json || -L $timed_profile/keeper-profile.json ]]; then
         prepare_clock "$runtime" "$timed_profile"
         [[ -S $timed_clock/clock.sock ]] || fail "The timed-original clock socket is unavailable"
-        timed_mounts+=(--mount "type=bind,source=$timed_profile,target=/run/logkeeper-timed-original,readonly")
-        timed_mounts+=(--mount "type=bind,source=$timed_clock,target=/run/logkeeper-timed-clock,readonly")
+        profile_mounts+=(--mount "type=bind,source=$timed_profile,target=/run/logkeeper-timed-original,readonly")
+        profile_mounts+=(--mount "type=bind,source=$timed_clock,target=/run/logkeeper-timed-clock,readonly")
+    fi
+    if [[ -e $publication_profile/keeper-profile.json || -L $publication_profile/keeper-profile.json ]]; then
+        prepare_publication_peers "$runtime" "$publication_profile"
+        profile_mounts+=(--mount "type=bind,source=$publication_profile,target=/run/logkeeper-publication-peers,readonly")
     fi
     chown 10001:10001 "$store/keeper/data"
     chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
@@ -174,7 +210,7 @@ start_keeper() {
         --security-opt no-new-privileges --publish 5448:5448 \
         --mount "type=bind,source=$store/keeper/data,target=/var/lib/logkeeper" \
         --mount "type=bind,source=$runtime,target=/etc/logkeeper,readonly" \
-        "${timed_mounts[@]}" "$image"
+        "${profile_mounts[@]}" "$image"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

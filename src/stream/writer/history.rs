@@ -12,7 +12,7 @@ use std::{collections::HashMap, time::Duration};
 
 use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
-use journal_contract::{BoxFuture, Epoch, Journal, JournalError, Lsn, Page, Result, StreamId};
+use journal_contract::{BoxFuture, Epoch, JournalError, Lsn, Page, Result, StreamId};
 use journal_history::{
     Anchor, Archive, Authority, CERTIFICATE_SIGNERS, Certificate, Chain, Consistency, Cut, History,
     Inclusion, KeeperRef, Leaf, LinkIndex, Share, Statement, Survivor, TreeHead, merkle::Tree,
@@ -164,17 +164,27 @@ impl Writer {
         if at.0 == 0 || at > cut.end {
             return Err(JournalError::Conflict { head: cut.end });
         }
-        let (page, proof) = futures::try_join!(
-            self.read(cut.stream(), at, 1, Duration::ZERO),
-            self.inclusion(cut.stream(), at, cut.end),
-        )?;
-        let [(position, bytes)] = page.records.as_slice() else { return Err(JournalError::Unavailable); };
-        let leaf = proof.verify(&self.anchor).map_err(|_| JournalError::Corrupted)?;
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        if *position != at || leaf.at != at || leaf.payload_sha256 != digest || !proof.cut().same_prefix(cut) {
-            return Err(JournalError::Corrupted);
-        }
-        Ok((bytes.clone(), *leaf))
+        let stream = cut.stream();
+        let known = self.chain_of(stream).await?;
+        let leaf = self.prove(&known, cut, at).await?.leaf;
+        let expected = leaf.payload_sha256;
+        let bytes = first_verified(&self.proof_order(&known), |keeper| async move {
+            let Ok(Reply::Records { records, .. }) = self.io.call(keeper, Request::Read {
+                stream, from: at, max: 1, wait_ms: 0,
+            }).await else {
+                return Served::Unavailable;
+            };
+            let [(position, bytes)] = records.as_slice() else {
+                return if records.is_empty() { Served::Unavailable } else { Served::Corrupted };
+            };
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            if *position == at && expected == digest {
+                Served::Verified(bytes.clone())
+            } else {
+                Served::Corrupted
+            }
+        }).await?;
+        Ok((bytes, leaf))
     }
 
     /// The authority a head under `link` rests on: the journal links through

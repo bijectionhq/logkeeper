@@ -260,3 +260,13 @@ Set `tls` to a separate client credential with read access on those peers.
 The receiving keeper fetches the published statement over its own authenticated connection.
 Provision the routes and credentials before enabling repair and update the routes when changing membership.
 A keeper with omitted configuration continues to serve the ordinary journal protocol.
+
+For the Terraform deployment, set `publication_repair_enabled = true` to allow TCP
+5448 within the keeper security group. Create a client name in `client_names`
+with read access and provision its credential using the existing client PKI.
+On each participating host, install `keeper-profile.json` under
+`/etc/logkeeper/publication-peers` with one `url` field containing the named journal
+URL. Install `certificate.pem`, `private-key.pem` and `ca.pem` beside it with read
+access for the keeper container user. The launcher mounts that directory read-only.
+Keep the client private key outside Terraform state and cloud-init. Restart each
+keeper after updating its profile or credentials.
