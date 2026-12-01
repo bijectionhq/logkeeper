@@ -814,11 +814,18 @@ impl Writer {
 
     /// The highest epoch a quorum of the ensemble reports promised.
     async fn promised(&self, stream: &Stream) -> Result<Epoch> {
-        let mut calls = FuturesUnordered::from_iter(stream.ensemble().map(|keeper| {
-            self.io.call(
+        self.io.promised(stream.id, stream.ensemble()).await
+    }
+}
+
+impl Io {
+    /// The highest epoch a quorum of `ensemble` reports promised for `stream`.
+    async fn promised(&self, stream: StreamId, ensemble: [KeeperId; 3]) -> Result<Epoch> {
+        let mut calls = FuturesUnordered::from_iter(ensemble.map(|keeper| {
+            self.call(
                 keeper,
                 Request::Check {
-                    stream: stream.id,
+                    stream,
                     epoch: Epoch(0),
                 },
             )
@@ -839,9 +846,7 @@ impl Writer {
         }
         Ok(epochs.into_iter().max().unwrap())
     }
-}
 
-impl Io {
     async fn call(&self, keeper: KeeperId, request: Request) -> Result<Reply> {
         let wait = match &request {
             Request::Read { wait_ms, .. } => Duration::from_millis((*wait_ms).into()),
