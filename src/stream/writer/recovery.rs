@@ -10,7 +10,7 @@ use crate::stream::wire::Transport;
 
 pub(super) use crate::stream::proposer::recovery::{Chosen, Recovery};
 
-use super::{Io, KeeperId, LinkIndex, Reply, Stream};
+use super::{CloseSelection, Io, KeeperId, LinkIndex, Reply, Stream};
 use crate::stream::{
     timed::Entry,
     wire::{self, Retained},
@@ -18,7 +18,7 @@ use crate::stream::{
 
 /// Elect the history to adopt at `epoch`, learn its links, and promise every
 /// ensemble those links name (section 5.5), re-ranking as promises arrive.
-pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: bool) -> Result<Chosen> {
+pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option<CloseSelection>) -> Result<Chosen> {
     let chain_head = stream.chain_head();
     let election = Election::new(
         stream.id,
@@ -38,7 +38,8 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: bool) 
     let mut asked: Vec<KeeperId> = stream.ensemble().to_vec();
     loop {
         let (links, tip) = adopted(io, &recovery, stream).await?;
-        recovery.adopt(links, tip, close)?;
+        let close_now = close.is_some_and(|selection| selection.matches(recovery.tail(), recovery.retained.floor));
+        recovery.adopt(links, tip, close_now)?;
         let named = recovery.named(stream.ensemble());
         if recovery.quorate(&named) {
             return Ok(Chosen::History(recovery));

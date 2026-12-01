@@ -128,6 +128,7 @@ async fn conditional_close_rejects_an_advanced_floor_or_a_racing_append() {
     source.append(stream, E1, Lsn(1), vec![record("one"), record("two")]).await.unwrap();
     source.trim(stream, E1, Lsn(1)).await.unwrap();
     assert_eq!(closer.close_at(stream, Lsn(2), Lsn(1)).await, Err(JournalError::Conflict { head: Lsn(2) }));
+    assert_eq!(source.head(stream).await.unwrap(), Lsn(2));
 
     let epoch = Epoch(100);
     source.seal(stream, epoch).await.unwrap();

@@ -88,12 +88,15 @@ enum CloseSelection {
 }
 
 impl CloseSelection {
-    fn check(self, head: Lsn, floor: Lsn) -> Result<()> {
+    fn matches(self, head: Lsn, floor: Lsn) -> bool {
         match self {
-            Self::Exact { head: expected_head, floor: expected_floor }
-                if head != expected_head || floor != expected_floor => Err(JournalError::Conflict { head }),
-            _ => Ok(()),
+            Self::Exact { head: expected_head, floor: expected_floor } => head == expected_head && floor == expected_floor,
+            Self::Any => true,
         }
+    }
+
+    fn check(self, head: Lsn, floor: Lsn, closed: bool) -> Result<()> {
+        if closed && self.matches(head, floor) { Ok(()) } else { Err(JournalError::Conflict { head }) }
     }
 }
 
@@ -298,7 +301,7 @@ impl Writer {
             Some(active) if active.epoch == epoch => {
                 if let Some(close) = close {
                     if !active.recovery.is_closed() { return Err(JournalError::Fenced { current: epoch }); }
-                    close.check(active.recovery.tail(), active.recovery.retained.floor)?;
+                    close.check(active.recovery.tail(), active.recovery.retained.floor, true)?;
                 }
                 active.retry_lanes();
                 return head::check(&self.io, stream, Some(active.clone())).await;
@@ -321,13 +324,8 @@ impl Writer {
             return Err(JournalError::Fenced { current: epoch });
         }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
-            match recovery::choose(&self.io, stream, epoch, close.is_some()).await? {
-                Chosen::History(history) => {
-                    if let Some(close) = close {
-                        close.check(history.tail(), history.retained.floor)?;
-                    }
-                    *recovery = Some(history);
-                }
+            match recovery::choose(&self.io, stream, epoch, close).await? {
+                Chosen::History(history) => *recovery = Some(history),
                 Chosen::Stale(reports) => {
                     // Members hold a newer committed chain. Follow it as far as
                     // its links verify, with the shares every member keeps; the
@@ -354,9 +352,6 @@ impl Writer {
         }
         // Keep the selected history across lost replies or cancellation at this epoch.
         let selected = recovery.as_ref().unwrap();
-        if let Some(close) = close {
-            close.check(selected.tail(), selected.retained.floor)?;
-        }
         if let Some(seal) = selected.seal_link() {
             self.io.transport.propose(stream.id, seal.clone());
         }
@@ -372,6 +367,9 @@ impl Writer {
             // The new epoch adopted and published some of the old epoch's pending
             // appends. Those committed, so they must not report a fence.
             previous.close_resealed(epoch, selected);
+        }
+        if let Some(close) = close {
+            close.check(head, selected.retained.floor, selected.is_closed())?;
         }
         Ok(head)
     }
@@ -394,7 +392,7 @@ impl Writer {
     }
 
     /// Close only if recovery chooses this exact record head and retained floor.
-    /// A mismatched election can fence the current writer epoch, and a later epoch can continue writing.
+    /// A mismatched election publishes an open seal so the adopted prefix stays readable for the next writer.
     pub async fn close_at(&self, stream: StreamId, head: Lsn, floor: Lsn) -> Result<Lsn> {
         self.close_selected(stream, CloseSelection::Exact { head, floor }).await
     }
@@ -414,7 +412,7 @@ impl Writer {
                 return Err(JournalError::Conflict { head: tip.at });
             }
             if let Some(floor) = tip.closed_floor {
-                close.check(tip.at, floor)?;
+                close.check(tip.at, floor, true)?;
                 return Ok(tip.at);
             }
             if attempt == CLOSE_ATTEMPTS {
