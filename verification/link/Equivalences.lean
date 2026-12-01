@@ -133,6 +133,23 @@ theorem link_replayable_prefix (endOffset : Nat) (newest : Bool) (bytes : Bytes)
   unfold replayable_prefix durablePrefix
   split <;> simp_all
 
+theorem link_replay_routes (frameStream requestStream : Nat) (hasIdentity isSeal : Bool) :
+    replay_routes frameStream requestStream hasIdentity isSeal ↔
+      ReplayRoute frameStream requestStream hasIdentity isSeal := by
+  rfl
+
+theorem link_next_record_at (tail atLsn : Nat) :
+    next_record_at tail atLsn ↔ NextRecord tail atLsn := by
+  unfold next_record_at NextRecord
+  omega
+
+theorem linked_replay_append_extends_at_the_decoded_position {Payload : Type} [DecidableEq Payload]
+    (history : StreamJournal.History Payload) (floor identity epoch atLsn : Nat) (payload : Payload)
+    (retained : floor ≤ atLsn) (next : next_record_at history.length atLsn) :
+    StreamJournal.appendAt history floor identity epoch identity epoch atLsn payload = .append := by
+  exact (StreamJournal.append_is_conditional_and_idempotent history).1.mpr
+    ⟨rfl, rfl, retained, ((link_next_record_at _ _).mp next).1.symm⟩
+
 theorem link_frame_wire (word : Nat → Bytes) (crc : Bytes → Nat) (body : Bytes) :
     frame_wire word crc body = FrameWire word crc body := by
   unfold frame_wire FrameWire

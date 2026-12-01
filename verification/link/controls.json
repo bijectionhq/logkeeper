@@ -380,5 +380,21 @@
     "theorem": "link_replayable_prefix",
     "find": "ensures out == (end <= length && (newest || end == length)),",
     "replace": "ensures out == (end <= length),"
+  },
+  {
+    "name": "stream-wal-route-a-foreign-append",
+    "file": "src/stream/keeper/wal_replay.rs",
+    "area": "stream_wal",
+    "theorem": "link_replay_routes",
+    "find": "ensures out == (frame_stream == request_stream && has_identity == is_seal),",
+    "replace": "ensures out == (has_identity == is_seal),"
+  },
+  {
+    "name": "stream-wal-apply-gapped-replay-position",
+    "file": "src/stream/keeper/wal_replay.rs",
+    "area": "stream_wal",
+    "theorem": "link_next_record_at",
+    "find": "ensures out == (tail as int + 1 == at as int && at < 18446744073709551615),",
+    "replace": "ensures out == (tail as int + 1 <= at as int && at < 18446744073709551615),"
   }
 ]

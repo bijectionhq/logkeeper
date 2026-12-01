@@ -464,7 +464,7 @@ pub(super) fn items(entries: &[Entry], from: Lsn) -> Option<Vec<Item>> {
         match entry {
             Entry::Records(records) => {
                 for record in records {
-                    cursor += 1;
+                    cursor = cursor.checked_add(1)?;
                     items.push(Item::Record {
                         at: Lsn(cursor),
                         stored: record.clone(),
@@ -474,7 +474,7 @@ pub(super) fn items(entries: &[Entry], from: Lsn) -> Option<Vec<Item>> {
                 }
             }
             Entry::Timed { evidence, payload } => {
-                cursor += 1;
+                cursor = cursor.checked_add(1)?;
                 items.push(Item::Record {
                     at: Lsn(cursor),
                     stored: timed_bytes(evidence, payload),
@@ -1527,11 +1527,14 @@ impl Stream {
         self.view.tail = Lsn(from.0 - 1);
     }
 
-    fn push(&mut self, record: Record) {
-        let lsn = Lsn(self.view.tail.0 + 1);
+    fn push(&mut self, at: Lsn, record: Record) -> io::Result<()> {
+        if !super::wal_replay::next_record_at(self.view.tail.0, at.0) {
+            return Err(invalid("record does not follow the keeper tail"));
+        }
         self.bytes += rules::record_charge(record.len());
         self.records.push_back(record);
-        self.view.tail = lsn;
+        self.view.tail = at;
+        Ok(())
     }
 
     fn push_link(&mut self, link: Link) -> io::Result<()> {
@@ -1556,7 +1559,9 @@ impl Stream {
             self.truncate(staging.from);
         }
         for record in staging.records {
-            self.push(record);
+            let at = Lsn(self.view.tail.0.checked_add(1)
+                .ok_or_else(|| invalid("keeper tail cannot advance"))?);
+            self.push(at, record)?;
         }
         self.discard_before(staging.floor);
         self.view.head = head;
@@ -1812,9 +1817,10 @@ impl Stream {
                     match item {
                         Item::Record { at, stored, evidence } if at > self.view.tail => {
                             self.push(
+                                at,
                                 Record::new(epoch, Payload::Pending(stored))
                                     .with_timed(evidence.is_some()),
-                            );
+                            )?;
                         }
                         Item::Link(link)
                             if self

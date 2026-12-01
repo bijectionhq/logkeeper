@@ -95,6 +95,8 @@ the module named in each Verus area's README.
 | `src/stream/keeper/wal_layout.rs` | `extent_fits` | `Logkeeper.StreamWAL.ExtentFits` | Equivalence |
 | `src/stream/keeper/wal_layout.rs` | `place_extent` | `Logkeeper.StreamWAL.PlaceExtent` | Equivalence |
 | `src/stream/keeper/wal_layout.rs` | `replayable_prefix` | `Logkeeper.StreamWAL.durablePrefix` | Equivalence |
+| `src/stream/keeper/wal_replay.rs` | `replay_routes` | `Logkeeper.StreamWAL.ReplayRoute` | Equivalence |
+| `src/stream/keeper/wal_replay.rs` | `next_record_at` | `Logkeeper.StreamWAL.NextRecord` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `frame_decode_wire` | `Logkeeper.StreamWAL.FrameDecodeWire` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `frame_wire` | `Logkeeper.StreamWAL.FrameWire` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `fragment_wire` | `Logkeeper.StreamWAL.FragmentWire` | Equivalence |
@@ -122,3 +124,7 @@ the module named in each Verus area's README.
 | `verification/verus/stream_wal/laws.rs` | `fragment_round_trip` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `accepted_fragment_reencodes_exactly` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `framed_checkpoint_row_round_trip` | `Logkeeper.StreamWAL.StreamIndexWire` | Composed Verus byte law |
+| `verification/verus/stream_wal_replay/laws.rs` | `successive_write_fragments_cover_the_exact_entry` | See `StreamWAL.scanSegment` | Verus byte law for successive source spans |
+| `verification/verus/stream_wal_replay/laws.rs` | `a_split_read_copies_each_prefix_once` | — | Verus byte law for reads across fragment boundaries |
+| `verification/verus/stream_wal_replay/laws.rs` | `write_fragments_advance_to_the_last_byte` | — | Verus executable fragment-boundary law |
+| `verification/verus/stream_wal_replay/laws.rs` | `decoded_stream_and_position_must_match_the_replay_target` | See `replay_routes` and `next_record_at` | Verus executable replay law |

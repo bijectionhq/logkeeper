@@ -1,7 +1,7 @@
 //! Segmented keeper WAL. The checkpoint chooses a complete segment boundary.
 //! Physical segments may roll between fragments, but never exceed their byte cap.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, IoSlice, Read, Write},
     path::{Path, PathBuf},
@@ -16,6 +16,10 @@ use super::{
     state::{ExtentReader, Stream},
     wal_bytes::{self, DURABLE_END_BYTES, FRAGMENT_PREFIX_BYTES, FRAME_HEADER_BYTES},
     wal_layout::{replayable_prefix, round_end},
+    wal_replay::{
+        END, START, Fragment as ReplayFragment, chunk_size, copy_chunk_prefix, data_fragment,
+        replay_routes,
+    },
 };
 use crate::stream::{
     codec::{self, MAX_FRAME_BYTES, invalid},
@@ -32,8 +36,6 @@ const FRAGMENT_HEADER_BYTES: usize = FRAGMENT_PREFIX_BYTES + HEADER_CHECK_BYTES;
 const HEADER_CHECK_BYTES: usize = 4;
 pub(super) const MAX_IDENTITY_BYTES: usize = 4096;
 const MAX_ENTRY_BYTES: usize = MAX_FRAME_BYTES + 4 + MAX_IDENTITY_BYTES;
-const START: u8 = 1;
-const END: u8 = 2;
 const CONTINUED: u8 = 4;
 const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP05";
 const QUARANTINE_MAGIC: &[u8; 8] = b"LKQUAR01";
@@ -1053,12 +1055,13 @@ impl Buf for ContinuedEntry {
         self.remaining -= len;
         while len != 0 {
             let front = self.fragments.front_mut().expect("remaining fragment");
-            if len < front.len() {
-                front.advance(len);
-                break;
+            let take = chunk_size(front.len(), len);
+            if take == front.len() {
+                self.fragments.pop_front();
+            } else {
+                front.advance(take);
             }
-            len -= front.len();
-            self.fragments.pop_front();
+            len -= take;
         }
     }
 
@@ -1078,8 +1081,8 @@ impl Buf for ContinuedEntry {
         }
         let mut bytes = Vec::with_capacity(len);
         while bytes.len() < len {
-            let take = self.chunk().len().min(len - bytes.len());
-            bytes.extend_from_slice(&self.chunk()[..take]);
+            let left = len - bytes.len();
+            let take = copy_chunk_prefix(&mut bytes, self.chunk(), left);
             self.advance(take);
         }
         Bytes::from(bytes)
@@ -1145,31 +1148,38 @@ fn replay(
             continue;
         }
         let payload = body.slice_ref(payload);
-        let (identity, request) = if flags == START | END {
-            if fragments.contains_key(&id) {
-                return Err(invalid("overlapping keeper WAL entries"));
+        let kind = data_fragment(flags).ok_or_else(|| invalid("invalid keeper WAL fragment"))?;
+        let (identity, request) = match (fragments.entry(id), kind) {
+            (Entry::Vacant(_), ReplayFragment::Whole) => {
+                let (identity, request) = wal_bytes::decode_field(&payload)
+                    .ok_or_else(|| invalid("short keeper WAL entry"))?;
+                (decode_identity(identity)?, codec::decode_request(payload.slice_ref(request))?)
             }
-            let (identity, request) = wal_bytes::decode_field(&payload)
-                .ok_or_else(|| invalid("short keeper WAL entry"))?;
-            (decode_identity(identity)?, codec::decode_request(payload.slice_ref(request))?)
-        } else if flags == START {
-            if fragments.insert(id, ContinuedEntry::new(payload)).is_some() {
-                return Err(invalid("overlapping keeper WAL entries"));
-            }
-            continue;
-        } else {
-            let fragment = fragments
-                .get_mut(&id)
-                .ok_or_else(|| invalid("keeper WAL fragment without start"))?;
-            fragment.push(payload)?;
-            if flags != END {
+            (Entry::Vacant(entry), ReplayFragment::First) => {
+                entry.insert(ContinuedEntry::new(payload));
                 continue;
             }
-            fragments.remove(&id).expect("finished entry").decode()?
+            (Entry::Occupied(mut entry), ReplayFragment::Middle) => {
+                entry.get_mut().push(payload)?;
+                continue;
+            }
+            (Entry::Occupied(mut entry), ReplayFragment::Last) => {
+                entry.get_mut().push(payload)?;
+                entry.remove().decode()?
+            }
+            (Entry::Occupied(_), ReplayFragment::First | ReplayFragment::Whole) => {
+                return Err(invalid("overlapping keeper WAL entries"));
+            }
+            (Entry::Vacant(_), ReplayFragment::Middle | ReplayFragment::Last) => {
+                return Err(invalid("keeper WAL fragment without start"));
+            }
         };
-        if codec::stream(&request) != id
-            || identity.is_some() != matches!(request, Request::Seal { .. })
-        {
+        if !replay_routes(
+            id.0,
+            codec::stream(&request).0,
+            identity.is_some(),
+            matches!(request, Request::Seal { .. }),
+        ) {
             return Err(invalid("invalid keeper WAL entry"));
         }
         states

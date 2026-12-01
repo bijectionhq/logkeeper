@@ -292,6 +292,15 @@ theorem fresh_segment_discards_incomplete_entries (stream : Stream) (image : Ima
     scanSegment true false (fun _ => true) [.finish (stream, image)] = none := by
   rfl
 
+/-- The entry reconstructed from a frame belongs to the stream that held
+    the fragments. Only a Seal carries a persisted proposer identity. -/
+def ReplayRoute (frameStream requestStream : Nat) (hasIdentity isSeal : Bool) : Prop :=
+  frameStream = requestStream ∧ hasIdentity = isSeal
+
+/-- The last representable position stays available as a fully trimmed floor. -/
+def NextRecord (tail atLsn : Nat) : Prop :=
+  tail + 1 = atLsn ∧ atLsn < 18446744073709551615
+
 /-- The published end has already been decoded and checked. A closed segment
     must match it exactly. Only the newest segment may contain an uncommitted suffix. -/
 def durablePrefix (newest : Bool) (endOffset : Nat) (bytes : Bytes) : Option Bytes :=

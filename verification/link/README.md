@@ -106,6 +106,10 @@ reader notification and reply release in `Engine::round`.
 The generated `replayable_prefix` guard links to `StreamWAL.durablePrefix`.
 The Verus marker proof checks the segment sequence, exact byte offset and
 CRC before that guard is applied.
+The replay route and next-position links use the decoded stream and position
+at the keeper's recovery and apply sites.
+The next-position theorem supplies the exact append position to the journal
+model and reserves the fully trimmed floor.
 The [storage qualification matrix](../target-journal.md#151-storage-premises-and-deployment-qualification)
 records the premises for file sync, directory sync, and atomic rename, and
 the CRC-32 dependency premise.

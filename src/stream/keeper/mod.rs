@@ -23,6 +23,7 @@ mod timed;
 mod wal;
 mod wal_bytes;
 mod wal_layout;
+mod wal_replay;
 
 pub use round::History;
 pub use rules::Limits;
@@ -1222,7 +1223,8 @@ impl Engine {
                 }
             }
             let (entry, offset) = work.pending.as_mut().expect("mutation encoded");
-            let end = *offset + (budget - FRAME_OVERHEAD).min(entry.len() - *offset);
+            let end = wal_replay::fragment_end(*offset, entry.len(), budget - FRAME_OVERHEAD)
+                .ok_or_else(|| codec::invalid("invalid keeper WAL fragment window"))?;
             let last = end == entry.len();
             if *offset == 0 {
                 first_writes.push(work.queued);

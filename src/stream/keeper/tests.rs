@@ -891,6 +891,19 @@ fn append_requires_current_sync_next_position_or_an_identical_retry() {
 }
 
 #[test]
+fn applying_an_append_with_a_gap_preserves_the_existing_tail() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.send(append(*A, 1, 1, &[b"first"], 1));
+    let state = test.engine.streams.get_mut(&*A).unwrap();
+    let error = state.apply(MEMBERS[0], append(*A, 1, 3, &[b"third"], 3), None).unwrap_err();
+    assert_eq!(error.to_string(), "record does not follow the keeper tail");
+    assert_eq!((state.view.head, state.view.tail), (Lsn(1), Lsn(1)));
+    assert!(state.record(Lsn(2)).is_none());
+    assert_eq!(test.send(read(*A, 1)), page(1, 1, &[(1, b"first")]));
+}
+
+#[test]
 fn commit_only_append_preserves_a_later_accepted_record() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
@@ -2343,16 +2356,18 @@ fn segment_rollover_caps_files_and_keeps_interleaved_fragments() {
     test.engine.wal.segment_bytes = 256;
     test.writer(*A);
     test.writer(*B);
-    let mut large = append(*A, 1, 1, &[], 1);
+    let mut large = append(*A, 1, 1, &[], 3);
     let data = Bytes::from(vec![7; 720]);
+    let interior = Bytes::from_static(b"\0interior\xff");
+    let last = Bytes::from_static(b"last");
     let Request::Append { entries, .. } = &mut large else {
         unreachable!()
     };
-    *entries = records_entries(vec![data.clone()]);
+    *entries = records_entries(vec![data.clone(), interior.clone(), last.clone()]);
     assert_eq!(
         test.batch([large, append(*B, 1, 1, &[b"small"], 1)]),
         [
-            appended(Lsn(1)),
+            appended(Lsn(3)),
             appended(Lsn(1))
         ]
     );
@@ -2377,10 +2392,14 @@ fn segment_rollover_caps_files_and_keeps_interleaved_fragments() {
         test.send(read(*A, 1)),
         Reply::Records {
             floor: Lsn(1),
-            head: Lsn(1),
-            records: vec![(Lsn(1), data)]
+            head: Lsn(3),
+            records: vec![(Lsn(1), data), (Lsn(2), interior), (Lsn(3), last)]
         }
     );
+    for at in 1..=3 {
+        let record = test.engine.streams[&*A].record(Lsn(at)).unwrap();
+        assert_eq!(record.epoch, Epoch(1));
+    }
     assert_eq!(test.send(read(*B, 1)), page(1, 1, &[(1, b"small")]));
 }
 

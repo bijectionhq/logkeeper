@@ -1,0 +1,167 @@
+{
+  "summary": "Verify the production WAL fragment ranges, byte assembly and exact replay routing.",
+  "flags": [
+    "--crate-type=lib",
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 13,
+  "controls": {
+    "take_more_than_the_request": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "available.min(requested)",
+          "replace": "available.max(requested)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "chunk_size",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "write_beyond_the_round_room": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "Some(offset + chunk_size(total - offset, room))",
+          "replace": "Some(total)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "fragment_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "copy_the_suffix_of_a_chunk": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "let (prefix, _) = chunk.split_at(count);",
+          "replace": "let (_, prefix) = chunk.split_at(count);"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "copy_chunk_prefix",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "finish_on_the_first_fragment": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "START => Some(Fragment::First),",
+          "replace": "START => Some(Fragment::Last),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "data_fragment",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "treat_a_last_fragment_as_whole": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "END => Some(Fragment::Last),",
+          "replace": "END => Some(Fragment::Whole),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "data_fragment",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "replay_a_foreign_stream": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "    frame_stream == request_stream && has_identity == is_seal\n",
+          "replace": "    has_identity == is_seal\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "replay_routes",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "replay_an_append_with_a_seal_identity": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "    frame_stream == request_stream && has_identity == is_seal\n",
+          "replace": "    frame_stream == request_stream\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "replay_routes",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "apply_a_record_after_a_gap": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "tail.checked_add(1) == Some(at) && at != u64::MAX",
+          "replace": "tail < at && at != u64::MAX"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "next_record_at",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    },
+    "reuse_the_reserved_floor_position": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "tail.checked_add(1) == Some(at) && at != u64::MAX",
+          "replace": "tail.checked_add(1) == Some(at)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "next_record_at",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
+    }
+  }
+}
