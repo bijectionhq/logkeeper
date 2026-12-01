@@ -18,7 +18,7 @@ use journal_contract::{
 
 use super::{
     E1, E2, History, NEW, OLD, READER, STREAM, STREAM_GENESIS,
-    network::{Coverage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep},
+    network::{Coverage, Damage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep},
     payload, position, writer,
 };
 use crate::stream::{
@@ -327,25 +327,33 @@ impl Run {
                     .collect();
                 let (target, record) =
                     candidates[(random(&mut self.rng) % candidates.len() as u64) as usize].clone();
-                let held: Vec<Lsn> = self
-                    .history
-                    .acknowledged()
-                    .into_iter()
-                    .filter(|(at, bytes)| self.network.copies(&[target], *STREAM, *at, bytes, false) == 1)
-                    .map(|(at, _)| at)
-                    .collect();
-                let refused = self.network.damage_synced(target, &record, random(&mut self.rng));
-                for (at, bytes) in self.history.acknowledged() {
-                    let before = self.network.copies(&[target], *STREAM, at, &bytes, false);
-                    assert!(
-                        refused || before == 1 || !held.contains(&at),
-                        "durability: keeper reopened without acknowledged record {at:?} after damage to a synced WAL frame (seed {seed})"
-                    );
+                // The header in one block of `PINNED` seeds of three, so that both outcomes meet
+                // the pinned combinations; the body otherwise.
+                let header = seed / PINNED % 3 == 1;
+                match self.network.damage_synced(
+                    target,
+                    &record,
+                    random(&mut self.rng),
+                    header,
+                    &READER,
+                ) {
+                    Damage::Refused => {}
+                    Damage::Quarantined(streams) => {
+                        assert!(!header, "a keeper reopened after damage to a frame header (seed {seed})");
+                        assert_eq!(
+                            streams,
+                            std::collections::HashSet::from([*STREAM]),
+                            "a keeper that reopens after damage to a synced WAL frame must quarantine its stream (seed {seed})"
+                        );
+                        for (at, bytes) in self.history.acknowledged() {
+                            assert_eq!(
+                                self.network.copies(&[target], *STREAM, at, &bytes, false),
+                                0,
+                                "durability: a quarantined copy must not serve {at:?} (seed {seed})"
+                            );
+                        }
+                    }
                 }
-                assert!(
-                    refused,
-                    "a keeper whose synced WAL frame was damaged must refuse to open (seed {seed})"
-                );
                 target
             }
             Kind::DiskLoss => {
@@ -643,6 +651,7 @@ fn seeded_combined_faults() {
         }
         for event in [
             "damaged WAL refused",
+            "damaged stream quarantined",
             "keeper reconfiguration",
             "two permanent losses repaired",
             "transient fault in a loss window",

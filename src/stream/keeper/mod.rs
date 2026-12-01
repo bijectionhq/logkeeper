@@ -673,6 +673,14 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether `request` names a stream this keeper lost to a damaged WAL frame.
+    /// It answers as a keeper that never held the stream, and never again
+    /// promises, accepts, joins or signs for it (section 15.2).
+    fn quarantines(&self, request: &Request) -> bool {
+        !matches!(request, Request::List { .. } | Request::Envelope(_) | Request::Enrollment)
+            && self.wal.quarantined.contains(&codec::stream(request))
+    }
+
     #[cfg(test)]
     fn process(&mut self, mut pending: VecDeque<Work>) -> io::Result<()> {
         while !pending.is_empty() {
@@ -687,6 +695,11 @@ impl Engine {
         // work, then ask new mutations to retry while observations keep advancing.
         let backlogged = self.wal.uncheckpointed >= wal::MAX_WAL_SUFFIX_BYTES;
         if let Some(first) = pending.front() {
+            if self.quarantines(&first.request) {
+                let work = pending.pop_front().expect("quarantined request");
+                let _ = work.done.send((Ok(Reply::Refused(Refusal::NotFound)), None, None));
+                return self.maintain(pending);
+            }
             if let Request::HeadShare { stream } = first.request {
                 let work = pending.pop_front().expect("head proof request");
                 let proof = self.head_share(stream).map_err(|error| {
@@ -781,6 +794,10 @@ impl Engine {
                 break;
             }
             let id = codec::stream(&work.request);
+            if self.quarantines(&work.request) {
+                replies.push(reply(work.done, (Ok(Reply::Refused(Refusal::NotFound)), None, None)));
+                continue;
+            }
             if blocked.contains(&id) || !admission.take_request(work.class) {
                 blocked.insert(id);
                 pending.push_back(work);

@@ -1189,22 +1189,80 @@ fn round_cap_is_enforced_even_for_a_record_larger_than_the_cap() {
     assert!(test.engine.wal.rounds.len() > baseline + 1);
 }
 
-#[test]
-fn recovery_refuses_a_complete_tail_frame_that_fails_its_checksum() {
-    let mut test = Harness::new(Limits::default());
-    test.writer(*A);
-    test.batch([append(*A, 1, 1, &[b"a1"], 1)]);
-    test.batch([append(*A, 1, 2, &[b"a2"], 2)]);
-    let segment = test.segment();
-    let mut bytes = fs::read(&segment).unwrap();
-    let at = bytes.windows(2).rposition(|window| window == b"a2").unwrap();
-    bytes[at] ^= 1;
-    fs::write(&segment, &bytes).unwrap();
-
+fn reopen(test: Harness) -> io::Result<Harness> {
     let Harness { engine, dir } = test;
     drop(engine);
-    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow)).err().unwrap();
-    assert!(error.to_string().contains("damaged frame in durable keeper WAL"), "{error}");
+    let engine = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))?;
+    Ok(Harness { engine, dir })
+}
+
+#[test]
+fn a_damaged_frame_quarantines_only_its_stream_for_good() {
+    let mut test = Harness::new(Limits::default());
+    test.writer(*A);
+    test.writer(*B);
+    test.batch([append(*A, 1, 1, &[b"record-of-stream-a-1"], 1)]);
+    test.batch([append(*B, 1, 1, &[b"record-of-stream-b-1"], 1)]);
+    test.batch([
+        append(*A, 1, 2, &[b"record-of-stream-a-2"], 2),
+        append(*B, 1, 2, &[b"record-of-stream-b-2"], 2),
+    ]);
+    let segment = test.segment();
+    let mut bytes = fs::read(&segment).unwrap();
+    let at = bytes.windows(20).position(|window| window == b"record-of-stream-a-1").unwrap();
+    bytes[at + 10] ^= 1;
+    fs::write(&segment, &bytes).unwrap();
+
+    let mut test = reopen(test).expect("a damaged frame with an intact header quarantines its stream");
+    assert_eq!(test.engine.wal.quarantined, HashSet::from([*A]));
+    let lost = |test: &mut Harness| {
+        for request in [
+            read(*A, 1),
+            check(*A),
+            recover(*A, 1, 1),
+            seal(*A, 2),
+            create(*A),
+            append(*A, 1, 3, &[b"record-of-stream-a-3"], 2),
+        ] {
+            assert_eq!(test.send(request), Reply::Refused(Refusal::NotFound), "the quarantined stream answered");
+        }
+    };
+    lost(&mut test);
+    assert_eq!(
+        test.send(read(*B, 1)),
+        page(1, 2, &[(1, b"record-of-stream-b-1"), (2, b"record-of-stream-b-2")]),
+        "a stream with no damaged frame keeps its acknowledged records"
+    );
+    assert_eq!(test.send(append(*B, 1, 3, &[b"record-of-stream-b-3"], 3)), appended(Lsn(3)));
+
+    test.engine.drain_checkpoints().unwrap();
+    assert!(!segment.exists(), "the checkpoint retired the damaged segment");
+    let mut test = reopen(test).unwrap();
+    assert_eq!(test.engine.wal.quarantined, HashSet::from([*A]), "the quarantine outlives the damaged frame");
+    lost(&mut test);
+    assert_eq!(test.send(read(*B, 3)), page(1, 3, &[(3, b"record-of-stream-b-3")]));
+
+    let quarantine = test.dir.path().join("QUARANTINE");
+    let mut recorded = fs::read(&quarantine).unwrap();
+    recorded[10] ^= 1;
+    fs::write(&quarantine, &recorded).unwrap();
+    let error = reopen(test).err().expect("a damaged quarantine was accepted");
+    assert_eq!(error.to_string(), "invalid keeper quarantine");
+}
+
+#[test]
+fn recovery_refuses_a_damaged_frame_whose_header_check_fails() {
+    for field in [wal_bytes::FRAME_HEADER_BYTES, wal_bytes::FRAME_HEADER_BYTES + 17] {
+        let mut test = Harness::new(Limits::default());
+        test.writer(*A);
+        test.batch([append(*A, 1, 1, &[b"a1"], 1)]);
+        let segment = test.segment();
+        let mut bytes = fs::read(&segment).unwrap();
+        bytes[field] ^= 1;
+        fs::write(&segment, &bytes).unwrap();
+        let error = reopen(test).err().expect("a frame with an untrusted header was replayed");
+        assert_eq!(error.to_string(), "damaged frame in durable keeper WAL", "byte {field}");
+    }
 }
 
 #[test]
@@ -1603,6 +1661,16 @@ fn checkpoint_delta_failure_keeps_the_prior_boundary() {
     test.engine.drain_checkpoints().unwrap();
     assert_eq!(fs::metadata(log).unwrap().len(), appended_len);
     assert!(!covered.exists());
+}
+
+#[test]
+fn wal_fragments_carry_a_checked_header() {
+    let stream = u128::from_be_bytes(core::array::from_fn(|index| index as u8));
+    let mut encoded = Vec::new();
+    wal::fragment(&mut encoded, StreamId(stream), true, true, &[0, 255]);
+    let frame = b"\x00\x00\x00\x17\x6b\xbf\x2a\xb7\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x03\xef\xc0\x19\x8d\x00\xff";
+    assert_eq!(encoded.as_slice(), frame, "WAL fragment bytes changed");
+    assert_eq!(encoded.len(), wal::FRAME_OVERHEAD + 2);
 }
 
 #[test]

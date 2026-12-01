@@ -96,28 +96,48 @@ fn scrub_reports_a_damaged_packed_record_and_the_keeper_serves_the_rest() {
     assert_eq!(test.send(read(*B, 1)), page(1, 1, &[(1, b"bystander")]));
 }
 
-#[test]
-fn scrub_reports_a_damaged_frame_in_a_closed_wal_segment() {
+/// A closed segment holding one record of A, followed by a newer segment.
+fn closed_segment_of_a() -> (Harness, std::path::PathBuf) {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
     test.send(append(*A, 1, 1, &[b"in-the-wal"], 1));
     let closed = test.segment();
     test.engine.wal.roll_segment().unwrap();
     test.send(append(*A, 1, 2, &[b"in-the-next"], 2));
-    flip(&closed, b"in-the-wal");
+    (test, closed)
+}
 
-    let pass = scrub_pass(&mut test);
+fn one_wal_finding(test: &mut Harness) {
+    let pass = scrub_pass(test);
     assert!(pass.complete);
     assert_eq!(pass.findings, 1);
-    let text = exposition(&test);
+    let text = exposition(test);
     assert_eq!(sample(&text, "logkeeper_scrub_findings_total{kind=\"wal\"}"), 1);
     assert_eq!(sample(&text, "logkeeper_corrupt_total"), 1);
+}
 
-    let Harness { engine, dir } = test;
-    drop(engine);
-    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
-        .err()
-        .expect("the damaged frame was replayed");
+#[test]
+fn scrub_reports_a_damaged_frame_body_in_a_closed_wal_segment() {
+    let (mut test, closed) = closed_segment_of_a();
+    flip(&closed, b"in-the-wal");
+
+    one_wal_finding(&mut test);
+
+    let mut test = reopen(test).expect("a damaged frame body quarantines its stream");
+    assert_eq!(test.engine.wal.quarantined, HashSet::from([*A]));
+    assert_eq!(test.send(read(*A, 1)), Reply::Refused(Refusal::NotFound));
+}
+
+#[test]
+fn scrub_reports_a_damaged_frame_header_in_a_closed_wal_segment() {
+    let (mut test, closed) = closed_segment_of_a();
+    let mut bytes = fs::read(&closed).unwrap();
+    bytes[wal_bytes::FRAME_HEADER_BYTES] ^= 1;
+    fs::write(&closed, &bytes).unwrap();
+
+    one_wal_finding(&mut test);
+
+    let error = reopen(test).err().expect("the frame with a damaged header was replayed");
     assert_eq!(error.to_string(), "damaged frame in durable keeper WAL");
 }
 

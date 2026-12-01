@@ -184,7 +184,7 @@ Keeper series at `/metrics`:
 | `logkeeper_ledger_incomplete_streams` | Streams whose ledger lacks leaves |
 | `logkeeper_certified_lag_records_max` | The most a stream's head leads its stored certified head |
 | `logkeeper_corrupt_total` | Corruption detected on read, replay or scrub |
-| `logkeeper_scrub_findings_total{kind}` | Damage the scrub found: a `pack` record failing its checksum, a record whose `leaf` differs from the ledger, a damaged `ledger` leaf or frontier, or a closed `wal` segment that replay would refuse (a damaged frame, or a length that differs from its durable end). Each also counts in `logkeeper_corrupt_total` |
+| `logkeeper_scrub_findings_total{kind}` | Damage the scrub found: a `pack` record failing its checksum, a record whose `leaf` differs from the ledger, a damaged `ledger` leaf or frontier, or a closed `wal` segment that recovery would refuse (a damaged frame header, or a length that differs from its durable end) or whose damaged frame body would quarantine a stream. Each also counts in `logkeeper_corrupt_total` |
 | `logkeeper_scrub_bytes_total`, `logkeeper_scrub_passes_total` | Bytes the scrub checked, and its completed passes |
 | `logkeeper_scrub_last_pass_timestamp_seconds` | When the last scrub pass completed, 0 before the first. `time() - logkeeper_scrub_last_pass_timestamp_seconds > 2 * interval_secs` means the scrub stalled or is off |
 | `logkeeper_history_keys{state}` | Keys that are `newest`, `referenced` by a chain or `unreferenced` |
@@ -212,7 +212,7 @@ is the dashboard.
 | `LogkeeperNotAccepting` | Checkpoints lag the WAL. The keeper asks writers to retry. Check the disk. |
 | `LogkeeperDiskHeadroomLow`, `Critical` | Grow the disk or have the consumer trim. |
 | `LogkeeperStreamNearQuota` | Have the consumer trim. A full stream refuses appends with `Full`. |
-| `LogkeeperCorruption` | Run `keeper verify` on the keeper, then replace the keeper if it fails. If `logkeeper_scrub_findings_total` rose, the keeper holds damaged data it already acknowledged, and the log names the stream, LSN and file: verify it and replace it while its peers still hold good copies, before a restart refuses to open or reads fall back. |
+| `LogkeeperCorruption` | Run `keeper verify` on the keeper, then replace the keeper if it fails. If `logkeeper_scrub_findings_total` rose, the keeper holds damaged data it already acknowledged, and the log names the stream, LSN and file: verify it and replace it while its peers still hold good copies, before a restart refuses to open or quarantines a stream, or reads fall back. |
 | `LogkeeperStreamsDegraded` | A stream has two copies. Check `logkeeper_repair_pending` and spare capacity. |
 | `LogkeeperStreamLost` | Page. Follow [lost streams](#lost-streams). |
 | `LogkeeperRepairStuck` | Streams wait on a writer that never repairs them. Check the repairer's log. |

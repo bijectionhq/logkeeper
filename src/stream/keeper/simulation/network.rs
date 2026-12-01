@@ -55,6 +55,15 @@ impl Fault {
 
 pub(super) type Coverage = BTreeMap<&'static str, usize>;
 
+/// How a keeper reopened after a synced WAL frame was damaged.
+#[derive(Debug)]
+pub(super) enum Damage {
+    /// The frame's header failed its check, so the keeper refused to open.
+    Refused,
+    /// The keeper opened and answers `NotFound` for these streams.
+    Quarantined(std::collections::HashSet<StreamId>),
+}
+
 pub(super) struct Network {
     state: Mutex<State>,
     limits: Limits,
@@ -277,9 +286,18 @@ impl Network {
     }
 
     /// Stop `keeper`, flip one bit in a synced WAL frame carrying the entry that holds
-    /// `payload`, and restart it. `pick` chooses the frame and the bit. A keeper that refuses
-    /// to open is lost like a lost disk; returns whether it refused.
-    pub(super) fn damage_synced(&self, keeper: KeeperId, payload: &Bytes, pick: u64) -> bool {
+    /// `payload`, and restart it. `pick` chooses the frame and the bit, within the fragment
+    /// header when `header`, else after it. A keeper that refuses
+    /// to open is lost like a lost disk. One that opens has quarantined the frame's stream
+    /// and answers a seal for it from `prober` with `NotFound`.
+    pub(super) fn damage_synced(
+        &self,
+        keeper: KeeperId,
+        payload: &Bytes,
+        pick: u64,
+        header: bool,
+        prober: &Identity,
+    ) -> Damage {
         let mut state = self.state.lock();
         state.note(format_args!("damage_synced {} {pick}", keeper.0));
         let running = state.nodes[slot(keeper)].take().expect("damaged keeper was running");
@@ -290,16 +308,56 @@ impl Network {
         assert!(!frames.is_empty(), "no synced WAL frame holds the record to damage");
         let (path, body) = &frames[(pick % frames.len() as u64) as usize];
         let mut bytes = fs::read(path).unwrap();
-        bytes[body.start + (pick >> 16) as usize % body.len()] ^= 1 << ((pick >> 8) % 8);
+        // The stream, flags and header check: the bytes a damaged frame must not be trusted for.
+        const HEADER: usize = 21;
+        let offset = if header {
+            (pick >> 16) as usize % HEADER
+        } else {
+            HEADER + (pick >> 16) as usize % (body.len() - HEADER)
+        };
+        bytes[body.start + offset] ^= 1 << ((pick >> 8) % 8);
         if body.end < bytes.len() {
             state.hit("damaged frame before valid frames");
         }
         fs::write(path, bytes).unwrap();
         state.hit(Fault::DamageSynced.name());
         match Engine::open_test(&dir, keeper, self.limits, Arc::new(Allow)) {
-            Ok(engine) => {
+            Ok(mut engine) => {
+                let quarantined = engine.wal.quarantined.clone();
+                for &stream in &quarantined {
+                    assert!(!engine.streams.contains_key(&stream), "a quarantined stream kept its state");
+                }
+                let mut seal = |stream| {
+                    let (work, mut result) = Work::new(
+                        prober,
+                        Request::Seal {
+                            stream,
+                            epoch: Epoch(u64::MAX),
+                            proposal: 1,
+                            chain_head: LinkIndex(0),
+                            certified: None,
+                        },
+                    );
+                    engine.process(VecDeque::from([work])).unwrap();
+                    result.try_recv().unwrap().0.unwrap()
+                };
+                for &stream in &quarantined {
+                    assert_eq!(seal(stream), Reply::Refused(Refusal::NotFound), "a quarantined stream promised");
+                }
+                if let (Some(trace), Some(images)) = (&mut state.trace, images) {
+                    let absent = trace_image(None, KeeperId(0), &mut Vec::new());
+                    for (stream, before) in &images {
+                        if quarantined.contains(stream) {
+                            trace.rows.push(format!("lose 0 {} 0 {before} {absent}", keeper.0));
+                        }
+                    }
+                }
                 state.nodes[slot(keeper)] = Some(engine);
-                false
+                if state.nodes[slot(LEARNER)].is_none() && !state.lost.contains(&LEARNER) {
+                    state.nodes[slot(LEARNER)] = Some(self.open(LEARNER));
+                }
+                state.hit("damaged stream quarantined");
+                Damage::Quarantined(quarantined)
             }
             Err(error) => {
                 assert_eq!(
@@ -309,7 +367,7 @@ impl Network {
                 );
                 self.mark_lost(&mut state, keeper, images);
                 state.hit("damaged WAL refused");
-                true
+                Damage::Refused
             }
         }
     }
@@ -486,7 +544,7 @@ impl Network {
         // The per-stream replay covers the ordinary operations of the Study 119
         // schema. Listings, joins, proof reads, discards and enrollment have no
         // row in it.
-        let traced = matches!(
+        let traced = !engine.wal.quarantined.contains(&stream) && matches!(
             request,
             Request::Create { .. }
                 | Request::Seal { .. }
@@ -1008,6 +1066,8 @@ fn frames_holding(segment: &[u8], payload: &[u8]) -> Vec<std::ops::Range<usize>>
         at = body.end;
         let (stream, flags, fragment) =
             decode_fragment(&segment[body.clone()]).expect("a synced frame decodes");
+        // Entry fragments begin with their four-byte header check.
+        let fragment = if flags <= START | END { &fragment[4..] } else { fragment };
         if flags & START != 0 {
             open.insert(stream, Default::default());
         }

@@ -388,6 +388,7 @@ pub(super) struct Gauges {
     quota_used_ratio_max: f64,
     ledger_incomplete: u64,
     certified_lag_max: u64,
+    quarantined: u64,
     /// Newest, referenced and unreferenced history keys.
     keys: [u64; 3],
 }
@@ -444,6 +445,7 @@ impl Engine {
             quota_used_ratio_max: used_max as f64 / self.limits.stream_quota_bytes as f64,
             ledger_incomplete,
             certified_lag_max,
+            quarantined: self.wal.quarantined.len() as u64,
             keys: [1, referenced, older.len() as u64 - referenced],
         }
     }
@@ -506,6 +508,12 @@ impl Gauges {
             "logkeeper_certified_lag_records_max",
             "The largest head minus stored certified size over live streams.",
             self.certified_lag_max,
+        );
+        gauge(
+            out,
+            "logkeeper_quarantined_streams",
+            "Streams this keeper lost to a damaged WAL frame and answers NotFound for.",
+            self.quarantined,
         );
         family(
             out,

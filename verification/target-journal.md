@@ -606,7 +606,8 @@ A member is replaced when any of these holds:
 - its lane has been unresponsive for `lane_timeout` (default 5 s). Reconfiguration costs
   no fence and no downtime, and every second spent at two copies is risk;
 - it answers `NotFound` for a stream whose chain names it. A wiped keeper must take a new
-  identity, so this counts as loss;
+  identity, and a keeper that lost the stream to a damaged WAL frame refuses it for good
+  (section 15.2), so this counts as loss;
 - the roster retired it;
 - its chain key differs from the roster key, which makes it a rotation.
 
@@ -1399,6 +1400,7 @@ The keeper serves Prometheus text at `/metrics` on `metrics_listen`, over plain 
 | `logkeeper_stream_quota_used_ratio_max` | gauge |
 | `logkeeper_ledger_incomplete_streams` | gauge |
 | `logkeeper_certified_lag_records_max` (head minus stored certified size) | gauge |
+| `logkeeper_quarantined_streams` (streams lost to a damaged WAL frame, section 15.2) | gauge |
 | `logkeeper_corrupt_total` | counter |
 | `logkeeper_history_keys{state = newest \| referenced \| unreferenced}` | gauge |
 
@@ -1525,6 +1527,7 @@ One name per concept, in code, docs and on the wire:
 
 One append-only segmented WAL per keeper carries all streams.
 A frame records length, CRC, stream and fragment boundaries.
+An entry fragment also carries a header check, the CRC of its frame length, stream and flags, so a frame whose body is damaged still names its stream and its extent (section 15.2).
 Commit, takeover, and background envelopes reserve request slots and encoded bytes in independent ingress budgets before entering the ordered decision queue.
 Each class has 4,096 request slots and can hold four, two, or one maximum-size frames, respectively.
 A mixed envelope uses the lowest class of its requests and preserves their order.
@@ -1538,11 +1541,12 @@ A round syncs its WAL bytes, then atomically publishes a checksummed durable end
 The durable end binds the segment sequence and byte offset.
 Round signatures (section 4.4) and replies follow both publications.
 Recovery requires the durable end for every retained segment and decodes every frame through it.
-A missing or invalid end, a shortened committed segment, or an undecodable frame inside the published range stops recovery.
+A missing or invalid end, a shortened committed segment, or a frame inside the published range whose header check fails stops recovery.
+A frame whose header check holds and whose body fails its CRC quarantines its stream (section 15.2).
 Only the newest segment may have bytes past its published end, which recovery discards without interpreting any frame lengths.
 A continuation marker carries unfinished fragments across a physical rollover.
 A fresh segment opened after recovery starts without those fragments.
-Keeper format `LKKEEP04` requires these durable ends and fresh storage.
+Keeper format `LKKEEP05` requires these durable ends and header checks, and fresh storage.
 
 The WAL thread authorizes ordinary `Read` and `Recover` in that same decision order and captures the exact floor, served head, record locations and recovery links at the decision.
 Only a successful round publishes the plans to the keeper's payload worker.
@@ -1602,7 +1606,8 @@ A background scrub finds damage to acknowledged data while the other members sti
 good copies. On its own thread, at a configured byte rate (32 MiB/s and one pass a day by
 default), it checks every packed record against the checksum in its index entry and, where
 the ledger holds the record's committed leaf, against that leaf; then each WAL segment other than the one being written, as replay
-would: its length against its durable end, and every frame through that end. It takes from the WAL thread
+would: its length against its durable end, and every frame through that end, reporting a frame
+that would stop recovery and one whose damaged body would quarantine its stream (section 15.2). It takes from the WAL thread
 only the bounded, pinned record locations a page plan captures, so a concurrent checkpoint,
 trim or deletion leaves it the bytes it pinned or nothing, and a vanished file is not damage.
 It only reports, through `logkeeper_corrupt_total`, `logkeeper_scrub_findings_total{kind}`
@@ -1639,6 +1644,55 @@ input octets in order, including when supplied in multiple
 The proofs reject a checksum that differs from the checksum of the received
 bytes. Different bodies can share a CRC.
 
+
+### 15.2 A damaged WAL frame costs one stream
+
+A damaged frame inside the published range costs the keeper the streams it may have changed, not its identity.
+Recovery distinguishes two kinds of damage.
+- **Header damage.** The frame's header check fails, so neither its length nor its stream can be trusted and no later frame in the segment can be located.
+  Recovery stops, as before, and the keeper is replaced like a lost disk.
+- **Body damage.** The header check holds and the body fails its CRC.
+  The frame's stream is **quarantined**: recovery skips every frame of that stream, drops its checkpointed and replayed state, and continues with the next frame, whose position the checked length gives.
+
+The quarantined set is stored in `DATA/QUARANTINE`, a magic, the sorted stream IDs and a CRC.
+Recovery publishes it atomically before the keeper serves, and so before any checkpoint can retire the damaged segment.
+A crash before that publication finds the damage again.
+A damaged `QUARANTINE` file stops recovery.
+From then on the keeper answers every request naming a quarantined stream with `NotFound`, including `Create`, `Join`, `Seal`, `Chain`, `Discard`, proof reads and `StageOriginal`, under its identity for good.
+`logkeeper_quarantined_streams` counts them.
+
+**Safety.** Let `K` be the keeper and `X` a stream that a body-damaged frame names.
+1. *Every other stream recovers its exact durable image.*
+   Each frame's extent comes from a length its own check covers: the body CRC for an intact frame, the header check for a damaged one.
+   So every intact frame is located and decoded exactly as before the damage.
+   Fragments are demultiplexed per stream, and replay is a fold per stream: applying an entry changes only its own stream.
+   A stream with no damaged frame therefore keeps every promise, acceptance, link, certified head and own share it held, and `K` meets every obligation for it as after an undamaged restart.
+   The Lean model states this as `quarantine_keeps_intact_streams` and `replay_reads_only_its_stream` (`StreamWAL.lean`).
+2. *For `X`, `K` behaves as a member that crashed and never returned.*
+   Its replies before the damage stay true statements about that moment.
+   After it, its only reply is `NotFound`, which carries no promise, no vote, no acceptance and no share.
+   An election counts only `Sealed` replies that carry its own promise, and an append quorum counts only acceptances, so `NotFound` counts as a missing member.
+   - *Promise monotonicity* holds because `K` never promises `X` again, so it cannot promise a forgotten epoch twice or promise below it.
+   - *The committed prefix* holds because `K` never reports a history of `X` again, so it cannot vote for a history shorter than one it helped commit.
+     Every committed entry was accepted by a majority, and a crash-stopped member is within the fault model: `X` is lost only when a second member is lost (section 9), exactly as when `K` refused to open.
+   - *The no-fork theorem* (section 4.8) holds because `K` signs no statement about `X` again, and its earlier shares were over state it held.
+   - *Rejoining* cannot reuse the forgotten state, because `K` refuses `Join` and `Create` for `X`.
+3. *The quarantine restricts the new-identity rule of section 5.2 to the streams that need it.*
+   Every keeper obligation is a statement about one stream: a promise, an acceptance, a link, a share or an admission.
+   A fresh identity discharges them by making every stream fresh on the keeper.
+   Point 1 shows that only the streams named by damaged frames can have lost state, and point 2 discharges those.
+
+A live writer treats `NotFound` from a member as loss (section 5.2) and replaces that copy alone, so a body-damaged frame costs one stream's move instead of the keeper's.
+The repairer acts only on keepers it cannot reach, so an idle quarantined stream runs on two copies until its writer appends again or an operator runs `logkeeper repair --lost` for the keeper (section 18).
+
+**Why the header check is needed.** Without it nothing short of a new identity is sound.
+The body CRC covers the stream ID and the length together with the payload, so after a mismatch neither is known.
+Any stream could then have had an entry in the frame, including one whose only entry it was, such as a `Join` with its promise, which no other frame, checkpoint row or peer records on this keeper.
+No stream can be shown unaffected, so per-stream quarantine reduces to quarantining every stream.
+Locating later frames by scanning for one whose CRC holds is also unsound, because records are opaque and can contain valid frames.
+
+**Damage still refused.** A failed header check, a damaged continuation marker (which carries no header check), a short segment, a damaged durable end, checkpoint, row log, pack or `QUARANTINE` file all stop recovery.
+A body whose damage leaves its CRC unchanged is accepted, as under the single checksum premise of section 15.1.
 
 ---
 
@@ -1762,6 +1816,9 @@ Run everything from the repository root; section 12.5 lists what CI runs.
   statement, so the writer merges identical statements without recomputing a root.
 - **Timed `trust_file` is gone from the deployment too.** The launcher binds the `clock`
   section from the installed profile and keeps no commissioning marker.
+- **The repairer does not find quarantined copies.** It replaces copies on keepers it cannot reach,
+  so an idle stream quarantined on a reachable keeper waits for its writer, or for
+  `logkeeper repair --lost` on that keeper (section 15.2).
 - **The publication simulation's coverage** has no `certified head piggybacked` or
   `lone survivor salvage` event yet. Both properties are covered by writer and keeper tests
   (`writer::tests::certify`, `writer::tests::history`).

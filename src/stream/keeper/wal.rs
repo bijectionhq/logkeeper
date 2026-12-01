@@ -14,7 +14,7 @@ use super::{
     checkpoint::{Checkpoint, Snapshot},
     durability::{sync_directory, sync_file},
     state::{ExtentReader, Stream},
-    wal_bytes::{self, FRAME_HEADER_BYTES},
+    wal_bytes::{self, FRAGMENT_PREFIX_BYTES, FRAME_HEADER_BYTES},
 };
 use crate::stream::{
     codec::{self, MAX_FRAME_BYTES, invalid},
@@ -23,15 +23,21 @@ use crate::stream::{
 
 pub(super) const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_WAL_SUFFIX_BYTES: u64 = 4 * SEGMENT_BYTES;
-pub(super) use wal_bytes::FRAME_OVERHEAD;
+/// A fragment's frame header, stream and flags, then a check over its length,
+/// stream and flags. A frame whose body fails its CRC still names its stream and
+/// its extent when that check holds (section 15.2).
+pub(super) const FRAME_OVERHEAD: usize = FRAME_HEADER_BYTES + FRAGMENT_HEADER_BYTES;
+const FRAGMENT_HEADER_BYTES: usize = FRAGMENT_PREFIX_BYTES + HEADER_CHECK_BYTES;
+const HEADER_CHECK_BYTES: usize = 4;
 pub(super) const MAX_IDENTITY_BYTES: usize = 4096;
 const MAX_ENTRY_BYTES: usize = MAX_FRAME_BYTES + 4 + MAX_IDENTITY_BYTES;
 const START: u8 = 1;
 const END: u8 = 2;
 const CONTINUED: u8 = 4;
-const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP04";
+const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP05";
 const DURABLE_END_MAGIC: &[u8; 8] = b"LKWEND01";
 const DURABLE_END_BYTES: usize = 28;
+const QUARANTINE_MAGIC: &[u8; 8] = b"LKQUAR01";
 
 pub(super) struct Wal {
     _lock: File,
@@ -45,6 +51,9 @@ pub(super) struct Wal {
     index: Option<Checkpoint>,
     pub dirty: HashSet<StreamId>,
     pub reader: ExtentReader,
+    /// Streams this keeper lost to a damaged WAL frame. It answers `NotFound`
+    /// for them under this identity for good.
+    pub quarantined: HashSet<StreamId>,
     rotation: Option<Rotation>,
     /// Holds the checkpoint worker until the test releases it.
     #[cfg(test)]
@@ -81,6 +90,19 @@ fn decode_identity(uri: &[u8]) -> io::Result<Option<Identity>> {
     Ok(Some(Identity::from(uri)))
 }
 
+fn header_check(len: u32, prefix: &[u8]) -> [u8; HEADER_CHECK_BYTES] {
+    wal_bytes::encode_u32(wal_bytes::checksum(&wal_bytes::encode_u32(len), prefix))
+}
+
+fn fragment_header(stream: StreamId, flags: u8, payload: usize) -> [u8; FRAGMENT_HEADER_BYTES] {
+    let prefix = wal_bytes::encode_fragment_prefix(stream.0, flags);
+    let len = u32::try_from(FRAGMENT_HEADER_BYTES + payload).expect("admitted WAL fragment");
+    let mut header = [0; FRAGMENT_HEADER_BYTES];
+    header[..FRAGMENT_PREFIX_BYTES].copy_from_slice(&prefix);
+    header[FRAGMENT_PREFIX_BYTES..].copy_from_slice(&header_check(len, &prefix));
+    header
+}
+
 #[cfg(test)]
 pub(super) fn fragment(
     buffer: &mut Vec<u8>,
@@ -90,12 +112,16 @@ pub(super) fn fragment(
     bytes: &[u8],
 ) {
     let flags = u8::from(first) * START | u8::from(last) * END;
-    assert!(wal_bytes::encode_fragment(buffer, stream.0, flags, bytes));
+    let header = fragment_header(stream, flags, bytes.len());
+    let frame = wal_bytes::encode_frame(&header, bytes).expect("test fragment");
+    buffer.extend_from_slice(&frame);
+    buffer.extend_from_slice(&header);
+    buffer.extend_from_slice(bytes);
 }
 
 struct Fragment {
     frame: [u8; FRAME_HEADER_BYTES],
-    prefix: [u8; FRAME_OVERHEAD - FRAME_HEADER_BYTES],
+    prefix: [u8; FRAGMENT_HEADER_BYTES],
     payload: Bytes,
 }
 
@@ -113,7 +139,7 @@ impl Round {
 
     pub fn push(&mut self, stream: StreamId, first: bool, last: bool, payload: Bytes) {
         let flags = u8::from(first) * START | u8::from(last) * END;
-        let prefix = wal_bytes::encode_fragment_prefix(stream.0, flags);
+        let prefix = fragment_header(stream, flags, payload.len());
         let frame = wal_bytes::encode_frame(&prefix, &payload).expect("admitted WAL fragment");
         self.bytes += FRAME_OVERHEAD + payload.len();
         self.fragments.push(Fragment {
@@ -171,6 +197,88 @@ pub(super) fn read_frame(
     bytes.advance(FRAME_HEADER_BYTES);
     debug_assert_eq!(bytes.len(), len as usize);
     Ok(Some(bytes))
+}
+
+/// One frame inside a segment's published range.
+enum WalFrame {
+    Intact(Bytes),
+    /// A frame whose body fails its CRC while its header check holds, so its
+    /// stream and its length are known.
+    Damaged { stream: StreamId, len: u32 },
+}
+
+fn read_wal_frame(reader: &mut impl Read, remaining: u64) -> io::Result<Option<WalFrame>> {
+    let max = MAX_ENTRY_BYTES + FRAME_OVERHEAD;
+    if remaining < FRAME_HEADER_BYTES as u64 {
+        return Ok(None);
+    }
+    let mut header = [0; FRAME_HEADER_BYTES];
+    reader.read_exact(&mut header)?;
+    let Some((len, _)) = wal_bytes::decode_frame_header(&header, remaining, max) else {
+        return Ok(None);
+    };
+    let mut frame = vec![0; FRAME_HEADER_BYTES + len as usize];
+    frame[..FRAME_HEADER_BYTES].copy_from_slice(&header);
+    reader.read_exact(&mut frame[FRAME_HEADER_BYTES..])?;
+    if wal_bytes::decode_frame(&frame, max).is_none() {
+        return Ok(damaged_stream(len, &frame[FRAME_HEADER_BYTES..])
+            .map(|stream| WalFrame::Damaged { stream, len }));
+    }
+    let mut bytes = Bytes::from(frame);
+    bytes.advance(FRAME_HEADER_BYTES);
+    Ok(Some(WalFrame::Intact(bytes)))
+}
+
+/// The stream a damaged entry fragment names, when its header check covers the
+/// frame length, stream and flags. A continuation marker carries no check.
+fn damaged_stream(len: u32, body: &[u8]) -> Option<StreamId> {
+    let (prefix, rest) = body.split_at_checked(FRAGMENT_PREFIX_BYTES)?;
+    let check = rest.get(..HEADER_CHECK_BYTES)?;
+    let stream = wal_bytes::decode_u128(prefix[..16].try_into().expect("stream field"));
+    (check == header_check(len, prefix) && prefix[16] <= START | END && stream != 0)
+        .then_some(StreamId(stream))
+}
+
+fn quarantine_path(data: &Path) -> PathBuf {
+    data.join("QUARANTINE")
+}
+
+/// The streams an earlier boot quarantined. A damaged file refuses the keeper.
+fn read_quarantine(data: &Path) -> io::Result<HashSet<StreamId>> {
+    let bytes = match fs::read(quarantine_path(data)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error),
+    };
+    let damaged = || invalid("invalid keeper quarantine");
+    let (body, check) = bytes.split_at_checked(bytes.len().checked_sub(4).ok_or_else(damaged)?)
+        .ok_or_else(damaged)?;
+    let (magic, ids) = body.split_at_checked(QUARANTINE_MAGIC.len()).ok_or_else(damaged)?;
+    if magic != QUARANTINE_MAGIC
+        || check != wal_bytes::encode_u32(wal_bytes::checksum(&[], body))
+        || ids.len() % 16 != 0
+    {
+        return Err(damaged());
+    }
+    Ok(ids
+        .chunks_exact(16)
+        .map(|id| StreamId(wal_bytes::decode_u128(id.try_into().expect("stream ID"))))
+        .collect())
+}
+
+fn write_quarantine(data: &Path, streams: &HashSet<StreamId>) -> io::Result<()> {
+    let mut ids: Vec<_> = streams.iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    let mut body = QUARANTINE_MAGIC.to_vec();
+    for id in ids {
+        body.extend_from_slice(&wal_bytes::encode_u128(id));
+    }
+    let check = wal_bytes::encode_u32(wal_bytes::checksum(&[], &body));
+    atomic_file(&quarantine_path(data), |file| {
+        file.write_all(&body)?;
+        file.write_all(&check)
+    })?;
+    Ok(())
 }
 
 pub(super) fn atomic_file(
@@ -235,42 +343,69 @@ pub(super) fn closed_segments(data: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths.into_values().collect())
 }
 
-/// The offset of the first byte of a closed segment that replay would refuse, or
-/// `None` when the segment matches its durable end and every frame through it
-/// decodes. A missing or invalid durable end is refused at offset 0. `pace` sees
-/// each frame's length and stops the scan when it returns false.
+/// The first damage recovery would meet in a closed segment.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SegmentDamage {
+    /// Bytes at this offset that recovery refuses the keeper for: they do not
+    /// frame, a frame's header check fails, or the segment disagrees with its
+    /// durable end.
+    Refused(u64),
+    /// A frame at this offset whose body fails its CRC while its header check
+    /// holds. Recovery quarantines `stream`.
+    Quarantined { offset: u64, stream: StreamId },
+}
+
+/// The first damage in a closed segment that recovery would refuse or
+/// quarantine, or `None` when the segment matches its durable end and every
+/// frame through it replays. A missing or invalid durable end is refused at
+/// offset 0. `pace` sees each frame's length and stops the scan when it returns
+/// false.
 pub(super) fn first_damaged_frame(
     path: &Path,
     mut pace: impl FnMut(u64) -> bool,
-) -> io::Result<Option<u64>> {
+) -> io::Result<Option<SegmentDamage>> {
     let sequence = sequence(path)?;
     let end = match read_durable_end(&path.with_extension("end"), sequence) {
         Ok(end) => end,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(Some(0)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Ok(Some(SegmentDamage::Refused(0)));
+        }
         Err(error) => return Err(error),
     };
     let file = File::open(path)?;
     let length = file.metadata()?.len();
     if length != end {
-        return Ok(Some(end.min(length)));
+        return Ok(Some(SegmentDamage::Refused(end.min(length))));
     }
     let mut input = BufReader::new(file.take(end));
     let mut position = 0;
-    while let Some(body) = read_frame(
-        &mut input,
-        end - position,
-        MAX_ENTRY_BYTES + FRAME_OVERHEAD,
-    )? {
-        if wal_bytes::decode_fragment(&body).is_none() {
-            return Ok(Some(position));
-        }
-        let frame = FRAME_HEADER_BYTES as u64 + body.len() as u64;
+    while let Some(frame) = read_wal_frame(&mut input, end - position)? {
+        let len = match frame {
+            WalFrame::Damaged { stream, .. } => {
+                return Ok(Some(SegmentDamage::Quarantined { offset: position, stream }));
+            }
+            WalFrame::Intact(body) if replays(&body) => body.len(),
+            WalFrame::Intact(_) => return Ok(Some(SegmentDamage::Refused(position))),
+        };
+        let frame = FRAME_HEADER_BYTES as u64 + len as u64;
         position += frame;
         if !pace(frame) {
             return Ok(None);
         }
     }
-    Ok((position != end).then_some(position))
+    Ok((position != end).then_some(SegmentDamage::Refused(position)))
+}
+
+/// Whether replay accepts an intact frame's fragment: it decodes, and an entry
+/// fragment carries a payload after a header check that holds.
+fn replays(body: &[u8]) -> bool {
+    let Some((_, flags, payload)) = wal_bytes::decode_fragment(body) else {
+        return false;
+    };
+    flags == CONTINUED
+        || (payload.len() > HEADER_CHECK_BYTES
+            && payload[..HEADER_CHECK_BYTES]
+                == header_check(body.len() as u32, &body[..FRAGMENT_PREFIX_BYTES]))
 }
 
 fn durable_end_path(dir: &Path, sequence: u64) -> PathBuf {
@@ -396,6 +531,8 @@ impl Wal {
                 return Err(invalid("missing keeper WAL segment for durable end"));
             }
         }
+        let known = read_quarantine(data)?;
+        let mut quarantined = known.clone();
         let mut dirty = HashSet::new();
         let mut fragments = HashMap::new();
         let mut uncheckpointed = 0;
@@ -405,8 +542,30 @@ impl Wal {
             }
             let end_path = ends.get(&seq).ok_or_else(|| invalid("missing keeper WAL durable end"))?;
             let end = read_durable_end(end_path, seq)?;
-            replay(segment, end, seq == latest, keeper, &mut states, &mut dirty, &mut fragments)?;
+            replay(
+                segment,
+                end,
+                seq == latest,
+                keeper,
+                &mut states,
+                &mut dirty,
+                &mut fragments,
+                &mut quarantined,
+            )?;
             uncheckpointed += end;
+        }
+        for id in &quarantined {
+            states.remove(id);
+            dirty.remove(id);
+        }
+        if quarantined != known {
+            // Durable before any checkpoint can retire the damaged segment.
+            write_quarantine(data, &quarantined)?;
+            let mut lost: Vec<_> = quarantined.difference(&known).map(|id| id.0).collect();
+            lost.sort_unstable();
+            for id in lost {
+                eprintln!("keeper WAL: stream {id:032x} quarantined after a damaged frame");
+            }
         }
         for state in states.values_mut() {
             state.signed = (state.view.head, state.view.chain_head);
@@ -431,6 +590,7 @@ impl Wal {
             bootstrap,
             dirty,
             reader: ExtentReader::default(),
+            quarantined,
             rotation: None,
             #[cfg(test)]
             rotation_gate: None,
@@ -723,6 +883,7 @@ impl Buf for ContinuedEntry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay(
     path: &Path,
     end: u64,
@@ -731,6 +892,7 @@ fn replay(
     states: &mut HashMap<StreamId, Stream>,
     dirty: &mut HashSet<StreamId>,
     fragments: &mut HashMap<StreamId, ContinuedEntry>,
+    quarantined: &mut HashSet<StreamId>,
 ) -> io::Result<()> {
     let file = File::open(path)?;
     let length = file.metadata()?.len();
@@ -742,17 +904,24 @@ fn replay(
     if end == 0 {
         fragments.clear();
     }
-    while let Some(body) = read_frame(
-        &mut input,
-        end - position,
-        MAX_ENTRY_BYTES + FRAME_OVERHEAD,
-    )? {
+    while let Some(frame) = read_wal_frame(&mut input, end - position)? {
         let at_start = position == 0;
+        let body = match frame {
+            WalFrame::Intact(body) => body,
+            WalFrame::Damaged { stream, len } => {
+                position += FRAME_HEADER_BYTES as u64 + u64::from(len);
+                if at_start {
+                    fragments.clear();
+                }
+                fragments.remove(&stream);
+                quarantined.insert(stream);
+                continue;
+            }
+        };
         position += FRAME_HEADER_BYTES as u64 + body.len() as u64;
         let (stream, flags, payload) = wal_bytes::decode_fragment(&body)
             .ok_or_else(|| invalid("invalid keeper WAL fragment"))?;
         let id = StreamId(stream);
-        let payload = body.slice_ref(payload);
         if flags == CONTINUED {
             if at_start {
                 continue;
@@ -762,6 +931,17 @@ fn replay(
         if at_start {
             fragments.clear();
         }
+        let (check, payload) = payload
+            .split_at_checked(HEADER_CHECK_BYTES)
+            .filter(|(_, payload)| !payload.is_empty())
+            .ok_or_else(|| invalid("invalid keeper WAL fragment"))?;
+        if check != header_check(body.len() as u32, &body[..FRAGMENT_PREFIX_BYTES]) {
+            return Err(invalid("invalid keeper WAL fragment"));
+        }
+        if quarantined.contains(&id) {
+            continue;
+        }
+        let payload = body.slice_ref(payload);
         let (identity, request) = if flags == START | END {
             if fragments.contains_key(&id) {
                 return Err(invalid("overlapping keeper WAL entries"));

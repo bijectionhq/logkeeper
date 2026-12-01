@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 
 use super::Limits;
 use crate::stream::{wire::*, writer::Writer};
-use network::{Coverage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep};
+use network::{Coverage, Damage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep};
 
 static STREAM_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(1, ENSEMBLE));
 static STREAM: LazyLock<StreamId> = LazyLock::new(|| STREAM_GENESIS.stream_id());
@@ -281,17 +281,24 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
             } else {
                 &second
             };
-            let refused = network.damage_synced(target, damaged, random(&mut rng));
-            for (at, bytes) in history.acknowledged() {
-                assert!(
-                    refused || network.copies(&[target], *STREAM, at, &bytes, false) == 1,
-                    "durability: keeper reopened without acknowledged record {at:?} after damage to a synced WAL frame (seed {seed})"
-                );
+            let header = seed / (FAULTS.len() as u64 + 2) % 3 == 1;
+            match network.damage_synced(target, damaged, random(&mut rng), header, &READER) {
+                Damage::Refused => {}
+                Damage::Quarantined(streams) => {
+                    assert_eq!(
+                        streams,
+                        std::collections::HashSet::from([*STREAM]),
+                        "a keeper that reopens after damage to a synced WAL frame must quarantine its stream (seed {seed})"
+                    );
+                    for (at, bytes) in history.acknowledged() {
+                        assert_eq!(
+                            network.copies(&[target], *STREAM, at, &bytes, false),
+                            0,
+                            "durability: a quarantined copy must not serve {at:?} (seed {seed})"
+                        );
+                    }
+                }
             }
-            assert!(
-                refused,
-                "a keeper whose synced WAL frame was damaged must refuse to open (seed {seed})"
-            );
         } else {
             network.lose_disk(target);
         }
@@ -556,6 +563,7 @@ fn seeded_stream_journal() {
             "keeper reconfiguration",
             "damaged frame before valid frames",
             "damaged WAL refused",
+            "damaged stream quarantined",
         ]) {
             assert!(
                 coverage.contains_key(event),

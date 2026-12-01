@@ -8,7 +8,6 @@ use vstd::prelude::*;
 
 pub(super) const FRAME_HEADER_BYTES: usize = 8;
 pub(super) const FRAGMENT_PREFIX_BYTES: usize = 17;
-pub(super) const FRAME_OVERHEAD: usize = FRAME_HEADER_BYTES + FRAGMENT_PREFIX_BYTES;
 
 #[cfg(verus_keep_ghost)]
 verus! {

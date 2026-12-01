@@ -83,6 +83,7 @@ fn sample_gauges() -> Gauges {
         quota_used_ratio_max: 0.25,
         ledger_incomplete: 1,
         certified_lag_max: 9,
+        quarantined: 1,
         keys: [1, 1, 2],
     }
 }
@@ -108,6 +109,7 @@ fn renders_every_keeper_family_once_with_help_and_type() {
         "logkeeper_stream_quota_used_ratio_max",
         "logkeeper_ledger_incomplete_streams",
         "logkeeper_certified_lag_records_max",
+        "logkeeper_quarantined_streams",
         "logkeeper_corrupt_total",
         "logkeeper_scrub_findings_total",
         "logkeeper_scrub_bytes_total",

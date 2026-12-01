@@ -141,7 +141,7 @@ Pause growth and healthy moves if any stream degrades, if a keeper fails storage
 Use the replacement procedure for each instance-type, AMI or subnet replacement within the same release.
 
 The keeper launcher reads the immutable image reference from its launch configuration. Install a new release as a fresh cluster with one image digest for all keepers.
-The current release uses the `logkeeper-stream-v3` handshake and `LKKEEP04` keeper storage.
+The current release uses the `logkeeper-stream-v3` handshake and `LKKEEP05` keeper storage.
 Initialize a new journal and configure its clients with the matching release, journal URL and trust anchor. Replace only the development data belonging to that journal.
 
 Changes to bootstrap data, including the allowlists and limits, replace the affected EC2 instances. Stage them by targeting a single DNS record and its instance per operation, using the replacement procedure between operations. Review the plan for exactly one instance replacement before proceeding. For certificate renewal, restart each healthy keeper in turn during the last 30 days of its 90-day certificate and verify that the UUID is unchanged and the new expiry has advanced.

@@ -168,6 +168,8 @@ inductive Frame (Stream Image : Type) where
   | whole (entry : Entry Stream Image)
   | torn
   | damaged
+  /-- A frame whose body fails its CRC while its header check names its stream. -/
+  | lost (stream : Stream)
 
 def update (f : Stream → Bool) (stream : Stream) (value : Bool) : Stream → Bool :=
   fun s => if s = stream then value else f s
@@ -176,12 +178,14 @@ abbrev Scan (Stream Image : Type) := List (Entry Stream Image) × (Stream → Bo
 
 /-- Bytes beyond the published end are represented as an
     uncommitted suffix marker. Only completed committed entries contribute an image.
-    A damaged committed frame fails the scan in every segment. -/
+    A damaged committed frame fails the scan in every segment. A lost frame that
+    quarantine did not remove fails it too. -/
 def scan (newest : Bool) (pending : Stream → Bool) :
     List (Frame Stream Image) → Option (Scan Stream Image)
   | [] => some ([], pending)
   | .torn :: _ => if newest then some ([], pending) else none
   | .damaged :: _ => none
+  | .lost _ :: _ => none
   | .start stream :: frames =>
       if pending stream then none else scan newest (update pending stream true) frames
   | .middle stream :: frames =>
@@ -215,6 +219,58 @@ theorem torn_closed_segment_fails (pending : Stream → Bool) :
 theorem damaged_frame_fails (newest : Bool) (pending : Stream → Bool)
     (frames : List (Frame Stream Image)) :
     scan newest pending (.damaged :: frames) = none := by
+  rfl
+
+/-- The stream a frame belongs to. A torn or damaged frame names none that can be trusted. -/
+def frameStream : Frame Stream Image → Option Stream
+  | .start stream | .middle stream | .lost stream => some stream
+  | .finish entry | .whole entry => some entry.1
+  | .torn | .damaged => none
+
+def isLost (stream : Stream) : Frame Stream Image → Bool
+  | .lost other => decide (other = stream)
+  | _ => false
+
+def lostIn (frames : List (Frame Stream Image)) (stream : Stream) : Bool :=
+  frames.any (isLost stream)
+
+def keeps (lost : Stream → Bool) (frame : Frame Stream Image) : Bool :=
+  match frameStream frame with
+  | some stream => !lost stream
+  | none => true
+
+/-- Every frame of a stream that a lost frame names is dropped before the scan,
+    and the keeper answers for that stream as one that never held it. -/
+def quarantine (frames : List (Frame Stream Image)) : List (Frame Stream Image) :=
+  frames.filter (keeps (lostIn frames))
+
+theorem quarantine_drops_lost_streams (frames : List (Frame Stream Image))
+    (frame : Frame Stream Image) (stream : Stream)
+    (kept : frame ∈ quarantine frames) (named : frameStream frame = some stream) :
+    lostIn frames stream = false := by
+  have := (List.mem_filter.mp kept).2
+  simpa [keeps, named] using this
+
+theorem quarantine_keeps_intact_streams (frames : List (Frame Stream Image)) (stream : Stream)
+    (intact : lostIn frames stream = false) :
+    (quarantine frames).filter (fun frame => frameStream frame == some stream) =
+      frames.filter (fun frame => frameStream frame == some stream) := by
+  simp only [quarantine, List.filter_filter]
+  apply List.filter_congr
+  intro frame _
+  cases named : frameStream frame with
+  | none => simp [keeps, named]
+  | some other =>
+    by_cases same : other = stream
+    · subst same; simp [keeps, named, intact]
+    · simp [same]
+
+theorem damaged_header_fails_after_quarantine (newest : Bool) (pending : Stream → Bool)
+    (frames : List (Frame Stream Image)) :
+    scan newest pending (quarantine (.damaged :: frames)) = none := by
+  unfold quarantine
+  rw [List.filter_cons]
+  simp only [keeps, frameStream, ite_true]
   rfl
 
 theorem incomplete_entry_is_discarded (stream : Stream) :
@@ -285,6 +341,16 @@ theorem truncated_durable_frame_is_damage (word : WordCodec) (crc : Bytes → Na
 
 def replay (stream : Stream) (before : Image) (entries : List (Entry Stream Image)) : Image :=
   entries.foldl (fun image entry => if entry.1 = stream then entry.2 else image) before
+
+theorem replay_reads_only_its_stream (stream : Stream) (before : Image)
+    (entries : List (Entry Stream Image)) :
+    replay stream before entries = replay stream before (entries.filter fun entry => entry.1 = stream) := by
+  induction entries generalizing before with
+  | nil => rfl
+  | cons entry entries ih =>
+    by_cases same : entry.1 = stream
+    · simp [replay, same] at ih ⊢; exact ih _
+    · simp [replay, same] at ih ⊢; exact ih _
 
 /-- The boundary is captured before a checkpoint starts. The index publication
     covers the entire prefix in one step. Newer synced entries accrue independently. -/
@@ -541,6 +607,10 @@ theorem rename_crash_witness :
 #print axioms torn_tail_keeps_complete_entries
 #print axioms torn_closed_segment_fails
 #print axioms damaged_frame_fails
+#print axioms quarantine_drops_lost_streams
+#print axioms quarantine_keeps_intact_streams
+#print axioms damaged_header_fails_after_quarantine
+#print axioms replay_reads_only_its_stream
 #print axioms incomplete_entry_is_discarded
 #print axioms fragments_are_demultiplexed
 #print axioms continued_fragments_finish_after_rollover

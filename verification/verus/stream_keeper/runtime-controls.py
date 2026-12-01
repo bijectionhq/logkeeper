@@ -94,8 +94,8 @@ CONTROLS = [
     ),
     (
         "ignore-wal-crc", "keeper/wal.rs",
-        "if wal_bytes::decode_frame(&frame, max).is_none() {",
-        "if wal_bytes::decode_frame(&frame, max).is_none() && false {",
+        "if wal_bytes::decode_frame(&frame, max).is_none() {\n        return Ok(damaged_stream(",
+        "if wal_bytes::decode_frame(&frame, max).is_none() && false {\n        return Ok(damaged_stream(",
         KEEPER_TEST + "recovery_cuts_interleaved_torn_tail_and_keeps_the_other_stream", "torn record was replayed",
     ),
     (

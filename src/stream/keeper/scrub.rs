@@ -25,7 +25,7 @@ use super::{
     Engine, ledger,
     metrics::Metrics,
     state::{ExtentReader, PackedRecord},
-    wal,
+    wal::{self, SegmentDamage},
 };
 use crate::stream::wire::{Lsn, StreamId};
 
@@ -446,11 +446,19 @@ impl Scan<'_> {
             }
             match result {
                 Ok(None) => {}
-                Ok(Some(offset)) => self.found(
+                Ok(Some(SegmentDamage::Refused(offset))) => self.found(
                     Finding::Wal,
                     format_args!(
-                        "segment {} frame at byte {offset} does not decode",
+                        "segment {} frame at byte {offset} does not decode; the keeper would refuse to open",
                         path.display()
+                    ),
+                ),
+                Ok(Some(SegmentDamage::Quarantined { offset, stream })) => self.found(
+                    Finding::Wal,
+                    format_args!(
+                        "segment {} frame at byte {offset} of stream {} is damaged; a restart would quarantine the stream",
+                        path.display(),
+                        uuid(stream)
                     ),
                 ),
                 Err(error) if damaged(&error) => self.found(

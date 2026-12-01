@@ -243,6 +243,11 @@ WAL_CONTROLS = {
         "  | .damaged :: _ => if newest then some ([], pending) else none",
         "damaged_frame_fails",
     ),
+    "quarantine-keeps-a-lost-stream": (
+        "  | some stream => !lost stream\n",
+        "  | some stream => !lost stream || true\n",
+        "quarantine_drops_lost_streams",
+    ),
     "partial-entry-prevents-reopening": (
         "      if pending stream then scan newest pending frames else none",
         "      if pending stream then none else scan newest pending frames",

@@ -41,9 +41,12 @@ crash before write, loss of an unsynced write, a torn write, crash after sync, a
 synced WAL frame, a disk loss with a reconfiguration onto a spare, and normal delivery.
 The damaged-frame profile acknowledges two records on the target and one other keeper, flips a
 seed-chosen bit in a synced frame carrying one of them (alternately the earlier record, whose
-frame later valid frames follow, and the later one), and restarts the target. The target must
-refuse to open rather than reopen with a shorter history; it is then lost like a lost disk, and
-the stream is reconfigured onto the spare as in the disk-loss profile. Packet delivery and
+frame later valid frames follow, and the later one), within the fragment header (stream, flags
+and header check) in one such seed of three and in the body otherwise, and restarts the target.
+Header damage must make the target refuse to open rather than reopen with a shorter history, and it
+is then lost like a lost disk. Body damage must reopen the target with the stream quarantined: it
+holds no copy of the stream and answers a seal for it with `NotFound`. Either way the stream is
+reconfigured onto the spare as in the disk-loss profile. Packet delivery and
 response delays are independently jittered in every profile. The loss profiles discard packets and the
 duplication profile delivers a second copy after the original response. The stream ends with
 a `Delete` link and a re-create attempt. A competing seal runs in a subset of
@@ -61,7 +64,7 @@ ensemble must find the stream and read it back.
 `seeded_combined_faults` (`keeper/simulation/combined.rs`) injects several faults in one seed.
 Each seed draws two to four distinct kinds from the table below; every eighth seed (seed 0 modulo 8)
 draws a damaged synced frame, request loss or delay, a writer crash or competing seal, and a torn
-or lost unsynced write together, and every eighth seed from seed 4 loses two keepers for good, one to
+or lost unsynced write together, and every eighth seed from seed 4 loses two members' copies for good, one to
 a damaged frame and one to a lost disk, beside one other kind.
 
 | Kind | Injection |
@@ -70,7 +73,7 @@ a damaged frame and one to a lost disk, beside one other kind.
 | Crash before WAL write, lost unsynced write, torn WAL write, crash after WAL sync | Armed on one keeper; the keeper stays down until the phase heals |
 | Writer crash | The first writer is dropped during one of its appends; the call is unavailable |
 | Fenced append | A second writer seals while the first appends |
-| Damaged synced WAL frame | A bit flips in a WAL frame of an acknowledged record; the keeper must refuse to open and is lost |
+| Damaged synced WAL frame | A bit flips in a WAL frame of an acknowledged record, in its fragment header for seeds 8 to 15 modulo 24 and in its body otherwise; header damage must make the keeper refuse to open, and it is lost; body damage must quarantine the stream on the keeper, which then answers `NotFound` for it |
 | Disk loss | A member's directory is removed |
 
 Each transient fault is placed in a phase: before any loss (on distinct keepers of the first
