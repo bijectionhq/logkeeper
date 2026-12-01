@@ -42,6 +42,17 @@ verus! {
             | ((bytes[4] as u64) << 32) | ((bytes[5] as u64) << 40)
             | ((bytes[6] as u64) << 48) | ((bytes[7] as u64) << 56)
     }
+
+    pub(super) open spec fn length_fits(len: usize) -> bool { len < 268435456 }
+
+    pub(super) open spec fn length_size(len: usize) -> usize {
+        if len < 128 { 1 } else if len < 16384 { 2 } else if len < 2097152 { 3 } else { 4 }
+    }
+
+    pub(super) open spec fn wire_length(len: usize, bytes: Seq<u8>, used: usize) -> bool {
+        length_shape(bytes, used) && length_value(bytes, used as int) == len
+            && used == length_size(len)
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -97,4 +108,101 @@ pub(super) fn fixed64(bytes: [u8; 8]) -> u64 {
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (declared == remaining)))]
 pub(super) fn exact_body(declared: usize, remaining: usize) -> bool {
     declared == remaining
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() == length_fits(len),
+        out matches Some((bytes, used)) ==> wire_length(len, bytes@, used),
+))]
+pub(super) fn encode_length(len: usize) -> Option<([u8; LENGTH_BYTES], usize)> {
+    if len >= 268435456 {
+        return None;
+    }
+    let first = (len % 128) as u8;
+    let second = (len / 128 % 128) as u8;
+    let third = (len / 16384 % 128) as u8;
+    let fourth = (len / 2097152) as u8;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(len / 128 == len / 16384 * 128 + len / 128 % 128) by (nonlinear_arith)
+            requires len / 128 == (len / 128 / 128) * 128 + (len / 128 % 128),
+                len / 128 / 128 == len / 16384;
+        assert(len / 16384 == len / 2097152 * 128 + len / 16384 % 128) by (nonlinear_arith)
+            requires len / 16384 == (len / 16384 / 128) * 128 + (len / 16384 % 128),
+                len / 16384 / 128 == len / 2097152;
+    };
+    if len < 128 {
+        let bytes = [first, 0, 0, 0];
+        Some((bytes, 1))
+    } else if len < 16384 {
+        let bytes = [first + 128, second, 0, 0];
+        Some((bytes, 2))
+    } else if len < 2097152 {
+        let bytes = [first + 128, second + 128, third, 0];
+        Some((bytes, 3))
+    } else {
+        let bytes = [first + 128, second + 128, third + 128, fourth];
+        Some((bytes, 4))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(written =>
+    ensures written == length_fits(len),
+        written ==> exists|bytes: Seq<u8>, used: usize| bytes.len() == 4
+            && wire_length(len, bytes, used)
+            && final(out)@ == old(out)@ + seq![key] + bytes.take(used as int),
+        !written ==> final(out)@ == old(out)@,
+))]
+pub(super) fn write_header(out: &mut Vec<u8>, key: u8, len: usize) -> bool {
+    let Some((bytes, used)) = encode_length(len) else {
+        return false;
+    };
+    out.push(key);
+    let (length_bytes, _) = bytes.as_slice().split_at(used);
+    out.extend_from_slice(length_bytes);
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(written =>
+    ensures written == length_fits(payload@.len() as usize),
+        written ==> exists|bytes: Seq<u8>, used: usize| bytes.len() == 4
+            && wire_length(payload@.len() as usize, bytes, used)
+            && final(out)@ == old(out)@ + seq![key] + bytes.take(used as int) + payload@,
+        !written ==> final(out)@ == old(out)@,
+))]
+pub(super) fn write_bytes(out: &mut Vec<u8>, key: u8, payload: &[u8]) -> bool {
+    if !write_header(out, key, payload.len()) {
+        return false;
+    }
+    out.extend_from_slice(payload);
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures if value == 0 { final(out)@ == old(out)@ } else {
+        exists|bytes: Seq<u8>| bytes.len() == 8 && little64(bytes) == value
+            && final(out)@ == old(out)@ + seq![key] + bytes
+    },
+))]
+pub(super) fn write_scalar(out: &mut Vec<u8>, key: u8, value: u64) {
+    if value == 0 {
+        return;
+    }
+    let bytes = [
+        value as u8, (value >> 8) as u8, (value >> 16) as u8, (value >> 24) as u8,
+        (value >> 32) as u8, (value >> 40) as u8, (value >> 48) as u8, (value >> 56) as u8,
+    ];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(
+            (value as u8 as u64) | (((value >> 8) as u8 as u64) << 8)
+                | (((value >> 16) as u8 as u64) << 16) | (((value >> 24) as u8 as u64) << 24)
+                | (((value >> 32) as u8 as u64) << 32) | (((value >> 40) as u8 as u64) << 40)
+                | (((value >> 48) as u8 as u64) << 48) | (((value >> 56) as u8 as u64) << 56)
+            == value
+        ) by (bit_vector);
+        assert(little64(bytes@) == value);
+    };
+    out.push(key);
+    out.extend_from_slice(&bytes);
 }

@@ -7,6 +7,7 @@ from stream_wal import function
 CODEC = "src/stream/codec.rs"
 WIRE = "src/stream/codec/append_wire.rs"
 REPLAY = "src/stream/codec/append_replay.rs"
+WRITER = "src/stream/codec/append_write.rs"
 WIRE_TYPES = {"bytes": 2, "message": 2, "fixed64": 1}
 
 
@@ -29,9 +30,12 @@ def schema_fields(source):
             *ordered, ("record", field_key(entry, "records"))]
 
 
-def reader_fields(wire, replay):
-    keys = {name: int(value, 16) for name, value in
+def wire_keys(wire):
+    return {name: int(value, 16) for name, value in
             re.findall(r"^pub\(super\) const ([A-Z_]+): u8 = (0x[0-9a-f]+);$", wire, re.M)}
+
+
+def reader_fields(keys, replay):
     body = function(replay, "fn decode_append(")
     values = re.findall(r"^    let (\w+) = (?:Epoch|Lsn|LinkIndex)\(scalar\(&mut body, ([A-Z_]+)\)\?\);$", body, re.M)
     collect = re.search(r"^    while take_key\(&mut body, ([A-Z_]+)\) \{\n"
@@ -57,18 +61,48 @@ def reader_fields(wire, replay):
             ("record", keys[payload[1]])]
 
 
+def wal_writer_fields(keys, writer):
+    body = function(writer, "pub(super) fn write(")
+    entry = function(writer, "fn write_entry(")
+    sites = [
+        ("stream", r"^    checked_bytes\(out, ([A-Z_]+), stream\)\?;$"),
+        ("append", r"^    let start = start_field\(out, ([A-Z_]+), len\)\?;$"),
+        ("certified", r"^        write_message\(out, ([A-Z_]+), certified\)\?;$"),
+    ]
+    ordered = []
+    for field, pattern in sites:
+        found = re.search(pattern, body, re.M)
+        if found is None:
+            raise ValueError(f"Append wire projection: missing WAL writer field {field}")
+        ordered.append((found.start(), field, keys[found[1]]))
+    scalars = list(re.finditer(r"^    write_scalar\(out, ([A-Z_]+), append\.(\w+)\);$", body, re.M))
+    entries = re.search(r"^    for entry in &append.entries \{\n        write_entry\(out, entry\)\?;", body, re.M)
+    entry_key = re.search(r"^    let start = start_field\(out, ([A-Z_]+), len\)\?;$", entry, re.M)
+    record_key = re.search(r"^    for record in &entry.records \{\n        checked_bytes\(out, ([A-Z_]+), record\)\?;",
+                           entry, re.M)
+    if len(scalars) != 4 or entries is None or entry_key is None or record_key is None:
+        raise ValueError("Append wire projection: missing WAL writer scalar or record spans")
+    ordered.extend((site.start(), site[2], keys[site[1]]) for site in scalars)
+    ordered.append((entries.start(), "entries", keys[entry_key[1]]))
+    return [(field, key) for _, field, key in sorted(ordered)] + [("record", keys[record_key[1]])]
+
+
 def generated_append_wire(read):
     def fields(items):
         return ", ".join(f'("{field}", {key})' for field, key in items)
 
+    keys = wire_keys(read(WIRE))
     writer = fields(schema_fields(read(CODEC)))
-    reader = fields(reader_fields(read(WIRE), read(REPLAY)))
+    reader = fields(reader_fields(keys, read(REPLAY)))
+    wal_writer = fields(wal_writer_fields(keys, read(WRITER)))
     return f"""
 namespace stream_wal
 
 def append_writer : List (String × Nat) := [{writer}]
 
 def append_reader : List (String × Nat) := [{reader}]
+
+def append_wal_writer : List (String × Nat) := [{wal_writer}]
 
 end stream_wal
 """

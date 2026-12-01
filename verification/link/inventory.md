@@ -130,3 +130,5 @@ the module named in each Verus area's README.
 | `verification/verus/stream_wal_replay/laws.rs` | `decoded_stream_and_position_must_match_the_replay_target` | See `replay_routes` and `next_record_at` | Verus executable replay law |
 | `verification/verus/stream_append_wire/laws.rs` | `canonical_lengths_stay_within_their_same_enclosing_field` | — | Verus executable protobuf span law |
 | `verification/verus/stream_append_wire/laws.rs` | `append_prefix_preserves_the_full_stream_id` | See `StreamWAL.AppendWireLayout` | Verus executable stream and request-tag law |
+| `verification/verus/stream_append_wire/laws.rs` | `written_length_decodes_its_original_size` | See `StreamWAL.AppendWireLayout` | Verus encoder and decoder composition |
+| `verification/verus/stream_append_wire/laws.rs` | `written_record_keeps_its_original_bytes` | See `StreamWAL.AppendWireLayout` | Verus byte law for the payload supplied to emission |

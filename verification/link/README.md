@@ -97,10 +97,10 @@ decoded fragment bodies. The Rust proofs cover the fragment and index
 parsers, the bounded reads, and the exact extent bytes.
 The WAL framing proofs treat the protobuf request as opaque bytes.
 The Append wire links project the registered protobuf schema and the actual
-WAL reader's field keys and order into the same Lean layout.
-The Verus Append wire area proves the reader's bounded lengths and scalar
-decoding. Nested timed messages, links and certificates keep their existing
-codec boundary.
+WAL writer's and reader's field keys and order into the same Lean layout.
+The Verus Append wire area verifies the bounded lengths, scalar encoding
+and decoding, and the original payload spans emitted by the writer.
+Nested timed messages, links and certificates keep their protocol codecs.
 
 The publication extractor covers the fallible calls in
 `new_segment`, `start_rotation`, `Pack::sync`, `Checkpoint::write`, and

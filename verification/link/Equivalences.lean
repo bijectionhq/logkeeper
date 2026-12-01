@@ -131,6 +131,8 @@ theorem link_append_writer : append_writer = AppendWireLayout := by decide
 
 theorem link_append_reader : append_reader = AppendWireLayout := by decide
 
+theorem link_append_wal_writer : append_wal_writer = AppendWireLayout := by decide
+
 theorem link_replayable_prefix (endOffset : Nat) (newest : Bool) (bytes : Bytes) :
     replayable_prefix bytes.length endOffset newest ↔
       durablePrefix newest endOffset bytes = some (bytes.take endOffset) := by

@@ -407,11 +407,11 @@
   },
   {
     "name": "stream-append-reader-substitutes-record-key",
-    "file": "src/stream/codec/append_wire.rs",
+    "file": "src/stream/codec/append_replay.rs",
     "area": "stream_wal",
     "theorem": "link_append_reader",
-    "find": "const RECORD: u8 = 0x0a;",
-    "replace": "const RECORD: u8 = 0x12;"
+    "find": "while take_key(&mut body, RECORD) {",
+    "replace": "while take_key(&mut body, ENTRY) {"
   },
   {
     "name": "stream-append-writer-substitutes-chain-head-key",
@@ -420,5 +420,21 @@
     "theorem": "link_append_writer",
     "find": "head: u64 => position,\n        #[prost(fixed64, tag = \"5\")]\n        chain_head: u64 => link_index,",
     "replace": "head: u64 => position,\n        #[prost(fixed64, tag = \"7\")]\n        chain_head: u64 => link_index,"
+  },
+  {
+    "name": "stream-append-wal-writer-substitutes-epoch-value",
+    "file": "src/stream/codec/append_write.rs",
+    "area": "stream_wal",
+    "theorem": "link_append_wal_writer",
+    "find": "write_scalar(out, EPOCH, append.epoch);",
+    "replace": "write_scalar(out, EPOCH, append.head);"
+  },
+  {
+    "name": "stream-append-wal-writer-substitutes-record-key",
+    "file": "src/stream/codec/append_write.rs",
+    "area": "stream_wal",
+    "theorem": "link_append_wal_writer",
+    "find": "checked_bytes(out, RECORD, record)?;",
+    "replace": "checked_bytes(out, ENTRY, record)?;"
   }
 ]

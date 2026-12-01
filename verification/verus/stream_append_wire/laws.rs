@@ -1,4 +1,4 @@
-use super::production::{append_stream, exact_body, length};
+use super::production::{append_stream, encode_length, exact_body, length, length_fits, write_bytes};
 use vstd::prelude::*;
 
 verus! {
@@ -22,5 +22,22 @@ verus! {
         let other = [10, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 34];
         let wrong_kind = append_stream(&other);
         assert(wrong_kind.is_none());
+    }
+
+    fn written_length_decodes_its_original_size(len: usize)
+        requires length_fits(len),
+    {
+        let (bytes, count) = encode_length(len).unwrap();
+        let read = length(bytes, count, len);
+        assert(read == Some(len));
+    }
+
+    fn written_record_keeps_its_original_bytes(payload: &[u8])
+        requires payload@.len() < 268435456,
+    {
+        let mut out = Vec::new();
+        let written = write_bytes(&mut out, 10, payload);
+        assert(written);
+        assert(out@.skip(out@.len() as int - payload@.len() as int) =~= payload@);
     }
 }

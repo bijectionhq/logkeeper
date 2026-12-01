@@ -16,6 +16,7 @@ use super::{
 
 mod append_replay;
 mod append_wire;
+mod append_write;
 pub(super) use append_replay::decode as decode_wal_request;
 
 #[cfg(feature = "stream")]
@@ -75,13 +76,33 @@ pub fn encode_request(request: &Request) -> io::Result<Bytes> {
     encode_request_after(request, |bytes| Ok(Vec::with_capacity(bytes)))
 }
 
-pub(super) fn encode_request_after(
+fn encode_request_after(
     request: &Request,
     prefix: impl FnOnce(usize) -> io::Result<Vec<u8>>,
 ) -> io::Result<Bytes> {
     let (message, len) = checked_request_frame(request)?;
     let mut body = prefix(len)?;
     message.encode(&mut body).map_err(io::Error::other)?;
+    Ok(Bytes::from(body))
+}
+
+pub(super) fn encode_wal_request_after(
+    request: &Request,
+    prefix: impl FnOnce(usize) -> io::Result<Vec<u8>>,
+) -> io::Result<Bytes> {
+    if !matches!(request, Request::Append { .. }) {
+        return encode_request_after(request, prefix);
+    }
+    let (message, len) = checked_request_frame(request)?;
+    let Some(RequestBody::Append(append)) = &message.body else {
+        return Err(invalid("unexpected WAL append variant"));
+    };
+    let mut body = prefix(len)?;
+    let start = body.len();
+    append_write::write(&mut body, &message.stream, append)?;
+    if !append_wire::exact_body(len, body.len() - start) {
+        return Err(invalid("WAL append request length differs from its body"));
+    }
     Ok(Bytes::from(body))
 }
 
@@ -2086,6 +2107,10 @@ mod tests {
         for request in requests(stream) {
             let body = encode_request(&request).unwrap();
             assert_eq!(decode_request(body.clone()).unwrap(), request);
+            assert_eq!(
+                encode_wal_request_after(&request, |len| Ok(Vec::with_capacity(len))).unwrap(),
+                body
+            );
             assert_eq!(decode_wal_request(body.clone()).unwrap(), request);
             assert!(
                 decode_request(body.slice(..body.len() - 1)).is_err(),

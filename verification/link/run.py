@@ -149,6 +149,7 @@ def audit_module():
         ("round_publication", "RoundPublicationOrder"),
         ("append_writer", "AppendWireLayout"),
         ("append_reader", "AppendWireLayout"),
+        ("append_wal_writer", "AppendWireLayout"),
         ("encode_word32", "EncodeWord32"),
         ("decode_word32", "DecodeWord32"),
     ):

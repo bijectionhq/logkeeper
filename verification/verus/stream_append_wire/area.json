@@ -1,5 +1,5 @@
 {
-  "summary": "Verify the canonical protobuf boundaries used by the WAL Append decoder.",
+  "summary": "Verify the canonical protobuf bytes used by the WAL Append writer and decoder.",
   "flags": [
     "--crate-type=lib",
     "--no-external-by-default",
@@ -8,7 +8,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 17,
+  "min_verified_functions": 26,
   "controls": {
     "skip_the_append_discriminator": {
       "mutate": [
@@ -25,7 +25,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
     },
     "read_the_stream_from_the_wrong_offset": {
       "mutate": [
@@ -42,7 +42,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
     },
     "permit_length_past_the_parent": {
       "mutate": [
@@ -59,7 +59,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
     },
     "permit_padded_length": {
       "mutate": [
@@ -76,7 +76,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
     },
     "substitute_the_second_varint_weight": {
       "mutate": [
@@ -98,7 +98,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
     },
     "substitute_the_first_scalar_octet": {
       "mutate": [
@@ -115,7 +115,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
     },
     "accept_trailing_request_bytes": {
       "mutate": [
@@ -132,7 +132,92 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 16
+      "min_verified_functions": 25
+    },
+    "emit_the_wrong_second_length_digit": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "let bytes = [first + 128, second, 0, 0];",
+          "replace": "let bytes = [first + 128, second + 1, 0, 0];"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "encode_length",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 25
+    },
+    "emit_a_different_field_key": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "out.push(key);\n    let (length_bytes, _)",
+          "replace": "out.push(0);\n    let (length_bytes, _)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "write_header",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 25
+    },
+    "emit_a_record_without_its_bytes": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "out.extend_from_slice(payload);",
+          "replace": "out.extend_from_slice(&[]);"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "write_bytes",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 25
+    },
+    "substitute_the_high_scalar_octet": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "(value >> 48) as u8, (value >> 56) as u8,",
+          "replace": "(value >> 48) as u8, (value >> 48) as u8,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "write_scalar",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 25
+    },
+    "omit_nonzero_scalar": {
+      "mutate": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "find": "if value == 0 {\n        return;",
+          "replace": "if value <= 1 {\n        return;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/codec/append_wire.rs",
+          "function": "write_scalar",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 25
     }
   }
 }

@@ -121,7 +121,7 @@ fn length(body: &mut impl Buf) -> io::Result<usize> {
 mod tests {
     use bytes::Bytes;
     use super::*;
-    use crate::stream::codec::encode_request;
+    use crate::stream::codec::{encode_request, encode_wal_request_after};
 
     #[test]
     fn wal_append_preserves_fields_and_records_across_every_split() {
@@ -138,6 +138,8 @@ mod tests {
             certified: None,
         };
         let body = encode_request(&request).unwrap();
+        let wal_body = encode_wal_request_after(&request, |len| Ok(Vec::with_capacity(len))).unwrap();
+        assert_eq!(wal_body, body);
         assert_eq!(decode(body.clone()).unwrap(), request);
         for split in 0..=body.len() {
             let fragments = body.slice(..split).chain(body.slice(split..));

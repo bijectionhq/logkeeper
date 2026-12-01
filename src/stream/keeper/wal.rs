@@ -97,7 +97,7 @@ pub(super) struct Wal {
 
 pub(super) fn entry(request: &Request, identity: Option<&Identity>) -> io::Result<Bytes> {
     let identity = identity.map_or("", Identity::as_str).as_bytes();
-    codec::encode_request_after(request, |request_len| {
+    codec::encode_wal_request_after(request, |request_len| {
         if identity.len() > MAX_IDENTITY_BYTES {
             return Err(invalid("oversized WAL identity"));
         }
