@@ -462,6 +462,9 @@ async fn h4_cold_recovery_proves_acknowledged_timed_writes_after_each_zone_loss(
             .unwrap();
         let writer = cluster.journal(APP).unwrap();
         let stream = stream_with(&writer, 1).await;
+        // Only the two staging members can persist the timed original before it is acknowledged.
+        let [_, _, lagging] = writer.ensemble(stream).await.unwrap();
+        cluster.stop(lagging).await.unwrap();
         let payload = record("timed original");
         let original = timed_original(&cluster, stream, 2, &payload, now_micros() + 60_000_000);
         let accepted = within(writer.append_timed_original(original, payload.clone()))
@@ -470,7 +473,7 @@ async fn h4_cold_recovery_proves_acknowledged_timed_writes_after_each_zone_loss(
         drop(writer);
 
         let keepers = cluster.keepers();
-        for &keeper in &keepers {
+        for &keeper in keepers.iter().filter(|&&keeper| keeper != lagging) {
             cluster.stop(keeper).await.unwrap();
         }
         for (index, &keeper) in keepers.iter().enumerate() {
