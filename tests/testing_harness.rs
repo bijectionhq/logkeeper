@@ -483,6 +483,9 @@ async fn h4_cold_recovery_proves_acknowledged_timed_writes_after_each_zone_loss(
         }
 
         let successor = cluster.journal(APP).unwrap();
+        let mut domains = within(successor.verified_failure_domains(stream)).await.unwrap();
+        domains.sort();
+        assert_eq!(domains, ["zone-a", "zone-b", "zone-c"]);
         let epoch = Epoch(2);
         assert_eq!(within(successor.seal(stream, epoch)).await, Ok(Lsn(2)));
         let page = within(successor.read(stream, Lsn(1), 2, Duration::ZERO))
@@ -498,6 +501,16 @@ async fn h4_cold_recovery_proves_acknowledged_timed_writes_after_each_zone_loss(
             Ok(Lsn(3)),
         );
     }
+}
+
+#[tokio::test]
+async fn signed_failure_domains_reject_a_colocated_quorum() {
+    let cluster = Cluster::in_memory(Options::new([APP]).spares(1))
+        .await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    writer.retire(cluster.keepers()[2]).await.unwrap();
+    let stream = stream_with(&writer, 1).await;
+    assert_eq!(writer.verified_failure_domains(stream).await, Err(JournalError::Unavailable));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

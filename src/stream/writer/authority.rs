@@ -378,16 +378,27 @@ impl Writer {
         self.journal.lock().chain.roster_tip().clone()
     }
 
+    /// The three independent failure domains of the newest verified stream ensemble.
+    pub async fn verified_failure_domains(&self, stream: StreamId) -> Result<[String; 3]> {
+        let ensemble = self.locate(stream).await?.chain.checkpoint().ensemble;
+        let journal = self.journal.lock();
+        let domains = failure_domains(&journal.chain, ensemble)?;
+        if !distinct(domains) { return Err(JournalError::Unavailable); }
+        Ok(domains.map(str::to_owned))
+    }
+
     pub(super) fn preserves_failure_domains(&self, current: Ensemble, proposed: Ensemble) -> Result<bool> {
         let journal = self.journal.lock();
-        let distinct = |[a, b, c]: Ensemble| {
-            let zone = |member| journal.chain.member_zone(member).ok_or(JournalError::Unavailable);
-            let (a, b, c) = (zone(a)?, zone(b)?, zone(c)?);
-            Ok::<_, JournalError>(a != b && b != c && a != c)
-        };
-        Ok(!distinct(current)? || distinct(proposed)?)
+        Ok(!distinct(failure_domains(&journal.chain, current)?) || distinct(failure_domains(&journal.chain, proposed)?))
     }
 }
+
+fn failure_domains(chain: &JournalChain, [a, b, c]: Ensemble) -> Result<[&str; 3]> {
+    let zone = |member| chain.member_zone(member).ok_or(JournalError::Unavailable);
+    Ok([zone(a)?, zone(b)?, zone(c)?])
+}
+
+fn distinct([a, b, c]: [&str; 3]) -> bool { a != b && b != c && a != c }
 
 /// The keeper IDs of a verified chain's newest ensemble.
 pub(super) fn keepers(chain: &Chain) -> [KeeperId; 3] {
