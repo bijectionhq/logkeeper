@@ -213,13 +213,11 @@ fn archive(root: &std::path::Path, case: &Case, mode: &str, verdict: &str) -> Va
         milestones.push("missing_receipt_refused");
     }
     if let Some(bridge) = &case.advance {
-        let earlier = "proofs/reduced-core-append-earlier.cut";
-        let later = "proofs/reduced-core-append-later.cut";
-        fs::write(root.join(earlier), bridge.earlier.bytes()).unwrap();
-        fs::write(root.join(later), bridge.later.bytes()).unwrap();
+        let proof = "proofs/reduced-core-append-bridge.proof";
+        fs::write(root.join(proof), bridge.bytes()).unwrap();
         result["append_consistency_proof"] = json!({
-            "earlier_cut": earlier, "later_cut": later,
-            "path": bridge.path.iter().copied().map(hex).collect::<Vec<_>>(),
+            "proof": proof, "later_position": bridge.later.end().0,
+            "later_root_sha256": hex(bridge.later.root()),
         });
         milestones.extend(["original_cut_recovered", "new_append_bridged"]);
     }

@@ -95,7 +95,11 @@ an inclusion with `logkeeper journal verify-proof --anchor anchor.bin --proof FI
 root and certified ensemble. The original signed ensemble is at the head's
 `cut_authority_link`. Recovery evidence names the actual reachable subset and
 keeps the original and recovered certificates available for separate verification.
-The append bridge records both canonical signed cuts and the consistency path.
+The append bridge contains both canonical signed cuts and the consistency path.
+Run `logkeeper journal verify-consistency --anchor anchor.bin --proof FILE` to
+check its signatures, stream identity and Merkle extension. The output names
+both positions and roots so a consumer can bind it to the retained cut and the
+claimed new append.
 
 ### Editable recovery workloads
 

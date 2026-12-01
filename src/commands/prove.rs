@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use journal_history::{Anchor, History, Inclusion, Leaf};
+use journal_history::{Anchor, Consistency, History, Inclusion, Leaf};
 use logkeeper::stream::{
     keeper::offline::parse_stream,
     transport::{Credentials, TcpTransport},
@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 pub(super) const USAGE: &str = "Usage: logkeeper journal prove --url URL --tls DIR --anchor FILE --stream HEX --position N [--cut N] [--proof-out FILE]";
 pub(super) const VERIFY_USAGE: &str =
     "Usage: logkeeper journal verify-proof --anchor FILE --proof FILE [--cut N]";
+pub(super) const VERIFY_CONSISTENCY_USAGE: &str =
+    "Usage: logkeeper journal verify-consistency --anchor FILE --proof FILE";
 
 fn arguments<'a>(
     args: &'a [String],
@@ -91,6 +93,31 @@ pub(super) fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error + 
         return Err(io::Error::other("the journal proof names another cut").into());
     }
     emit(&proof, leaf, &anchor, values.contains_key("--cut"))?;
+    Ok(())
+}
+
+pub(super) fn verify_consistency(
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let values = arguments(
+        args,
+        &["--anchor", "--proof"],
+        &[],
+        VERIFY_CONSISTENCY_USAGE,
+    )?;
+    let anchor = Anchor::read(&mut File::open(values["--anchor"])?)?;
+    let proof = Consistency::decode(&fs::read(values["--proof"])?)?;
+    proof.verify(&anchor)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "stream_id": format!("{:032x}", proof.earlier.stream().0),
+            "earlier_cut_position": proof.earlier.end().0,
+            "earlier_cut_root_sha256": hex(&proof.earlier.root()),
+            "later_cut_position": proof.later.end().0,
+            "later_cut_root_sha256": hex(&proof.later.root()),
+        })
+    );
     Ok(())
 }
 

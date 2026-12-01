@@ -339,6 +339,25 @@ pub struct Consistency {
 }
 
 impl Consistency {
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.earlier.put(&mut out);
+        self.later.put(&mut out);
+        put_path(&mut out, &self.path);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
+        let mut input = Take::new(bytes);
+        let proof = Self {
+            earlier: Cut::take(&mut input)?,
+            later: Cut::take(&mut input)?,
+            path: input.path()?,
+        };
+        input.finish()?;
+        Ok(proof)
+    }
+
     pub fn verify(&self, anchor: &Anchor) -> Result<(), ProofError> {
         self.earlier.verify(anchor)?;
         self.later.verify(anchor)?;

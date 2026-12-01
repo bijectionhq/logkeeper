@@ -45,6 +45,11 @@ async fn main() -> ExitCode {
         println!("       {}", &prove::USAGE["Usage: ".len()..]);
         #[cfg(feature = "testing")]
         println!("       {}", &prove::VERIFY_USAGE["Usage: ".len()..]);
+        #[cfg(feature = "testing")]
+        println!(
+            "       {}",
+            &prove::VERIFY_CONSISTENCY_USAGE["Usage: ".len()..]
+        );
         #[cfg(feature = "stream")]
         println!("       {}", &DEV_USAGE["Usage: ".len()..]);
         return ExitCode::SUCCESS;
@@ -250,6 +255,8 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         Some("prove") => prove::run(&args[1..]).await,
         #[cfg(feature = "testing")]
         Some("verify-proof") => prove::verify(&args[1..]),
+        #[cfg(feature = "testing")]
+        Some("verify-consistency") => prove::verify_consistency(&args[1..]),
         Some("init") => {
             let (mut url, mut tls, mut out) = (None, None, None);
             let mut iter = args[1..].iter();
@@ -501,6 +508,10 @@ async fn stop_dev_keeper(
             "keeper slot is outside the URL",
         ));
     }
+    let keeper_slots = keepers
+        .iter()
+        .map(|keeper| format!("{:032x}", keeper.0))
+        .collect::<Vec<_>>();
     let stopped = keepers.remove(slot);
     cluster.stop(stopped).await?;
     let mut stderr = io::stderr().lock();
@@ -509,6 +520,7 @@ async fn stop_dev_keeper(
         "LOGKEEPER_DST_CORE {}",
         serde_json::json!({
             "schema_version": 1,
+            "keeper_slots": keeper_slots,
             "stopped_keeper": format!("{:032x}", stopped.0),
             "eligible_keepers": keepers.iter().map(|keeper| format!("{:032x}", keeper.0)).collect::<Vec<_>>(),
         })

@@ -120,9 +120,29 @@ async fn prove_a_live_append_as_an_independent_principal() {
     assert_eq!(proof["cut_authority_link"], retained.cut.head.statement.head().unwrap().link.0);
     assert_eq!(retained.verify(cluster.anchor()).unwrap(), &leaf);
     assert_eq!(proof["certificate_sha256"], hex(Sha256::digest(retained.cut.head.bytes()).into()));
+    let earlier = writer.cut(stream, Lsn(1)).await.unwrap();
+    let mut bridge = writer.consistency(earlier.clone(), retained.cut.clone()).await.unwrap();
+    let bridge_file = evidence.path().join("append-bridge.proof");
+    std::fs::write(&bridge_file, bridge.bytes()).unwrap();
     let anchor = evidence.path().join("anchor");
     std::fs::copy(cluster.anchor_file(), &anchor).unwrap();
     cluster.shutdown().await.unwrap();
+    let bridge_args = ["verify-consistency", "--anchor", anchor.to_str().unwrap(), "--proof", bridge_file.to_str().unwrap()];
+    let extended = journal_cli(&bridge_args).await;
+    assert!(extended.status.success(), "{extended:?}");
+    assert_eq!(json(&extended), serde_json::json!({
+        "stream_id": name,
+        "earlier_cut_position": 1,
+        "earlier_cut_root_sha256": hex(earlier.root()),
+        "later_cut_position": 2,
+        "later_cut_root_sha256": hex(retained.cut.root()),
+    }));
+    bridge.path[0][0] ^= 1;
+    std::fs::write(&bridge_file, bridge.bytes()).unwrap();
+    let forged_bridge = journal_cli(&bridge_args).await;
+    assert!(!forged_bridge.status.success());
+    assert!(forged_bridge.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&forged_bridge.stderr).contains("invalid Merkle path"));
     let args = ["verify-proof", "--anchor", anchor.to_str().unwrap(), "--proof", proof_file.to_str().unwrap(), "--cut", "2"];
     let offline = journal_cli(&args).await;
     assert!(offline.status.success(), "{offline:?}");
@@ -595,6 +615,8 @@ async fn dev_stop_file_leaves_a_verified_quorum() {
         }
     }).await.unwrap();
     assert_eq!(outcome["schema_version"], 1);
+    let slots = keepers.iter().map(|keeper| format!("{:032x}", keeper.0)).collect::<Vec<_>>();
+    assert_eq!(outcome["keeper_slots"], serde_json::json!(slots));
     assert_eq!(outcome["stopped_keeper"], format!("{:032x}", stopped.0));
     assert_eq!(outcome["eligible_keepers"], serde_json::json!([
         format!("{:032x}", keepers[0].0), format!("{:032x}", keepers[1].0),
