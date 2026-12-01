@@ -31,7 +31,9 @@ Components:
   Use `--timed` with a fresh directory to commission a signed test clock. The
   directory's anchor retains that mode for subsequent starts. A timed fixture
   can atomically replace `--clock-offset-file PATH` with a signed decimal offset
-  in microseconds. The test clock rereads it on every sample.
+  in microseconds. The test clock rereads it on every sample. For a live reduced
+  core, atomically publish one zero-based URL route index to `--stop-keeper-file PATH`.
+  The process stops that keeper and emits `LOGKEEPER_DST_CORE` on stderr.
 - `logkeeper::stream::writer::Writer` is the client; `logkeeper::stream::testing::Cluster` is the public test harness.
 
 Deployment is in [`deploy/`](deploy/) (Terraform module, image, alerts and dashboard). Proofs are in [`verification/`](verification/README.md).

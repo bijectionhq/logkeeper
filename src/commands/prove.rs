@@ -76,7 +76,7 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
         file.write_all(&proof.bytes())?;
         file.sync_all()?;
     }
-    emit(&proof, leaf, values.contains_key("--cut"));
+    emit(&proof, leaf, &anchor, values.contains_key("--cut"))?;
     Ok(())
 }
 
@@ -90,11 +90,16 @@ pub(super) fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error + 
     {
         return Err(io::Error::other("the journal proof names another cut").into());
     }
-    emit(&proof, leaf, values.contains_key("--cut"));
+    emit(&proof, leaf, &anchor, values.contains_key("--cut"))?;
     Ok(())
 }
 
-fn emit(proof: &Inclusion, leaf: &Leaf, include_cut: bool) {
+fn emit(
+    proof: &Inclusion,
+    leaf: &Leaf,
+    anchor: &Anchor,
+    include_cut: bool,
+) -> Result<(), journal_history::ProofError> {
     let certificate = Sha256::digest(proof.cut.head.bytes());
     let mut result = serde_json::json!({
             "stream_id": format!("{:032x}", leaf.stream.0),
@@ -105,10 +110,27 @@ fn emit(proof: &Inclusion, leaf: &Leaf, include_cut: bool) {
             "certificate_sha256": format!("{certificate:x}"),
     });
     if include_cut {
+        let chain = proof.cut.verified(anchor)?;
+        let head = proof
+            .cut
+            .head
+            .statement
+            .head()
+            .ok_or(journal_history::ProofError::Head)?;
+        let at_head = chain
+            .at(head.link)
+            .ok_or(journal_history::ProofError::Head)?;
+        let mut keepers = at_head
+            .ensemble
+            .map(|member| format!("{:032x}", member.keeper.0));
+        keepers.sort_unstable();
+        result["cut_ensemble"] = serde_json::json!(keepers);
+        result["cut_authority_link"] = serde_json::json!(head.link.0);
         result["cut_position"] = serde_json::json!(proof.cut.end().0);
         result["cut_root_sha256"] = serde_json::json!(hex(&proof.cut.root()));
     }
     println!("{result}");
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -12,7 +12,9 @@ fn build_revision() -> Result<&'static str, &'static str> {
     BUILD_REVISION
         .filter(|revision| {
             revision.len() == 40
-                && revision.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                && revision
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
                 && revision.bytes().any(|byte| byte != b'0')
         })
         .ok_or("Logkeeper has no compiled release revision")
@@ -356,8 +358,7 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 mod prove;
 
 #[cfg(feature = "stream")]
-const DEV_USAGE: &str =
-    "Usage: logkeeper dev [--keepers N] [--timed [--clock-offset-file PATH]] --dir DIR [--principal urn:logkeeper:client:NAME]...";
+const DEV_USAGE: &str = "Usage: logkeeper dev [--keepers N] [--timed [--clock-offset-file PATH]] [--stop-keeper-file PATH] --dir DIR [--principal urn:logkeeper:client:NAME]...";
 
 /// `logkeeper dev`: loopback keepers for local development (H7). Writes
 /// `url`, `anchor` and each principal's credentials under `DIR/clients/`,
@@ -383,6 +384,7 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         let mut keepers = 3;
         let mut timed = false;
         let mut clock_offset_file = None;
+        let mut stop_keeper_file = None;
         let mut dir = None;
         let mut principals = Vec::new();
         let mut iter = args.iter();
@@ -392,6 +394,9 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
                 "--timed" => timed = true,
                 "--clock-offset-file" => {
                     clock_offset_file = Some(PathBuf::from(iter.next().ok_or(DEV_USAGE)?));
+                }
+                "--stop-keeper-file" => {
+                    stop_keeper_file = Some(PathBuf::from(iter.next().ok_or(DEV_USAGE)?));
                 }
                 "--dir" => dir = iter.next(),
                 "--principal" => principals.push(iter.next().ok_or(DEV_USAGE)?.clone()),
@@ -408,7 +413,10 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
             Ok(mut file) => {
                 // The anchor certifies the attestation keys at initialization.
                 let anchor = Anchor::read(&mut file)?;
-                let commissioned = anchor.ensemble().iter().all(|member| member.attestation.is_some());
+                let commissioned = anchor
+                    .ensemble()
+                    .iter()
+                    .all(|member| member.attestation.is_some());
                 if timed && !commissioned {
                     return Err("--timed needs a fresh or already timed dev directory".into());
                 }
@@ -439,10 +447,73 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         }
         eprintln!("anchor: {}", cluster.anchor_file().display());
         println!("{}", cluster.url());
-        shutdown_signal().await?;
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        if let Some(path) = stop_keeper_file {
+            tokio::select! {
+                result = &mut shutdown => result?,
+                result = stop_dev_keeper(&mut cluster, &path) => {
+                    result?;
+                    shutdown.await?;
+                }
+            }
+        } else {
+            shutdown.await?;
+        }
         cluster.shutdown().await?;
         Ok(())
     }
+}
+
+/// A one-shot local fixture control. The requested slot is zero-based in the
+/// emitted URL. Stopping a keeper leaves its media in place.
+#[cfg(feature = "testing")]
+async fn stop_dev_keeper(
+    cluster: &mut logkeeper::stream::testing::Cluster,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{self, Write as _},
+        time::Duration,
+    };
+
+    let slot = loop {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                break text.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected a decimal keeper slot",
+                    )
+                })?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut keepers = cluster.keepers();
+    if slot >= keepers.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "keeper slot is outside the URL",
+        ));
+    }
+    let stopped = keepers.remove(slot);
+    cluster.stop(stopped).await?;
+    let mut stderr = io::stderr().lock();
+    writeln!(
+        stderr,
+        "LOGKEEPER_DST_CORE {}",
+        serde_json::json!({
+            "schema_version": 1,
+            "stopped_keeper": format!("{:032x}", stopped.0),
+            "eligible_keepers": keepers.iter().map(|keeper| format!("{:032x}", keeper.0)).collect::<Vec<_>>(),
+        })
+    )?;
+    stderr.flush()
 }
 
 #[cfg(all(unix, feature = "stream"))]

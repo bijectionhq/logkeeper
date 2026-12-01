@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use journal_contract::{Epoch, Journal, Lsn, StreamId};
-use journal_history::{Anchor, Inclusion, JournalChain, Leaf, LinkKind};
+use journal_history::{Anchor, History, Inclusion, JournalChain, Leaf, LinkKind};
 use logkeeper::stream::{
     testing::{Cluster, Options},
     transport::{Credentials, TcpTransport, journal_url_entries, named_url},
@@ -114,6 +114,10 @@ async fn prove_a_live_append_as_an_independent_principal() {
     assert_eq!(retained.cut.end(), Lsn(2));
     assert_eq!(proof["cut_position"], 2);
     assert_eq!(proof["cut_root_sha256"], hex(retained.cut.root()));
+    let mut keepers = writer.ensemble(stream).await.unwrap().map(|keeper| format!("{:032x}", keeper.0));
+    keepers.sort_unstable();
+    assert_eq!(proof["cut_ensemble"], serde_json::json!(keepers));
+    assert_eq!(proof["cut_authority_link"], retained.cut.head.statement.head().unwrap().link.0);
     assert_eq!(retained.verify(cluster.anchor()).unwrap(), &leaf);
     assert_eq!(proof["certificate_sha256"], hex(Sha256::digest(retained.cut.head.bytes()).into()));
     let anchor = evidence.path().join("anchor");
@@ -405,12 +409,16 @@ impl Drop for Child {
 }
 
 fn dev(dir: &std::path::Path, flags: &[&str]) -> (Child, String) {
+    dev_with_stderr(dir, flags, Stdio::null())
+}
+
+fn dev_with_stderr(dir: &std::path::Path, flags: &[&str], stderr: Stdio) -> (Child, String) {
     let mut child = Child(
         Command::new(env!("CARGO_BIN_EXE_logkeeper"))
             .args(["dev", "--keepers", "3", "--dir", dir.to_str().unwrap()])
             .args(flags)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .unwrap(),
     );
@@ -551,4 +559,50 @@ async fn dev_timed_reloads_a_live_clock_offset_file() {
     }
     replace_offset("0\n");
     assert!(sample().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_stop_file_leaves_a_verified_quorum() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("dev");
+    let commands = scratch.path().join("stop-slot");
+    let log = scratch.path().join("dev-stderr");
+    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+    let (_child, url) = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        let commands = commands.clone();
+        move || dev_with_stderr(&dir, &["--stop-keeper-file", commands.to_str().unwrap()], stderr)
+    }).await.unwrap();
+    let anchor = Anchor::read(&mut std::fs::File::open(dir.join("anchor")).unwrap()).unwrap();
+    let credentials = Credentials::from_directory(&dir.join("clients").join("dev"));
+    let (transport, keepers) = TcpTransport::open(&url, &credentials, Duration::from_secs(5)).unwrap();
+    let transport = std::sync::Arc::new(transport);
+    let stopped = keepers[2];
+    let writer = Writer::new(transport.clone(), keepers.clone(), anchor.clone()).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let before = writer.inclusion(stream, Lsn(1), Lsn(1)).await.unwrap();
+    let leaf = *before.verify(&anchor).unwrap();
+    let tmp = commands.with_extension("tmp");
+    std::fs::write(&tmp, "2\n").unwrap();
+    std::fs::rename(tmp, commands).unwrap();
+    let outcome: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let lines = std::fs::read_to_string(&log).unwrap();
+            if let Some(marker) = lines.lines().find_map(|line| line.strip_prefix("LOGKEEPER_DST_CORE ")) {
+                break serde_json::from_str(marker).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(outcome["schema_version"], 1);
+    assert_eq!(outcome["stopped_keeper"], format!("{:032x}", stopped.0));
+    assert_eq!(outcome["eligible_keepers"], serde_json::json!([
+        format!("{:032x}", keepers[0].0), format!("{:032x}", keepers[1].0),
+    ]));
+    assert!(matches!(transport.call(stopped, Request::Check { stream, epoch: Epoch(0) }).await,
+        Err(logkeeper::stream::wire::TransportError::Unreachable | logkeeper::stream::wire::TransportError::TimedOut)));
+    assert_eq!(writer.append(stream, E1, Lsn(2), vec![Bytes::from_static(b"after controlled stop")]).await, Ok(Lsn(2)));
+    let again = writer.inclusion(stream, Lsn(1), Lsn(1)).await.unwrap();
+    assert!(again.cut.same_prefix(&before.cut));
+    assert_eq!(again.verify(&anchor).unwrap(), &leaf);
 }
