@@ -32,7 +32,8 @@ impl Traffic {
             | Request::Join { .. }
             | Request::Seal { .. }
             | Request::Sync { .. }
-            | Request::Recover { .. } => Self::Takeover,
+            | Request::Recover { .. }
+            | Request::FinishPublication { .. } => Self::Takeover,
             _ => Self::Background,
         }
     }

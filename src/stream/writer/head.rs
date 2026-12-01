@@ -7,7 +7,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 use tokio::sync::oneshot;
 
-use super::{Io, KeeperId, ObservedHead, Request, Stream, append::Active};
+use super::{Io, KeeperId, ObservedHead, Reply, Request, Stream, append::Active};
 use crate::stream::{
     proposer::{
         driver,
@@ -121,6 +121,70 @@ pub(super) async fn observed_head(io: &Io, stream: &Stream) -> Result<ObservedHe
 pub(super) async fn published_prefix(io: &Io, stream: &Stream) -> Result<ObservedHead> {
     let operation = Observer::new(stream.id, stream.ensemble(), false).with_published_index();
     retained(io, operation).await
+}
+
+pub(super) async fn recover_published_prefix(io: &Io, stream: &Stream) -> Result<ObservedHead> {
+    match published_prefix(io, stream).await {
+        Err(JournalError::Unavailable) => {}
+        result => return result,
+    }
+
+    let mut calls = FuturesUnordered::from_iter(stream.ensemble().map(|keeper| async move {
+        (keeper, check_keeper(io, stream.id, keeper, Epoch(0)).await)
+    }));
+    let mut views = Vec::new();
+    while let Some((keeper, result)) = calls.next().await {
+        if let Ok(view) = result {
+            views.push((keeper, view));
+        }
+    }
+    let highest = views.iter()
+        .filter_map(|(_, view)| view.promised.as_ref().map(|promise| promise.0))
+        .max()
+        .ok_or(JournalError::Unavailable)?;
+    views.sort_by_key(|(keeper, view)| (std::cmp::Reverse(view.head), *keeper));
+    for (keeper, view) in &views {
+        let Some((epoch, _, proposal)) = view.promised.as_ref() else { continue; };
+        if *epoch != highest || view.synced != Some(*epoch) || view.chain_head != view.chain_tail {
+            continue;
+        }
+        let targets = views.iter().filter(|(_, other)| {
+            other.promised == view.promised
+                && other.synced == view.synced
+                && other.chain_head == view.chain_head
+                && other.chain_tail == view.chain_tail
+                && other.head < view.head && other.tail >= view.head
+        }).collect::<Vec<_>>();
+        if targets.is_empty() {
+            continue;
+        }
+        let Ok(Reply::HeadShare(published)) = io.call(*keeper, Request::HeadShare { stream: stream.id }).await
+        else {
+            continue;
+        };
+        if published.statement.head().is_none_or(|head| {
+            head.stream != stream.id || head.size != view.head.0 || head.link != view.chain_head
+        }) || !matches!(published.shares.as_slice(), [share] if share.keeper == *keeper)
+        {
+            continue;
+        }
+
+        // HeadShare came from the enrolled publisher's live connection.
+        let mut finish = FuturesUnordered::from_iter(targets.into_iter().map(|(target, _)| {
+            io.call(*target, Request::FinishPublication {
+                stream: stream.id,
+                epoch: *epoch,
+                proposal: *proposal,
+                published: published.clone(),
+            })
+        }));
+        while let Some(reply) = finish.next().await {
+            if matches!(reply, Ok(Reply::Appended { .. } | Reply::Checked(_))) {
+                return published_prefix(io, stream).await;
+            }
+        }
+    }
+    Err(JournalError::Unavailable)
 }
 
 async fn retained(io: &Io, operation: Observer) -> Result<ObservedHead> {

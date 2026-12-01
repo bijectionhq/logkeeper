@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use super::dst::{Effect, Io, Owner};
 use crate::stream::{
     keeper::Keeper,
-    wire::{KeeperId, Reply, Request, StreamId, Transport, TransportError},
+    wire::{KeeperId, Lsn, Reply, Request, StreamId, Transport, TransportError},
 };
 
 /// The cluster's injected faults, shared by every journal it opened.
@@ -25,6 +25,7 @@ pub(super) struct Faults {
     pub partitions: Mutex<HashSet<(String, KeeperId)>>,
     /// Delay added to every call to a keeper.
     pub slow: Mutex<HashMap<KeeperId, Duration>>,
+    pub held_publication: Mutex<HashMap<(String, KeeperId, StreamId), Lsn>>,
     /// Streams whose certified heads no request piggybacks.
     pub uncertified: Mutex<HashSet<StreamId>>,
 }
@@ -42,6 +43,7 @@ impl Faults {
         self.partitions.lock().clear();
         self.slow.lock().clear();
         self.uncertified.lock().clear();
+        self.held_publication.lock().clear();
     }
 
     fn packet_endpoint(&self, principal: &Identity, keeper: KeeperId, request: &Request) -> String {
@@ -104,8 +106,14 @@ impl Transport for Faulty {
                     .map_err(|_| TransportError::TimedOut)?;
             }
             let principal = self.identity().as_str().to_owned();
-            if self.faults.partitions.lock().contains(&(principal, keeper)) {
+            if self.faults.partitions.lock().contains(&(principal.clone(), keeper)) {
                 return Err(TransportError::Unreachable);
+            }
+            if let Request::Append { stream, head, .. } = &request
+                && self.faults.held_publication.lock().get(&(principal, keeper, *stream))
+                    .is_some_and(|through| head > through)
+            {
+                return Err(TransportError::TimedOut);
             }
             let delay = self.faults.slow.lock().get(&keeper).copied();
             if let Some(delay) = delay {

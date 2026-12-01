@@ -957,6 +957,7 @@ proposer's mutation of the stream (section 5.6). The keeper also persists its to
 | `MarkReplay { stream: StreamId, epoch: Epoch, through: Lsn, at: Lsn }` | Requires the promise and `synced`. Records the published record at `at` as a replay checkpoint covering records through `through`, without moving the floor. It requires a nonzero floor, `through` at or above `floor - 1` and below `at`, and `at` at or below the head. A bookmark no newer than the current one changes nothing. Returns the durable view. |
 | `Check { stream: StreamId, epoch: Epoch }` | Returns the durable view. Observes only. The caller uses the requested epoch to identify eligible replies. |
 | `HeadShare { stream: StreamId }` | Opt-in proof read. Signs the locally published head under its governing member key from the complete local root. It writes no journal state. |
+| `FinishPublication { stream: StreamId, epoch: Epoch, proposal: u128, published: Certificate }` | A recovery writer forwards the single share returned directly by a live, distinct voter for its published cut. Requires the same settled link and exact durable accepted root. Advances the record head using ordinary publication and returns `Appended`, or `Checked` when the cut is already covered. |
 | `Recover { stream: StreamId, epoch: Epoch, from: Lsn, max: u32 }` | Requires the promise. Returns entries: the records from `from` and the links after record `from - 1`, including entries above the local head, with no wait. A page that stops before the tail leaves the links after its last record to the next page. |
 | `Read { stream: StreamId, from: Lsn, max: u32, wait_ms: u32 }` | Retained committed records up to the local head (or, above it, up to the stored certified head when the keeper's own records match its root). A page can stop early at the wire byte limit. When the start is past the head and `max` is positive, waits up to `wait_ms`. |
 | `Chain { stream: StreamId, from: LinkIndex }` | Proof read, served by any holder, including a lone survivor. Links carry every share the keeper holds, its own included. |
@@ -1062,6 +1063,16 @@ delete request.
   quorum and require quorum coverage of their maximum. This index covers every append acknowledged
   before the call. The successor checks its application's lease at this cut, then seals to recover
   the accepted suffix before admitting writes.
+  A recovery writer can repair split publication under an unchanged proposal and
+  settled membership. It obtains a head share directly from the live publishing
+  keeper, then asks a different voter in the same ensemble to advance its head only
+  if its exact, durably accepted leaves extend to that root.
+  The request is admitted on a writer-authorized connection, and the receiving
+  keeper rechecks the proposal, link digest and local prefix before using the
+  standard durable publication transition.
+  A fresh quorum observation still determines the returned recovery cut.
+  This path covers up to one ledger ingest window and one page of accepted bytes
+  already present on the receiving keeper.
 - **Read.** Try the nearest keeper first. Each successful page comes from one keeper, with
   the first reply's head bounding any later chunk. Fall back to the next keeper, without
   waiting, if the keeper cannot supply the requested records. TCP discovery ranks the

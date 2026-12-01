@@ -465,6 +465,14 @@ impl Writer {
         .await
     }
 
+    /// Recover a published prefix by finishing interrupted publication on a matching voter.
+    pub async fn recover_published_prefix(&self, stream: StreamId) -> Result<ObservedHead> {
+        self.following(stream, |stream| async move {
+            head::recover_published_prefix(&self.io, &stream).await
+        })
+        .await
+    }
+
     /// Advance the retained floor and name one published record at or above it.
     pub async fn trim_with_bookmark(
         &self,

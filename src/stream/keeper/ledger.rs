@@ -35,7 +35,7 @@ use super::{
     state::{ExtentReader, Stream, original},
     wal::atomic_file,
 };
-use crate::stream::wire::*;
+use crate::stream::{codec, wire::*};
 
 const DIRECTORY: &str = "history";
 const LEAF_BYTES: usize = 129;
@@ -291,6 +291,37 @@ impl Ledger {
             frontier.push(leaf.hash());
         }
         Ok(Some(frontier.root()))
+    }
+
+    /// Extend the durable published frontier with the exact accepted leaves.
+    pub(super) fn accepted_root(
+        &mut self,
+        id: StreamId,
+        state: &Stream,
+        through: Lsn,
+        reader: &mut ExtentReader,
+    ) -> io::Result<Option<Digest>> {
+        let span = through.0.saturating_sub(state.view.head.0);
+        if span == 0 || span > FRONTIER_INTERVAL || through > state.view.tail {
+            return Ok(None);
+        }
+        self.ingest_durable(id, state, reader)?;
+        let file = loaded(&mut self.files, id)?;
+        if file.ingested != state.view.head.0 || file.durable + 1 < state.view.floor.0 {
+            return Ok(None);
+        }
+        let mut roots = file.frontiers.clone();
+        let mut bytes = 0usize;
+        for at in state.view.head.0 + 1..=through.0 {
+            let at = Lsn(at);
+            let Some(record) = state.record(at) else { return Ok(None); };
+            bytes = bytes.saturating_add(record.len());
+            if bytes > codec::PAGE_BYTES {
+                return Ok(None);
+            }
+            roots.push(&leaf_of(state, id, at, reader)?);
+        }
+        Ok(Some(roots.history.root()))
     }
 
     /// Derive the locally published root without updating the ledger or WAL.

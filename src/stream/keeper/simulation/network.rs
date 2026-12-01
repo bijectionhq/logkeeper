@@ -1061,6 +1061,7 @@ fn trace_row(
         | Request::Path { .. }
         | Request::Consistency { .. }
         | Request::HeadShare { .. }
+        | Request::FinishPublication { .. }
         | Request::Discard { .. }
         | Request::Damaged { .. }
         | Request::Restore { .. }

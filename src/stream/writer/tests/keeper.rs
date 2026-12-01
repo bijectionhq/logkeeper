@@ -127,6 +127,7 @@ impl Kind {
             Request::MarkReplay { .. } => Self::MarkReplay,
             Request::Check { .. } => Self::Check,
             Request::HeadShare { .. } => Self::HeadShare,
+            Request::FinishPublication { .. } => Self::Publish,
             Request::Read { wait_ms, .. } if *wait_ms > 0 => Self::Poll,
             Request::Read { .. } => Self::Read,
             Request::List { .. } => Self::List,

@@ -299,6 +299,7 @@ fn kind(request: &Request) -> &'static str {
         Request::MarkReplay { .. } => "mark_replay",
         Request::Check { .. } => "check",
         Request::HeadShare { .. } => "head_share",
+        Request::FinishPublication { .. } => "finish_publication",
         Request::Recover { .. } => "recover",
         Request::Read { .. } => "read",
         Request::Chain { .. } => "chain",

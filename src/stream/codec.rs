@@ -56,6 +56,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         | Request::MarkReplay { stream, .. }
         | Request::Check { stream, .. }
         | Request::HeadShare { stream }
+        | Request::FinishPublication { stream, .. }
         | Request::Recover { stream, .. }
         | Request::Read { stream, .. }
         | Request::Join { stream, .. }
@@ -724,7 +725,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -890,6 +891,12 @@ macro_rules! request_field {
     };
     (encode certified, $value:expr) => {
         encode_certified($value)
+    };
+    (encode certificate, $value:expr) => {
+        Some(encode_certificate($value))
+    };
+    (decode certificate, $value:expr) => {
+        decode_certificate($value.ok_or_else(|| invalid("missing publication statement"))?)?
     };
     (encode authority, $value:expr) => {
         encode_authority($value)
@@ -1066,6 +1073,14 @@ request_messages! {
     Damaged [cursor] = "30" {
         #[prost(uint32, tag = "1")]
         max: u32 => copy,
+    },
+    FinishPublication [stream] = "32" {
+        #[prost(fixed64, tag = "1")]
+        epoch: u64 => epoch,
+        #[prost(bytes = "bytes", tag = "2")]
+        proposal: Bytes => id,
+        #[prost(message, optional, tag = "3")]
+        published: Option<CertificateFrame> => certificate,
     },
     Restore [stream] = "31" {
         #[prost(fixed64, tag = "1")]
@@ -1913,6 +1928,12 @@ mod tests {
             },
             Request::Check { stream, epoch },
             Request::HeadShare { stream },
+            Request::FinishPublication {
+                stream,
+                epoch,
+                proposal: 7,
+                published: signed(stream, 1),
+            },
             Request::Recover {
                 stream,
                 epoch,

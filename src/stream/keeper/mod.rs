@@ -922,6 +922,28 @@ impl Engine {
                 observations.push(work);
                 continue;
             }
+            if let Request::FinishPublication { epoch, proposal, published, .. } = &work.request {
+                if changed.contains(&id) {
+                    blocked.insert(id);
+                    pending.push_back(work);
+                    continue;
+                }
+                match self.finish_publication(id, *epoch, *proposal, published) {
+                    Ok(Ok((request, identity))) => {
+                        work.request = request;
+                        work.identity = identity;
+                    }
+                    Ok(Err(answer)) => {
+                        replies.push(reply(work.done, (Ok(answer), None, None)));
+                        continue;
+                    }
+                    Err(error) => {
+                        self.metrics.corrupt(&error);
+                        replies.push(reply(work.done, (Err(TransportError::TimedOut), None, None)));
+                        continue;
+                    }
+                }
+            }
             if let Request::StageOriginal { stream, original, payload } = &work.request {
                 if changed.contains(&id) {
                     blocked.insert(id);
@@ -1335,6 +1357,75 @@ impl Engine {
         self.stages.reap()?;
         self.restorations.extend(restoring);
         Ok(())
+    }
+
+    fn finish_publication(
+        &mut self,
+        stream: StreamId,
+        epoch: Epoch,
+        proposal: u128,
+        published: &journal_history::Certificate,
+    ) -> io::Result<Result<(Request, Identity), Reply>> {
+        let Some(state) = self.streams.get(&stream) else {
+            return Ok(Err(Reply::Refused(Refusal::NotFound)));
+        };
+        let view = &state.view;
+        let conflict = || Reply::Refused(Refusal::Conflict { head: view.head });
+        if state.deleted || state.departed {
+            return Ok(Err(Reply::Refused(if state.deleted {
+                Refusal::Deleted
+            } else {
+                Refusal::Departed
+            })));
+        }
+        let Some((promised, identity, nonce)) = &view.promised else {
+            return Ok(Err(conflict()));
+        };
+        if (*promised, *nonce) != (epoch, proposal) || view.synced != Some(epoch) {
+            return Ok(Err(conflict()));
+        }
+        let (Some(chain), Some(head), [share]) = (
+            state.chain.as_ref(),
+            published.statement.head(),
+            published.shares.as_slice(),
+        ) else {
+            return Ok(Err(conflict()));
+        };
+        if head.stream != stream
+            || head.link != view.chain_head
+            || head.link != view.chain_tail
+            || chain.digest(head.link) != Some(head.digest)
+            || share.keeper == self.keeper
+            || chain.member(head.link, self.keeper).is_none()
+            || chain.member(head.link, share.keeper).is_none_or(|member| {
+                share.verify(&published.statement, &member.key).is_err()
+            })
+        {
+            return Ok(Err(conflict()));
+        }
+        let through = Lsn(head.size);
+        if through <= view.head {
+            return Ok(Err(Reply::Checked(view.clone())));
+        }
+        if self.stages.blocks_publication(stream, epoch, through)
+            || self.ledger.accepted_root(stream, state, through, &mut self.wal.reader)?
+                != Some(head.root)
+        {
+            return Ok(Err(conflict()));
+        }
+        let Some(at) = through.0.checked_add(1).map(Lsn) else {
+            return Ok(Err(conflict()));
+        };
+        // Log the existing publication transition once its extra admission checks pass.
+        Ok(Ok((Request::Append {
+            stream,
+            epoch,
+            at,
+            entries: Vec::new(),
+            head: through,
+            chain_head: head.link,
+            certified: None,
+        }, identity.clone())))
     }
 
     fn head_share(&mut self, stream: StreamId) -> io::Result<Reply> {

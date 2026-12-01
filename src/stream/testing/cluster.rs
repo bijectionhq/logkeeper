@@ -929,6 +929,25 @@ impl Cluster {
         Ok(Epoch(highest + 1))
     }
 
+    /// Read one keeper's accepted and published positions for a fault assertion.
+    pub async fn keeper_frontiers(&self, keeper: KeeperId, stream: StreamId) -> io::Result<(Lsn, Lsn)> {
+        let reply = self.transport(HARNESS_PRINCIPAL)?
+            .call(keeper, Request::Check { stream, epoch: Epoch(0) }).await
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        match reply {
+            Reply::Checked(view) => Ok((view.tail, view.head)),
+            other => Err(io::Error::other(format!("unexpected keeper reply: {other:?}"))),
+        }
+    }
+
+    /// Drop publication above `through` on this route until the next `heal`.
+    pub fn hold_publication(&self, principal: &str, keeper: KeeperId, stream: StreamId, through: Lsn) {
+        self.faults.held_publication.lock().insert(
+            (principal.to_owned(), keeper, stream),
+            through,
+        );
+    }
+
     /// Stops every journal of this cluster from piggybacking `stream`'s
     /// certified heads, then commits `n` single-record appends as the
     /// harness identity: survivors then hold `n` acknowledged commits after

@@ -1043,6 +1043,76 @@ async fn fresh_head_requires_publication_after_quorum_acceptance_and_writer_loss
     }
 }
 
+#[tokio::test]
+async fn recover_split_publication_over_tls() {
+    check_split_publication(true).await;
+}
+
+#[tokio::test]
+async fn recover_split_publication_after_restarting_the_lagging_keeper() {
+    check_split_publication(false).await;
+}
+
+async fn check_split_publication(tls: bool) {
+    use crate::stream::{testing::{Cluster, Options}, wire::{Reply, Request}};
+    use journal_history::History;
+
+    const OLD: &str = "urn:logkeeper:client:old";
+    const CANDIDATE: &str = "urn:logkeeper:client:candidate";
+    let options = Options::new([OLD, CANDIDATE]);
+    let mut cluster = if tls { Cluster::start(options).await } else { Cluster::in_memory(options).await }
+        .unwrap();
+    let old = cluster.journal(OLD).unwrap();
+    let candidate = cluster.journal(CANDIDATE).unwrap();
+    let transport = cluster.transport(CANDIDATE).unwrap();
+    let stream = old.create(cluster.genesis(71)).await.unwrap();
+    let [publisher, lagging, absent] = cluster.keepers()[..3].try_into().unwrap();
+    assert_eq!(old.seal(stream, E1).await, Ok(Lsn(0)));
+    let check = Request::Check { stream, epoch: Epoch(0) };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ready = futures::future::join_all([publisher, lagging, absent].map(|keeper| {
+                transport.call(keeper, check.clone())
+            })).await;
+            if ready.iter().all(|result| matches!(result, Ok(Reply::Checked(view)) if view.synced == Some(E1))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    cluster.stop(absent).await.unwrap();
+    cluster.hold_publication(OLD, lagging, stream, Lsn(0));
+    let entry = record("chosen");
+    assert_eq!(old.append(stream, E1, Lsn(1), vec![entry.clone()]).await, Err(JournalError::Unavailable));
+    let Ok(Reply::Checked(a)) = transport.call(publisher, check.clone()).await else { panic!("publisher view") };
+    let Ok(Reply::Checked(b)) = transport.call(lagging, check.clone()).await else { panic!("lagging view") };
+    assert_eq!((a.tail, a.head, b.tail, b.head), (Lsn(1), Lsn(1), Lsn(1), Lsn(0)));
+    assert_eq!(candidate.published_prefix(stream).await.err(), Some(JournalError::Unavailable));
+    if !tls {
+        cluster.stop(lagging).await.unwrap();
+        cluster.restart(lagging).await.unwrap();
+    }
+
+    let Ok(Reply::HeadShare(published)) = transport.call(publisher, Request::HeadShare { stream }).await else {
+        panic!("publisher has its share")
+    };
+    let proposal = a.promised.as_ref().unwrap().2;
+    let stale = Request::FinishPublication { stream, epoch: E1, proposal: proposal ^ 1, published };
+    assert!(matches!(transport.call(lagging, stale).await, Ok(Reply::Refused(_))));
+    assert_eq!(candidate.recover_published_prefix(stream).await.unwrap().through, Lsn(1));
+    let Ok(Reply::Checked(b)) = transport.call(lagging, check).await else { panic!("repaired view") };
+    assert_eq!((b.head, b.promised), (Lsn(1), a.promised));
+    assert_eq!(candidate.head(stream).await, Ok(Lsn(1)));
+    assert_eq!(candidate.read(stream, Lsn(1), 1, Duration::ZERO).await.unwrap().records, [(Lsn(1), entry.clone())]);
+    assert!(candidate.cut(stream, Lsn(1)).await.is_ok());
+
+    cluster.heal();
+    assert_eq!(old.append(stream, E1, Lsn(1), vec![entry]).await, Ok(Lsn(1)));
+    assert_eq!(old.append(stream, E1, Lsn(2), vec![record("continued")]).await, Ok(Lsn(2)));
+    cluster.stop(publisher).await.unwrap();
+    assert_eq!(candidate.recover_published_prefix(stream).await.err(), Some(JournalError::Unavailable));
+}
+
 #[tokio::test(start_paused = true)]
 async fn head_and_trim_wait_for_a_sampled_append_to_be_visible() {
     let (network, writer) = started().await;

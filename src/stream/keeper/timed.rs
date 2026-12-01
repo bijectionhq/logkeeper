@@ -241,6 +241,13 @@ impl Stages {
         Ok(())
     }
 
+    pub(super) fn blocks_publication(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> bool {
+        self.originals.get(&stream).is_some_and(|stage| {
+            let original = stage.origin.original;
+            original.epoch == epoch && original.at <= through
+        })
+    }
+
     pub fn blocks(&self, request: &Request) -> bool {
         let Request::Append {
             stream,

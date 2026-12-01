@@ -602,6 +602,7 @@ mod implementation {
             | Request::Discard { .. }
             | Request::Chain { .. }
             | Request::HeadShare { .. }
+            | Request::FinishPublication { .. }
             | Request::Leaves { .. }
             | Request::Path { .. }
             | Request::Consistency { .. }
