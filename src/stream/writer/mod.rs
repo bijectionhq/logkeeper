@@ -457,6 +457,14 @@ impl Writer {
         .await
     }
 
+    /// Returns the published recovery head together with its retention metadata.
+    pub async fn published_prefix(&self, stream: StreamId) -> Result<ObservedHead> {
+        self.following(stream, |stream| async move {
+            head::published_prefix(&self.io, &stream).await
+        })
+        .await
+    }
+
     /// Advance the retained floor and name one published record at or above it.
     pub async fn trim_with_bookmark(
         &self,

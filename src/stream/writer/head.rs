@@ -114,7 +114,17 @@ pub(super) async fn observe(io: &Io, stream: &Stream, index: Index) -> Result<Ls
 }
 
 pub(super) async fn observed_head(io: &Io, stream: &Stream) -> Result<ObservedHead> {
-    let operation = Observer::new(stream.id, stream.ensemble(), false).with_retention();
+    let operation = Observer::new(stream.id, stream.ensemble(), false);
+    retained(io, operation).await
+}
+
+pub(super) async fn published_prefix(io: &Io, stream: &Stream) -> Result<ObservedHead> {
+    let operation = Observer::new(stream.id, stream.ensemble(), false).with_published_index();
+    retained(io, operation).await
+}
+
+async fn retained(io: &Io, operation: Observer) -> Result<ObservedHead> {
+    let operation = operation.with_retention();
     let head = driver::run(&*io.transport, operation, Some(driver::RPC_TIMEOUT)).await?;
     Ok(ObservedHead {
         through: head.through,
