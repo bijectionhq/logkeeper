@@ -530,6 +530,56 @@ async fn h6_fault_journal_injects_faults_at_chosen_calls() {
     assert_eq!(faults.calls(Call::Head), 3);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn append_reply_gate_exposes_real_commit_before_reply_loss() {
+    let cluster = Cluster::in_memory(Options::new([APP, OTHER]).seed(19))
+        .await
+        .unwrap();
+    let writer = Arc::new(cluster.journal(APP).unwrap());
+    let stream = stream_with(&writer, 1).await;
+    let journal = Arc::new(FaultJournal::new(writer));
+    let at = Lsn(3);
+    let gate = journal.gate_append_reply(stream, E1, at);
+
+    // Neither a different position nor a refusal before issuing the selected
+    // append consumes the gate.
+    assert_eq!(
+        within(journal.append(stream, E1, Lsn(2), vec![record("earlier")])).await,
+        Ok(Lsn(2))
+    );
+    journal.inject(Call::Append, Fault::Unavailable);
+    assert_eq!(
+        within(journal.append(stream, E1, at, vec![record("chosen")])).await,
+        Err(JournalError::Unavailable)
+    );
+
+    let append = tokio::spawn({
+        let journal = journal.clone();
+        async move { journal.append(stream, E1, at, vec![record("chosen")]).await }
+    });
+    let paused = within(gate.reached()).await.unwrap();
+    assert_eq!(paused.result(), &Ok(at));
+    assert!(!append.is_finished());
+
+    let successor = cluster.journal(OTHER).unwrap();
+    let head = within(successor.head(stream)).await.unwrap();
+    assert_eq!(head, at);
+    let cut = within(successor.cut(stream, at)).await.unwrap();
+    cut.verify(cluster.anchor()).unwrap();
+    let page = within(successor.read(stream, at, 1, Duration::ZERO)).await.unwrap();
+    assert_eq!(page.records, [(at, record("chosen"))]);
+
+    assert!(paused.drop_reply());
+    assert_eq!(within(append).await.unwrap(), Err(JournalError::Unavailable));
+    let later = Lsn(4);
+    let gate = journal.gate_append_reply(stream, E1, later);
+    drop(gate);
+    assert_eq!(
+        within(journal.append(stream, E1, later, vec![record("pass through")])).await,
+        Ok(later)
+    );
+}
+
 // H8
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h8_conformance_passes_on_a_tls_cluster() {

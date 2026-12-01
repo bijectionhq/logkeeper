@@ -30,6 +30,10 @@
 //! fences the active writer and reconfigures the stream onto a spare, and
 //! spares, wiped keepers and rotated keys join the roster through
 //! journal-stream `Enroll` links.
+//!
+//! An exact [`FaultJournal::gate_append_reply`] waits for the real append
+//! result and holds it independently of the keeper state so a scenario can
+//! inspect durable evidence before delivering or losing the reply.
 
 mod clock;
 mod cluster;
@@ -38,4 +42,4 @@ mod faults;
 mod pki;
 
 pub use cluster::{Cluster, HARNESS_PRINCIPAL, Options, TIMED_PAYLOAD_BYTES, Tamper, tamper};
-pub use fault_journal::{Call, Fault, FaultJournal};
+pub use fault_journal::{AppendReplyGate, Call, Fault, FaultJournal, PausedAppendReply};
