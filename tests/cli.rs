@@ -404,10 +404,11 @@ impl Drop for Child {
     }
 }
 
-fn dev(dir: &std::path::Path) -> (Child, String) {
+fn dev(dir: &std::path::Path, flags: &[&str]) -> (Child, String) {
     let mut child = Child(
         Command::new(env!("CARGO_BIN_EXE_logkeeper"))
             .args(["dev", "--keepers", "3", "--dir", dir.to_str().unwrap()])
+            .args(flags)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -426,7 +427,7 @@ async fn dev_runs_loopback_keepers_from_a_directory() {
     let dir = tempfile::tempdir().unwrap();
     let (child, url) = tokio::task::spawn_blocking({
         let dir = dir.path().to_owned();
-        move || dev(&dir)
+        move || dev(&dir, &[])
     })
     .await
     .unwrap();
@@ -451,11 +452,46 @@ async fn dev_runs_loopback_keepers_from_a_directory() {
     // A second run reuses the keepers, their journal and their data.
     let (_child, again) = tokio::task::spawn_blocking({
         let dir = dir.path().to_owned();
-        move || dev(&dir)
+        move || dev(&dir, &[])
     })
     .await
     .unwrap();
     assert_eq!(again, url);
     let writer = open(&again, anchor);
     assert_eq!(writer.head(stream).await, Ok(Lsn(2)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_timed_serves_signed_quorum_clock_samples_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = Credentials::from_directory(&dir.path().join("clients").join("dev"));
+    let mut stream = None;
+    for flags in [&["--timed"][..], &[]] {
+        let (child, url) = tokio::task::spawn_blocking({
+            let dir = dir.path().to_owned();
+            move || dev(&dir, flags)
+        })
+        .await
+        .unwrap();
+        let anchor = Anchor::read(&mut std::fs::File::open(dir.path().join("anchor")).unwrap()).unwrap();
+        assert!(anchor.ensemble().iter().all(|member| member.attestation.is_some()));
+        let (transport, keepers) = TcpTransport::open(&url, &credentials, Duration::from_secs(5)).unwrap();
+        let writer = Writer::new(std::sync::Arc::new(transport), keepers, anchor).unwrap();
+        let application = match stream {
+            Some(stream) => stream,
+            None => {
+                let application = stream_with(&writer, 1).await;
+                stream = Some(application);
+                application
+            }
+        };
+        let clock = tokio::time::timeout(Duration::from_secs(10), writer.sample_clock(application))
+            .await.unwrap().unwrap();
+        assert_eq!(clock.quorum(), 2);
+        assert!(clock.bounds().len() >= clock.quorum());
+        for bound in clock.bounds() {
+            assert!(0 < bound.lower_micros && bound.lower_micros <= bound.upper_micros);
+        }
+        drop(child);
+    }
 }

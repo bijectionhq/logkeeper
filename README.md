@@ -28,6 +28,8 @@ Components:
 - `logkeeper journal init|enroll|retire` creates the journal and changes its roster.
 - `logkeeper repair --config FILE` runs the repairer, which reconfigures streams off lost keepers.
 - `logkeeper dev` starts loopback keepers for local development (feature `testing`).
+  Use `--timed` with a fresh directory to commission a signed test clock. The
+  directory's anchor retains that mode for subsequent starts.
 - `logkeeper::stream::writer::Writer` is the client; `logkeeper::stream::testing::Cluster` is the public test harness.
 
 Deployment is in [`deploy/`](deploy/) (Terraform module, image, alerts and dashboard). Proofs are in [`verification/`](verification/README.md).

@@ -357,7 +357,7 @@ mod prove;
 
 #[cfg(feature = "stream")]
 const DEV_USAGE: &str =
-    "Usage: logkeeper dev [--keepers N] --dir DIR [--principal urn:logkeeper:client:NAME]...";
+    "Usage: logkeeper dev [--keepers N] [--timed] --dir DIR [--principal urn:logkeeper:client:NAME]...";
 
 /// `logkeeper dev`: loopback keepers for local development (H7). Writes
 /// `url`, `anchor` and each principal's credentials under `DIR/clients/`,
@@ -371,15 +371,20 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     }
     #[cfg(feature = "testing")]
     {
+        use std::{fs::File, io::ErrorKind, path::Path};
+
+        use journal_history::Anchor;
         use logkeeper::stream::testing::{Cluster, Options};
 
         let mut keepers = 3;
+        let mut timed = false;
         let mut dir = None;
         let mut principals = Vec::new();
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "--keepers" => keepers = iter.next().ok_or(DEV_USAGE)?.parse()?,
+                "--timed" => timed = true,
                 "--dir" => dir = iter.next(),
                 "--principal" => principals.push(iter.next().ok_or(DEV_USAGE)?.clone()),
                 _ => return Err(DEV_USAGE.into()),
@@ -391,7 +396,23 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         if principals.is_empty() {
             principals.push("urn:logkeeper:client:dev".to_owned());
         }
+        match File::open(Path::new(dir).join("anchor")) {
+            Ok(mut file) => {
+                // The anchor certifies the attestation keys at initialization.
+                let anchor = Anchor::read(&mut file)?;
+                let commissioned = anchor.ensemble().iter().all(|member| member.attestation.is_some());
+                if timed && !commissioned {
+                    return Err("--timed needs a fresh or already timed dev directory".into());
+                }
+                timed = commissioned;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut options = Options::new(principals.clone()).directory(dir);
+        if timed {
+            options = options.timed();
+        }
         options.keepers = keepers;
         let mut cluster = Cluster::start(options).await?;
         for principal in &principals {

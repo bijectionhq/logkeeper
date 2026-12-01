@@ -1147,7 +1147,7 @@ Consumer: `journalUrl` (named entries, spares included) and `journalTrustAnchor`
 | `logkeeper journal init --url URL --tls DIR --out ANCHOR` | Once per journal. `URL` may omit the keeper UUIDs (`HOST:PORT` entries), since keepers mint their identities on first boot: init learns each UUID from the keeper's mutually authenticated certificate. Builds the journal genesis from the first three keepers' `Enrollment` replies, each with its admission, creates the journal stream on them, writes the anchor file (never over an existing one) and prints the named journal URL. `DIR` holds a writer's `certificate.pem`, `private-key.pem` and `ca.pem`. The Terraform module runs it through `deploy/init-journal.sh` and publishes `journal_url` and `anchor` (section 12.6). |
 | `logkeeper journal enroll\|retire --config FILE --keeper UUID` | Roster changes and key rotation (section 4.10). |
 | `logkeeper repair --config FILE [--lost UUID]` | Section 5.6. |
-| `logkeeper dev [--keepers 3] --dir DIR [--principal URI]...` | H7. Starts loopback keepers and writes `url`, `anchor` and client credentials (`DIR/clients/NAME/`) to `DIR`; a second run reuses them. Built with feature `testing`. |
+| `logkeeper dev [--keepers 3] [--timed] --dir DIR [--principal URI]...` | H7. Starts loopback keepers and writes `url`, `anchor` and client credentials (`DIR/clients/NAME/`) to `DIR`. `--timed` commissions a signed test clock when initializing a fresh directory. Subsequent runs reuse the directory and its anchor mode. Built with feature `testing`. |
 
 Deleted:
 - `admin`, `fence`, `recover`, `dump-segment`, `debug-bundle`, `clear-quarantine` and
