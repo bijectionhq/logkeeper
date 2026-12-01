@@ -495,3 +495,60 @@ async fn dev_timed_serves_signed_quorum_clock_samples_after_restart() {
         drop(child);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_timed_reloads_a_live_clock_offset_file() {
+    use journal_contract::JournalError;
+
+    const JUMP: i64 = 5_401_000_000;
+    fn wall_micros() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_micros().try_into().unwrap()
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let offset = scratch.path().join("offset-micros");
+    let replace_offset = |text: &str| {
+        let temp = offset.with_extension("tmp");
+        std::fs::write(&temp, text).unwrap();
+        std::fs::rename(temp, &offset).unwrap();
+    };
+    replace_offset("0\n");
+    let dir = scratch.path().join("dev");
+    let (_child, url) = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        let offset = offset.clone();
+        move || dev(&dir, &["--timed", "--clock-offset-file", offset.to_str().unwrap()])
+    }).await.unwrap();
+    let anchor = Anchor::read(&mut std::fs::File::open(dir.join("anchor")).unwrap()).unwrap();
+    let credentials = Credentials::from_directory(&dir.join("clients").join("dev"));
+    let (transport, keepers) = TcpTransport::open(&url, &credentials, Duration::from_secs(5)).unwrap();
+    let writer = Writer::new(std::sync::Arc::new(transport), keepers, anchor).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let sample = || async {
+        tokio::time::timeout(Duration::from_secs(10), writer.sample_clock(stream)).await.unwrap()
+    };
+    let started = wall_micros();
+    let baseline = sample().await.unwrap();
+    replace_offset(&format!("+{JUMP}\n"));
+    let shifted = sample().await.unwrap();
+    let elapsed = wall_micros() - started;
+    assert!(baseline.bounds().len() >= baseline.quorum());
+    assert!(shifted.bounds().len() >= shifted.quorum());
+    let mut deltas = Vec::new();
+    for after in shifted.bounds() {
+        let before = baseline.bounds().iter().find(|bound| bound.keeper == after.keeper).unwrap();
+        let delta = after.lower_micros - before.lower_micros;
+        assert!((JUMP..=JUMP + elapsed).contains(&delta), "unexpected signed delta {delta}");
+        assert_eq!(after.upper_micros - before.upper_micros, delta);
+        deltas.push(delta);
+    }
+    eprintln!("signed keeper clock deltas in microseconds {deltas:?}");
+    std::fs::remove_file(&offset).unwrap();
+    assert_eq!(sample().await, Err(JournalError::Unavailable));
+    for invalid in ["not a number\n", "9223372036854775807\n"] {
+        replace_offset(invalid);
+        assert_eq!(sample().await, Err(JournalError::Unavailable));
+    }
+    replace_offset("0\n");
+    assert!(sample().await.is_ok());
+}

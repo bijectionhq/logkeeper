@@ -357,7 +357,7 @@ mod prove;
 
 #[cfg(feature = "stream")]
 const DEV_USAGE: &str =
-    "Usage: logkeeper dev [--keepers N] [--timed] --dir DIR [--principal urn:logkeeper:client:NAME]...";
+    "Usage: logkeeper dev [--keepers N] [--timed [--clock-offset-file PATH]] --dir DIR [--principal urn:logkeeper:client:NAME]...";
 
 /// `logkeeper dev`: loopback keepers for local development (H7). Writes
 /// `url`, `anchor` and each principal's credentials under `DIR/clients/`,
@@ -371,13 +371,18 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     }
     #[cfg(feature = "testing")]
     {
-        use std::{fs::File, io::ErrorKind, path::Path};
+        use std::{
+            fs::File,
+            io::ErrorKind,
+            path::{Path, PathBuf},
+        };
 
         use journal_history::Anchor;
         use logkeeper::stream::testing::{Cluster, Options};
 
         let mut keepers = 3;
         let mut timed = false;
+        let mut clock_offset_file = None;
         let mut dir = None;
         let mut principals = Vec::new();
         let mut iter = args.iter();
@@ -385,6 +390,9 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
             match flag.as_str() {
                 "--keepers" => keepers = iter.next().ok_or(DEV_USAGE)?.parse()?,
                 "--timed" => timed = true,
+                "--clock-offset-file" => {
+                    clock_offset_file = Some(PathBuf::from(iter.next().ok_or(DEV_USAGE)?));
+                }
                 "--dir" => dir = iter.next(),
                 "--principal" => principals.push(iter.next().ok_or(DEV_USAGE)?.clone()),
                 _ => return Err(DEV_USAGE.into()),
@@ -414,7 +422,10 @@ async fn dev(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
             options = options.timed();
         }
         options.keepers = keepers;
-        let mut cluster = Cluster::start(options).await?;
+        let mut cluster = match clock_offset_file {
+            Some(path) => Cluster::start_with_clock_offset_file(options, path).await?,
+            None => Cluster::start(options).await?,
+        };
         for principal in &principals {
             let credentials = cluster.credentials(principal)?;
             eprintln!(

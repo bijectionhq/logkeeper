@@ -222,17 +222,30 @@ pub struct Cluster {
 impl Cluster {
     /// Keepers on loopback TLS (H1).
     pub async fn start(options: Options) -> io::Result<Self> {
-        Self::launch(options, false).await
+        Self::launch(options, false, None).await
+    }
+
+    /// Timed loopback keepers whose test clock reads a signed decimal offset
+    /// in microseconds on each sample. An invalid or missing file disables samples.
+    pub async fn start_with_clock_offset_file(options: Options, path: PathBuf) -> io::Result<Self> {
+        if !options.timed {
+            return Err(invalid("a clock offset file requires timed keepers"));
+        }
+        Self::launch(options, false, Some(path)).await
     }
 
     /// The same keepers behind a socketless in-memory transport (H2). Its
     /// keepers keep their WAL in a temporary directory, as a test cluster
     /// does; a seed fixes every identity, key and the journal ID.
     pub async fn in_memory(options: Options) -> io::Result<Self> {
-        Self::launch(options, true).await
+        Self::launch(options, true, None).await
     }
 
-    async fn launch(mut options: Options, memory: bool) -> io::Result<Self> {
+    async fn launch(
+        mut options: Options,
+        memory: bool,
+        clock_offset_file: Option<PathBuf>,
+    ) -> io::Result<Self> {
         if options.keepers < 3 || options.zones.is_empty() {
             return Err(invalid("a cluster needs three keepers and a zone"));
         }
@@ -262,6 +275,7 @@ impl Cluster {
                     .receiver_certificate_sha256
                     .unwrap_or_else(|| derive(options.seed, "receiver-certificate")),
                 offset: Default::default(),
+                offset_file: clock_offset_file,
                 late: Default::default(),
             })
         });

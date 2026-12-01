@@ -1,8 +1,13 @@
 //! A commissioned test clock for timed originals (H4).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicI64, AtomicU32, Ordering},
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicU32, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -20,6 +25,7 @@ pub const BOUND_ERROR_MICROS: i64 = 1_000;
 pub(super) struct Shared {
     pub certificate: [u8; 32],
     pub offset: AtomicI64,
+    pub offset_file: Option<PathBuf>,
     pub late: AtomicU32,
 }
 
@@ -30,6 +36,22 @@ pub(super) struct Clock {
 }
 
 impl Clock {
+    fn now_micros(&self) -> Option<i64> {
+        let file_offset = match &self.shared.offset_file {
+            Some(path) => fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()?,
+            None => 0,
+        };
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_micros(),
+        )
+        .ok()?;
+        now.checked_add(self.shared.offset.load(Ordering::SeqCst))?
+            .checked_add(file_offset)
+    }
+
     pub(super) fn public_key(&self) -> [u8; 32] {
         self.key
             .public_key()
@@ -45,6 +67,7 @@ impl TimedOriginalClock for Clock {
     }
 
     fn sync_upper_micros(&self, original: &TimedOriginal) -> Option<i64> {
+        let now = self.now_micros()?;
         // A late sample lands on the cutoff, which an original must precede.
         let late = self
             .shared
@@ -56,24 +79,15 @@ impl TimedOriginalClock for Clock {
         if late {
             return Some(original.exclusive_cutoff_micros);
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_micros();
-        i64::try_from(now)
-            .ok()?
-            .checked_add(self.shared.offset.load(Ordering::SeqCst))
+        Some(now)
     }
 
     fn bounds_micros(&self, _: StreamId, _: &[u8; 32]) -> Option<(i64, i64)> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_micros();
-        let now = i64::try_from(now)
-            .ok()?
-            .checked_add(self.shared.offset.load(Ordering::SeqCst))?;
-        Some((now - BOUND_ERROR_MICROS, now + BOUND_ERROR_MICROS))
+        let now = self.now_micros()?;
+        Some((
+            now.checked_sub(BOUND_ERROR_MICROS)?,
+            now.checked_add(BOUND_ERROR_MICROS)?,
+        ))
     }
 
     fn sign(&self, statement: &[u8]) -> Option<[u8; 64]> {
