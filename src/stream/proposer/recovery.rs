@@ -152,6 +152,7 @@ pub(in crate::stream) struct Recovery {
     links: Vec<Link>,
     /// This seal's `Seal` link, after the chosen history's chain tail.
     seal: Option<Link>,
+    closed: bool,
     /// The ensemble governing the entries after the chosen history: its
     /// lanes receive this seal's link and later appends.
     ensemble: [KeeperId; 3],
@@ -220,6 +221,7 @@ impl Recovery {
             history,
             links: Vec::new(),
             seal: None,
+            closed: false,
         })
     }
 
@@ -251,7 +253,7 @@ impl Recovery {
 
     /// Adopt the chosen history's links and append this seal's `Seal` link
     /// after them. `tip` is the digest of the chain tail's link.
-    pub(in crate::stream) fn adopt(&mut self, links: Vec<Link>, tip: Digest) -> Result<()> {
+    pub(in crate::stream) fn adopt(&mut self, links: Vec<Link>, tip: Digest, close: bool) -> Result<()> {
         let contiguous = links
             .iter()
             .enumerate()
@@ -276,19 +278,35 @@ impl Recovery {
                 },
             );
         }
+        let closed = links.iter().find(|link| matches!(link.kind, LinkKind::Close { .. }));
+        if let Some(link) = closed {
+            let LinkKind::Close { floor, .. } = link.kind else { unreachable!() };
+            if link.at != self.history.tail || self.retained.floor > floor {
+                return Err(JournalError::Corrupted);
+            }
+        }
+        let proposal = self.election.proposal;
+        let identity = self.election.identity.clone();
+        let kind = if close && closed.is_none() {
+            LinkKind::Close { proposal, identity, floor: self.retained.floor }
+        } else {
+            LinkKind::Seal { proposal, identity }
+        };
+        self.closed = close || closed.is_some();
         self.seal = Some(Link {
             stream: self.election.stream,
             index: LinkIndex(self.history.chain_tail.0 + 1),
             previous: tip,
             epoch: self.epoch,
             at: self.history.tail,
-            kind: LinkKind::Seal {
-                proposal: self.election.proposal,
-                identity: self.election.identity.clone(),
-            },
+            kind,
         });
         self.links = links;
         Ok(())
+    }
+
+    pub(in crate::stream) fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// The chosen history's links, from link 1 through its chain tail.
@@ -341,7 +359,7 @@ impl Recovery {
             .iter()
             .chain(self.seal.iter())
             .rev()
-            .find(|link| link.at < at && matches!(link.kind, LinkKind::Seal { .. }))
+            .find(|link| link.at < at && matches!(link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. }))
             .map(|link| link.epoch)
     }
 
@@ -889,7 +907,7 @@ mod tests {
         let views = vec![(ENSEMBLE[0], view(0, 2)), (ENSEMBLE[2], view(0, 1))];
         let mut recovery = Recovery::choose(election(), views).unwrap();
         assert_eq!(recovery.source(), ENSEMBLE[0]);
-        recovery.adopt(links(), links()[1].digest()).unwrap();
+        recovery.adopt(links(), links()[1].digest(), false).unwrap();
         let named = recovery.named(ENSEMBLE);
         let incoming = [ENSEMBLE[0], ENSEMBLE[1], JOINER];
         assert_eq!(named, [ENSEMBLE, incoming]);
@@ -900,7 +918,7 @@ mod tests {
         let mut views = recovery.views().to_vec();
         views.push((JOINER, view(0, 2)));
         let mut recovery = Recovery::choose(election(), views).unwrap();
-        recovery.adopt(links(), links()[1].digest()).unwrap();
+        recovery.adopt(links(), links()[1].digest(), false).unwrap();
         assert!(recovery.quorate(&named));
         assert_eq!(
             recovery.ensemble(),

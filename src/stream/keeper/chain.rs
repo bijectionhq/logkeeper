@@ -139,6 +139,7 @@ mod implementation {
         roster: Arc<[CertifiedLink]>,
         links: Vec<CertifiedLink>,
         digests: Vec<Digest>,
+        close: Option<LinkIndex>,
         // Only Reconfigure links change the placement.
         placements: Vec<(LinkIndex, Ensemble)>,
     }
@@ -165,6 +166,7 @@ mod implementation {
                 roster: roster.into(),
                 links: Vec::new(),
                 digests: Vec::new(),
+                close: None,
                 placements: Vec::new(),
             })
         }
@@ -285,6 +287,14 @@ mod implementation {
                 .map(|offset| LinkIndex(offset as u64 + 1))
         }
 
+        pub(crate) fn closed_cut(&self) -> Option<(Lsn, Lsn)> {
+            let close = &self.link(self.close?)?.link;
+            let LinkKind::Close { floor, .. } = close.kind else {
+                unreachable!("the close index points to a Close link");
+            };
+            Some((close.at, floor))
+        }
+
         /// The epoch of the record at `at`: that of the last `Seal` link through
         /// `through` positioned before it.
         pub(crate) fn epoch_of(&self, at: Lsn, through: LinkIndex) -> Option<Epoch> {
@@ -292,7 +302,7 @@ mod implementation {
                 .iter()
                 .take(through.0 as usize)
                 .rev()
-                .find(|link| link.link.at < at && matches!(link.link.kind, LinkKind::Seal { .. }))
+                .find(|link| link.link.at < at && matches!(link.link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. }))
                 .map(|link| link.link.epoch)
         }
 
@@ -311,6 +321,9 @@ mod implementation {
                     .ok_or_else(|| invalid("invalid reconfiguration slot"))? = *member;
                 self.placements.push((LinkIndex(self.tail().0 + 1), ensemble));
             }
+            if matches!(link.link.kind, LinkKind::Close { .. }) {
+                self.close = Some(link.link.index);
+            }
             self.digests.push(link.link.digest());
             self.links.push(link);
             Ok(())
@@ -319,6 +332,7 @@ mod implementation {
         /// Keep links `1..=index`.
         pub(crate) fn truncate(&mut self, index: LinkIndex) {
             self.links.truncate(index.0 as usize);
+            self.close = self.close.filter(|close| *close <= index);
             self.digests.truncate(index.0 as usize);
             self.placements
                 .truncate(self.placements.partition_point(|(at, _)| *at <= index));

@@ -18,7 +18,7 @@ use crate::stream::{
 
 /// Elect the history to adopt at `epoch`, learn its links, and promise every
 /// ensemble those links name (section 5.5), re-ranking as promises arrive.
-pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Chosen> {
+pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: bool) -> Result<Chosen> {
     let chain_head = stream.chain_head();
     let election = Election::new(
         stream.id,
@@ -38,7 +38,7 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch) -> Result<Cho
     let mut asked: Vec<KeeperId> = stream.ensemble().to_vec();
     loop {
         let (links, tip) = adopted(io, &recovery, stream).await?;
-        recovery.adopt(links, tip)?;
+        recovery.adopt(links, tip, close)?;
         let named = recovery.named(stream.ensemble());
         if recovery.quorate(&named) {
             return Ok(Chosen::History(recovery));

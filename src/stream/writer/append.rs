@@ -251,6 +251,9 @@ impl Active {
     /// batch commits as a prefix: a definite error means no record committed,
     /// and `Unavailable` means any prefix may have.
     pub(super) async fn append_batch(&self, at: Lsn, entries: Vec<Entry>) -> Result<Lsn> {
+        if self.recovery.is_closed() {
+            return Err(JournalError::Conflict { head: self.head() });
+        }
         let mut change = self.change.subscribe();
         let mut waits = Vec::with_capacity(entries.len());
         let mut next = 0;
@@ -451,6 +454,9 @@ impl Active {
     }
 
     pub(super) fn reserve_timed(&self, original: TimedOriginal) -> Result<()> {
+        if self.recovery.is_closed() {
+            return Err(JournalError::Conflict { head: self.head() });
+        }
         self.state.lock().proposer.reserve_timed(original)
     }
 

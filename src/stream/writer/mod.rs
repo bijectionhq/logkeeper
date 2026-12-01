@@ -271,11 +271,18 @@ impl Writer {
     }
 
     async fn seal_stream(&self, stream: &Arc<Stream>, epoch: Epoch) -> Result<Lsn> {
+        self.seal_stream_as(stream, epoch, false).await
+    }
+
+    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: bool) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
         let active = stream.active.lock().clone();
         let newer = match &active {
             Some(active) if active.epoch > epoch => Some(active.epoch),
             Some(active) if active.epoch == epoch => {
+                if close && !active.recovery.is_closed() {
+                    return Err(JournalError::Fenced { current: epoch });
+                }
                 active.retry_lanes();
                 return head::check(&self.io, stream, Some(active.clone())).await;
             }
@@ -291,8 +298,13 @@ impl Writer {
                 .current_fence(stream.id, stream.ensemble(), known)
                 .await);
         }
+        if let Some(selected) = recovery.as_ref()
+            && selected.epoch == epoch && close && !selected.is_closed()
+        {
+            return Err(JournalError::Fenced { current: epoch });
+        }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
-            match recovery::choose(&self.io, stream, epoch).await? {
+            match recovery::choose(&self.io, stream, epoch, close).await? {
                 Chosen::History(history) => *recovery = Some(history),
                 Chosen::Stale(reports) => {
                     // Members hold a newer committed chain. Follow it as far as
@@ -348,6 +360,48 @@ impl Writer {
             }),
             _ => Err(JournalError::Unavailable),
         }
+    }
+
+    /// Publish the final record head of a data stream and pin its retained floor.
+    /// Retries return the same head, including after a new writer takes over.
+    pub async fn close(&self, stream: StreamId) -> Result<Lsn> {
+        if stream == self.anchor.stream() {
+            return Err(JournalError::Conflict { head: Lsn(0) });
+        }
+        const CLOSE_ATTEMPTS: usize = 4;
+        for attempt in 0..=CLOSE_ATTEMPTS {
+            let known = self.chain_of(stream).await?;
+            let tip = known.chain.checkpoint();
+            if tip.deleted {
+                return Err(JournalError::Deleted);
+            }
+            if journal_history::StreamGenesis::is_namespace(&known.genesis) {
+                return Err(JournalError::Conflict { head: tip.at });
+            }
+            if tip.closed_floor.is_some() {
+                return Ok(tip.at);
+            }
+            if attempt == CLOSE_ATTEMPTS {
+                break;
+            }
+            let sealed = self
+                .following(stream, |stream| async move {
+                    let current = self.promised(&stream).await?;
+                    let epoch = Epoch(current.0.checked_add(1).ok_or(JournalError::Unavailable)?);
+                    if let Some(policy) = &self.seal_policy {
+                        policy.authorize(stream.id, epoch, self.io.transport.identity())?;
+                    }
+                    self.seal_stream_as(&stream, epoch, true).await
+                })
+                .await;
+            if !matches!(
+                sealed,
+                Ok(_) | Err(JournalError::Fenced { .. } | JournalError::Unavailable)
+            ) {
+                return sealed;
+            }
+        }
+        Err(JournalError::Unavailable)
     }
 
     /// Read a fresh published prefix with its retained floor and bookmark.

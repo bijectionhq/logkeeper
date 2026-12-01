@@ -633,6 +633,14 @@ pub(super) fn decide(
         // Leave room for the terminal split even when a claim exhausts this range.
         limits.stream_quota_bytes = limits.stream_quota_bytes.saturating_sub(1024);
     }
+    if let Request::Trim { epoch, through, .. } = request
+        && let Some(state) = state.filter(|state| !state.deleted)
+        && rules::promised(&state.view, *epoch, identity)
+        && state.view.synced == Some(*epoch)
+        && state.chain.as_ref().and_then(Chain::closed_cut).is_some_and(|(_, floor)| *through >= floor)
+    {
+        return Ok(Decision::Reply(Reply::Refused(Refusal::Conflict { head: state.view.head })));
+    }
     let decision = rules::decide(&view, request, &limits);
     Ok(match (decision, state) {
         (Decision::Reply(Reply::Checked(mut checked)), Some(state)) => {
@@ -1008,7 +1016,7 @@ impl Stream {
             for link in &links[first..limit.max(first)] {
                 let link = &link.link;
                 let extra = match &link.kind {
-                    LinkKind::Seal { identity, .. } => identity.as_str().len(),
+                    LinkKind::Seal { identity, .. } | LinkKind::Close { identity, .. } => identity.as_str().len(),
                     LinkKind::Reconfigure { admission, .. } => {
                         size_of_val(admission.path.as_slice())
                     }
@@ -1247,6 +1255,9 @@ impl Stream {
                     if chain.delete().is_some() {
                         return Ok(Err(Refusal::Deleted));
                     }
+                    if chain.closed_cut().is_some() {
+                        return Ok(Err(conflict));
+                    }
                     if opening_namespace {
                         if evidence.is_some() || !self.valid_opening(*at, stored, &openings, None, reader)? {
                             return Ok(Err(Refusal::Unauthorized));
@@ -1277,7 +1288,10 @@ impl Stream {
                         }
                         continue;
                     }
-                    if !chain::follows(chain, link, tail) {
+                    if matches!(link.kind, LinkKind::Close { .. })
+                        || !chain::follows(chain, link, tail)
+                        || chain.closed_cut().is_some_and(|(closed, _)| link.at != closed)
+                    {
                         return Ok(Err(conflict));
                     }
                     let seal = match &link.kind {
@@ -1347,7 +1361,9 @@ impl Stream {
             })
             .collect();
         let opening_namespace = self.opening_namespace();
-        if opening_namespace && (floor != Lsn(1) || links.iter().any(|link| link.kind == LinkKind::Delete)) {
+        if opening_namespace && (floor != Lsn(1)
+            || links.iter().any(|link| matches!(link.kind, LinkKind::Delete | LinkKind::Close { .. })))
+        {
             return Ok(Err(Refusal::Unauthorized));
         }
         let Some(chain) = &self.chain else {
@@ -1357,6 +1373,18 @@ impl Stream {
         let Some(image) = merge(chain, view.chain_head, staged, &links, epoch) else {
             return Ok(Err(conflict));
         };
+        if let Some((closed, retained_floor)) = image.closed_cut()
+            && (last > closed || self.staged_floor(floor).max(view.floor) > retained_floor)
+        {
+            return Ok(Err(conflict));
+        }
+        let promise = view.promised.as_ref().expect("promised sync");
+        if links.iter().any(|link| {
+            matches!(&link.kind, LinkKind::Close { identity, proposal, .. }
+                if link.epoch == epoch && (*identity != promise.1 || *proposal != promise.2))
+        }) {
+            return Ok(Err(Refusal::Unauthorized));
+        }
         // An already synced copy accepts only a retry of its own history.
         let synced_links = view.synced != Some(epoch)
             || links.iter().all(|link| {
@@ -1850,6 +1878,7 @@ fn cut(chain: &Chain, head: Lsn, chain_head: LinkIndex, tail: Lsn) -> bool {
     };
     let next = chain.next_at(chain_head);
     head <= tail
+        && chain.closed_cut().is_none_or(|(closed, _)| head <= closed)
         && chain::publication_cut(
             head.0,
             chain_head.0,
@@ -1927,6 +1956,11 @@ fn merge(
             || link.at < previous
             || link.epoch > epoch
             || image.delete().is_some()
+            || image.closed_cut().is_some_and(|(closed, _)| link.at != closed)
+            || (matches!(link.kind, LinkKind::Close { floor, .. }
+                if image.journal() || image.closed_cut().is_some() || floor.0 == 0
+                    || floor.0 - 1 > link.at.0
+                    || image.link(image.tail()).is_some_and(|previous| previous.link.epoch >= link.epoch)))
             || (!image.journal()
                 && matches!(link.kind, LinkKind::Enroll { .. } | LinkKind::Retire { .. }))
         {

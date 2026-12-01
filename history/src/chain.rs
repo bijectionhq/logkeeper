@@ -41,6 +41,8 @@ pub enum LinkKind {
         member: Member,
         admission: Share,
     },
+    /// Seals a new epoch at the permanent record head and pins the retained floor.
+    Close { proposal: u128, identity: Identity, floor: Lsn },
     /// Terminal. `at` is the final size.
     Delete,
     /// Journal stream only: adds a keeper or rotates its keys.
@@ -72,6 +74,12 @@ impl Link {
                 put_u8(&mut out, *slot);
                 member.put(&mut out);
                 admission.put(&mut out);
+            }
+            LinkKind::Close { proposal, identity, floor } => {
+                put_u8(&mut out, 6);
+                put_u128(&mut out, *proposal);
+                put_short(&mut out, identity.as_str().as_bytes());
+                put_u64(&mut out, floor.0);
             }
             LinkKind::Delete => put_u8(&mut out, 3),
             LinkKind::Enroll { member, zone } => {
@@ -117,6 +125,13 @@ impl Link {
             },
             5 => LinkKind::Retire {
                 keeper: KeeperId(input.u128()?),
+            },
+            6 => LinkKind::Close {
+                proposal: input.u128()?,
+                identity: Identity::from(
+                    std::str::from_utf8(input.short()?).map_err(|_| ProofError::Encoding)?,
+                ),
+                floor: Lsn(input.u64()?),
             },
             _ => return Err(ProofError::Encoding),
         };
@@ -185,6 +200,7 @@ pub struct Checkpoint {
     pub epoch: Epoch,
     pub at: Lsn,
     pub deleted: bool,
+    pub closed_floor: Option<Lsn>,
 }
 
 impl Checkpoint {
@@ -199,7 +215,10 @@ impl Checkpoint {
         }
         put_u64(&mut out, self.epoch.0);
         put_u64(&mut out, self.at.0);
-        put_u8(&mut out, u8::from(self.deleted));
+        put_u8(&mut out, u8::from(self.deleted) | (u8::from(self.closed_floor.is_some()) << 1));
+        if let Some(floor) = self.closed_floor {
+            put_u64(&mut out, floor.0);
+        }
         Sha256::digest(out).into()
     }
 }
@@ -229,6 +248,7 @@ impl Chain {
             epoch: Epoch(0),
             at: Lsn(0),
             deleted: false,
+            closed_floor: None,
         })
     }
 
@@ -272,6 +292,7 @@ impl Chain {
             || link.index.0 != state.index.0 + 1
             || link.previous != state.digest
             || link.at < state.at
+            || (state.closed_floor.is_some() && link.at != state.at)
         {
             return Err(ProofError::Link);
         }
@@ -285,6 +306,16 @@ impl Chain {
         };
         let same_epoch = link.epoch == state.epoch;
         match (&link.kind, roster) {
+            (LinkKind::Close { floor, .. }, None)
+                if state.closed_floor.is_none()
+                    && link.epoch > state.epoch
+                    && floor.0 != 0
+                    && floor.0 - 1 <= link.at.0 =>
+            {
+                next.epoch = link.epoch;
+                next.closed_floor = Some(*floor);
+            }
+            (LinkKind::Close { .. }, _) => return Err(ProofError::Link),
             (LinkKind::Seal { .. }, _) => {
                 if link.epoch <= state.epoch {
                     return Err(ProofError::Link);
@@ -343,7 +374,7 @@ impl Chain {
             || head.digest != state.digest
             || Lsn(head.size) < state.at
             || (head.size == 0) != (head.root == crate::merkle::empty_root())
-            || (state.deleted && Lsn(head.size) != state.at)
+            || ((state.deleted || state.closed_floor.is_some()) && Lsn(head.size) != state.at)
         {
             return Err(ProofError::Head);
         }

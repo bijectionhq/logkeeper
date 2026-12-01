@@ -230,6 +230,7 @@ fn kind(kind: &LinkKind) -> String {
         LinkKind::Reconfigure { slot, member, .. } => {
             format!("reconfigure slot {slot} to {}", keeper_name(member.keeper))
         }
+        LinkKind::Close { identity, floor, .. } => format!("close by {} at floor {}", identity.as_str(), floor.0),
         LinkKind::Delete => "delete".to_owned(),
         LinkKind::Enroll { member, zone } => {
             format!("enroll {} in {zone}", keeper_name(member.keeper))

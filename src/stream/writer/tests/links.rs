@@ -111,3 +111,155 @@ async fn delete_commits_a_delete_link_at_the_final_head() {
         Err(journal_contract::JournalError::Deleted)
     );
 }
+
+#[tokio::test]
+async fn closing_a_stream_pins_its_readable_cut_across_restart_and_new_epochs() {
+    use journal_contract::{Epoch, JournalError};
+    use journal_history::History;
+
+    use crate::stream::{
+        testing::{Cluster, Options},
+        wire::{Entry, Refusal},
+    };
+
+    const SOURCE: &str = "urn:logkeeper:client:source";
+    const CLOSER: &str = "urn:logkeeper:client:closer";
+    let mut cluster = Cluster::in_memory(Options::new([SOURCE, CLOSER])).await.unwrap();
+    let source = cluster.journal(SOURCE).unwrap();
+    let closer = cluster.journal(CLOSER).unwrap();
+    let stream = source.create(cluster.genesis(710)).await.unwrap();
+    source.seal(stream, E1).await.unwrap();
+    for at in 1..=2 {
+        source.append(stream, E1, Lsn(at), vec![record("retained")]).await.unwrap();
+    }
+    source.trim(stream, E1, Lsn(1)).await.unwrap();
+
+    let (racing, close) = tokio::join!(
+        source.append(stream, E1, Lsn(3), vec![record("racing")]),
+        closer.close(stream),
+    );
+    let cut = close.unwrap();
+    assert!(cut == Lsn(2) || cut == Lsn(3));
+    match racing {
+        Ok(at) => assert_eq!(at, cut),
+        Err(JournalError::Fenced { .. } | JournalError::Conflict { .. }) => assert_eq!(cut, Lsn(2)),
+        Err(JournalError::Unavailable) => (),
+        Err(error) => panic!("unexpected append outcome: {error}"),
+    }
+    let next = Lsn(cut.0 + 1);
+    assert!(source.append(stream, E1, next, vec![record("stale")]).await.is_err());
+    drop(closer);
+
+    for keeper in cluster.keepers() {
+        cluster.stop(keeper).await.unwrap();
+        cluster.restart(keeper).await.unwrap();
+    }
+    let successor = cluster.journal(CLOSER).unwrap();
+    assert_eq!(successor.close(stream).await.unwrap(), cut);
+    let epoch = Epoch(100);
+    assert_eq!(successor.seal(stream, epoch).await.unwrap(), cut);
+    assert_eq!(successor.append(stream, epoch, next, vec![record("late")]).await,
+        Err(JournalError::Conflict { head: cut }));
+    let transport = cluster.transport(CLOSER).unwrap();
+    let mut refusals = 0;
+    for keeper in cluster.keepers() {
+        let reply = transport.call(keeper, Request::Append {
+            stream, epoch, at: next, entries: vec![Entry::Records(vec![record("late")])],
+            head: cut, chain_head: LinkIndex(0), certified: None,
+        }).await.unwrap();
+        if matches!(reply, Reply::Refused(Refusal::Conflict { head }) if head == cut) {
+            refusals += 1;
+        }
+    }
+    assert!(refusals >= 2);
+    assert_eq!(successor.trim(stream, epoch, Lsn(2)).await, Err(JournalError::Conflict { head: cut }));
+    let (authority, _) = successor.verified_authority(stream).await.unwrap();
+    let checkpoint = authority.verify(cluster.anchor(), stream).unwrap().checkpoint();
+    assert_eq!((checkpoint.at, checkpoint.closed_floor), (cut, Some(Lsn(2))));
+    let proof = successor.cut(stream, cut).await.unwrap();
+    proof.verify(cluster.anchor()).unwrap();
+    assert_eq!(proof.end(), cut);
+    let page = successor.read(stream, Lsn(2), 3, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(page.records.len() as u64, cut.0 - 1);
+    assert_eq!(page.records[0], (Lsn(2), record("retained")));
+    if cut == Lsn(3) {
+        assert_eq!(page.records[1], (Lsn(3), record("racing")));
+    }
+    successor.delete(stream).await.unwrap();
+    assert_eq!(successor.head(stream).await, Err(JournalError::Deleted));
+    let namespace = successor.create(successor.namespace_genesis().await.unwrap()).await.unwrap();
+    assert_eq!(successor.close(namespace).await, Err(JournalError::Conflict { head: Lsn(0) }));
+    assert_eq!(successor.seal(namespace, E1).await.unwrap(), Lsn(0));
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_a_stream_recovers_a_close_committed_before_the_reply_was_lost() {
+    use std::{collections::HashSet, future::pending, sync::Arc, time::Duration};
+
+    use journal_contract::{BoxFuture, Identity, StreamId};
+    use parking_lot::Mutex;
+    use tokio::sync::Semaphore;
+
+    use crate::stream::{
+        testing::{Cluster, Options},
+        wire::{KeeperId, TransportError},
+        writer::Writer,
+    };
+
+    struct LoseCloseReply {
+        inner: Arc<dyn Transport>,
+        stream: StreamId,
+        committed: Arc<Semaphore>,
+        responded: Mutex<HashSet<KeeperId>>,
+    }
+
+    impl Transport for LoseCloseReply {
+        fn identity(&self) -> &Identity {
+            self.inner.identity()
+        }
+
+        fn call(
+            &self, keeper: KeeperId, request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            Box::pin(async move {
+                let closing = matches!(&request,
+                    Request::Append { stream, entries, chain_head: LinkIndex(2), .. }
+                        if *stream == self.stream && entries.is_empty());
+                let reply = self.inner.call(keeper, request).await?;
+                if closing && matches!(reply, Reply::Appended { .. }) {
+                    if self.responded.lock().insert(keeper) {
+                        self.committed.add_permits(1);
+                    }
+                    return pending().await;
+                }
+                Ok(reply)
+            })
+        }
+    }
+
+    const SOURCE: &str = "urn:logkeeper:client:source";
+    const CLOSER: &str = "urn:logkeeper:client:closer";
+    let mut cluster = Cluster::in_memory(Options::new([SOURCE, CLOSER])).await.unwrap();
+    let source = cluster.journal(SOURCE).unwrap();
+    let stream = source.create(cluster.genesis(711)).await.unwrap();
+    source.seal(stream, E1).await.unwrap();
+    source.append(stream, E1, Lsn(1), vec![record("acknowledged")]).await.unwrap();
+
+    let committed = Arc::new(Semaphore::new(0));
+    let keeper_transport = cluster.transport(CLOSER).unwrap();
+    let transport = LoseCloseReply { inner: keeper_transport, stream, committed: committed.clone(), responded: Mutex::default() };
+    let closer = Writer::new(Arc::new(transport), cluster.keepers(), cluster.anchor().clone()).unwrap();
+    let lost = tokio::spawn(async move { closer.close(stream).await });
+    tokio::time::timeout(Duration::from_secs(3), committed.acquire_many(2)).await.unwrap().unwrap().forget();
+    assert!(!lost.is_finished());
+    lost.abort();
+    assert!(lost.await.unwrap_err().is_cancelled());
+
+    let successor = cluster.journal(CLOSER).unwrap();
+    assert_eq!(successor.close(stream).await.unwrap(), Lsn(1));
+    let (authority, _) = successor.verified_authority(stream).await.unwrap();
+    assert_eq!(authority.links.len(), 2);
+    assert!(matches!(authority.links[1].link.kind, LinkKind::Close { .. }));
+    cluster.shutdown().await.unwrap();
+}

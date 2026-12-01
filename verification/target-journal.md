@@ -285,6 +285,7 @@ digest(n)  = SHA-256(Link n)
   3 Delete       body = (empty)
   4 Enroll       body = Member ‖ zone_len: u8 ‖ zone          (journal stream only)
   5 Retire       body = keeper: u128                          (journal stream only)
+  6 Close        body = proposal: u128 ‖ identity_len: u16 ‖ identity ‖ floor: u64
 ```
 
 The fields cover these facts:
@@ -294,6 +295,11 @@ The fields cover these facts:
   `at` is the adopted tail, so later records are that epoch's.
 - **Reconfigure** binds one slot change and the joiner's admission. A key rotation is a
   `Reconfigure` that keeps the keeper and changes its key.
+- **Close** seals a data stream at its permanent record head and binds its retained floor.
+  The keeper accepts it in the chosen history's Sync, then signs it once publication commits the cut.
+  Once accepted, it prevents record extension and further floor advancement while it remains in that keeper's chain.
+  Recovery may supersede an uncommitted close under the ordinary seal rules.
+  Recovery, repair and deletion after a committed close use the same head, and the retained records and proofs remain readable until deletion.
 - **Delete** is terminal. Its `at` is the final size.
 
 A `Leaf` is `{ stream, at, writer_epoch, payload_sha256, timing }`, domain
@@ -1178,6 +1184,9 @@ pub enum JournalError { Fenced { current: Epoch }, Conflict { head: Lsn }, Trimm
   structure belongs to `journal-history`, so the reference journals accept any bytes.
 - `create` is idempotent: an identical genesis returns the same ID. A genesis whose
   stream was deleted returns `Deleted`.
+- The signed writer's `close(stream)` returns the head of the quorum-certified Close link for a data stream.
+  A retry, including from a fresh writer after a lost reply, returns that head.
+  A later seal can maintain placement or delete the stream, and cannot grant permission to add records.
 - `delete` commits a `Delete` link. A writer without an epoch first seals at
   `promised + 1`.
 - `Corrupted` means served data failed verification.
