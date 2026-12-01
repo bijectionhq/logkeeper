@@ -1,3 +1,5 @@
+use journal_contract::Journal;
+
 use super::*;
 
 #[tokio::test(start_paused = true)]
@@ -280,6 +282,46 @@ async fn wire_guards() {
         ),
         "a synced learner refused an append",
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_old_append_is_fenced_after_live_handoff() {
+    let network = Network::new(0, Limits::default());
+    let old = writer(&network, &OLD, ENSEMBLE);
+    let successor = writer(&network, &NEW, ENSEMBLE);
+    let observer = writer(&network, &READER, ENSEMBLE);
+    let target = ENSEMBLE[0];
+    let first = Bytes::from_static(b"before-handoff");
+    let second = Bytes::from_static(b"after-handoff");
+    assert_eq!(old.create(STREAM_GENESIS.clone()).await, Ok(*STREAM));
+    assert_eq!(old.seal(*STREAM, E1).await, Ok(Lsn(0)));
+    assert_eq!(old.append(*STREAM, E1, Lsn(1), vec![first.clone()]).await, Ok(Lsn(1)));
+    let (arrived, resume) = network.pause_next_append(target, &OLD);
+    let old_client = network.client(&OLD);
+    let queued = tokio::spawn(async move {
+        old_client.call(target, Request::Append {
+            stream: *STREAM, epoch: E1, at: Lsn(2),
+            entries: records_entries(vec![Bytes::from_static(b"queued-stale")]),
+            head: Lsn(1), chain_head: LinkIndex(1), certified: None,
+        }).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), arrived).await.unwrap().unwrap();
+    assert!(!queued.is_finished());
+    assert_eq!(successor.seal(*STREAM, E2).await, Ok(Lsn(1)));
+    assert_eq!(successor.append(*STREAM, E2, Lsn(2), vec![second.clone()]).await, Ok(Lsn(2)));
+    let reader = network.client(&READER);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(reader.call(target, Request::Check { stream: *STREAM, epoch: Epoch(0) }).await,
+                Ok(Reply::Checked(view)) if view.promised.as_ref().is_some_and(|(epoch, _, _)| *epoch == E2)) {
+                break;
+            }
+        }
+    }).await.expect("that keeper never learned the successor fence");
+    resume.send(()).unwrap();
+    assert_eq!(queued.await.unwrap(), Ok(Reply::Refused(Refusal::Fenced { promised: E2 })));
+    assert_eq!(observer.read(*STREAM, Lsn(1), 2, Duration::ZERO).await.unwrap().records,
+        [(Lsn(1), first), (Lsn(2), second)]);
 }
 
 #[tokio::test(start_paused = true)]

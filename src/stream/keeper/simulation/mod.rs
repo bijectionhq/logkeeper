@@ -1,6 +1,7 @@
 mod combined;
 mod guards;
 mod network;
+mod playback;
 mod reconfigure;
 mod recovery;
 mod repair;
@@ -26,6 +27,7 @@ use parking_lot::Mutex;
 use super::Limits;
 use crate::stream::{wire::*, writer::Writer};
 use network::{Coverage, Damage, ENSEMBLE, Fault, LEARNER, Network, SPARE, random, sleep};
+use playback::{Schedule, Tape};
 use recovery::{Outcome as RecoveryOutcome, Witness};
 
 static STREAM_GENESIS: LazyLock<Genesis> = LazyLock::new(|| test_genesis(1, ENSEMBLE));
@@ -413,7 +415,7 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
             }
             2 => {
                 network.isolate(Some(outsider));
-                sleep(50_000).await;
+                network.idle("recovery_outsider_isolated", 50_000).await;
                 "recovery after idle interval"
             }
             _ => {
@@ -574,16 +576,21 @@ async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) 
 
 #[test]
 fn seeded_stream_journal() {
-    let first =
-        env::var("LOGKEEPER_SIM_FIRST_SEED").map_or(0, |value| value.parse::<u64>().unwrap());
-    let count = env::var("LOGKEEPER_SIM_SEEDS").map_or(44, |value| value.parse::<u64>().unwrap());
+    let input = env::var_os("LOGKEEPER_SIM_SCHEDULE_IN").map(PathBuf::from).map(|path| Schedule::load(&path));
+    let output = env::var_os("LOGKEEPER_SIM_SCHEDULE_OUT").map(PathBuf::from);
+    let first = input.as_ref().map_or_else(||
+        env::var("LOGKEEPER_SIM_FIRST_SEED").map_or(0, |value| value.parse::<u64>().unwrap()),
+        |schedule| schedule.seed);
+    let count = if input.is_some() { 1 } else {
+        env::var("LOGKEEPER_SIM_SEEDS").map_or(44, |value| value.parse::<u64>().unwrap())
+    };
     assert!(count > 0);
     let last = first.checked_add(count).expect("simulation seed range overflows");
-    let recover_with_quorum = match env::var("LOGKEEPER_SIM_RECOVERABLE_CORE").as_deref() {
+    let recover_with_quorum = input.as_ref().map_or_else(|| match env::var("LOGKEEPER_SIM_RECOVERABLE_CORE").as_deref() {
         Ok("1") => true,
         Ok("0") | Err(env::VarError::NotPresent) => false,
         _ => panic!("LOGKEEPER_SIM_RECOVERABLE_CORE must be 0 or 1"),
-    };
+    }, |schedule| schedule.recover_with_quorum);
     let failure_dir = env::var_os("LOGKEEPER_SIM_FAILURE_ARTIFACTS").map(PathBuf::from);
     let mut coverage = Coverage::new();
     let mut trace = env::var_os("LOGKEEPER_SIM_PUBLICATION_TRACE")
@@ -593,24 +600,33 @@ fn seeded_stream_journal() {
     let mut events = env::var_os("LOGKEEPER_SIM_EVENT_TRACE")
         .map(|path| BufWriter::new(File::create(path).unwrap()));
     assert!(
-        cfg!(tokio_unstable) || (schedule.is_none() && !recover_with_quorum),
+        cfg!(tokio_unstable) || (schedule.is_none() && !recover_with_quorum && input.is_none() && output.is_none()),
         "exact replay requires Tokio seeding; use the repository Cargo configuration"
     );
     for seed in first..last {
         let runtime = simulation_runtime(seed);
         let network = runtime.block_on(async { stream_network(seed) });
+        if let Some(input) = &input {
+            network.tape(Tape::play(input.clone()));
+        } else if output.is_some() {
+            network.tape(Tape::record(seed, recover_with_quorum));
+        }
         if trace.is_some() || schedule.is_some() || events.is_some() || failure_dir.is_some() {
             network.record_trace();
         }
         let run = || {
             runtime.block_on(async {
-                tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, recover_with_quorum))
-                    .await
+                let result = tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, recover_with_quorum)).await;
+                if result.is_ok() { network.finish_tape(); }
+                result
             })
         };
         match panic::catch_unwind(AssertUnwindSafe(run)) {
             Ok(Ok(outcome)) => assert_eq!(outcome, RecoveryOutcome::Converged),
             Ok(Err(_)) => {
+                network.tape_deadline();
+                let divergence = network.schedule_failure().map(|failure| format!("first saved schedule divergence {failure:?}"));
+                let message = divergence.as_deref().unwrap_or("progress failed: executor did not quiesce");
                 let _runtime = runtime.enter();
                 network.event(
                     "recovery_finished",
@@ -622,7 +638,7 @@ fn seeded_stream_journal() {
                     seed,
                     recover_with_quorum,
                     failure_dir.as_deref(),
-                    "progress failed: executor did not quiesce",
+                    message,
                 );
                 panic!("executor did not quiesce in seed {seed}");
             }
@@ -632,6 +648,8 @@ fn seeded_stream_journal() {
                     .map(String::as_str)
                     .or_else(|| error.downcast_ref::<&str>().copied())
                     .unwrap_or("non-text panic");
+                let divergence = network.schedule_failure().map(|failure| format!("first saved schedule divergence {failure:?}"));
+                let message = divergence.as_deref().unwrap_or(message);
                 let _runtime = runtime.enter();
                 network.event(
                     "recovery_invariant_failed",
@@ -657,6 +675,13 @@ fn seeded_stream_journal() {
         if let Some(events) = &mut events {
             network.write_events(events).unwrap();
         }
+        if let Some(saved) = network.saved_schedule() {
+            eprintln!("DST_WORK {}", serde_json::json!({"schema_version": 1, "suite": "logkeeper", "seed": seed, "counts": saved.work_counts()}));
+            if let Some(output) = &output {
+                fs::create_dir_all(output).unwrap();
+                saved.write(&output.join(format!("{seed}.json"))).unwrap();
+            }
+        }
         for (event, count) in network.coverage() {
             *coverage.entry(event).or_default() += count;
         }
@@ -666,6 +691,9 @@ fn seeded_stream_journal() {
     }
     if let Some(mut schedule) = schedule {
         schedule.flush().unwrap();
+    }
+    if let Some(mut events) = events {
+        events.flush().unwrap();
     }
     if first == 0 && count >= 11 {
         for event in FAULTS.map(Fault::name).into_iter().chain([
@@ -791,10 +819,23 @@ fn record_failure(
         let mut events = BufWriter::new(File::create(directory.join("events.jsonl"))?);
         network.write_events(&mut events)?;
         events.flush()?;
+        if let Some(schedule) = network.saved_schedule() {
+            schedule.write(&directory.join("input-schedule.json"))?;
+            if let Some(failure) = network.schedule_failure() {
+                serde_json::to_writer_pretty(File::create(directory.join("divergence.json"))?, &failure)?;
+                schedule.prefix(failure.event_id).write(&directory.join("first-failure-prefix.json"))?;
+            }
+        }
         Ok(directory)
     };
     match save() {
-        Ok(directory) => eprintln!("Logkeeper DST failure artifacts at {}", directory.display()),
+        Ok(directory) => {
+            eprintln!("Logkeeper DST failure artifacts at {}", directory.display());
+            if directory.join("input-schedule.json").exists() {
+                eprintln!("Replay saved effects with LOGKEEPER_SIM_SCHEDULE_IN={} and the same test binary",
+                    directory.join("input-schedule.json").display());
+            }
+        }
         Err(error) => eprintln!("Logkeeper DST could not write failure artifacts: {error}"),
     }
 }

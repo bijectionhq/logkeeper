@@ -10,8 +10,11 @@ use std::{
 use bytes::Bytes;
 use journal_contract::BoxFuture;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
+use super::playback::{Decision, Divergence, Schedule, Step, Tape, WalOutcome};
 use super::super::{Allow, CallResult, Engine, Limits, Work, durability::SyncMode};
 use crate::stream::wire::*;
 
@@ -21,7 +24,8 @@ pub(super) const LEARNER: KeeperId = KeeperId(4);
 pub(super) const SPARE: KeeperId = KeeperId(5);
 const KEEPERS: usize = 5;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Fault {
     RequestLoss,
     ReplyLoss,
@@ -70,6 +74,7 @@ pub(super) struct Network {
     root: TempDir,
     seed: u64,
     started: tokio::time::Instant,
+    scheduled: tokio::sync::Notify,
 }
 
 struct State {
@@ -89,6 +94,15 @@ struct State {
     newest: u64,
     coverage: Coverage,
     trace: Option<Trace>,
+    tape: Option<Tape>,
+    paused_delivery: Option<PausedDelivery>,
+}
+
+struct PausedDelivery {
+    keeper: KeeperId,
+    identity: Identity,
+    reached: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 /// Every keeper effect with its durable images, for Lean's reference replay.
@@ -117,6 +131,7 @@ impl Network {
             limits,
             seed,
             started: tokio::time::Instant::now(),
+            scheduled: tokio::sync::Notify::new(),
             state: Mutex::new(State {
                 nodes: [None, None, None, None, None],
                 journal: Vec::new(),
@@ -130,6 +145,8 @@ impl Network {
                 newest: 0,
                 coverage: Coverage::new(),
                 trace: None,
+                tape: None,
+                paused_delivery: None,
             }),
         };
         let [first, second, third] = ENSEMBLE.map(|keeper| Some(network.open(keeper)));
@@ -260,7 +277,7 @@ impl Network {
 
     pub(super) fn arm(&self, keeper: KeeperId, fault: Fault) {
         let mut state = self.state.lock();
-        state.note(format_args!("arm {} {fault:?}", keeper.0));
+        self.control(&mut state, format!("arm {} {fault:?}", keeper.0));
         assert!(state.faults.iter().all(|(armed, _)| *armed != keeper));
         state.faults.push((keeper, fault));
         if matches!(fault, Fault::Partition) {
@@ -268,9 +285,42 @@ impl Network {
         }
     }
 
+    /// Hold one append in transit while all keepers continue serving other packets.
+    pub(super) fn pause_next_append(
+        &self,
+        keeper: KeeperId,
+        identity: &Identity,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, arrived) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        assert!(self.state.lock().paused_delivery.replace(PausedDelivery {
+            keeper, identity: identity.clone(), reached, resume: wait,
+        }).is_none());
+        (arrived, resume)
+    }
+
+    async fn wait_if_paused(&self, packet: &Packet) {
+        let paused = {
+            let mut state = self.state.lock();
+            if state.paused_delivery.as_ref().is_some_and(|pause| {
+                pause.keeper == packet.keeper && pause.identity == packet.identity
+                    && matches!(&packet.request, Request::Append { entries, .. } if !entries.is_empty())
+            }) {
+                state.paused_delivery.take()
+            } else {
+                None
+            }
+        };
+        if let Some(paused) = paused {
+            let _ = paused.reached.send(());
+            let _ = paused.resume.await;
+        }
+    }
+
     /// Drop the armed faults that no request fired, and end any partition.
     pub(super) fn heal(&self) {
         let mut state = self.state.lock();
+        self.synchronous_effect(&mut state.tape, Step::Control { action: "heal".to_owned() });
         state.faults.clear();
         state.isolated = None;
         state.slow = None;
@@ -278,20 +328,20 @@ impl Network {
 
     pub(super) fn isolate(&self, keeper: Option<KeeperId>) {
         let mut state = self.state.lock();
-        state.note(format_args!("isolate {}", keeper.map_or(0, |id| id.0)));
+        self.control(&mut state, format!("isolate {}", keeper.map_or(0, |id| id.0)));
         state.isolated = keeper;
     }
 
     /// Delay both sides of every packet on this lane across the whole phase.
     pub(super) fn slow(&self, keeper: KeeperId, milliseconds: u64) {
         let mut state = self.state.lock();
-        state.note(format_args!("slow {} {milliseconds}", keeper.0));
+        self.control(&mut state, format!("slow {} {milliseconds}", keeper.0));
         state.slow = Some((keeper, milliseconds));
     }
 
     pub(super) fn lose_disk(&self, keeper: KeeperId) {
         let mut state = self.state.lock();
-        state.note(format_args!("lose_disk {}", keeper.0));
+        self.control(&mut state, format!("lose_disk {}", keeper.0));
         let lost = state.nodes[slot(keeper)]
             .take()
             .expect("lost keeper was running");
@@ -317,6 +367,7 @@ impl Network {
     ) -> Damage {
         let mut state = self.state.lock();
         state.note(format_args!("damage_synced {} {pick}", keeper.0));
+        self.synchronous_effect(&mut state.tape, Step::Control { action: format!("damage_synced {} {pick} {header}", keeper.0) });
         let running = state.nodes[slot(keeper)].take().expect("damaged keeper was running");
         let images = state.trace.as_mut().map(|trace| trace.images(&running));
         drop(running);
@@ -438,7 +489,7 @@ impl Network {
             if state.lost.contains(&keeper) {
                 continue;
             }
-            state.note(format_args!("restart {}", keeper.0));
+            self.control(&mut state, format!("restart {}", keeper.0));
             let state = &mut *state;
             let running = state.nodes[slot(keeper)].take();
             let before = state.trace.as_mut().map(|trace| match &running {
@@ -472,6 +523,64 @@ impl Network {
 
     pub(super) fn record_trace(&self) {
         self.state.lock().trace = Some(Trace::default());
+    }
+
+    pub(super) fn tape(&self, tape: Tape) {
+        let mut state = self.state.lock();
+        assert!(state.tape.replace(tape).is_none());
+    }
+
+    pub(super) fn finish_tape(&self) {
+        if let Some(tape) = &mut self.state.lock().tape { tape.finish(); }
+    }
+
+    pub(super) fn tape_deadline(&self) {
+        if let Some(tape) = &mut self.state.lock().tape {
+            tape.deadline();
+        }
+    }
+
+    pub(super) fn saved_schedule(&self) -> Option<Schedule> {
+        self.state.lock().tape.as_ref().map(|tape| tape.schedule().clone())
+    }
+
+    pub(super) fn schedule_failure(&self) -> Option<Divergence> {
+        self.state.lock().tape.as_ref().and_then(|tape| tape.failure().cloned())
+    }
+
+    fn tick_ms(&self) -> u64 { self.started.elapsed().as_millis() as u64 }
+
+    fn control(&self, state: &mut State, action: String) {
+        state.note(format_args!("{action}"));
+        self.synchronous_effect(&mut state.tape, Step::Control { action });
+    }
+
+    pub(super) async fn idle(&self, name: &str, advance_ms: u64) {
+        sleep(advance_ms).await;
+        self.scheduled_effect(Step::Clock { name: name.to_owned(), advance_ms }).await;
+    }
+
+    fn synchronous_effect(&self, tape: &mut Option<Tape>, step: Step) {
+        if let Some(tape) = tape {
+            tape.step(self.tick_ms(), step);
+            self.scheduled.notify_waiters();
+        }
+    }
+
+    async fn scheduled_effect(&self, step: Step) {
+        loop {
+            let next = self.scheduled.notified();
+            {
+                let mut state = self.state.lock();
+                let Some(tape) = &mut state.tape else { return };
+                if tape.ready(&step) {
+                    tape.step(self.tick_ms(), step);
+                    self.scheduled.notify_waiters();
+                    return;
+                }
+            }
+            next.await;
+        }
     }
 
     pub(super) fn write_trace(&self, seed: u64, out: &mut impl Write) -> io::Result<()> {
@@ -533,6 +642,9 @@ impl Network {
         use super::super::offline;
 
         let mut state = self.state.lock();
+        if state.tape.is_some() {
+            self.synchronous_effect(&mut state.tape, Step::Control { action: format!("audit_offline {}", keeper.0) });
+        }
         let Some(mut node) = state.nodes[slot(keeper)].take() else {
             return Ok(None);
         };
@@ -613,6 +725,9 @@ impl Network {
         let state = &mut *state;
         let node = &mut state.nodes[slot(*keeper)];
         if matches!(fault, Some(Fault::CrashBefore)) {
+            self.synchronous_effect(&mut state.tape, Step::Wal {
+                packet_id: *serial, outcome: WalOutcome::CrashBeforeWrite, durable_round_bytes: Vec::new(),
+            });
             if let (Some(trace), Some(engine)) = (&mut state.trace, node.as_ref()) {
                 trace.durable[slot(*keeper)] = Some(trace.images(engine));
             }
@@ -652,6 +767,19 @@ impl Network {
         let outcome = engine.process(VecDeque::from([work]));
         if outcome.is_ok() {
             engine.drain_proofs();
+        }
+        if state.tape.is_some() {
+            let durable_round_bytes = engine.wal.rounds[rounds..].to_vec();
+            let wal = match (&outcome, fault) {
+                (Ok(()), Some(Fault::CrashAfterSync)) if !durable_round_bytes.is_empty() => Some(WalOutcome::CrashAfterSync),
+                (Ok(()), _) if !durable_round_bytes.is_empty() => Some(WalOutcome::Durable),
+                (Err(error), Some(Fault::LoseUnsynced)) if is_cut(error) => Some(WalOutcome::LostUnsynced),
+                (Err(error), Some(Fault::Tear)) if is_cut(error) => Some(WalOutcome::Torn),
+                _ => None,
+            };
+            if let Some(outcome) = wal {
+                self.synchronous_effect(&mut state.tape, Step::Wal { packet_id: *serial, outcome, durable_round_bytes });
+            }
         }
         let mut record = |reply: Option<&CallResult>, engine: &Engine| {
             if let (Some(trace), Some((caller, before))) = (&mut state.trace, &before) {
@@ -1039,7 +1167,6 @@ impl Transport for Client {
                 } else {
                     None
                 };
-                let jitter = random(&mut state.random);
                 let serial = state.sent;
                 let slow = state
                     .slow
@@ -1048,9 +1175,18 @@ impl Transport for Client {
                 if slow != 0 {
                     state.hit("fail-slow packet");
                 }
-                let delivery = 1 + jitter % 7 + slow;
-                let response = 1 + (jitter >> 8) % 7 + slow;
-                let cut = 1 + (jitter % 120) as usize;
+                let decision = if let Some(tape) = &mut state.tape {
+                    let encoded = crate::stream::codec::encode_request(&request).expect("encode scheduled packet");
+                    let decision = tape.packet(network.tick_ms(), self.identity.as_str().to_owned(), format!("{:032x}", keeper.0), serial,
+                        &encoded, slow, fault);
+                    network.scheduled.notify_waiters();
+                    decision
+                } else {
+                    let jitter = random(&mut state.random);
+                    Decision { delivery_ms: 1 + jitter % 7 + slow, response_ms: 1 + (jitter >> 8) % 7 + slow,
+                        cut: 1 + (jitter % 120) as usize, fault }
+                };
+                let Decision { delivery_ms: delivery, response_ms: response, cut, fault } = decision;
                 state.note(format_args!(
                     "send {serial} {} {delivery} {response} {cut} {fault:?}",
                     keeper.0,
@@ -1077,10 +1213,13 @@ impl Transport for Client {
                 };
                 sleep(delivery + extra).await;
                 if matches!(packet.fault, Some(Fault::RequestLoss)) {
+                    network.scheduled_effect(Step::DropRequest { packet_id: packet.serial }).await;
                     network.state.lock().note(format_args!("drop_request {}", packet.serial));
                     let _ = done.send(Err(TransportError::TimedOut));
                     return;
                 }
+                network.wait_if_paused(&packet).await;
+                network.scheduled_effect(Step::Deliver { packet_id: packet.serial, duplicate: false }).await;
                 let result = network.deliver(&packet);
                 sleep(response).await;
                 let duplicate = matches!(packet.fault, Some(Fault::Duplicate));
@@ -1092,6 +1231,7 @@ impl Transport for Client {
                 );
                 let drop_reply = matches!(packet.fault, Some(Fault::ReplyLoss))
                     || (duplicate && capacity);
+                network.scheduled_effect(Step::Reply { packet_id: packet.serial, dropped: drop_reply }).await;
                 let action = if drop_reply { "drop_reply" } else { "reply" };
                 network.state.lock().note(format_args!("{action} {}", packet.serial));
                 let reply = if drop_reply { Err(TransportError::TimedOut) } else { result };
@@ -1099,6 +1239,7 @@ impl Transport for Client {
                 if duplicate {
                     sleep(9).await;
                     packet.fault = None;
+                    network.scheduled_effect(Step::Deliver { packet_id: packet.serial, duplicate: true }).await;
                     let _ = network.deliver(&packet);
                     network.hit("duplicate delivered");
                 }

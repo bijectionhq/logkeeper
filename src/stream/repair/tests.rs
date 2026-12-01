@@ -381,6 +381,48 @@ async fn a_round_owns_each_stream_once_and_keeps_separate_keeper_reports() {
     assert_eq!(Gauges::of(2, [&first_report, &second_report]).pending, 3);
 }
 
+#[tokio::test]
+async fn repeated_repair_passes_serve_new_work_despite_an_unreadable_chain() {
+    let mut cluster = Cluster::in_memory(Options::new([APP]).spares(1).zones(ZONES).seed(8))
+        .await.unwrap();
+    let original = cluster.journal(HARNESS_PRINCIPAL).unwrap();
+    let mut candidates: Vec<_> = (1..=4).map(|nonce| cluster.genesis(nonce)).collect();
+    candidates.sort_by_key(|genesis| genesis.stream_id());
+    let failed = original.create(candidates.remove(0)).await.unwrap();
+    let lost = original.ensemble(failed).await.unwrap()[0];
+    cluster.stop(lost).await.unwrap();
+
+    let (started, _starts) = mpsc::unbounded_channel();
+    let (discard_attempts, _attempts) = mpsc::unbounded_channel();
+    let transport = Arc::new(GatedRepair {
+        inner: cluster.transport(HARNESS_PRINCIPAL).unwrap(),
+        probes: Mutex::default(),
+        started,
+        departing: lost,
+        discard: Mutex::new(None),
+        discard_attempts,
+        active: None,
+        unverified: Some(failed),
+    });
+    let writer = Writer::new(transport.clone(), cluster.keepers(), cluster.anchor().clone()).unwrap();
+    let repairer = Repairer::new(transport, writer, cluster.keepers(), Duration::ZERO)
+        .with_concurrency(NonZeroUsize::new(1).unwrap());
+    for (index, genesis) in candidates.into_iter().enumerate() {
+        let fresh = original.create(genesis).await.unwrap();
+        assert!(failed < fresh);
+        assert_eq!(original.seal(fresh, E1).await, Ok(Lsn(0)));
+        let record = Bytes::from(format!("repair-pass-{index}"));
+        assert_eq!(original.append(fresh, E1, Lsn(1), vec![record.clone()]).await, Ok(Lsn(1)));
+        let report = tokio::time::timeout(Duration::from_secs(3), repairer.repair(lost, &[]))
+            .await.unwrap_or_else(|_| panic!("eligible stream {fresh:?} missed repair pass {index}"));
+        assert!(matches!(outcome(&report, failed), Outcome::Failed(reason) if reason.starts_with("chain: ")));
+        assert!(matches!(outcome(&report, fresh), Outcome::Reconfigured { .. }));
+        let independent = cluster.journal(APP).unwrap();
+        let page = independent.read(fresh, Lsn(1), 1, Duration::ZERO).await.unwrap();
+        assert_eq!(page.records, [(Lsn(1), record)]);
+    }
+}
+
 /// Hides every `Check` under an epoch that `survivor` would answer, as if it
 /// dropped out between the repairer's idle probe and its change.
 struct Blind {
@@ -868,3 +910,5 @@ async fn a_damaged_record_is_restored_from_another_member_and_reads_back() {
     assert_eq!(cluster.scrub_now(damaged).await.unwrap(), 0);
     assert_eq!(cluster.restore_now().await.unwrap(), Default::default());
 }
+
+mod retained;

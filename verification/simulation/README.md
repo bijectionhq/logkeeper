@@ -34,6 +34,50 @@ to the given path. Use it with `LOGKEEPER_SIM_PUBLICATION_TRACE` to compare
 both the packet decisions and keeper effects across replays. The keeper trace
 retains the existing format consumed by the Lean checker.
 
+### Saved effects and bounded recovery
+
+Capture a surgical seed or range with `LOGKEEPER_SIM_SCHEDULE_OUT=<directory>`.
+Each successful seed writes a new `<seed>.json` with its workload seed,
+core mode, ordered stable event IDs and virtual ticks. The tape carries the
+encoded request digest and size, delivery and reply choices, WAL outcomes
+and durable round sizes, explicit idle advances, and phase controls. The
+recording mode derives packet timing and WAL cuts from separate streams.
+
+```sh
+LOGKEEPER_SIM_FIRST_SEED=22 LOGKEEPER_SIM_SEEDS=1 LOGKEEPER_SIM_RECOVERABLE_CORE=1 \
+  LOGKEEPER_SIM_SCHEDULE_OUT=/tmp/keeper-saved \
+  LOGKEEPER_SIM_EVENT_TRACE=/tmp/keeper-recorded.jsonl \
+  cargo test --locked --features testing --lib \
+    stream::keeper::simulation::seeded_stream_journal -- --exact --nocapture
+
+LOGKEEPER_SIM_SCHEDULE_IN=/tmp/keeper-saved/22.json \
+  LOGKEEPER_SIM_EVENT_TRACE=/tmp/keeper-replayed.jsonl \
+  LOGKEEPER_SIM_FAILURE_ARTIFACTS=/tmp/keeper-replay-failures \
+  cargo test --locked --features testing --lib \
+    stream::keeper::simulation::seeded_stream_journal -- --exact --nocapture
+```
+
+The second run consumes the saved decisions and gates packet effects in their
+recorded order. It executes the original workload and checks its actual
+request bytes, virtual ticks, and WAL outcomes against the input. Preserve the
+source revision and test build with the tape. A divergence retains the complete
+input, first differing event and a prefix through that event. Keep the original
+and check the prefix by rerunning it against the same first divergence.
+`DST_WORK` counts simulated sends, deliveries, replies, encoded request bytes
+and synchronous durable WAL rounds and bytes. Checkpoint I/O and elapsed real
+time are outside these counters.
+
+Run `stream::repair::tests::retained::checkpoint_and_retained_tail_have_exact_cluster_recovery_evidence`
+with `--exact --nocapture` for the two small checkpoint cases. They cold-open
+intact local media, then lose one voter and damage exact packed records on the
+survivors. The positive case verifies exact original inclusions after peer
+restore, replacement, and reopen, and proves an append extends the old signed
+cut. The negative case loses both copies of the receipt and requires refusal.
+`LOGKEEPER_SIM_RETENTION_ARTIFACTS=<directory>` saves the per-case milestones.
+The receipt counts only witnessed stages. The opaque receipt record here models
+the bytes owned by Journal. The Flight integration covers receipt interpretation
+and return through RTDB and Bijection.
+
 `seeded_stream_journal` runs one stream on three keepers (ensemble slots 1 to 3) with two
 writer identities plus an observer. Each seed picks a fault profile by its remainder modulo
 12. In order, the profiles cover request loss, reply loss, duplication, delay, partition,
