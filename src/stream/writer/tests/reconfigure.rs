@@ -355,6 +355,58 @@ async fn a_writer_crash_after_a_member_accepted_the_link_leaves_an_uncommitted_e
     assert_eq!(append(&successor, E2, 2).await, Ok(Lsn(2)));
 }
 
+/// The writer's own link reaches keepers 1 and 4, and so does the record
+/// after it, while keeper 3 is down. A higher seal then fences keeper 2,
+/// so the link cannot commit at E1. Keepers 1 and 4 have nothing more to
+/// take, so only the writer giving up its epoch settles the record.
+#[tokio::test(start_paused = true)]
+async fn a_record_behind_a_link_a_higher_seal_blocked_settles_as_unavailable() {
+    let (network, writer) = opened(5).await;
+    assert_eq!(append(&writer, E1, 1).await, Ok(Lsn(1)));
+    network
+        .until(|| {
+            OLD.iter()
+                .all(|&keeper| network.view(keeper, *STREAM).unwrap().head == Lsn(1))
+        })
+        .await;
+    network.down(K[2], true);
+    let held = Gate::new();
+    network.fault(K[1], Kind::Append, Fault::HoldRequest(held.clone()));
+    let reconfigure = writer.reconfigure(*STREAM, 2, K[3]);
+    tokio::pin!(reconfigure);
+    tokio::select! {
+        () = network.until(|| {
+            network.view(K[0], *STREAM).unwrap().chain_tail == LinkIndex(2)
+        }) => {}
+        result = &mut reconfigure => panic!("the link settled without keeper 2: {result:?}"),
+    }
+    let after = append(&writer, E1, 2);
+    tokio::pin!(after);
+    tokio::select! {
+        () = network.until(|| {
+            [K[0], K[3]]
+                .iter()
+                .all(|&keeper| network.view(keeper, *STREAM).unwrap().tail == Lsn(2))
+        }) => {}
+        result = &mut after => panic!("the record settled before the fence: {result:?}"),
+    }
+
+    let successor = writer_of(&network, 2);
+    assert!(successor.seal(*STREAM, E2).await.is_ok());
+    held.release();
+    assert_eq!(reconfigure.await, Err(JournalError::Fenced { current: E2 }));
+    // Keepers 1 and 4 hold the record, and the successor may have adopted
+    // it, so the writer cannot report a fence.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(60), after).await,
+        Ok(Err(JournalError::Unavailable))
+    );
+    assert_eq!(
+        append(&writer, E1, 3).await,
+        Err(JournalError::Fenced { current: E2 })
+    );
+}
+
 /// The seal-quorum rule at the writer: a winning history that names a new
 /// ensemble needs a majority of that ensemble's promises too.
 #[tokio::test(start_paused = true)]

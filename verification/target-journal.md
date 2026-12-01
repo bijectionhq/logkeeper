@@ -695,6 +695,11 @@ position with that position's governing ensemble:
 - an unanswered send may hold the record, so such an append is `Unavailable`;
 - anything a successor may adopt reports `Unavailable`.
 
+A writer gives up its epoch when its own link can no longer settle because a majority of an ensemble around the link refused it, one of them with a fence.
+The records after the link wait for it, and the lanes that hold them have nothing more to send, so no reply would ever decide them at this epoch.
+Every pending append reports `Unavailable`, since the next seal adopts or supersedes it.
+A later append finds no open epoch and reports the fence the ensemble's promises show.
+
 A7 is met: a live writer is never fenced by a move, and the repairer fences only a stream
 it judged idle, at most once per move.
 

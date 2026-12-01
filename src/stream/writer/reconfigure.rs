@@ -650,7 +650,14 @@ async fn change(
 async fn settle(stream: &Stream, active: &Active, link: &Link) -> Result<()> {
     let mut change = active.subscribe();
     loop {
-        if let Some(settled) = active.state.lock().proposer.link_settled(link.index) {
+        let settled = active.state.lock().proposer.link_settled(link.index);
+        if let Some(settled) = settled {
+            // The records after an uncommitted link wait for it, and a lane
+            // that holds them has nothing more to send, so no reply would
+            // ever settle them at this epoch (section 5.4).
+            if let Err(JournalError::Fenced { .. }) = settled {
+                stream.abandon(active);
+            }
             settled?;
             break;
         }

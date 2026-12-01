@@ -596,6 +596,21 @@ impl Stream {
         }
     }
 
+    /// Close `active`, which a higher epoch fenced, and stop serving appends
+    /// from it: the next append finds no open epoch and reports the fence
+    /// the ensemble's promises show.
+    fn abandon(&self, active: &Active) {
+        let mut open = self.active.lock();
+        if open
+            .as_ref()
+            .is_some_and(|open| std::ptr::eq(Arc::as_ptr(open), active))
+        {
+            open.take();
+        }
+        drop(open);
+        active.abandon();
+    }
+
     /// Learn the links after the known ones that continue them by digest,
     /// from links members reported as committed.
     fn learn(&self, reports: &[Vec<journal_history::CertifiedLink>]) {

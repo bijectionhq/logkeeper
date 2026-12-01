@@ -208,6 +208,19 @@ impl Active {
         self.wake();
     }
 
+    /// Close this epoch after a higher one fenced it, unless something closed
+    /// it first. A successor may adopt any pending record, so each reports
+    /// `Unavailable`.
+    pub(super) fn abandon(&self) {
+        let mut state = self.state.lock();
+        if state.proposer.closed() {
+            return;
+        }
+        let completions = state.proposer.close(JournalError::Unavailable);
+        state.complete(completions);
+        self.wake();
+    }
+
     pub(super) fn finish(&self, through: Lsn) -> Option<LinkIndex> {
         let mut state = self.state.lock();
         if !state.proposer.finished_through(through) {
