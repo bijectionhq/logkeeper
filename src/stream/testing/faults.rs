@@ -3,10 +3,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    mem::{Discriminant, discriminant},
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,7 +20,7 @@ use crate::stream::{
 /// The cluster's injected faults, shared by every journal it opened.
 #[derive(Default)]
 pub(super) struct Faults {
-    packets: AtomicU64,
+    packets: Mutex<HashMap<PacketRoute, u64>>,
     /// Principal and keeper pairs that cannot reach each other.
     pub partitions: Mutex<HashSet<(String, KeeperId)>>,
     /// Delay added to every call to a keeper.
@@ -31,11 +29,46 @@ pub(super) struct Faults {
     pub uncertified: Mutex<HashSet<StreamId>>,
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct PacketRoute {
+    principal: Identity,
+    keeper: KeeperId,
+    stream: StreamId,
+    kind: Discriminant<Request>,
+}
+
 impl Faults {
     pub(super) fn heal(&self) {
         self.partitions.lock().clear();
         self.slow.lock().clear();
         self.uncertified.lock().clear();
+    }
+
+    fn packet_endpoint(&self, principal: &Identity, keeper: KeeperId, request: &Request) -> String {
+        let stream = crate::stream::codec::stream(request);
+        let kind = discriminant(request);
+        let route = PacketRoute {
+            principal: principal.clone(),
+            keeper,
+            stream,
+            kind,
+        };
+        // Independent quorum calls can enter the queue in any poll order.
+        // Number packets on their own route so poll order cannot rename them.
+        let sequence = {
+            let mut packets = self.packets.lock();
+            let next = packets.entry(route).or_default();
+            let sequence = *next;
+            *next += 1;
+            sequence
+        };
+        let principal = principal
+            .as_str()
+            .trim_start_matches("urn:logkeeper:client:");
+        format!(
+            "{:032x}/{principal}/{:032x}/{kind:?}/{sequence}",
+            keeper.0, stream.0
+        )
     }
 }
 
@@ -62,14 +95,8 @@ impl Transport for Faulty {
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
         Box::pin(async move {
             let endpoint = self.scheduled.as_ref().map(|_| {
-                let serial = self.faults.packets.fetch_add(1, Ordering::Relaxed);
-                let stream = crate::stream::codec::stream(&request);
-                format!(
-                    "{:032x}/{serial}/{:032x}/{:?}",
-                    keeper.0,
-                    stream.0,
-                    std::mem::discriminant(&request),
-                )
+                self.faults
+                    .packet_endpoint(self.identity(), keeper, &request)
             });
             if let (Some(io), Some(endpoint)) = (&self.scheduled, &endpoint) {
                 io.complete(Effect::new(Owner::Logkeeper, endpoint, "packet.request"))
@@ -156,5 +183,35 @@ impl Transport for Memory {
             };
             running.call(&self.identity, request).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_quorum_routes_in_a_different_order_preserves_packet_identity() {
+        let principal = Identity::from_static("urn:logkeeper:client:writer");
+        let request = Request::HeadShare {
+            stream: StreamId(3),
+        };
+        let before = Faults::default();
+        let left = before.packet_endpoint(&principal, KeeperId(1), &request);
+        let right = before.packet_endpoint(&principal, KeeperId(2), &request);
+
+        let after = Faults::default();
+        assert_eq!(
+            after.packet_endpoint(&principal, KeeperId(2), &request),
+            right
+        );
+        assert_eq!(
+            after.packet_endpoint(&principal, KeeperId(1), &request),
+            left
+        );
+        assert_ne!(
+            after.packet_endpoint(&principal, KeeperId(1), &request),
+            left
+        );
     }
 }
