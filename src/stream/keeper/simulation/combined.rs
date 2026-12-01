@@ -412,12 +412,11 @@ impl Run {
 }
 
 /// Runs one seed; returns the network's coverage and the names of the drawn kinds that
-/// took effect. With `stale_in_history`, the fenced first writer's append after the
-/// takeover joins the checked history (see `combined_stale_fence_epoch`).
-async fn seed_run(seed: u64, stale_in_history: bool) -> (Coverage, Vec<&'static str>) {
+/// took effect.
+async fn seed_run(seed: u64) -> (Coverage, Vec<&'static str>) {
     let mut rng = seed;
     let kinds = draw(seed, &mut rng);
-    run_kinds(seed, rng, kinds, stale_in_history).await
+    run_kinds(seed, rng, kinds).await
 }
 
 /// Runs `kinds` in seed `seed`, drawing the rest of its choices from `rng`.
@@ -425,7 +424,6 @@ async fn run_kinds(
     seed: u64,
     mut rng: u64,
     kinds: Vec<Kind>,
-    stale_in_history: bool,
 ) -> (Coverage, Vec<&'static str>) {
     let permanent: Vec<Kind> = kinds.iter().copied().filter(|kind| kind.permanent()).collect();
     let mut phases = vec![(Phase::Before, 3)];
@@ -525,11 +523,7 @@ async fn run_kinds(
     let mut next = Lsn(head.0 + 1);
     if ended != Ended::Crashed {
         let op = Op::Append(E1, Lsn(head.0 + 1), vec![payload(seed, 9)]);
-        let stale = if stale_in_history {
-            run.history.call(&old, &OLD, op).await
-        } else {
-            op.call(&old, *STREAM).await
-        };
+        let stale = run.history.call(&old, &OLD, op).await;
         assert!(
             matches!(stale, Err(JournalError::Fenced { .. } | JournalError::Unavailable)),
             "a fenced writer's append returned {stale:?} (seed {seed})"
@@ -608,7 +602,7 @@ fn seeded_combined_faults() {
     for seed in first..first + count {
         let (observed, fired) = super::simulation_runtime(seed)
             .block_on(async {
-                tokio::time::timeout(Duration::from_secs(300), seed_run(seed, false)).await
+                tokio::time::timeout(Duration::from_secs(300), seed_run(seed)).await
             })
             .unwrap_or_else(|_| panic!("executor did not quiesce in seed {seed}"));
         for (event, count) in observed {
@@ -669,27 +663,4 @@ fn seeded_combined_faults() {
         first + count,
         combinations.len()
     );
-}
-
-/// A writer fenced at one epoch can report that epoch after a newer seal completed. In seed
-/// 44 drawn without the pinned combinations, a crash before a WAL write on one keeper and a competing seal at epoch 2 leave the
-/// first writer's append at LSN 4 unavailable twice. The second writer then seals epoch 3,
-/// and the first writer's retry of that append returns `Fenced { current: 2 }`, which no
-/// linearization allows: the reference model reports the newest sealed epoch, 3. No record
-/// is lost or changed. The epoch appears to come from fences the writer's lanes cached
-/// before the newer seal (`proposer/append.rs`, `fenced`), returned without asking again.
-/// The run depends on the keeper checkpoint thread's timing; one run failed in five of six
-/// tries.
-#[test]
-#[ignore = "a fenced writer reports a superseded fence epoch"]
-fn combined_stale_fence_epoch() {
-    for _ in 0..12 {
-        let mut rng = 44;
-        let kinds = draw_any(&mut rng);
-        assert!(matches!(
-            kinds.as_slice(),
-            [Kind::Transient(Fault::CrashBefore), Kind::CompetingSeal]
-        ));
-        super::simulation_runtime(44).block_on(run_kinds(44, rng, kinds, true));
-    }
 }

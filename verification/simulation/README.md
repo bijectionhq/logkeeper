@@ -86,9 +86,8 @@ Every acknowledged record keeps two copies after each heal and three after each 
 seal head covers the records acknowledged before it and never falls below an earlier seal head,
 and the history of the writers and an observer is checked for linearizability. After the last
 heal the stream must seal, serve every record, and accept the next append at the position after
-the seal head. The first writer's append after the takeover must be refused; it is checked outside
-the history because of the defect `combined_stale_fence_epoch` reproduces (ignored): a fenced
-writer can report a fence epoch older than a seal that already completed. The run prints the
+the seal head. The first writer's append after the takeover must be refused, and it is part of the
+checked history, so its fence must name the newest completed seal. The run prints the
 kinds that fired, every pair of fired kinds, and the number of distinct fired combinations, and with
 the default 48 seeds it requires every kind and the pinned combinations. It runs the number of seeds
 in `LOGKEEPER_SIM_COMBINED_SEEDS`, or `LOGKEEPER_SIM_SEEDS` when that is unset; CI runs 1,000, since
