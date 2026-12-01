@@ -5,6 +5,7 @@ import re
 
 WAL = "src/stream/keeper/wal.rs"
 CHECKPOINT = "src/stream/keeper/checkpoint.rs"
+KEEPER = "src/stream/keeper/mod.rs"
 
 
 def function(source, declaration):
@@ -36,15 +37,6 @@ def publication_events(read):
     calls(function(wal, "    fn open_next_segment("), [
         ("(self.file, self.bytes) = new_segment(&self.segments, next, continuation)?;", []),
     ])
-    round_sync = calls(function(wal, "    pub async fn write_round("), [
-        ("sync_file(&self.file)?;", ["syncRound"]),
-        ("self.publish_end(end).await?;", ["publishRoundEnd"]),
-    ])
-    calls(function(wal, "    async fn publish_end("), [
-        ("write_durable_end(&self.segments, self.sequence, end)", []),
-    ])
-    if round_sync != ["syncRound", "publishRoundEnd"]:
-        raise ValueError("stream WAL projection: round data must sync before its durable end")
     pack_sync = function(checkpoint, "    fn sync(")
     calls(pack_sync, [("file.flush()?;", [])])
     pack = calls(pack_sync, [
@@ -52,12 +44,16 @@ def publication_events(read):
         ("sync_directory(root)?;", ["syncPackDirectory"]),
     ])
     atomic_file = function(wal, "pub(super) fn atomic_file(")
-    calls(atomic_file, [("write(&mut file)?;", []), ("file.flush()?;", [])])
     index = calls(atomic_file, [
+        ("write(&mut file)?;", ["writeTemporary"]),
+        ("file.flush()?;", ["flushTemporary"]),
         ("sync_file(file.get_ref())?;", ["syncIndexFile"]),
         ("fs::rename(temporary, path)?;", ["renameIndex"]),
         ('sync_directory(path.parent().expect("file has parent"))', ["syncIndexDirectory"]),
     ])
+    if index[:2] != ["writeTemporary", "flushTemporary"]:
+        raise ValueError("stream WAL projection: marker and index must be written and flushed before sync")
+    index = index[2:]
     row_log = function(checkpoint, "    fn write(")
     durable_rows = calls(row_log, [
         ("file.flush()?;", ["flushRows"]),
@@ -86,12 +82,39 @@ def publication_events(read):
     ])
 
 
+def round_publication_events(read):
+    wal = read(WAL)
+    published = calls(function(wal, "fn write_durable_end("), [
+        ("let record = wal_bytes::encode_durable_end(sequence, end);", ["encodeEnd"]),
+        ("atomic_file(&durable_end_path(dir, sequence), |file| file.write_all(&record))?;", ["publishEnd"]),
+    ])
+    if published != ["encodeEnd", "publishEnd"]:
+        raise ValueError("stream WAL projection: publish the encoded end using the shared atomic file")
+    calls(function(wal, "    async fn publish_end("), [
+        ("write_durable_end(&self.segments, self.sequence, end)", []),
+    ])
+    round_write = calls(function(wal, "    pub async fn write_round("), [
+        ("buffer.write_to(&mut self.file)?;", ["writeFrames"]),
+        ("sync_file(&self.file)?;", ["syncSegment"]),
+        ("self.publish_end(end).await?;", ["publishEnd"]),
+    ])
+    return calls(function(read(KEEPER), "    async fn round("), [
+        ("self.wal.write_round(&buffer).await?;", round_write),
+        ("self.sign(&changed, &mut replies)?;", ["sign"]),
+        ("self.streams[&id].changed.send_replace(());", ["wakeReaders"]),
+        ("let _ = pending.done.send(pending.response);", ["reply"]),
+    ])
+
+
 def generated_publication(read):
     events = ", ".join(f".{event}" for event in publication_events(read))
+    round_events = ", ".join(f".{event}" for event in round_publication_events(read))
     return f"""
 namespace stream_wal
 
 def publication : List Logkeeper.StreamWAL.PublishEvent := [{events}]
+
+def round_publication : List Logkeeper.StreamWAL.RoundEvent := [{round_events}]
 
 end stream_wal
 """

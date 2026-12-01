@@ -125,6 +125,14 @@ open StreamWAL
 
 theorem link_publication : PublicationOrder publication := by decide
 
+theorem link_round_publication : RoundPublicationOrder round_publication := by decide
+
+theorem link_replayable_prefix (endOffset : Nat) (newest : Bool) (bytes : Bytes) :
+    replayable_prefix bytes.length endOffset newest ↔
+      durablePrefix newest endOffset bytes = some (bytes.take endOffset) := by
+  unfold replayable_prefix durablePrefix
+  split <;> simp_all
+
 theorem link_frame_wire (word : Nat → Bytes) (crc : Bytes → Nat) (body : Bytes) :
     frame_wire word crc body = FrameWire word crc body := by
   unfold frame_wire FrameWire

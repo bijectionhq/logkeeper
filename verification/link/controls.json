@@ -340,5 +340,45 @@
     "file": "src/stream/keeper/wal_bytes.rs",
     "find": "pub(super) open spec fn read_be32(bytes: Seq<u8>) -> u32 {\n    ((bytes[0] as u32) << 24)",
     "replace": "pub(super) open spec fn read_be32(bytes: Seq<u8>) -> u32 {\n    ((bytes[1] as u32) << 24)"
+  },
+  {
+    "name": "stream-wal-publish-end-before-syncing-segment",
+    "file": "src/stream/keeper/wal.rs",
+    "area": "stream_wal",
+    "theorem": "link_round_publication",
+    "edits": [
+      {
+        "find": "        sync_file(&self.file)?;\n",
+        "replace": ""
+      },
+      {
+        "find": "        self.publish_end(end).await?;",
+        "replace": "        self.publish_end(end).await?;\n        sync_file(&self.file)?;"
+      }
+    ]
+  },
+  {
+    "name": "stream-wal-release-reply-before-covering-sync",
+    "file": "src/stream/keeper/mod.rs",
+    "area": "stream_wal",
+    "theorem": "link_round_publication",
+    "edits": [
+      {
+        "find": "        for pending in replies {\n            if let Some(stream) = pending.erased {\n                self.deletions\n                    .entry(stream)\n                    .or_default()\n                    .push((pending.done, pending.response));\n            } else {\n                let _ = pending.done.send(pending.response);\n            }\n        }\n",
+        "replace": ""
+      },
+      {
+        "find": "        self.wal.write_round(&buffer).await?;",
+        "replace": "        for pending in replies.drain(..) {\n            if let Some(stream) = pending.erased {\n                self.deletions\n                    .entry(stream)\n                    .or_default()\n                    .push((pending.done, pending.response));\n            } else {\n                let _ = pending.done.send(pending.response);\n            }\n        }\n        self.wal.write_round(&buffer).await?;"
+      }
+    ]
+  },
+  {
+    "name": "stream-wal-relax-closed-durable-prefix",
+    "file": "src/stream/keeper/wal_layout.rs",
+    "area": "stream_wal",
+    "theorem": "link_replayable_prefix",
+    "find": "ensures out == (end <= length && (newest || end == length)),",
+    "replace": "ensures out == (end <= length),"
   }
 ]

@@ -81,6 +81,10 @@ the module named in each Verus area's README.
 | `verification/verus/stream_writer/laws.rs` | `longer_chain_wins_at_equal_tail` | See `outranks` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `chain_never_outweighs_tail` | See `outranks` | Verus checks the executable law. |
 | `verification/verus/stream_writer/laws.rs` | `synced_zero_outranks_no_synced_epoch` | See `outranks` | Verus checks the executable law. |
+| `verification/verus/stream_append_batch/laws.rs` | `agrees` | — | Verus byte agreement over a confirmed interval |
+| `verification/verus/stream_append_batch/laws.rs` | `extend_exact_payload_agreement` | See `StreamJournal.appendAt` | Verus composition under exact span agreement |
+| `verification/verus/stream_append_batch/laws.rs` | `complete_batch_agrees_at_every_submitted_position` | See `StreamJournal.appendAt` | Verus composition under exact span agreement |
+| `verification/verus/stream_append_batch/laws.rs` | `retry_then_admission_cover_all_the_positions` | — | Verus executable coverage law |
 
 ## Stream WAL
 
@@ -90,6 +94,7 @@ the module named in each Verus area's README.
 | `src/stream/keeper/wal_layout.rs` | `checksum_matches` | `Logkeeper.StreamWAL.ChecksumMatches` | Equivalence |
 | `src/stream/keeper/wal_layout.rs` | `extent_fits` | `Logkeeper.StreamWAL.ExtentFits` | Equivalence |
 | `src/stream/keeper/wal_layout.rs` | `place_extent` | `Logkeeper.StreamWAL.PlaceExtent` | Equivalence |
+| `src/stream/keeper/wal_layout.rs` | `replayable_prefix` | `Logkeeper.StreamWAL.durablePrefix` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `frame_decode_wire` | `Logkeeper.StreamWAL.FrameDecodeWire` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `frame_wire` | `Logkeeper.StreamWAL.FrameWire` | Equivalence |
 | `src/stream/keeper/wal_bytes.rs` | `fragment_wire` | `Logkeeper.StreamWAL.FragmentWire` | Equivalence |
@@ -98,6 +103,8 @@ the module named in each Verus area's README.
 | `verification/verus/stream_wal/laws.rs` | `frame_never_reads_past_segment` | `Logkeeper.StreamWAL.FrameBodyFits` | Arithmetic consequence |
 | `verification/verus/stream_wal/laws.rs` | `extent_stays_in_its_pack` | `Logkeeper.StreamWAL.ExtentFits` | Arithmetic consequence |
 | `verification/verus/stream_wal/laws.rs` | `new_extents_are_adjacent` | `Logkeeper.StreamWAL.PlaceExtent` | Arithmetic consequence |
+| `verification/verus/stream_wal/laws.rs` | `round_marker_names_the_exact_synced_end` | — | Verus byte and offset round trip |
+| `verification/verus/stream_wal/laws.rs` | `replay_requires_a_complete_durable_prefix` | `Logkeeper.StreamWAL.durablePrefix` | Verus replay bound |
 | `verification/verus/stream_wal/laws.rs` | `frame_head` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `frame_decodes_its_encoding` | `Logkeeper.StreamWAL.encoded_frame_decodes` | Verus byte law |
 | `verification/verus/stream_wal/laws.rs` | `accepted_frame_reencodes_exactly` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |

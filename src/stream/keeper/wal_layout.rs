@@ -48,3 +48,22 @@ pub(super) fn place_extent(offset: u64, len: usize) -> Option<(u32, u64)> {
     let end = offset.checked_add(u64::from(len))?;
     Some((len, end))
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() == (start as int + bytes as int <= limit),
+        out matches Some(end) ==> end as int == start as int + bytes as int,
+))]
+pub(super) fn round_end(start: u64, bytes: usize, limit: u64) -> Option<u64> {
+    let end = start.checked_add(bytes as u64)?;
+    if end > limit {
+        return None;
+    }
+    Some(end)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (end <= length && (newest || end == length)),
+))]
+pub(super) fn replayable_prefix(length: u64, end: u64, newest: bool) -> bool {
+    end <= length && (newest || end == length)
+}

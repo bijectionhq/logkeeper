@@ -144,6 +144,7 @@ def audit_module():
         lines.append(f"run_cmd checkLink ``{proof} ``{generated} ``{reference}")
     for generated, reference in (
         ("publication", "PublicationOrder"),
+        ("round_publication", "RoundPublicationOrder"),
         ("encode_word32", "EncodeWord32"),
         ("decode_word32", "DecodeWord32"),
     ):

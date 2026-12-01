@@ -8,6 +8,8 @@ use vstd::prelude::*;
 
 pub(super) const FRAME_HEADER_BYTES: usize = 8;
 pub(super) const FRAGMENT_PREFIX_BYTES: usize = 17;
+pub(super) const DURABLE_END_BYTES: usize = 28;
+pub(super) const DURABLE_END_MAGIC: [u8; 8] = [b'L', b'K', b'W', b'E', b'N', b'D', b'0', b'1'];
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -170,6 +172,85 @@ pub(super) fn decode_u64(bytes: [u8; 8]) -> u64 {
         assert(low@ =~= bytes@.skip(4));
     }
     ((decode_u32(high) as u64) << 32) | decode_u32(low) as u64
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(super) open spec fn durable_end_body(sequence: u64, end: u64) -> Seq<u8> {
+        DURABLE_END_MAGIC@ + be64(sequence) + be64(end)
+    }
+
+    pub(super) open spec fn durable_end_wire(sequence: u64, end: u64) -> Seq<u8> {
+        let body = durable_end_body(sequence, end);
+        body + be32(crc32(body))
+    }
+
+    pub(super) open spec fn valid_durable_end(bytes: Seq<u8>, sequence: u64) -> bool {
+        bytes.len() == DURABLE_END_BYTES
+            && bytes.take(8) == DURABLE_END_MAGIC@
+            && read_be64(bytes.subrange(8, 16)) == sequence
+            && read_be32(bytes.skip(24)) == crc32(bytes.take(24))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out@.len() == DURABLE_END_BYTES, out@ == durable_end_wire(sequence, end),
+))]
+pub(super) fn encode_durable_end(sequence: u64, end: u64) -> [u8; DURABLE_END_BYTES] {
+    let mut record = [0; DURABLE_END_BYTES];
+    let (body, crc) = record.split_at_mut(24);
+    let (magic, fields) = body.split_at_mut(8);
+    let (named, offset) = fields.split_at_mut(8);
+    magic.copy_from_slice(&DURABLE_END_MAGIC);
+    named.copy_from_slice(&encode_u64(sequence));
+    offset.copy_from_slice(&encode_u64(end));
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(body@ =~= durable_end_body(sequence, end)); };
+    crc.copy_from_slice(&encode_u32(checksum(&[], body)));
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(record@ =~= durable_end_wire(sequence, end)); };
+    record
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() == valid_durable_end(bytes@, sequence),
+        out matches Some(end) ==> end == read_be64(bytes@.subrange(16, 24))
+            && bytes@ == durable_end_wire(sequence, end),
+))]
+pub(super) fn decode_durable_end(bytes: &[u8], sequence: u64) -> Option<u64> {
+    let (body, crc_bytes) = bytes.split_at_checked(24)?;
+    let (crc, rest) = take::<4>(crc_bytes)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (magic, fields) = take::<8>(body)?;
+    let (named, fields) = take::<8>(fields)?;
+    let (offset, _) = take::<8>(fields)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(magic@ =~= bytes@.take(8));
+        assert(named@ =~= bytes@.subrange(8, 16));
+        assert(offset@ =~= bytes@.subrange(16, 24));
+        assert(crc@ =~= bytes@.skip(24));
+        be64_inverse(0, magic@);
+        be64_inverse(0, DURABLE_END_MAGIC@);
+    };
+    if decode_u64(magic) != decode_u64(DURABLE_END_MAGIC)
+        || decode_u64(named) != sequence
+        || !checksum_matches(decode_u32(crc), checksum(&[], body))
+    {
+        return None;
+    }
+    let end = decode_u64(offset);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        be64_inverse(sequence, named@);
+        be64_inverse(end, offset@);
+        be32_inverse(0, crc@);
+        assert(body@ =~= durable_end_body(sequence, end));
+        assert(bytes@ =~= durable_end_wire(sequence, end));
+    };
+    Some(end)
 }
 
 #[cfg(verus_keep_ghost)]

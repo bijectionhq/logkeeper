@@ -100,6 +100,12 @@ are opaque byte slices at this boundary.
 The publication extractor covers the fallible calls in
 `new_segment`, `start_rotation`, `Pack::sync`, `Checkpoint::write`, and
 `atomic_file`. Lean checks their sequence against the WAL publication model.
+For a nonempty keeper round, it also follows the framed write and segment sync
+into the atomic durable-end publication, then checks the order of signing,
+reader notification and reply release in `Engine::round`.
+The generated `replayable_prefix` guard links to `StreamWAL.durablePrefix`.
+The Verus marker proof checks the segment sequence, exact byte offset and
+CRC before that guard is applied.
 The [storage qualification matrix](../target-journal.md#151-storage-premises-and-deployment-qualification)
 records the premises for file sync, directory sync, and atomic rename, and
 the CRC-32 dependency premise.

@@ -1,4 +1,4 @@
-use super::wal_layout::{extent_fits, frame_body_fits, place_extent};
+use super::wal_layout::{extent_fits, frame_body_fits, place_extent, replayable_prefix, round_end};
 use vstd::prelude::*;
 
 verus! {
@@ -32,6 +32,37 @@ fn new_extents_are_adjacent(offset: u64, first: usize, second: usize) {
 use super::{checkpoint_bytes::*, wal_bytes::*};
 
 verus! {
+
+fn round_marker_names_the_exact_synced_end(sequence: u64, start: u64, bytes: usize, limit: u64)
+    requires start as int + bytes as int <= limit,
+{
+    let end = round_end(start, bytes, limit).unwrap();
+    let marker = encode_durable_end(sequence, end);
+    proof {
+        assert(marker@.subrange(8, 16) =~= be64(sequence));
+        assert(marker@.subrange(16, 24) =~= be64(end));
+        assert(marker@.take(24) =~= durable_end_body(sequence, end));
+        assert(marker@.skip(24) =~= be32(crc32(durable_end_body(sequence, end))));
+        assert(marker@.take(8) =~= DURABLE_END_MAGIC@);
+        be64_inverse(sequence, marker@.subrange(8, 16));
+        be64_inverse(end, marker@.subrange(16, 24));
+        be32_inverse(crc32(marker@.take(24)), marker@.skip(24));
+        assert(marker@.len() == DURABLE_END_BYTES);
+        assert(read_be64(marker@.subrange(8, 16)) == sequence);
+        assert(read_be32(marker@.skip(24)) == crc32(marker@.take(24)));
+        assert(valid_durable_end(marker@, sequence));
+    }
+    let slice = marker.as_slice();
+    assert(slice@ == marker@);
+    let replay_end = decode_durable_end(slice, sequence).unwrap();
+    assert(replay_end as int == start as int + bytes as int);
+}
+
+fn replay_requires_a_complete_durable_prefix(length: u64, end: u64) {
+    let newest = replayable_prefix(length, end, true);
+    let closed = replayable_prefix(length, end, false);
+    assert(newest == (end <= length) && closed == (end == length));
+}
 
 proof fn frame_head(bytes: Seq<u8>, body: Seq<u8>, crc: u32)
     requires body.len() <= u32::MAX,

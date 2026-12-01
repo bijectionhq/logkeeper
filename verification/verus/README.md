@@ -52,6 +52,6 @@ The area READMEs describe the checked production functions and Lean mappings.
 - [Stream chain](stream_chain/README.md)
 - [Stream keeper](stream_keeper/README.md)
 - [Stream proposer](stream_proposer/area.json)
-- [Stream wal](stream_wal/area.json)
+- [Stream WAL](stream_wal/README.md)
 - [Stream writer](stream_writer/README.md)
 - [Stream append batches](stream_append_batch/README.md)

@@ -14,7 +14,8 @@ use super::{
     checkpoint::{Checkpoint, Snapshot},
     durability::{sync_directory, sync_file},
     state::{ExtentReader, Stream},
-    wal_bytes::{self, FRAGMENT_PREFIX_BYTES, FRAME_HEADER_BYTES},
+    wal_bytes::{self, DURABLE_END_BYTES, FRAGMENT_PREFIX_BYTES, FRAME_HEADER_BYTES},
+    wal_layout::{replayable_prefix, round_end},
 };
 use crate::stream::{
     codec::{self, MAX_FRAME_BYTES, invalid},
@@ -35,8 +36,6 @@ const START: u8 = 1;
 const END: u8 = 2;
 const CONTINUED: u8 = 4;
 const KEEPER_MAGIC: &[u8; 8] = b"LKKEEP05";
-const DURABLE_END_MAGIC: &[u8; 8] = b"LKWEND01";
-const DURABLE_END_BYTES: usize = 28;
 const QUARANTINE_MAGIC: &[u8; 8] = b"LKQUAR01";
 
 #[cfg(feature = "testing")]
@@ -445,14 +444,8 @@ fn read_durable_end(path: &Path, sequence: u64) -> io::Result<u64> {
         return Err(invalid("invalid keeper WAL durable end"));
     }
     file.read_exact(&mut record)?;
-    let checksum = crc32fast::hash(&record[..24]);
-    if &record[..8] != DURABLE_END_MAGIC
-        || record[8..16] != sequence.to_be_bytes()
-        || record[24..] != checksum.to_be_bytes()
-    {
-        return Err(invalid("invalid keeper WAL durable end"));
-    }
-    let end = u64::from_be_bytes(record[16..24].try_into().expect("encoded length"));
+    let end = wal_bytes::decode_durable_end(&record, sequence)
+        .ok_or_else(|| invalid("invalid keeper WAL durable end"))?;
     if end > SEGMENT_BYTES {
         return Err(invalid("keeper WAL durable end exceeds segment limit"));
     }
@@ -499,18 +492,8 @@ mod scheduled_publication {
     }
 }
 
-fn durable_end_record(sequence: u64, end: u64) -> [u8; DURABLE_END_BYTES] {
-    let mut record = [0; DURABLE_END_BYTES];
-    record[..8].copy_from_slice(DURABLE_END_MAGIC);
-    record[8..16].copy_from_slice(&sequence.to_be_bytes());
-    record[16..24].copy_from_slice(&end.to_be_bytes());
-    let checksum = crc32fast::hash(&record[..24]);
-    record[24..].copy_from_slice(&checksum.to_be_bytes());
-    record
-}
-
 fn write_durable_end(dir: &Path, sequence: u64, end: u64) -> io::Result<()> {
-    let record = durable_end_record(sequence, end);
+    let record = wal_bytes::encode_durable_end(sequence, end);
     atomic_file(&durable_end_path(dir, sequence), |file| file.write_all(&record))?;
     Ok(())
 }
@@ -717,7 +700,12 @@ impl Wal {
         if buffer.len() == 0 {
             return Ok(());
         }
-        debug_assert!(buffer.len() <= self.remaining());
+        #[cfg(not(test))]
+        let limit = SEGMENT_BYTES;
+        #[cfg(test)]
+        let limit = self.segment_bytes;
+        let end = round_end(self.bytes, buffer.len(), limit)
+            .ok_or_else(|| invalid("keeper WAL round exceeds segment limit"))?;
         #[cfg(feature = "testing")]
         self.wait("wal.write").await?;
         buffer.write_to(&mut self.file)?;
@@ -743,7 +731,6 @@ impl Wal {
         sync_file(&self.file)?;
         // A reply cannot be acknowledged until the synced segment length has
         // itself been atomically published and made durable.
-        let end = self.bytes + buffer.len() as u64;
         #[cfg(feature = "testing")]
         self.wait("wal.publish_end").await?;
         self.publish_end(end).await?;
@@ -770,7 +757,7 @@ impl Wal {
         let temporary = path.with_extension("tmp");
         self.wait("wal.marker_write").await?;
         let mut file = File::create(&temporary)?;
-        file.write_all(&durable_end_record(self.sequence, end))?;
+        file.write_all(&wal_bytes::encode_durable_end(self.sequence, end))?;
         self.wait("wal.marker_sync").await?;
         sync_file(&file)?;
         self.wait("wal.marker_rename").await?;
@@ -1112,7 +1099,7 @@ fn replay(
 ) -> io::Result<()> {
     let file = File::open(path)?;
     let length = file.metadata()?.len();
-    if length < end || (!tail && length != end) {
+    if !replayable_prefix(length, end, tail) {
         return Err(invalid("keeper WAL segment length differs from its durable end"));
     }
     let mut input = BufReader::new(file.take(end));

@@ -11,7 +11,7 @@
     "--verify-module",
     "checkpoint_bytes"
   ],
-  "min_verified_functions": 79,
+  "min_verified_functions": 90,
   "controls": {
     "ignore-frame-limit": {
       "defect": "ignore frame limit",
@@ -29,7 +29,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "ignore-segment-end": {
       "defect": "ignore segment end",
@@ -47,7 +47,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "accept-mismatched-crc": {
       "defect": "accept mismatched crc",
@@ -65,7 +65,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "allow-future-pack": {
       "defect": "allow future pack",
@@ -83,7 +83,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "allow-oversized-extent": {
       "defect": "allow oversized extent",
@@ -101,7 +101,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "allow-extent-past-pack": {
       "defect": "allow extent past pack",
@@ -119,7 +119,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "overlap-packed-extents": {
       "defect": "overlap packed extents",
@@ -137,7 +137,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "write-wrong-frame-crc": {
       "defect": "write wrong frame crc",
@@ -155,7 +155,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "advance-past-torn-frame": {
       "defect": "advance past torn frame",
@@ -173,7 +173,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "read-frame-without-crc": {
       "defect": "read frame without crc",
@@ -191,7 +191,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "allow-alternate-index-flag": {
       "defect": "allow alternate index flag",
@@ -209,7 +209,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "misaddress-pack-write": {
       "defect": "misaddress pack write",
@@ -227,7 +227,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "read-extent-without-crc": {
       "defect": "read extent without crc",
@@ -245,7 +245,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
     },
     "lose-wal-stream-id": {
       "defect": "replace the decoded stream ID with zero",
@@ -263,7 +263,131 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 78
+      "min_verified_functions": 89
+    },
+    "advance-without-round-bytes": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "find": "    Some(end)\n}",
+          "replace": "    Some(start)\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "function": "round_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 89
+    },
+    "publish-end-outside-segment": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "find": "if end > limit {",
+          "replace": "if end > limit.saturating_add(1) {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "function": "round_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 89
+    },
+    "accept-short-durable-segment": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "find": "    end <= length && (newest || end == length)\n",
+          "replace": "    newest || end == length\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "function": "replayable_prefix",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 89
+    },
+    "accept-closed-segment-with-extra-bytes": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "find": "    end <= length && (newest || end == length)\n",
+          "replace": "    end <= length\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_layout.rs",
+          "function": "replayable_prefix",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 89
+    },
+    "encode-wrong-durable-offset": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "find": "offset.copy_from_slice(&encode_u64(end));",
+          "replace": "offset.copy_from_slice(&encode_u64(sequence));"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "function": "encode_durable_end",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 89
+    },
+    "ignore-durable-end-sequence": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "find": "        || decode_u64(named) != sequence\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "function": "decode_durable_end",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 89
+    },
+    "ignore-durable-end-checksum": {
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "find": "        || !checksum_matches(decode_u32(crc), checksum(&[], body))\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "function": "decode_durable_end",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "function": "decode_durable_end",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 89
     }
   }
 }

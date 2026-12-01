@@ -1304,6 +1304,13 @@ fn recovery_refuses_to_guess_a_missing_or_damaged_durable_end() {
         .err()
         .unwrap();
     assert_eq!(error.to_string(), "invalid keeper WAL durable end");
+    let foreign_sequence = wal::sequence(&segment).unwrap() + 1;
+    let foreign_marker = wal_bytes::encode_durable_end(foreign_sequence, bytes.len() as u64);
+    fs::write(&frontier, foreign_marker).unwrap();
+    let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "invalid keeper WAL durable end");
     fs::remove_file(frontier).unwrap();
     let error = Engine::open_test(dir.path(), MEMBERS[0], Limits::default(), Arc::new(Allow))
         .err()

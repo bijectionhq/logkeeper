@@ -41,7 +41,8 @@
       "frame_body_fits": "Logkeeper.StreamWAL.FrameBodyFits",
       "checksum_matches": "Logkeeper.StreamWAL.ChecksumMatches",
       "extent_fits": "Logkeeper.StreamWAL.ExtentFits",
-      "place_extent": "Logkeeper.StreamWAL.PlaceExtent"
+      "place_extent": "Logkeeper.StreamWAL.PlaceExtent",
+      "replayable_prefix": "Logkeeper.StreamWAL.durablePrefix"
     },
     "src/stream/keeper/wal_bytes.rs": {
       "frame_wire": "Logkeeper.StreamWAL.FrameWire",

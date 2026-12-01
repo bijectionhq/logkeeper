@@ -308,6 +308,25 @@ theorem unpublished_suffix_is_outside_replay (published suffix : Bytes) :
     durablePrefix true published.length (published ++ suffix) = some published := by
   simp [durablePrefix, List.take_append_of_le_length (Nat.le_refl published.length)]
 
+inductive RoundEvent where
+  | writeFrames | syncSegment | publishEnd | sign | wakeReaders | reply
+  deriving DecidableEq
+
+/-- A nonempty round publishes its marker through the same atomic-file
+    routine used for checkpoint publication before any reply escapes. -/
+def RoundPublicationOrder (events : List RoundEvent) : Prop :=
+  events = [.writeFrames, .syncSegment, .publishEnd, .sign, .wakeReaders, .reply]
+
+instance (events : List RoundEvent) : Decidable (RoundPublicationOrder events) :=
+  inferInstanceAs (Decidable (events = _))
+
+theorem reply_has_a_synced_segment_and_published_end (events : List RoundEvent)
+    (order : RoundPublicationOrder events) :
+    ∃ completed rest, events = completed ++ [.reply] ++ rest ∧
+      [.writeFrames, .syncSegment, .publishEnd] <+: completed := by
+  refine ⟨[.writeFrames, .syncSegment, .publishEnd, .sign, .wakeReaders], [], order, ?_⟩
+  exact ⟨[.sign, .wakeReaders], rfl⟩
+
 /-- Each chunk is taken from the range protected by the published durable end.
     An undecodable chunk in that range is damaged regardless of its declared length. -/
 def byteFrame (word : WordCodec) (crc : Bytes → Nat) (limit : Nat)
