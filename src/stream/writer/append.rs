@@ -16,12 +16,24 @@ use tokio::{
 
 use super::{
     Io, KeeperId, Reply, Request, Stream,
+    batch,
     decision::fresh_sample,
     quorum,
     recovery::{self, Recovery},
 };
 
 type Sender = oneshot::Sender<Result<Lsn>>;
+enum Confirmation {
+    Retried {
+        at: Lsn,
+        count: usize,
+        through: Lsn,
+    },
+    Admitted {
+        at: Lsn,
+        wait: oneshot::Receiver<Result<Lsn>>,
+    },
+}
 
 pub(super) use crate::stream::proposer::append::APPEND_RECORDS;
 use crate::stream::{
@@ -255,22 +267,24 @@ impl Active {
             return Err(JournalError::Conflict { head: self.head() });
         }
         let mut change = self.change.subscribe();
-        let mut waits = Vec::with_capacity(entries.len());
+        let batch = batch::new(at.0, entries.len())
+            .ok_or_else(|| JournalError::Conflict { head: self.head() })?;
+        let mut confirmations = Vec::with_capacity(entries.len());
+        let mut verified_retry = false;
         let mut next = 0;
         while next < entries.len() {
-            let position = Lsn(at.0 + next as u64);
+            let start = next;
             let admission = {
                 let mut state = self.state.lock();
                 loop {
-                    let admission = state
-                        .proposer
-                        .append(Lsn(at.0 + next as u64), &entries[next]);
+                    let position = Lsn(batch.position(next));
+                    let admission = state.proposer.append(position, &entries[next]);
                     let Admission::Accepted(id) = admission else {
                         break Some(admission);
                     };
                     let (send, wait) = oneshot::channel();
                     state.waiters.insert(id, send);
-                    waits.push(wait);
+                    confirmations.push(Confirmation::Admitted { at: position, wait });
                     next += 1;
                     if next == entries.len() {
                         break None;
@@ -279,8 +293,7 @@ impl Active {
             };
             // A held admission changed nothing, and waking on it would wake
             // this loop's own wait.
-            if Lsn(at.0 + next as u64) != position || !matches!(admission, Some(Admission::Waiting))
-            {
+            if next != start || !matches!(admission, Some(Admission::Waiting)) {
                 self.wake();
             }
             match admission {
@@ -289,6 +302,7 @@ impl Active {
                 Some(Admission::Retry) => {
                     // A committed prefix of this batch: verify the retained copies,
                     // which also publishes them, then admit the rest.
+                    let position = Lsn(batch.position(next));
                     let head = self.head();
                     let overlap = ((head.0 + 1).saturating_sub(position.0) as usize)
                         .clamp(1, entries.len() - next);
@@ -296,7 +310,15 @@ impl Active {
                         .retry_committed(position, &entries[next..next + overlap])
                         .await;
                     match verified {
-                        Ok(_) => next += overlap,
+                        Ok(through) => {
+                            confirmations.push(Confirmation::Retried {
+                                at: position,
+                                count: overlap,
+                                through,
+                            });
+                            verified_retry = true;
+                            next += overlap;
+                        }
                         Err(error) if next == 0 => return Err(error),
                         Err(_) => return Err(JournalError::Unavailable),
                     }
@@ -320,24 +342,25 @@ impl Active {
                 }
             }
         }
-        let last = Lsn(at.0 + entries.len() as u64 - 1);
-        let verified = entries.len() - waits.len();
-        let mut waits = waits.into_iter();
-        // Commit is prefix-closed: the first admitted record decides whether a
-        // definite error holds for the batch, and the last whether all committed.
-        if let Some(first) = waits.next() {
-            match first.await.unwrap_or(Err(JournalError::Unavailable)) {
-                Ok(_) => {}
-                Err(error) if verified == 0 => return Err(error),
-                Err(_) => return Err(JournalError::Unavailable),
-            }
+        // Check the published spans in submission order, including each waiter position.
+        let mut covered = at.0;
+        for confirmation in confirmations {
+            let (position, count, through) = match confirmation {
+                Confirmation::Retried { at, count, through } => (at, count, through),
+                Confirmation::Admitted { at: position, wait } => {
+                    let through = match wait.await.unwrap_or(Err(JournalError::Unavailable)) {
+                        Ok(through) => through,
+                        Err(error) if covered == at.0 && !verified_retry => return Err(error),
+                        Err(_) => return Err(JournalError::Unavailable),
+                    };
+                    (position, 1, through)
+                }
+            };
+            covered = batch
+                .confirm(covered, position.0, count, through.0)
+                .ok_or(JournalError::Unavailable)?;
         }
-        if let Some(wait) = waits.last() {
-            wait.await
-                .unwrap_or(Err(JournalError::Unavailable))
-                .map_err(|_| JournalError::Unavailable)?;
-        }
-        Ok(last)
+        batch.finish(covered).map(Lsn).ok_or(JournalError::Unavailable)
     }
 
     pub(super) async fn append(&self, at: Lsn, payload: Entry) -> Result<Lsn> {
@@ -367,7 +390,7 @@ impl Active {
             let max = u32::try_from(payloads.len()).map_err(|_| JournalError::Unavailable)?;
             let retained =
                 recovery::fetch_run(&self.io, keeper, self.stream, self.epoch, at, max).await?;
-            if retained != payloads {
+            if !batch::same_run(payloads, &retained, Entry::eq) {
                 return Err(JournalError::Conflict { head: self.head() });
             }
             self.io

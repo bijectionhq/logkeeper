@@ -89,15 +89,15 @@ async fn an_unavailable_batch_completes_on_an_identical_retry() {
 async fn a_retry_verifies_the_committed_overlap_and_appends_the_rest() {
     let (network, writer) = started().await;
     assert_eq!(
-        writer.append(*STREAM, E1, Lsn(1), batch(&["a", "b"])).await,
-        Ok(Lsn(2))
+        writer.append(*STREAM, E1, Lsn(1), batch(&["a", "b", "c"])).await,
+        Ok(Lsn(3))
     );
     let sent = network.calls(Kind::Append).len();
     assert_eq!(
         writer
-            .append(*STREAM, E1, Lsn(1), batch(&["a", "x", "c"]))
+            .append(*STREAM, E1, Lsn(1), batch(&["a", "x", "c", "d"]))
             .await,
-        Err(JournalError::Conflict { head: Lsn(2) }),
+        Err(JournalError::Conflict { head: Lsn(3) }),
         "a different record in the committed overlap is a conflict"
     );
     assert_eq!(
@@ -107,14 +107,14 @@ async fn a_retry_verifies_the_committed_overlap_and_appends_the_rest() {
     );
     assert_eq!(
         writer
-            .append(*STREAM, E1, Lsn(1), batch(&["a", "b", "c"]))
+            .append(*STREAM, E1, Lsn(1), batch(&["a", "b", "c", "d"]))
             .await,
-        Ok(Lsn(3))
+        Ok(Lsn(4))
     );
     assert_eq!(
         read_all(&writer).await,
-        (1..=3)
-            .zip(["a", "b", "c"])
+        (1..=4)
+            .zip(["a", "b", "c", "d"])
             .map(|(at, value)| (Lsn(at), record(value)))
             .collect::<Vec<_>>()
     );

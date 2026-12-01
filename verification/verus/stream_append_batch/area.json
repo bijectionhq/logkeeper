@@ -1,0 +1,133 @@
+{
+  "summary": "Ordinary append succeeds only with exact coverage of every submitted position.",
+  "flags": [
+    "--crate-type=lib",
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 9,
+  "controls": {
+    "skip_an_unconfirmed_position": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "next < self.first || sent_at != next || count == 0",
+          "replace": "next < self.first || sent_at < next || count == 0"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "confirm",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    },
+    "accept_a_later_acknowledgement": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "through != after - 1",
+          "replace": "through < after - 1"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "confirm",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    },
+    "extend_past_the_submitted_batch": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "after > self.end || through != after - 1",
+          "replace": "through != after - 1"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "confirm",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    },
+    "succeed_with_an_incomplete_batch": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "if next == self.end {",
+          "replace": "if next <= self.end {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "finish",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    },
+    "reuse_the_first_position": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "self.first + index as u64",
+          "replace": "self.first"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "position",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    },
+    "accept_changed_interior_payload": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "if !equal {\n            return false;\n        }",
+          "replace": "if !equal {\n            return index > 0 && index + 1 < asked.len();\n        }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "same_run",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    },
+    "accept_an_incomplete_retained_run": {
+      "mutate": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "find": "if asked.len() != held.len() {\n        return false;\n    }",
+          "replace": "if asked.len() != held.len() {\n        return held.len() < asked.len();\n    }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/writer/batch.rs",
+          "function": "same_run",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 8
+    }
+  }
+}

@@ -2,6 +2,7 @@
 
 mod append;
 mod authority;
+mod batch;
 mod certify;
 mod clock;
 pub(super) mod decision;
