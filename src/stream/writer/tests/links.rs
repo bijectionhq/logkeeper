@@ -113,6 +113,47 @@ async fn delete_commits_a_delete_link_at_the_final_head() {
 }
 
 #[tokio::test]
+async fn conditional_close_rejects_an_advanced_floor_or_a_racing_append() {
+    use journal_contract::{Epoch, JournalError};
+
+    use crate::stream::testing::{Cluster, Options};
+
+    const SOURCE: &str = "urn:logkeeper:client:source";
+    const CLOSER: &str = "urn:logkeeper:client:closer";
+    let cluster = Cluster::in_memory(Options::new([SOURCE, CLOSER])).await.unwrap();
+    let source = cluster.journal(SOURCE).unwrap();
+    let closer = cluster.journal(CLOSER).unwrap();
+    let stream = source.create(cluster.genesis(712)).await.unwrap();
+    source.seal(stream, E1).await.unwrap();
+    source.append(stream, E1, Lsn(1), vec![record("one"), record("two")]).await.unwrap();
+    source.trim(stream, E1, Lsn(1)).await.unwrap();
+    assert_eq!(closer.close_at(stream, Lsn(2), Lsn(1)).await, Err(JournalError::Conflict { head: Lsn(2) }));
+
+    let epoch = Epoch(100);
+    source.seal(stream, epoch).await.unwrap();
+    let (racing, close) = tokio::join!(
+        source.append(stream, epoch, Lsn(3), vec![record("racing")]),
+        closer.close_at(stream, Lsn(2), Lsn(2)),
+    );
+    let closed = match close {
+        Ok(Lsn(2)) => {
+            assert!(racing.is_err());
+            Lsn(2)
+        }
+        Err(JournalError::Conflict { head: Lsn(3) }) => {
+            let epoch = Epoch(200);
+            assert_eq!(source.seal(stream, epoch).await.unwrap(), Lsn(3));
+            source.append(stream, epoch, Lsn(4), vec![record("still writable")]).await.unwrap();
+            closer.close_at(stream, Lsn(4), Lsn(2)).await.unwrap()
+        }
+        other => panic!("unexpected conditional close: {other:?}"),
+    };
+    let replacement = cluster.journal(CLOSER).unwrap();
+    assert_eq!(replacement.close_at(stream, closed, Lsn(2)).await.unwrap(), closed);
+    assert_eq!(replacement.close_at(stream, closed, Lsn(1)).await, Err(JournalError::Conflict { head: closed }));
+}
+
+#[tokio::test]
 async fn closing_a_stream_pins_its_readable_cut_across_restart_and_new_epochs() {
     use journal_contract::{Epoch, JournalError};
     use journal_history::History;

@@ -81,6 +81,22 @@ pub struct Writer {
     stats: Arc<reconfigure::Stats>,
 }
 
+#[derive(Clone, Copy)]
+enum CloseSelection {
+    Any,
+    Exact { head: Lsn, floor: Lsn },
+}
+
+impl CloseSelection {
+    fn check(self, head: Lsn, floor: Lsn) -> Result<()> {
+        match self {
+            Self::Exact { head: expected_head, floor: expected_floor }
+                if head != expected_head || floor != expected_floor => Err(JournalError::Conflict { head }),
+            _ => Ok(()),
+        }
+    }
+}
+
 struct Io {
     /// Piggybacks certificates and gathers shares on every stream request.
     transport: Arc<Certifying>,
@@ -271,17 +287,18 @@ impl Writer {
     }
 
     async fn seal_stream(&self, stream: &Arc<Stream>, epoch: Epoch) -> Result<Lsn> {
-        self.seal_stream_as(stream, epoch, false).await
+        self.seal_stream_as(stream, epoch, None).await
     }
 
-    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: bool) -> Result<Lsn> {
+    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: Option<CloseSelection>) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
         let active = stream.active.lock().clone();
         let newer = match &active {
             Some(active) if active.epoch > epoch => Some(active.epoch),
             Some(active) if active.epoch == epoch => {
-                if close && !active.recovery.is_closed() {
-                    return Err(JournalError::Fenced { current: epoch });
+                if let Some(close) = close {
+                    if !active.recovery.is_closed() { return Err(JournalError::Fenced { current: epoch }); }
+                    close.check(active.recovery.tail(), active.recovery.retained.floor)?;
                 }
                 active.retry_lanes();
                 return head::check(&self.io, stream, Some(active.clone())).await;
@@ -299,13 +316,18 @@ impl Writer {
                 .await);
         }
         if let Some(selected) = recovery.as_ref()
-            && selected.epoch == epoch && close && !selected.is_closed()
+            && selected.epoch == epoch && close.is_some() && !selected.is_closed()
         {
             return Err(JournalError::Fenced { current: epoch });
         }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
-            match recovery::choose(&self.io, stream, epoch, close).await? {
-                Chosen::History(history) => *recovery = Some(history),
+            match recovery::choose(&self.io, stream, epoch, close.is_some()).await? {
+                Chosen::History(history) => {
+                    if let Some(close) = close {
+                        close.check(history.tail(), history.retained.floor)?;
+                    }
+                    *recovery = Some(history);
+                }
                 Chosen::Stale(reports) => {
                     // Members hold a newer committed chain. Follow it as far as
                     // its links verify, with the shares every member keeps; the
@@ -332,6 +354,9 @@ impl Writer {
         }
         // Keep the selected history across lost replies or cancellation at this epoch.
         let selected = recovery.as_ref().unwrap();
+        if let Some(close) = close {
+            close.check(selected.tail(), selected.retained.floor)?;
+        }
         if let Some(seal) = selected.seal_link() {
             self.io.transport.propose(stream.id, seal.clone());
         }
@@ -365,6 +390,16 @@ impl Writer {
     /// Publish the final record head of a data stream and pin its retained floor.
     /// Retries return the same head, including after a new writer takes over.
     pub async fn close(&self, stream: StreamId) -> Result<Lsn> {
+        self.close_selected(stream, CloseSelection::Any).await
+    }
+
+    /// Close only if recovery chooses this exact record head and retained floor.
+    /// A mismatched election can fence the current writer epoch, and a later epoch can continue writing.
+    pub async fn close_at(&self, stream: StreamId, head: Lsn, floor: Lsn) -> Result<Lsn> {
+        self.close_selected(stream, CloseSelection::Exact { head, floor }).await
+    }
+
+    async fn close_selected(&self, stream: StreamId, close: CloseSelection) -> Result<Lsn> {
         if stream == self.anchor.stream() {
             return Err(JournalError::Conflict { head: Lsn(0) });
         }
@@ -378,7 +413,8 @@ impl Writer {
             if journal_history::StreamGenesis::is_namespace(&known.genesis) {
                 return Err(JournalError::Conflict { head: tip.at });
             }
-            if tip.closed_floor.is_some() {
+            if let Some(floor) = tip.closed_floor {
+                close.check(tip.at, floor)?;
                 return Ok(tip.at);
             }
             if attempt == CLOSE_ATTEMPTS {
@@ -391,7 +427,7 @@ impl Writer {
                     if let Some(policy) = &self.seal_policy {
                         policy.authorize(stream.id, epoch, self.io.transport.identity())?;
                     }
-                    self.seal_stream_as(&stream, epoch, true).await
+                    self.seal_stream_as(&stream, epoch, Some(close)).await
                 })
                 .await;
             if !matches!(
