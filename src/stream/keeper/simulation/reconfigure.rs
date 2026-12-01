@@ -35,7 +35,12 @@ const QUIET: Duration = Duration::from_secs(3600);
 const SCENARIOS: u64 = 9;
 
 fn writer(network: &Arc<Network>, identity: &Identity, lane_timeout: Duration) -> Writer {
-    Writer::new(network.client(identity), ENSEMBLE, test_anchor())
+    Writer::new_with_proposal(
+        network.client(identity),
+        ENSEMBLE,
+        test_anchor(),
+        network.next_proposal(),
+    )
         .unwrap()
         .with_lane_timeout(lane_timeout)
 }
@@ -493,15 +498,15 @@ async fn finish(
     hits
 }
 
-#[tokio::test(start_paused = true)]
-async fn seeded_reconfiguration() {
+#[test]
+fn seeded_reconfiguration() {
     let first = std::env::var("LOGKEEPER_SIM_FIRST_SEED").map_or(0, |value| value.parse().unwrap());
     let count: u64 =
         std::env::var("LOGKEEPER_SIM_SEEDS").map_or(64, |value| value.parse().unwrap());
     let mut coverage = std::collections::BTreeMap::<&str, usize>::new();
     for seed in first..first + count {
-        let hits = tokio::time::timeout(Duration::from_secs(120), seed_run(seed))
-            .await
+        let hits = super::simulation_runtime(seed)
+            .block_on(async { tokio::time::timeout(Duration::from_secs(120), seed_run(seed)).await })
             .unwrap_or_else(|_| panic!("executor did not quiesce in seed {seed}"));
         for hit in hits {
             *coverage.entry(hit).or_default() += 1;

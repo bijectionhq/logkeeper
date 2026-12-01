@@ -11,6 +11,29 @@ The default run exercises seeds 0 through 43. Set `LOGKEEPER_SIM_FIRST_SEED`
 and `LOGKEEPER_SIM_SEEDS` to replay a range. The test prints the fault counts
 and includes the seed in a failing history or recovery assertion.
 
+Run the stream campaign with `LOGKEEPER_SIM_RECOVERABLE_CORE=1` to isolate
+one member for the entire convergence phase. The test checks the surviving
+pair for each acknowledged record before attempting recovery, then verifies
+that the surviving pair serves the original records and durably commits a
+probe append. Both recovery milestones must be reached for every seed.
+
+```sh
+LOGKEEPER_SIM_RECOVERABLE_CORE=1 LOGKEEPER_SIM_SEEDS=240 \
+  LOGKEEPER_SIM_FAILURE_ARTIFACTS=/tmp/logkeeper-dst-failures \
+  cargo test --locked --features testing --lib \
+    stream::keeper::simulation::seeded_stream_journal -- --exact --nocapture
+```
+
+The campaign emits one `DST_RESULT` summary on success. A failing seed prints
+its replay configuration. With `LOGKEEPER_SIM_FAILURE_ARTIFACTS` set, it
+also writes the run manifest, first failure, keeper trace and packet schedule to a fresh
+directory under that path. Replay with `LOGKEEPER_SIM_FIRST_SEED` set to the
+failing seed, `LOGKEEPER_SIM_SEEDS=1`, and the same core mode and test build.
+`LOGKEEPER_SIM_DECISION_TRACE` writes the packet schedule for successful seeds
+to the given path. Use it with `LOGKEEPER_SIM_PUBLICATION_TRACE` to compare
+both the packet decisions and keeper effects across replays. The keeper trace
+retains the existing format consumed by the Lean checker.
+
 `seeded_stream_journal` runs one stream on three keepers (ensemble slots 1 to 3) with two
 writer identities plus an observer. Each seed picks a fault profile by its remainder modulo
 12. In order, the profiles cover request loss, reply loss, duplication, delay, partition,
@@ -35,11 +58,15 @@ the repairer, including the discard of an orphan learner. Every acknowledged rec
 durable on two members of the final ensemble, and a successor that knows only the first
 ensemble must find the stream and read it back.
 
-The writer runs on a current-thread Tokio executor with paused time. The
-simulated network hands requests to the keeper's shipped WAL engine. A
+Each seed gets a fresh current-thread Tokio executor with paused time and a
+seeded runtime RNG. The repository Cargo configuration enables Tokio's
+seeding API. Keep that configuration when replaying. The simulated network
+also assigns repeatable proposal IDs before handing requests to the keeper's
+shipped WAL engine. A
 pre-sync crash retains a seed-selected byte prefix of the unsynced round or
 loses the entire round. The surviving keeper files are then opened by the
-shipped replay code. The test inspects both the exact journal history and the
+shipped replay code. The simulation uses ordinary fsync and injects its own
+media faults. The test inspects both the exact journal history and the
 number of physical copies of acknowledged bytes, including coverage of the
 published head at the reply. Async socket handling, file metadata crash
 points, and arbitrary combinations of faults are outside this bounded run.

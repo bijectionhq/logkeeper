@@ -229,7 +229,13 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
         history: history.clone(),
     });
     let repairer_on = |transport: &Arc<dyn Transport>| {
-        let writer = Writer::new(transport.clone(), keepers.clone(), test_anchor()).unwrap();
+        let writer = Writer::new_with_proposal(
+            transport.clone(),
+            keepers.clone(),
+            test_anchor(),
+            network.next_proposal(),
+        )
+        .unwrap();
         Repairer::new(transport.clone(), writer, keepers.clone(), IDLE_AFTER)
     };
     // Repair passes, the first cut off after a seeded number of calls.
@@ -357,8 +363,8 @@ async fn seed_run(seed: u64) -> Vec<&'static str> {
     hits
 }
 
-#[tokio::test(start_paused = true)]
-async fn seeded_keeper_loss_repair() {
+#[test]
+fn seeded_keeper_loss_repair() {
     let first = std::env::var("LOGKEEPER_SIM_FIRST_SEED").map_or(0, |value| value.parse().unwrap());
     let count: u64 =
         std::env::var("LOGKEEPER_SIM_SEEDS").map_or(48, |value| value.parse().unwrap());
@@ -366,8 +372,8 @@ async fn seeded_keeper_loss_repair() {
     for seed in first..first + count {
         // Repair passes that lose the race to the live writer wait out a
         // joiner's `RPC_TIMEOUT` before the next spare or pass.
-        let hits = tokio::time::timeout(Duration::from_secs(600), seed_run(seed))
-            .await
+        let hits = super::simulation_runtime(seed)
+            .block_on(async { tokio::time::timeout(Duration::from_secs(600), seed_run(seed)).await })
             .unwrap_or_else(|_| panic!("executor did not quiesce in seed {seed}"));
         for hit in hits {
             *coverage.entry(hit).or_default() += 1;

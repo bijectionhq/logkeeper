@@ -5,8 +5,10 @@ mod repair;
 
 use std::{
     env,
-    fs::File,
-    io::{BufWriter, Write},
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -31,6 +33,7 @@ static READER: Identity = Identity::from_static("urn:logkeeper:client:3");
 const E1: Epoch = Epoch(1);
 const E2: Epoch = Epoch(2);
 const E3: Epoch = Epoch(3);
+const SEED_BUDGET: Duration = Duration::from_secs(90);
 const LIMITS: ContractLimits = ContractLimits {
     max_record_bytes: 96,
     stream_quota_bytes: 512,
@@ -48,6 +51,18 @@ const FAULTS: [Fault; 10] = [
     Fault::CrashAfterSync,
     Fault::DamageSynced,
 ];
+
+fn simulation_runtime(seed: u64) -> tokio::runtime::Runtime {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_time().start_paused(true);
+    // Pausing time alone leaves watch-channel wakeups and select ordering
+    // dependent on Tokio's entropy. Start a fresh seeded runtime per case.
+    #[cfg(tokio_unstable)]
+    runtime.rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_le_bytes()));
+    #[cfg(not(tokio_unstable))]
+    let _ = seed;
+    runtime.build().expect("simulation runtime")
+}
 
 type Outcome = journal_contract::Result<Value>;
 
@@ -153,9 +168,14 @@ impl History {
 /// A writer that replaces no member on its own: these simulations drive
 /// every change themselves (`reconfigure.rs` covers lane timeouts).
 fn writer(network: &Arc<Network>, identity: &Identity, ensemble: [KeeperId; 3]) -> Writer {
-    Writer::new(network.client(identity), ensemble, crate::stream::wire::test_anchor())
-        .unwrap()
-        .with_lane_timeout(Duration::from_secs(3600))
+    Writer::new_with_proposal(
+        network.client(identity),
+        ensemble,
+        crate::stream::wire::test_anchor(),
+        network.next_proposal(),
+    )
+    .unwrap()
+    .with_lane_timeout(Duration::from_secs(3600))
 }
 
 fn position(result: Outcome) -> Lsn {
@@ -171,7 +191,7 @@ fn payload(seed: u64, tag: u8) -> Bytes {
     Bytes::from(bytes)
 }
 
-async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
+async fn seed_run(seed: u64, network: &Arc<Network>, recover_with_quorum: bool) {
     let mut rng = seed;
     let target = ENSEMBLE[(random(&mut rng) % 3) as usize];
     let profile = seed % (FAULTS.len() as u64 + 2);
@@ -179,23 +199,11 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     let damaging = matches!(fault, Some(Fault::DamageSynced));
     // Both profiles lose `target` and reconfigure the stream onto the learner.
     let replacing = profile == FAULTS.len() as u64 || damaging;
-    let network = Network::new(
-        seed,
-        Limits {
-            max_record_bytes: LIMITS.max_record_bytes as u32,
-            stream_quota_bytes: LIMITS.stream_quota_bytes,
-            round_bytes_per_stream: 112,
-            ..Limits::default()
-        },
-    );
-    if trace.is_some() {
-        network.record_trace();
-    }
-    let history = History::new(&network);
-    let old = writer(&network, &OLD, ENSEMBLE);
+    let history = History::new(network);
+    let old = writer(network, &OLD, ENSEMBLE);
     let mut ensemble = ENSEMBLE;
-    let new = writer(&network, &NEW, ensemble);
-    let mut reader = writer(&network, &READER, ensemble);
+    let new = writer(network, &NEW, ensemble);
+    let mut reader = writer(network, &READER, ensemble);
     let first = payload(seed, 1);
     let second = payload(seed, 2);
 
@@ -293,7 +301,7 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
             );
         }
         ensemble = next;
-        reader = writer(&network, &READER, ensemble);
+        reader = writer(network, &READER, ensemble);
         // The old writer was fenced by the seal: its append cannot commit.
         assert!(
             matches!(
@@ -336,10 +344,25 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         }
     }
 
+    let mut core = ensemble.to_vec();
+    if recover_with_quorum {
+        // Keep the faulted member out of the recovery quorum. If it was
+        // already replaced, additionally isolate one member of the new
+        // ensemble and make the healthy pair do all of the remaining work.
+        let outsider = if replacing {
+            ensemble[((seed / (FAULTS.len() as u64 + 2)) % ensemble.len() as u64) as usize]
+        } else {
+            target
+        };
+        core.retain(|keeper| *keeper != outsider);
+        assert_eq!(core.len(), 2);
+        network.isolate(Some(outsider));
+        network.hit("recovery keeps one voter isolated");
+    }
     for (at, bytes) in history.acknowledged() {
         assert!(
-            network.copies(&ensemble, *STREAM, at, &bytes, false) >= 1,
-            "durability: acknowledged record {at:?} vanished from recovered WALs (seed {seed})"
+            network.copies(&core, *STREAM, at, &bytes, false) >= 1,
+            "recovery premise: core {core:?} lacks acknowledged record {at:?} (seed {seed})"
         );
     }
     let epoch = if replacing { E3 } else { E2 };
@@ -354,8 +377,8 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         .unwrap();
     for (at, bytes) in history.acknowledged() {
         assert!(
-            network.copies(&ensemble, *STREAM, at, &bytes, true) >= 2,
-            "durability: recovery omitted acknowledged record {at:?} (seed {seed})"
+            network.copies(&core, *STREAM, at, &bytes, true) >= 2,
+            "durability: recovered core {core:?} omitted acknowledged record {at:?} (seed {seed})"
         );
     }
 
@@ -377,6 +400,10 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
         at,
         "recovered writer must append (seed {seed})"
     );
+    if recover_with_quorum {
+        assert_eq!(network.copies(&core, *STREAM, at, &record, true), 2);
+        network.hit("probe append committed on recovery quorum");
+    }
     let (retried, _, _) = tokio::join!(
         history.call(&new, &NEW, Op::Append(epoch, at, vec![record])),
         history.call(&new, &NEW, Op::Append(epoch, at, vec![payload(seed, 4)])),
@@ -407,32 +434,84 @@ async fn seed_run(seed: u64, trace: Option<&mut BufWriter<File>>) -> Coverage {
     history.check(seed);
     // Let detached copies of a final quorum request finish before the next seed.
     sleep(20).await;
-    if let Some(trace) = trace {
-        network.write_trace(seed, trace).unwrap();
-    }
-    network.coverage()
 }
 
-#[tokio::test(start_paused = true)]
-async fn seeded_stream_journal() {
+#[test]
+fn seeded_stream_journal() {
     let first =
         env::var("LOGKEEPER_SIM_FIRST_SEED").map_or(0, |value| value.parse::<u64>().unwrap());
     let count = env::var("LOGKEEPER_SIM_SEEDS").map_or(44, |value| value.parse::<u64>().unwrap());
     assert!(count > 0);
+    let last = first.checked_add(count).expect("simulation seed range overflows");
+    let recover_with_quorum = match env::var("LOGKEEPER_SIM_RECOVERABLE_CORE").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(env::VarError::NotPresent) => false,
+        _ => panic!("LOGKEEPER_SIM_RECOVERABLE_CORE must be 0 or 1"),
+    };
+    let failure_dir = env::var_os("LOGKEEPER_SIM_FAILURE_ARTIFACTS").map(PathBuf::from);
     let mut coverage = Coverage::new();
     let mut trace = env::var_os("LOGKEEPER_SIM_PUBLICATION_TRACE")
         .map(|path| BufWriter::new(File::create(path).unwrap()));
-    for seed in first..first + count {
-        let observed =
-            tokio::time::timeout(Duration::from_secs(90), seed_run(seed, trace.as_mut()))
-                .await
-                .unwrap_or_else(|_| panic!("executor did not quiesce in seed {seed}"));
-        for (event, count) in observed {
+    let mut schedule = env::var_os("LOGKEEPER_SIM_DECISION_TRACE")
+        .map(|path| BufWriter::new(File::create(path).unwrap()));
+    assert!(
+        cfg!(tokio_unstable) || (schedule.is_none() && !recover_with_quorum),
+        "exact replay requires Tokio seeding; use the repository Cargo configuration"
+    );
+    for seed in first..last {
+        let runtime = simulation_runtime(seed);
+        let network = runtime.block_on(async { stream_network(seed) });
+        if trace.is_some() || schedule.is_some() || failure_dir.is_some() {
+            network.record_trace();
+        }
+        let run = || {
+            runtime.block_on(async {
+                tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, recover_with_quorum)).await
+            })
+        };
+        match panic::catch_unwind(AssertUnwindSafe(run)) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                record_failure(
+                    &network,
+                    seed,
+                    recover_with_quorum,
+                    failure_dir.as_deref(),
+                    "progress failed: executor did not quiesce",
+                );
+                panic!("executor did not quiesce in seed {seed}");
+            }
+            Err(error) => {
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-text panic");
+                record_failure(
+                    &network,
+                    seed,
+                    recover_with_quorum,
+                    failure_dir.as_deref(),
+                    message,
+                );
+                panic::resume_unwind(error);
+            }
+        }
+        if let Some(trace) = &mut trace {
+            network.write_trace(seed, trace).unwrap();
+        }
+        if let Some(schedule) = &mut schedule {
+            network.write_schedule(seed, schedule).unwrap();
+        }
+        for (event, count) in network.coverage() {
             *coverage.entry(event).or_default() += count;
         }
     }
     if let Some(mut trace) = trace {
         trace.flush().unwrap();
+    }
+    if let Some(mut schedule) = schedule {
+        schedule.flush().unwrap();
     }
     if first == 0 && count >= 11 {
         for event in FAULTS.map(Fault::name).into_iter().chain([
@@ -450,8 +529,92 @@ async fn seeded_stream_journal() {
             );
         }
     }
+    if recover_with_quorum {
+        let expected = usize::try_from(count).unwrap();
+        assert_eq!(coverage.get("recovery keeps one voter isolated"), Some(&expected));
+        assert_eq!(
+            coverage.get("probe append committed on recovery quorum"),
+            Some(&expected),
+        );
+    }
+    eprintln!("stream journal seeds {first}..{last}: {coverage:?}");
     eprintln!(
-        "stream journal seeds {first}..{}: {coverage:?}",
-        first + count
+        "DST_RESULT {{\"schema_version\":1,\"suite\":\"logkeeper\",\"status\":\"passed\",\"seed_first\":{first},\"seed_count\":{count},\"recover_with_quorum\":{recover_with_quorum}}}"
     );
+}
+
+fn stream_network(seed: u64) -> Arc<Network> {
+    Network::new(
+        seed,
+        Limits {
+            max_record_bytes: LIMITS.max_record_bytes as u32,
+            stream_quota_bytes: LIMITS.stream_quota_bytes,
+            round_bytes_per_stream: 112,
+            ..Limits::default()
+        },
+    )
+}
+
+#[test]
+#[cfg(tokio_unstable)]
+fn replay_keeps_packet_schedule_and_keeper_effects() {
+    let seed = 22;
+    let replay = || {
+        simulation_runtime(seed).block_on(async {
+            let network = stream_network(seed);
+            network.record_trace();
+            tokio::time::timeout(SEED_BUDGET, seed_run(seed, &network, true))
+                .await
+                .expect("seed 22 converges");
+            let mut schedule = Vec::new();
+            let mut keeper = Vec::new();
+            network.write_schedule(seed, &mut schedule).unwrap();
+            network.write_trace(seed, &mut keeper).unwrap();
+            [String::from_utf8(schedule).unwrap(), String::from_utf8(keeper).unwrap()]
+        })
+    };
+    for (first, second) in replay().into_iter().zip(replay()) {
+        let next = first.lines().zip(second.lines()).position(|(a, b)| a != b);
+        assert!(first == second, "seed {seed} replay diverged at {next:?}");
+    }
+}
+
+fn record_failure(
+    network: &Network,
+    seed: u64,
+    recover_with_quorum: bool,
+    failure_dir: Option<&Path>,
+    message: &str,
+) {
+    let mode = u8::from(recover_with_quorum);
+    eprintln!("Logkeeper DST seed {seed}: {message}");
+    eprintln!(
+        "Replay with LOGKEEPER_SIM_FIRST_SEED={seed} LOGKEEPER_SIM_SEEDS=1 LOGKEEPER_SIM_RECOVERABLE_CORE={mode} and the same seeded_stream_journal test binary"
+    );
+    let Some(failure_dir) = failure_dir else {
+        return;
+    };
+    let save = || -> io::Result<PathBuf> {
+        fs::create_dir_all(failure_dir)?;
+        let directory = tempfile::Builder::new()
+            .prefix(&format!("stream-{seed}-"))
+            .tempdir_in(failure_dir)?
+            .keep();
+        let timeout_seconds = SEED_BUDGET.as_secs();
+        fs::write(directory.join("manifest.json"), format!(
+            "{{\"schema_version\":1,\"suite\":\"logkeeper\",\"seed_first\":{seed},\"seed_count\":1,\"recover_with_quorum\":{recover_with_quorum},\"virtual_timeout_seconds\":{timeout_seconds}}}\n"
+        ))?;
+        fs::write(directory.join("failure.txt"), message)?;
+        let mut trace = BufWriter::new(File::create(directory.join("keeper.trace"))?);
+        network.write_trace(seed, &mut trace)?;
+        trace.flush()?;
+        let mut schedule = BufWriter::new(File::create(directory.join("schedule.trace"))?);
+        network.write_schedule(seed, &mut schedule)?;
+        schedule.flush()?;
+        Ok(directory)
+    };
+    match save() {
+        Ok(directory) => eprintln!("Logkeeper DST failure artifacts at {}", directory.display()),
+        Err(error) => eprintln!("Logkeeper DST could not write failure artifacts: {error}"),
+    }
 }

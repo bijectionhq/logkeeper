@@ -1,0 +1,3 @@
+[build]
+# The simulation seeds Tokio's watch wakeups and select branch ordering.
+rustflags = ["--cfg", "tokio_unstable"]

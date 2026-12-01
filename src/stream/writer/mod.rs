@@ -129,6 +129,15 @@ impl Writer {
         keepers: impl IntoIterator<Item = KeeperId>,
         anchor: Anchor,
     ) -> Result<Self> {
+        Self::new_with_proposal(transport, keepers, anchor, uuid::Uuid::new_v4().as_u128())
+    }
+
+    pub(crate) fn new_with_proposal(
+        transport: Arc<dyn Transport>,
+        keepers: impl IntoIterator<Item = KeeperId>,
+        anchor: Anchor,
+        proposal: u128,
+    ) -> Result<Self> {
         let keepers: Arc<[KeeperId]> = keepers.into_iter().collect();
         if keepers.len() < 3
             || keepers
@@ -141,7 +150,7 @@ impl Writer {
         Ok(Self {
             io: Arc::new(Io {
                 transport: Arc::new(Certifying::new(transport, CERTIFY_INTERVAL)),
-                proposal: uuid::Uuid::new_v4().as_u128(),
+                proposal,
                 append_records: append::APPEND_RECORDS,
                 lane_timeout: reconfigure::LANE_TIMEOUT,
             }),

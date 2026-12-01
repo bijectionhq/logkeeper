@@ -12,7 +12,7 @@ use journal_contract::BoxFuture;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 
-use super::super::{Allow, CallResult, Engine, Limits, Work};
+use super::super::{Allow, CallResult, Engine, Limits, Work, durability::SyncMode};
 use crate::stream::wire::*;
 
 pub(super) const ENSEMBLE: [KeeperId; 3] = [KeeperId(1), KeeperId(2), KeeperId(3)];
@@ -70,6 +70,7 @@ struct State {
     lost: Option<KeeperId>,
     fault: Option<(KeeperId, Fault)>,
     random: u64,
+    proposals: u128,
     sent: u64,
     newest: u64,
     coverage: Coverage,
@@ -80,6 +81,7 @@ struct State {
 #[derive(Default)]
 struct Trace {
     rows: Vec<String>,
+    schedule: Vec<String>,
     identities: Vec<Identity>,
     /// The durable images of a crashed keeper, compared with its reopened images.
     durable: [Option<BTreeMap<StreamId, String>>; KEEPERS],
@@ -92,6 +94,9 @@ struct Client {
 
 impl Network {
     pub(super) fn new(seed: u64, limits: Limits) -> Arc<Self> {
+        // The simulator injects lost and torn writes itself. Ordinary fsync
+        // is sufficient to realign the WAL and its durable boundary here.
+        SyncMode::Fsync.install();
         let mut network = Self {
             root: tempfile::tempdir().unwrap(),
             limits,
@@ -102,6 +107,7 @@ impl Network {
                 lost: None,
                 fault: None,
                 random: seed,
+                proposals: 0,
                 sent: 0,
                 newest: 0,
                 coverage: Coverage::new(),
@@ -228,8 +234,15 @@ impl Network {
         })
     }
 
+    pub(super) fn next_proposal(&self) -> u128 {
+        let mut state = self.state.lock();
+        state.proposals += 1;
+        state.proposals
+    }
+
     pub(super) fn arm(&self, keeper: KeeperId, fault: Fault) {
         let mut state = self.state.lock();
+        state.note(format_args!("arm {} {fault:?}", keeper.0));
         assert!(state.fault.replace((keeper, fault)).is_none());
         if matches!(fault, Fault::Partition) {
             assert!(state.isolated.replace(keeper).is_none());
@@ -237,11 +250,14 @@ impl Network {
     }
 
     pub(super) fn isolate(&self, keeper: Option<KeeperId>) {
-        self.state.lock().isolated = keeper;
+        let mut state = self.state.lock();
+        state.note(format_args!("isolate {}", keeper.map_or(0, |id| id.0)));
+        state.isolated = keeper;
     }
 
     pub(super) fn lose_disk(&self, keeper: KeeperId) {
         let mut state = self.state.lock();
+        state.note(format_args!("lose_disk {}", keeper.0));
         let lost = state.nodes[slot(keeper)].take().expect("lost keeper was running");
         let images = state.trace.as_mut().map(|trace| trace.images(&lost));
         drop(lost);
@@ -255,6 +271,7 @@ impl Network {
     /// to open is lost like a lost disk; returns whether it refused.
     pub(super) fn damage_synced(&self, keeper: KeeperId, payload: &Bytes, pick: u64) -> bool {
         let mut state = self.state.lock();
+        state.note(format_args!("damage_synced {} {pick}", keeper.0));
         let running = state.nodes[slot(keeper)].take().expect("damaged keeper was running");
         let images = state.trace.as_mut().map(|trace| trace.images(&running));
         drop(running);
@@ -323,6 +340,7 @@ impl Network {
             if state.lost == Some(keeper) {
                 continue;
             }
+            state.note(format_args!("restart {}", keeper.0));
             let state = &mut *state;
             let running = state.nodes[slot(keeper)].take();
             let before = state.trace.as_mut().map(|trace| match &running {
@@ -360,8 +378,16 @@ impl Network {
 
     pub(super) fn write_trace(&self, seed: u64, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "seed {seed}")?;
-        for row in self.state.lock().trace.take().unwrap().rows {
+        for row in &self.state.lock().trace.as_ref().unwrap().rows {
             writeln!(out, "{row}")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_schedule(&self, seed: u64, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "seed {seed}")?;
+        for step in &self.state.lock().trace.as_ref().unwrap().schedule {
+            writeln!(out, "{step}")?;
         }
         Ok(())
     }
@@ -412,6 +438,7 @@ impl Network {
             fault,
             ..
         } = packet;
+        state.note(format_args!("deliver {serial} {}", keeper.0));
         if *serial < state.newest {
             state.hit("reordering");
         }
@@ -535,6 +562,12 @@ fn is_cut(error: &io::Error) -> bool {
 impl State {
     fn hit(&mut self, name: &'static str) {
         *self.coverage.entry(name).or_default() += 1;
+    }
+
+    fn note(&mut self, event: std::fmt::Arguments<'_>) {
+        if let Some(trace) = &mut self.trace {
+            trace.schedule.push(event.to_string());
+        }
     }
 }
 
@@ -836,17 +869,25 @@ impl Transport for Client {
                     None
                 };
                 let jitter = random(&mut state.random);
+                let serial = state.sent;
+                let delivery = 1 + jitter % 7;
+                let response = 1 + (jitter >> 8) % 7;
+                let cut = 1 + (jitter % 120) as usize;
+                state.note(format_args!(
+                    "send {serial} {} {delivery} {response} {cut} {fault:?}",
+                    keeper.0,
+                ));
                 (
                     Packet {
-                        serial: state.sent,
+                        serial,
                         keeper,
                         request,
                         identity: self.identity.clone(),
                         fault,
-                        cut: 1 + (jitter % 120) as usize,
+                        cut,
                     },
-                    1 + jitter % 7,
-                    1 + (jitter >> 8) % 7,
+                    delivery,
+                    response,
                 )
             };
             let (done, reply) = tokio::sync::oneshot::channel();
@@ -858,6 +899,7 @@ impl Transport for Client {
                 };
                 sleep(delivery + extra).await;
                 if matches!(packet.fault, Some(Fault::RequestLoss)) {
+                    network.state.lock().note(format_args!("drop_request {}", packet.serial));
                     let _ = done.send(Err(TransportError::TimedOut));
                     return;
                 }
@@ -870,12 +912,11 @@ impl Transport for Client {
                         Refusal::Full { .. } | Refusal::TooLarge { .. }
                     ))
                 );
-                let reply =
-                    if matches!(packet.fault, Some(Fault::ReplyLoss)) || (duplicate && capacity) {
-                        Err(TransportError::TimedOut)
-                    } else {
-                        result
-                    };
+                let drop_reply = matches!(packet.fault, Some(Fault::ReplyLoss))
+                    || (duplicate && capacity);
+                let action = if drop_reply { "drop_reply" } else { "reply" };
+                network.state.lock().note(format_args!("{action} {}", packet.serial));
+                let reply = if drop_reply { Err(TransportError::TimedOut) } else { result };
                 let _ = done.send(reply);
                 if duplicate {
                     sleep(9).await;
