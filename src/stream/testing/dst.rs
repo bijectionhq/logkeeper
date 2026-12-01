@@ -1,9 +1,10 @@
 //! One controllable effect queue for embedded keepers and their callers.
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{mpsc, oneshot},
+    runtime::Builder,
+    sync::{Notify, mpsc, oneshot},
     time::Instant,
 };
 
@@ -79,11 +80,25 @@ pub struct Scheduler {
     random: u64,
     origin: Instant,
     trace: Vec<Decision>,
+    quiescence: Quiescence,
+}
+
+/// Signals when the runtime has polled all runnable tasks. The scheduler uses
+/// this boundary to collect ready effects without advancing virtual time.
+#[derive(Clone, Default)]
+pub struct Quiescence(Arc<Notify>);
+
+impl Quiescence {
+    /// Call before building the paused, current-thread Tokio runtime.
+    pub fn install(&self, builder: &mut Builder) {
+        let parked = self.0.clone();
+        builder.on_thread_park(move || parked.notify_waiters());
+    }
 }
 
 impl Scheduler {
     /// Construct inside the single-thread, paused runtime that owns the workload.
-    pub fn new(seed: u64) -> (Self, Io) {
+    pub fn new(seed: u64, quiescence: Quiescence) -> (Self, Io) {
         let (send, inbox) = mpsc::unbounded_channel();
         (
             Self {
@@ -92,6 +107,7 @@ impl Scheduler {
                 random: seed,
                 origin: Instant::now(),
                 trace: Vec::new(),
+                quiescence,
             },
             Io(send),
         )
@@ -114,11 +130,11 @@ impl Scheduler {
                     waiting = self.inbox.recv() => self.waiting.push(waiting.ok_or_else(stopped)?),
                 }
             }
-            // Collect the work made runnable by the last completion before choosing again.
+            // Let the runtime finish polling work made runnable by the last completion.
             tokio::select! {
                 biased;
                 result = &mut work => return self.finish(result, replay),
-                () = tokio::time::sleep(Duration::from_millis(1)) => {},
+                () = self.quiescence.0.notified() => {},
             }
             while let Ok(waiting) = self.inbox.try_recv() {
                 self.waiting.push(waiting);
@@ -232,6 +248,8 @@ fn divergence(step: usize, reason: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     async fn concurrent(io: Io) -> [Outcome; 3] {
@@ -247,13 +265,16 @@ mod tests {
     #[test]
     fn replays_all_owners_and_detects_a_missing_ready_effect() {
         let run = |replay: Option<&[Decision]>| {
-            tokio::runtime::Builder::new_current_thread()
+            let quiescence = Quiescence::default();
+            let mut runtime = Builder::new_current_thread();
+            quiescence.install(&mut runtime);
+            runtime
                 .enable_time()
                 .start_paused(true)
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let (mut scheduler, io) = Scheduler::new(9);
+                    let (mut scheduler, io) = Scheduler::new(9, quiescence);
                     let result = scheduler
                         .drive(concurrent(io), replay, |effect| {
                             if effect.owner == Owner::Rtdb {
@@ -272,6 +293,7 @@ mod tests {
             [Outcome::Complete, Outcome::Lose, Outcome::Complete]
         );
         assert_eq!(trace[0].ready.len(), 3);
+        assert!(trace.iter().all(|decision| decision.tick == 0));
         let (outcome, replayed) = run(Some(&trace));
         assert_eq!(
             outcome.unwrap(),
@@ -303,14 +325,17 @@ mod tests {
         const WRITER: &str = "urn:logkeeper:client:scheduled-writer";
         const SUCCESSOR: &str = "urn:logkeeper:client:scheduled-successor";
         let run = |replay: Option<&[Decision]>| {
-            tokio::runtime::Builder::new_current_thread()
+            let quiescence = Quiescence::default();
+            let mut runtime = Builder::new_current_thread();
+            quiescence.install(&mut runtime);
+            runtime
                 .enable_time()
                 .start_paused(true)
                 .rng_seed(tokio::runtime::RngSeed::from_bytes(b"keeper effect replay"))
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let (mut scheduler, io) = Scheduler::new(22);
+                    let (mut scheduler, io) = Scheduler::new(22, quiescence);
                     let armed = Cell::new(None);
                     let fired = Cell::new(false);
                     let workload = async {

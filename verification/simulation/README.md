@@ -2,9 +2,11 @@
 
 ## Shared in-process effect scheduler
 
-The `testing` feature exposes `stream::testing::dst::{Scheduler, Io}` for an embedded caller.
-Construct a `Scheduler` inside the caller's seeded, paused, current-thread Tokio runtime.
+The `testing` feature exposes `stream::testing::dst::{Scheduler, Io, Quiescence}` for an embedded caller.
+Install `Quiescence` on the builder for a seeded, paused, current-thread Tokio runtime.
+Construct the `Scheduler` inside that runtime with the same `Quiescence`.
 Pass its `Io` to `Cluster::scheduled` and to the caller's own adapters, then drive the workload from that scheduler.
+The scheduler collects each ready set after runnable tasks settle. Virtual time can advance when there are no ready effects.
 The trace carries the complete ready set, selected effect, outcome, and virtual tick at every decision.
 Replay supplies those decisions to the same workload and rejects the first differing ready set, tick, or premature end.
 
