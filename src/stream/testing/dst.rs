@@ -121,6 +121,24 @@ impl Scheduler {
         replay: Option<&[Decision]>,
         mut inject: impl FnMut(&Effect) -> Outcome,
     ) -> io::Result<T> {
+        self.drive_with(
+            work,
+            replay,
+            |ready, chosen| (chosen, inject(&ready[chosen])),
+            |_, _| (),
+        )
+        .await
+    }
+
+    /// Explore a legal choice from the ready set. The observer sees the actual
+    /// decision in both recording and replay, including injected losses.
+    pub async fn drive_with<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        replay: Option<&[Decision]>,
+        mut choose: impl FnMut(&[Effect], usize) -> (usize, Outcome),
+        mut observed: impl FnMut(&Effect, Outcome),
+    ) -> io::Result<T> {
         let mut work = std::pin::pin!(work);
         loop {
             if self.waiting.is_empty() {
@@ -185,11 +203,19 @@ impl Scheduler {
                     (expected.chosen, expected.outcome)
                 }
                 None => {
-                    let chosen = (draw(&mut self.random) % ready.len() as u64) as usize;
-                    (chosen, inject(&ready[chosen]))
+                    let default = (draw(&mut self.random) % ready.len() as u64) as usize;
+                    let (chosen, outcome) = choose(&ready, default);
+                    if chosen >= ready.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "schedule choice outside ready set",
+                        ));
+                    }
+                    (chosen, outcome)
                 }
             };
             let waiting = self.waiting.remove(chosen);
+            observed(&waiting.effect, outcome);
             self.trace.push(Decision {
                 tick,
                 ready,
@@ -208,7 +234,10 @@ impl Scheduler {
         if let Some(expected) = replay.filter(|expected| self.trace.len() != expected.len()) {
             return Err(divergence(
                 self.trace.len(),
-                format_args!("work ended before the {} recorded effects were exhausted", expected.len()),
+                format_args!(
+                    "work ended before the {} recorded effects were exhausted",
+                    expected.len()
+                ),
             ));
         }
         Ok(result)
@@ -234,7 +263,7 @@ impl std::fmt::Display for Lost {
 
 impl std::error::Error for Lost {}
 
-pub(super) fn is_loss(error: &io::Error) -> bool {
+pub(in crate::stream) fn is_loss(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|cause| cause.is::<Lost>())
 }
 
@@ -300,15 +329,30 @@ mod tests {
             [Outcome::Complete, Outcome::Lose, Outcome::Complete]
         );
         assert_eq!(replayed, trace);
-        let mut missing = trace;
+        let mut missing = trace.clone();
         missing[0].ready.pop();
-        assert!(
-            run(Some(&missing))
-                .0
-                .unwrap_err()
-                .to_string()
-                .contains("diverged at 0")
-        );
+        let mut wrong_tick = trace.clone();
+        wrong_tick[0].tick += 1;
+        let mut wrong_index = trace.clone();
+        wrong_index[0].chosen = wrong_index[0].ready.len();
+        let short = trace[..2].to_vec();
+        let mut long = trace.clone();
+        long.push(trace[2].clone());
+        for (tape, message) in [
+            (missing, "diverged at 0"),
+            (wrong_tick, "expected tick"),
+            (wrong_index, "outside the ready set"),
+            (short, "recording ended"),
+            (long, "work ended before"),
+        ] {
+            assert!(
+                run(Some(&tape))
+                    .0
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+        }
     }
 
     #[test]

@@ -459,13 +459,58 @@ fn read_durable_end(path: &Path, sequence: u64) -> io::Result<u64> {
     Ok(end)
 }
 
-fn write_durable_end(dir: &Path, sequence: u64, end: u64) -> io::Result<()> {
+#[cfg(all(test, feature = "testing"))]
+mod scheduled_publication {
+    use super::*;
+    use crate::stream::testing::dst::{Outcome, Quiescence, Scheduler, is_loss};
+
+    #[test]
+    fn marker_and_tail_crash_cuts_leave_the_expected_disk_frontier() {
+        for cut in [
+            "wal.write", "wal.torn_tail", "wal.sync", "wal.publish_end",
+            "wal.marker_write", "wal.marker_sync", "wal.marker_rename",
+            "wal.directory_sync", "wal.durable",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let parked = Quiescence::default();
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            parked.install(&mut runtime);
+            runtime.enable_time().start_paused(true).build().unwrap().block_on(async {
+                let keeper = KeeperId(1);
+                let (mut scheduler, io) = Scheduler::new(0, parked);
+                let (mut wal, _) = Wal::open(directory.path(), keeper).unwrap();
+                wal.schedule(ScheduledIo::new(keeper, io));
+                let mut round = Round::default();
+                round.push(StreamId(1), true, true, Bytes::from_static(b"round payload"));
+                let error = scheduler.drive(wal.write_round(&round), None, |effect| {
+                    if effect.operation == cut { Outcome::Lose } else { Outcome::Complete }
+                }).await.unwrap().unwrap_err();
+                assert!(is_loss(&error), "{cut}: {error}");
+
+                let expected_end = if cut == "wal.durable" { round.len() as u64 } else { 0 };
+                let end = read_durable_end(&durable_end_path(&wal.segments, wal.sequence), wal.sequence)
+                    .unwrap();
+                assert_eq!(end, expected_end, "{cut}");
+                if cut == "wal.torn_tail" {
+                    assert_eq!(wal.file.metadata().unwrap().len(), (round.len() / 2) as u64);
+                }
+            });
+        }
+    }
+}
+
+fn durable_end_record(sequence: u64, end: u64) -> [u8; DURABLE_END_BYTES] {
     let mut record = [0; DURABLE_END_BYTES];
     record[..8].copy_from_slice(DURABLE_END_MAGIC);
     record[8..16].copy_from_slice(&sequence.to_be_bytes());
     record[16..24].copy_from_slice(&end.to_be_bytes());
     let checksum = crc32fast::hash(&record[..24]);
     record[24..].copy_from_slice(&checksum.to_be_bytes());
+    record
+}
+
+fn write_durable_end(dir: &Path, sequence: u64, end: u64) -> io::Result<()> {
+    let record = durable_end_record(sequence, end);
     atomic_file(&durable_end_path(dir, sequence), |file| file.write_all(&record))?;
     Ok(())
 }
@@ -676,6 +721,13 @@ impl Wal {
         #[cfg(feature = "testing")]
         self.wait("wal.write").await?;
         buffer.write_to(&mut self.file)?;
+        #[cfg(feature = "testing")]
+        if let Err(error) = self.wait("wal.torn_tail").await {
+            if crate::stream::testing::dst::is_loss(&error) {
+                self.file.set_len(self.bytes + (buffer.len() / 2) as u64)?;
+            }
+            return Err(error);
+        }
         #[cfg(test)]
         if let Some(retain) = self.retain_unsynced.take() {
             let retained = retain.min(buffer.len() - 1);
@@ -694,7 +746,7 @@ impl Wal {
         let end = self.bytes + buffer.len() as u64;
         #[cfg(feature = "testing")]
         self.wait("wal.publish_end").await?;
-        write_durable_end(&self.segments, self.sequence, end)?;
+        self.publish_end(end).await?;
         #[cfg(feature = "testing")]
         self.wait("wal.durable").await?;
         self.bytes = end;
@@ -702,6 +754,36 @@ impl Wal {
         #[cfg(test)]
         self.rounds.push(buffer.len());
         Ok(())
+    }
+
+    async fn publish_end(&mut self, end: u64) -> io::Result<()> {
+        #[cfg(feature = "testing")]
+        if self.effects.is_some() {
+            return self.publish_scheduled_end(end).await;
+        }
+        write_durable_end(&self.segments, self.sequence, end)
+    }
+
+    #[cfg(feature = "testing")]
+    async fn publish_scheduled_end(&mut self, end: u64) -> io::Result<()> {
+        let path = durable_end_path(&self.segments, self.sequence);
+        let temporary = path.with_extension("tmp");
+        self.wait("wal.marker_write").await?;
+        let mut file = File::create(&temporary)?;
+        file.write_all(&durable_end_record(self.sequence, end))?;
+        self.wait("wal.marker_sync").await?;
+        sync_file(&file)?;
+        self.wait("wal.marker_rename").await?;
+        fs::rename(temporary, path)?;
+        if let Err(error) = self.wait("wal.directory_sync").await {
+            if crate::stream::testing::dst::is_loss(&error) {
+                // A simulated power loss drops the unsynced rename. Recreate
+                // the previous durable frontier before cold-opening this disk.
+                write_durable_end(&self.segments, self.sequence, self.bytes)?;
+            }
+            return Err(error);
+        }
+        sync_directory(&self.segments)
     }
 
     pub fn rotating(&self) -> bool {

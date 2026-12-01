@@ -38,7 +38,10 @@ def publication_events(read):
     ])
     round_sync = calls(function(wal, "    pub async fn write_round("), [
         ("sync_file(&self.file)?;", ["syncRound"]),
-        ("write_durable_end(&self.segments, self.sequence, end)?;", ["publishRoundEnd"]),
+        ("self.publish_end(end).await?;", ["publishRoundEnd"]),
+    ])
+    calls(function(wal, "    async fn publish_end("), [
+        ("write_durable_end(&self.segments, self.sequence, end)", []),
     ])
     if round_sync != ["syncRound", "publishRoundEnd"]:
         raise ValueError("stream WAL projection: round data must sync before its durable end")

@@ -508,7 +508,20 @@ impl Cluster {
                 let policy: Arc<dyn keeper::SealPolicy> =
                     Arc::new(|_: &Identity, _: StreamId, _: Epoch| true);
                 let (keeper, task) = if let Some(io) = self.scheduled.clone() {
-                    let (keeper, task) = Keeper::open_scheduled(&data, id, limits, history, io)?;
+                    let (keeper, task) =
+                        Keeper::open_scheduled(&data, id, limits, history, io.clone())?;
+                    if let Err(error) = io
+                        .complete(Effect::new(
+                            Owner::Logkeeper,
+                            format!("{:032x}", id.0),
+                            "keeper.replayed",
+                        ))
+                        .await
+                    {
+                        task.abort();
+                        let _ = task.await;
+                        return Err(error);
+                    }
                     (keeper, Some(task))
                 } else {
                     let keeper = tokio::task::spawn_blocking(move || match clock {

@@ -13,7 +13,10 @@ Replay supplies those decisions to the same workload and rejects the first diffe
 The scheduled cluster runs the production keeper admission and writer paths on the caller's executor.
 Its gates cover keeper lifecycle, request and reply delivery, batch admission, payload reads, WAL data writes and syncs, durable-end publication, and checkpoint publication and WAL retirement.
 The keeper uses temporary files, exercises production replay on cold open, and models failures between those named effects.
-The durable-end publication is one scheduled effect, including its rename and directory sync.
+The durable-end publication has separate effects for the marker write, marker
+sync, rename, and directory sync. A simulated crash before directory sync
+discards the pending rename and restores the previous durable frontier. The
+WAL tail cut retains a deterministic proper prefix of the unsynced round.
 Use `stream::testing::dst::tests` for the cross-owner queue replay and a real quorum recovery across a lost WAL publication.
 
 Run the test in the Logkeeper worktree with the same seed count as CI.
