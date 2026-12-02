@@ -1,22 +1,11 @@
-# W6-machines-rust gate
+# W6 Rust proposer follow-up pre-push checks
 
-- Commit: `5baea24e25daa65c4b3209720c72842eabdc53f6`
-- Host: `sachas-mini`
-- Result: **passed**
-- Worktree changes: none
-- Logs: `verification/wave/.results/W6/5baea24e25daa65c4b3209720c72842eabdc53f6/W6-machines-rust-rl5szm9j/`
+The W6 Rust follow-up carries the committed cut and trim floor together across Observe retries. Holder carries every dispatched Trim floor through reconfiguration, including requests whose waiter canceled.
 
-| Command | Exit | Duration | Outcome | Log |
-| --- | ---: | ---: | --- | --- |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --workspace --features testing` | 0 | 349.57 s | pass | `01.log` |
-| `cd verification/lean && /Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.elan/bin/lake build` | 0 | 0.25 s | pass | `02.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/audit_axioms.py` | 0 | 17.53 s | pass | `03.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/verus/run.py --verus /Users/sachaichbiah/code/codesign-agents/tools/verus kernel_seal kernel_holder kernel_outcome stream_proposer stream_append_batch stream_append_wire stream_chain stream_keeper stream_wal stream_wal_replay stream_writer` | 0 | 818.92 s | pass | `04.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/link/run.py --lake /Users/sachaichbiah/.elan/bin/lake` | 0 | 746.61 s | pass | `05.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::proposer::seal` | 0 | 0.54 s | pass | `06.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::proposer::holder` | 0 | 0.16 s | pass | `07.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::proposer::observe` | 0 | 106.10 s | pass | `08.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::proposer::outcome` | 0 | 0.15 s | pass | `09.log` |
-| `git grep -nE '(^\|[^[:alnum:]_])(async\|tokio\|Arc)([^[:alnum:]_]\|$)' -- src/stream/proposer/seal.rs src/stream/proposer/holder.rs src/stream/proposer/observe.rs src/stream/proposer/outcome.rs` | 1 | 0.02 s | pass | `10.log` |
+- The registered `python3 verification/wave/gate.py W6 machines-rust` run on clean `46a8b92d` passed workspace Cargo with 633 tests and one ignored, the full Lake build, the axiom audit, all 11 Verus areas, the Lean linker, and the D.2 source check. Disk free space dropped under 30 GiB before the separate proposer filters. The integrated logs are under `verification/wave/.results/W6/46a8b92d01deac9c9655be506ed07d952e741382/W6-machines-rust-2c4mzufg/`.
+- The Lean linker accepted 110 equivalences, rejected all 231 controls at their declared theorems, and audited 202 harness declarations. Both Rust and Lean mutations that drop the Observe floor bound failed at the new equivalence. NS1–NS3, NH1–NH4, NO1–NO7, and NB1 failed at their declared proof checks.
+- The recheck on `627f4f2d` passed 639 workspace tests with one ignored, including the newly landed writer refusal, custody, and durability code. All 28 W6 proposer tests also passed when run directly from its root Cargo test binary. Both new regressions fail on the prior machine implementations and pass with these fixes.
+- The generated Verus-to-Lean definitions match byte for byte across these trees and the later rebase. The newer changes preserve the proof inputs used by the registered run.
+- The final clean rebase `1af3a94a` passed `cargo test --locked --features testing --lib -- stream::proposer::seal stream::proposer::holder stream::proposer::observe stream::proposer::outcome` with all 28 tests. Both newly landed signed Writer checks passed under `cargo test --locked --features testing --lib -- control_nc_w --test-threads=1`. The D.2 source check passed again.
 
-Workspace Cargo passed 586 tests with 1 ignored. Lean axiom audit passed for 5579 theorems in 78 modules. The four proposer filters passed 26 tests. The D.4 gate floor was present. The link runner accepted 108 equivalences, rejected all 227 controls at their declared theorems, and audited 201 harness declarations. NS1–NS3, NH1–NH4, NO1–NO7, and NB1 were rejected at their declared Verus or Lean link checks.
+The closing gate will run on the clean landed checkout.
