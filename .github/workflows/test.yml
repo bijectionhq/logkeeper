@@ -79,7 +79,7 @@ jobs:
         run: |
           areas=()
           # Enable each registered area when its lane lands the manifest.
-          for area in kernel_authority kernel_keeper kernel_seal kernel_holder kernel_outcome stream_repair time_stamp contract_spec history_rules history_merkle history_encoding stream_accept_wire; do
+          for area in kernel_authority kernel_keeper kernel_seal kernel_holder kernel_outcome stream_repair time_stamp contract_spec history_rules history_merkle history_encoding stream_accept_wire stream_durable stream_checkpoint stream_wal_replay; do
             if [[ -f "verification/verus/$area/area.json" ]]; then
               areas+=("$area")
             fi
