@@ -527,6 +527,13 @@ theorem projected_ended_append_ordinary (x : Logkeeper.Contract.Observed)
     reason (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
     (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
+private theorem committed_end_at_tip {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) {history : List (Entry Logkeeper.Contract.Bytes)} (committed : Committed g s history)
+    {size : Lsn} (terminal : endSize (links history) = some size) :
+    endSize (links (committedTip reached)) = some size := by
+  obtain ⟨suffix, extended⟩ := (committed_tip_spec reached).2 _ committed
+  rw [← extended, links_append, endSize_append, terminal] <;> rfl
+
 /-- A Holder's Ended append remains valid at the committed tip after later
 keeper actions, including a new seal on the terminal stream. -/
 theorem projected_holder_ended_reply_ordinary (x : Logkeeper.Contract.Observed)
@@ -546,9 +553,7 @@ theorem projected_holder_ended_reply_ordinary (x : Logkeeper.Contract.Observed)
     holder_ended_append_committed held ticket first batch done
   have sizeBefore : Holder.head active = size := committed_end_head reached committed terminal
   have tip := committed_tip_spec atCut
-  obtain ⟨suffix, extended⟩ := tip.2 _ (committed_stable committed later)
-  have marker : endSize (links (committedTip atCut)) = some size := by
-    rw [← extended, links_append, endSize_append, terminal] <;> rfl
+  have marker := committed_end_at_tip atCut (committed_stable committed later) terminal
   let live := projectLive current (committedTip atCut) floor
   have sizeAfter : live.head = size := by
     change (projectRecords 0 (committedTip atCut)).length = size
@@ -1087,6 +1092,42 @@ theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
       frame.work.call.session (.head .linearizable) frame.work.call.result = true := by
     simp [Logkeeper.Contract.Spec.permits, projection, returned, exactView]
   exact projected_observation_ordinary x frame (.head .linearizable) op permits covers whole inert outsideAdoption
+
+/-- Create opens the empty genesis or stutters on a stream that is already
+open under the same address. -/
+theorem projected_create_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (stream : Logkeeper.Contract.StreamId) (authorized : frame.work.call.session.mayWrite = true)
+    (openStream : frame.before.state.stream.ended = none)
+    (op : frame.work.call.op = .mut (.create stream)) (returned : frame.work.call.result = .ok (.stream stream))
+    (whole : frame.atom = .whole) (after : frame.after.state = {
+      frame.before.state with stream := Logkeeper.Contract.Spec.createState frame.before.state.stream})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Spec.decide,
+    Logkeeper.Contract.Spec.Scalar.decideCreate, openStream, authorized, Logkeeper.Contract.Spec.rejectWhen,
+    Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.guarded,
+    Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, Logkeeper.Contract.mutationAck, after]
+
+/-- A durable Ended reply identifies a terminal size at the current tip,
+including when the replying genesis keeper has departed. -/
+theorem projected_create_ended_ordinary [PayloadSize Logkeeper.Contract.Bytes]
+    (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} (reached : Reachable g s)
+    {delivery : Delivery Logkeeper.Contract.Bytes} (recorded : delivery ∈ s.delivered)
+    (stream : Logkeeper.Contract.StreamId) (floor size : Nat) (answered : delivery.answer = .ended size)
+    (projection : frame.before.state.stream = .live (projectLive s (committedTip reached) floor))
+    (op : frame.work.call.op = .mut (.create stream)) (returned : frame.work.call.result = .err (.ended size))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  obtain ⟨_, committed, terminal⟩ := ended_reply_definite reached recorded answered
+  have ended : frame.before.state.stream.ended = some size := by
+    rw [projection]
+    exact committed_end_at_tip reached committed terminal
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Response.unknown,
+    Logkeeper.Contract.Spec.decide, Logkeeper.Contract.Spec.Scalar.decideCreate, ended,
+    Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.Refusal.matches, Logkeeper.Contract.Mut.epoch,
+    Logkeeper.Contract.guarded, inert]
 
 /-- A published Seal installs its ballot at the inherited head. A higher
 Seal can also close the preceding block of adopted mutations. -/
