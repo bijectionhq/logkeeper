@@ -3,6 +3,7 @@
 - Commit: `97a39aa4e5dff4a880872d416e1aea4215e4ccca`
 - Host: `sachas-mini`
 - Result: **passed**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W3/97a39aa4e5dff4a880872d416e1aea4215e4ccca/W3-lean-hoyyz11c/`
 
 | Command | Exit | Duration | Outcome | Log |
