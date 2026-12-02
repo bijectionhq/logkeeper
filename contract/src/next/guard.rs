@@ -6,6 +6,6 @@ pub enum Guard {
     /// Acquire a higher Writer seal regardless of recent activity.
     #[default]
     None,
-    /// Wait for quiet as measured by each keeper's local clock.
+    /// Wait for quiet measured by each keeper, up to the genesis quiet period.
     Quiet { ms: u64 },
 }

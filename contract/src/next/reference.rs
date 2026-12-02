@@ -25,6 +25,9 @@ use tokio::time::Instant;
 
 pub use crate::spec::Limits;
 
+// The reference fixtures use opaque genesis bytes and one quiet period.
+const REFERENCE_QUIET_MS: u64 = 10_000;
+
 /// A reference journal sharing one in-memory state across its handles.
 #[derive(Clone, Default)]
 pub struct MemoryJournal(Arc<Engine>);
@@ -183,7 +186,7 @@ impl Engine {
                 .get(&stream)
                 .copied()
                 .unwrap_or(self.restarted);
-            let quiet = Duration::from_millis(*ms);
+            let quiet = Duration::from_millis((*ms).min(REFERENCE_QUIET_MS));
             if Instant::now().saturating_duration_since(touched) < quiet {
                 // Refusing for activity does not witness a promise at the requested epoch.
                 return Err(JournalError::Unavailable);

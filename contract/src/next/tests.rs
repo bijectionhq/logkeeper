@@ -168,37 +168,38 @@ fn end_releases_a_waiting_reader_and_disables_new_waits() {
 
 #[test]
 fn guarded_writer_waits_for_recent_activity() {
-    block_on(async {
-        let journal = MemoryJournal::default();
-        let writer = journal.handle(identity());
-        let next = journal.handle(identity());
-        let stream = writer.create(genesis()).await.unwrap();
-        let quiet_ms = 20_000;
-        let quiet = Guard::Quiet { ms: quiet_ms };
-        assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(0)));
-        assert_eq!(
-            writer
-                .append(stream, Epoch(1), Lsn(1), vec![Bytes::from_static(b"x")])
-                .await,
-            Ok(Lsn(1))
-        );
-        assert_eq!(
-            next.seal(stream, Epoch(2), quiet).await,
-            Err(JournalError::Unavailable)
-        );
-        assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(1)));
-        assert!(
-            writer.head(stream, Mode::Linearizable).await.unwrap().mine,
-            "a quiet refusal cannot fence the holder"
-        );
-        tokio::time::advance(Duration::from_millis(quiet_ms - 1)).await;
-        assert_eq!(
-            next.seal(stream, Epoch(2), quiet).await,
-            Err(JournalError::Unavailable)
-        );
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert_eq!(next.seal(stream, Epoch(2), quiet).await, Ok(Lsn(1)));
-    });
+    for (requested_ms, admitted_ms) in [(1_000, 1_000), (20_000, 10_000)] {
+        block_on(async move {
+            let journal = MemoryJournal::default();
+            let writer = journal.handle(identity());
+            let next = journal.handle(identity());
+            let stream = writer.create(genesis()).await.unwrap();
+            let quiet = Guard::Quiet { ms: requested_ms };
+            assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(0)));
+            assert_eq!(
+                writer
+                    .append(stream, Epoch(1), Lsn(1), vec![Bytes::from_static(b"x")])
+                    .await,
+                Ok(Lsn(1))
+            );
+            assert_eq!(
+                next.seal(stream, Epoch(2), quiet).await,
+                Err(JournalError::Unavailable)
+            );
+            assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(1)));
+            assert!(
+                writer.head(stream, Mode::Linearizable).await.unwrap().mine,
+                "a quiet refusal cannot fence the holder"
+            );
+            tokio::time::advance(Duration::from_millis(admitted_ms - 1)).await;
+            assert_eq!(
+                next.seal(stream, Epoch(2), quiet).await,
+                Err(JournalError::Unavailable)
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(next.seal(stream, Epoch(2), quiet).await, Ok(Lsn(1)));
+        });
+    }
 }
 
 #[test]
