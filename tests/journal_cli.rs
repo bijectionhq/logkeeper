@@ -377,3 +377,187 @@ mod offline_proofs {
         );
     }
 }
+
+mod lifecycle {
+    use std::{fs, path::Path, process::Command};
+
+    use journal_history::{
+        KeeperId, Lsn,
+        attest::{Anchor, Cut, verify_cut},
+    };
+    use logkeeper::stream::{
+        journal::kernel::ClientTransport,
+        testing::next::{Cluster, HARNESS_WRITER, Options},
+        transport,
+    };
+
+    async fn command(verb: &str, flags: &[(&str, &str)]) -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_logkeeper"));
+        command.arg("journal");
+        if verb != "init" {
+            command.arg("kernel");
+        }
+        command.arg(verb);
+        for &(flag, value) in flags {
+            command.args([flag, value]);
+        }
+        let output = tokio::task::spawn_blocking(move || command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{verb}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn text(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    fn uuid(keeper: KeeperId) -> String {
+        uuid::Uuid::from_u128(keeper.0).to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn journal_init_enroll_rotate_reconfigure_retire_end_and_verify() {
+        let options = Options {
+            keepers: 5,
+            ..Options::default()
+                .spares(1)
+                .zones(["a", "a", "b", "b", "c", "a"])
+                .uninitialized()
+        };
+        let mut cluster = Cluster::start(options).await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let credentials = cluster.credentials(HARNESS_WRITER).unwrap();
+        fs::copy(
+            &credentials.certificate,
+            directory.path().join("certificate.pem"),
+        )
+        .unwrap();
+        fs::copy(
+            &credentials.private_key,
+            directory.path().join("private-key.pem"),
+        )
+        .unwrap();
+        fs::copy(&credentials.ca, directory.path().join("ca.pem")).unwrap();
+
+        let url = cluster.url();
+        let keepers = cluster.keepers();
+        let routes = transport::journal_url_entries(&url).unwrap();
+        let bootstrap = keepers
+            .iter()
+            .map(|keeper| routes.iter().find(|(id, _)| id == keeper).unwrap().clone())
+            .collect::<Vec<_>>();
+        let bootstrap_url = transport::named_url(&bootstrap);
+        let mut wrong_routes = bootstrap.clone();
+        wrong_routes[0].0 = cluster.spares()[0];
+        assert!(
+            ClientTransport::discover(
+                &credentials,
+                &transport::named_url(&wrong_routes),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .is_err(),
+            "a named route must match the keeper's TLS identity"
+        );
+        let unnamed_url = format!(
+            "logkeeper+tls://{}",
+            bootstrap
+                .iter()
+                .map(|(_, address)| address.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let file = directory.path().join("journal.anchor");
+        let tls = text(directory.path());
+        let anchor_path = text(&file);
+        assert_eq!(
+            command(
+                "init",
+                &[
+                    ("--url", &unnamed_url),
+                    ("--tls", tls),
+                    ("--out", anchor_path)
+                ]
+            )
+            .await,
+            bootstrap_url
+        );
+        let anchor = Anchor::decode(&fs::read(&file).unwrap()).unwrap();
+        let outgoing = uuid(anchor.initial()[0].member.keeper);
+        let spare = cluster.spares()[0];
+        let incoming = uuid(spare);
+        let flags = [
+            ("--url", url.as_str()),
+            ("--tls", tls),
+            ("--anchor", anchor_path),
+        ];
+
+        assert_eq!(
+            command("enroll", &[&flags[..], &[("--keeper", &incoming)]].concat()).await,
+            "1"
+        );
+        let old_cut = directory.path().join("old.cut");
+        let old_archive = directory.path().join("old.archive");
+        command("cut", &[&flags[..], &[("--out", text(&old_cut))]].concat()).await;
+        command(
+            "archive",
+            &[&flags[..], &[("--out", text(&old_archive))]].concat(),
+        )
+        .await;
+
+        cluster.rotate_history_key(spare).await.unwrap();
+        let rotated_url = cluster.url();
+        let rotated = [
+            ("--url", rotated_url.as_str()),
+            ("--tls", tls),
+            ("--anchor", anchor_path),
+        ];
+        assert_eq!(
+            command(
+                "rotate",
+                &[&rotated[..], &[("--keeper", &incoming)]].concat()
+            )
+            .await,
+            "2"
+        );
+        command(
+            "reconfigure",
+            &[&rotated[..], &[("--slot", "0"), ("--keeper", &incoming)]].concat(),
+        )
+        .await;
+        assert_eq!(
+            command(
+                "retire",
+                &[&rotated[..], &[("--keeper", &outgoing)]].concat()
+            )
+            .await,
+            "3"
+        );
+        command("end", &[&rotated[..], &[("--size", "3")]].concat()).await;
+
+        for (verb, proof) in [("verify-cut", &old_cut), ("verify-archive", &old_archive)] {
+            assert_eq!(
+                command(verb, &[("--anchor", anchor_path), ("--proof", text(proof))]).await,
+                format!("{:032x} 1", anchor.stream().0)
+            );
+        }
+        let terminal = directory.path().join("end.cut");
+        command(
+            "cut",
+            &[&rotated[..], &[("--out", text(&terminal))]].concat(),
+        )
+        .await;
+        let cut = Cut::decode(&fs::read(terminal).unwrap()).unwrap();
+        assert_eq!(
+            verify_cut(&anchor, &cut).unwrap().chain().end(),
+            Some(Lsn(3))
+        );
+        cluster.shutdown().await.unwrap();
+    }
+}
