@@ -381,6 +381,66 @@ theorem holder_admits_contract_arguments (active : Holder.State Logkeeper.Contra
             refine ⟨List.isEmpty_eq_false_iff.mp nonempty, ?_, batchFits⟩
             exact fun bytes member => Bool.eq_false_iff.mpr (List.any_eq_false.mp recordsFit bytes member)
 
+private theorem holder_too_large_argument (active : Holder.State Logkeeper.Contract.Bytes)
+    (first : Lsn) (batch : List Logkeeper.Contract.Bytes) {maximum : Nat}
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (refused : Holder.refusal active first batch = some (.tooLarge maximum)) :
+    .exact (.tooLarge maximum) ∈ Logkeeper.Contract.Spec.argRefusals (limits active.genesis.params) first batch := by
+  have size : (PayloadSize.byteSize : Logkeeper.Contract.Bytes → Nat) = List.length := funext sizeAgrees
+  dsimp only [Holder.refusal] at refused
+  split at refused
+  · cases refused
+  · split at refused
+    · cases refused
+    · split at refused
+      · rename_i count
+        cases refused
+        simp [Logkeeper.Contract.Spec.argRefusals, Logkeeper.Contract.Spec.Scalar.argOk,
+          Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.maxBatchRecords, count]
+      · split at refused
+        · rename_i recordSize
+          cases refused
+          simp only [size] at recordSize
+          have oversized := List.any_eq_true.mp recordSize
+          simp [Logkeeper.Contract.Spec.argRefusals, Logkeeper.Contract.Spec.Scalar.argOk,
+            Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid, limits]
+          exact .inr (.inl oversized)
+        · split at refused
+          · rename_i batchSize
+            cases refused
+            have oversized : 1 < batch.length ∧ active.genesis.params.maxBatchBytes < (batch.map List.length).sum := by
+              simpa [size] using batchSize
+            simp [Logkeeper.Contract.Spec.argRefusals, Logkeeper.Contract.Spec.Scalar.argOk,
+              Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid, limits, oversized]
+          · repeat' split at refused
+            all_goals cases refused
+
+/-- A Holder's exact size refusal is permitted at any ordinary placement
+within the append call's window. -/
+theorem projected_too_large_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (active : Holder.State Logkeeper.Contract.Bytes)
+    (first : Lsn) (batch : List Logkeeper.Contract.Bytes) (maximum : Nat)
+    (limitsMatch : x.limits = limits active.genesis.params)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (refused : Holder.refusal active first batch = some (.tooLarge maximum))
+    (op : frame.work.call.op = .mut (.append active.ballot.epoch first batch))
+    (returned : frame.work.call.result = .err (.tooLarge maximum))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have reason := holder_too_large_argument active first batch sizeAgrees refused
+  rw [← limitsMatch] at reason
+  have permitted : ((Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream frame.work.call.session
+      (.append active.ballot.epoch first batch)).refusals.any
+      (Logkeeper.Contract.Refusal.matches frame.before.state.stream.head (.tooLarge maximum))) = true := by
+    have included : .exact (.tooLarge maximum) ∈
+        (Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream frame.work.call.session
+          (.append active.ballot.epoch first batch)).refusals := by
+      exact List.mem_append_left _ reason
+    exact List.any_eq_true.mpr ⟨_, included, by simp [Logkeeper.Contract.Refusal.matches]⟩
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Response.unknown,
+    permitted, Logkeeper.Contract.Mut.epoch, Logkeeper.Contract.fenceHint, Logkeeper.Contract.guarded, inert]
+
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem acknowledged_records_extend {earlier later : Logkeeper.Contract.Stream} {epoch first : Nat}
     {batch : List Logkeeper.Contract.Bytes} (ordered : earlier.log <+: later.log)
