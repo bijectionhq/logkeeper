@@ -504,6 +504,11 @@ impl Writer {
                 close.check(tip.at, floor, true, tip.close_destination)?;
                 return Ok(tip.at);
             }
+            if tip.grant.and_then(|grant| grant.roster).is_some_and(|roster| {
+                roster.authority() != self.funding_authority()
+            }) {
+                return Err(JournalError::Unavailable);
+            }
             if attempt == CLOSE_ATTEMPTS {
                 break;
             }

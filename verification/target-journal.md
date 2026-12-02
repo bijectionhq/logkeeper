@@ -1343,6 +1343,8 @@ The funding authority can replace both proposers after the incumbent's lease exp
 A replacement settles the accepted cut before clearing the expired holder and preserves the logical generation until acquisition.
 The funding authority may pause writes at a settled cut while retaining the current grant and funding.
 The pause disables acquisition, renewal and appends until the funding authority resumes the exact pause or the stream closes permanently.
+Only the designated funding authority can permanently close a funded stream.
+An administrative retry identifies its original command by the authenticated funding principal and operation ID across proposer restarts.
 
 A timed original records its logical generation and retains the original
 payload and signed evidence during recovery. The keeper persists the physical

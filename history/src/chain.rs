@@ -352,11 +352,14 @@ impl Chain {
         };
         let same_epoch = link.epoch == state.ballot;
         match (&link.kind, roster) {
-            (LinkKind::Close { floor, destination, .. }, None)
+            (LinkKind::Close { floor, destination, identity, .. }, None)
                 if state.closed_floor.is_none()
                     && link.epoch > state.ballot
                     && floor.0 != 0
-                    && floor.0 - 1 <= link.at.0 =>
+                    && floor.0 - 1 <= link.at.0
+                    && state.grant.and_then(|grant| grant.roster).is_none_or(|roster| {
+                        roster.authority() == funding_identity(identity)
+                    }) =>
             {
                 if state.grant.is_none() {
                     next.epoch = link.epoch;
