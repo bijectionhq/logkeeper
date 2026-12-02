@@ -3,6 +3,7 @@
 - Commit: `abe79cf57ede8e9591ce7e812685edd5be734640`
 - Host: `sachas-mini`
 - Result: **passed**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W7/abe79cf57ede8e9591ce7e812685edd5be734640/W7-lean-7c3rvs8y/`
 
 | Command | Exit | Duration | Outcome | Log |
@@ -18,7 +19,6 @@
 ## Closing verdicts
 
 - Workspace Cargo passed 461 tests with one ignored, including the legacy managed recovery and both H8 conformance cases. The run used Rust 1.94.1 and `RUST_TEST_THREADS=1`.
-- Lean audited 5,490 theorems across 77 modules. All three W7 targets built. The native decision replay matched 24 fixtures and rejected the wrong epoch during the landing recheck.
+- Lean audited 5,490 theorems across 77 modules. All three W7 targets built.
 - The eight legacy Verus areas matched the pre-push verdicts. The link gate passed all 73 equivalences and rejected all 107 controls.
 - Custody passed the writer, idle restoration, no-spare, and fair-writer restoration baselines. The five controls reached the intended violations of quiet fencing, confinement, the no-duel rule, the chain bound, and eventual restoration.
-- The pre-push evidence at `abe79cf5` records the landing recheck and the intermittent legacy test failures from earlier attempts.
