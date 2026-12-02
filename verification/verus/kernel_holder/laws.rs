@@ -39,6 +39,12 @@ pub fn a_joiner_must_cover_the_whole_prefix(accepted: Option<u64>, next: u64) {
     assert(ready ==> (accepted matches Some(len) && len >= next));
 }
 
+pub fn a_move_carries_every_dispatched_trim(floor: u64, dispatched: u64, received: u64) {
+    let required = move_floor(floor, dispatched);
+    assert(required >= floor && required >= dispatched);
+    assert(received >= required ==> received >= floor && received >= dispatched);
+}
+
 pub fn withheld_entries_are_never_sent(issued: u64, first: u64) {
     let limit = send_limit(issued, Some(first));
     assert(limit <= first && limit <= issued);

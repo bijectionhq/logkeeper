@@ -10,6 +10,7 @@
 | `verification/verus/kernel_holder/laws.rs` | `a_move_link_needs_both_majorities` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `ok_requires_choice_and_publication` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `a_joiner_must_cover_the_whole_prefix` | Corresponding production contracts | Verus law |
+| `verification/verus/kernel_holder/laws.rs` | `a_move_carries_every_dispatched_trim` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `withheld_entries_are_never_sent` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `other_lanes_wait_for_the_learners_link` | `Logkeeper.Kernel.Holder.move_waits_for_link_receipt` | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `refused_submission_cannot_send` | Corresponding production contracts | Verus law |

@@ -54,6 +54,17 @@ pub(crate) fn barrier_ready(accepted: Option<u64>, prefix: u64) -> bool {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if floor >= dispatched { floor } else { dispatched },
+))]
+pub(crate) fn move_floor(floor: u64, dispatched: u64) -> u64 {
+    if floor >= dispatched {
+        floor
+    } else {
+        dispatched
+    }
+}
+
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
 pub(crate) enum SubmitDecision {
@@ -210,7 +221,8 @@ mod machine {
 
     use super::{
         SubmitDecision, barrier_ready, chosen, end_may_issue, entry_has_majorities,
-        learner_first_limit, promise_learner, refusal, send_limit, submit_may_send, ticket_ready,
+        learner_first_limit, move_floor, promise_learner, refusal, send_limit, submit_may_send,
+        ticket_ready,
     };
 
     pub(crate) type Ticket = u64;
@@ -385,6 +397,7 @@ mod machine {
         moves: Vec<(u64, Vec<Ensemble>)>,
         first_own_lsn: Lsn,
         floor: Lsn,
+        dispatched_trim_floor: Lsn,
         seal_cut: u64,
         chosen: u64,
         published: u64,
@@ -418,6 +431,7 @@ mod machine {
                 moves: Vec::new(),
                 first_own_lsn: Lsn(0),
                 floor,
+                dispatched_trim_floor: floor,
                 seal_cut: 0,
                 chosen: inherited,
                 published: inherited,
@@ -507,8 +521,8 @@ mod machine {
             Lsn(self.records.partition_point(|index| *index < cut) as u64)
         }
 
-        fn floor_cut(&self) -> u64 {
-            self.floor
+        fn floor_cut(&self, floor: Lsn) -> u64 {
+            floor
                 .0
                 .checked_sub(2)
                 .map_or(0, |record| self.records[record as usize] + 1)
@@ -591,6 +605,26 @@ mod machine {
                     .get(&keeper)
                     .is_some_and(|lane| lane.published >= cut)
             });
+            let ensemble = &self.voters(self.published)[0];
+            let head = self.published_head().0;
+            if let Some(floor) = ensemble
+                .iter()
+                .filter_map(|(member, _)| self.lanes.get(&member.keeper))
+                .map(|lane| lane.floor)
+                .filter(|&floor| floor > self.floor.0 && floor - 1 <= head)
+                .filter(|&floor| self.quorum_floor(floor))
+                .max()
+            {
+                self.floor = Lsn(floor);
+            }
+        }
+
+        fn quorum_floor(&self, floor: u64) -> bool {
+            has_majority(&self.voters(self.published)[0], |keeper| {
+                self.lanes
+                    .get(&keeper)
+                    .is_some_and(|lane| lane.floor >= floor)
+            })
         }
 
         fn retained_bytes(&self, head: Lsn) -> u64 {
@@ -848,6 +882,7 @@ mod machine {
             }
             if movement.phase == MovePhase::Holding
                 && barrier_ready(acked, self.len())
+                && lane.floor >= move_floor(self.floor.0, self.dispatched_trim_floor.0)
                 && lane.vote == Some(Vote::Ok)
             {
                 let index = self.len();
@@ -925,7 +960,12 @@ mod machine {
                     self.lanes[destination].acked,
                 );
             }
-            let floor_cut = self.floor_cut();
+            let floor = if self.moving.is_some() {
+                Lsn(move_floor(self.floor.0, self.dispatched_trim_floor.0))
+            } else {
+                self.floor
+            };
+            let floor_cut = self.floor_cut(floor);
             let cut_limit = self.chosen.min(ceiling);
             let needed = self.seal_cut.max(floor_cut);
             if from > ceiling || needed > ceiling || floor_cut > cut_limit {
@@ -945,7 +985,7 @@ mod machine {
                 let item = match item {
                     Entry::Record(record) => {
                         lsn += 1;
-                        let projected = if lsn < self.floor.0 {
+                        let projected = if lsn < floor.0 {
                             match record {
                                 Record::Leaf(leaf) => Record::Leaf(*leaf),
                                 Record::Payload(payload) => Record::Leaf((self.leaf_of)(payload)),
@@ -973,7 +1013,6 @@ mod machine {
                 to += 1;
             }
             let cut = cut_limit.min(to);
-            let floor = self.floor;
             if entries.is_empty()
                 && cut <= lane.published
                 && lane.acked.is_some()
@@ -1006,9 +1045,12 @@ mod machine {
                 return Vec::new();
             }
             self.drive_move();
+            // A move carries every floor that an already dispatched Trim
+            // can still establish, even if its caller canceled or timed out.
             let trim = self
                 .waiting
                 .values()
+                .filter(|_| self.moving.is_none())
                 .filter_map(|operation| match operation {
                     Operation::Trim { through } => Some(*through),
                     _ => None,
@@ -1063,6 +1105,11 @@ mod machine {
                 .collect();
             plan.into_iter()
                 .map(|(keeper, flight, request)| {
+                    if let Flight::Trim(through) = flight {
+                        self.dispatched_trim_floor = self
+                            .dispatched_trim_floor
+                            .max(Lsn(through.0.saturating_add(1)));
+                    }
                     let lane = self.lanes.get_mut(&keeper).unwrap();
                     lane.flight = Some(flight);
                     lane.vote = None;
@@ -1203,15 +1250,9 @@ mod machine {
                 Operation::End { index } => {
                     end_committed_at(*index, self.published).then_some(Ok(Success::Ended))
                 }
-                Operation::Trim { through } => {
-                    let ensemble = &self.voters(self.published)[0];
-                    has_majority(ensemble, |keeper| {
-                        self.lanes
-                            .get(&keeper)
-                            .is_some_and(|lane| lane.floor > through.0)
-                    })
-                    .then_some(Ok(Success::Trimmed))
-                }
+                Operation::Trim { through } => self
+                    .quorum_floor(through.0.saturating_add(1))
+                    .then_some(Ok(Success::Trimmed)),
                 Operation::Publish { cut, round } => {
                     let ensemble = &self.voters(self.published)[0];
                     (*cut <= self.published
@@ -1240,11 +1281,6 @@ mod machine {
                         self.withheld =
                             Some(self.withheld.map_or(span.start, |old| old.min(span.start)));
                         self.closed = true;
-                    }
-                }
-                if let Operation::Trim { through } = operation {
-                    if result.is_ok() {
-                        self.floor = self.floor.max(Lsn(through.0.saturating_add(1)));
                     }
                 }
                 effects.push(resolve(ticket, result));
@@ -1425,7 +1461,7 @@ mod machine {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::stream::proposer::seal::machine_tests::{ballot, genesis};
+        use crate::stream::proposer::seal::machine_tests::{ballot, genesis, member};
 
         #[test]
         fn a_learner_copy_carries_the_floor_past_the_normal_page() {
@@ -1464,6 +1500,106 @@ mod machine {
                 if cut == chosen && floor == holder.floor && entries.len() as u64 == chosen
                 && entries[1..].iter().all(|entry| matches!(entry, Entry::Record(Record::Leaf(_)))))
             );
+        }
+
+        #[test]
+        fn a_move_carries_a_canceled_trim_before_its_replies_arrive() {
+            let b = ballot(1);
+            let seal = Link {
+                epoch: b.epoch,
+                at: Lsn(0),
+                kind: LinkKind::Seal {
+                    proposal: b.proposal,
+                    tenure: b.tenure,
+                },
+            };
+            let mut holder = Holder::install(
+                genesis(),
+                b,
+                Guard::None,
+                vec![
+                    Entry::Link(seal),
+                    Entry::Record(Record::Payload([7])),
+                    Entry::Record(Record::Payload([8])),
+                ],
+                3,
+                Lsn(1),
+                [],
+                |bytes: &[u8; 1]| [bytes[0]; 32],
+            )
+            .unwrap();
+            for id in 1..=3 {
+                holder.lanes.insert(
+                    KeeperId(id),
+                    Lane {
+                        acked: Some(3),
+                        published: 3,
+                        floor: 1,
+                        vote: Some(Vote::Ok),
+                        promised: true,
+                        ..Lane::default()
+                    },
+                );
+            }
+            assert!(matches!(
+                holder.advance(HolderEvent::Trim { ticket: 1, through: Lsn(1) }).as_slice(),
+                [Effects::Send(batch)] if batch.len() == 3 && batch.iter().all(|(_, request)|
+                    matches!(request, KRequest::Trim { through: Lsn(1), .. }))
+            ));
+            holder.advance(HolderEvent::Cancel { ticket: 1 });
+            let learner = KeeperId(4);
+            holder.advance(HolderEvent::StartMove {
+                ticket: 2,
+                slot: 2,
+                replacement: member(4),
+                roster_at: Lsn(1),
+            });
+            assert!(
+                holder
+                    .advance(HolderEvent::Trim {
+                        ticket: 3,
+                        through: Lsn(2)
+                    })
+                    .is_empty()
+            );
+            holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                learner,
+                KReply::Joined,
+            )));
+            let copy = holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                learner,
+                KReply::Promised {
+                    synced: None,
+                    len: 0,
+                    cut: 0,
+                    floor: Lsn(1),
+                },
+            )));
+            assert_eq!(holder.floor(), Lsn(1));
+            let [Effects::Send(batch)] = copy.as_slice() else {
+                panic!("expected a learner copy")
+            };
+            assert!(matches!(batch.as_slice(),
+                [(id, KRequest::Accept { floor: Lsn(2), cut: 3, entries, .. })] if *id == learner
+                    && matches!(entries.get(1), Some(Entry::Record(Record::Leaf(_))))));
+            for id in 1..=2 {
+                let effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                    KeeperId(id),
+                    KReply::Trimmed { floor: Lsn(2) },
+                )));
+                assert!(effects.is_empty());
+            }
+            assert_eq!(holder.floor(), Lsn(2));
+            let linked = holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                learner,
+                KReply::Accepted { len: 3 },
+            )));
+            let [Effects::Send(batch)] = linked.as_slice() else {
+                panic!("expected a learner link")
+            };
+            assert!(matches!(batch.as_slice(),
+                [(id, KRequest::Accept { floor: Lsn(2), entries, .. })] if *id == learner
+                    && matches!(entries.as_slice(), [Entry::Link(Link { kind: LinkKind::Reconfigure { .. }, .. })])));
         }
     }
 }
