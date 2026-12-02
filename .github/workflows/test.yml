@@ -74,6 +74,23 @@ jobs:
           VERUS_Z3_PATH=$HOME/verus/source/z3 \
             python3 verification/verus/run.py --verus ~/verus/source/target-verus/release/verus \
               stream_chain stream_keeper stream_proposer stream_wal stream_writer
+      - name: Verify the kernel areas with Verus
+        if: matrix.check == 'verus'
+        run: |
+          areas=()
+          # Enable each registered area when its lane lands the manifest.
+          for area in kernel_seal kernel_holder kernel_outcome stream_repair time_stamp; do
+            if [[ -f "verification/verus/$area/area.json" ]]; then
+              areas+=("$area")
+            fi
+          done
+          if ((${#areas[@]})); then
+            toolchain=$(find ~/verus -maxdepth 2 -name rust-toolchain.toml | head -1)
+            RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain") \
+            VERUS_Z3_PATH=$HOME/verus/source/z3 \
+              python3 verification/verus/run.py --verus ~/verus/source/target-verus/release/verus \
+                "${areas[@]}"
+          fi
 
       - name: Install Lean
         if: matrix.check == 'lean'
@@ -92,6 +109,9 @@ jobs:
       - name: Check the Lean package and its controls
         if: matrix.check == 'lean'
         run: python3 verification/119-stream-journal/run.py --lean-only
+      - name: Audit Lean axioms and imports
+        if: matrix.check == 'lean' && hashFiles('verification/lean/audit_axioms.py') != ''
+        run: python3 verification/lean/audit_axioms.py
       - name: Replay the simulated keeper in Lean
         if: matrix.check == 'lean'
         run: python3 verification/lean/run_stream_traces.py --seeds 500
@@ -110,6 +130,14 @@ jobs:
           for scenario in rules rank protocol wal handoff retention capacity replacement reconfigure; do
             python3 verification/119-stream-journal/run.py --scenario "$scenario"
           done
+      - name: Check the kernel TLA+ scenarios
+        if: matrix.check == 'tla'
+        run: |
+          runner=verification/119-stream-journal/run.py
+          options=$(python3 "$runner" --help)
+          if [[ "$options" == *--kernel-only* ]]; then
+            python3 "$runner" --kernel-only
+          fi
       - name: Check the TLA+ takeover scenario
         if: matrix.check == 'takeover'
         run: python3 verification/119-stream-journal/run.py --scenario takeover

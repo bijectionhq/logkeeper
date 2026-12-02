@@ -32,7 +32,8 @@ Use `--evidence PATH` to choose a fresh output directory.
 Each control declares a defect, an ordered list of `mutate` edits, expected
 diagnostics in `expect`, and its own `min_verified_functions`. An edit has
 a repository-relative `file`, a unique `find` string and a `replace` string.
-Each control edits at least one shipped file under `src/`. An expected
+Each control edits at least one shipped file under `src/`, `history/src/` or
+`contract/src/`. An expected
 diagnostic names the repository-relative `file`, the Rust `function` and Verus
 diagnostic `category`, such as `postcondition not satisfied`.
 The runner makes a fresh copy for the baseline and for each control. Success

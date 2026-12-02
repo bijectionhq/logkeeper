@@ -16,6 +16,7 @@ import tempfile
 
 AREAS = Path(__file__).resolve().parent
 ROOT = AREAS.parents[1]
+SHIPPED_SOURCES = ("src/", "history/src/", "contract/src/")
 PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 FUNCTION = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?"
@@ -48,8 +49,8 @@ def snapshot(area):
 
 def mutate(directory, sources, control):
     edits = control["mutate"]
-    if not any(edit["file"].startswith("src/") for edit in edits):
-        raise ValueError("control must edit a shipped file under src/")
+    if not any(edit["file"].startswith(SHIPPED_SOURCES) for edit in edits):
+        raise ValueError(f"control must edit a shipped file under {', '.join(SHIPPED_SOURCES)}")
     for edit in edits:
         file = edit["file"]
         if file not in sources:
