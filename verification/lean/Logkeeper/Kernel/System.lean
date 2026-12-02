@@ -172,8 +172,8 @@ def CanSend (g : Genesis) (s : System Payload) (message : Message Payload) : Pro
       ∃ h epoch size slot incoming zone rosterAt,
         let following := h ++ [.link (.reconfigure epoch size slot incoming zone rosterAt)]
         Committed g s following ∧
-          message.context.member ∈ members (gov g h h.length) ∧
-          message.context.member ∉ members (gov g following following.length)
+          message.context.keeper ∈ keeperIds (gov g h h.length) ∧
+          message.context.keeper ∉ keeperIds (gov g following following.length)
   | _ => True
 
 def CanIssue (g : Genesis) (s : System Payload) (b : Ballot) (entry : Entry Payload) : Prop :=

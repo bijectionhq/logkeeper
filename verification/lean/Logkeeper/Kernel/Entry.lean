@@ -97,6 +97,9 @@ def endSize (chain : List Link) : Option Lsn :=
 
 def members (ensemble : Ensemble) : List Member := ensemble.map Prod.fst
 
+/-- Durable keeper images survive rotations of their history keys. -/
+def keeperIds (ensemble : Ensemble) : List KeeperId := (members ensemble).map Member.keeper
+
 def DomainOK (ensemble : Ensemble) (f : Nat) : Prop :=
   ensemble.all (fun (_, zone) => decide ((ensemble.countP (fun item => item.2 == zone)) ≤ f)) =
     true

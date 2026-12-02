@@ -100,6 +100,16 @@ theorem writer_guard_uses_requested_duration :
     (Keeper.step (firstVote 0) (.promise (ballot 2) (.quiet 20_000))
       {ctx 0 with idleMs := 10_000}).2.1 = .busy := by decide
 
+private def rotatedHistoryKey : Life Nat :=
+  let copy := firstVote 0
+  let rotation : Entry Nat := .link (.reconfigure 1 1 0 ⟨0, 9⟩ 0 0)
+  step 0 copy (.accept (ballot 1) 2 [rotation] 3 1)
+
+/-- The old history key cannot discard the durable image of the same keeper. -/
+theorem rekey_keeps_physical_copy :
+    Keeper.step rotatedHistoryKey (.discard (ballot 1)) (ctx 0) =
+      (rotatedHistoryKey, .invalidLink, false) := by decide
+
 private def survivesLoss (count losses : Nat) : Bool :=
   let copies := (List.range count).map fun keeper =>
     (keeper, if keeper < losses then .gone else firstVoteIn count keeper)

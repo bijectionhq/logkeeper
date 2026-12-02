@@ -279,7 +279,7 @@ def observe [PayloadSize Payload] (state : Sigma Payload) (b : Option Ballot) (a
 def discard (state : Sigma Payload) (b : Ballot) (ctx : Ctx) : Result Payload :=
   if ¬Authorized ctx b then reply (.live state) .unauthorized
   else if ¬FenceAdmits state.promised b then reply (.live state) (.fenced state.promised)
-  else if ctx.member ∈ members (gov state.genesis state.log state.log.length) then
+  else if ctx.keeper ∈ keeperIds (gov state.genesis state.log state.log.length) then
     reply (.live state) .invalidLink
   else
     reply (.departed ⟨links state.log, (links (committedLog state)).length⟩) .departed

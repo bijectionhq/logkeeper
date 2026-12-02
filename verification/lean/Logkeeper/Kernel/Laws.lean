@@ -66,7 +66,7 @@ inductive Change (s : Sigma Payload) (ctx : Ctx) : KRequest Payload → Life Pay
       (promised : s.promised = some b) (synced : s.synced = some b) (within : through ≤ head s) :
       Change s ctx (.trim b through) (.live {s with floor := max s.floor (through + 1)})
   | discard (b : Ballot) (auth : Authorized ctx b) (fence : FenceAdmits s.promised b)
-      (removed : ctx.member ∉ members (gov s.genesis s.log s.log.length)) :
+      (removed : ctx.keeper ∉ keeperIds (gov s.genesis s.log s.log.length)) :
       Change s ctx (.discard b)
         (.departed ⟨links s.log, (links (committedLog s)).length⟩)
 
@@ -138,7 +138,7 @@ theorem step_changes (s : Sigma Payload) (request : KRequest Payload) (ctx : Ctx
   | observe b afterLink => exact .unchanged _
   | discard b =>
       by_cases auth : Authorized ctx b <;> by_cases fence : FenceAdmits s.promised b <;>
-        by_cases member : ctx.member ∈ members (gov s.genesis s.log s.log.length) <;>
+        by_cases member : ctx.keeper ∈ keeperIds (gov s.genesis s.log s.log.length) <;>
         simp [step, stepWithGuard, discard, reply, auth, fence, member, Change.unchanged,
           Change.discard]
 
@@ -403,7 +403,7 @@ theorem mutation_authorized {s t : Sigma Payload} {ctx : Ctx} {request : KReques
 theorem discard_sound {s : Sigma Payload} {ctx : Ctx} {request : KRequest Payload}
     {chain : DepartedChain} (next : Change s ctx request (.departed chain)) :
     ∃ b, request = .discard b ∧ Authorized ctx b ∧ FenceAdmits s.promised b ∧
-      ctx.member ∉ members (gov s.genesis s.log s.log.length) := by
+      ctx.keeper ∉ keeperIds (gov s.genesis s.log s.log.length) := by
   cases next with
   | discard b auth fenced removed => exact ⟨b, rfl, auth, fenced, removed⟩
 
