@@ -1,9 +1,9 @@
-import Logkeeper.StreamJournal
+import Logkeeper.Legacy.StreamJournal
 
 /-! The keeper WAL byte and publication boundary. A completed entry supplies
 the durable image after applying the entry, including retained and staged records. -/
 
-namespace Logkeeper.StreamWAL
+namespace Logkeeper.Legacy.StreamWAL
 
 set_option warningAsError true
 set_option autoImplicit false
@@ -658,4 +658,4 @@ theorem rename_crash_witness :
 #print axioms crash_recovers_across_index_rename
 #print axioms rename_crash_witness
 
-end Logkeeper.StreamWAL
+end Logkeeper.Legacy.StreamWAL

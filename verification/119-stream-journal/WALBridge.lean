@@ -1,7 +1,7 @@
 import SharedWAL
-import Logkeeper.StreamJournal
+import Logkeeper.Legacy.StreamJournal
 
-namespace Logkeeper.StreamJournal
+namespace Logkeeper.Legacy.StreamJournal
 
 set_option warningAsError true
 
@@ -17,4 +17,4 @@ theorem replied_stream_image_survives_torn_tail
 
 #print axioms replied_stream_image_survives_torn_tail
 
-end Logkeeper.StreamJournal
+end Logkeeper.Legacy.StreamJournal

@@ -1,6 +1,6 @@
-import Logkeeper.StreamJournal
+import Logkeeper.Legacy.StreamJournal
 
-namespace Logkeeper.StreamAsync
+namespace Logkeeper.Legacy.StreamAsync
 
 open PrefixAgreement StreamJournal
 
@@ -153,4 +153,4 @@ theorem staged_sync_witness :
 #print axioms staged_sync_keeps_the_view
 #print axioms staged_sync_witness
 
-end Logkeeper.StreamAsync
+end Logkeeper.Legacy.StreamAsync

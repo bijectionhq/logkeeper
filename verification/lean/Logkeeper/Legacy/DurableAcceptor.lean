@@ -1,6 +1,6 @@
-import Logkeeper.PrefixAgreement
+import Logkeeper.Legacy.PrefixAgreement
 
-namespace Logkeeper
+namespace Logkeeper.Legacy
 
 set_option warningAsError true
 
@@ -194,4 +194,4 @@ theorem durable_replica_histories_agree {ledger : Ledger Voter Command}
 
 end DurableAcceptor
 
-end Logkeeper
+end Logkeeper.Legacy

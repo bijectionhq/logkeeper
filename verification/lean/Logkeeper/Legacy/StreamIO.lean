@@ -1,4 +1,4 @@
-import Logkeeper.StreamAsync
+import Logkeeper.Legacy.StreamAsync
 
 /-! # The shipped stream journal as an I/O automaton
 
@@ -8,7 +8,7 @@ unchanged, and the ghost writer only grows. Reply packets carry the durable evid
 produced them. From these invariants every reachable state yields a Study 119
 `Execution`, so the contract theorems hold for every execution. -/
 
-namespace Logkeeper.StreamIO
+namespace Logkeeper.Legacy.StreamIO
 
 open PrefixAgreement StreamJournal
 
@@ -1356,4 +1356,4 @@ theorem wire_append_delivery {s : State Payload} {keeper : KeeperId}
 #print axioms acknowledged_survives_one_disk_loss
 #print axioms run_refines
 
-end Logkeeper.StreamIO
+end Logkeeper.Legacy.StreamIO

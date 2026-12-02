@@ -1,4 +1,4 @@
-import Logkeeper.StreamIO
+import Logkeeper.Legacy.StreamIO
 
 /-! A reachable run of the stream I/O automaton. Epoch 1 creates and syncs two keepers and
 appends a record that only the first keeper accepts. Epoch 2 elects both, installs the
@@ -6,7 +6,7 @@ inherited record on the first with a complete Sync and on the second with a stag
 followed by completion, certifies it, and publishes head 1 with an empty Append to a
 keeper that holds no epoch-2 record. -/
 
-namespace Logkeeper.StreamIOWitness
+namespace Logkeeper.Legacy.StreamIOWitness
 
 open PrefixAgreement StreamJournal StreamIO
 
@@ -184,4 +184,4 @@ theorem capacity_discard_witness :
 #print axioms capacity_reassignment_witness
 #print axioms capacity_discard_witness
 
-end Logkeeper.StreamIOWitness
+end Logkeeper.Legacy.StreamIOWitness

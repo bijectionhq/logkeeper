@@ -154,10 +154,10 @@ def audit_module():
         ("decode_word32", "DecodeWord32"),
     ):
         lines.append(f"run_cmd checkLink ``Logkeeper.Generated.stream_wal.link_{generated} "
-                     f"``Logkeeper.Generated.stream_wal.{generated} ``Logkeeper.StreamWAL.{reference}")
+                     f"``Logkeeper.Generated.stream_wal.{generated} ``Logkeeper.Legacy.StreamWAL.{reference}")
         count += 1
     lines.append("run_cmd checkLink ``Logkeeper.Generated.stream_wal.linked_wal_replays "
-                 "``Logkeeper.Generated.stream_wal.frame_wire ``Logkeeper.StreamWAL.byteFrame")
+                 "``Logkeeper.Generated.stream_wal.frame_wire ``Logkeeper.Legacy.StreamWAL.byteFrame")
     return "\n".join(lines) + "\n", count
 
 

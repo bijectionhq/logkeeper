@@ -1,6 +1,6 @@
-import Logkeeper.StreamRead
+import Logkeeper.Legacy.StreamRead
 
-namespace Logkeeper.StreamRecovery
+namespace Logkeeper.Legacy.StreamRecovery
 
 open PrefixAgreement StreamJournal StreamIO StreamHead StreamRpc StreamRead StreamWriter
 
@@ -373,4 +373,4 @@ theorem ordinary_sends_exclude_capacity_reassignment {before after : Writer Nat}
 #print axioms certify_lane_cut
 #print axioms issued_position_cannot_be_reassigned
 
-end Logkeeper.StreamRecovery
+end Logkeeper.Legacy.StreamRecovery

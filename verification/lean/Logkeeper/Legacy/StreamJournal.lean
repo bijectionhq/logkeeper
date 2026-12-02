@@ -1,6 +1,6 @@
-import Logkeeper.DurableAcceptor
+import Logkeeper.Legacy.DurableAcceptor
 
-namespace Logkeeper.StreamJournal
+namespace Logkeeper.Legacy.StreamJournal
 
 open PrefixAgreement
 open JournalRefinement (Majority majorities_overlap)
@@ -885,4 +885,4 @@ theorem reachable_two_keeper_commit :
 #print axioms tombstone_is_terminal
 #print axioms reachable_two_keeper_commit
 
-end Logkeeper.StreamJournal
+end Logkeeper.Legacy.StreamJournal

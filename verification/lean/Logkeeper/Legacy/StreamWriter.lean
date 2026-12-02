@@ -1,6 +1,6 @@
-import Logkeeper.StreamIO
+import Logkeeper.Legacy.StreamIO
 
-namespace Logkeeper.StreamWriter
+namespace Logkeeper.Legacy.StreamWriter
 
 open PrefixAgreement StreamJournal StreamIO
 
@@ -211,4 +211,4 @@ theorem delete_quorum_blocks_live_quorum {deleted live : KeeperId → Bool}
 #print axioms seed_origins
 #print axioms same_epoch_agrees
 
-end Logkeeper.StreamWriter
+end Logkeeper.Legacy.StreamWriter

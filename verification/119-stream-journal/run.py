@@ -161,13 +161,13 @@ def verify_lean(shared_wal):
 
     toolchain = (LEAN / "lean-toolchain").read_text().strip()
     command = [str(LAKE), f"+{toolchain}", "-d", str(LEAN), "env", "lean"]
-    source = LEAN / "Logkeeper/StreamJournal.lean"
+    source = LEAN / "Logkeeper/Legacy/StreamJournal.lean"
     check_lean_theorems(ROOT, command, source, count=21)
     for model, count in (("StreamIO", 21), ("StreamIOWitness", 3),
                          ("StreamReplacement", 15), ("StreamReconfiguration", 23),
                          ("StreamWAL", 27),
                          ("StreamWriter", 11), ("StreamHead", 4)):
-        check_lean_theorems(ROOT, command, LEAN / f"Logkeeper/{model}.lean",
+        check_lean_theorems(ROOT, command, LEAN / f"Logkeeper/Legacy/{model}.lean",
                             count=count, case=f"lean-{model}")
 
     controls = (
@@ -200,7 +200,7 @@ def verify_lean(shared_wal):
     for name, old, new, failure in controls:
         check_lean_mutation(ROOT, command, source, name, ((old, new),), failure)
 
-    reconfiguration = LEAN / "Logkeeper/StreamReconfiguration.lean"
+    reconfiguration = LEAN / "Logkeeper/Legacy/StreamReconfiguration.lean"
     for name, old, new, failure in (
         ("rank-tail-only",
          "  tail a < tail b ∨ (tail a = tail b ∧ chainTail a < chainTail b)",

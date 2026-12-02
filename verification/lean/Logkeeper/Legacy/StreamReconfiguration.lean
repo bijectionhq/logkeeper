@@ -1,4 +1,4 @@
-import Logkeeper.PrefixAgreement
+import Logkeeper.Legacy.PrefixAgreement
 
 /-! Writer-driven reconfiguration over entries (`writer-driven-endgame.md`, sections 3
 to 5 and 4.8).
@@ -12,7 +12,7 @@ chain index. It also proves the publication-cut bound, that a certificate contai
 genuine share, the admission's two-copy guarantee, and uniqueness of content-addressed
 stream IDs under an explicit collision-resistance hypothesis. -/
 
-namespace Logkeeper.StreamReconfiguration
+namespace Logkeeper.Legacy.StreamReconfiguration
 
 open PrefixAgreement JournalRefinement
 
@@ -487,4 +487,4 @@ end Identity
 #print axioms fresh_nonce_gives_fresh_id
 #print axioms deleted_id_is_never_recreated
 
-end Logkeeper.StreamReconfiguration
+end Logkeeper.Legacy.StreamReconfiguration

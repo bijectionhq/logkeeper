@@ -1,6 +1,6 @@
-import Logkeeper.StreamRpc
+import Logkeeper.Legacy.StreamRpc
 
-namespace Logkeeper.StreamRead
+namespace Logkeeper.Legacy.StreamRead
 
 open PrefixAgreement StreamJournal StreamIO StreamHead StreamRpc StreamWriter
 
@@ -246,4 +246,4 @@ theorem no_wait_after_timeout {deadline now : Nat} (elapsed : deadline ≤ now) 
 #print axioms early_poll_has_head
 #print axioms no_wait_after_timeout
 
-end Logkeeper.StreamRead
+end Logkeeper.Legacy.StreamRead

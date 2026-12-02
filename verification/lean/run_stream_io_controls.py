@@ -9,7 +9,7 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
-MODULES = HERE / "Logkeeper"
+MODULES = HERE / "Logkeeper/Legacy"
 
 # name: (original text, weakened text, theorem whose proof must fail first)
 IO_CONTROLS = {
@@ -427,10 +427,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lake", default=str(Path.home() / ".elan/bin/lake"))
     args = parser.parse_args()
-    subprocess.run([args.lake, "build", "Logkeeper.StreamIOWitness",
-                    "Logkeeper.StreamWriter", "Logkeeper.StreamHead",
-                    "Logkeeper.StreamReplacement", "Logkeeper.StreamWAL",
-                    "Logkeeper.StreamRecovery"], cwd=HERE, check=True,
+    subprocess.run([args.lake, "build", "Logkeeper.Legacy.StreamIOWitness",
+                    "Logkeeper.Legacy.StreamWriter", "Logkeeper.Legacy.StreamHead",
+                    "Logkeeper.Legacy.StreamReplacement", "Logkeeper.Legacy.StreamWAL",
+                    "Logkeeper.Legacy.StreamRecovery"], cwd=HERE, check=True,
                    capture_output=True)
     directory = HERE / ".results"
     directory.mkdir(exist_ok=True)

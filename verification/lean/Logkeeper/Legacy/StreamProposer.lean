@@ -1,9 +1,9 @@
-import Logkeeper.StreamRpc
+import Logkeeper.Legacy.StreamRpc
 
 /-! The interpreter returns at most one event for each issued call. Model one
 slot here. Independent slots interleave without changing each other's state. -/
 
-namespace Logkeeper.StreamProposer
+namespace Logkeeper.Legacy.StreamProposer
 
 set_option autoImplicit false
 set_option warningAsError true
@@ -99,4 +99,4 @@ theorem schedule_effect {pending outstanding : Fin 3 → Option Nat}
 #print axioms cancelled_reply_stutters
 #print axioms cancelled_schedule_witness
 
-end Logkeeper.StreamProposer
+end Logkeeper.Legacy.StreamProposer

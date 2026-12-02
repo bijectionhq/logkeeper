@@ -112,9 +112,9 @@ def generated_publication(read):
     return f"""
 namespace stream_wal
 
-def publication : List Logkeeper.StreamWAL.PublishEvent := [{events}]
+def publication : List Logkeeper.Legacy.StreamWAL.PublishEvent := [{events}]
 
-def round_publication : List Logkeeper.StreamWAL.RoundEvent := [{round_events}]
+def round_publication : List Logkeeper.Legacy.StreamWAL.RoundEvent := [{round_events}]
 
 end stream_wal
 """

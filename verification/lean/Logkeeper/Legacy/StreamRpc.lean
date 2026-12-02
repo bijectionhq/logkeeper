@@ -1,11 +1,11 @@
-import Logkeeper.StreamHead
-import Logkeeper.StreamWriter
+import Logkeeper.Legacy.StreamHead
+import Logkeeper.Legacy.StreamWriter
 
 /-! Per-keeper exchanges at the writer's asynchronous boundaries. Indices are
 cuts in a timeline of three keepers. A lost or cancelled reply does not produce
 a completed exchange. -/
 
-namespace Logkeeper.StreamRpc
+namespace Logkeeper.Legacy.StreamRpc
 
 open PrefixAgreement StreamJournal StreamIO StreamHead
 open JournalRefinement (Majority majorities_overlap)
@@ -322,4 +322,4 @@ theorem trim_exchange_witness :
 #print axioms observer_head_completion
 #print axioms trim_exchange_witness
 
-end Logkeeper.StreamRpc
+end Logkeeper.Legacy.StreamRpc

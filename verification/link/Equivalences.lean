@@ -6,6 +6,8 @@ set_option linter.unusedSimpArgs false
 
 namespace Logkeeper.Generated
 
+open Logkeeper.Legacy
+
 private theorem indexed_members {T : Type} [Nonempty T] (xs : List T) (p : T → Prop) :
     (∀ i : Int, (0 ≤ i ∧ i < (↑xs.length : Int)) → p (seqIndex xs i)) ↔
       ∀ x ∈ xs, p x := by

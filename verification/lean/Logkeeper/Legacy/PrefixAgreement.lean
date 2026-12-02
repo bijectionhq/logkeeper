@@ -1,6 +1,6 @@
-import Logkeeper.JournalRefinement
+import Logkeeper.Legacy.JournalRefinement
 
-namespace Logkeeper
+namespace Logkeeper.Legacy
 
 set_option warningAsError true
 
@@ -191,4 +191,4 @@ theorem delivery_extends_the_learned_prefix {ledger : Ledger Voter Command} (rul
 
 end PrefixAgreement
 
-end Logkeeper
+end Logkeeper.Legacy

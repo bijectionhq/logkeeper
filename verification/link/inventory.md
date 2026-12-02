@@ -15,36 +15,36 @@ the module named in each Verus area's README.
 
 | Rust source | Symbol | Lean counterpart | Coverage |
 | --- | --- | --- | --- |
-| `src/stream/proposer/ticket.rs` | `matches_ticket` | `Logkeeper.StreamProposer.MatchesTicket` | Equivalence |
-| `src/stream/proposer/ticket.rs` | `next_ticket` | `Logkeeper.StreamProposer.NextTicket` | Equivalence |
+| `src/stream/proposer/ticket.rs` | `matches_ticket` | `Logkeeper.Legacy.StreamProposer.MatchesTicket` | Equivalence |
+| `src/stream/proposer/ticket.rs` | `next_ticket` | `Logkeeper.Legacy.StreamProposer.NextTicket` | Equivalence |
 
 ### Stream journal
 
 | Rust source | Declaration | Lean counterpart | Coverage |
 |---|---|---|---|
-| `src/stream/keeper/rules.rs` | `seal_matches` | `Logkeeper.StreamIO.SealMatches` | Equivalence |
-| `src/stream/keeper/rules.rs` | `record_charge` | `Logkeeper.StreamIO.RecordCharge` | Equivalence |
-| `src/stream/keeper/rules.rs` | `live` | `Logkeeper.StreamJournal.Keeper.live` | Equivalence |
-| `src/stream/keeper/rules.rs` | `may_seal` | `Logkeeper.StreamJournal.SealAllowed` | Equivalence |
-| `src/stream/keeper/rules.rs` | `preserves_head` | `Logkeeper.StreamJournal.SameCommitted` | Equivalence |
-| `src/stream/keeper/rules.rs` | `may_append` | `Logkeeper.StreamJournal.MayAppend` | Equivalence |
-| `src/stream/keeper/rules.rs` | `may_trim` | `Logkeeper.StreamJournal.MayTrim` | Equivalence |
-| `src/stream/keeper/rules.rs` | `checked_tail` | `Logkeeper.StreamJournal.check` | Equivalence |
-| `src/stream/keeper/rules.rs` | `read_head` | `Logkeeper.StreamJournal.readPage` | Equivalence |
-| `src/stream/keeper/rules.rs` | `tombstone` | `Logkeeper.StreamJournal.deleteKeeper` | Equivalence |
-| `src/stream/keeper/rules.rs` | `sync_head_valid` | `Logkeeper.StreamIO.SyncHeadAdmitted` | Equivalence |
-| `src/stream/keeper/rules.rs` | `append_retry` | `Logkeeper.StreamJournal.appendAt` | Equivalence |
-| `src/stream/keeper/rules.rs` | `may_read` | `Logkeeper.StreamJournal.readPage` | Equivalence |
-| `src/stream/writer/decision.rs` | `covers` | `Logkeeper.StreamJournal.Covers` | Equivalence |
-| `src/stream/writer/decision.rs` | `acknowledged` | `Logkeeper.StreamJournal.QuorumAccepted` | Equivalence |
-| `src/stream/writer/decision.rs` | `outranks` | `Logkeeper.StreamReconfiguration.SealRankBelow` | Equivalence |
-| `src/stream/writer/decision.rs` | `can_sync_from` | `Logkeeper.StreamWriter.SyncStart` | Equivalence |
-| `src/stream/writer/decision.rs` | `append_head` | `Logkeeper.StreamWriter.AppendHead` | Equivalence |
-| `src/stream/writer/decision.rs` | `accepted_tail` | `Logkeeper.StreamWriter.AcceptedTail` | Equivalence |
-| `src/stream/writer/decision.rs` | `fresh_sample` | `Logkeeper.StreamHead.FreshSample` | Equivalence |
-| `src/stream/writer/decision.rs` | `sample_index` | `Logkeeper.StreamHead.SampleIndex` | Equivalence |
-| `src/stream/writer/decision.rs` | `eligible_sample` | `Logkeeper.StreamHead.EligibleSample` | Equivalence |
-| `src/stream/writer/decision.rs` | `head_quorum` | `Logkeeper.StreamHead.HeadQuorum` | Equivalence |
+| `src/stream/keeper/rules.rs` | `seal_matches` | `Logkeeper.Legacy.StreamIO.SealMatches` | Equivalence |
+| `src/stream/keeper/rules.rs` | `record_charge` | `Logkeeper.Legacy.StreamIO.RecordCharge` | Equivalence |
+| `src/stream/keeper/rules.rs` | `live` | `Logkeeper.Legacy.StreamJournal.Keeper.live` | Equivalence |
+| `src/stream/keeper/rules.rs` | `may_seal` | `Logkeeper.Legacy.StreamJournal.SealAllowed` | Equivalence |
+| `src/stream/keeper/rules.rs` | `preserves_head` | `Logkeeper.Legacy.StreamJournal.SameCommitted` | Equivalence |
+| `src/stream/keeper/rules.rs` | `may_append` | `Logkeeper.Legacy.StreamJournal.MayAppend` | Equivalence |
+| `src/stream/keeper/rules.rs` | `may_trim` | `Logkeeper.Legacy.StreamJournal.MayTrim` | Equivalence |
+| `src/stream/keeper/rules.rs` | `checked_tail` | `Logkeeper.Legacy.StreamJournal.check` | Equivalence |
+| `src/stream/keeper/rules.rs` | `read_head` | `Logkeeper.Legacy.StreamJournal.readPage` | Equivalence |
+| `src/stream/keeper/rules.rs` | `tombstone` | `Logkeeper.Legacy.StreamJournal.deleteKeeper` | Equivalence |
+| `src/stream/keeper/rules.rs` | `sync_head_valid` | `Logkeeper.Legacy.StreamIO.SyncHeadAdmitted` | Equivalence |
+| `src/stream/keeper/rules.rs` | `append_retry` | `Logkeeper.Legacy.StreamJournal.appendAt` | Equivalence |
+| `src/stream/keeper/rules.rs` | `may_read` | `Logkeeper.Legacy.StreamJournal.readPage` | Equivalence |
+| `src/stream/writer/decision.rs` | `covers` | `Logkeeper.Legacy.StreamJournal.Covers` | Equivalence |
+| `src/stream/writer/decision.rs` | `acknowledged` | `Logkeeper.Legacy.StreamJournal.QuorumAccepted` | Equivalence |
+| `src/stream/writer/decision.rs` | `outranks` | `Logkeeper.Legacy.StreamReconfiguration.SealRankBelow` | Equivalence |
+| `src/stream/writer/decision.rs` | `can_sync_from` | `Logkeeper.Legacy.StreamWriter.SyncStart` | Equivalence |
+| `src/stream/writer/decision.rs` | `append_head` | `Logkeeper.Legacy.StreamWriter.AppendHead` | Equivalence |
+| `src/stream/writer/decision.rs` | `accepted_tail` | `Logkeeper.Legacy.StreamWriter.AcceptedTail` | Equivalence |
+| `src/stream/writer/decision.rs` | `fresh_sample` | `Logkeeper.Legacy.StreamHead.FreshSample` | Equivalence |
+| `src/stream/writer/decision.rs` | `sample_index` | `Logkeeper.Legacy.StreamHead.SampleIndex` | Equivalence |
+| `src/stream/writer/decision.rs` | `eligible_sample` | `Logkeeper.Legacy.StreamHead.EligibleSample` | Equivalence |
+| `src/stream/writer/decision.rs` | `head_quorum` | `Logkeeper.Legacy.StreamHead.HeadQuorum` | Equivalence |
 | `verification/verus/stream_keeper/laws.rs` | `create_cannot_reuse_a_stream_id` | See `live` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `seal_requires_a_higher_epoch_or_same_identity` | See `may_seal` | Verus checks the executable law. |
 | `verification/verus/stream_keeper/laws.rs` | `sync_cannot_replace_headted_records` | See `preserves_head` | Verus checks the executable law. |
@@ -90,41 +90,41 @@ the module named in each Verus area's README.
 
 | Source | Declaration | Reference | Status |
 | --- | --- | --- | --- |
-| `src/stream/keeper/wal_layout.rs` | `frame_body_fits` | `Logkeeper.StreamWAL.FrameBodyFits` | Equivalence |
-| `src/stream/keeper/wal_layout.rs` | `checksum_matches` | `Logkeeper.StreamWAL.ChecksumMatches` | Equivalence |
-| `src/stream/keeper/wal_layout.rs` | `extent_fits` | `Logkeeper.StreamWAL.ExtentFits` | Equivalence |
-| `src/stream/keeper/wal_layout.rs` | `place_extent` | `Logkeeper.StreamWAL.PlaceExtent` | Equivalence |
-| `src/stream/keeper/wal_layout.rs` | `replayable_prefix` | `Logkeeper.StreamWAL.durablePrefix` | Equivalence |
-| `src/stream/keeper/wal_replay.rs` | `replay_routes` | `Logkeeper.StreamWAL.ReplayRoute` | Equivalence |
-| `src/stream/keeper/wal_replay.rs` | `next_record_at` | `Logkeeper.StreamWAL.NextRecord` | Equivalence |
-| `src/stream/keeper/wal_bytes.rs` | `frame_decode_wire` | `Logkeeper.StreamWAL.FrameDecodeWire` | Equivalence |
-| `src/stream/keeper/wal_bytes.rs` | `frame_wire` | `Logkeeper.StreamWAL.FrameWire` | Equivalence |
-| `src/stream/keeper/wal_bytes.rs` | `fragment_wire` | `Logkeeper.StreamWAL.FragmentWire` | Equivalence |
-| `src/stream/keeper/checkpoint_bytes.rs` | `extent_wire` | `Logkeeper.StreamWAL.ExtentWire` | Equivalence |
-| `src/stream/keeper/checkpoint_bytes.rs` | `stream_index_wire` | `Logkeeper.StreamWAL.StreamIndexWire` | Equivalence |
-| `verification/verus/stream_wal/laws.rs` | `frame_never_reads_past_segment` | `Logkeeper.StreamWAL.FrameBodyFits` | Arithmetic consequence |
-| `verification/verus/stream_wal/laws.rs` | `extent_stays_in_its_pack` | `Logkeeper.StreamWAL.ExtentFits` | Arithmetic consequence |
-| `verification/verus/stream_wal/laws.rs` | `new_extents_are_adjacent` | `Logkeeper.StreamWAL.PlaceExtent` | Arithmetic consequence |
+| `src/stream/keeper/wal_layout.rs` | `frame_body_fits` | `Logkeeper.Legacy.StreamWAL.FrameBodyFits` | Equivalence |
+| `src/stream/keeper/wal_layout.rs` | `checksum_matches` | `Logkeeper.Legacy.StreamWAL.ChecksumMatches` | Equivalence |
+| `src/stream/keeper/wal_layout.rs` | `extent_fits` | `Logkeeper.Legacy.StreamWAL.ExtentFits` | Equivalence |
+| `src/stream/keeper/wal_layout.rs` | `place_extent` | `Logkeeper.Legacy.StreamWAL.PlaceExtent` | Equivalence |
+| `src/stream/keeper/wal_layout.rs` | `replayable_prefix` | `Logkeeper.Legacy.StreamWAL.durablePrefix` | Equivalence |
+| `src/stream/keeper/wal_replay.rs` | `replay_routes` | `Logkeeper.Legacy.StreamWAL.ReplayRoute` | Equivalence |
+| `src/stream/keeper/wal_replay.rs` | `next_record_at` | `Logkeeper.Legacy.StreamWAL.NextRecord` | Equivalence |
+| `src/stream/keeper/wal_bytes.rs` | `frame_decode_wire` | `Logkeeper.Legacy.StreamWAL.FrameDecodeWire` | Equivalence |
+| `src/stream/keeper/wal_bytes.rs` | `frame_wire` | `Logkeeper.Legacy.StreamWAL.FrameWire` | Equivalence |
+| `src/stream/keeper/wal_bytes.rs` | `fragment_wire` | `Logkeeper.Legacy.StreamWAL.FragmentWire` | Equivalence |
+| `src/stream/keeper/checkpoint_bytes.rs` | `extent_wire` | `Logkeeper.Legacy.StreamWAL.ExtentWire` | Equivalence |
+| `src/stream/keeper/checkpoint_bytes.rs` | `stream_index_wire` | `Logkeeper.Legacy.StreamWAL.StreamIndexWire` | Equivalence |
+| `verification/verus/stream_wal/laws.rs` | `frame_never_reads_past_segment` | `Logkeeper.Legacy.StreamWAL.FrameBodyFits` | Arithmetic consequence |
+| `verification/verus/stream_wal/laws.rs` | `extent_stays_in_its_pack` | `Logkeeper.Legacy.StreamWAL.ExtentFits` | Arithmetic consequence |
+| `verification/verus/stream_wal/laws.rs` | `new_extents_are_adjacent` | `Logkeeper.Legacy.StreamWAL.PlaceExtent` | Arithmetic consequence |
 | `verification/verus/stream_wal/laws.rs` | `round_marker_names_the_exact_synced_end` | — | Verus byte and offset round trip |
-| `verification/verus/stream_wal/laws.rs` | `replay_requires_a_complete_durable_prefix` | `Logkeeper.StreamWAL.durablePrefix` | Verus replay bound |
-| `verification/verus/stream_wal/laws.rs` | `frame_head` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `frame_decodes_its_encoding` | `Logkeeper.StreamWAL.encoded_frame_decodes` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `accepted_frame_reencodes_exactly` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `every_frame_truncation_is_rejected` | `Logkeeper.StreamWAL.encoded_frame_truncation` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `corrupted_frame_crc_is_rejected` | `Logkeeper.StreamWAL.mismatched_frame_crc_is_rejected` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `pack_write_read_correspondence` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `corrupted_extent_crc_is_rejected` | `Logkeeper.StreamWAL.ChecksumMatches` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `accepted_stream_index_reencodes_exactly` | `Logkeeper.StreamWAL.StreamIndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `stream_index_decodes_its_encoding` | `Logkeeper.StreamWAL.StreamIndexWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `extent_fields` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `extent_round_trip` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `accepted_extent_reencodes_exactly` | `Logkeeper.StreamWAL.ExtentWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `wal_entry_round_trip` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `accepted_wal_entry_reencodes_exactly` | `Logkeeper.StreamWAL.FrameWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `request_and_fragment_share_the_exact_stream_id` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte equality and round trip of the shared stream codec |
-| `verification/verus/stream_wal/laws.rs` | `fragment_round_trip` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `accepted_fragment_reencodes_exactly` | `Logkeeper.StreamWAL.FragmentWire` | Verus byte law |
-| `verification/verus/stream_wal/laws.rs` | `framed_checkpoint_row_round_trip` | `Logkeeper.StreamWAL.StreamIndexWire` | Composed Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `replay_requires_a_complete_durable_prefix` | `Logkeeper.Legacy.StreamWAL.durablePrefix` | Verus replay bound |
+| `verification/verus/stream_wal/laws.rs` | `frame_head` | `Logkeeper.Legacy.StreamWAL.FrameWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `frame_decodes_its_encoding` | `Logkeeper.Legacy.StreamWAL.encoded_frame_decodes` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `accepted_frame_reencodes_exactly` | `Logkeeper.Legacy.StreamWAL.FrameWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `every_frame_truncation_is_rejected` | `Logkeeper.Legacy.StreamWAL.encoded_frame_truncation` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `corrupted_frame_crc_is_rejected` | `Logkeeper.Legacy.StreamWAL.mismatched_frame_crc_is_rejected` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `pack_write_read_correspondence` | `Logkeeper.Legacy.StreamWAL.ExtentWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `corrupted_extent_crc_is_rejected` | `Logkeeper.Legacy.StreamWAL.ChecksumMatches` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `accepted_stream_index_reencodes_exactly` | `Logkeeper.Legacy.StreamWAL.StreamIndexWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `stream_index_decodes_its_encoding` | `Logkeeper.Legacy.StreamWAL.StreamIndexWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `extent_fields` | `Logkeeper.Legacy.StreamWAL.ExtentWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `extent_round_trip` | `Logkeeper.Legacy.StreamWAL.ExtentWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `accepted_extent_reencodes_exactly` | `Logkeeper.Legacy.StreamWAL.ExtentWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `wal_entry_round_trip` | `Logkeeper.Legacy.StreamWAL.FrameWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `accepted_wal_entry_reencodes_exactly` | `Logkeeper.Legacy.StreamWAL.FrameWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `request_and_fragment_share_the_exact_stream_id` | `Logkeeper.Legacy.StreamWAL.FragmentWire` | Verus byte equality and round trip of the shared stream codec |
+| `verification/verus/stream_wal/laws.rs` | `fragment_round_trip` | `Logkeeper.Legacy.StreamWAL.FragmentWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `accepted_fragment_reencodes_exactly` | `Logkeeper.Legacy.StreamWAL.FragmentWire` | Verus byte law |
+| `verification/verus/stream_wal/laws.rs` | `framed_checkpoint_row_round_trip` | `Logkeeper.Legacy.StreamWAL.StreamIndexWire` | Composed Verus byte law |
 | `verification/verus/stream_wal_replay/laws.rs` | `successive_write_fragments_cover_the_exact_entry` | See `StreamWAL.scanSegment` | Verus byte law for successive source spans |
 | `verification/verus/stream_wal_replay/laws.rs` | `a_split_read_copies_each_prefix_once` | — | Verus byte law for reads across fragment boundaries |
 | `verification/verus/stream_wal_replay/laws.rs` | `write_fragments_advance_to_the_last_byte` | — | Verus executable fragment-boundary law |

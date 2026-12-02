@@ -1,9 +1,9 @@
-import Logkeeper.StreamHead
+import Logkeeper.Legacy.StreamHead
 
 /-! The authority and durable copy projection of a single replacement. The surviving
 identities stay in their slots. The lost identity never votes again. -/
 
-namespace Logkeeper.StreamReplacement
+namespace Logkeeper.Legacy.StreamReplacement
 
 open StreamJournal
 
@@ -374,4 +374,4 @@ theorem split_then_promote_witness :
 #print axioms head_after_repairs
 #print axioms split_then_promote_witness
 
-end Logkeeper.StreamReplacement
+end Logkeeper.Legacy.StreamReplacement

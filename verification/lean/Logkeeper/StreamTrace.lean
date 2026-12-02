@@ -1,4 +1,4 @@
-import Logkeeper.StreamReplacement
+import Logkeeper.Legacy.StreamReplacement
 
 /-! Replay of every keeper effect in the simulator corpus against Study 119's keeper step.
 
@@ -10,6 +10,8 @@ for the request: its keeper-side admission and its exact change. Writer-side pre
 (`owns`, the seed and `advertised`) are the I/O automaton's obligations. -/
 
 namespace Logkeeper.StreamTrace
+
+open Logkeeper.Legacy
 
 set_option warningAsError true
 set_option autoImplicit false

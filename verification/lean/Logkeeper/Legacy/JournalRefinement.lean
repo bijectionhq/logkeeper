@@ -1,6 +1,6 @@
-import Logkeeper.Kernel
+import Logkeeper.Legacy.Kernel
 
-namespace Logkeeper
+namespace Logkeeper.Legacy
 
 set_option warningAsError true
 
@@ -233,4 +233,4 @@ theorem verified_membership_change_program {limits : Limits} (journal : Journal 
 
 end JournalRefinement
 
-end Logkeeper
+end Logkeeper.Legacy

@@ -1,6 +1,6 @@
-import Logkeeper.StreamIOWitness
+import Logkeeper.Legacy.StreamIOWitness
 
-namespace Logkeeper.StreamHead
+namespace Logkeeper.Legacy.StreamHead
 
 open PrefixAgreement StreamJournal StreamIO
 open JournalRefinement (Majority majorities_overlap)
@@ -254,4 +254,4 @@ theorem inherited_head_witness :
 #print axioms head_linearizable
 #print axioms published_cut
 
-end Logkeeper.StreamHead
+end Logkeeper.Legacy.StreamHead
