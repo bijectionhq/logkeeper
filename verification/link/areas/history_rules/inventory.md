@@ -12,7 +12,7 @@
 | `verification/verus/history_rules/laws.rs` | `an_outsider_or_duplicate_share_rejects` | History verification | Verus law |
 | `verification/verus/history_rules/laws.rs` | `an_invalid_signature_rejects` | History verification | Verus law |
 | `verification/verus/history_rules/laws.rs` | `a_link_continues_index_digest_and_at` | History verification | Verus law |
-| `verification/verus/history_rules/laws.rs` | `a_reconfigure_binds_the_roster_and_requires_certification` | History verification | Verus law |
+| `verification/verus/history_rules/laws.rs` | `a_reconfigure_changes_one_slot_to_an_enrolled_member` | History verification | Verus law |
 | `verification/verus/history_rules/laws.rs` | `a_head_lies_in_its_cut` | History verification | Verus law |
 | `verification/verus/history_rules/laws.rs` | `an_empty_root_is_exactly_size_zero` | History verification | Verus law |
 | `verification/verus/history_rules/laws.rs` | `a_head_under_an_end_is_the_final_size` | History verification | Verus law |
