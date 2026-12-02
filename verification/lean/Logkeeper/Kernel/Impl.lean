@@ -3805,6 +3805,32 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact dispatch_holder_refines safe actor b holder present ctx _
         (holder_admission_expiry_admitted holder rpc ctx.keeper request matching)
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem queue_keeps_writer_events (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+    (state.queue packet).writers = state.writers := by
+  cases packet <;> rfl
+
+/-- Every driver transition retains the earlier Writer events in order.
+Restart, loss, and holder replacement preserve the same discipline history. -/
+theorem ImplNext.writer_events_persist {g : Genesis} {state after : ImplState Payload}
+    (next : ImplNext g state after) : state.writers <:+ after.writers := by
+  cases next <;> try exact List.suffix_rfl
+  case network event _ => cases event <;> exact List.suffix_rfl
+  case beginSeal => simp only [ImplState.beginSeal, List.suffix_cons]
+  case issueMove => simp only [ImplState.issueLink, List.suffix_cons]
+  case issueEnd => simp only [ImplState.issueLink, List.suffix_cons]
+  case submit =>
+    simp only [ImplState.submit]
+    split
+    · exact List.suffix_cons _ _
+    · exact List.suffix_rfl
+  all_goals
+    simp only [ImplState.observeContact, ImplState.sealContact, ImplState.sealReply,
+      ImplState.renewInstallation, ImplState.recordSealEvent, ImplState.receiveInstallation,
+      ImplState.expireInstallation, ImplState.holderRequest, ImplState.holderReply,
+      ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder,
+      Bool.false_eq_true, ite_false, queue_keeps_writer_events, List.suffix_rfl]
+
 inductive ImplReachable (g : Genesis) : ImplState Payload → Prop
   | initial (formed : g.WellFormed) : ImplReachable g ImplState.initial
   | next {state after} : ImplReachable g state → ImplNext g state after → ImplReachable g after
@@ -3851,6 +3877,22 @@ theorem DriverTimeline.between {g : Genesis} (timeline : DriverTimeline g Payloa
         exact .refl _
       · have reached := (timeline.reached (position := point) (by omega)).inv
         exact (prior (by omega) (by omega)).append ((impl_refines reached (timeline.advance point (by omega))).2)
+
+/-- Writer identity and issuer evidence is comparable across the whole
+execution, including calls issued before a restart. -/
+theorem DriverTimeline.writer_events_persist {g : Genesis} (timeline : DriverTimeline g Payload)
+    {first last : Nat} (ordered : first ≤ last) (bounded : last ≤ timeline.stop) :
+    (timeline.state first).writers <:+ (timeline.state last).writers := by
+  induction last with
+  | zero =>
+      have start : first = 0 := by omega
+      subst first
+      exact List.suffix_rfl
+  | succ point prior =>
+      by_cases same : first = point + 1
+      · subst first
+        exact List.suffix_rfl
+      · exact (prior (by omega) (by omega)).trans (timeline.advance point (by omega)).writer_events_persist
 
 noncomputable def DriverTimeline.tipAt {g : Genesis} (timeline : DriverTimeline g Payload)
     (position : Nat) (bounded : position ≤ timeline.stop) : List (Entry Payload) :=

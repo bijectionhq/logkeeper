@@ -68,6 +68,19 @@ theorem projected_issuer_unique {Session HolderInstance : Type}
   cases holder_eq_at_epoch epoch same
   exact discipline.oneIssuer before after
 
+/-- An issue recorded before a restart and an issue recorded after it still
+refer to the same holder instance when their projected authority matches. -/
+theorem projected_issuer_stable {g : Genesis} {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+    (timeline : DriverTimeline g Payload) {before after : Nat}
+    (ordered : before ≤ after) (bounded : after ≤ timeline.stop)
+    {first second firstHolder secondHolder : Nat} {a b : Ballot}
+    (earlier : .issue first firstHolder a ∈ (timeline.state before).writers)
+    (later : .issue second secondHolder b ∈ (timeline.state after).writers)
+    (epoch : a.epoch = b.epoch) (same : holder a = holder b) :
+    first = second ∧ firstHolder = secondHolder := by
+  have preserved := (timeline.writer_events_persist ordered bounded).subset earlier
+  exact projected_issuer_unique (timeline.reached bounded).inv.writers preserved later epoch same
+
 def guard : Guard → Logkeeper.Contract.Guard
   | .none => .none
   | .quiet ms => .quiet ms
