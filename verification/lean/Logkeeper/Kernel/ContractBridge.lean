@@ -455,6 +455,25 @@ theorem project_linearizable_view {g : Genesis} {s : System Logkeeper.Contract.B
   exact ⟨size, retainedFloor, viewEpoch.trans epoch.symm, reportedTenure, authority, ended,
     congrArg some (bytes.trans room.symm)⟩
 
+/-- A confirmed read tests ownership against the authenticated session at
+the selected cut. A handle keeps its identity and proposal across epochs. -/
+noncomputable def projectConfirmedView (s : System Logkeeper.Contract.Bytes)
+    (history : List (Entry Logkeeper.Contract.Bytes)) (session : Logkeeper.Contract.Session)
+    (view : Observe.View) : Logkeeper.Contract.View :=
+  let mine := (projectSeal s history).any (fun (_, owner) => decide (owner = session.holder)) && session.authorized
+  {projectView view with mine}
+
+theorem project_confirmed_view_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (session : Logkeeper.Contract.Session)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (view : Observe.View) (floor : Lsn) (size : view.head = (records history).length)
+    (retainedFloor : view.floor = floor) (metadata : ViewMetadata view history floor) :
+    projectConfirmedView s history session view = Logkeeper.Contract.Spec.view (projectLive s history floor) session :=
+  project_linearizable_view reached committed session sizeAgrees
+    {view with mine := (projectSeal s history).any (fun (_, owner) => decide (owner = session.holder)) && session.authorized}
+    floor size retainedFloor metadata rfl
+
 /-- A page of a committed cut admits the exact requested byte slice, including
 the terminal size when the cut contains End. -/
 theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
@@ -836,6 +855,40 @@ private def staleHolderAfterConfirmation : History :=
 theorem stale_holder_confirmed_fence_is_linearizable :
     Linearizable testLimits staleHolderAfterConfirmation := by
   let node := initial testLimits staleHolderAfterConfirmation
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
+private def oldCallerView : View := ⟨0, 1, some 2, some .writer, false, false, some 0⟩
+
+private def sameSessionHeadHistory : History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 1, 4, 9, .obs (.head .linearizable), .ok (.view oldCallerView)⟩,
+   ⟨author 1, 5, 8, .mut (.seal 2 .none), .ok (.position 0)⟩]
+
+private def projectSameSessionHead : Option History := do
+  let (installed, observed) := TraceCheck.Adoption.sameSessionSealingView
+  let (_, view) ← observed
+  match installed with
+  | [.complete (.sealed ballot _ head _ _ _)] =>
+      let session : Session := ⟨holder ballot, true⟩
+      some [⟨session, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+        ⟨session, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+        ⟨session, 4, 9, .obs (.head .linearizable), .ok (.view (projectView view))⟩,
+        ⟨session, 5, 8, .mut (.seal ballot.epoch .none), .ok (.position head)⟩]
+  | _ => none
+
+/-- A concurrent Seal on the same handle can be visible to a reader that
+started with its previous ballot. U21 identifies both ballots as one session. -/
+theorem same_session_head_needs_current_owner :
+    projectSameSessionHead = some sameSessionHeadHistory ∧ ¬ Linearizable testLimits sameSessionHeadHistory :=
+  ⟨rfl, enumerate_rejects (by decide)⟩
+
+private def sameSessionHeadConfirmed : History :=
+  sameSessionHeadHistory.modify 2 fun call => {call with result := .ok (.view {oldCallerView with mine := true})}
+
+theorem same_session_confirmed_owner_is_linearizable :
+    Linearizable testLimits sameSessionHeadConfirmed := by
+  let node := initial testLimits sameSessionHeadConfirmed
   exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
 
 end Logkeeper.Kernel.ContractBridge

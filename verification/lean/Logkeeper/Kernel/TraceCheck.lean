@@ -650,13 +650,15 @@ private def endedRun : Run :=
 private def driveNewSeal (prior : Sealing) (keeper : KeeperId) : Sealing :=
   (runSeal 4 prior (.drive keeper 8)).1
 
-private def sealSecond (kernel : Model) : Sealing × List (Seal.Effect Nat) :=
-  let fresh := Seal.start genesis [] (b 2) .none 8
+private def installNextSeal (kernel : Model) (ballot : Ballot) : Sealing × List (Seal.Effect Nat) :=
+  let fresh := Seal.start genesis [] ballot .none 8
   let contacted := ([0, 1, 2] : List KeeperId).foldl
     (fun prior keeper => (runSeal 4 prior (.contact keeper)).1) (fresh, kernel)
   let elected := (runSeal 1 contacted .elect).1
   let installed := ([0, 1, 0, 1] : List KeeperId).foldl driveNewSeal elected
   runSeal 1 installed .finish
+
+private def sealSecond (kernel : Model) : Sealing × List (Seal.Effect Nat) := installNextSeal kernel (b 2)
 
 private def sealAfterEnd : Sealing × List (Seal.Effect Nat) := sealSecond endedRun.2
 
@@ -707,6 +709,22 @@ theorem stale_holder_conflict_needs_confirmation :
     staleHolderResults =
       ([.complete (.sealed (b 2) [seal₁, .link (.seal 2 0 2 .writer)] 0 1 genesis.members none)],
         [.resolve 14 (.ok 1)], [.resolve 41 (.refused (.conflict 0))]) := rfl
+
+private def nextOwnBallot : Ballot := {b 1 with epoch := 2}
+
+/-- A read pins the handle's current ballot before that same handle installs
+another epoch. The confirmation can then report the newer epoch. -/
+def sameSessionSealingView : List (SealEffect Nat) × Option (KeeperId × Observe.View) :=
+  let attempt := installNextSeal published nextOwnBallot
+  let reader := Observe.start genesis [] (.linearizable (some (b 1))) 1
+  let confirmed := observeAt (observeAt reader 0 attempt.1.2) 1 attempt.1.2
+  (attempt.2.map sealEffect, Observe.result confirmed)
+
+theorem same_session_higher_seal_reads_old_ballot :
+    sameSessionSealingView.1 =
+      [.complete (.sealed nextOwnBallot [seal₁, .link (.seal 2 0 1 .writer)] 0 1 genesis.members none)] ∧
+    sameSessionSealingView.2.any (fun (_, view) => view.epoch == some 2 && !view.mine) = true :=
+  ⟨rfl, rfl⟩
 
 end Logkeeper.Kernel.TraceCheck.Adoption
 
