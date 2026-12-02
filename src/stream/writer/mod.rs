@@ -85,6 +85,7 @@ pub struct Writer {
     anchor: Arc<Anchor>,
     journal: SharedJournal,
     streams: Arc<Mutex<HashMap<StreamId, Arc<Stream>>>>,
+    grant_proposers: Arc<std::sync::atomic::AtomicU64>,
     seal_policy: Option<Arc<dyn SealPolicy>>,
     timed_authority: Option<Arc<timed::Authority>>,
     /// A shared gate for optional copies across this writer's streams.
@@ -190,6 +191,7 @@ impl Writer {
             journal: Arc::new(Mutex::new(VerifiedJournal::new(&anchor))),
             anchor: Arc::new(anchor),
             streams: Arc::default(),
+            grant_proposers: Arc::default(),
             seal_policy: None,
             timed_authority: None,
             rebalancing: Arc::default(),
@@ -200,8 +202,20 @@ impl Writer {
     /// Opens a distinct proposer on the same transport and journal anchor.
     /// A hosted residence uses this when it must own a separate writer grant.
     pub fn new_proposer(&self) -> Result<Self> {
-        let mut writer = Self::new(
-            self.io.transport.inner().clone(), self.keepers.iter().copied(), (*self.anchor).clone(),
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::Ordering;
+
+        let sequence = self.grant_proposers.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        }).map_err(|_| JournalError::Unavailable)?;
+        let mut nonce = Sha256::new();
+        nonce.update(b"logkeeper/child-proposer\0");
+        nonce.update(self.io.proposal.to_be_bytes());
+        nonce.update(sequence.to_be_bytes());
+        let digest = nonce.finalize();
+        let proposal = u128::from_be_bytes(digest[..16].try_into().expect("a 16-byte digest prefix"));
+        let mut writer = Self::new_with_proposal(
+            self.io.transport.inner().clone(), self.keepers.iter().copied(), (*self.anchor).clone(), proposal,
         )?.with_io(self.io.append_records, self.io.transport.interval());
         writer.seal_policy = self.seal_policy.clone();
         writer.timed_authority = self.timed_authority.clone();
