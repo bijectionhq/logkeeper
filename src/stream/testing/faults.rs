@@ -134,9 +134,8 @@ impl Transport for Faulty {
 /// Drop the certified head and links a request piggybacks for a suppressed stream.
 fn strip(uncertified: &HashSet<StreamId>, request: &mut Request) {
     match request {
-        Request::Seal {
-            stream, certified, ..
-        }
+        Request::Seal { stream, certified, .. }
+        | Request::Prepare { stream, certified, .. }
         | Request::Sync {
             stream, certified, ..
         }

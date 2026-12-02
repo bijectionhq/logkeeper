@@ -951,7 +951,8 @@ proposer's mutation of the stream (section 5.6). The keeper also persists its to
 | `Create { genesis: Genesis, roster: Vec<CertifiedLink> }` | This keeper is a genesis member, and the keys match its enrolled keys. Derives the ID and persists `[genesis]` with the signed journal prefix through the genesis's roster link. Idempotent. Refused for a tombstoned or departed copy. |
 | `Join { stream: StreamId, authority: Authority }` | Verifies the genesis digest against the stream ID and each stream link certificate from that genesis. A reader checks the roster against its own anchor. Persists a learner with the genesis, roster prefix and stream chain. Replies `Joined` or `Stale { links }`. |
 | `Seal { stream: StreamId, epoch: Epoch, proposal: u128, chain_head: LinkIndex, certified: Option<Certified> }` | Promise `epoch` to this proposer, which needs a higher epoch, or the same epoch, identity and proposal ID, and policy approval. Refuses `Stale { links }` when a link this keeper committed after `chain_head` is a `Reconfigure` (section 5.5). Learners accept. `certified` is stored, not verified. |
-| `Sync { stream: StreamId, epoch: Epoch, floor: Lsn, bookmark: Option<Lsn>, replay: Option<ReplayBookmark>, from: Lsn, entries: Vec<Entry>, leaves: Vec<Leaf>, head: Lsn, chain_head: LinkIndex, complete: bool, certified: Option<Certified> }` | Installs a range of the chosen history over entries, and its leaves. A floor installation records `bookmark` with the floor, and `replay` carries the chosen history's replay bookmark. Its links are the chosen history's from an index at or below the keeper's `chain_head + 1`; links before the first record may sit below `from`. The keeper keeps its committed links, checks that any it repeats are identical, and replaces its uncommitted ones; a Sync with no link drops them. A record takes the epoch of the last `Seal` link before it. `leaves` fills the ledger from its first missing leaf and installs once the root over them and the keeper's own records equals the stored certified head's; leaves are not written to the WAL. Staged data and a floor change nothing visible until the complete Sync installs the history, sets `synced` and publishes `head`. A synced keeper accepts only a floor installation or an identical complete retry. A learner's complete reply includes its admission share. |
+| `Prepare { stream: StreamId, epoch: Epoch, proposal: u128, chain_head: LinkIndex, certified: Option<Certified> }` | Promise a managed recovery ballot. Sync publishes a `Stabilize` link while retaining the logical grant. A keeper holding a managed stream refuses the legacy `Seal` request. |
+| `Sync { stream: StreamId, epoch: Epoch, floor: Lsn, bookmark: Option<Lsn>, replay: Option<ReplayBookmark>, from: Lsn, entries: Vec<Entry>, leaves: Vec<Leaf>, head: Lsn, chain_head: LinkIndex, complete: bool, certified: Option<Certified> }` | Installs a range of the chosen history over entries, and its leaves. A floor installation records `bookmark` with the floor, and `replay` carries the chosen history's replay bookmark. Its links are the chosen history's from an index at or below the keeper's `chain_head + 1`; links before the first record may sit below `from`. The keeper keeps its committed links, checks that any it repeats are identical, and replaces its uncommitted ones; a Sync with no link drops them. A record takes the logical writer generation that governs its position. Legacy records derive it from `Seal`; managed records derive it from ordered grants. `leaves` fills the ledger from its first missing leaf and installs once the root over them and the keeper's own records equals the stored certified head's; leaves are not written to the WAL. Staged data and a floor change nothing visible until the complete Sync installs the history, sets `synced` and publishes `head`. A synced keeper accepts only a floor installation or an identical complete retry. A learner's complete reply includes its admission share. |
 | `Append { stream: StreamId, epoch: Epoch, at: Lsn, entries: Vec<Entry>, head: Lsn, chain_head: LinkIndex, certified: Option<Certified> }` | Requires the promise and `synced`. A synced learner accepts, and the proposer decides what counts. Extends at `tail + 1` or verifies the whole retry range, and applies the link rules of section 4.5. An empty append can publish `head` (and `chain_head`) without adding an entry. The published cut must fit the resulting tail and chain. The publication that commits a `Delete` is answered after the stream's files are durably retired. |
 | `Trim { stream: StreamId, epoch: Epoch, through: Lsn, bookmark: Option<Lsn> }` | Requires the promise and `synced`. Discards records through `through`, at or below the local head, and records `bookmark` with the raised floor. Links and leaves are never trimmed. |
 | `MarkReplay { stream: StreamId, epoch: Epoch, through: Lsn, at: Lsn }` | Requires the promise and `synced`. Records the published record at `at` as a replay checkpoint covering records through `through`, without moving the floor. It requires a nonzero floor, `through` at or above `floor - 1` and below `at`, and `at` at or below the head. A bookmark no newer than the current one changes nothing. Returns the durable view. |
@@ -1308,6 +1309,35 @@ Every proof is verified before it is returned. RTDB's `JournalTrustAnchor`,
 `Inclusion` and `Archive`. `Anchor::{read, journal, independent_of}` and
 `Cut::{verify, journal, stream, end, root, same_prefix}` match RTDB section 4.11,
 except that the pure `Anchor::read` takes a reader and RTDB opens the path.
+
+### Managed writer grants
+
+An ordinary stream enters managed mode when a quorum publishes its first
+`Stabilize` link. Upgrade every governing keeper and writer consumer before
+opting the stream in. The first stabilization inherits the final legacy
+writer identity, proposer nonce and generation. Its application lease remains
+in the legacy record history until an ordered grant sets a signed expiry.
+
+`Prepare` persists a physical ballot. Recovery adopts the accepted prefix and
+publishes a `Stabilize` link at its exact tail while preserving the logical
+grant. A coordinator can finish that prefix without admission to originate
+application records. The incumbent may establish a later ballot with its
+original proposer nonce and continue under the same logical generation.
+A managed keeper refuses legacy `Seal` for this stream.
+
+`Grant` orders renew, release and acquire in the same chain as data and
+membership. Its record position and predecessor bind the exact stabilized
+cut. The voter also compares the retained floor and bookmark. The grant
+binds the logical generation to the authenticated coordinator's identity and
+proposal ID. Change requests use a stable operation ID to recover an unknown
+outcome. A named release is consumed by its exact recipient and token. The
+application checks placement, custody and the conservative clock bound
+before it submits an acquisition or renewal. This protocol assumes
+non-equivocating authenticated proposers, as does writer-driven recovery.
+
+A timed original records its logical generation and retains the original
+payload and signed evidence during recovery. The keeper persists the physical
+ballot of an outstanding staging reservation separately from that original.
 
 ### 10.3 `Writer`
 

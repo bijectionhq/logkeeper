@@ -982,6 +982,19 @@ impl Cluster {
         }
     }
 
+    /// Persist one recovery promise without starting the rest of the election.
+    pub async fn prepare_recovery_ballot(&self, principal: &str, keeper: KeeperId, stream: StreamId, ballot: Epoch, proposal: u128) -> io::Result<()> {
+        let transport = self.transport(principal)?;
+        let check = Request::Check { stream, epoch: Epoch(0) };
+        let reply = transport.call(keeper, check).await.map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let Reply::Checked(view) = reply else { return Err(invalid("test voter did not report its chain head")); };
+        let prepare = Request::Prepare { stream, epoch: ballot, proposal, chain_head: view.chain_head, certified: None };
+        match transport.call(keeper, prepare).await.map_err(|error| io::Error::other(format!("{error:?}")))? {
+            Reply::Sealed { .. } => Ok(()),
+            _ => Err(invalid("test voter refused the recovery promise")),
+        }
+    }
+
     /// Drop publication above `through` on this route until the next `heal`.
     pub fn hold_publication(&self, principal: &str, keeper: KeeperId, stream: StreamId, through: Lsn) {
         self.faults.held_publication.lock().insert(

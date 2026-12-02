@@ -42,11 +42,13 @@ enum Location {
 #[derive(Clone, Copy)]
 struct ActiveStage {
     origin: TimedOrigin,
+    ballot: Epoch,
     location: Location,
 }
 
 pub(super) struct Staging {
     origin: TimedOrigin,
+    ballot: Epoch,
     payload: Bytes,
     attestation: [u8; 32],
 }
@@ -57,7 +59,7 @@ impl Staging {
     }
 
     pub fn bytes(&self) -> usize {
-        self.payload.len() + pack::STAGE_OVERHEAD
+        self.payload.len() + pack::STAGE_OVERHEAD + usize::from(self.ballot != self.origin.original.epoch) * 8
     }
 
     fn sample(
@@ -125,8 +127,8 @@ impl Stages {
                     if path != stages.legacy_path(stream) {
                         return Err(invalid("invalid original stage file"));
                     }
-                    if is_live(origin.original, streams.get(&stream)) {
-                        stages.insert(origin, Location::Legacy(sample))?;
+                    if is_live(origin.original, origin.original.epoch, streams.get(&stream)) {
+                        stages.insert(origin, origin.original.epoch, Location::Legacy(sample))?;
                     } else {
                         stages.retired_legacy.push(stream);
                     }
@@ -140,9 +142,10 @@ impl Stages {
                         .ok_or_else(|| invalid("invalid timed stage pack name"))?;
                     let mut pack = pack::Pack::open(&path)?;
                     for stream in pack.streams() {
-                        let origin = pack.slot(stream).origin();
-                        if is_live(origin.original, streams.get(&stream)) {
-                            stages.insert(origin, Location::Pack(number))?;
+                        let slot = pack.slot(stream);
+                        let origin = slot.origin();
+                        if is_live(origin.original, slot.ballot, streams.get(&stream)) {
+                            stages.insert(origin, slot.ballot, Location::Pack(number))?;
                         } else {
                             pack.remove(stream);
                             stages.reclaim.insert(number);
@@ -163,10 +166,10 @@ impl Stages {
         Ok(stages)
     }
 
-    fn insert(&mut self, origin: TimedOrigin, location: Location) -> io::Result<()> {
+    fn insert(&mut self, origin: TimedOrigin, ballot: Epoch, location: Location) -> io::Result<()> {
         if self
             .originals
-            .insert(origin.original.stream, ActiveStage { origin, location })
+            .insert(origin.original.stream, ActiveStage { origin, ballot, location })
             .is_some()
         {
             return Err(invalid("multiple live timed stages for one stream"));
@@ -187,7 +190,7 @@ impl Stages {
             .originals
             .get(&id)
             .copied()
-            .filter(|stage| !is_live(stage.origin.original, Some(stream)))
+            .filter(|stage| !is_live(stage.origin.original, stage.ballot, Some(stream)))
         {
             self.originals.remove(&id);
             match stage.location {
@@ -244,7 +247,7 @@ impl Stages {
     pub(super) fn blocks_publication(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> bool {
         self.originals.get(&stream).is_some_and(|stage| {
             let original = stage.origin.original;
-            original.epoch == epoch && original.at <= through
+            stage.ballot == epoch && original.at <= through
         })
     }
 
@@ -263,7 +266,7 @@ impl Stages {
             return false;
         };
         let original = stage.origin.original;
-        if original.epoch != *epoch {
+        if stage.ballot != *epoch {
             return false;
         }
         // Only the staged original's own entry may take its position.
@@ -291,6 +294,7 @@ impl Stages {
         &self,
         keeper: KeeperId,
         origin: TimedOrigin,
+        ballot: Epoch,
         payload: Bytes,
         attestation: [u8; 32],
     ) -> Result<Staging, Reply> {
@@ -299,7 +303,7 @@ impl Stages {
             return Err(Reply::Refused(Refusal::Unauthorized));
         }
         if let Some(stage) = self.originals.get(&original.stream) {
-            if stage.origin != origin {
+            if stage.origin != origin || stage.ballot != ballot {
                 return Err(Reply::Refused(Refusal::Unauthorized));
             }
             let sample = match stage.location {
@@ -312,6 +316,7 @@ impl Stages {
         }
         Ok(Staging {
             origin,
+            ballot,
             payload,
             attestation,
         })
@@ -337,7 +342,8 @@ impl Stages {
         } = written;
         if let Some(pack) = pack {
             for stream in pack.streams() {
-                self.insert(pack.slot(stream).origin(), Location::Pack(number))?;
+                let slot = pack.slot(stream);
+                self.insert(slot.origin(), slot.ballot, Location::Pack(number))?;
             }
             self.packs.insert(number, pack);
         }
@@ -364,7 +370,7 @@ impl Stages {
         clock: &dyn TimedOriginalClock,
         attestation: &[u8; 32],
     ) -> io::Result<Reply> {
-        match self.prepare(keeper, origin, payload, *attestation) {
+        match self.prepare(keeper, origin, origin.original.epoch, payload, *attestation) {
             Ok(request) => Ok(self
                 .persist_group(keeper, clock, vec![request])?
                 .pop()
@@ -493,7 +499,7 @@ impl Drop for StageWriter {
     }
 }
 
-fn is_live(original: TimedOriginal, stream: Option<&Stream>) -> bool {
+fn is_live(original: TimedOriginal, ballot: Epoch, stream: Option<&Stream>) -> bool {
     stream.is_some_and(|state| {
         !state.deleted
             && original.at > state.view.tail
@@ -501,7 +507,11 @@ fn is_live(original: TimedOriginal, stream: Option<&Stream>) -> bool {
                 .view
                 .promised
                 .as_ref()
-                .is_some_and(|(epoch, ..)| *epoch == original.epoch)
+                .is_some_and(|(epoch, identity, proposal)| {
+                    *epoch == ballot && state.chain.as_ref().and_then(super::chain::Chain::grant)
+                        .is_none_or(|grant| grant.generation == original.epoch
+                            && grant.holds(journal_history::grant_identity(identity, *proposal)))
+                })
     })
 }
 
@@ -549,17 +559,22 @@ pub(super) fn prepare(
         return refused(Refusal::Deleted);
     }
     let view = &state.view;
-    let Some((epoch, owner, _)) = &view.promised else {
+    let Some((epoch, owner, proposal)) = &view.promised else {
         return refused(Refusal::NotSynced);
     };
-    if *epoch != original.epoch || owner != identity {
-        return refused(Refusal::Fenced { promised: *epoch });
-    }
     // The staging members are the first two of the governing ensemble, and
     // this keeper signs with the attestation key that ensemble names for it.
     let Some(chain) = &state.chain else {
         return refused(Refusal::Unauthorized);
     };
+    let logical = match chain.grant() {
+        Some(grant) if grant.holds(journal_history::grant_identity(owner, *proposal)) => grant.generation,
+        Some(_) => return refused(Refusal::Unauthorized),
+        None => *epoch,
+    };
+    if logical != original.epoch || owner != identity {
+        return refused(Refusal::Fenced { promised: logical });
+    }
     let ensemble = chain.ensemble(chain.tail());
     let staging = [ensemble[0].keeper, ensemble[1].keeper];
     if view.synced != Some(*epoch) || !staging.contains(&keeper) {
@@ -592,7 +607,7 @@ pub(super) fn prepare(
         return refused(Refusal::Full { floor: view.floor });
     }
     let origin = TimedOrigin { original, staging };
-    stages.prepare(keeper, origin, payload, attestation)
+    stages.prepare(keeper, origin, *epoch, payload, attestation)
 }
 
 /// A keeper fails closed when it reopens timed evidence that does not verify

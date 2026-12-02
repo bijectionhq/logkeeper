@@ -50,6 +50,7 @@ pub(super) fn stream(request: &Request) -> StreamId {
         Request::Create { ref genesis, .. } => genesis.stream_id(),
         Request::List { cursor, .. } | Request::Damaged { cursor, .. } => cursor,
         Request::Seal { stream, .. }
+        | Request::Prepare { stream, .. }
         | Request::Sync { stream, .. }
         | Request::Append { stream, .. }
         | Request::Trim { stream, .. }
@@ -729,7 +730,7 @@ struct RequestFrame {
     stream: Bytes,
     #[prost(
         oneof = "RequestBody",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33"
     )]
     body: Option<RequestBody>,
     /// A `Request::Envelope`. Exclusive with `stream` and `body`.
@@ -945,6 +946,16 @@ macro_rules! request_field {
 
 request_messages! {
     Seal [stream] = "3" {
+        #[prost(fixed64, tag = "2")]
+        epoch: u64 => epoch,
+        #[prost(bytes = "bytes", tag = "3")]
+        proposal: Bytes => id,
+        #[prost(fixed64, tag = "4")]
+        chain_head: u64 => link_index,
+        #[prost(message, optional, tag = "5")]
+        certified: Option<CertifiedFrame> => certified,
+    },
+    Prepare [stream] = "33" {
         #[prost(fixed64, tag = "2")]
         epoch: u64 => epoch,
         #[prost(bytes = "bytes", tag = "3")]
@@ -1891,6 +1902,13 @@ mod tests {
                 proposal: 17,
                 chain_head: LinkIndex(0),
                 certified: None,
+            },
+            Request::Prepare {
+                stream,
+                epoch,
+                proposal: 17,
+                chain_head: LinkIndex(2),
+                certified: certified.clone(),
             },
             Request::Sync {
                 stream,

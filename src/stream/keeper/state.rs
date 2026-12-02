@@ -595,6 +595,16 @@ pub(super) fn decide(
         return Ok(decision);
     }
     if let Some(state) = state
+        && match request {
+            Request::Seal { .. } => state.chain.as_ref().and_then(Chain::grant).is_some(),
+            Request::Prepare { epoch, .. } => epoch.0 == 0 || state.opening_namespace()
+                || state.chain.as_ref().is_none_or(|chain| chain.journal() || chain.closed_cut().is_some()),
+            _ => false,
+        }
+    {
+        return Ok(Decision::Reply(Reply::Refused(Refusal::Unauthorized)));
+    }
+    if let Some(state) = state
         && let Some(grant) = state.chain.as_ref().and_then(Chain::grant)
         && !state.view.promised.as_ref().is_some_and(|(_, principal, proposal)| {
             principal == identity && grant.holds(journal_history::grant_identity(identity, *proposal))
@@ -627,7 +637,7 @@ pub(super) fn decide(
         retained_bytes,
         plan,
         stale: match (state, request) {
-            (Some(state), Request::Seal { chain_head, .. }) => state.stale(*chain_head),
+            (Some(state), Request::Seal { chain_head, .. } | Request::Prepare { chain_head, .. }) => state.stale(*chain_head),
             _ => None,
         },
         certified: state.is_some_and(|state| state.learns(request)),
@@ -893,7 +903,7 @@ impl Stream {
     /// Whether `request` carries a certified head or link shares this keeper
     /// does not hold yet.
     fn learns(&self, request: &Request) -> bool {
-        let (Request::Seal { certified, .. }
+        let (Request::Seal { certified, .. } | Request::Prepare { certified, .. }
         | Request::Sync { certified, .. }
         | Request::Append { certified, .. }) = request
         else {
@@ -1724,12 +1734,8 @@ impl Stream {
                 self.view.replay = None;
                 Ok(Reply::Discarded)
             }
-            Request::Seal {
-                epoch,
-                proposal,
-                certified,
-                ..
-            } => {
+            Request::Seal { epoch, proposal, certified, .. }
+            | Request::Prepare { epoch, proposal, certified, .. } => {
                 self.staging = None;
                 self.view.promised = Some((
                     epoch,

@@ -746,6 +746,7 @@ impl Network {
             request,
             Request::Create { .. }
                 | Request::Seal { .. }
+                | Request::Prepare { .. }
                 | Request::Sync { .. }
                 | Request::Append { .. }
                 | Request::Trim { .. }
@@ -1009,7 +1010,7 @@ fn trace_row(
                     .map(|member| member.keeper),
             ),
         ),
-        Request::Seal { epoch, .. } => (
+        Request::Seal { epoch, .. } | Request::Prepare { epoch, .. } => (
             "seal",
             format!(
                 "{} {}",

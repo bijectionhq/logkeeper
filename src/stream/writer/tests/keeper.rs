@@ -117,7 +117,7 @@ impl Kind {
     fn of(request: &Request) -> Self {
         match request {
             Request::Create { .. } => Self::Create,
-            Request::Seal { .. } => Self::Seal,
+            Request::Seal { .. } | Request::Prepare { .. } => Self::Seal,
             Request::Sync { .. } => Self::Sync,
             Request::Recover { .. } => Self::Recover,
             Request::Join { .. } => Self::Join,
@@ -486,6 +486,7 @@ fn slot(keeper: KeeperId) -> usize {
 fn stream_of(request: &Request) -> Option<StreamId> {
     match request {
         Request::Seal { stream, .. }
+        | Request::Prepare { stream, .. }
         | Request::Sync { stream, .. }
         | Request::Append { stream, .. } => Some(*stream),
         _ => None,
@@ -493,9 +494,8 @@ fn stream_of(request: &Request) -> Option<StreamId> {
 }
 
 fn record_piggyback(state: &mut State, keeper: KeeperId, request: &Request) {
-    let (Request::Seal {
-        stream, certified, ..
-    }
+    let (Request::Seal { stream, certified, .. }
+    | Request::Prepare { stream, certified, .. }
     | Request::Sync {
         stream, certified, ..
     }

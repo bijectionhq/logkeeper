@@ -25,6 +25,7 @@ pub(in crate::stream) struct Election {
     /// The newest committed link the proposer knows. A keeper with a newer
     /// one refuses the seal as stale and sends the links that follow.
     chain_head: LinkIndex,
+    managed: bool,
     views: Vec<(KeeperId, StreamView)>,
     failures: Vec<JournalError>,
     /// Links the members that refused as stale sent.
@@ -56,10 +57,16 @@ impl Election {
             identity,
             proposal,
             chain_head,
+            managed: false,
             views: Vec::new(),
             failures: Vec::new(),
             stale: Vec::new(),
         }
+    }
+
+    pub(in crate::stream) fn managed(mut self, enabled: bool) -> Self {
+        self.managed = enabled;
+        self
     }
 
     pub(in crate::stream) fn stream(&self) -> StreamId {
@@ -82,12 +89,22 @@ impl Election {
     /// This proposal's seal request from a proposer whose committed chain
     /// head is now `chain_head`: a joiner promises after the epoch's links.
     pub(in crate::stream) fn seal_request_at(&self, chain_head: LinkIndex) -> Request {
-        Request::Seal {
-            stream: self.stream,
-            epoch: self.epoch,
-            proposal: self.proposal,
-            chain_head,
-            certified: None,
+        if self.managed {
+            Request::Prepare {
+                stream: self.stream,
+                epoch: self.epoch,
+                proposal: self.proposal,
+                chain_head,
+                certified: None,
+            }
+        } else {
+            Request::Seal {
+                stream: self.stream,
+                epoch: self.epoch,
+                proposal: self.proposal,
+                chain_head,
+                certified: None,
+            }
         }
     }
 

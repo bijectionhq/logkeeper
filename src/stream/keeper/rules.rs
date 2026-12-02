@@ -387,9 +387,7 @@ mod implementation {
         let promised = |epoch| promised(state, epoch, view.identity);
 
         match request {
-            Request::Seal {
-                epoch, proposal, ..
-            } => {
+            Request::Seal { epoch, proposal, .. } | Request::Prepare { epoch, proposal, .. } => {
                 if !view.seal_allowed {
                     return refuse(Refusal::Unauthorized);
                 }

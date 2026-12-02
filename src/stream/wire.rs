@@ -117,6 +117,14 @@ pub enum Request {
         chain_head: LinkIndex,
         certified: Option<Certified>,
     },
+    /// Persist a ballot for managed recovery. It grants no application writer authority.
+    Prepare {
+        stream: StreamId,
+        epoch: Epoch,
+        proposal: u128,
+        chain_head: LinkIndex,
+        certified: Option<Certified>,
+    },
     /// Install a range of entries from the chosen history, and leaves from the
     /// first missing one. `floor` and `head` describe the prefix installed by this chunk.
     Sync {

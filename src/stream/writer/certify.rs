@@ -261,9 +261,8 @@ impl Transport for Certifying {
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
         Box::pin(async move {
             let attached = match &mut request {
-                Request::Seal {
-                    stream, certified, ..
-                }
+                Request::Seal { stream, certified, .. }
+                | Request::Prepare { stream, certified, .. }
                 | Request::Sync {
                     stream, certified, ..
                 }
@@ -283,6 +282,7 @@ impl Transport for Certifying {
             };
             let stream = match &request {
                 Request::Seal { stream, .. }
+                | Request::Prepare { stream, .. }
                 | Request::Sync { stream, .. }
                 | Request::Append { stream, .. } => Some(*stream),
                 _ => None,

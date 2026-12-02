@@ -325,7 +325,7 @@ fn independent_timed_stages_share_syncs_and_recovery_cannot_resample() {
         staging: [MEMBERS[0], MEMBERS[1]],
     });
     let requests = origins.map(|origin| {
-        stages.prepare(keeper, origin, payload.clone(), attestation).unwrap()
+        stages.prepare(keeper, origin, origin.original.epoch, payload.clone(), attestation).unwrap()
     });
     let before = crate::stream::keeper::durability::syncs();
     let replies = stages.persist_group(keeper, &clock, Vec::from(requests)).unwrap();
@@ -380,7 +380,7 @@ fn deletion_erases_a_retired_payload_without_losing_other_timed_witnesses() {
         staging: [MEMBERS[0], MEMBERS[1]],
     });
     let requests = origins.into_iter().zip(payloads).map(|(origin, payload)| {
-        stages.prepare(keeper, origin, Bytes::copy_from_slice(payload), attestation).unwrap()
+        stages.prepare(keeper, origin, origin.original.epoch, Bytes::copy_from_slice(payload), attestation).unwrap()
     }).collect();
     let clock = Clock { pair: attestation_pair(1), stream: StreamId(0) };
     let replies = stages.persist_group(keeper, &clock, requests).unwrap();

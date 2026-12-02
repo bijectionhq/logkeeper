@@ -1178,7 +1178,7 @@ fn replay(
             id.0,
             codec::stream(&request).0,
             identity.is_some(),
-            matches!(request, Request::Seal { .. }),
+            matches!(request, Request::Seal { .. } | Request::Prepare { .. }),
         ) {
             return Err(invalid("invalid keeper WAL entry"));
         }

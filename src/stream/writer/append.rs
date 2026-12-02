@@ -626,6 +626,7 @@ impl Active {
         chain_head: LinkIndex,
     ) -> Result<(Lsn, Option<Share>)> {
         let last = Lsn((at.0 + entries.len() as u64).saturating_sub(1));
+        let writer_epoch = self.grant.lock().map_or(self.epoch, |grant| grant.generation);
         let request = {
             let mut wire_entries: Vec<wire::Entry> =
                 link.into_iter().map(wire::Entry::Link).collect();
@@ -638,7 +639,7 @@ impl Active {
                         // reserved position under this epoch.
                         let original = evidence.origin.original;
                         if original.stream != self.stream
-                            || original.epoch != self.epoch
+                            || original.epoch != writer_epoch
                             || original.at != Lsn(at.0 + (records.len() as u64))
                         {
                             return Err(JournalError::Unavailable);

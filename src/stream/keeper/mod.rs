@@ -419,7 +419,7 @@ impl Work {
     }
 
     fn seal_identity(&self) -> Option<&Identity> {
-        matches!(self.request, Request::Seal { .. }).then_some(&self.identity)
+        matches!(self.request, Request::Seal { .. } | Request::Prepare { .. }).then_some(&self.identity)
     }
 
     fn is_mutation(&self) -> bool {
@@ -1039,6 +1039,7 @@ impl Engine {
             let shared = matches!(
                 work.request,
                 Request::Seal { .. }
+                    | Request::Prepare { .. }
                     | Request::Sync { .. }
                     | Request::Append { .. }
                     | Request::Check { .. }
@@ -1047,7 +1048,7 @@ impl Engine {
             if work.pending.is_none() {
                 let state = self.streams.get(&id);
                 let seal_allowed = match work.request {
-                    Request::Seal { epoch, .. } => self.policy.allow(&work.identity, id, epoch),
+                    Request::Seal { epoch, .. } | Request::Prepare { epoch, .. } => self.policy.allow(&work.identity, id, epoch),
                     _ => true,
                 };
                 let decision = if self.stages.blocks(&work.request) {

@@ -918,13 +918,15 @@ async fn ordered_grants_preserve_the_incumbent_across_a_losing_recovery_ballot()
     let settled = incumbent.grant_cut(stream).await.unwrap();
     let tree = settled.proof().head.statement.head().unwrap();
     let orphan = cluster.transport(OTHER).unwrap();
-    let prepare = Request::Seal {
+    let prepare = Request::Prepare {
         stream,
         epoch: Epoch(3),
         proposal: 300,
         chain_head: tree.link,
         certified: None,
     };
+    let legacy = Request::Seal { stream, epoch: Epoch(3), proposal: 300, chain_head: tree.link, certified: None };
+    assert!(matches!(orphan.call(a, legacy).await, Ok(Reply::Refused(_))));
     assert!(matches!(orphan.call(a, prepare).await, Ok(Reply::Sealed { .. })));
     cluster.stop(a).await.unwrap();
     cluster.restart(a).await.unwrap();
@@ -980,4 +982,23 @@ async fn ordered_grants_consume_a_named_handoff_once_and_bind_new_records() {
     let (_, leaf) = successor.read_historical_record(cut.proof(), Lsn(2)).await.unwrap();
     assert_eq!(leaf.writer_epoch, Epoch(2));
     assert_eq!(incumbent.resume_grant(stream, E1).await, Err(JournalError::Fenced { current: Epoch(2) }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_grants_keep_the_timed_original_epoch_and_evidence_after_recovery() {
+    let mut cluster = Cluster::start(Options::new([APP, OTHER]).timed()).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 0).await;
+    let cut = writer.stabilize(stream).await.unwrap();
+    assert_eq!(cut.grant().generation, E1);
+    let payload = record("timed original in a different recovery ballot");
+    let original = timed_original(&cluster, stream, 1, &payload, now_micros() + 60_000_000);
+    let accepted = within(writer.append_timed_original(original, payload)).await.unwrap();
+    let [first, _, _] = writer.ensemble(stream).await.unwrap();
+    cluster.stop(first).await.unwrap();
+    cluster.restart(first).await.unwrap();
+    let next = cluster.journal(OTHER).unwrap();
+    assert_eq!(next.stabilize(stream).await.unwrap().grant(), cut.grant());
+    let recovered = within(next.prove_timed_original(original)).await.unwrap();
+    assert_eq!(accepted.verify(cluster.anchor()).unwrap(), recovered.verify(cluster.anchor()).unwrap());
 }

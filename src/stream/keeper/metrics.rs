@@ -293,6 +293,7 @@ fn kind(request: &Request) -> &'static str {
         Request::Create { .. } => "create",
         Request::Join { .. } => "join",
         Request::Seal { .. } => "seal",
+        Request::Prepare { .. } => "prepare",
         Request::Sync { .. } => "sync",
         Request::Append { .. } => "append",
         Request::Trim { .. } => "trim",

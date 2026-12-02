@@ -27,7 +27,7 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option
         io.transport.identity().clone(),
         io.proposal,
         chain_head,
-    );
+    ).managed(stabilize);
     let mut recovery =
         match driver::run(&*io.transport, election.clone(), Some(driver::RPC_TIMEOUT)).await? {
             Chosen::History(recovery) => recovery,
