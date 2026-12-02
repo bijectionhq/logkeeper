@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::framing::{ANCHOR, ROSTER, finished, strip_tag};
-use crate::encoding::{Take, put_u8, put_u128};
 use crate::kernel::authority;
 use crate::kernel::{Genesis, Member, Params, Zone};
 use crate::{Digest, JournalId, KeeperId, Lsn, ProofError, StreamId};
 
-use super::encoding::{
-    put_member, put_params, put_zone, take_member, take_params, take_zone, valid_zone,
+use super::body::body;
+use super::encoding::{decode_zone, valid_zone};
+use super::fields::{
+    RosterEntryBody, RosterRecordBody, put_anchor_body, take_anchor_body, take_roster_record,
 };
 use super::verify::rules;
 
@@ -19,31 +20,19 @@ pub struct RosterEntry {
 }
 
 impl RosterEntry {
-    fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
-        put_member(out, &self.member);
-        put_zone(out, &self.zone)?;
-        match self.attestation {
-            None => put_u8(out, 0),
-            Some(key) => {
-                put_u8(out, 1);
-                out.extend_from_slice(&key);
-            }
+    fn body(&self) -> RosterEntryBody<'_> {
+        RosterEntryBody {
+            member: self.member,
+            zone: self.zone.as_bytes(),
+            attestation: self.attestation,
         }
-        Ok(())
     }
 
-    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
-        let member = take_member(input)?;
-        let zone = take_zone(input)?;
-        let attestation = match input.u8()? {
-            0 => None,
-            1 => Some(input.array()?),
-            _ => return Err(ProofError::Encoding),
-        };
+    fn from_body(body: RosterEntryBody<'_>) -> Result<Self, ProofError> {
         Ok(Self {
-            member,
-            zone,
-            attestation,
+            member: body.member,
+            zone: decode_zone(body.zone)?,
+            attestation: body.attestation,
         })
     }
 }
@@ -60,35 +49,28 @@ pub enum RosterRecord {
 impl RosterRecord {
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let mut out = ROSTER.to_vec();
-        match self {
-            Self::Enroll(entry) => {
-                put_u8(&mut out, 1);
-                entry.put(&mut out)?;
-            }
-            Self::Retire(keeper) => {
-                put_u8(&mut out, 2);
-                put_u128(&mut out, keeper.0);
-            }
-            Self::Rotate(entry) => {
-                put_u8(&mut out, 3);
-                entry.put(&mut out)?;
-            }
+        let body = match self {
+            Self::Enroll(entry) => RosterRecordBody::Enroll(entry.body()),
+            Self::Retire(keeper) => RosterRecordBody::Retire(*keeper),
+            Self::Rotate(entry) => RosterRecordBody::Rotate(entry.body()),
+        };
+        if !body.put(&mut out) {
+            return Err(ProofError::Encoding);
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, ROSTER).ok_or(ProofError::Encoding)?);
-        let record = match input.u8()? {
-            1 => Self::Enroll(RosterEntry::take(&mut input)?),
-            2 => Self::Retire(KeeperId(input.u128()?)),
-            3 => Self::Rotate(RosterEntry::take(&mut input)?),
-            _ => return Err(ProofError::Encoding),
-        };
+        let mut input = body(strip_tag(bytes, ROSTER).ok_or(ProofError::Encoding)?);
+        let record = take_roster_record(&mut input).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
-        Ok(record)
+        Ok(match record {
+            RosterRecordBody::Enroll(entry) => Self::Enroll(RosterEntry::from_body(entry)?),
+            RosterRecordBody::Retire(keeper) => Self::Retire(keeper),
+            RosterRecordBody::Rotate(entry) => Self::Rotate(RosterEntry::from_body(entry)?),
+        })
     }
 }
 
@@ -151,24 +133,30 @@ impl Anchor {
 
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = ANCHOR.to_vec();
-        put_u128(&mut out, self.genesis.journal.0);
-        put_params(&mut out, self.genesis.params);
-        for member in &self.initial {
-            member.put(&mut out).expect("anchor validates every member");
-        }
+        let initial: Vec<_> = self.initial.iter().map(RosterEntry::body).collect();
+        assert!(
+            put_anchor_body(
+                &mut out,
+                self.genesis.journal,
+                self.genesis.params,
+                &initial
+            ),
+            "anchor validates every member"
+        );
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, ANCHOR).ok_or(ProofError::Encoding)?);
-        let journal = JournalId(input.u128()?);
-        let params = take_params(&mut input)?;
-        let initial = (0..params.n)
-            .map(|_| RosterEntry::take(&mut input))
-            .collect::<Result<_, _>>()?;
+        let mut input = body(strip_tag(bytes, ANCHOR).ok_or(ProofError::Encoding)?);
+        let (journal, params, initial) =
+            take_anchor_body(&mut input).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
+        let initial = initial
+            .into_iter()
+            .map(RosterEntry::from_body)
+            .collect::<Result<_, _>>()?;
         Self::new(journal, params, initial)
     }
 

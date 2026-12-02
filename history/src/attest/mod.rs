@@ -1,10 +1,15 @@
 //! Authentication over the committed stream kernel.
 pub mod merkle;
 
+mod body;
 mod encoding;
+mod fields;
 pub(crate) mod framing;
+mod messages;
+mod paths;
 mod roster;
 mod statement;
+mod transport;
 mod verify;
 mod wire;
 

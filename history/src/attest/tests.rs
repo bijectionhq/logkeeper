@@ -719,3 +719,72 @@ fn inclusion_before_any_seal_fails_closed() {
         Err(ProofError::Leaf)
     ));
 }
+
+#[test]
+fn attestation_codecs_keep_v1_bytes() {
+    use sha2::{Digest as _, Sha256};
+
+    let fixture = Fixture::new(3);
+    let mut archive = fixture.archived();
+    let enrolled = RosterEntry {
+        member: Member {
+            keeper: KeeperId(4),
+            key: fixture.keys[3].public_key(),
+        },
+        zone: "zone-é".into(),
+        attestation: None,
+    };
+    let rotated = RosterEntry {
+        member: Member {
+            key: fixture.keys[4].public_key(),
+            ..enrolled.member
+        },
+        attestation: Some(fixture.keys[5].public_key()),
+        ..enrolled.clone()
+    };
+    let authority = &mut archive.cut.authority;
+    authority.journal = fixture.journal(vec![
+        RosterRecord::Enroll(enrolled.clone()),
+        RosterRecord::Rotate(rotated),
+        RosterRecord::Retire(enrolled.member.keeper),
+    ]);
+    let reconfigure = fixture.link(
+        authority,
+        2,
+        3,
+        LinkKind::Reconfigure {
+            slot: 1,
+            member: enrolled.member,
+            zone: enrolled.zone,
+            roster_at: Lsn(1),
+        },
+        &archive.leaves,
+        &[0, 1],
+    );
+    authority.links.push(reconfigure);
+    let inclusion = Inclusion {
+        cut: archive.cut.clone(),
+        at: Lsn(2),
+        leaf: archive.leaves[1],
+        path: vec![[23; 32]],
+    };
+
+    let archive_bytes = archive.bytes().unwrap();
+    let inclusion_bytes = inclusion.bytes().unwrap();
+    assert_eq!(Archive::decode(&archive_bytes), Ok(archive));
+    assert_eq!(Inclusion::decode(&inclusion_bytes), Ok(inclusion));
+
+    let mut hash = Sha256::new();
+    hash.update(fixture.anchor.bytes());
+    hash.update(archive_bytes);
+    hash.update(inclusion_bytes);
+    let actual: [u8; 32] = hash.finalize().into();
+    // The pre-refactor v1 codec produced this digest.
+    assert_eq!(
+        actual,
+        [
+            139, 62, 67, 0, 233, 231, 65, 180, 194, 166, 255, 207, 254, 80, 45, 196, 210, 155, 156,
+            18, 224, 212, 78, 100, 202, 14, 218, 194, 127, 200, 63, 214
+        ]
+    );
+}

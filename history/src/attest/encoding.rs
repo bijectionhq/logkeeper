@@ -1,59 +1,19 @@
 use sha2::{Digest as _, Sha256};
 
+use super::body::body;
+use super::fields::{
+    GenesisHeader, LinkBody, LinkHeader, RosterEntryBody, put_genesis_body, put_link_body,
+    take_genesis_body, take_link,
+};
 use super::framing::{GENESIS, LINK, finished, strip_tag};
-use crate::encoding::{Take, put_u8, put_u32, put_u64, put_u128};
-use crate::kernel::{Genesis, Link as EntryLink, LinkKind, Member, Params, Tenure, Zone};
-use crate::{Digest, JournalId, KeeperId, LinkIndex, Lsn, ProofError, StreamId};
-
-pub(super) fn put_params(out: &mut Vec<u8>, params: Params) {
-    put_u8(out, params.n);
-    put_u64(out, params.quiet_ms);
-    put_u64(out, params.quota_bytes);
-    put_u32(out, params.max_record_bytes);
-    put_u32(out, params.max_batch_bytes);
-}
-
-pub(super) fn take_params(input: &mut Take<'_>) -> Result<Params, ProofError> {
-    Ok(Params {
-        n: input.u8()?,
-        quiet_ms: input.u64()?,
-        quota_bytes: input.u64()?,
-        max_record_bytes: input.u32()?,
-        max_batch_bytes: input.u32()?,
-    })
-}
-
-pub(super) fn put_member(out: &mut Vec<u8>, member: &Member) {
-    put_u128(out, member.keeper.0);
-    out.extend_from_slice(&member.key);
-}
-
-pub(super) fn take_member(input: &mut Take<'_>) -> Result<Member, ProofError> {
-    Ok(Member {
-        keeper: KeeperId(input.u128()?),
-        key: input.array()?,
-    })
-}
+use crate::kernel::{Genesis, Link as EntryLink, LinkKind, Zone};
+use crate::{Digest, LinkIndex, ProofError, StreamId};
 
 pub(super) fn valid_zone(zone: &str) -> bool {
     !zone.is_empty() && zone.len() <= usize::from(u8::MAX)
 }
 
-pub(super) fn put_zone(out: &mut Vec<u8>, zone: &str) -> Result<(), ProofError> {
-    if !valid_zone(zone) {
-        return Err(ProofError::Encoding);
-    }
-    put_u8(out, zone.len() as u8);
-    out.extend_from_slice(zone.as_bytes());
-    Ok(())
-}
-
-pub(super) fn take_zone(input: &mut Take<'_>) -> Result<Zone, ProofError> {
-    let len = input.u8()?;
-    if len == 0 {
-        return Err(ProofError::Encoding);
-    }
-    let bytes = input.bytes(len.into())?;
+pub(super) fn decode_zone(bytes: &[u8]) -> Result<Zone, ProofError> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|_| ProofError::Encoding)
@@ -65,37 +25,44 @@ impl Genesis {
             return Err(ProofError::Encoding);
         }
         let mut out = GENESIS.to_vec();
-        put_u128(&mut out, self.journal.0);
-        out.extend_from_slice(&self.creator);
-        put_u128(&mut out, self.nonce);
-        put_u64(&mut out, self.roster_at.0);
-        put_params(&mut out, self.params);
-        for (member, zone) in &self.members {
-            put_member(&mut out, member);
-            put_zone(&mut out, zone)?;
+        let header = GenesisHeader {
+            journal: self.journal,
+            creator: self.creator,
+            nonce: self.nonce,
+            roster_at: self.roster_at,
+            params: self.params,
+        };
+        let members: Vec<_> = self
+            .members
+            .iter()
+            .map(|(member, zone)| RosterEntryBody {
+                member: *member,
+                zone: zone.as_bytes(),
+                attestation: None,
+            })
+            .collect();
+        if !put_genesis_body(&mut out, &header, &members) {
+            return Err(ProofError::Encoding);
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, GENESIS).ok_or(ProofError::Encoding)?);
-        let journal = JournalId(input.u128()?);
-        let creator = input.array()?;
-        let nonce = input.u128()?;
-        let roster_at = Lsn(input.u64()?);
-        let params = take_params(&mut input)?;
-        let members = (0..params.n)
-            .map(|_| Ok((take_member(&mut input)?, take_zone(&mut input)?)))
-            .collect::<Result<_, ProofError>>()?;
+        let mut input = body(strip_tag(bytes, GENESIS).ok_or(ProofError::Encoding)?);
+        let (header, members) = take_genesis_body(&mut input).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
+        let members = members
+            .into_iter()
+            .map(|entry| Ok((entry.member, decode_zone(entry.zone)?)))
+            .collect::<Result<_, ProofError>>()?;
         Ok(Self {
-            journal,
-            creator,
-            nonce,
-            roster_at,
-            params,
+            journal: header.journal,
+            creator: header.creator,
+            nonce: header.nonce,
+            roster_at: header.roster_at,
+            params: header.params,
             members,
         })
     }
@@ -127,73 +94,54 @@ pub struct Link {
 impl Link {
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let mut out = LINK.to_vec();
-        put_u128(&mut out, self.stream.0);
-        put_u64(&mut out, self.index.0);
-        out.extend_from_slice(&self.previous);
-        put_u64(&mut out, self.entry.epoch);
-        put_u64(&mut out, self.entry.at.0);
-        match &self.entry.kind {
-            LinkKind::Seal { proposal, tenure } => {
-                put_u8(&mut out, 1);
-                put_u128(&mut out, *proposal);
-                put_u8(
-                    &mut out,
-                    match tenure {
-                        Tenure::Writer => 0,
-                        Tenure::Custody => 1,
-                    },
-                );
-            }
+        let header = LinkHeader {
+            stream: self.stream,
+            index: self.index,
+            previous: self.previous,
+            epoch: self.entry.epoch,
+            at: self.entry.at,
+        };
+        let body = match &self.entry.kind {
+            LinkKind::Seal { proposal, tenure } => LinkBody::Seal(*proposal, *tenure),
             LinkKind::Reconfigure {
                 slot,
                 member,
                 zone,
                 roster_at,
-            } => {
-                put_u8(&mut out, 2);
-                put_u8(&mut out, *slot);
-                put_member(&mut out, member);
-                put_zone(&mut out, zone)?;
-                put_u64(&mut out, roster_at.0);
-            }
-            LinkKind::End => put_u8(&mut out, 3),
+            } => LinkBody::Reconfigure(*slot, *member, zone.as_bytes(), *roster_at),
+            LinkKind::End => LinkBody::End,
+        };
+        if !put_link_body(&mut out, &header, &body) {
+            return Err(ProofError::Encoding);
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, LINK).ok_or(ProofError::Encoding)?);
-        let stream = StreamId(input.u128()?);
-        let index = LinkIndex(input.u64()?);
-        let previous = input.array()?;
-        let epoch = input.u64()?;
-        let at = Lsn(input.u64()?);
-        let kind = match input.u8()? {
-            1 => LinkKind::Seal {
-                proposal: input.u128()?,
-                tenure: match input.u8()? {
-                    0 => Tenure::Writer,
-                    1 => Tenure::Custody,
-                    _ => return Err(ProofError::Encoding),
-                },
+        let mut input = body(strip_tag(bytes, LINK).ok_or(ProofError::Encoding)?);
+        let (header, link) = take_link(&mut input).ok_or(ProofError::Encoding)?;
+        let kind = match link {
+            LinkBody::Seal(proposal, tenure) => LinkKind::Seal { proposal, tenure },
+            LinkBody::Reconfigure(slot, member, zone, roster_at) => LinkKind::Reconfigure {
+                slot,
+                member,
+                zone: decode_zone(zone)?,
+                roster_at,
             },
-            2 => LinkKind::Reconfigure {
-                slot: input.u8()?,
-                member: take_member(&mut input)?,
-                zone: take_zone(&mut input)?,
-                roster_at: Lsn(input.u64()?),
-            },
-            3 => LinkKind::End,
-            _ => return Err(ProofError::Encoding),
+            LinkBody::End => LinkKind::End,
         };
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
         Ok(Self {
-            stream,
-            index,
-            previous,
-            entry: EntryLink { epoch, at, kind },
+            stream: header.stream,
+            index: header.index,
+            previous: header.previous,
+            entry: EntryLink {
+                epoch: header.epoch,
+                at: header.at,
+                kind,
+            },
         })
     }
 

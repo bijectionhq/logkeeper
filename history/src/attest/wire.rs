@@ -1,52 +1,24 @@
 //! Transport framing for raw proof objects. Decode only checks the format.
 //! The verifier authenticates each decoded proof against a local anchor.
 use super::framing::{
-    ARCHIVE, AUTHORITY, CERTIFICATE, CERTIFIED_LINK, CUT, INCLUSION, finished, strip_tag,
+    ARCHIVE, AUTHORITY, CERTIFICATE, CERTIFIED_LINK, CUT, INCLUSION, LEAF, finished, strip_tag,
 };
-use crate::encoding::{Take, put_u8, put_u32, put_u64};
+use crate::encoding::MAX_PATH;
+
+use super::body::{Body, body};
+use super::transport::{
+    self, AuthorityFields, CertificateBody, CertifiedLinkBody, CutBody, CutFields, LinkFields,
+};
+use crate::ProofError;
 use crate::kernel::Genesis;
-use crate::{Digest, Lsn, ProofError, Share};
 
 use super::{
     Archive, Authority, Certificate, CertifiedCut, CertifiedLink, Committed, Cut, Inclusion,
     JournalProof, Leaf, Link, RosterRecord,
 };
 
-fn put_count(out: &mut Vec<u8>, count: usize) -> Result<(), ProofError> {
-    put_u32(out, count.try_into().map_err(|_| ProofError::Encoding)?);
-    Ok(())
-}
-
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ProofError> {
-    put_count(out, bytes.len())?;
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn put_path(out: &mut Vec<u8>, path: &[Digest]) -> Result<(), ProofError> {
-    if path.len() > crate::encoding::MAX_PATH {
-        return Err(ProofError::Encoding);
-    }
-    crate::encoding::put_path(out, path);
-    Ok(())
-}
-
-fn put_shares(out: &mut Vec<u8>, shares: &[Share]) -> Result<(), ProofError> {
-    put_u8(
-        out,
-        shares.len().try_into().map_err(|_| ProofError::Encoding)?,
-    );
-    for share in shares {
-        if share.path.len() > crate::encoding::MAX_PATH {
-            return Err(ProofError::Encoding);
-        }
-        share.put(out);
-    }
-    Ok(())
-}
-
-fn take_shares(input: &mut Take<'_>) -> Result<Vec<Share>, ProofError> {
-    (0..input.u8()?).map(|_| Share::take(input)).collect()
+fn encoded(ok: bool) -> Result<(), ProofError> {
+    ok.then_some(()).ok_or(ProofError::Encoding)
 }
 
 impl Certificate {
@@ -57,7 +29,7 @@ impl Certificate {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, CERTIFICATE).ok_or(ProofError::Encoding)?);
+        let mut input = body(strip_tag(bytes, CERTIFICATE).ok_or(ProofError::Encoding)?);
         let certificate = Self::take(&mut input)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
@@ -66,14 +38,23 @@ impl Certificate {
     }
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
-        put_bytes(out, &self.statement.bytes())?;
-        put_shares(out, &self.shares)
+        encoded(transport::put_certificate(
+            out,
+            &self.statement.bytes(),
+            &self.shares,
+            MAX_PATH,
+        ))
     }
 
-    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+    fn take(input: &mut Body<'_>) -> Result<Self, ProofError> {
+        let body = transport::take_certificate(input, MAX_PATH).ok_or(ProofError::Encoding)?;
+        Self::from_body(body)
+    }
+
+    fn from_body(body: CertificateBody<'_>) -> Result<Self, ProofError> {
         Ok(Self {
-            statement: Committed::decode(input.long()?)?,
-            shares: take_shares(input)?,
+            statement: Committed::decode(body.statement)?,
+            shares: body.shares,
         })
     }
 }
@@ -86,7 +67,7 @@ impl CertifiedLink {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, CERTIFIED_LINK).ok_or(ProofError::Encoding)?);
+        let mut input = body(strip_tag(bytes, CERTIFIED_LINK).ok_or(ProofError::Encoding)?);
         let link = Self::take(&mut input)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
@@ -95,96 +76,110 @@ impl CertifiedLink {
     }
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
-        put_bytes(out, &self.link.bytes()?)?;
-        out.extend_from_slice(&self.root);
-        put_shares(out, &self.shares)
+        encoded(transport::put_certified_link(
+            out,
+            &self.link.bytes()?,
+            &self.root,
+            &self.shares,
+            MAX_PATH,
+        ))
     }
 
-    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+    fn take(input: &mut Body<'_>) -> Result<Self, ProofError> {
+        let body = transport::take_certified_link(input, MAX_PATH).ok_or(ProofError::Encoding)?;
+        Self::from_body(body)
+    }
+
+    fn from_body(body: CertifiedLinkBody<'_>) -> Result<Self, ProofError> {
         Ok(Self {
-            link: Link::decode(input.long()?)?,
-            root: input.array()?,
-            shares: take_shares(input)?,
+            link: Link::decode(body.link)?,
+            root: body.root,
+            shares: body.shares,
         })
     }
 }
 
 impl CertifiedCut {
-    fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
-        self.head.put(out)?;
-        put_u64(out, self.end.0);
-        out.extend_from_slice(&self.root);
-        put_path(out, &self.path)
+    fn fields(&self) -> CutFields<'_> {
+        CutFields {
+            statement: self.head.statement.bytes(),
+            shares: &self.head.shares,
+            end: self.end,
+            root: &self.root,
+            path: &self.path,
+        }
     }
 
-    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+    fn from_body(body: CutBody<'_>) -> Result<Self, ProofError> {
         Ok(Self {
-            head: Certificate::take(input)?,
-            end: Lsn(input.u64()?),
-            root: input.array()?,
-            path: input.path()?,
+            head: Certificate::from_body(body.head)?,
+            end: body.end,
+            root: body.root,
+            path: body.path,
         })
     }
 }
 
-fn put_links(out: &mut Vec<u8>, links: &[CertifiedLink]) -> Result<(), ProofError> {
-    put_count(out, links.len())?;
-    for link in links {
-        link.put(out)?;
-    }
-    Ok(())
-}
-
-fn take_links(input: &mut Take<'_>) -> Result<Vec<CertifiedLink>, ProofError> {
-    (0..input.u32()?)
-        .map(|_| CertifiedLink::take(input))
+fn link_fields(links: &[CertifiedLink]) -> Result<Vec<LinkFields<'_>>, ProofError> {
+    links
+        .iter()
+        .map(|link| {
+            Ok(LinkFields {
+                link: link.link.bytes()?,
+                root: &link.root,
+                shares: &link.shares,
+            })
+        })
         .collect()
 }
 
 impl Authority {
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let mut out = AUTHORITY.to_vec();
-        put_links(&mut out, &self.journal.links)?;
-        match &self.journal.cut {
-            None => put_u8(&mut out, 0),
-            Some(cut) => {
-                put_u8(&mut out, 1);
-                cut.put(&mut out)?;
-            }
-        }
-        put_count(&mut out, self.journal.roster_records.len())?;
-        for record in &self.journal.roster_records {
-            put_bytes(&mut out, &record.bytes()?)?;
-        }
-        put_bytes(&mut out, &self.genesis.bytes()?)?;
-        put_links(&mut out, &self.links)?;
+        let roster = self
+            .journal
+            .roster_records
+            .iter()
+            .map(RosterRecord::bytes)
+            .collect::<Result<Vec<_>, _>>()?;
+        let fields = AuthorityFields {
+            journal_links: &link_fields(&self.journal.links)?,
+            cut: self.journal.cut.as_ref().map(CertifiedCut::fields),
+            roster: &roster.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            genesis: &self.genesis.bytes()?,
+            stream_links: &link_fields(&self.links)?,
+        };
+        encoded(transport::put_authority(&mut out, fields, MAX_PATH))?;
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, AUTHORITY).ok_or(ProofError::Encoding)?);
-        let journal_links = take_links(&mut input)?;
-        let cut = match input.u8()? {
-            0 => None,
-            1 => Some(CertifiedCut::take(&mut input)?),
-            _ => return Err(ProofError::Encoding),
-        };
-        let roster_records = (0..input.u32()?)
-            .map(|_| RosterRecord::decode(input.long()?))
-            .collect::<Result<_, ProofError>>()?;
-        let genesis = Genesis::decode(input.long()?)?;
-        let links = take_links(&mut input)?;
+        let mut input = body(strip_tag(bytes, AUTHORITY).ok_or(ProofError::Encoding)?);
+        let authority =
+            transport::take_authority(&mut input, MAX_PATH).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
         Ok(Self {
             journal: JournalProof {
-                links: journal_links,
-                cut,
-                roster_records,
+                links: authority
+                    .journal_links
+                    .into_iter()
+                    .map(CertifiedLink::from_body)
+                    .collect::<Result<_, _>>()?,
+                cut: authority.cut.map(CertifiedCut::from_body).transpose()?,
+                roster_records: authority
+                    .roster
+                    .into_iter()
+                    .map(RosterRecord::decode)
+                    .collect::<Result<_, _>>()?,
             },
-            genesis,
-            links,
+            genesis: Genesis::decode(authority.genesis)?,
+            links: authority
+                .stream_links
+                .into_iter()
+                .map(CertifiedLink::from_body)
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -192,46 +187,54 @@ impl Authority {
 impl Cut {
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let mut out = CUT.to_vec();
-        put_bytes(&mut out, &self.authority.bytes()?)?;
-        self.proof.put(&mut out)?;
+        encoded(transport::put_cut(
+            &mut out,
+            &self.authority.bytes()?,
+            self.proof.fields(),
+            MAX_PATH,
+        ))?;
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, CUT).ok_or(ProofError::Encoding)?);
-        let authority = Authority::decode(input.long()?)?;
-        let proof = CertifiedCut::take(&mut input)?;
+        let mut input = body(strip_tag(bytes, CUT).ok_or(ProofError::Encoding)?);
+        let (authority, proof) =
+            transport::take_cut(&mut input, MAX_PATH).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
-        Ok(Self { authority, proof })
+        Ok(Self {
+            authority: Authority::decode(authority)?,
+            proof: CertifiedCut::from_body(proof)?,
+        })
     }
 }
 
 impl Inclusion {
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let mut out = INCLUSION.to_vec();
-        put_bytes(&mut out, &self.cut.bytes()?)?;
-        put_u64(&mut out, self.at.0);
-        put_bytes(&mut out, &self.leaf.bytes())?;
-        put_path(&mut out, &self.path)?;
+        encoded(transport::put_inclusion(
+            &mut out,
+            &self.cut.bytes()?,
+            self.at,
+            &self.leaf.bytes(),
+            &self.path,
+            MAX_PATH,
+        ))?;
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, INCLUSION).ok_or(ProofError::Encoding)?);
-        let cut = Cut::decode(input.long()?)?;
-        let at = Lsn(input.u64()?);
-        let leaf = Leaf::decode(input.long()?)?;
-        let path = input.path()?;
+        let mut input = body(strip_tag(bytes, INCLUSION).ok_or(ProofError::Encoding)?);
+        let proof = transport::take_inclusion(&mut input, MAX_PATH).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
         Ok(Self {
-            cut,
-            at,
-            leaf,
-            path,
+            cut: Cut::decode(proof.cut)?,
+            at: proof.at,
+            leaf: Leaf::decode(proof.leaf)?,
+            path: proof.path,
         })
     }
 }
@@ -239,23 +242,25 @@ impl Inclusion {
 impl Archive {
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let mut out = ARCHIVE.to_vec();
-        put_bytes(&mut out, &self.cut.bytes()?)?;
-        put_count(&mut out, self.leaves.len())?;
-        for leaf in &self.leaves {
-            put_bytes(&mut out, &leaf.bytes())?;
-        }
+        encoded(transport::put_archive(
+            &mut out,
+            &self.cut.bytes()?,
+            &self.leaves,
+            LEAF,
+        ))?;
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
-        let mut input = Take::new(strip_tag(bytes, ARCHIVE).ok_or(ProofError::Encoding)?);
-        let cut = Cut::decode(input.long()?)?;
-        let leaves = (0..input.u32()?)
-            .map(|_| Leaf::decode(input.long()?))
-            .collect::<Result<_, ProofError>>()?;
+        let mut input = body(strip_tag(bytes, ARCHIVE).ok_or(ProofError::Encoding)?);
+        let (cut, leaves) =
+            transport::take_archive(&mut input, LEAF).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
-        Ok(Self { cut, leaves })
+        Ok(Self {
+            cut: Cut::decode(cut)?,
+            leaves,
+        })
     }
 }
