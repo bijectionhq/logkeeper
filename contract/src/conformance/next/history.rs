@@ -88,7 +88,7 @@ impl Call {
         }
     }
 
-    fn unknown(&self) -> bool {
+    pub(super) fn unknown(&self) -> bool {
         self.result.as_ref().is_err_and(spec::unknown)
     }
 

@@ -110,8 +110,10 @@ identity, a read-only credential and a fresh genesis factory configured with
 supply a ballot-preserving member move for C7.
 
 With the `serde` feature, set `LOGKEEPER_CONTRACT_HISTORIES` to append
-each checked history and its verdict as a version 1 JSONL row. Replay those
-rows through the same Rust checker with
+each checked history and its verdict as a version 1 JSONL row. Calls with
+definite results appear first in response order to keep replay focused on
+the earliest deadlines. Each call retains its invocation and response
+events. Replay those rows through the same Rust checker with
 `cargo run --locked --quiet --manifest-path contract/replay/Cargo.toml`,
 passing the histories on standard input.
 

@@ -154,13 +154,18 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
 }
 
 pub fn export_jsonl(stream: StreamId, calls: &[Call], limits: Limits, verdict: bool) -> String {
+    // Definite calls have response deadlines. An uncertain effect may appear later.
+    // The original event endpoints determine which placements are admissible.
+    let mut replay_order: Vec<_> = calls.iter().collect();
+    replay_order.sort_by_key(|call| (call.unknown(), call.response, call.invocation));
+
     let mut out = String::new();
     write!(
         &mut out,
         "{{\"version\":1,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
         stream.0, limits.max_record_bytes, limits.max_append_bytes, limits.quota_bytes,
     ).unwrap();
-    comma_separated(&mut out, calls, |out, call| {
+    comma_separated(&mut out, &replay_order, |out, call| {
         write!(
             out,
             "{{\"session\":{{\"proposal\":{},\"tenure\":{},\"authorized\":{}}},\"invocation\":{},\"response\":{},\"op\":",
@@ -187,4 +192,46 @@ pub(super) fn export(name: &str, stream: StreamId, calls: &[Call], limits: Limit
         file.write_all(line.as_bytes())
     };
     write().unwrap_or_else(|error| panic!("{name}: export history {stream:?}: {error}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::Session;
+
+    #[test]
+    fn exports_definite_calls_by_response_before_uncertain_calls() {
+        let call = |invocation, response, error| Call {
+            session: Session {
+                proposal: 1,
+                may_write: false,
+            },
+            tenure: Tenure::Writer,
+            op: Obs::Head(Mode::Acknowledged).into(),
+            invocation,
+            response,
+            result: Err(error),
+        };
+        let calls = [
+            call(2, 5, JournalError::Unavailable),
+            call(3, 10, JournalError::NotFound),
+            call(0, 4, JournalError::Corrupted),
+            call(6, 8, JournalError::NotFound),
+        ];
+        let row = export_jsonl(StreamId(1), &calls, Limits::default(), true);
+        let intervals: Vec<_> = row
+            .split("\"invocation\":")
+            .skip(1)
+            .map(|fields| fields.split(",\"op\":").next().unwrap())
+            .collect();
+        assert_eq!(
+            intervals,
+            [
+                "6,\"response\":8",
+                "3,\"response\":10",
+                "0,\"response\":4",
+                "2,\"response\":5",
+            ],
+        );
+    }
 }
