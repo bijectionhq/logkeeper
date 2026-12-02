@@ -24,9 +24,9 @@ pub fn zone_count_ok(count: usize, f: u8) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    type SameZone = spec_fn(int, int) -> bool;
+    pub(super) type SameZone = spec_fn(int, int) -> bool;
 
-    spec fn zone_size(same: SameZone, zone: int, n: nat) -> nat
+    pub(super) open spec fn zone_size(same: SameZone, zone: int, n: nat) -> nat
         decreases n,
     {
         if n == 0 { 0 }
@@ -41,7 +41,7 @@ verus! {
             ==> r == model@(i as int, j as int),
     ensures out == (forall|i: int| 0 <= i < n ==> #[trigger] zone_size(model@, i, n as nat) <= f),
 ))]
-fn domain_by(
+pub(super) fn domain_by(
     n: usize,
     f: u8,
     same: impl Fn(usize, usize) -> bool,
@@ -253,7 +253,7 @@ pub(super) enum LinkClass {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !ended))]
-fn record_allowed(ended: bool) -> bool {
+pub(super) fn record_allowed(ended: bool) -> bool {
     !ended
 }
 

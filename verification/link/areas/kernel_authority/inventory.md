@@ -19,3 +19,10 @@
 | `verification/verus/kernel_authority/laws.rs` | `prefix` | Prefix relation for rank order | Verus proof |
 | `verification/verus/kernel_authority/laws.rs` | `rank_orders_prefixes_of_one_ballot` | Rank order for comparable prefixes at one epoch | Verus proof |
 | `verification/verus/kernel_authority/laws.rs` | `production_majorities_intersect` | The shipped strict comparison implies overlapping votes | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `a_seal_raises_the_epoch` | Seal admission strictly raises the active epoch | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `reconfigure_and_end_keep_the_epoch` | Reconfigure and End preserve the active epoch | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `a_reconfigure_changes_exactly_one_slot` | The shipped move changes its named slot only | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `no_zone_holds_more_than_f` | Domain admission counts every member of each zone | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `after_end_only_seal_or_reconfigure_at_its_size` | Terminal admission keeps the final size and allows only Seal or Reconfigure | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `the_epoch_of_a_record_is_the_last_link_strictly_before_it` | The governing epoch has the last strictly preceding link position | Verus proof |
+| `verification/verus/kernel_authority/laws.rs` | `epoch_lookup_obeys_the_strict_interval` | The shipped lookup implements the strict interval law | Verus proof |
