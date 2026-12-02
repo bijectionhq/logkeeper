@@ -416,10 +416,11 @@ private theorem holder_too_large_argument (active : Holder.State Logkeeper.Contr
             all_goals cases refused
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
-private theorem projected_argument_refusal_ordinary (x : Logkeeper.Contract.Observed)
+private theorem projected_append_refusal_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (epoch first : Nat) (batch : List Logkeeper.Contract.Bytes)
     (error : Logkeeper.Contract.Error) (reason : Logkeeper.Contract.Refusal)
-    (argRefusal : reason ∈ Logkeeper.Contract.Spec.argRefusals x.limits first batch)
+    (admissible : reason ∈ (Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream
+      frame.work.call.session (.append epoch first batch)).refusals)
     (matched : reason.matches frame.before.state.stream.head error = true)
     (op : frame.work.call.op = .mut (.append epoch first batch))
     (returned : frame.work.call.result = .err error)
@@ -430,7 +431,7 @@ private theorem projected_argument_refusal_ordinary (x : Logkeeper.Contract.Obse
   have permitted : ((Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream frame.work.call.session
       (.append epoch first batch)).refusals.any
       (Logkeeper.Contract.Refusal.matches frame.before.state.stream.head error)) = true := by
-    exact List.any_eq_true.mpr ⟨reason, List.mem_append_left _ argRefusal, matched⟩
+    exact List.any_eq_true.mpr ⟨reason, admissible, matched⟩
   refine ⟨?_, by simp [outsideAdoption]⟩
   simp [Logkeeper.Contract.ordinary, whole, op, returned, definite, permitted,
     Logkeeper.Contract.Mut.epoch, fenceHint, Logkeeper.Contract.guarded, inert]
@@ -449,8 +450,9 @@ theorem projected_too_large_ordinary (x : Logkeeper.Contract.Observed)
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
   have reason := holder_too_large_argument active first batch sizeAgrees refused
   rw [← limitsMatch] at reason
-  exact projected_argument_refusal_ordinary x frame active.ballot.epoch first batch
-    (.tooLarge maximum) (.exact (.tooLarge maximum)) reason (by simp [Logkeeper.Contract.Refusal.matches])
+  exact projected_append_refusal_ordinary x frame active.ballot.epoch first batch
+    (.tooLarge maximum) (.exact (.tooLarge maximum)) (List.mem_append_left _ reason)
+    (by simp [Logkeeper.Contract.Refusal.matches])
     op returned rfl (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
@@ -465,8 +467,65 @@ theorem projected_empty_append_ordinary (x : Logkeeper.Contract.Observed)
   have reason : .emptyBatch ∈ Logkeeper.Contract.Spec.argRefusals x.limits first [] := by
     simp [Logkeeper.Contract.Spec.argRefusals, Logkeeper.Contract.Spec.Scalar.argOk,
       Logkeeper.Contract.Spec.forbid]
-  exact projected_argument_refusal_ordinary x frame epoch first [] (.conflict reportedHead) .emptyBatch
-    reason rfl op returned rfl (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
+  exact projected_append_refusal_ordinary x frame epoch first [] (.conflict reportedHead) .emptyBatch
+    (List.mem_append_left _ reason) rfl op returned rfl (by simp [Logkeeper.Contract.fenceHint, returned])
+    whole inert outsideAdoption
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem append_past_end_refusal (contractLimits : Logkeeper.Contract.Limits)
+    (live : Logkeeper.Contract.Live) (session : Logkeeper.Contract.Session) (epoch first size : Nat)
+    (batch : List Logkeeper.Contract.Bytes) (ended : live.ended = some size)
+    (positive : 0 < first) (nonempty : batch ≠ []) (pastEnd : live.head < first + batch.length - 1) :
+    .exact (.ended size) ∈ (Logkeeper.Contract.Spec.decide contractLimits (.live live) session
+      (.append epoch first batch)).refusals := by
+  have count := List.length_pos_iff.mpr nonempty
+  rw [Nat.sub_add_comm positive] at pastEnd
+  have stopped : (Logkeeper.Contract.Spec.scan contractLimits session epoch first (.live live) batch).2 ≠ [] := by
+    intro scanned
+    have last := Logkeeper.Contract.scan_exact scanned (batch.length - 1) (by omega)
+    have final := Logkeeper.Contract.scan_progress
+      (Logkeeper.Contract.scan_last_mem contractLimits session epoch first (.live live) batch)
+    have unchanged := (final.1.terminal size ended).2
+    dsimp only at last
+    rw [unchanged] at last
+    have inside := (List.getElem?_eq_some_iff.mp last).choose
+    change first - 1 + (batch.length - 1) < live.head at inside
+    have lastPosition : first - 1 + (batch.length - 1) + 1 = first - 1 + batch.length := by
+      rw [Nat.add_assoc, Nat.sub_add_cancel count]
+    rw [← lastPosition] at pastEnd
+    exact (Nat.not_lt_of_ge (Nat.le_of_lt_succ pastEnd)) inside
+  have remaining : live.head - (first - 1) < batch.length := by
+    by_cases within : first - 1 ≤ live.head
+    · exact Nat.sub_lt_left_of_lt_add within pastEnd
+    · rw [Nat.sub_eq_zero_of_le (Nat.le_of_lt (Nat.lt_of_not_ge within))]
+      exact count
+  have added : min batch.length (live.log.length - (first - 1)) < batch.length :=
+    Nat.lt_of_le_of_lt (Nat.min_le_right _ _) remaining
+  have includes : .exact (.ended size) ∈
+      Logkeeper.Contract.Spec.appendStateRefusals contractLimits live first epoch batch := by
+    simp [Logkeeper.Contract.Spec.appendStateRefusals, ended]
+    exact .inr (.inl added)
+  simp [Logkeeper.Contract.Spec.decide, Logkeeper.Contract.Spec.decideAppend, Logkeeper.Contract.Spec.decideWith,
+    List.isEmpty_eq_false_iff.mpr stopped, Logkeeper.Contract.Spec.appendRefusals, includes]
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- The terminal cut suffices to place a definite Ended append that would
+extend the stream. Its terminal size stays stable across successor ballots. -/
+theorem projected_ended_append_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (epoch first size : Nat)
+    (batch : List Logkeeper.Contract.Bytes) (projection : frame.before.state.stream = .live live)
+    (ended : live.ended = some size) (positive : 0 < first) (nonempty : batch ≠ [])
+    (pastEnd : live.head < first + batch.length - 1)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err (.ended size))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have reason := append_past_end_refusal x.limits live frame.work.call.session epoch first size batch
+    ended positive nonempty pastEnd
+  rw [← projection] at reason
+  exact projected_append_refusal_ordinary x frame epoch first batch (.ended size) (.exact (.ended size))
+    reason (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
+    (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem acknowledged_records_extend {earlier later : Logkeeper.Contract.Stream} {epoch first : Nat}
