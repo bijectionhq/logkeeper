@@ -227,16 +227,45 @@ Severities are estimates.
     - Loaded throughput was inconclusive.
     - Composition across query admission, custody, directory settlement and trimming is unproven.
 
+## High: database size and holder memory
+
+Added after the first inventory. Checked in code unless marked otherwise.
+
+60. **The holder keeps the whole database in RAM.**
+    `BranchIndex` holds every branch, table, entity and version as `Value` trees (`RowImage { cells: StructFields<Value> }`, `rtdb/rust/crates/index/src/branches.rs:124-139,212-228,275-288`). It is not paged.
+    Memory grows with total data, including all bitemporal history, and nothing is deleted except by `ERASE`.
+    The node budget defaults to half of physical memory, or 1 GiB when unknown. Placement admits databases on declared size, not measured state.
+61. **The cold open is only a startup optimisation.**
+    A fresh holder serves from the checkpoint's Arrow runs and a short tail (`ColdWriter`, `rtdb/rust/crates/db/src/multi/cold_sql.rs`).
+    The first due checkpoint (`cold_sql.rs:570`) or full-state operation (`pipeline.rs:1468,1502`, `multi.rs:1902,2004`) calls `hydrate_cold_sql` (`multi.rs:2032`). That replays everything into the full in-memory index, and the node stays hydrated.
+    A full fold reserves three times the writer pack's size (`writer_checkpoint.rs:355-362`).
+62. **Every checkpoint rewrites the whole database.**
+    `RunPack::build` snapshots the entire main branch from the in-memory index and requires exactly one live segment per table (`rtdb/rust/crates/db/src/multi/sql_checkpoint.rs:189-230`).
+    It runs every 131,072 journal records (`multi.rs:226`). Writes are refused at 196,608 records, and the limit is 262,144.
+    Write amplification is about the whole database per checkpoint. As the database grows, checkpoint time lowers the sustainable write rate.
+    The multi engine has no levelled compaction.
+63. **Queries off the head rebuild the whole branch.**
+    Queries at other points in time, on other branches, or over custody and visibility history build an Arrow snapshot of the whole branch from `Value` trees. One is cached per cut (`rtdb/rust/crates/node/src/multi_serving.rs:872-903`).
+64. **Size-bound caps.**
+    Ranked indexes allow a 1 MiB catalog and 256 MiB of files, each loaded fully (`rtdb/rust/crates/db/src/multi/ranked.rs:17-18`).
+    Prepared moves allow a 1 MiB catalog, a 1 MiB descriptor and an 8 MiB tail.
+    Arrow files are written uncompressed (inferred from the write path).
+    GROUP BY and DISTINCT do not spill, and joins copy rows one at a time.
+
+Object storage and Arrow do not limit size. The practical limit is the holder's memory and the cost of each checkpoint, which grows linearly with size.
+This is implementation debt, not a fundamental limit: one writer per database does not require the whole database in memory.
+
 ## Recommended order
 
-1. Make nodes survive directory and keeper faults (items 1–4).
+1. Bound holder memory independently of database size, with incremental flush and levelled compaction (items 60–64). Measure in-memory bytes per stored byte and checkpoint time against size first.
+2. Make nodes survive directory and keeper faults (items 1–4).
    Re-arm the member lease and re-register, keep the writer through transient errors, and relax the prober.
-2. Secure the control plane (items 7–11).
+3. Secure the control plane (items 7–11).
    Add TLS and authentication to the directory and control protocols, bind tokens to requests, scope secrets per role, and add per-stream authorization in Logkeeper.
-3. Make a replicated directory the default and take it off the per-read path (items 5–6). Add proactive failover with backoff (items 23–24).
-4. Harden keeper durability (items 12, 15–20).
+4. Make a replicated directory the default and take it off the per-read path (items 5–6). Add proactive failover with backoff (items 23–24).
+5. Harden keeper durability (items 12, 15–20).
    Use five voters, add stop and termination protection, stop replacing keepers on allowlist changes, exit on WAL failure, and qualify power-cut behaviour on target hardware.
-5. Finish the kernel cutover, retire the earlier design, and review the decisions approved together (items 44–47).
+6. Finish the kernel cutover, retire the earlier design, and review the decisions approved together (items 44–47).
 
 ## Path to a serverless cell
 
@@ -322,3 +351,95 @@ Workers are stateless, but adding or removing them has little effect today.
 5. Choose the keeper strategy: elastic keepers or a managed log. This choice decides whether the cell is serverless.
 6. Qualify multi-cell operation (19–22).
 7. Build partitioned ordering only if one tenant must exceed one node.
+
+## Endgame design
+
+The target design in the abstract, independent of current effort.
+These are design choices, not facts read from the code.
+
+**Principle.** The log is the database. Object storage is a compacted copy of the log. Compute nodes only cache it.
+Each component has one job, and only two concepts carry authority: the log epoch and the storage root.
+
+### Components
+
+**1. Sequencer: one holder per database.**
+- The holder only orders writes, checks transactions and appends them to the log.
+- Its RAM holds the live tail, the index roots and a bounded cache, so memory does not grow with database size.
+- Compaction, index builds, checkpoints and historical reads move off the holder. Only serial work stays on the serial path, which raises the per-database ceiling.
+- Write-time lookups go through the tail, then per-file key filters, then that entity's pages from object storage. These cover prior versions for bitemporal splits, constraints and upserts.
+
+**2. Log: a pooled tier that holds only the tail.**
+- Its contract is append under an epoch fence, quorum durability across failure domains, read and trim. Logkeeper's seven verbs already fit.
+- It retains only writes since the last flush. The tier stays small, moving a stream is cheap, and a parked database holds no log bytes.
+- It runs as a self-managing pool:
+  - keepers join and leave automatically;
+  - streams are spread by rendezvous and rebalanced through live reconfiguration;
+  - five voters in a 2/2/1 layout;
+  - many journals per region.
+- The backend is chosen per database:
+  - NVMe keepers for hot databases, with 2–4 ms commits;
+  - a log on S3 conditional writes or DynamoDB for cold or small databases, with no fixed cost.
+  - The `Loglet` seam allows this choice at an epoch boundary.
+- A pool with a cost floor shared by many tenants is the best case. No design in the abstract avoids it.
+
+**3. Storage: an LSM of Arrow files on object storage.**
+- Files are immutable, compressed Arrow, split by key prefix (like XTDB tries) and by recency, so current-state queries do not read history.
+- Each database has one versioned, content-addressed root (manifest) naming its live files, published by a checkpoint record in the log. Storage state is a pure function of the log.
+- Flushes are incremental: the tail becomes new level-0 files.
+- Levelled compaction runs on stateless workers. They propose a new root, and the holder accepts it with one log record.
+- A fork is a new root pointing at the same files, so it costs O(1).
+- Garbage collection removes files unreachable from live roots, explicit holds, and pins with leases. Long-lived pins become ordinary holds.
+
+**4. Readers: stateless and unlimited.**
+- Any node can serve a read at a basis from the root's files plus the log tail through that basis, read directly from the log.
+- Warm replicas are not needed to scale reads; caches only add speed.
+- Freshness comes from the log head (a quorum read index), never from a lease.
+- Read throughput grows with the number of nodes, even for one hot database.
+
+**5. Control plane: hints, never authority.**
+- The directory is a replicated managed key-value store, such as DynamoDB, used as a routing hint.
+  - Gateways cache routes.
+  - A `Fenced` or not-holder reply invalidates the cached route.
+  - The directory is consulted only on a miss and never on the read path.
+- Failure detection comes from the log. A holder is dead when its lease in the log lapses, and the epoch fence keeps reassignment safe.
+  - Member heartbeats, the prober and node self-termination are removed.
+- Failover is proactive. A controller works from an index of expired leases, not full scans, and re-places databases with backoff and jitter.
+
+### Cross-cutting rules
+
+| Concern | Rule |
+| --- | --- |
+| Authority | Two concepts only. The log epoch decides who may write, and the storage root decides what the state is. A lease in the log is liveness only. The directory epoch, member leases, writer grants and placement pins no longer carry authority. |
+| Time | Safety never depends on wall clocks. Keepers enforce the quiet guard with local elapsed time (U1). Commit timestamps are `max(now, head + 1µs)`. Quorum-signed clock samples are used only where a feature needs true time, such as timed originals. |
+| Erasure | Crypto-shredding with one key per erasure unit, in a vault separate from storage. Erasure destroys the key, and compaction later drops the bytes. Backups and forks share the keys, so erasure reaches them. |
+| Security | mTLS everywhere. Capabilities are signed asymmetrically and bound to the channel. Storage credentials are scoped per tenant and per epoch, so a stale writer cannot write to storage or to the log. Log permissions are per stream. No shared cell secret. |
+| Idle cost | A parked database is a root plus an empty, trimmed tail, and costs only its object bytes. Waking reads the root, claims an epoch and serves. |
+| Cells | A cell bounds failures, not scale. A database's durable state is its root plus a small tail, so a move between cells is a park followed by a wake elsewhere. |
+| Hot databases | First a larger holder doing less work, with reads scaled out by stateless readers. Partitioned ordering comes last, only for tenants that need it. |
+| Verification | Prove a small kernel: the log contract, epoch fencing, root publication and the replay function. Everything else follows from the log and is tested. |
+
+### Endgame against the code today
+
+| Area | Today | Endgame |
+| --- | --- | --- |
+| Holder memory | Full history as `Value` trees (60–61) | Tail, roots and a bounded cache |
+| Checkpoint | Whole-database rewrite every 131k records (62) | Incremental flush and compaction on workers |
+| Historical and branch reads | Whole-branch rebuild (63) | Files plus tail, from any node |
+| Read scaling | Opt-in warm replicas | Stateless readers |
+| Directory | Single process, on every read (5–6) | Managed key-value store, cached hint, off the read path |
+| Failure detection | Member heartbeats, prober and self-termination (1–4) | Writer lease in the log, epoch fence, proactive reassignment |
+| Keepers | Fixed fleet, three voters, manual operations (12–20, 32) | Self-managing pool, five voters, tail only, backend per database |
+| Authority concepts | 15 or more (46) | Two |
+| Security | One HMAC secret, plaintext (7–11) | mTLS, channel-bound asymmetric capabilities, per-epoch credentials |
+
+### Order of work
+
+1. Storage engine: a bounded-memory holder with incremental flush and compaction. This carries the most risk.
+2. Authority: collapse it to the log epoch and the storage root, which the kernel redesign already targets.
+3. Directory and control plane: make the directory a hint, and detect failure from the log.
+4. Reads: stateless readers.
+5. Keepers: turn the fleet into a self-managing pool, and add a managed-log backend for cold tenants.
+6. Security throughout.
+7. Partitioned ordering, only if a tenant requires it.
+
+The main open trade-off is choosing the log backend per database. Latency and cost on S3 conditional writes and DynamoDB need measurement before cold tenants are moved off keepers.
