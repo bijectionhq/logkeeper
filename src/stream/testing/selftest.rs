@@ -196,6 +196,48 @@ async fn h3_restart_and_wipe_change_identity_and_moves_report_tenure() {
 }
 
 #[tokio::test]
+async fn h3_repair_now_restores_a_parked_stream() {
+    let mut cluster = kernel::Cluster::in_memory(kernel::Options::new([APP]).spares(1).seed(303))
+        .await
+        .unwrap();
+    let (writer, stream) = open_stream(&cluster, 303).await;
+    assert_eq!(
+        writer
+            .append(stream, E1, Lsn(1), vec![Bytes::from_static(b"parked")])
+            .await,
+        Ok(Lsn(1))
+    );
+    drop(writer);
+    let lost = cluster.keepers()[0];
+    cluster.stop(lost).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(cluster.params().quiet_ms)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if cluster.repair_now(lost).await.unwrap().contains(&stream) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a quiet parked stream should be restored");
+    let next = cluster.journal(APP).unwrap();
+    assert!(
+        next.verified_chain(stream)
+            .await
+            .unwrap()
+            .ensemble()
+            .iter()
+            .all(|(m, _)| m.keeper != lost)
+    );
+    assert_eq!(
+        next.head(stream, Mode::Acknowledged).await.unwrap().head,
+        Lsn(1)
+    );
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn h4_each_keeper_attests_its_shifted_clock_and_one_late_stamp() {
     use crate::stream::kwire::{Reply, Request};
 

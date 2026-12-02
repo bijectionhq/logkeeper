@@ -41,6 +41,7 @@ use crate::stream::{
         },
         watch,
     },
+    repair::pass::{Repairer, Result as RepairResult},
     transport::{Credentials, identity_id, named_url},
     writer::{session::Writer, verify as proof_reader},
 };
@@ -450,6 +451,31 @@ impl Cluster {
     pub async fn move_stream(&self, stream: StreamId) -> io::Result<Epoch> {
         self.move_with_tenure(stream, MOVE_WRITER, Tenure::Writer)
             .await
+    }
+
+    /// Run one guarded repair pass and return the streams it restored.
+    pub async fn repair_now(&self, lost: KeeperId) -> io::Result<Vec<StreamId>> {
+        let transport = self.transport(HARNESS_REPAIRER)?;
+        let proofs = self.backend.proofs(self.anchor.clone(), transport);
+        let mut keepers = self.ids();
+        keepers.push(lost);
+        let repairer = Repairer::for_transport(
+            proofs.clone(),
+            self.anchor.clone(),
+            proofs,
+            keepers,
+            Duration::ZERO,
+            2,
+        );
+        Ok(repairer
+            .pass()
+            .await
+            .results
+            .into_iter()
+            .filter_map(|(stream, result)| {
+                matches!(result, RepairResult::Restored { .. }).then_some(stream)
+            })
+            .collect())
     }
 
     pub async fn move_stream_custody(&self, stream: StreamId) -> io::Result<Epoch> {
