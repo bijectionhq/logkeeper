@@ -23,9 +23,6 @@ use std::time::Instant;
 #[cfg(test)]
 use tokio::time::Instant;
 
-// Reference fixtures have an opaque genesis and use the minimum protocol quiet period.
-const QUIET_MS: u64 = 10_000;
-
 pub use crate::spec::Limits;
 
 /// A reference journal sharing one in-memory state across its handles.
@@ -186,7 +183,7 @@ impl Engine {
                 .get(&stream)
                 .copied()
                 .unwrap_or(self.restarted);
-            let quiet = Duration::from_millis((*ms).min(QUIET_MS));
+            let quiet = Duration::from_millis(*ms);
             if Instant::now().saturating_duration_since(touched) < quiet {
                 // Refusing for activity does not witness a promise at the requested epoch.
                 return Err(JournalError::Unavailable);

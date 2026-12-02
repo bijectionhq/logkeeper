@@ -173,7 +173,8 @@ fn guarded_writer_waits_for_recent_activity() {
         let writer = journal.handle(identity());
         let next = journal.handle(identity());
         let stream = writer.create(genesis()).await.unwrap();
-        let quiet = Guard::Quiet { ms: 100 };
+        let quiet_ms = 20_000;
+        let quiet = Guard::Quiet { ms: quiet_ms };
         assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(0)));
         assert_eq!(
             writer
@@ -190,7 +191,12 @@ fn guarded_writer_waits_for_recent_activity() {
             writer.head(stream, Mode::Linearizable).await.unwrap().mine,
             "a quiet refusal cannot fence the holder"
         );
-        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::time::advance(Duration::from_millis(quiet_ms - 1)).await;
+        assert_eq!(
+            next.seal(stream, Epoch(2), quiet).await,
+            Err(JournalError::Unavailable)
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(next.seal(stream, Epoch(2), quiet).await, Ok(Lsn(1)));
     });
 }
