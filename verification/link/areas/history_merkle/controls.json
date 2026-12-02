@@ -1,0 +1,44 @@
+[
+  {
+    "name": "verus-split",
+    "theorem": "link_split",
+    "file": "history/src/attest/merkle_layout.rs",
+    "find": "    split_width(size)\n",
+    "replace": "    split_width(size + 1)\n"
+  },
+  {
+    "name": "lean-split",
+    "theorem": "link_split",
+    "file": "verification/link/areas/history_merkle/Reference.lean",
+    "find": "Attest.Merkle.split size",
+    "replace": "Attest.Merkle.split (size + 1)"
+  },
+  {
+    "name": "verus-inclusion_root",
+    "theorem": "link_inclusion_root",
+    "file": "history/src/attest/merkle_fold.rs",
+    "find": "node(child, rest[0])",
+    "replace": "node(rest[0], child)"
+  },
+  {
+    "name": "lean-inclusion_root",
+    "theorem": "link_inclusion_root",
+    "file": "verification/link/areas/history_merkle/Reference.lean",
+    "find": "Attest.Merkle.inclusion (hash node) index size leaf path",
+    "replace": "Attest.Merkle.inclusion (hash node) (index + 1) size leaf path"
+  },
+  {
+    "name": "verus-consistency_roots",
+    "theorem": "link_consistency_roots",
+    "file": "history/src/attest/merkle_fold.rs",
+    "find": "Some(((first, node(left, rest[0])), rest.skip(1)))",
+    "replace": "Some(((first, node(rest[0], left)), rest.skip(1)))"
+  },
+  {
+    "name": "lean-consistency_roots",
+    "theorem": "link_consistency_roots",
+    "file": "verification/link/areas/history_merkle/Reference.lean",
+    "find": "Attest.Merkle.consistency (hash node) earlier size known path",
+    "replace": "Attest.Merkle.consistency (hash node) earlier size none path"
+  }
+]

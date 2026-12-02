@@ -1,0 +1,54 @@
+{
+  "summary": "Canonical domain framing and complete input consumption.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 10,
+  "controls": {
+    "nv16-drop-encoding-domain": {
+      "defect": "nv16 drop encoding domain",
+      "mutate": [
+        {
+          "file": "history/src/attest/framing.rs",
+          "find": "encoded.push(tag[i]);",
+          "replace": "encoded.push(0);"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/attest/framing.rs",
+          "function": "frame",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 9
+    },
+    "nv17-accept-trailing-bytes": {
+      "defect": "nv17 accept trailing bytes",
+      "mutate": [
+        {
+          "file": "history/src/attest/framing.rs",
+          "find": "#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (remaining == 0)))]\n",
+          "replace": "#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (remaining <= 1)))]\n"
+        },
+        {
+          "file": "history/src/attest/framing.rs",
+          "find": "    remaining == 0\n",
+          "replace": "    remaining <= 1\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_encoding/laws.rs",
+          "function": "decode_refuses_trailing_bytes",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 9
+    }
+  }
+}

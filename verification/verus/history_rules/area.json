@@ -1,0 +1,243 @@
+{
+  "summary": "Authenticated history rule factors used at the chain, head, roster and page boundaries.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 23,
+  "controls": {
+    "nv1-quorum-of-f": {
+      "defect": "nv1 quorum of f",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (count > f && all_members && distinct && signatures_ok)\n",
+          "replace": "    ensures out == (count >= f && all_members && distinct && signatures_ok)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    count > f && all_members && distinct && signatures_ok\n",
+          "replace": "    count >= f && all_members && distinct && signatures_ok\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_quorum_needs_f_plus_one_distinct_members",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv2-duplicate-signers": {
+      "defect": "nv2 duplicate signers",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (count > f && all_members && distinct && signatures_ok)\n",
+          "replace": "    ensures out == (count > f && all_members && signatures_ok)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    count > f && all_members && distinct && signatures_ok\n",
+          "replace": "    count > f && all_members && signatures_ok\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "an_outsider_or_duplicate_share_rejects",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv3-outsider-signers": {
+      "defect": "nv3 outsider signers",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (count > f && all_members && distinct && signatures_ok)\n",
+          "replace": "    ensures out == (count > f && distinct && signatures_ok)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    count > f && all_members && distinct && signatures_ok\n",
+          "replace": "    count > f && distinct && signatures_ok\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "an_outsider_or_duplicate_share_rejects",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv4-ignore-next-cut-bound": {
+      "defect": "nv4 ignore next cut bound",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (cut_ok && (size == 0) == root_is_empty && (!ended || size == end))\n",
+          "replace": "    ensures out == ((size == 0) == root_is_empty && (!ended || size == end))\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    cut_ok && (size == 0) == root_is_empty && (!ended || size == end)\n",
+          "replace": "    (size == 0) == root_is_empty && (!ended || size == end)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_head_lies_in_its_cut",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv5-ignore-previous-digest": {
+      "defect": "nv5 ignore previous digest",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (same_stream && next_index && previous_matches && valid_next && certified && roster_matches)\n",
+          "replace": "    ensures out == (same_stream && next_index && valid_next && certified && roster_matches)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    same_stream && next_index && previous_matches && valid_next && certified && roster_matches\n",
+          "replace": "    same_stream && next_index && valid_next && certified && roster_matches\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_link_continues_index_digest_and_at",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv8-ignore-roster-binding": {
+      "defect": "nv8 ignore roster binding",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (same_stream && next_index && previous_matches && valid_next && certified && roster_matches)\n",
+          "replace": "    ensures out == (same_stream && next_index && previous_matches && valid_next && certified)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    same_stream && next_index && previous_matches && valid_next && certified && roster_matches\n",
+          "replace": "    same_stream && next_index && previous_matches && valid_next && certified\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_reconfigure_binds_the_roster_and_requires_certification",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv10-ignore-terminal-size": {
+      "defect": "nv10 ignore terminal size",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (cut_ok && (size == 0) == root_is_empty && (!ended || size == end))\n",
+          "replace": "    ensures out == (cut_ok && (size == 0) == root_is_empty)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    cut_ok && (size == 0) == root_is_empty && (!ended || size == end)\n",
+          "replace": "    cut_ok && (size == 0) == root_is_empty\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_head_under_an_end_is_the_final_size",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv18-ignore-genesis-id": {
+      "defect": "nv18 ignore genesis id",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (id_matches && journal_matches && members_enrolled && params_valid && ensemble_valid)\n",
+          "replace": "    ensures out == (journal_matches && members_enrolled && params_valid && ensemble_valid)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    id_matches && journal_matches && members_enrolled && params_valid && ensemble_valid\n",
+          "replace": "    journal_matches && members_enrolled && params_valid && ensemble_valid\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "genesis_checks_its_identity_and_roster",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv22-pick-earliest": {
+      "defect": "nv22 pick earliest",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (candidate > current)\n",
+          "replace": "    ensures out == (candidate < current)\n"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    candidate > current\n",
+          "replace": "    candidate < current\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "the_picked_survivor_has_the_greatest_end",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "nv22-skip-page-digest": {
+      "defect": "nv22 skip page digest",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "ensures out == digest_matches",
+          "replace": "ensures out"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    digest_matches\n",
+          "replace": "    true\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_page_payload_matches_its_archived_digest",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    }
+  }
+}

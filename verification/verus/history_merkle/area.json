@@ -1,0 +1,89 @@
+{
+  "summary": "RFC 6962 split, exact consumption and generic inclusion and consistency folds.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "layout",
+    "--verify-module",
+    "fold",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 15,
+  "controls": {
+    "nv12-inclusion-child-order": {
+      "defect": "nv12 inclusion child order",
+      "mutate": [
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "find": "Some((H::parent(left, right[0]), suffix))",
+          "replace": "Some((H::parent(right[0], left), suffix))"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "function": "inclusion_root",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 14
+    },
+    "nv13-consistency-split-off-by-one": {
+      "defect": "nv13 consistency split off by one",
+      "mutate": [
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "find": "consistency_roots::<H>(earlier, mid, known, path)?",
+          "replace": "consistency_roots::<H>(earlier, mid - 1, known, path)?"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "function": "consistency_roots",
+          "category": "precondition not satisfied"
+        },
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "function": "consistency_roots",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "function": "consistency_roots",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "history/src/attest/merkle_fold.rs",
+          "function": "consistency_roots",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 14
+    },
+    "nv14-accept-trailing-path": {
+      "defect": "nv14 accept trailing path",
+      "mutate": [
+        {
+          "file": "history/src/attest/merkle_layout.rs",
+          "find": "#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (unused == 0)))]\n",
+          "replace": "#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (unused <= 1)))]\n"
+        },
+        {
+          "file": "history/src/attest/merkle_layout.rs",
+          "find": "    unused == 0\n",
+          "replace": "    unused <= 1\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_merkle/laws.rs",
+          "function": "a_path_is_consumed_exactly",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 14
+    }
+  }
+}

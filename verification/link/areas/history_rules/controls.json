@@ -1,0 +1,86 @@
+[
+  {
+    "name": "verus-quorum",
+    "file": "history/src/attest/verify/rules.rs",
+    "theorem": "link_quorum",
+    "find": "    ensures out == (count > f && all_members && distinct && signatures_ok)\n",
+    "replace": "    ensures out == (count >= f && all_members && distinct && signatures_ok)\n"
+  },
+  {
+    "name": "lean-quorum",
+    "file": "verification/link/areas/history_rules/Reference.lean",
+    "theorem": "link_quorum",
+    "find": "Logkeeper.Attest.Certificate.quorum count f members distinct signatures",
+    "replace": "Logkeeper.Attest.Certificate.quorum count (f + 1) members distinct signatures"
+  },
+  {
+    "name": "verus-step_rule",
+    "file": "history/src/attest/verify/rules.rs",
+    "theorem": "link_step_rule",
+    "find": "    ensures out == (same_stream && next_index && previous_matches && valid_next && certified && roster_matches)\n",
+    "replace": "    ensures out == (same_stream && next_index && valid_next && certified && roster_matches)\n"
+  },
+  {
+    "name": "lean-step_rule",
+    "file": "verification/link/areas/history_rules/Reference.lean",
+    "theorem": "link_step_rule",
+    "find": "Logkeeper.Attest.stepRule stream index previous next certified roster",
+    "replace": "Logkeeper.Attest.stepRule stream index false next certified roster"
+  },
+  {
+    "name": "verus-head_fits",
+    "file": "history/src/attest/verify/rules.rs",
+    "theorem": "link_head_fits",
+    "find": "    ensures out == (cut_ok && (size == 0) == root_is_empty && (!ended || size == end))\n",
+    "replace": "    ensures out == ((size == 0) == root_is_empty && (!ended || size == end))\n"
+  },
+  {
+    "name": "lean-head_fits",
+    "file": "verification/link/areas/history_rules/Reference.lean",
+    "theorem": "link_head_fits",
+    "find": "Logkeeper.Attest.headFits cut size empty ended end_",
+    "replace": "Logkeeper.Attest.headFits true size empty ended end_"
+  },
+  {
+    "name": "verus-roster_step",
+    "file": "history/src/attest/verify/rules.rs",
+    "theorem": "link_roster_step",
+    "find": "    ensures out == if enrolling { !seen } else { active }\n",
+    "replace": "    ensures out == if enrolling { seen } else { active }\n"
+  },
+  {
+    "name": "lean-roster_step",
+    "file": "verification/link/areas/history_rules/Reference.lean",
+    "theorem": "link_roster_step",
+    "find": "Logkeeper.Attest.rosterStepGuard enrolling seen active",
+    "replace": "Logkeeper.Attest.rosterStepGuard enrolling false active"
+  },
+  {
+    "name": "verus-pick_survivor",
+    "file": "history/src/attest/verify/rules.rs",
+    "theorem": "link_pick_survivor",
+    "find": "    ensures out == (candidate > current)\n",
+    "replace": "    ensures out == (candidate < current)\n"
+  },
+  {
+    "name": "lean-pick_survivor",
+    "file": "verification/link/areas/history_rules/Reference.lean",
+    "theorem": "link_pick_survivor",
+    "find": "Logkeeper.Attest.useSurvivor current candidate",
+    "replace": "Logkeeper.Attest.useSurvivor candidate current"
+  },
+  {
+    "name": "verus-page_positions_ok",
+    "file": "history/src/attest/verify/rules.rs",
+    "theorem": "link_page_positions",
+    "find": "    ensures out == (from != 0 && from >= floor && (n == 0 || from as int + n as int - 1 <= end as int))\n",
+    "replace": "    ensures out == (from != 0 && from >= floor && (n == 0 || from as int + n as int <= end as int))\n"
+  },
+  {
+    "name": "lean-page_positions_ok",
+    "file": "verification/link/areas/history_rules/Reference.lean",
+    "theorem": "link_page_positions",
+    "find": "Logkeeper.Attest.pagePositionsOk from_ count floor end_",
+    "replace": "Logkeeper.Attest.pagePositionsOk (from_ + 1) count floor end_"
+  }
+]

@@ -4,8 +4,14 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+pub(crate) open spec fn power_of_two(exponent: nat) -> nat
+    decreases exponent,
+{
+    if exponent == 0 { 1 } else { 2 * power_of_two((exponent - 1) as nat) }
+}
+
 pub(crate) open spec fn is_pow2(k: u64) -> bool {
-    k > 0 && k & ((k - 1) as u64) == 0
+    exists|exponent: nat| #[trigger] power_of_two(exponent) == k as nat
 }
 
 pub(crate) open spec fn floor_power(n: nat) -> nat
@@ -33,18 +39,15 @@ pub(crate) open spec fn spec_split(size: nat) -> nat {
 fn power_at_most(n: u64) -> u64 {
     if n == 1 {
         #[cfg(verus_keep_ghost)]
-        proof! { assert(1u64 & 0u64 == 0) by (bit_vector); }
+        proof! { assert(power_of_two(0nat) == 1); }
         return 1;
     }
     let half = power_at_most(n / 2);
     #[cfg(verus_keep_ghost)]
     proof! {
-        let doubled = (half << 1) as u64;
-        assert(doubled == ((half * 2) as u64)) by (bit_vector);
-        assert(half as int * 2 <= u64::MAX);
-        assert(doubled & ((doubled - 1) as u64) == 0) by (bit_vector)
-            requires doubled == half << 1, half > 0, half <= u64::MAX / 2,
-                half & ((half - 1) as u64) == 0;
+        let exponent = choose|e: nat| power_of_two(e) == half as nat;
+        assert(power_of_two(exponent + 1) == 2 * power_of_two(exponent));
+        assert(power_of_two(exponent + 1) == (half * 2) as nat);
     }
     half * 2
 }
