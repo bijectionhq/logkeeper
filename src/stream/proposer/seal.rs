@@ -244,6 +244,8 @@ mod machine {
         }
     }
 
+    /// Reply and expiry events belong to the keeper's currently outstanding
+    /// request. The driver discards events for superseded request tickets.
     pub(crate) enum RoundEvent<P> {
         Start,
         Reply(KeeperId, KReply<P>),
@@ -251,6 +253,7 @@ mod machine {
         Timer,
     }
 
+    /// Actions for the driver to execute after a machine transition.
     pub(crate) enum Effects<P, O> {
         Send(Vec<(KeeperId, KRequest<P>)>),
         Resolve(O),

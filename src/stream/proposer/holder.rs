@@ -250,6 +250,7 @@ mod machine {
         Cancel {
             ticket: Ticket,
         },
+        /// The successor's published prefix, including its own Seal.
         Retire {
             committed: Vec<KernelEntry<P>>,
             by: Ballot,
