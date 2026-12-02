@@ -10,6 +10,58 @@ A **journal** is a set of streams over a roster of keepers. Each stream lives on
 keepers, normally one per zone, and its writer (RTDB) drives every change. You run keepers,
 one repairer, and, once per journal, `journal init`.
 
+## Kernel keeper operations
+
+For clusters running the kernel release, the Logkeeper journal and RTDB root and activation
+streams each have five voters, with at most two per failure domain. Application streams have
+three voters, with one per failure domain. Use the [kernel deployment profile](../deploy/README.md#kernel-deployment-profile)
+to bootstrap a new journal.
+
+### Store enrollment and replacement
+
+Enrollment records the same `store_id` in the identity directory and the data directory.
+Keep the two directories bound to the same enrolled keeper UUID. The keeper refuses to
+serve if the data directory is empty for an enrolled identity or if the two `store_id`
+values are missing or differ. After a startup refusal, restore access to the original
+matched store or replace the keeper. Copying an old `store_id` onto a blank disk would let an
+old identity vote after forgetting its durable promises.
+
+After disk loss, preserve the old keeper UUID in the incident record. Provision a replacement
+with a new keeper UUID, history key and `store_id`, then enroll it and repair affected
+ensembles from surviving members. Confirm that a five-member ensemble has at least three
+available voters and a three-member ensemble at least two. The replacement becomes a voter
+only after durable learner catch-up and a committed `Reconfigure` link.
+
+### Full sync and free-space reserve
+
+Use the production build and a storage stack that passed the
+[power-cut qualification](../deploy/README.md#qualify-fsync). The kernel production keeper
+uses Full sync and requires the filesystem and device to honor it. A mount that refuses
+the required sync cannot serve.
+
+Size the disk so `reserve_bytes` remains free under normal peak load. Below the threshold,
+accepts that add records reply `Busy`; the caller sees `Unavailable`. The keeper continues
+to admit record-free requests, including promises, link-only accepts, publication, trim and
+loss records. This lets a successor seal and trim after a writer failure. Check trim progress
+and filesystem headroom when `Busy` rises. Trim makes the floor durable before it replies.
+Physical reclamation follows in the background, so free space can lag the floor.
+
+### I/O failure and Gone copies
+
+An I/O error stops service and exits the process. Use a supervisor with restart backoff and
+alert on repeated exits. On restart, the keeper checks store identity and replays the
+published WAL before serving. Inspect the first I/O error and the device and filesystem
+logs before returning a flapping keeper to service.
+
+When WAL recovery, reads or scrub detect stream data that cannot be rebuilt locally,
+the keeper durably records `Lose`. The copy becomes `Gone`, answers as missing, and appears as
+`Lost` in keeper listings. Other streams on that keeper can still serve. Treat the affected
+copy as a lost voter and track loss and replacement progress even if the keeper is up.
+With a surviving majority, repair only the affected stream copy. After majority loss, freeze
+the affected stream and use verified salvage on a surviving copy to start a successor.
+Only salvage pages that verify against the certified leaves. Report the suffix beyond the
+largest verified cut as lost.
+
 ## Build
 
 ```sh

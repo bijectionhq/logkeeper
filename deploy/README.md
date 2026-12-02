@@ -10,6 +10,38 @@ logkeeper+tls://6f1c…@keeper-1.journal.example.internal:5448,0b8e…@keeper-2.
 
 Each keeper mints its UUID and Ed25519 history key on first boot. After Terraform provisions the bootstrap slots, [`deploy/init-journal.sh`](#initialize-the-journal) runs `logkeeper journal init` against their three unnamed endpoints. Init learns the UUIDs over mTLS and reads each keeper's zone and proof of possession of its history key. The three members form the journal genesis and anchor every subsequent proof. The script publishes the initial URL and anchor to SSM. Terraform exposes both as `journal_url` and `anchor` after publication and refresh. Manage subsequent endpoint additions through the named route configuration used by the journal clients.
 
+## Kernel deployment profile
+
+Use this profile for a new cluster running the kernel release. Bootstrap a fresh journal and pin its anchor in RTDB. Use empty keeper stores initialized by kernel enrollment for the new cluster.
+
+Set these inputs on the Terraform module alongside the private subnets, image digest and credentials:
+
+```hcl
+kernel_control_streams = true
+additional_keepers    = { "4" = 1, "5" = 2 }
+```
+
+Slots 1–5 form the journal genesis. Slots 4 and 5 must go to different AZs. The five voters occupy the three AZs in a 2/2/1 distribution, with a majority of three after any single AZ loss. Slots 6–9, if present, are capacity keepers and can be enrolled after bootstrap.
+
+| Stream class | Members | Maximum per AZ |
+| --- | ---: | ---: |
+| Logkeeper journal | 5 | 2 |
+| RTDB root and activation control streams | 5 each | 2 |
+| RTDB application streams | 3 each | 1 |
+
+Export `kernel_journal_init` and `kernel_stream_placement` from the module as root outputs. The former contains exactly the five bootstrap endpoints and the SSM parameter names. Use the latter to configure the corresponding RTDB stream creations.
+
+After all five keepers are serving, use the kernel release's `logkeeper` CLI and a bootstrap writer credential:
+
+```sh
+terraform output -json kernel_journal_init > kernel-journal-init.json
+AWS_PROFILE=logkeeper-initializer \
+  deploy/init-kernel-journal.sh kernel-journal-init.json ./operator-credentials ./journal-bootstrap
+terraform apply -refresh-only
+```
+
+Use the initializer policy supplied in `kernel_journal_init`. Keep the bootstrap directory on durable storage. If publication stops after the anchor is written to SSM, rerun with the same directory to publish the saved named URL. Hand RTDB the published `journal_url`, original decoded `anchor`, and its client credentials. See [kernel keeper operations](../docs/operator-guide.md#kernel-keeper-operations) for enrollment, storage qualification and recovery.
+
 ## Build the image
 
 Build the release with Rust's `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` targets, a musl C toolchain for each target, and the approved guarded Cargo entry point. For a cross-build, configure Cargo's linker and the C compiler that builds `ring` for each target. The example assumes the cross-compilers are in `PATH`.

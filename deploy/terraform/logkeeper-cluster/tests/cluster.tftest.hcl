@@ -491,3 +491,54 @@ run "non_nitro_is_refused" {
 
   expect_failures = [aws_instance.keeper]
 }
+
+run "kernel_control_and_application_placement" {
+  command = plan
+
+  variables {
+    kernel_control_streams = true
+    additional_keepers     = { "4" = 1, "5" = 2, "6" = 3 }
+  }
+
+  assert {
+    condition = (
+      output.kernel_journal_init.keeper_endpoints == "logkeeper+tls://keeper-1.fixture.internal:5448,keeper-2.fixture.internal:5448,keeper-3.fixture.internal:5448,keeper-4.fixture.internal:5448,keeper-5.fixture.internal:5448" &&
+      [for slot in ["1", "2", "3", "4", "5"] : aws_instance.keeper[slot].subnet_id] == ["subnet-a", "subnet-b", "subnet-c", "subnet-a", "subnet-b"] &&
+      contains(keys(aws_instance.keeper), "6")
+    )
+    error_message = "The kernel initializer must use slots 1–5 in three AZs and leave slot 6 outside the bootstrap ensemble."
+  }
+
+  assert {
+    condition = (
+      output.kernel_stream_placement == {
+        journal         = { members = 5, max_members_per_zone = 2 }
+        rtdb_root       = { members = 5, max_members_per_zone = 2 }
+        rtdb_activation = { members = 5, max_members_per_zone = 2 }
+        application     = { members = 3, max_members_per_zone = 1 }
+      }
+    )
+    error_message = "Every control stream needs five members and each application stream needs three."
+  }
+}
+
+run "kernel_bootstrap_needs_five_slots" {
+  command = plan
+
+  variables {
+    kernel_control_streams = true
+  }
+
+  expect_failures = [output.kernel_journal_init]
+}
+
+run "kernel_bootstrap_rejects_three_voters_in_one_zone" {
+  command = plan
+
+  variables {
+    kernel_control_streams = true
+    additional_keepers     = { "4" = 1, "5" = 1 }
+  }
+
+  expect_failures = [output.kernel_journal_init]
+}

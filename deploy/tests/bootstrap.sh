@@ -290,3 +290,80 @@ wrong_san=1 expect_failure "Certificate is missing URI SAN urn:logkeeper:client:
     "$root/deploy/issue-client.sh" "$fixture/issuance.json" rtdb "$fixture/wrong-san"
 wrong_purpose=serverAuth expect_failure "unsuitable certificate purpose" \
     "$root/deploy/issue-client.sh" "$fixture/issuance.json" rtdb "$fixture/wrong-purpose"
+
+mkdir "$fixture/kernel-bin" "$fixture/ssm"
+{
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    declare -f argument
+    cat <<'MOCK'
+parameter="$fixture/ssm/$(argument --name "$@")"
+case "$1/$2" in
+    ssm/get-parameter) cat "$parameter" ;;
+    ssm/put-parameter)
+        if [[ $parameter == */journal-url && ${FAIL_URL_WRITE:-} == 1 ]]; then
+            echo "Mock interruption publishing the journal URL" >&2
+            exit 1
+        fi
+        printf '%s\n' "$(argument --value "$@")" > "$parameter"
+        ;;
+    *) printf 'Unexpected SSM command %s %s\n' "$1" "$2" >&2; exit 1 ;;
+esac
+MOCK
+} > "$fixture/kernel-bin/aws"
+cat > "$fixture/kernel-bin/logkeeper" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 8 && $1 == journal && $2 == init && $3 == --url && $4 == "$endpoints" ]]
+[[ $5 == --tls && $6 == "$fixture/client" && $7 == --out && ${EXPECT_NO_INIT:-} != 1 ]]
+printf 'kernel anchor witness\n' > "$8"
+printf '%s\n' "${TEST_URL:-$named_url}"
+MOCK
+chmod +x "$fixture/kernel-bin/aws" "$fixture/kernel-bin/logkeeper"
+export PATH="$fixture/kernel-bin:$PATH"
+
+endpoints='logkeeper+tls://'
+named_url='logkeeper+tls://'
+for slot in 1 2 3 4 5; do
+    host="keeper-$slot.fixture.internal:5448"
+    endpoints+="$host,"
+    named_url+="00000000-0000-4000-8000-00000000000$slot@$host,"
+done
+endpoints=${endpoints%,}
+named_url=${named_url%,}
+export endpoints named_url
+jq -n --arg endpoints "$endpoints" '{
+    region: "fixture-region", keeper_endpoints: $endpoints,
+    journal_url_parameter: "journal-url", anchor_parameter: "anchor"
+}' > "$fixture/kernel-init.json"
+
+reset_parameters() {
+    printf 'uninitialized\n' | tee "$fixture/ssm/anchor" "$fixture/ssm/journal-url" >/dev/null
+}
+
+bootstrap_kernel() {
+    "$root/deploy/init-kernel-journal.sh" "$fixture/kernel-init.json" "$fixture/client" "$fixture/$1"
+}
+
+reset_parameters
+FAIL_URL_WRITE=1 expect_failure "Mock interruption publishing the journal URL" bootstrap_kernel kernel
+[[ $(cat "$fixture/ssm/journal-url") == uninitialized ]]
+[[ $(cat "$fixture/ssm/anchor") == "$(base64 < "$fixture/kernel/anchor" | tr -d '\n')" ]]
+EXPECT_NO_INIT=1 bootstrap_kernel kernel
+[[ $(cat "$fixture/ssm/journal-url") == "$named_url" ]]
+expect_failure "The journal already has published bootstrap data" bootstrap_kernel second
+EXPECT_NO_INIT=1 bootstrap_kernel kernel
+
+reset_parameters
+TEST_URL="${named_url%,*}" expect_failure "Expected five named bootstrap endpoints" bootstrap_kernel incomplete
+TEST_URL="${named_url/keeper-5.fixture.internal/keeper-6.fixture.internal}" \
+    expect_failure "Expected the named URL to match the bootstrap endpoints in order" bootstrap_kernel different
+TEST_URL="${named_url/000000000005@/000000000004@}" \
+    expect_failure "Expected five distinct keeper IDs" bootstrap_kernel repeated
+cp "$fixture/kernel-init.json" "$fixture/full-kernel-init.json"
+jq --arg endpoints "${endpoints%,*}" '.keeper_endpoints = $endpoints' \
+    "$fixture/full-kernel-init.json" > "$fixture/kernel-init.json"
+expect_failure "Expected exactly five unnamed bootstrap endpoints" bootstrap_kernel too-few
+jq --arg endpoints "${endpoints/keeper-5.fixture.internal/keeper-4.fixture.internal}" \
+    '.keeper_endpoints = $endpoints' "$fixture/full-kernel-init.json" > "$fixture/kernel-init.json"
+expect_failure "Expected five distinct bootstrap endpoints" bootstrap_kernel duplicate
+[[ $(cat "$fixture/ssm/journal-url") == uninitialized && $(cat "$fixture/ssm/anchor") == uninitialized ]]
