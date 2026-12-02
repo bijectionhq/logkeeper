@@ -2817,6 +2817,35 @@ theorem impl_submit_refines {g : Genesis} {state : ImplState Payload}
     have different : h.ballot ≠ holder.ballot := fun equals => same (old.ballot.symm.trans (equals.trans prior.ballot))
     exact old.carry (shape.2.2.2 h.ballot different) (congrFun queue _) retained
 
+/-- One admitted append tags its new issue suffix with the exact Writer
+session and holder instance. Already issued retry overlap stays in place. -/
+theorem impl_submit_attributes_records {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+    (present : state.holders b = some holder) (ticket : Nat) (first : Lsn) (batch : List Payload)
+    (openHolder : holder.closed = false) (admitted : Holder.refusal holder first batch = none)
+    (moving : Holder.holding holder.moving = false) (unused : holder.waiting.lookup ticket = none)
+    (newRecords : Holder.head holder + 1 - first < batch.length) :
+    let after := state.submit session actor b holder ticket first batch
+    after.kernel.issued b = holder.issued ++ (batch.drop (Holder.head holder + 1 - first)).map Entry.record ∧
+      after.writers = .issue session actor b :: state.writers := by
+  let next := (Holder.submit holder ticket first batch).1
+  let added := batch.drop (Holder.head holder + 1 - first)
+  let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+  have prior := safe.holders b holder present
+  obtain ⟨_, evidence⟩ := holder_submit_refines (driver := driver) prior.publication.toHolderEvidence
+    prior.inheritedFits ticket first batch
+  have issued : next.issued = holder.issued ++ added.map Entry.record :=
+    (holder_submit_enqueues_span holder ticket first batch openHolder admitted moving unused).1
+  have later : holder.issued.length < next.issued.length := by
+    rw [issued, List.length_append, List.length_map]
+    exact Nat.lt_add_of_pos_right (by simpa [added] using Nat.sub_pos_of_lt newRecords)
+  have ballot := (submit_shape holder ticket first batch).ballot
+  refine ⟨?_, ?_⟩
+  · change (submitKernel state.kernel holder next).issued b = _
+    rw [← prior.ballot, ← ballot]
+    exact evidence.issued.trans issued
+  · simp only [ImplState.submit, next, later, ite_true, prior.ballot]
+
 omit [DecidableEq Payload] [PayloadSize Payload] in
 private def ImplState.issueLink (state : ImplState Payload) (session actor : Nat) (b : Ballot)
     (holder next : Holder.State Payload) (link : Link) : ImplState Payload :=
