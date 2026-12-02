@@ -645,13 +645,15 @@ private def endedRun : Run :=
 private def driveNewSeal (prior : Sealing) (keeper : KeeperId) : Sealing :=
   (runSeal 4 prior (.drive keeper 8)).1
 
-private def sealAfterEnd : Sealing × List (Seal.Effect Nat) :=
+private def sealSecond (kernel : Model) : Sealing × List (Seal.Effect Nat) :=
   let fresh := Seal.start genesis [] (b 2) .none 8
   let contacted := ([0, 1, 2] : List KeeperId).foldl
-    (fun prior keeper => (runSeal 4 prior (.contact keeper)).1) (fresh, endedRun.2)
+    (fun prior keeper => (runSeal 4 prior (.contact keeper)).1) (fresh, kernel)
   let elected := (runSeal 1 contacted .elect).1
   let installed := ([0, 1, 0, 1] : List KeeperId).foldl driveNewSeal elected
   runSeal 1 installed .finish
+
+private def sealAfterEnd : Sealing × List (Seal.Effect Nat) := sealSecond endedRun.2
 
 private def returnedEnded (effects : List (Seal.Effect Nat)) : Bool :=
   match effects with
@@ -679,6 +681,27 @@ theorem learner_floor_requires_full_prefix :
     (Keeper.step learner (.accept (b 1) 0 [seal₁] 1 4) (ctx 3)).2.1 = .invalidLink ∧
       (Keeper.step learner (.accept (b 1) 0 history 4 4) (ctx 3)).2.1 = .accepted 4 := by
   exact ⟨rfl, rfl⟩
+
+private def replacement := sealSecond published
+
+private def replacementAppend : List (Holder.Effect Nat) :=
+  match replacement.2 with
+  | [.complete (.sealed holder _ _ _ _)] =>
+      let submitted := (runHolder 1 (holder, replacement.1.2) (.submit 14 1 [17])).1
+      let issued := (submitted.1, submitted.2.issue (b 2) row)
+      let written := ([0, 1, 0, 1] : List KeeperId).foldl driveRun issued
+      (runHolder 1 written (.finish 14)).2
+  | _ => []
+
+/-- The old holder's local preflight can propose a stale Conflict after a
+replacement has sealed and advanced the head. -/
+def staleHolderResults : List (SealEffect Nat) × List (Holder.Effect Nat) × List (Holder.Effect Nat) :=
+  (replacement.2.map sealEffect, replacementAppend, (Holder.advance installedHolder (.submit 41 2 [18])).2)
+
+theorem stale_holder_conflict_needs_confirmation :
+    staleHolderResults =
+      ([.complete (.sealed (b 2) [seal₁, .link (.seal 2 0 2 .writer)] 0 1 genesis.members none)],
+        [.resolve 14 (.ok 1)], [.resolve 41 (.refused (.conflict 0))]) := rfl
 
 end Logkeeper.Kernel.TraceCheck.Adoption
 

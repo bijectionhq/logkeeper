@@ -316,18 +316,21 @@ private theorem enumerate_sound {limits history node fuel}
       · exact .done finished
       · exact .step step (ih accepted)
 
+private theorem enumerate_rejects {limits history}
+    (rejected : enumerate limits history (initial limits history).pending (initial limits history) = false) :
+    ¬ Linearizable limits history := by
+  intro legal
+  have accepted := enumerate_complete legal.2 (Nat.le_refl (initial limits history).pending)
+  rw [rejected] at accepted
+  contradiction
+
 #eval check testLimits retiredEnsembleHistory
 
 /-- The current contract cannot place the definite fence from the old
 ensemble while leaving the still-publishing holder authorized. -/
 theorem retired_ensemble_fence_is_not_linearizable :
-    ¬ Linearizable testLimits retiredEnsembleHistory := by
-  intro legal
-  let node := initial testLimits retiredEnsembleHistory
-  have observed := enumerate_complete legal.2 (Nat.le_refl node.pending)
-  have rejected : enumerate testLimits retiredEnsembleHistory node.pending node = false := by decide
-  rw [rejected] at observed
-  contradiction
+    ¬ Linearizable testLimits retiredEnsembleHistory :=
+  enumerate_rejects (by decide)
 
 theorem retired_ensemble_has_no_kernel_laws :
     ¬ Nonempty (KernelLaws ⟨testLimits, retiredEnsembleHistory⟩) := by
@@ -348,6 +351,39 @@ private def retiredEnsembleAfterConfirmation : History :=
 theorem retired_ensemble_uncertain_fence_is_linearizable :
     Linearizable testLimits retiredEnsembleAfterConfirmation := by
   let node := initial testLimits retiredEnsembleAfterConfirmation
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
+private def staleHolderHistory : History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 2, 4, 5, .mut (.seal 2 .none), .ok (.position 0)⟩,
+   ⟨author 2, 6, 7, .mut (.append 2 1 [[17]]), .ok (.position 1)⟩,
+   ⟨author 1, 8, 9, .mut (.append 1 2 [[18]]), .err (.conflict 0)⟩]
+
+private def projectStaleHolder : Option History := do
+  let (installed, appended, stale) := TraceCheck.Adoption.staleHolderResults
+  match installed, stale with
+  | [.complete (.sealed ballot _ head _ _ _)], [.resolve _ (.refused (.conflict staleHead))] =>
+      let written ← appendResponse appended
+      some [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+        ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+        ⟨author ballot.epoch, 4, 5, .mut (.seal ballot.epoch .none), .ok (.position head)⟩,
+        ⟨author ballot.epoch, 6, 7, .mut (.append ballot.epoch 1 [[17]]), written⟩,
+        ⟨author 1, 8, 9, .mut (.append 1 2 [[18]]), .err (.conflict staleHead)⟩]
+  | _, _ => none
+
+/-- Publishing the old holder's local reason would violate the contract.
+The caller entered after the replacement's append had already returned. -/
+theorem stale_holder_conflict_is_not_linearizable :
+    projectStaleHolder = some staleHolderHistory ∧ ¬ Linearizable testLimits staleHolderHistory :=
+  ⟨rfl, enumerate_rejects (by decide)⟩
+
+private def staleHolderAfterConfirmation : History :=
+  staleHolderHistory.modify 4 fun call => {call with result := .err (.fenced 2 .writer)}
+
+theorem stale_holder_confirmed_fence_is_linearizable :
+    Linearizable testLimits staleHolderAfterConfirmation := by
+  let node := initial testLimits staleHolderAfterConfirmation
   exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
 
 end Logkeeper.Kernel.ContractBridge
