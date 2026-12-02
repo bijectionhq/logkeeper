@@ -329,6 +329,7 @@ mod implementation {
                         holder: legacy.map(|(_, holder)| holder),
                         expires: None,
                         release: None,
+                        roster: None,
                     })))
                 }
                 LinkKind::Grant(transition) if self.close.is_none() && link.epoch == ballot && !self.links.iter().any(|held| {
