@@ -2031,3 +2031,79 @@ theorem ended_reply_definite {g : Genesis} {s : System Payload} {delivery : Deli
       | _ => exact carry (ih recorded)
 
 end Logkeeper.Kernel.System
+namespace Logkeeper.Kernel.System
+
+open Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private def RetainedCut (history : List (Entry Payload)) : Life Payload → Prop
+  | .absent => False
+  | .live image => history <+: committedLog image
+  | _ => True
+
+private theorem deliver_retains_cut {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (message : Message Payload) {history : List (Entry Payload)}
+    (prior : RetainedCut history (s.images message.context.keeper)) :
+    RetainedCut history ((s.deliver message).images message.context.keeper) := by
+  have ran : (s.deliver message).images message.context.keeper =
+      (Keeper.step (s.images message.context.keeper) message.request message.context).1 := by
+    simp [System.deliver, System.replace, Delivery.step]
+  rw [ran]
+  cases before : s.images message.context.keeper with
+  | absent =>
+      rw [before] at prior
+      exact False.elim prior
+  | gone => simp [Keeper.step_gone, RetainedCut]
+  | departed chain => simp [Keeper.step_departed, RetainedCut]
+  | live image =>
+      rw [before] at prior
+      have validImage := reach_copies_agree reached message.context.keeper
+      rw [before] at validImage
+      have changed := Keeper.step_changes image message.request message.context
+      generalize result : (Keeper.step (.live image) message.request message.context).1 = live
+        at changed ⊢
+      cases live with
+      | absent =>
+          generalize message.request = request at changed
+          cases changed
+      | gone | departed => trivial
+      | live after =>
+          have ⟨stable, advance, _⟩ := Keeper.committed_stable changed validImage.cutFits
+          have prefixAfter : committedLog image <+: committedLog after := by
+            rw [← stable]
+            exact List.take_prefix_take_left advance
+          exact prior.trans prefixAfter
+
+/-- A keeper that can still answer retains its original committed cut after
+any suffix of the execution, including a rekey, a seal or a crash. -/
+theorem live_cut_persists {g : Genesis} {s t : System Payload} {keeper : KeeperId}
+    {old current : Sigma Payload} (reached : Reachable g s) (steps : Steps g s t)
+    (earlier : s.images keeper = .live old) (later : t.images keeper = .live current) :
+    committedLog old <+: committedLog current := by
+  have retained : RetainedCut (committedLog old) (t.images keeper) := by
+    clear later
+    induction steps with
+    | refl => rw [earlier]; exact List.prefix_rfl
+    | next previous edge prior =>
+        have current : Reachable g _ := ⟨reached.1, reached.2.append previous⟩
+        cases edge with
+        | deliver message pending =>
+            by_cases same : keeper = message.context.keeper
+            · subst keeper
+              exact deliver_retains_cut current message prior
+            · simpa [System.deliver, System.replace, same] using prior
+        | lose member =>
+            by_cases same : keeper = member.keeper
+            · simp [lose, replace, same, RetainedCut]
+            · simpa [lose, replace, same] using prior
+        | wipe retired =>
+            by_cases same : keeper = retired
+            · simp [wipe, same, RetainedCut]
+            · simpa [wipe, same] using prior
+        | _ => exact prior
+  simpa only [later, RetainedCut] using retained
+
+end Logkeeper.Kernel.System
