@@ -526,3 +526,288 @@ Independent partitioned orders with two-phase commit come off the roadmap.
 7. Scaling one database in three steps, each added only when a tenant requires it. Keep the interfaces separable now.
 
 The main open trade-off is choosing the log backend per database. Latency and cost on S3 conditional writes and DynamoDB need measurement before cold tenants are moved off keepers.
+
+## Design study: lessons from existing systems
+
+A first-principles study of how to redesign RTDB Multi and Logkeeper, informed by systems that solved the same problems.
+Sources are the research notes gathered on 2026-12-02. Figures marked *vendor* are vendor claims. The notes found no independent benchmarks except Jepsen's Bufstream report.
+Aurora facts were recalled from its SIGMOD papers rather than re-read, and are marked *recalled*.
+
+### Summary of prior art
+
+| Problem | Closest prior art | What they chose |
+| --- | --- | --- |
+| One fenced writer per database | Neon safekeepers, Cloudflare Durable Objects, SlateDB, FoundationDB | A term or epoch enforced by the durability layer. Safety never depends on the control plane. |
+| Quorum log for many small databases | Cloudflare Durable Objects (3 of 5 followers), Neon safekeepers | A synchronous quorum on followers, uploaded to object storage in batches |
+| Reconfiguring the log | Delos (virtual log over loglets), Neon RFC 035, BookKeeper | Reconfigure by sealing a segment and chaining a new one, not inside a running segment |
+| Log on object storage | Turso Cloud, WarpStream, SlateDB, Kafka diskless | S3 Express or S3 with batching across tenants; latency in tens to hundreds of ms |
+| Memory independent of size | Neon pageserver and compute cache, SlateDB, XTDB v2, Litestream VFS | Memory is a cache; immutable files on object storage with indexes; levelled compaction |
+| Snapshots | Cloudflare (snapshot when log exceeds DB size), Neon image and delta layers | Snapshot on a size ratio, not a fixed interval; bound read amplification |
+| Routing | Vitess, CockroachDB proxy, Turso proxy | Metadata stores are never on the query path; routes are cached and watched |
+| Failure detection | CockroachDB Leader Leases, Vitess VTOrc, GitHub 2018 incident | Liveness between peers, lock and re-read before acting, damping |
+| Cold start | CockroachDB Serverless, Neon | Pools of pre-started compute bound to a tenant on demand; a few hundred ms (*vendor*) |
+| Tenant isolation | CockroachDB Serverless | Per-tenant certificates delivered at bind; storage enforces the tenant's key prefix; fair queues |
+| Scaling one database | FoundationDB, Calvin and Fauna, Aurora DSQL, Scalog, Aria and Bohm | Cheap ordering; conflict checking split by key range; one order kept |
+
+### D1. Log: a virtual log over sealed segments
+
+**Principle.** A log segment should never change membership while live. Reconfiguration is a seal plus a new segment.
+
+**Today.** Logkeeper reconfigures a live ensemble inside an epoch: a learner catches up, then a `Reconfigure` link commits on a majority of both ensembles (`verification/target-journal.md` §5). There is no proof of `Writer::reconfigure`.
+
+**Prior art.**
+- Delos builds a virtual log as a chain of loglets. Each loglet has a fixed configuration and needs only a highly available seal.
+  - All reconfiguration happens in the layer above, which records segment boundaries.
+  - Reconfigurations took tens of milliseconds, and one cluster ran 98 in a month.
+  - Swapping in a new loglet implementation in production gave a 10x latency improvement with no downtime.
+- BookKeeper shows how subtle reconfiguration inside a segment is. When the ack quorum is smaller than the write quorum, ensemble changes can lose committed entries (Vanlightly's TLA+ analysis, December 2021). A holder change must also fence the last two segments.
+- Neon moved safekeepers from fixed sets to numbered configurations with a joint stage and an external compare-and-swap store (RFC 035).
+
+**Proposal.**
+1. Make the `Loglet` seam the primary abstraction. A stream is a chain of segments, each with a fixed ensemble and backend, recorded in the stream's authority chain.
+2. Replace live reconfiguration with seal-and-extend. The writer seals the current segment at its tail, and the next segment starts at the next position with a new ensemble, under the same epoch. Moving a stream means a new segment; old segments are trimmed when checkpoints pass them.
+3. Compute the Merkle chain over virtual positions, with segment boundaries as signed links. Positions never skip.
+4. If live reconfiguration is kept, require the ack quorum to equal the write quorum, or track a fully-replicated watermark, and model it in TLA+ before shipping.
+
+**Trade-off.** A seal costs one round trip and a short write pause per move, compared with no pause today. In exchange, every segment has a fixed configuration, so the hardest proof obligation disappears and backends become swappable per segment.
+
+### D2. Log durability: quorum of followers, uploads by any follower
+
+**Principle.** Acknowledge after a quorum across failure domains. Make the object-storage copy independent of the writer's survival.
+
+**Prior art.**
+- Cloudflare Durable Objects send each commit to 5 followers in different datacenters and acknowledge on 3. "Output gates" hold client responses until the quorum confirms.
+  - Followers upload to object storage every 10 s or 16 MB.
+  - If the uploader misses the persisted notice, a follower uploads the change itself.
+- Turso admitted its earlier design acknowledged writes durable only on local disk. Its current design acknowledges after the WAL reaches S3 Express, at about 6–8 ms p99 per upload (*vendor*).
+- LiteFS and Litestream replicate asynchronously and lose recent writes on node loss.
+- PlanetScale Metal acknowledges only after disk writes in two zones, treats local disks as disposable, and rebuilds failed nodes from restore-tested backups.
+
+**Proposal.**
+1. Use five voters across three zones (2/2/1) as the default for all streams, not only the journal. Two copies after a loss is then never the steady state.
+2. Let any keeper holding a committed tail upload it to object storage, so the durable copy does not depend on the holder.
+3. Make the log tail an archive. After upload, keepers may trim, and salvage reads the archive rather than one survivor's head.
+4. Treat a keeper disk as disposable. Rebuild from object storage plus peers, and test restores continuously.
+
+**Trade-off.** Five voters cost more per byte than three, and archiving the tail adds object writes. Majority loss then stops writes but no longer loses data beyond the last upload, and salvage becomes an ordinary path.
+
+### D3. Log backend per database
+
+**Principle.** Latency and fixed cost are a per-tenant choice.
+
+**Prior art.**
+- Published commit latencies:
+  - S3 Standard logs: 400–500 ms p99 (WarpStream, AutoMQ, Bufstream; *vendor*).
+  - S3 Express One Zone: 105 ms median and 170 ms p99 with metadata commit; 33 ms median without it, giving up ordering guarantees (WarpStream; *vendor*).
+  - Turso: about 6–8 ms p99 per S3 Express upload, batched across databases (*vendor*).
+- S3 Express is single-zone, so multi-zone durability needs several buckets.
+- Every published object-storage log batches across tenants and keys objects by hash or database id, because S3 throttles new hot prefixes. The floor is about 3,500 writes per second per partitioned prefix.
+- S3 has supported create-only conditional writes since August 2024 and `If-Match` since November 2024. SlateDB and Delta Lake fence writers with them.
+
+**Proposal.**
+1. Keep the NVMe keeper loglet for interactive databases needing single-digit-ms commits.
+2. Add an object-storage loglet for cold or batch tenants.
+   - Group commits from many databases into one object per interval.
+   - Write to several S3 Express buckets across zones.
+   - Commit positions in a small sequencing table.
+   - Fence with conditional writes.
+3. Choose the backend per database at an epoch boundary through D1's segment chain, so a database can move between tiers without downtime.
+4. Never acknowledge before quorum durability, on either backend.
+
+**Trade-off.** The object-storage tier has tens of ms commit latency and needs batching to be economical, but it has no fixed fleet and scales to zero. Two backends double the verification surface. D1 confines that to the loglet contract.
+
+### D4. Writer fencing and failure detection from the log
+
+**Principle.** The durability layer enforces the writer's term. Liveness is judged from the log and from peers, never from reachability of a control plane.
+
+**Prior art.**
+- Neon safekeepers reject WAL from older terms. Safety never depends on the control plane, and two computes can at worst stall each other.
+- FoundationDB recovers by a generation change: lock the coordinators, stop old log servers, and compute the recovery point from watermarks sent with each append. It takes 3.08 s median and 5.28 s p90, independent of data size.
+- Cloudflare starts a replacement only after 3 of 5 followers confirm the old instance can no longer get writes acknowledged.
+- CockroachDB replaced a central liveness range because one slow range degraded every lease. Its Leader Leases design reports up to 85% less lease CPU and recovery in seconds (*vendor*).
+- Vitess VTOrc locks the shard and re-reads state before acting, because stale data caused incorrect recoveries. In GitHub's October 2018 incident, a 43-second partition caused a cross-region promotion that took 24 hours to repair.
+
+**Proposal.**
+1. Keep the epoch seal as the only write authority (already the design).
+2. Remove directory reachability from node liveness. A node keeps serving while its writer lease in the log is valid, regardless of the directory. This replaces the self-stop after about 2 s (items 1, 3).
+3. Detect a dead holder from its lease in the log: the quiet guard at keepers, using local elapsed time.
+4. Run failover as a reconciler. It takes a per-database lock or compare-and-swap, re-reads the lease, then acts, with rate limits and damping so it never marks many nodes dead at once (item 4).
+5. Publish failover timing as a measured distribution, as FoundationDB does, and target seconds independent of size.
+
+**Trade-off.** Detection waits for a lease to lapse (seconds), not a probe timeout (hundreds of ms). That is slower for crashes and far safer under load and partitions.
+
+### D5. Storage engine with memory independent of size
+
+**Principle.** Memory is a cache. Durable state is immutable files plus the log tail. Every structure is bounded by configuration, not by database size.
+
+**Prior art.**
+- XTDB v2:
+  - Keeps a live index in memory and flushes it to level-0 Arrow tries, reportedly at about 100K rows or 4 hours (maintainer comment, not primary docs).
+  - Compacts four files into four at the next level by the next two hash bits, with files of about 100 MB.
+  - Separates current rows from historical rows at level 1, and splits history by when it was superseded. History never needs to be in memory.
+- SlateDB bounds memory with:
+  - a memtable size and a cap on unflushed bytes that applies backpressure;
+  - a limit on level-0 files;
+  - per-file bloom filters;
+  - a manifest of a few MiB;
+  - a block cache.
+- Neon reports 99.46% of page reads served by the compute cache, 0.54% by pageserver disk, and object storage about once per 28 million reads. Bounding p99 read amplification to about six deltas needed more eager image layers (*vendor*).
+- Cloudflare takes a new snapshot only when the log since the last one exceeds the database size, keeping storage and restore work near 2x the database.
+- Litestream's VFS reads single pages from object storage with range requests, using an index of about 1% in each file's trailer.
+
+**Proposal.**
+1. Replace the in-memory `BranchIndex` of `Value` trees with an Arrow live index bounded by size and age. Flush it to level-0 files and apply backpressure when flushing falls behind.
+2. Adopt XTDB-style tries with current and historical separation, so current-state reads and write-time lookups touch current files only.
+3. Put a footer index and bloom filter in every file. Serve write-time lookups from the live index, then filters, then targeted page reads.
+4. Decide compaction by policy: levelled for current data, and a size-ratio rule for full images, Cloudflare-style. Bound read amplification and measure it.
+5. Size the cache per node and report hit rates per database, as Neon does.
+
+**Trade-off.** Write-time lookups can miss the cache and read object storage, adding latency to some transactions. Bloom filters and current-history separation keep that rare, and memory and checkpoint cost stop growing with size.
+
+### D6. Compaction, manifest and garbage collection
+
+**Principle.** Compaction is a deterministic function of immutable inputs, run anywhere, committed through the log.
+
+**Prior art.**
+- XTDB compaction is deterministic: two nodes compacting the same input produce identical files.
+- SlateDB runs one compaction coordinator plus stateless workers. Starting two coordinators fences the writer and halts the database, which is a hazard to avoid.
+- SlateDB garbage collection removes files below boundaries derived from live manifests, snapshots and checkpoints. Its clones reference another database's files from a checkpoint.
+- Delta Lake and Iceberg commit by compare-and-swap on a numbered log or catalog pointer.
+
+**Proposal.**
+1. Run compaction on a stateless worker pool. A worker proposes a new manifest root naming its inputs and outputs, and the holder accepts it with one log record if the inputs are still live. Losing workers costs only wasted work, never fencing.
+2. Use deterministic outputs with content-addressed names, so a retried job writes identical files.
+3. Collect garbage by reachability from live roots, holds, pins with leases, and fork roots. Forks are a new root referencing shared files (SlateDB clones). This also closes Bijection Gap 1 (item 49).
+
+**Trade-off.** Accepting a compaction costs a log record per job, and the holder must check input liveness. In exchange, the holder does no compaction work and a compaction failure cannot stop writes.
+
+### D7. Stateless readers and consistency tokens
+
+**Principle.** Any node can serve a read at a position from files plus the log tail. Clients carry a position token for read-your-writes.
+
+**Prior art.**
+- Cloudflare D1's Sessions API uses Lamport-timestamp bookmarks per database as a freshness floor, giving sequential consistency with read-your-writes. Replicas receive entries in parallel with followers and keep them hidden until quorum. Measured replica lag tracks round-trip time, 30–75 ms.
+- Neon serves pages at an LSN from the pageserver, so computes are disposable.
+- Turso embedded replicas see only their own writes until sync, and Turso now steers users to logical change data capture.
+
+**Proposal.**
+1. Return a basis token `(stream, epoch, position)` with every acknowledged write, and accept it on reads as a lower bound.
+2. Let readers tail the log directly and apply entries only up to the certified head.
+3. Route reads by token and load, with no dependence on the current holder.
+
+**Trade-off.** Readers add load to keepers. Tail reads can come from any voter or from the archive, so this scales with the pool.
+
+### D8. Routing and the directory
+
+**Principle.** The authoritative metadata store is never consulted per query.
+
+**Prior art.**
+- Vitess docs say the topology service does not serve individual queries; vtgate routes from a shard map and tablet health streams. Cells keep serving when the global topology service is down.
+- CockroachDB's serverless proxy routes from an in-memory tenant directory kept current by Kubernetes watches.
+- Turso's proxy keeps a local SQLite copy of the routing map.
+
+**Proposal.**
+1. Gateways keep the whole routing map in memory, fed by a change feed with snapshot and resync. The current feed design already supports this (`rtdb/dev/doc/rtdb-multi-writer-driven.md` §3).
+2. A `Fenced` or not-holder reply invalidates one route and triggers a single directory read for that database.
+3. Remove the directory from `ReadFence::confirm`. Freshness comes from the log head.
+4. Make DynamoDB the default directory and the JSON file a development option.
+
+**Trade-off.** Routes can be briefly stale. Stale routes cost one redirect and never cause incorrect writes, because the epoch fences.
+
+### D9. Scale to zero and cold start
+
+**Principle.** Cold start is binding pre-started capacity to a tenant, not starting a process.
+
+**Prior art.**
+- CockroachDB pods take 10–60 s to start from scratch. Binding a pre-warmed pod and handing it the tenant's certificates takes under 1 s (*vendor*).
+- Neon cold starts fell from 3–6 s to about 500 ms with compute pools (*vendor*). Its 2025 outages came from the control plane under growth: about 10,000 databases per Kubernetes cluster and an IP cap. They led to cells, limits on every workload dimension, and a separate service for starting and suspending databases.
+- CockroachDB autoscales on 5-minute average and peak CPU and drains least-busy pods first.
+
+**Proposal.**
+1. Keep a warm pool of nodes. Waking binds a node, fetches the root manifest, claims the epoch and serves, with no replay because the tail is trimmed at park.
+2. Run park and wake as a dedicated service with its own rate limits.
+3. Define cell limits on every dimension (databases, wakes per second, branches, connections) and admit against them, as Neon does now.
+4. Autoscale the pool on smoothed demand with controlled step sizes.
+
+**Trade-off.** A warm pool costs idle capacity per cell. It is shared by all tenants, and without it cold starts are seconds.
+
+### D10. Tenant isolation and security
+
+**Principle.** Credentials are per tenant, delivered at bind time, and enforced by the storage layer.
+
+**Prior art.** CockroachDB Serverless:
+- runs each tenant's SQL in its own pod, with network rules blocking traffic between tenants;
+- has storage nodes accept only keys under the tenant's prefix, authenticated by per-tenant TLS certificates delivered when the pod is bound;
+- shares storage through fair queues per tenant at about 1% CPU overhead (*vendor*).
+
+**Proposal.**
+1. Use mTLS for all internal traffic, including directory, control and gateway-to-node.
+2. On wake, issue the holder a certificate and object-storage credentials scoped to the database's prefix and its epoch.
+3. Have keepers authorize appends per stream against the epoch credential, closing item 10.
+4. Retire the shared HMAC cell secret in favour of asymmetric capabilities bound to the channel.
+5. Apply fair queues per tenant in keepers and the object-storage I/O lanes.
+
+**Trade-off.** Issuing credentials adds work to the wake path. Neon and CockroachDB keep wakes sub-second with it.
+
+### D11. Scaling one database
+
+**Principle.** Ordering is cheap. Scale durability and execution, and keep one order.
+
+**Prior art.**
+- FoundationDB:
+  - Its sequencer advances 1M versions per second and gives one version to a whole batch.
+  - A single-threaded resolver checks about 280K transactions per second, with resolvers split by key range over a 5-second conflict window.
+- A CORFU sequencer reached about 530–570K tokens per second, as reported by Scalog.
+- Scalog reached 255K records per second on real hardware with 17 shards, and orders striped shards by periodic cuts.
+- Delos's single sequencer became a bottleneck when it had to fan out each entry, and a rotating sequencer fixed it.
+- Calvin and Fauna:
+  - Calvin orders inputs in 10 ms epochs and runs them deterministically without two-phase commit.
+  - Fauna runs a transaction at a snapshot, logs its reads and writes, and every replica re-checks the reads at the log position. That is close to RTDB's `ASSERT` batches.
+  - Fauna shut down in May 2025, citing the cost of a global service rather than a technical failure.
+- Aurora DSQL:
+  - Detects conflicts with adjudicators split by key, and gets atomicity from one write to a journal, with no fault-tolerant coordinator.
+  - A crossbar merges journals into one order per storage shard.
+  - Limits are 3,000 rows, 10 MiB and 5 minutes per transaction, and customers have pushed back on them.
+  - p99 commit is 7.4 ms in one region (AWS measurement).
+
+**Proposal.** This confirms the three steps under "Scaling one database".
+1. Validate `ASSERT` read sets at the log position, Fauna-style, and execute batches in parallel, Aria-style.
+2. Split conflict checking and apply by key range, as FoundationDB resolvers and DSQL adjudicators do. The holder stays the sequencer.
+3. Stripe durability across loglets and sign Scalog-style cuts as the Merkle chain's unit.
+
+Avoid DSQL-style hard transaction limits where possible. They are the most criticised part of that design.
+
+**Trade-off.** Each step adds a component and a failure mode. Only step 1 is needed before a single tenant exceeds one machine.
+
+### D12. Verification and testing
+
+**Principle.** Test the system as a whole with deterministic simulation, and model the reconfiguration protocol.
+
+**Prior art.**
+- FoundationDB attributes its reliability to deterministic simulation of the whole cluster with injected faults, citing over 0.5M disk-years without a corruption event.
+- Vanlightly's TLA+ work found BookKeeper's ensemble-change hazard.
+
+**Proposal.**
+1. Build one deterministic simulation of a whole cell: directory, nodes, gateways, keepers and object storage with injected faults (item 58).
+2. Model D1's seal-and-extend in TLA+ and link it to the Lean protocol model.
+3. Gate releases on simulation seeds measured in millions, not dozens.
+
+### What not to copy
+
+- Acknowledging before quorum durability: Turso's earlier design, LiteFS and Litestream.
+- Ordering shortcuts that drop guarantees for latency: WarpStream Lightning Topics.
+- Pageserver shard counts fixed at creation: Neon calls this a limitation.
+- Hard transaction limits as the main scaling tool: Aurora DSQL.
+- Running two compaction coordinators that fence the writer: SlateDB.
+- A global service without a business case for its capital cost: Fauna.
+
+### Priorities from this study
+
+1. D5 and D6: storage engine with memory independent of size, compaction on workers, and garbage collection by reachability.
+2. D4 and D8: liveness from the log, a cached directory, and a damped failover reconciler.
+3. D1 and D2: seal-and-extend segments, five voters, and archive uploads by any keeper.
+4. D10: per-tenant credentials and mTLS.
+5. D9: warm pool, park-and-wake service, and cell limits.
+6. D3: an object-storage loglet for cold tenants.
+7. D7 and D11 as load requires.
+8. D12 throughout.
