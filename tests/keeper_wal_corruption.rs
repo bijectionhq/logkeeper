@@ -359,3 +359,451 @@ async fn a_corrupted_published_marker_refuses_restart() {
         "the keeper must refuse an untrustworthy published prefix: {error}"
     );
 }
+
+mod kernel_recovery {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use bytes::Bytes;
+    use journal_history::{
+        Digest, JournalId, KeeperId, Lsn, StreamId,
+        attest::{Certificate, RosterEntry, stamp::Stamp},
+        kernel::{
+            Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, QUIET_MIN_MS, Tenure,
+        },
+    };
+    use logkeeper::stream::{
+        keeper::engine::{Caller, KernelKeeper, KernelKeeperConfig, Outputs},
+        kwire::{CopyStatus, JoinRole, KReply, KRequest, Record, Refusal, Reply, Request},
+        transport::IdentityClass,
+    };
+
+    use super::within;
+
+    const KEEPER: KeeperId = KeeperId(1);
+    const CALLER: Caller = Caller {
+        identity: [7; 32],
+        class: IdentityClass::Writer,
+    };
+    const BALLOT: Ballot = Ballot {
+        epoch: 1,
+        identity: [7; 32],
+        proposal: 1,
+        tenure: Tenure::Writer,
+    };
+    const VICTIM: &[u8] = b"kernel WAL victim whose durable material will be damaged";
+    const NEIGHBOUR: &[u8] = b"another stream with an acknowledged record";
+
+    struct NoOutputs;
+
+    impl Outputs for NoOutputs {
+        fn stamp(&self, _: Digest) -> Option<Stamp> {
+            None
+        }
+
+        fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
+            None
+        }
+
+        fn sign(&self, _: StreamId, _: &Genesis, _: &[Entry<Record<Bytes>>]) -> Vec<Certificate> {
+            Vec::new()
+        }
+    }
+
+    fn config(keeper: KeeperId) -> KernelKeeperConfig {
+        KernelKeeperConfig {
+            keeper,
+            key: [keeper.0 as u8; 32],
+            reserve_bytes: 4096,
+        }
+    }
+
+    fn genesis(nonce: u128) -> Genesis {
+        Genesis {
+            journal: JournalId(1),
+            creator: CALLER.identity,
+            nonce,
+            roster_at: Lsn(1),
+            params: Params {
+                n: 3,
+                quiet_ms: QUIET_MIN_MS,
+                quota_bytes: 4096,
+                max_record_bytes: 1024,
+                max_batch_bytes: 1024,
+            },
+            members: (1..=3)
+                .map(|id| {
+                    (
+                        Member {
+                            keeper: KeeperId(id),
+                            key: [id as u8; 32],
+                        },
+                        format!("zone-{id}"),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    async fn call(keeper: &KernelKeeper, request: Request) -> Reply {
+        keeper.call(CALLER, request).await.unwrap()
+    }
+
+    async fn kernel_call(
+        keeper: &KernelKeeper,
+        stream: StreamId,
+        request: KRequest<Bytes>,
+    ) -> KReply<Bytes> {
+        let reply = call(keeper, Request::kernel(stream, request)).await;
+        let Reply::Kernel { kernel, .. } = reply else {
+            panic!("expected a kernel reply: {reply:?}")
+        };
+        kernel
+    }
+
+    async fn committed(
+        keeper: &KernelKeeper,
+        genesis: Genesis,
+        payload: &'static [u8],
+    ) -> StreamId {
+        let stream = genesis.stream_id().unwrap();
+        assert_eq!(
+            kernel_call(
+                keeper,
+                stream,
+                KRequest::Join {
+                    genesis,
+                    role: JoinRole::Create
+                }
+            )
+            .await,
+            KReply::Joined
+        );
+        assert!(matches!(
+            kernel_call(
+                keeper,
+                stream,
+                KRequest::Promise {
+                    b: BALLOT,
+                    guard: Guard::None
+                }
+            )
+            .await,
+            KReply::Promised { .. }
+        ));
+        let seal = Link {
+            epoch: BALLOT.epoch,
+            at: Lsn(0),
+            kind: LinkKind::Seal {
+                proposal: BALLOT.proposal,
+                tenure: BALLOT.tenure,
+            },
+        };
+        assert_eq!(
+            kernel_call(
+                keeper,
+                stream,
+                KRequest::Accept {
+                    b: BALLOT,
+                    start: 0,
+                    entries: vec![
+                        Entry::Link(seal),
+                        Entry::Record(Record::Payload(Bytes::from_static(payload)))
+                    ],
+                    cut: 2,
+                    floor: Lsn(1),
+                }
+            )
+            .await,
+            KReply::Accepted { len: 2 }
+        );
+        stream
+    }
+
+    fn corrupt_payload(directory: &Path, extension: &str) -> (PathBuf, Vec<u8>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|suffix| suffix != extension) {
+                continue;
+            }
+            let original = fs::read(&path).unwrap();
+            if let Some(at) = original
+                .windows(VICTIM.len())
+                .position(|bytes| bytes == VICTIM)
+            {
+                let mut damaged = original.clone();
+                damaged[at + VICTIM.len() / 2] ^= 0x80;
+                fs::write(&path, damaged).unwrap();
+                return (path, original);
+            }
+        }
+        panic!("the acknowledged victim record was missing from {directory:?}")
+    }
+
+    fn remove_leaf(data: &Path, stream: StreamId) -> (PathBuf, Vec<u8>) {
+        let path = data
+            .join("leaves-v6")
+            .join(format!("{:032x}.leaf", stream.0));
+        let original = fs::read(&path).unwrap();
+        assert!(
+            !original.is_empty(),
+            "the acknowledged trim must retain the leaf"
+        );
+        fs::remove_file(&path).unwrap();
+        (path, original)
+    }
+
+    async fn assert_gone_and_neighbour(
+        keeper: &KernelKeeper,
+        victim: StreamId,
+        neighbour: StreamId,
+    ) {
+        let Reply::Listed(listed) = call(
+            keeper,
+            Request::List {
+                cursor: None,
+                member: KEEPER,
+                max: 8,
+            },
+        )
+        .await
+        else {
+            panic!("expected a keeper lifecycle listing");
+        };
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .any(|copy| copy.stream == victim && copy.status == CopyStatus::Gone)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|copy| copy.stream == neighbour && copy.status == CopyStatus::Live)
+        );
+        assert_eq!(
+            kernel_call(
+                keeper,
+                victim,
+                KRequest::Promise {
+                    b: Ballot { epoch: 2, ..BALLOT },
+                    guard: Guard::None
+                }
+            )
+            .await,
+            KReply::Gone
+        );
+        assert_eq!(
+            kernel_call(
+                keeper,
+                victim,
+                KRequest::Join {
+                    genesis: genesis(1),
+                    role: JoinRole::Create
+                }
+            )
+            .await,
+            KReply::Gone
+        );
+        for request in [
+            Request::Read {
+                stream: victim,
+                from: Lsn(1),
+                max: 1,
+                wait_ms: 0,
+            },
+            Request::Leaves {
+                stream: victim,
+                from: Lsn(1),
+                max: 1,
+            },
+            Request::Path {
+                stream: victim,
+                at: Lsn(1),
+                size: Lsn(1),
+            },
+        ] {
+            assert_eq!(
+                call(keeper, request).await,
+                Reply::Refused(Refusal::NotFound)
+            );
+        }
+        assert_eq!(
+            call(
+                keeper,
+                Request::Read {
+                    stream: neighbour,
+                    from: Lsn(1),
+                    max: 1,
+                    wait_ms: 0
+                }
+            )
+            .await,
+            Reply::Records {
+                floor: Lsn(1),
+                records: vec![(Lsn(1), Bytes::from_static(NEIGHBOUR))],
+                head: Lsn(1),
+                ended: false,
+            }
+        );
+    }
+
+    async fn recovery_after_media_damage(trim: bool) {
+        let fixture = tempfile::tempdir().unwrap();
+        let identity = fixture.path().join("identity");
+        let data = fixture.path().join("data");
+        let (keeper, run) =
+            KernelKeeper::enroll(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                .await
+                .unwrap();
+        let victim = committed(&keeper, genesis(1), VICTIM).await;
+        let neighbour = committed(&keeper, genesis(2), NEIGHBOUR).await;
+        if trim {
+            assert_eq!(
+                kernel_call(
+                    &keeper,
+                    victim,
+                    KRequest::Trim {
+                        b: BALLOT,
+                        through: Lsn(1)
+                    }
+                )
+                .await,
+                KReply::Trimmed { floor: Lsn(2) }
+            );
+        }
+        drop(keeper);
+        run.await.unwrap().unwrap();
+
+        let (path, original) = if trim {
+            remove_leaf(&data, victim)
+        } else {
+            corrupt_payload(&data.join("segments"), "seg")
+        };
+        let (keeper, run) =
+            KernelKeeper::reopen(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                .await
+                .unwrap();
+        assert_gone_and_neighbour(&keeper, victim, neighbour).await;
+        drop(keeper);
+        run.await.unwrap().unwrap();
+
+        // The recovered keeper must have published Lose. Restoring the original
+        // bytes prevents the next startup from learning loss from the same damage.
+        fs::write(path, original).unwrap();
+        let (keeper, run) =
+            KernelKeeper::reopen(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                .await
+                .unwrap();
+        assert_gone_and_neighbour(&keeper, victim, neighbour).await;
+        drop(keeper);
+        run.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kernel_wal_body_damage_durably_loses_only_the_affected_stream() {
+        within(recovery_after_media_damage(false)).await;
+    }
+
+    #[tokio::test]
+    async fn kernel_ledger_gap_durably_loses_only_the_affected_stream() {
+        within(recovery_after_media_damage(true)).await;
+    }
+
+    #[tokio::test]
+    async fn kernel_damaged_page_cannot_supply_salvage_after_losing_another_member() {
+        within(async {
+            let disk = tempfile::tempdir().unwrap();
+            let identity = disk.path().join("identity");
+            let data = disk.path().join("data");
+            let (mut keeper, mut run) =
+                KernelKeeper::enroll(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                    .await
+                    .unwrap();
+            let victim = committed(&keeper, genesis(1), VICTIM).await;
+            let neighbour = committed(&keeper, genesis(2), NEIGHBOUR).await;
+
+            let other_disk = tempfile::tempdir().unwrap();
+            let (other, other_run) = KernelKeeper::enroll(
+                &other_disk.path().join("identity"),
+                &other_disk.path().join("data"),
+                config(KeeperId(2)),
+                Arc::new(NoOutputs),
+            )
+            .await
+            .unwrap();
+            assert_eq!(committed(&other, genesis(1), VICTIM).await, victim);
+
+            // Roll real WAL segments across boots. Promise changes keep the
+            // neighbour's record bytes and trigger the engine's checkpoint.
+            for epoch in 2..=5 {
+                drop(keeper);
+                run.await.unwrap().unwrap();
+                (keeper, run) =
+                    KernelKeeper::reopen(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                        .await
+                        .unwrap();
+                assert!(matches!(
+                    kernel_call(
+                        &keeper,
+                        neighbour,
+                        KRequest::Promise {
+                            b: Ballot { epoch, ..BALLOT },
+                            guard: Guard::None,
+                        }
+                    )
+                    .await,
+                    KReply::Promised { .. }
+                ));
+            }
+            // A subsequent request waits behind the checkpoint publication.
+            assert!(matches!(
+                call(
+                    &keeper,
+                    Request::Read {
+                        stream: victim,
+                        from: Lsn(1),
+                        max: 1,
+                        wait_ms: 0,
+                    }
+                )
+                .await,
+                Reply::Records { .. }
+            ));
+
+            let (path, original) = corrupt_payload(&data, "v6");
+            assert_eq!(
+                call(
+                    &keeper,
+                    Request::Read {
+                        stream: victim,
+                        from: Lsn(1),
+                        max: 1,
+                        wait_ms: 0,
+                    }
+                )
+                .await,
+                Reply::Refused(Refusal::NotFound)
+            );
+            drop(other);
+            other_run.await.unwrap().unwrap();
+            drop(other_disk);
+            assert_gone_and_neighbour(&keeper, victim, neighbour).await;
+
+            drop(keeper);
+            run.await.unwrap().unwrap();
+            fs::write(path, original).unwrap();
+            let (keeper, run) =
+                KernelKeeper::reopen(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                    .await
+                    .unwrap();
+            assert_gone_and_neighbour(&keeper, victim, neighbour).await;
+            drop(keeper);
+            run.await.unwrap().unwrap();
+        })
+        .await;
+    }
+}
