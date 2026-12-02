@@ -357,6 +357,7 @@ private structure HolderDrivePreserves (before after : Holder.State Payload) : P
   floor : after.floor = before.floor
   inherited : after.inheritedCut = before.inheritedCut
   sealCut : after.sealCut = before.sealCut
+  ownLsn : after.firstOwnLsn = before.firstOwnLsn
   acked : ∀ keeper, (after.lanes keeper).acked = (before.lanes keeper).acked
 
 private theorem drive_does_not_change_issued (holder : Holder.State Payload)
@@ -364,10 +365,10 @@ private theorem drive_does_not_change_issued (holder : Holder.State Payload)
     HolderDrivePreserves holder (Holder.drive holder keeper maxEntries).1 := by
   dsimp only [Holder.drive]
   split
-  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
   · split
-    · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
-    · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+    · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
+    · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
       intro copy
       by_cases same : copy = keeper
       · subst copy
@@ -707,10 +708,10 @@ theorem holder_submit_enqueues_span (holder : Holder.State Payload) (ticket : Na
     let issued := holder.issued ++ (batch.drop (Holder.head holder + 1 - first)).map Entry.record
     let last := first + batch.length - 1
     let updated := (Holder.advance holder (.submit ticket first batch)).1
-    updated.issued = issued ∧ updated.waiting.lookup ticket = some
+    updated.issued = issued ∧ updated.firstOwnLsn = holder.firstOwnLsn ∧ updated.waiting.lookup ticket = some
       (.submit ⟨Holder.recordIndex issued first, Holder.recordIndex issued last + 1, last⟩) := by
   simp only [Holder.advance, Holder.submit, openHolder, Bool.false_eq_true, ite_false, accepted, holding]
-  refine ⟨rfl, ?_⟩
+  refine ⟨rfl, rfl, ?_⟩
   change (holder.waiting ++ [_]).lookup ticket = _
   simp [List.lookup_append, unused]
 
@@ -815,7 +816,7 @@ theorem holder_submit_span_records (holder : Holder.State Payload) (ticket : Nat
       cut.length = last ∧ ((cut.drop (first - 1)).take batch.length) = batch := by
   let updated := (Holder.advance holder (.submit ticket first batch)).1
   let last := first + batch.length - 1
-  obtain ⟨issued, pending⟩ := holder_submit_enqueues_span holder ticket first batch openHolder accepted holding unused
+  obtain ⟨issued, _, pending⟩ := holder_submit_enqueues_span holder ticket first batch openHolder accepted holding unused
   obtain ⟨positive, lastPositive, lastInRange, batchSlice⟩ :=
     holder_submit_records holder ticket first batch openHolder accepted holding unused
   rw [← issued] at pending
@@ -1886,9 +1887,33 @@ variable [DecidableEq Payload] [PayloadSize Payload]
 structure HolderAt (g : Genesis) (kernel : System Payload) (b : Ballot) (holder : Holder.State Payload) : Prop where
   ballot : holder.ballot = b
   publication : HolderPublication g kernel holder
-  seed : ∃ seed, kernel.seed holder.ballot = some seed ∧ holder.sealCut = seed.length
+  seed : ∃ seed, kernel.seed holder.ballot = some seed ∧ holder.sealCut = seed.length ∧
+    holder.firstOwnLsn = (records seed).length + 1
   inheritedFits : holder.inheritedCut ≤ holder.issued.length
   publishedFits : ∀ keeper, (holder.lanes keeper).published ≤ holder.issued.length
+
+/-- Admission rejects overlap with the inherited epochs. A new append at the
+end of the issue queue also begins at or after the first own LSN. -/
+theorem holder_admitted_first_owned {g : Genesis} {kernel : System Payload} {b : Ballot}
+    {holder : Holder.State Payload} (reached : Reachable g kernel) (ready : HolderAt g kernel b holder)
+    (first : Lsn) (batch : List Payload) (accepted : Holder.refusal holder first batch = none) :
+    holder.firstOwnLsn ≤ first := by
+  obtain ⟨seed, installed, _, start⟩ := ready.seed
+  obtain ⟨tail, queue, _⟩ := issued_seed_tail reached installed
+  have basis : seed <+: holder.issued := by
+    rw [← ready.publication.issued, queue]
+    exact List.prefix_append _ tail
+  have firstOwnFits : holder.firstOwnLsn ≤ Holder.head holder + 1 := by
+    rw [start]
+    exact Nat.succ_le_succ (records_prefix basis).length_le
+  obtain ⟨_, nonempty, _, _⟩ := accepted_append_arguments holder first batch accepted
+  apply Nat.le_of_not_gt
+  intro inherited
+  have overlap : 0 < min batch.length (Holder.head holder + 1 - first) :=
+    Nat.lt_min.mpr ⟨List.length_pos_iff.mpr nonempty, Nat.sub_pos_of_lt (Nat.lt_of_lt_of_le inherited firstOwnFits)⟩
+  unfold Holder.refusal at accepted
+  simp only [decide_eq_true overlap, decide_eq_true inherited, Bool.true_or, Bool.true_and, Bool.or_true] at accepted
+  repeat' first | contradiction | split at accepted
 
 structure Inv (g : Genesis) (state : ImplState Payload) : Prop where
   reachable : Reachable g (abs state)
@@ -2107,8 +2132,8 @@ theorem impl_holder_drive_refines {g : Genesis} {state : ImplState Payload}
           ((Holder.drive holder ctx.keeper maxEntries).1.lanes member.keeper).published)
       rw [shape.ballot, shape.issued, published]
       exact (active.publication.cuts member positive).retained advances.deliveries_mono
-    · obtain ⟨seedValue, installed, exactLength⟩ := active.seed
-      refine ⟨seedValue, ?_, shape.sealCut.trans exactLength⟩
+    · obtain ⟨seedValue, installed, exactLength, ownLsn⟩ := active.seed
+      refine ⟨seedValue, ?_, shape.sealCut.trans exactLength, shape.ownLsn.trans ownLsn⟩
       change (driver.drive ctx maxEntries).kernel.seed (Holder.drive holder ctx.keeper maxEntries).1.ballot =
         some seedValue
       rwa [shape.ballot, seed]
@@ -2313,7 +2338,7 @@ private theorem installing_holder_at {g : Genesis} {kernel : System Payload}
     (inherited : CommittedBy g kernel machine.ballot.epoch
       (recovery.seed.take (min recovery.inheritedCut recovery.seed.length))) :
     HolderAt g kernel machine.ballot (installingHolder machine recovery) := by
-  refine ⟨rfl, ⟨⟨genesis, queue, ?_, floor, ?_, ?_, ?_, ?_⟩, ?_⟩, ⟨recovery.seed, seed, rfl⟩, ?_, ?_⟩
+  refine ⟨rfl, ⟨⟨genesis, queue, ?_, floor, ?_, ?_, ?_, ?_⟩, ?_⟩, ⟨recovery.seed, seed, rfl, rfl⟩, ?_, ?_⟩
   · simp [installingHolder, Holder.ofSeed, seed]
   · obtain ⟨earlier, chosen, age⟩ := inherited
     exact ⟨earlier, age, chosen⟩
@@ -2542,7 +2567,7 @@ theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
   let event := Holder.Event.reply rpc keeper reply.delivery.answer
   let next := (Holder.advance holder event).1
   have prior := safe.holders b holder present
-  obtain ⟨seed, installed, exactLength⟩ := prior.seed
+  obtain ⟨seed, installed, exactLength, ownLsn⟩ := prior.seed
   have d := safe.transport.recorded reply inFlight
   obtain ⟨accepted, _, full, amount, _, stored⟩ := accepted_delivery_receipt safe.reachable d request received
   have publication : HolderPublication g state.kernel next := by
@@ -2571,7 +2596,7 @@ theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
       simpa [ImplState.receiveAccepted, System.replace, next, event, keeper, rpc] using seen)
     subst h
     rw [exactNext] at publication ⊢
-    refine ⟨prior.ballot, publication, ⟨seed, installed, exactLength⟩, prior.inheritedFits, ?_⟩
+    refine ⟨prior.ballot, publication, ⟨seed, installed, exactLength, ownLsn⟩, prior.inheritedFits, ?_⟩
     intro copy
     by_cases same : copy = keeper
     · subst copy
@@ -2609,6 +2634,7 @@ private theorem issue_records_keeps_frame (s : System Payload) (b : Ballot) (pay
 private structure SubmitShape (old new : Holder.State Payload) : Prop where
   ballot : new.ballot = old.ballot
   sealCut : new.sealCut = old.sealCut
+  ownLsn : new.firstOwnLsn = old.firstOwnLsn
   inherited : new.inheritedCut = old.inheritedCut
   lanes : new.lanes = old.lanes
   issues : old.issued <+: new.issued
@@ -2617,12 +2643,12 @@ private theorem submit_shape (holder : Holder.State Payload) (ticket : Nat) (fir
     (batch : List Payload) : SubmitShape holder (Holder.submit holder ticket first batch).1 := by
   unfold Holder.submit
   split
-  · exact ⟨rfl, rfl, rfl, rfl, List.prefix_rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, rfl, List.prefix_rfl⟩
   · split
-    · split <;> exact ⟨rfl, rfl, rfl, rfl, List.prefix_rfl⟩
+    · split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, List.prefix_rfl⟩
     · split
-      · exact ⟨rfl, rfl, rfl, rfl, List.prefix_rfl⟩
-      · exact ⟨rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
+      · exact ⟨rfl, rfl, rfl, rfl, rfl, List.prefix_rfl⟩
+      · exact ⟨rfl, rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
 
 def ImplState.submit (state : ImplState Payload) (session actor : Nat) (b : Ballot)
     (holder : Holder.State Payload) (ticket : Nat) (first : Lsn) (batch : List Payload) : ImplState Payload :=
@@ -2667,8 +2693,8 @@ theorem impl_submit_refines {g : Genesis} {state : ImplState Payload}
       rw [renamed.lanes] at observable ⊢
       rw [renamed.ballot, ← take_of_prefix renamed.issues (prior.publishedFits member.keeper)]
       exact (prior.publication.cuts member observable).retained retained
-    · obtain ⟨seed, found, width⟩ := prior.seed
-      refine ⟨seed, ?_, renamed.sealCut.trans width⟩
+    · obtain ⟨seed, found, width, ownLsn⟩ := prior.seed
+      refine ⟨seed, ?_, renamed.sealCut.trans width, renamed.ownLsn.trans ownLsn⟩
       change after.kernel.seed next.ballot = some seed
       rwa [renamed.ballot, queue]
     · rw [renamed.inherited]
@@ -2712,8 +2738,8 @@ private theorem impl_issue_link_refines {g : Genesis} {state : ImplState Payload
       rw [shape.lanes] at observable ⊢
       rw [shape.ballot, ← take_of_prefix shape.issues (prior.publishedFits member.keeper)]
       exact prior.publication.cuts member observable
-    · obtain ⟨seed, found, width⟩ := prior.seed
-      refine ⟨seed, ?_, shape.sealCut.trans width⟩
+    · obtain ⟨seed, found, width, ownLsn⟩ := prior.seed
+      refine ⟨seed, ?_, shape.sealCut.trans width, shape.ownLsn.trans ownLsn⟩
       change state.kernel.seed next.ballot = some seed
       rwa [shape.ballot]
     · rw [shape.inherited]
@@ -2742,7 +2768,7 @@ theorem impl_issue_move_refines {g : Genesis} {state : ImplState Payload}
     old.inheritedFits holding changed
   apply impl_issue_link_refines safe session actor b holder _ present _
   · rw [shape]
-    exact ⟨rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
   · exact evidence
   · exact steps
   · exact discipline
@@ -2762,7 +2788,7 @@ theorem impl_issue_end_refines {g : Genesis} {state : ImplState Payload}
     old.publication.toHolderEvidence old.inheritedFits ticket size changed
   apply impl_issue_link_refines safe session actor b holder _ present _
   · rw [shape]
-    exact ⟨rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
   · exact evidence
   · exact steps
   · exact discipline
@@ -2931,6 +2957,7 @@ private structure HolderLocalFrame (holder next : Holder.State Payload) : Prop w
   ballot : next.ballot = holder.ballot
   issued : next.issued = holder.issued
   sealCut : next.sealCut = holder.sealCut
+  ownLsn : next.firstOwnLsn = holder.firstOwnLsn
   inherited : next.inheritedCut = holder.inheritedCut
   frontiers : ∀ keeper, (next.lanes keeper).acked = (holder.lanes keeper).acked ∧
     (next.lanes keeper).published = (holder.lanes keeper).published
@@ -2940,9 +2967,9 @@ omit [DecidableEq Payload] [PayloadSize Payload] in
 private theorem HolderLocalFrame.ofLanes {holder next : Holder.State Payload}
     (genesis : next.genesis = holder.genesis) (ballot : next.ballot = holder.ballot)
     (issued : next.issued = holder.issued) (sealCut : next.sealCut = holder.sealCut)
-    (inherited : next.inheritedCut = holder.inheritedCut) (lanes : next.lanes = holder.lanes)
+    (ownLsn : next.firstOwnLsn = holder.firstOwnLsn) (inherited : next.inheritedCut = holder.inheritedCut) (lanes : next.lanes = holder.lanes)
     (floor : holder.floor ≤ next.floor) : HolderLocalFrame holder next :=
-  ⟨genesis, ballot, issued, sealCut, inherited, fun keeper => ⟨by rw [lanes], by rw [lanes]⟩, floor⟩
+  ⟨genesis, ballot, issued, sealCut, ownLsn, inherited, fun keeper => ⟨by rw [lanes], by rw [lanes]⟩, floor⟩
 
 private theorem holder_local_frame (state : ImplState Payload) (holder : Holder.State Payload)
     (event : HolderLocalEvent Payload) (enabled : event.enabled state holder) :
@@ -2951,44 +2978,44 @@ private theorem holder_local_frame (state : ImplState Payload) (holder : Holder.
   | finish ticket =>
       change HolderLocalFrame holder (((match (holder.waiting.lookup ticket).bind (β := Holder.Result) _ with
         | none => _ | some _ => _) : Holder.Transition Payload).1)
-      split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | finishMove =>
       change HolderLocalFrame holder (((match holder.moving with
         | .linked _ => _ | _ => _) : Holder.Transition Payload).1)
       split
-      · split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
-      · exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      · split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      · exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | hold maxEntries =>
       change HolderLocalFrame holder (((if holder.closed then _ else _) : Holder.Transition Payload).1)
       split
-      · exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      · exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
       · change HolderLocalFrame holder (((match holder.moving with
           | .catchingUp _ => _ | _ => _) : Holder.Transition Payload).1)
         split
-        · split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
-        · exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+        · split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+        · exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | endRetry ticket size =>
       change HolderLocalFrame holder (Holder.proposeEnd holder ticket size).1
-      apply HolderLocalFrame.ofLanes _ _ enabled _ _ _
+      apply HolderLocalFrame.ofLanes _ _ enabled _ _ _ _
       all_goals
         unfold Holder.proposeEnd
         repeat' first | rfl | exact Nat.le_refl _ | split
   | reseal ticket =>
       change HolderLocalFrame holder (Holder.reseal holder ticket).1
       unfold Holder.reseal
-      split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | trimmed through replies =>
       change HolderLocalFrame holder (Holder.applyTrim holder through replies)
       unfold Holder.applyTrim
       dsimp only
       split
-      · exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_max_left _ _)
-      · exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      · exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_max_left _ _)
+      · exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | superseded successor =>
       change HolderLocalFrame holder (Holder.superseded holder successor).1
       unfold Holder.superseded
-      split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
-  | close => exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+      split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+  | close => exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
 private theorem HolderAt.local {g : Genesis} {kernel : System Payload} {b : Ballot}
@@ -3019,8 +3046,8 @@ private theorem HolderAt.local {g : Genesis} {kernel : System Payload} {b : Ball
     rw [(changed.frontiers member.keeper).2] at positive ⊢
     rw [changed.ballot, changed.issued]
     exact prior.publication.cuts member positive
-  · obtain ⟨seed, installed, length⟩ := prior.seed
-    exact ⟨seed, changed.ballot.symm ▸ installed, changed.sealCut.trans length⟩
+  · obtain ⟨seed, installed, length, ownLsn⟩ := prior.seed
+    exact ⟨seed, changed.ballot.symm ▸ installed, changed.sealCut.trans length, changed.ownLsn.trans ownLsn⟩
   · rw [changed.inherited, changed.issued]
     exact prior.inheritedFits
   · intro keeper
@@ -3080,9 +3107,9 @@ private theorem holder_request_admitted {g : Genesis} {kernel : System Payload}
       unfold Holder.renew
       dsimp only
       split
-      · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
+      · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
           fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
-      · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, fun k => put_preserves_frontiers holder.lanes keeper
+      · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, fun k => put_preserves_frontiers holder.lanes keeper
           {holder.lanes keeper with promiseFlight := some holder.nextRpc, vote := none} rfl rfl k, Nat.le_refl _⟩, ?_⟩
         intro ticket target request sent ctx
         have same := (Holder.Effect.send.inj (List.mem_singleton.mp sent)).2.2
@@ -3092,12 +3119,12 @@ private theorem holder_request_admitted {g : Genesis} {kernel : System Payload}
       have retains (k : KeeperId) := put_preserves_frontiers holder.lanes destination.member.keeper
         {holder.lanes destination.member.keeper with vote := none} rfl rfl k
       split
-      · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
+      · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
           fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
       · split
-        · exact ⟨⟨rfl, rfl, rfl, rfl, rfl, retains, Nat.le_refl _⟩,
+        · exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, retains, Nat.le_refl _⟩,
             fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
-        · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, retains, Nat.le_refl _⟩, ?_⟩
+        · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, retains, Nat.le_refl _⟩, ?_⟩
           intro ticket target request sent ctx
           have same := (Holder.Effect.send.inj (List.mem_singleton.mp sent)).2.2
           simp [CanSend, same, genesis]
@@ -3204,12 +3231,12 @@ private theorem holder_admission_reply_admitted {g : Genesis} {kernel : System P
     HolderRequestStep g kernel holder (Holder.advance holder (.reply rpc keeper answer)) := by
   have aborted : HolderRequestStep g kernel holder
       ({holder with moving := .idle}, [.moveDone .unavailable]) := by
-    refine ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _), ?_⟩
+    refine ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _), ?_⟩
     intro _ _ _ sent
     cases List.mem_singleton.mp sent
   change HolderRequestStep g kernel holder (if holder.closed then _ else _)
   split
-  · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
+  · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
       fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
   · cases phase : holder.moving with
     | idle | catchingUp | holding | linked =>
@@ -3225,7 +3252,7 @@ private theorem holder_admission_reply_admitted {g : Genesis} {kernel : System P
           (Outcome.keepers (Holder.governing holder)).contains destination.member.keeper then _ else _)
         split
         · exact aborted
-        · refine ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _), ?_⟩
+        · refine ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _), ?_⟩
           intro response target outgoing sent ctx
           have same := (Holder.Effect.send.inj (List.mem_singleton.mp sent)).2.2
           simp [CanSend, same]
@@ -3236,7 +3263,7 @@ private theorem holder_admission_reply_admitted {g : Genesis} {kernel : System P
           · simp [Holder.Move.admissionRequest, phase, found] at matching
         simp only [Holder.receive, phase, hit.1, hit.2, decide_true, Bool.true_and, ite_true]
         cases answer <;> try exact aborted
-        exact ⟨⟨rfl, rfl, rfl, rfl, rfl, fun k => put_preserves_frontiers holder.lanes destination.member.keeper
+        exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, fun k => put_preserves_frontiers holder.lanes destination.member.keeper
           {holder.lanes destination.member.keeper with needsPromise := false} rfl rfl k, Nat.le_refl _⟩,
           fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
 
@@ -3266,12 +3293,12 @@ private theorem holder_admission_expiry_admitted {g : Genesis} {kernel : System 
     HolderRequestStep g kernel holder (Holder.advance holder (.expired rpc keeper)) := by
   have aborted : HolderRequestStep g kernel holder
       ({holder with moving := .idle}, [.moveDone .unavailable]) := by
-    refine ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _), ?_⟩
+    refine ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _), ?_⟩
     intro _ _ _ sent
     cases List.mem_singleton.mp sent
   change HolderRequestStep g kernel holder (if holder.closed then _ else _)
   split
-  · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
+  · exact ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
       fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
   · cases phase : holder.moving with
     | idle | catchingUp | holding | linked =>
@@ -3302,7 +3329,7 @@ private theorem move_callback_preserves {g : Genesis} {kernel : System Payload} 
   obtain ⟨unchanged, allowed⟩ := sound
   unfold moveCallbackOutcome
   split
-  · refine ⟨⟨unchanged.genesis, unchanged.ballot, unchanged.issued, unchanged.sealCut,
+  · refine ⟨⟨unchanged.genesis, unchanged.ballot, unchanged.issued, unchanged.sealCut, unchanged.ownLsn,
       unchanged.inherited, unchanged.frontiers, unchanged.floor⟩, ?_⟩
     intro _ _ _ sent
     cases List.mem_singleton.mp sent
@@ -3315,7 +3342,7 @@ private theorem holder_routed_reply_preserves {g : Genesis} {kernel : System Pay
     (noAdvance : ¬Holder.receiptAdvances holder keeper rpc answer) :
     HolderRequestStep g kernel holder (Holder.receive holder rpc keeper answer) := by
   have unchanged : HolderRequestStep g kernel holder (holder, []) :=
-    ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
+    ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
       fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
   cases phase : holder.moving <;> simp only [Holder.receive, phase]
   case' joining destination ticket | promising destination ticket =>
@@ -3332,7 +3359,7 @@ private theorem holder_routed_reply_preserves {g : Genesis} {kernel : System Pay
     change HolderRequestStep g kernel holder (if (holder.lanes keeper).promiseFlight = some rpc then _ else _)
   all_goals
     split
-    · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, ?_, Nat.le_refl _⟩,
+    · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, Nat.le_refl _⟩,
         fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
       intro viewed
       by_cases same : viewed = keeper <;> simp [Outcome.put, same]
@@ -3360,7 +3387,7 @@ private theorem holder_routed_reply_preserves {g : Genesis} {kernel : System Pay
                   apply decide_eq_false
                   intro success
                   exact noAdvance ⟨flight, _, pending, rfl, success⟩
-            refine ⟨⟨rfl, rfl, rfl, rfl, rfl, ?_, Nat.le_refl _⟩,
+            refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, Nat.le_refl _⟩,
               fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
             intro viewed
             by_cases same : viewed = keeper
@@ -3386,7 +3413,7 @@ private theorem holder_routed_callback_preserves {g : Genesis} {kernel : System 
   unfold holderCallback
   cases answer <;> simp only [Option.elim_none, Option.elim_some, Holder.advance] <;> split
   all_goals first | exact preserved | exact
-    ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _), fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
+    ⟨.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _), fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
 
 def ImplState.holderReply (state : ImplState Payload) (actor : Nat) (b : Ballot)
     (holder : Holder.State Payload) (reply : TaggedReply Payload) : ImplState Payload :=

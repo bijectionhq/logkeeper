@@ -155,6 +155,55 @@ theorem project_appended_records [PayloadSize Logkeeper.Contract.Bytes]
   | nil => rfl
   | cons first rest ih => simp only [List.map_cons, projectRecords, ih]
 
+private theorem seal_free_record_epochs (tail : List (Entry Logkeeper.Contract.Bytes)) (epoch : Nat)
+    (clean : ∀ epoch size proposal tenure, Entry.link (.seal epoch size proposal tenure) ∉ tail) :
+    projectRecords epoch tail = (records tail).map (epoch, ·) := by
+  induction tail with
+  | nil => rfl
+  | cons entry rest prior =>
+      have cleanRest (epoch size proposal : Nat) (tenure : Tenure)
+          (found : Entry.link (.seal epoch size proposal tenure) ∈ rest) : False :=
+        clean epoch size proposal tenure (List.mem_cons_of_mem _ found)
+      cases entry with
+      | record bytes => exact congrArg (List.cons (epoch, bytes)) (prior cleanRest)
+      | link marker =>
+          cases marker with
+          | «seal» epoch size proposal tenure => exact False.elim (clean _ _ _ _ List.mem_cons_self)
+          | reconfigure | end_ => exact prior cleanRest
+
+/-- The first-own LSN separates adopted records from the current holder's
+records. The contract projects every retained record after it with the
+current ballot epoch. -/
+theorem projected_holder_records_own [PayloadSize Logkeeper.Contract.Bytes]
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
+    {active : Holder.State Logkeeper.Contract.Bytes} (reached : Reachable g s)
+    (bound : HolderAt g s b active) :
+    (projectRecords 0 active.issued).drop (active.firstOwnLsn - 1) =
+      ((records active.issued).drop (active.firstOwnLsn - 1)).map (active.ballot.epoch, ·) := by
+  obtain ⟨seed, installed, _, start⟩ := bound.seed
+  obtain ⟨tail, queue, clean⟩ := issued_seed_tail reached installed
+  have extended : seed <+: s.issued active.ballot := queue ▸ List.prefix_append _ _
+  obtain ⟨_, latest⟩ := latest_seal_of_seeded_prefix reached installed List.prefix_rfl extended
+  rw [← bound.publication.issued, queue, start, Nat.add_sub_cancel, records_append, List.drop_append_length,
+    projectRecords_append, folded_epoch_is_latest, latest, ← records_projection_length seed 0, List.drop_append_length]
+  exact seal_free_record_epochs tail active.ballot.epoch clean
+
+private theorem projected_holder_drop [PayloadSize Logkeeper.Contract.Bytes]
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
+    {active : Holder.State Logkeeper.Contract.Bytes} (reached : Reachable g s)
+    (bound : HolderAt g s b active) {offset : Nat} (owned : active.firstOwnLsn - 1 ≤ offset) :
+    (projectRecords 0 active.issued).drop offset =
+      ((records active.issued).drop offset).map (active.ballot.epoch, ·) := by
+  let base := active.firstOwnLsn - 1
+  let skip := offset - base
+  have split : base + skip = offset := Nat.add_sub_of_le owned
+  calc
+    (projectRecords 0 active.issued).drop offset = ((projectRecords 0 active.issued).drop base).drop skip := by
+      rw [List.drop_drop, split]
+    _ = ((records active.issued).drop offset).map (active.ballot.epoch, ·) := by
+      rw [show (projectRecords 0 active.issued).drop base = _ from projected_holder_records_own reached bound,
+        ← List.map_drop, List.drop_drop, split]
+
 section SealProjection
 
 variable [PayloadSize Logkeeper.Contract.Bytes]
@@ -178,6 +227,99 @@ noncomputable def projectLive (s : System Logkeeper.Contract.Bytes)
 
 def projectView (view : Observe.View) : Logkeeper.Contract.View :=
   ⟨view.head, view.floor, view.epoch, view.tenure.map tenure, view.mine, view.ended, some view.retainedBytes⟩
+
+/-- The records acknowledged at an owned issue cut have both the submitted
+bytes and the epoch required by the contract. -/
+theorem projected_append_acknowledgement {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {b : Ballot} {active : Holder.State Logkeeper.Contract.Bytes} (reached : Reachable g s)
+    (ready : HolderAt g s b active) (entryCut first floor : Nat) (batch : List Logkeeper.Contract.Bytes)
+    (own : active.firstOwnLsn - 1 ≤ first - 1)
+    (exactBatch : (((records (active.issued.take entryCut)).drop (first - 1)).take batch.length) = batch) :
+    Logkeeper.Contract.acknowledgedRecords (.live (projectLive s (active.issued.take entryCut) floor))
+      active.ballot.epoch first batch = true := by
+  let history := active.issued.take entryCut
+  have basis : history <+: active.issued := List.take_prefix _ _
+  have rawCut : records history = (records active.issued).take (records history).length := by
+    simpa only [List.take_length] using take_of_prefix (records_prefix basis) (Nat.le_refl (records history).length)
+  have projectedCut : projectRecords 0 history = (projectRecords 0 active.issued).take (records history).length := by
+    have ordered := records_projection_prefix basis 0
+    have same := take_of_prefix ordered (Nat.le_refl (projectRecords 0 history).length)
+    rw [List.take_length] at same
+    simpa only [records_projection_length] using same
+  apply decide_eq_true
+  change (((projectRecords 0 history).drop (first - 1)).take batch.length) = _
+  rw [projectedCut, List.drop_take, projected_holder_drop reached ready own]
+  simp only [← List.map_take]
+  congr 1
+  change (((records history).drop (first - 1)).take batch.length) = batch at exactBatch
+  rwa [rawCut, List.drop_take] at exactBatch
+
+/-- Admission attributes the future acknowledgement to this call's ticket,
+record positions, and writer epoch. The cut is still subject to publication. -/
+theorem projected_admitted_append {g : Genesis} {state : ImplState Logkeeper.Contract.Bytes}
+    (safe : Inv g state) (session actor : Nat) (ballot : Ballot) (current : Holder.State Logkeeper.Contract.Bytes)
+    (present : state.holders ballot = some current) (ticket first : Nat) (batch : List Logkeeper.Contract.Bytes)
+    (discipline : WriterDiscipline (state.submit session actor ballot current ticket first batch).writers)
+    (openHolder : current.closed = false) (accepted : Holder.refusal current first batch = none)
+    (holding : Holder.holding current.moving = false) (unused : current.waiting.lookup ticket = none) :
+    let after := state.submit session actor ballot current ticket first batch
+    let next := (Holder.submit current ticket first batch).1
+    let last := first + batch.length - 1
+    let span : Holder.Span := ⟨Holder.recordIndex next.issued first, Holder.recordIndex next.issued last + 1, last⟩
+    after.holders ballot = some next ∧ next.waiting.lookup ticket = some (.submit span) ∧
+      Logkeeper.Contract.acknowledgedRecords
+        (.live (projectLive after.kernel (next.issued.take span.stop) next.floor)) ballot.epoch first batch = true := by
+  let after := state.submit session actor ballot current ticket first batch
+  let next := (Holder.submit current ticket first batch).1
+  let last := first + batch.length - 1
+  let span : Holder.Span := ⟨Holder.recordIndex next.issued first, Holder.recordIndex next.issued last + 1, last⟩
+  have currentReady := safe.holders ballot current present
+  have own := holder_admitted_first_owned safe.reachable currentReady first batch accepted
+  have sameOwn : next.firstOwnLsn = current.firstOwnLsn :=
+    (holder_submit_enqueues_span current ticket first batch openHolder accepted holding unused).2.1
+  have ownOffset : next.firstOwnLsn - 1 ≤ first - 1 := Nat.sub_le_sub_right (sameOwn.symm ▸ own) 1
+  have registered : after.holders ballot = some next := by simp [after, next, ImplState.submit, System.replace]
+  have safeAfter := (impl_submit_refines safe session actor ballot current present ticket first batch discipline).1
+  have nextReady := safeAfter.holders ballot next registered
+  obtain ⟨waiting, _, _, stored⟩ := holder_submit_span_records current ticket first batch
+    openHolder accepted holding unused
+  refine ⟨registered, waiting, ?_⟩
+  exact nextReady.ballot ▸ projected_append_acknowledgement safeAfter.reachable nextReady span.stop first next.floor
+    batch ownOffset stored
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem acknowledged_records_extend {earlier later : Logkeeper.Contract.Stream} {epoch first : Nat}
+    {batch : List Logkeeper.Contract.Bytes} (ordered : earlier.log <+: later.log)
+    (before : Logkeeper.Contract.acknowledgedRecords earlier epoch first batch = true) :
+    Logkeeper.Contract.acknowledgedRecords later epoch first batch = true := by
+  let offset := first - 1
+  have original : ((earlier.log.drop offset).take batch.length) = batch.map (epoch, ·) := of_decide_eq_true before
+  have enough : batch.length ≤ (earlier.log.drop offset).length := by
+    have length := congrArg List.length original
+    rw [List.length_map] at length
+    exact length ▸ List.length_take_le' _ _
+  have tails : earlier.log.drop offset <+: later.log.drop offset := by
+    obtain ⟨suffix, extension⟩ := ordered
+    rw [← extension, List.drop_append]
+    exact List.prefix_append _ _
+  apply decide_eq_true
+  change ((later.log.drop offset).take batch.length) = _
+  rw [← take_of_prefix tails enough]
+  exact original
+
+/-- A later Seal covers every earlier chosen append and preserves the epoch
+on those records, even when it adopts them under a new holder. -/
+theorem projected_seal_keeps_prior_ack {g : Genesis} {s : System Logkeeper.Contract.Bytes} {earlier later : Ballot}
+    {history installed : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (chosen : Chosen g s earlier history) (seeds : s.seed later = some installed) (newer : earlier.epoch < later.epoch)
+    (oldFloor newFloor first : Nat) (batch : List Logkeeper.Contract.Bytes)
+    (acknowledged : Logkeeper.Contract.acknowledgedRecords (.live (projectLive s history oldFloor))
+      earlier.epoch first batch = true) :
+    Logkeeper.Contract.acknowledgedRecords (.live (projectLive s installed newFloor))
+      earlier.epoch first batch = true := by
+  have covers := (seal_covers reached seeds chosen newer).trans (List.dropLast_prefix installed)
+  exact acknowledged_records_extend (earlier := .live (projectLive s history oldFloor))
+    (records_projection_prefix covers 0) acknowledged
 
 /-- Exact, stable projection for the latest Seal in a committed cut. -/
 theorem projectSeal_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}

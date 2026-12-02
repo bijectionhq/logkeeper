@@ -3735,7 +3735,7 @@ private theorem no_seal_in_links {tail : List (Entry Payload)}
       have same : marker = .seal epoch size proposal tenure := Option.some.inj body
       exact clean epoch size proposal tenure (same ▸ present)
 
-private theorem issued_seed_tail {g : Genesis} {s : System Payload} {b : Ballot}
+theorem issued_seed_tail {g : Genesis} {s : System Payload} {b : Ballot}
     {seed : List (Entry Payload)} (reached : Reachable g s) (seeded : s.seed b = some seed) :
     ∃ tail, s.issued b = seed ++ tail ∧
       ∀ epoch size proposal tenure, Entry.link (.seal epoch size proposal tenure) ∉ tail := by
