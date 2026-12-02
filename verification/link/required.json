@@ -47,6 +47,12 @@
       "link_tenure_admits",
       "link_trim_admits"
     ],
+    "stream_accept_wire": [
+      "link_accept_layout"
+    ],
+    "stream_chain": [
+      "link_true_of"
+    ],
     "stream_repair": [
       "link_decide_reports",
       "link_decide_retries",
@@ -92,12 +98,6 @@
     "kernel_seal": [
       "link_seal_phase_next",
       "link_seal_report"
-    ],
-    "stream_accept_wire": [
-      "link_accept_layout"
-    ],
-    "stream_chain": [
-      "link_true_of"
     ],
     "stream_checkpoint": [
       "link_checkpoint_step"
