@@ -707,11 +707,11 @@ linked end to end) and records the result in `verification/link/README.md`.
 
 ### D.4 Verus-to-Lean link equivalences (`verification/link/areas/<area>/`, after W8 splits the registry)
 
-This is a **closed list** (CE-I-6). The "Gate" column is what each area's acceptance gate
-requires: exactly these links in `areas/<area>/controls.json`, each with a Verus-side and a
-Lean-side control. The scalar or per-arm form is the gate because it is what the translator
-supports today (`verification/link/README.md`, "the single result postcondition"). The
-"Stretch" column is attempted only if the W8.0 spike succeeds, and is never a gate in this wave.
+The "Gate" column sets **a floor** for each area's acceptance gate. The registry includes every
+listed link. Each registered link has a Verus-side and a Lean-side control that fails in its
+named equivalence. The scalar or per-arm form matches the translator's single-result
+postcondition support (`verification/link/README.md`). The W8.0 spike qualified the "Stretch"
+column for implementation. Each stretch link joins the gate when it lands.
 
 | Area | Gate links (Verus `spec_*` ↔ Lean) | Stretch |
 | --- | --- | --- |
@@ -1421,7 +1421,7 @@ stated reason. Findings that change a product guarantee are owner decisions in s
 | CE-I-3 | important | Boundary step tables give other owners | Fixed | G.2b maps every boundary step to a W; G.2 supersedes. | G.2b |
 | CE-I-4 | important | Ownership overlaps | Fixed | G.2c resolves each row. | G.2c |
 | CE-I-5 | important | Retirements without owner | Fixed | Step R (W8) with the full list, absence script and deploy test; `verified_ensemble` re-pointed to RTDB. | G.2 R, E10, E31 |
-| CE-I-6 | important | Verus/link targets too large for the toolchain | Fixed | W8.0 spike; closed D.4 list with scalar/per-arm gate links and whole-function stretch; vstd-only kernel types; `H(genesis)` check in the shell. | D.3, D.4, X23, G.2 W8.0 |
+| CE-I-6 | important | Verus/link targets too large for the toolchain | Fixed | W8.0 spike; D.4 floor of scalar/per-arm gate links, extended by landed whole-function links; vstd-only kernel types; `H(genesis)` check in the shell. | D.3, D.4, X23, G.2 W8.0 |
 | CE-I-7 | important | Log representation and retry check contradictory | Fixed | As CS-S3: `LogView`, byte comparison. | X20 |
 | CE-I-8 | important | Gates that cannot run or be checked | Fixed | Power-cut is a human release qualification; every control is a runner entry; `check_journal_wire.py` runs at S; `globs`; explicit area list; named scripts (`run_decide_replay.py`, `attest_exec`), line-count rule; conditional clauses moved to G.4a. | D.5, G.2, G.4a, G.4b |
 | CE-I-9 | important | Host, toolchain, evidence unspecified | Fixed | G.0 host sheet, `probe.sh`, `LK_TOOLS`, shared target dir, `gate.py` evidence bundle, no `[skip ci]`. Tool paths on M1/M4 are probed by W8.0, not assumed. | G.0 |
