@@ -43,6 +43,7 @@
       "link_observe_activity",
       "link_promise_admits",
       "link_role_allows",
+      "link_step",
       "link_tenure_admits",
       "link_trim_admits"
     ],
