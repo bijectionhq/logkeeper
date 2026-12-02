@@ -1,6 +1,7 @@
 //! A durable keeper for many streams. The keeper serializes decisions and WAL
 //! rounds, and signs each round's committed statements once.
 mod admission;
+pub(crate) mod attest;
 mod chain;
 mod checkpoint;
 mod checkpoint_bytes;

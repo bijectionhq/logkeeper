@@ -1,4 +1,4 @@
-use crate::production::*;
+use crate::{attest, plan, production::*};
 use vstd::prelude::*;
 
 verus! {
@@ -75,6 +75,40 @@ pub fn a_committed_link_is_never_replaced(index: u64, chain_head: u64) {
     assert(index <= chain_head ==> !differing);
     let identical = may_replace_link(index, chain_head, true);
     assert(identical);
+}
+
+pub fn a_keeper_attests_only_prefixes_of_its_committed_cut(
+    size: u64, link: u64, head: u64, chain_head: u64, cut_ok: bool,
+    stream_matches: bool, root_matches: bool, digest_matches: bool,
+) {
+    let attests = attest::true_of(
+        size, link, head, chain_head, cut_ok, stream_matches, root_matches, digest_matches,
+    );
+    assert(attests ==> size <= head && link <= chain_head);
+    assert(attests ==> cut_ok && stream_matches && root_matches && digest_matches);
+    assert(size == head && link == chain_head && cut_ok && stream_matches
+        && root_matches && digest_matches ==> attests);
+}
+
+pub fn a_keeper_signs_only_committed_canonical_link_cuts(
+    signed: u64, index: u64, chain_head: u64, size: u64, at: u64,
+) {
+    let signs = attest::canonical_link_cut(signed, index, chain_head, size, at);
+    assert(signs ==> index <= chain_head);
+    assert(signs ==> signed < index && size == at);
+}
+
+pub fn trim_preserves_the_newly_discarded_leaf_prefix(through: u64, durable_leaves: u64) {
+    let may_trim = plan::leaves_cover(through, durable_leaves);
+    assert(may_trim ==> through <= durable_leaves);
+}
+
+pub fn a_keeper_destroys_only_unreferenced_certified_keys(
+    newest: bool, referenced: bool, certified: bool,
+) {
+    let destroys = attest::may_destroy_key(newest, referenced, certified);
+    assert(destroys ==> !referenced);
+    assert(destroys ==> !newest && certified);
 }
 
 }

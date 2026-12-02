@@ -2039,3 +2039,310 @@ fn reads_reach_a_stored_certified_head_above_the_head() {
         );
     }
 }
+
+mod authenticated {
+    use std::{fs, io};
+
+    use journal_history::{
+        JournalId, KeeperId, LinkIndex, Lsn, Signer,
+        attest::{
+            Certificate, CertifiedLink, Committed, Leaf,
+            merkle::{self, Sha256Tree},
+            sign_round as sign_attest, verify_certificate,
+        },
+        kernel::{Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Tenure},
+    };
+
+    use crate::stream::{
+        keeper::{
+            attest::{HistoryKeyring, sign_round, statements},
+            chain::authenticated::{Chain, StoreImage},
+            round::authenticated::Shares,
+        },
+        kwire::Certified,
+    };
+
+    const LOCAL: KeeperId = KeeperId(1);
+
+    fn setup() -> (tempfile::TempDir, HistoryKeyring, Genesis, [Link; 2]) {
+        let directory = tempfile::tempdir().unwrap();
+        let old_path = directory.path().join("history-old.pk8");
+        let new_path = directory.path().join("history-new.pk8");
+        let (old, old_pkcs8) = Signer::generate();
+        let (new, new_pkcs8) = Signer::generate();
+        fs::write(&old_path, old_pkcs8).unwrap();
+        fs::write(&new_path, new_pkcs8).unwrap();
+        let keys = HistoryKeyring::open(&[old_path, new_path], &[]).unwrap();
+        let genesis = Genesis {
+            journal: JournalId(1),
+            creator: [4; 32],
+            nonce: 1,
+            roster_at: Lsn(0),
+            params: Params {
+                n: 3,
+                quiet_ms: QUIET_MIN_MS,
+                quota_bytes: 4096,
+                max_record_bytes: 1024,
+                max_batch_bytes: 2048,
+            },
+            members: vec![
+                (
+                    Member {
+                        keeper: LOCAL,
+                        key: old.public_key(),
+                    },
+                    "a".into(),
+                ),
+                (
+                    Member {
+                        keeper: KeeperId(2),
+                        key: Signer::from_seed(&[2; 32]).public_key(),
+                    },
+                    "b".into(),
+                ),
+                (
+                    Member {
+                        keeper: KeeperId(3),
+                        key: [3; 32],
+                    },
+                    "c".into(),
+                ),
+            ],
+        };
+        let links = [
+            Link {
+                epoch: 1,
+                at: Lsn(0),
+                kind: LinkKind::Seal {
+                    proposal: 1,
+                    tenure: Tenure::Writer,
+                },
+            },
+            Link {
+                epoch: 1,
+                at: Lsn(1),
+                kind: LinkKind::Reconfigure {
+                    slot: 0,
+                    member: Member {
+                        keeper: LOCAL,
+                        key: new.public_key(),
+                    },
+                    zone: "a".into(),
+                    roster_at: Lsn(1),
+                },
+            },
+        ];
+        (directory, keys, genesis, links)
+    }
+
+    #[test]
+    fn control_nv20_canonical_cut_waits_for_link_commit() -> io::Result<()> {
+        let (_directory, keys, genesis, log) = setup();
+        let chain = Chain::new(&genesis, &log, Lsn(1), LinkIndex(1)).unwrap();
+        let items = statements(&chain, LOCAL, &keys, LinkIndex(0), true, |lsn| {
+            Ok(Some([lsn.0 as u8; 32]))
+        })?;
+        let signed = sign_round(LOCAL, &keys, &items);
+        assert_eq!(signed.len(), 2);
+        assert!(
+            signed
+                .iter()
+                .all(|share| share.certificate.statement.link == LinkIndex(1))
+        );
+        let mut shares = Shares::default();
+        shares.keep(&chain, signed);
+        assert_eq!(shares.observed(&chain)[0].statement.size, 1);
+        let links = shares.links(&StoreImage::default(), LinkIndex(0));
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].link.index, LinkIndex(1));
+        assert_eq!(links[0].root, [0; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn control_nv21_a_missing_durable_leaf_blocks_trim_and_attestation() -> io::Result<()> {
+        let (_directory, keys, genesis, log) = setup();
+        let chain = Chain::new(&genesis, &log, Lsn(1), LinkIndex(2)).unwrap();
+        assert!(!crate::stream::keeper::plan::leaves_cover(chain.head.0, 0));
+        let items = statements(&chain, LOCAL, &keys, LinkIndex(0), true, |_| Ok(None))?;
+        assert!(sign_round(LOCAL, &keys, &items).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_signs_the_same_cut_in_both_roles() -> io::Result<()> {
+        let (_directory, keys, genesis, log) = setup();
+        let chain = Chain::new(&genesis, &log, Lsn(1), LinkIndex(2)).unwrap();
+        let items = statements(&chain, LOCAL, &keys, LinkIndex(1), true, |_| {
+            Ok(Some([8; 32]))
+        })?;
+        let mut signed = sign_round(LOCAL, &keys, &items);
+        signed.sort_by_key(|share| share.governs);
+        assert_eq!(signed.len(), 2);
+        assert_eq!(signed[0].governs, LinkIndex(1));
+        assert_eq!(signed[1].governs, LinkIndex(2));
+        assert_eq!(
+            signed[0].certificate.statement,
+            signed[1].certificate.statement
+        );
+        assert_ne!(
+            signed[0].certificate.shares[0].signature,
+            signed[1].certificate.shares[0].signature
+        );
+        let peer = Signer::from_seed(&[2; 32]);
+        for signed in signed {
+            let Certificate {
+                statement,
+                mut shares,
+            } = signed.certificate;
+            shares.extend(sign_attest(&peer, KeeperId(2), &[statement]));
+            verify_certificate(chain.ensemble(signed.governs), &statement, &shares).unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_signature_covers_multiple_streams_in_a_keeper_round() -> io::Result<()> {
+        let (_directory, keys, genesis, log) = setup();
+        let other_genesis = Genesis {
+            nonce: genesis.nonce + 1,
+            ..genesis.clone()
+        };
+        let first = Chain::new(&genesis, &log[..1], Lsn(0), LinkIndex(1)).unwrap();
+        let advanced = Chain::new(&genesis, &log[..1], Lsn(1), LinkIndex(1)).unwrap();
+        let second = Chain::new(&other_genesis, &log[..1], Lsn(0), LinkIndex(1)).unwrap();
+        let root = merkle::root::<Sha256Tree>(&[]);
+        let mut items = statements(&first, LOCAL, &keys, LinkIndex(0), true, |_| Ok(Some(root)))?;
+        items.extend(statements(
+            &second,
+            LOCAL,
+            &keys,
+            LinkIndex(0),
+            true,
+            |_| Ok(Some(root)),
+        )?);
+        items.extend(statements(
+            &advanced,
+            LOCAL,
+            &keys,
+            LinkIndex(1),
+            true,
+            |_| Ok(Some(Leaf::new(b"record").hash())),
+        )?);
+        let signed = sign_round(LOCAL, &keys, &items);
+        assert_eq!(signed.len(), 5);
+        let first_share = &signed[0].certificate.shares[0];
+        for item in &signed {
+            let share = &item.certificate.shares[0];
+            assert_eq!(share.signature, first_share.signature);
+            assert_eq!(share.round_size, 3, "identical cuts share one leaf");
+        }
+        for chain in [&first, &second, &advanced] {
+            assert_eq!(
+                signed
+                    .iter()
+                    .filter_map(|share| share.head_for(chain))
+                    .count(),
+                1
+            );
+        }
+        let mut shares = Shares::default();
+        for item in signed.into_iter().rev() {
+            let chain = if item.head_for(&advanced).is_some() {
+                &advanced
+            } else {
+                &first
+            };
+            shares.keep(chain, [item]);
+        }
+        assert_eq!(shares.observed(&advanced).len(), 1);
+        assert!(shares.observed(&first).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn store_keeps_the_latest_committed_cut_and_retirement_needs_complete_links() {
+        let (_directory, mut keys, genesis, log) = setup();
+        let before = Chain::new(&genesis, &log, Lsn(1), LinkIndex(1)).unwrap();
+        let chain = Chain::new(&genesis, &log, Lsn(1), LinkIndex(2)).unwrap();
+        let head = |view: &Chain| Certificate {
+            statement: Committed {
+                stream: view.stream,
+                size: view.head.0,
+                root: [8; 32],
+                link: view.committed_link,
+                digest: view.digest(view.committed_link).unwrap(),
+            },
+            shares: Vec::new(),
+        };
+        let old = genesis.members[0].0.key;
+        let local = keys.signer(&old).unwrap();
+        let peer = Signer::from_seed(&[2; 32]);
+        let links = (1..=2)
+            .map(|index| {
+                let mut certified = CertifiedLink {
+                    link: chain.link(LinkIndex(index)).unwrap().clone(),
+                    root: [index as u8; 32],
+                    shares: Vec::new(),
+                };
+                let statement = certified.statement().unwrap();
+                certified
+                    .shares
+                    .extend(sign_attest(local, LOCAL, &[statement]));
+                certified
+                    .shares
+                    .extend(sign_attest(&peer, KeeperId(2), &[statement]));
+                certified
+            })
+            .collect::<Vec<_>>();
+        let attachment = Certified {
+            head: head(&chain),
+            links,
+        };
+        let mut store = StoreImage::default();
+        store.store_certified(&before, attachment.clone());
+        assert!(store.head().is_none());
+        assert_eq!(store.links().count(), 1);
+        assert!(
+            !store
+                .retirement_evidence(&before, LOCAL, &old)
+                .required_links_certified
+        );
+
+        let missing = store.retirement_evidence(&chain, LOCAL, &old);
+        assert!(!missing.tail_references_key);
+        assert!(!missing.required_links_certified);
+        keys.retire_unreferenced(|key| store.retirement_evidence(&chain, LOCAL, key))
+            .unwrap();
+        assert!(keys.signer(&old).is_some());
+
+        store.store_certified(&chain, attachment.clone());
+        store.store_certified(
+            &chain,
+            Certified {
+                head: head(&before),
+                links: Vec::new(),
+            },
+        );
+        assert_eq!(store.head(), Some(&attachment.head));
+        let mut forged = attachment;
+        forged.links[1].shares[0].signature[0] ^= 1;
+        let mut incomplete = StoreImage::default();
+        incomplete.store_certified(&chain, forged.clone());
+        assert!(
+            !incomplete
+                .retirement_evidence(&chain, LOCAL, &old)
+                .required_links_certified
+        );
+        store.store_certified(&chain, forged);
+        assert!(
+            store
+                .retirement_evidence(&chain, LOCAL, &old)
+                .required_links_certified
+        );
+        keys.retire_unreferenced(|key| store.retirement_evidence(&chain, LOCAL, key))
+            .unwrap();
+        assert!(keys.signer(&old).is_none());
+        assert_eq!(keys.destroyed(), 1);
+    }
+}

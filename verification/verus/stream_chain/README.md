@@ -1,8 +1,20 @@
 # Stream chain verification
 
-`proof.rs` imports the shipped `src/stream/keeper/chain.rs`. The harness verifies
-the keeper's chain rules from `verification/writer-driven-endgame.md`, sections
-3.1, 4.4 and 4.5:
+`proof.rs` imports the shipped `src/stream/keeper/{attest,chain,plan}.rs`.
+The checks cover attestation and its durable leaf prerequisite from
+`verification/kernel/README.md` §B.4–B.5.
+
+- `true_of` requires a cut at or below both coordinates of the committed view.
+  The cut, stream, root and chain digest must match the keeper's local prefix.
+- `canonical_link_cut` permits a link candidate only when it is newly committed
+  and its record coordinate equals the link's position.
+- `leaves_cover` refuses trim past the durable leaf prefix. The NV21 control
+  allows a single missing leaf and fails the independent trim law.
+- `may_destroy_key` requires a superseded key, no chain tail that names it, and
+  complete durable certificates for the links it was required to certify.
+
+The legacy rules below come from `verification/writer-driven-endgame.md`
+§§3.1, 4.4 and 4.5.
 
 - **Accept rule.** A link continues the chain tail with the previous digest, sits at
   the record tail and follows no `Delete` (`link_follows`); an `Append` link carries
@@ -22,9 +34,8 @@ the keeper's chain rules from `verification/writer-driven-endgame.md`, sections
   moves the ensemble is stale (`stale`); a committed link is never replaced (`may_replace_link`).
 
 `laws.rs` states the independent checks. Each control changes one shipped
-function and its contract together, so production still verifies and the
-matching law fails. The Lean model of reconfiguration is P4's
-(`StreamReconfiguration`); until it lands the laws have no Lean counterpart.
+function and its contract together. The changed function verifies, and the
+matching independent law fails.
 
 The Rust tests in `src/stream/keeper/tests/chain.rs` exercise the full rules:
 link acceptance, round shares, the tombstone, join, discard, proof reads and

@@ -114,6 +114,226 @@ pub(crate) fn may_replace_link(index: u64, chain_head: u64, identical: bool) -> 
 pub(super) use implementation::*;
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) mod authenticated {
+    use std::collections::BTreeMap;
+
+    use journal_history::{
+        Digest, KeeperId, LinkIndex, Lsn, ProofError, StreamId,
+        attest::{self, Certificate, CertifiedLink, Committed, Link},
+        kernel::{
+            Ensemble, Genesis, Link as KernelLink,
+            authority::{self, Prefix},
+        },
+    };
+
+    use crate::stream::kwire::Certified;
+
+    use super::super::attest::KeyRetirementEvidence;
+
+    /// The history coordinates of one durable keeper log. Its accepted links
+    /// also identify keys that must be kept while a move is still in flight.
+    pub(crate) struct Chain {
+        pub stream: StreamId,
+        pub head: Lsn,
+        pub committed_link: LinkIndex,
+        ats: Vec<Lsn>,
+        digests: Vec<Digest>,
+        links: Vec<Link>,
+        placements: Vec<(LinkIndex, Ensemble)>,
+    }
+
+    impl Chain {
+        pub(crate) fn new<'a>(
+            genesis: &Genesis,
+            entries: impl IntoIterator<Item = &'a KernelLink>,
+            head: Lsn,
+            committed_link: LinkIndex,
+        ) -> Result<Self, ProofError> {
+            let mut prefix = Prefix::from_genesis(genesis);
+            let stream = genesis.stream_id()?;
+            let genesis_digest = genesis.digest()?;
+            let mut chain = Self {
+                stream,
+                head,
+                committed_link,
+                ats: Vec::new(),
+                digests: vec![genesis_digest],
+                links: Vec::new(),
+                placements: vec![(LinkIndex(0), prefix.ensemble.clone())],
+            };
+            for entry in entries {
+                if entry.at < prefix.head || prefix.ended.is_some_and(|end| entry.at != end) {
+                    return Err(ProofError::Link);
+                }
+                prefix.head = entry.at;
+                if !prefix.push_link(entry) {
+                    return Err(ProofError::Link);
+                }
+                let index = LinkIndex(chain.links.len() as u64 + 1);
+                let previous = *chain.digests.last().expect("genesis digest");
+                let link = Link {
+                    stream,
+                    index,
+                    previous,
+                    entry: entry.clone(),
+                };
+                chain.digests.push(link.digest()?);
+                chain.ats.push(entry.at);
+                chain.links.push(link);
+                let (_, placed) = chain.placements.last().expect("genesis ensemble");
+                if &prefix.ensemble != placed {
+                    chain.placements.push((index, prefix.ensemble.clone()));
+                }
+            }
+            if !authority::cut_ok(&chain.ats, head, committed_link) {
+                return Err(ProofError::Head);
+            }
+            Ok(chain)
+        }
+
+        pub(crate) fn cut_ok(&self, size: Lsn, link: LinkIndex) -> bool {
+            // The constructor checks that committed_link is within the link vector.
+            authority::cut_ok(&self.ats[..self.committed_link.0 as usize], size, link)
+        }
+
+        pub(crate) fn digest(&self, link: LinkIndex) -> Option<Digest> {
+            self.digests.get(usize::try_from(link.0).ok()?).copied()
+        }
+
+        pub(crate) fn link(&self, index: LinkIndex) -> Option<&Link> {
+            self.links
+                .get(usize::try_from(index.0.checked_sub(1)?).ok()?)
+        }
+
+        pub(crate) fn ensemble(&self, index: LinkIndex) -> &Ensemble {
+            let end = self.placements.partition_point(|(at, _)| *at <= index);
+            &self.placements[end - 1].1
+        }
+
+        pub(crate) fn key(&self, keeper: KeeperId, link: LinkIndex) -> Option<Digest> {
+            self.ensemble(link)
+                .iter()
+                .find_map(|(member, _)| (member.keeper == keeper).then_some(member.key))
+        }
+
+        fn contains_statement(&self, statement: &Committed) -> bool {
+            let size = Lsn(statement.size);
+            statement.stream == self.stream
+                && size <= self.head
+                && self.cut_ok(size, statement.link)
+                && self.digest(statement.link) == Some(statement.digest)
+        }
+
+        pub(crate) fn is_head(&self, statement: &Committed) -> bool {
+            statement.stream == self.stream
+                && statement.size == self.head.0
+                && statement.link == self.committed_link
+                && self.digest(statement.link) == Some(statement.digest)
+        }
+    }
+
+    /// Certificate material is persisted alongside the kernel image. It has
+    /// no effect on a kernel transition. Only proof readers and key retirement
+    /// consume it.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct StoreImage {
+        head: Option<Certificate>,
+        links: BTreeMap<LinkIndex, CertifiedLink>,
+    }
+
+    impl StoreImage {
+        pub(crate) fn head(&self) -> Option<&Certificate> {
+            self.head.as_ref()
+        }
+
+        #[cfg(feature = "testing")]
+        pub(crate) fn forge_head(&mut self, certificate: Certificate) {
+            self.head = Some(certificate);
+        }
+
+        pub(crate) fn links(&self) -> impl Iterator<Item = &CertifiedLink> {
+            self.links.values()
+        }
+
+        /// Install only local, committed coordinates. Cryptographic material
+        /// stays opaque here and does not affect the Accept reply.
+        pub(crate) fn store_certified(&mut self, chain: &Chain, attachment: Certified) {
+            self.store_head(chain, attachment.head);
+            self.store_links(chain, attachment.links);
+        }
+
+        pub(crate) fn from_durable_parts(
+            chain: &Chain,
+            head: Option<Certificate>,
+            links: Vec<CertifiedLink>,
+        ) -> Self {
+            let mut store = Self::default();
+            if let Some(head) = head {
+                store.store_head(chain, head);
+            }
+            store.store_links(chain, links);
+            store
+        }
+
+        fn store_head(&mut self, chain: &Chain, head: Certificate) {
+            let incoming = &head.statement;
+            if chain.contains_statement(incoming)
+                && self.head.as_ref().is_none_or(|old| {
+                    let old = &old.statement;
+                    incoming.size >= old.size
+                        && incoming.link >= old.link
+                        && (incoming.size > old.size || incoming.link > old.link)
+                })
+            {
+                self.head = Some(head);
+            }
+        }
+
+        fn store_links(&mut self, chain: &Chain, links: Vec<CertifiedLink>) {
+            for link in links {
+                if chain.link(link.link.index) == Some(&link.link)
+                    && link.link.index <= chain.committed_link
+                {
+                    // This slot is append-only. A later opaque attachment
+                    // cannot displace evidence already used to retire a key.
+                    self.links.entry(link.link.index).or_insert(link);
+                }
+            }
+        }
+
+        pub(crate) fn retirement_evidence(
+            &self,
+            chain: &Chain,
+            keeper: KeeperId,
+            key: &Digest,
+        ) -> KeyRetirementEvidence {
+            let tail = LinkIndex(chain.links.len() as u64);
+            let tail_references_key = chain.key(keeper, tail).as_ref() == Some(key);
+            let required_links_certified = chain.links.iter().all(|link| {
+                let before = LinkIndex(link.index.0 - 1);
+                if chain.key(keeper, before).as_ref() != Some(key) {
+                    return true;
+                }
+                self.links.get(&link.index).is_some_and(|stored| {
+                    stored.statement().ok().is_some_and(|statement| {
+                        attest::verify_certificate(
+                            chain.ensemble(before),
+                            &statement,
+                            &stored.shares,
+                        )
+                        .is_ok()
+                    })
+                })
+            });
+            KeyRetirementEvidence {
+                tail_references_key,
+                required_links_certified,
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod implementation {
     use std::{io, sync::Arc};
 

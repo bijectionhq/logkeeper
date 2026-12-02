@@ -1,14 +1,41 @@
 {
-  "summary": "Verify the keeper's chain rules: link acceptance, the publication cut, signing only committed facts, admission and staleness.",
+  "summary": "Verify the keeper's committed attestation, key destruction, and legacy chain rules.",
   "flags": [
     "--no-external-by-default",
     "--verify-module",
     "production",
     "--verify-module",
+    "attest",
+    "--verify-module",
+    "plan",
+    "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 19,
+  "min_verified_functions": 25,
   "controls": {
+    "nv21-trim-before-leaf-durability": {
+      "defect": "Trim may publish while the final discarded record still lacks a durable leaf.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/plan.rs",
+          "find": "ensures out == (through <= leaves_durable)",
+          "replace": "ensures out == (through <= leaves_durable || through as int - 1 == leaves_durable as int)"
+        },
+        {
+          "file": "src/stream/keeper/plan.rs",
+          "find": "    through <= leaves_durable\n}",
+          "replace": "    through <= leaves_durable || through > 0 && through - 1 == leaves_durable\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "trim_preserves_the_newly_discarded_leaf_prefix",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
     "link-after-delete": {
       "defect": "A link may follow a Delete.",
       "mutate": [
@@ -30,7 +57,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "link-off-the-record-tail": {
       "defect": "A link may sit away from the record tail.",
@@ -53,7 +80,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "append-link-ignores-epoch": {
       "defect": "An Append link may carry another epoch.",
@@ -76,7 +103,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "cut-ignores-later-links": {
       "defect": "A publication may leave a link below its head above the chain head.",
@@ -99,7 +126,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "sign-the-accepted-tail": {
       "defect": "A keeper signs its accepted tail.",
@@ -122,7 +149,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "sign-head-as-outsider": {
       "defect": "A keeper outside the ensemble signs a head.",
@@ -145,7 +172,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "sign-uncommitted-link": {
       "defect": "A keeper signs a link above its chain head.",
@@ -168,7 +195,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "admit-short-tail": {
       "defect": "A learner admits itself before holding the assigned tail.",
@@ -191,7 +218,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "seal-ignores-chain-head": {
       "defect": "A seal behind the committed chain is accepted.",
@@ -214,7 +241,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
     },
     "replace-committed-link": {
       "defect": "A Sync replaces a committed link.",
@@ -237,7 +264,99 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 18
+      "min_verified_functions": 24
+    },
+    "nv19-attest-the-accepted-tail": {
+      "defect": "The attester admits a record coordinate beyond its committed head.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    size <= head && link <= chain_head && cut_ok && stream_matches && root_matches && digest_matches\n)))]",
+          "replace": "    link <= chain_head && cut_ok && stream_matches && root_matches && digest_matches\n)))]"
+        },
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    size <= head && link <= chain_head && cut_ok && stream_matches && root_matches && digest_matches\n}",
+          "replace": "    link <= chain_head && cut_ok && stream_matches && root_matches && digest_matches\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_keeper_attests_only_prefixes_of_its_committed_cut",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
+    "nv20-attest-an-uncommitted-link": {
+      "defect": "The round includes the canonical cut of an uncommitted link.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    signed < index && index <= chain_head && size == at\n)))]",
+          "replace": "    signed < index && size == at\n)))]"
+        },
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    signed < index && index <= chain_head && size == at\n}",
+          "replace": "    signed < index && size == at\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_keeper_signs_only_committed_canonical_link_cuts",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
+    "nv23-destroy-a-referenced-key": {
+      "defect": "The keeper may destroy a key a chain tail still names.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    !newest && !tail_references_key && required_links_certified\n)))]",
+          "replace": "    !newest && required_links_certified\n)))]"
+        },
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    !newest && !tail_references_key && required_links_certified\n}",
+          "replace": "    !newest && required_links_certified\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_keeper_destroys_only_unreferenced_certified_keys",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
+    "destroy-without-complete-link-certificates": {
+      "defect": "The keeper may destroy a key before its link certificates are complete.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    !newest && !tail_references_key && required_links_certified\n)))]",
+          "replace": "    !newest && !tail_references_key\n)))]"
+        },
+        {
+          "file": "src/stream/keeper/attest.rs",
+          "find": "    !newest && !tail_references_key && required_links_certified\n}",
+          "replace": "    !newest && !tail_references_key\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_chain/laws.rs",
+          "function": "a_keeper_destroys_only_unreferenced_certified_keys",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
     }
   }
 }

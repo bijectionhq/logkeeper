@@ -567,6 +567,15 @@ fn family(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
+pub(crate) fn render_destroyed_history_keys(out: &mut String, destroyed: usize) {
+    gauge(
+        out,
+        "logkeeper_history_keys_destroyed",
+        "Configured history key files whose retirement completed durably.",
+        destroyed as u64,
+    );
+}
+
 fn gauge(out: &mut String, name: &str, help: &str, value: u64) {
     family(out, name, "gauge", help);
     let _ = writeln!(out, "{name} {value}");
