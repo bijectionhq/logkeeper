@@ -1,0 +1,188 @@
+{
+  "summary": "Check the production first-due trigger, probe evidence, spare eligibility and custody decision.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 28,
+  "controls": {
+    "NR1-seal-before-spare": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "    if !has_destination {\n        return Some(Action::Degraded);\n    }",
+          "replace": "    if !has_destination && any_active {\n        return Some(Action::Degraded);\n    }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "preflight",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "preflight",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR2-seal-at-max": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n        Some(max_epoch + 1)\n",
+          "replace": "\n        Some(max_epoch)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "next_epoch",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR3-silent-is-quiet": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "    probe.member && matches!(probe.view, Some(view) if view.idle_ms >= quiet_ms)",
+          "replace": "    probe.member && !matches!(probe.view, Some(view) if view.idle_ms < quiet_ms)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "quiet_witness",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR4-ignore-learners": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n    matches!(probe.view, Some(view) if view.idle_ms < quiet_ms)",
+          "replace": "\n    probe.member && matches!(probe.view, Some(view) if view.idle_ms < quiet_ms)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "active_witness",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR5-reseal-on-fenced": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n        Some(SealResult::Fenced { .. } | SealResult::Active) => Action::Active,",
+          "replace": "\n        Some(SealResult::Fenced { .. }) if max_epoch < u64::MAX => Action::Seal { epoch: max_epoch + 1 },\n        Some(SealResult::Fenced { .. } | SealResult::Active) => Action::Active,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "action",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR6-fresh-epoch-on-unavailable": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n        Some(SealResult::Unavailable) if retry_same(has_attempt, retries_left) => Action::RetrySame,",
+          "replace": "\n        Some(SealResult::Unavailable) if retry_same(has_attempt, retries_left) && max_epoch < u64::MAX => Action::Seal { epoch: max_epoch + 1 },\n        Some(SealResult::Unavailable) if retry_same(has_attempt, retries_left) => Action::RetrySame,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "action",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR7-quorum-off-by-one": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n    majority(n as u8, count)\n",
+          "replace": "\n    count >= n / 2\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "has_quorum",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR8-notfound-not-lost": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n        MemberStatus::NotFound => Some(DueKind::Lost),",
+          "replace": "\n        MemberStatus::NotFound => None,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "due_kind",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR9-retired-not-lost": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n        MemberStatus::Retired => Some(DueKind::Lost),",
+          "replace": "\n        MemberStatus::Retired => None,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "due_kind",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "NR10-domain-blind-spare": {
+      "mutate": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "find": "\n    !member && !unavailable && domains_ok\n",
+          "replace": "\n    !member && !unavailable\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/repair/decide.rs",
+          "function": "spare_is_eligible",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    }
+  }
+}

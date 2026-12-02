@@ -225,3 +225,157 @@ mod tests {
         }
     }
 }
+
+pub(crate) use super::repair::decide::{Due, MemberStatus, due};
+
+/// Placement against the kernel's verified, post-link ensemble and current roster.
+pub(crate) mod kernel {
+    use journal_history::{
+        KeeperId, StreamId,
+        kernel::{Ensemble, Member, Zone, authority::domain_ok},
+    };
+
+    use super::Due;
+    use crate::stream::repair::decide::spare_is_eligible;
+
+    /// A valid replacement ranked by incumbent zone, then by keeper ID.
+    /// The stream ID chooses among ties so concurrent streams spread across
+    /// eligible spares and repeats over the same inputs are deterministic.
+    pub(crate) fn spare<'a>(
+        roster: impl IntoIterator<Item = (Member, &'a Zone)>,
+        stream: StreamId,
+        ensemble: &Ensemble,
+        slot: usize,
+        unavailable: &[KeeperId],
+    ) -> Option<(Member, &'a Zone)> {
+        let (_, incumbent_zone) = ensemble.get(slot)?;
+        let mut candidates: Vec<_> = roster
+            .into_iter()
+            .filter(|candidate| fits(ensemble, Due::Lost(slot), *candidate, unavailable))
+            .collect();
+        if candidates.iter().any(|(_, zone)| *zone == incumbent_zone) {
+            candidates.retain(|(_, zone)| *zone == incumbent_zone);
+        }
+        candidates.sort_unstable_by_key(|(member, _)| member.keeper);
+        let count = candidates.len();
+        if count == 0 {
+            return None;
+        }
+        let pick = (stream.0 % count as u128) as usize;
+        candidates.get(pick).copied()
+    }
+
+    pub(crate) fn destination<'a>(
+        roster: impl IntoIterator<Item = (Member, &'a Zone)>,
+        stream: StreamId,
+        ensemble: &Ensemble,
+        due: Due,
+        unavailable: &[KeeperId],
+    ) -> Option<(Member, &'a Zone)> {
+        match due {
+            Due::Lost(slot) => spare(roster, stream, ensemble, slot, unavailable),
+            Due::Rotate(_) => roster
+                .into_iter()
+                .find(|candidate| fits(ensemble, due, *candidate, unavailable)),
+        }
+    }
+
+    fn fits(
+        ensemble: &Ensemble,
+        due: Due,
+        (candidate, zone): (Member, &Zone),
+        unavailable: &[KeeperId],
+    ) -> bool {
+        let slot = due.slot();
+        let Some((incumbent, _)) = ensemble.get(slot) else {
+            return false;
+        };
+        let Ok(n) = u8::try_from(ensemble.len()) else {
+            return false;
+        };
+
+        let changes_member = match due {
+            Due::Lost(_) => candidate.keeper != incumbent.keeper,
+            Due::Rotate(_) => {
+                candidate.keeper == incumbent.keeper && candidate.key != incumbent.key
+            }
+        };
+        let distinct = ensemble.iter().enumerate().all(|(i, (member, _))| {
+            i == slot || (candidate.keeper != member.keeper && candidate.key != member.key)
+        });
+        let mut zones: Vec<_> = ensemble
+            .iter()
+            .map(|(_, current_zone)| current_zone)
+            .collect();
+        zones[slot] = zone;
+        spare_is_eligible(
+            !changes_member || !distinct,
+            unavailable.contains(&candidate.keeper),
+            domain_ok(&zones, n / 2),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn member(id: u8, zone: &str) -> (Member, Zone) {
+            (
+                Member {
+                    keeper: KeeperId(u128::from(id)),
+                    key: [id; 32],
+                },
+                zone.into(),
+            )
+        }
+
+        #[test]
+        fn a_five_member_move_obeys_the_domain_cap_and_excludes_unavailable_copies() {
+            let ensemble = vec![
+                member(1, "a"),
+                member(2, "a"),
+                member(3, "b"),
+                member(4, "b"),
+                member(5, "c"),
+            ];
+            let roster = [
+                member(6, "a"),
+                member(7, "c"),
+                member(8, "c"),
+                member(9, "d"),
+            ];
+            let pick = |stream, unavailable| {
+                spare(
+                    roster.iter().map(|(member, zone)| (*member, zone)),
+                    StreamId(stream),
+                    &ensemble,
+                    4,
+                    unavailable,
+                )
+                .map(|(member, _)| member.keeper)
+            };
+            assert_eq!(pick(0, &[]), Some(KeeperId(7)));
+            assert_eq!(pick(1, &[]), Some(KeeperId(8)));
+            assert_eq!(pick(0, &[KeeperId(7), KeeperId(8)]), Some(KeeperId(9)));
+            assert_eq!(pick(0, &[KeeperId(7), KeeperId(8), KeeperId(9)]), None);
+        }
+
+        #[test]
+        fn rotation_preserves_the_keeper_and_changes_its_key() {
+            let ensemble = vec![member(1, "a"), member(2, "b"), member(3, "c")];
+            let mut rotation = member(2, "b");
+            rotation.0.key = [8; 32];
+            let pick = |unavailable| {
+                destination(
+                    [(ensemble[1].0, &ensemble[1].1), (rotation.0, &rotation.1)],
+                    StreamId(0),
+                    &ensemble,
+                    Due::Rotate(1),
+                    unavailable,
+                )
+            };
+            assert_eq!(pick(&[]).map(|(member, _)| member), Some(rotation.0));
+            assert_eq!(pick(&[rotation.0.keeper]), None);
+        }
+    }
+}
