@@ -147,7 +147,7 @@ CONTROLS = (
             "decide (epoch ≠ b.epoch) || true", "accepted_link_admits_ballot"),
     Control("WRITER_GUARD", "U3", "Keeper",
             "| .writer, .quiet ms => ms ≤ idleMs",
-            "| .writer, .quiet ms => min ms quietMs ≤ idleMs", "writer_guard_uses_requested_duration"),
+            "| .writer, .quiet ms => min ms quietMs ≤ idleMs", "competing_writer_promise_requires_idle"),
 )
 
 DECLARATION = re.compile(r"^(?:(?:private|protected) )?(?:theorem|def|abbrev|structure|inductive)\s+(\S+)")

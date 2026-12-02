@@ -589,6 +589,18 @@ theorem promised_grant (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : C
     · simp [(promise_refusal_order s b guard ctx).2.1 auth fence, reply] at answer
   · simp [(promise_refusal_order s b guard ctx).1 auth, reply] at answer
 
+/-- A competing Writer Promise uses the quiet duration carried by the
+request. The existing promise and distinct ballot exclude the KK12 cases. -/
+theorem competing_writer_promise_requires_idle (s : Sigma Payload) (b old : Ballot) (ms : Nat) (ctx : Ctx)
+    (prior : s.promised = some old) (competing : old ≠ b) (writer : b.tenure = .writer)
+    {synced : Option Ballot} {len cut floor : Nat}
+    (answer : (step (.live s) (.promise b (.quiet ms)) ctx).2.1 = .promised synced len cut floor) :
+    ms ≤ ctx.idleMs := by
+  have active : (step (.live s) (.promise b (.quiet ms)) ctx).2.2 = true := by
+    rw [(promised_grant s b (.quiet ms) ctx answer).2]
+  have admitted := ((promise_admits s b (.quiet ms) ctx).mp active).2.2
+  simpa [GuardAdmits, prior, competing, writer] using admitted
+
 theorem step_gone (request : KRequest Payload) (ctx : Ctx) :
     (step .gone request ctx).1 = .gone := by
   cases request <;> try rfl
@@ -2327,6 +2339,22 @@ theorem delivery_origin {g : Genesis} {s : System Payload} {d : Delivery Payload
           · exact ⟨before, ⟨formed, earlier⟩, pending, rfl, .refl _⟩
           · exact advance (ih earlierReply)
       | _ => exact advance (ih recorded)
+
+/-- A durable competing Writer grant witnesses the requested elapsed time
+at the keeper that issued the reply. -/
+theorem competing_writer_delivery_requires_idle {g : Genesis} {s : System Payload} {d : Delivery Payload}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered) {state : Sigma Payload} {b old : Ballot}
+    (live : d.before = .live state) (prior : state.promised = some old) (competing : old ≠ b)
+    (writer : b.tenure = .writer) {ms : Nat} (requested : d.message.request = .promise b (.quiet ms))
+    {synced : Option Ballot} {len cut floor : Nat} (granted : d.answer = .promised synced len cut floor) :
+    ms ≤ d.message.context.idleMs := by
+  obtain ⟨before, _, _, delivered, _⟩ := delivery_origin reached recorded
+  have observedBefore : d.before = before.images d.message.context.keeper := congrArg Delivery.before delivered
+  have observedReply : d.answer = (Keeper.step (before.images d.message.context.keeper)
+      d.message.request d.message.context).2.1 := congrArg Delivery.answer delivered
+  rw [← observedBefore, live, requested] at observedReply
+  exact Keeper.competing_writer_promise_requires_idle state b old ms d.message.context prior competing writer
+    (observedReply.symm.trans granted)
 
 /-- KL10, kernel origin. The promise existed at the replying keeper at
 delivery, even if that keeper is now gone or has since promised again. -/
