@@ -842,7 +842,7 @@ fn record_failure(
     }
 }
 
-/// Records the next contract calls on the simulator's event timeline.
+/// Records the next contract calls in invocation and response order.
 struct NextHistory {
     stream: StreamId,
     calls: journal_contract::conformance::next::history::Recorder,
@@ -887,6 +887,58 @@ impl NextHistory {
         assert_ne!(result, Err(JournalError::Corrupted), "healthy next fixture");
         result
     }
+
+    /// Drop the pending call after the transport witnesses a durable Accept.
+    async fn crash_during(
+        &self,
+        journal: &dyn journal_contract::next::Journal,
+        proposal: u128,
+        mutation: journal_contract::spec::Mut,
+        accepted: impl std::future::Future<Output = ()>,
+    ) {
+        use journal_contract::{
+            conformance::next::history::Op,
+            next::{JournalError, Tenure},
+        };
+
+        let op = Op::from(mutation);
+        let invocation = self.calls.begin();
+        tokio::select! {
+            biased;
+            () = accepted => {}
+            result = op.call(journal, self.stream) => {
+                panic!("batch completed before the crash trigger: {result:?}");
+            }
+        }
+        self.calls.finish(
+            self.stream,
+            invocation,
+            next_session(proposal),
+            Tenure::Writer,
+            op,
+            Err(JournalError::Unavailable),
+        );
+    }
+
+    fn custody_attempt(&self, proposal: u128, epoch: Epoch, invocation: usize) {
+        use journal_contract::{
+            next::{Guard, JournalError, Tenure},
+            spec::Mut,
+        };
+
+        self.calls.finish(
+            self.stream,
+            invocation,
+            next_session(proposal),
+            Tenure::Custody,
+            Mut::Seal(epoch, Guard::None).into(),
+            Err(JournalError::Unavailable),
+        );
+    }
+
+    fn check(&self, name: &str, seed: u64, limits: journal_contract::next::Limits) {
+        self.calls.check(&format!("{name} (seed {seed})"), limits);
+    }
 }
 
 fn next_session(proposal: u128) -> journal_contract::spec::Session {
@@ -913,4 +965,32 @@ fn next_options(seed: u64) -> crate::stream::testing::next::Options {
         .clients([NEXT_READER])
         .limits(NEXT_LIMITS)
         .seed(seed)
+}
+
+/// Skip a known idle interval while leaving deadlines running during keeper I/O.
+async fn advance_next_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+fn next_seeds<F: std::future::Future<Output = ()>>(scenario: impl Fn(u64) -> F) {
+    let count = env::var("LOGKEEPER_SIM_SEEDS").map_or(16, |value| value.parse::<u64>().unwrap());
+    assert!(count > 0, "next simulation requires at least one seed");
+    let first =
+        env::var("LOGKEEPER_SIM_FIRST_SEED").map_or(0, |value| value.parse::<u64>().unwrap());
+    let end = first
+        .checked_add(count)
+        .expect("next simulation seed range");
+    for seed in first..end {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_time();
+        #[cfg(tokio_unstable)]
+        builder.rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_le_bytes()));
+        builder.build().unwrap().block_on(async {
+            tokio::time::timeout(SEED_BUDGET, scenario(seed))
+                .await
+                .unwrap_or_else(|_| panic!("next simulation exceeded its deadline in seed {seed}"));
+        });
+    }
 }

@@ -691,3 +691,174 @@ async fn seeded_next_bijection_client_receives_verified_stamps() {
     drop(writer);
     cluster.shutdown().await.unwrap();
 }
+
+#[test]
+fn seeded_next_custody_and_cold_acknowledged_view() {
+    use crate::stream::testing::next::Cluster;
+    use journal_contract::{
+        next::{Genesis, Guard, Mode, Reader as _},
+        spec::{Mut, Obs, Value as NextValue},
+    };
+    use journal_history::kernel::Genesis as KernelGenesis;
+
+    next_seeds(|seed| async move {
+        let mut cluster = Cluster::in_memory(next_options(seed).spares(3))
+            .await
+            .unwrap();
+        let writer = cluster.journal(NEXT_WRITERS[0]).unwrap();
+        let observer = cluster.reader(NEXT_READER).unwrap();
+
+        // Lose an application voter while the roster quorum remains available.
+        // Its same-zone counterpart can then replace it during custody.
+        let slot = seed as usize % 3;
+        let failed = cluster.spares()[slot];
+        let mut genesis = KernelGenesis::decode(cluster.genesis(9).as_bytes()).unwrap();
+        let roster = writer
+            .verified_chain(cluster.anchor().stream())
+            .await
+            .unwrap();
+        let enrolled = roster
+            .roster_at(genesis.roster_at)
+            .unwrap()
+            .find(|entry| entry.member.keeper == failed)
+            .unwrap();
+        assert_eq!(enrolled.zone, genesis.members[slot].1);
+        genesis.members[slot] = (enrolled.member, enrolled.zone.clone());
+        let genesis = Genesis::new(Bytes::from(genesis.bytes().unwrap()));
+        let history = NextHistory::create(&writer, genesis).await;
+        assert_eq!(
+            history
+                .call(&writer, 1, Mut::Seal(Epoch(1), Guard::None))
+                .await,
+            Ok(NextValue::Position(Lsn(0))),
+        );
+        let record = Bytes::copy_from_slice(&seed.to_le_bytes());
+        assert_eq!(
+            history
+                .call(&writer, 1, Mut::Append(Epoch(1), Lsn(1), vec![record]))
+                .await,
+            Ok(NextValue::Position(Lsn(1))),
+        );
+        drop(writer);
+        // The cold reader must use the remaining quorum, with no writer handle
+        // and no possible reply from this member.
+        cluster.stop(failed).await.unwrap();
+        let read = |mode| {
+            let observer = &observer;
+            let stream = history.stream;
+            history.calls.call(
+                stream,
+                journal_contract::spec::Session {
+                    proposal: 2,
+                    may_write: false,
+                },
+                journal_contract::next::Tenure::Writer,
+                Obs::Head(mode).into(),
+                async move { observer.head(stream, mode).await.map(NextValue::View) },
+            )
+        };
+        let before = read(Mode::Acknowledged).await;
+        let Ok(NextValue::View(before)) = before else {
+            panic!("cold acknowledged view failed in seed {seed}: {before:?}");
+        };
+        assert_eq!(before.head, Lsn(1));
+        assert!(!before.mine);
+
+        assert!(
+            !cluster
+                .repair_now(failed)
+                .await
+                .unwrap()
+                .contains(&history.stream)
+        );
+        super::advance_next_clock(Duration::from_millis(cluster.params().quiet_ms + 1)).await;
+        let invocation = history.calls.begin();
+        let restored = cluster.repair_now(failed).await.unwrap();
+        assert!(
+            restored.contains(&history.stream),
+            "custody failed in seed {seed}"
+        );
+        let chain = cluster
+            .journal(NEXT_READER)
+            .unwrap()
+            .verified_chain(history.stream)
+            .await
+            .unwrap();
+        assert_eq!(chain.ensemble()[slot].0.keeper, cluster.keepers()[slot]);
+        let epoch = chain.epoch_lower_bound();
+        assert!(epoch > Epoch(1));
+        history.custody_attempt(3, epoch, invocation);
+        let after = read(Mode::Linearizable).await;
+        let Ok(NextValue::View(after)) = after else {
+            panic!("custody view failed in seed {seed}: {after:?}");
+        };
+        assert_eq!(after.head, Lsn(1), "custody may only add links");
+        assert_eq!(after.epoch, Some(epoch));
+        assert_eq!(after.tenure, Some(journal_contract::next::Tenure::Custody));
+        history.check("cold acknowledged view and custody", seed, NEXT_LIMITS);
+        cluster.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn seeded_next_guard_retains_an_active_writer() {
+    use crate::stream::testing::next::Cluster;
+    use journal_contract::{
+        next::{Guard, JournalError, Mode},
+        spec::{Mut, Obs, Value as NextValue},
+    };
+
+    next_seeds(|seed| async move {
+        let mut cluster = Cluster::in_memory(next_options(seed)).await.unwrap();
+        let writer = cluster.journal(NEXT_WRITERS[0]).unwrap();
+        let challenger = cluster.journal(NEXT_WRITERS[1]).unwrap();
+        let history = NextHistory::create(&writer, cluster.genesis(13)).await;
+        let guard_ms = if seed % 2 == 0 { 20_000 } else { 1_000 } + seed % 1_000;
+        let quiet_ms = guard_ms.min(cluster.params().quiet_ms);
+        let guard = Guard::Quiet { ms: guard_ms };
+        assert_eq!(
+            history.call(&writer, 1, Mut::Seal(Epoch(1), guard)).await,
+            Ok(NextValue::Position(Lsn(0))),
+        );
+        let records = vec![Bytes::copy_from_slice(&seed.to_le_bytes())];
+        assert_eq!(
+            history
+                .call(&writer, 1, Mut::Append(Epoch(1), Lsn(1), records))
+                .await,
+            Ok(NextValue::Position(Lsn(1))),
+        );
+        assert_eq!(
+            history
+                .call(&challenger, 2, Mut::Seal(Epoch(2), guard))
+                .await,
+            Err(JournalError::Unavailable),
+        );
+        let Ok(NextValue::View(before)) = history
+            .call(&writer, 1, Obs::Head(Mode::Linearizable))
+            .await
+        else {
+            panic!("guarded writer confirmation failed in seed {seed}");
+        };
+        assert!(before.mine && before.head == Lsn(1));
+        let last_activity = tokio::time::Instant::now();
+        super::advance_next_clock(Duration::from_millis(quiet_ms / 2)).await;
+        assert_eq!(
+            history
+                .call(&challenger, 2, Mut::Seal(Epoch(2), guard))
+                .await,
+            Err(JournalError::Unavailable),
+        );
+        super::advance_next_clock(Duration::from_millis(quiet_ms.div_ceil(2) + 1)).await;
+        assert_eq!(
+            history
+                .call(&challenger, 2, Mut::Seal(Epoch(2), guard))
+                .await,
+            Ok(NextValue::Position(Lsn(1))),
+        );
+        if guard_ms > quiet_ms {
+            assert!(last_activity.elapsed() < Duration::from_millis(guard_ms));
+        }
+        history.check("guarded Writer takeover", seed, NEXT_LIMITS);
+        cluster.shutdown().await.unwrap();
+    });
+}

@@ -677,3 +677,124 @@ fn seeded_combined_faults() {
         "DST_RESULT {{\"schema_version\":1,\"suite\":\"logkeeper-combined\",\"status\":\"passed\",\"seed_first\":{first},\"seed_count\":{count}}}"
     );
 }
+
+async fn next_end_race(
+    genesis: journal_contract::next::Genesis,
+    writer: &dyn journal_contract::next::Journal,
+    successor: &dyn journal_contract::next::Journal,
+    seed: u64,
+    limits: journal_contract::next::Limits,
+) {
+    use bytes::Bytes;
+    use journal_contract::{
+        next::{Guard, JournalError as Error, Mode},
+        spec::{Mut, Obs, Value as NextValue},
+    };
+
+    let history = super::NextHistory::create(writer, genesis.clone()).await;
+    assert_eq!(
+        history
+            .call(writer, 1, Mut::Seal(Epoch(1), Guard::None))
+            .await,
+        Ok(NextValue::Position(Lsn(0))),
+    );
+    let first = Bytes::copy_from_slice(&seed.to_le_bytes());
+    let raced = Bytes::copy_from_slice(&(!seed).to_le_bytes());
+    assert_eq!(
+        history
+            .call(
+                writer,
+                1,
+                Mut::Append(Epoch(1), Lsn(1), vec![first.clone()])
+            )
+            .await,
+        Ok(NextValue::Position(Lsn(1))),
+    );
+    let append = history.call(
+        writer,
+        1,
+        Mut::Append(Epoch(1), Lsn(2), vec![raced.clone()]),
+    );
+    let end = history.call(writer, 1, Mut::End(Epoch(1), Lsn(1)));
+    let seal = async {
+        let result = history
+            .call(successor, 2, Mut::Seal(Epoch(2), Guard::None))
+            .await;
+        if result.is_ok() {
+            // Once the successor has sealed, unresolved calls from the old
+            // holder may reach their response deadlines.
+            super::advance_next_clock(std::time::Duration::from_secs(30)).await;
+        }
+        result
+    };
+    if seed % 2 == 0 {
+        let _ = tokio::join!(append, end, seal);
+    } else {
+        let _ = tokio::join!(seal, end, append);
+    }
+
+    let final_size = match history
+        .call(successor, 2, Mut::Seal(Epoch(2), Guard::None))
+        .await
+    {
+        Ok(NextValue::Position(head)) => head,
+        result => panic!("next end race could not settle the stream for seed {seed}: {result:?}"),
+    };
+    assert_eq!(
+        history
+            .call(successor, 2, Mut::End(Epoch(2), final_size))
+            .await,
+        Ok(NextValue::Unit),
+    );
+    assert_eq!(
+        history
+            .call(
+                successor,
+                2,
+                Mut::Append(Epoch(2), Lsn(final_size.0 + 1), vec![raced.clone()])
+            )
+            .await,
+        Err(Error::Ended { size: final_size }),
+    );
+    assert_eq!(
+        history
+            .calls
+            .create(successor, super::next_session(2), genesis)
+            .await,
+        Err(Error::Ended { size: final_size }),
+    );
+    let Ok(NextValue::View(view)) = history
+        .call(successor, 2, Obs::Head(Mode::Linearizable))
+        .await
+    else {
+        panic!("next end race has no final view for seed {seed}");
+    };
+    assert!(view.ended && view.mine && view.head == final_size);
+    let Ok(NextValue::Page(page)) = history.call(successor, 2, Obs::Read(Lsn(1), 2)).await else {
+        panic!("ended stream has no committed page in seed {seed}");
+    };
+    assert!((1..=2).contains(&final_size.0));
+    assert!(page.head <= final_size);
+    assert!(!page.ended || page.head == final_size);
+    let mut expected = vec![(Lsn(1), first)];
+    if final_size == Lsn(2) {
+        expected.push((Lsn(2), raced));
+    }
+    expected.truncate(page.head.0 as usize);
+    assert_eq!(page.records, expected);
+    history.check("end races append and seal", seed, limits);
+}
+
+#[test]
+fn seeded_next_end_races_append_and_seal() {
+    use super::{NEXT_LIMITS, NEXT_WRITERS, next_options, next_seeds};
+    use crate::stream::testing::next::Cluster;
+
+    next_seeds(|seed| async move {
+        let mut cluster = Cluster::in_memory(next_options(seed)).await.unwrap();
+        let writer = cluster.journal(NEXT_WRITERS[0]).unwrap();
+        let successor = cluster.journal(NEXT_WRITERS[1]).unwrap();
+        next_end_race(cluster.genesis(1), &writer, &successor, seed, NEXT_LIMITS).await;
+        cluster.shutdown().await.unwrap();
+    });
+}

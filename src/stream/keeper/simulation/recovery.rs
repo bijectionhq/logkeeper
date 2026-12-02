@@ -8,6 +8,17 @@ use sha2::{Digest, Sha256};
 use super::{Network, STREAM};
 use crate::stream::wire::{Epoch, KeeperId, Lsn};
 
+use std::{future::pending, sync::Arc, time::Duration};
+
+use crate::stream::{
+    kwire::{KReply, KRequest, Reply, Request, Transport, TransportError},
+    testing::next::Cluster,
+    writer::session::{NetworkAuthority, Writer},
+};
+use journal_contract::BoxFuture;
+use journal_history::kernel::{Entry, IdentityId};
+use tokio::sync::watch;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Outcome {
@@ -526,4 +537,294 @@ async fn control_nc_w2() {
         .calls
         .check_rejected("NC.W2 unconfirmed local tail", NEXT_LIMITS);
     cluster.shutdown().await.unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum AcceptDelivery {
+    Normal,
+    CancelAfterAccept(KeeperId),
+    LoseAcceptReplies,
+    WitnessFence,
+}
+
+struct AcceptTransport {
+    transport: Arc<dyn Transport>,
+    delivery: AcceptDelivery,
+    witness: watch::Sender<Option<KeeperId>>,
+}
+
+impl Transport for AcceptTransport {
+    fn identity_id(&self) -> IdentityId {
+        self.transport.identity_id()
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: Request,
+    ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        Box::pin(async move {
+            let has_records = matches!(
+                &request,
+                Request::Kernel {
+                    kernel: KRequest::Accept { entries, .. },
+                    ..
+                } if entries.iter().any(|entry| matches!(entry, Entry::Record(_)))
+            );
+            if !has_records || matches!(self.delivery, AcceptDelivery::Normal) {
+                return self.transport.call(keeper, request).await;
+            }
+            // During cancellation only one keeper receives the records.
+            if matches!(self.delivery, AcceptDelivery::CancelAfterAccept(first) if keeper != first)
+            {
+                return pending().await;
+            }
+            let reply = self.transport.call(keeper, request).await;
+            let witnessed = match self.delivery {
+                AcceptDelivery::WitnessFence => matches!(
+                    reply,
+                    Ok(Reply::Kernel {
+                        kernel: KReply::Fenced { promised: Some(_) },
+                        ..
+                    })
+                ),
+                _ => matches!(
+                    reply,
+                    Ok(Reply::Kernel {
+                        kernel: KReply::Accepted { .. },
+                        ..
+                    })
+                ),
+            };
+            if !witnessed {
+                return reply;
+            }
+            self.witness.send_replace(Some(keeper));
+            match self.delivery {
+                AcceptDelivery::CancelAfterAccept(_) => pending().await,
+                AcceptDelivery::LoseAcceptReplies => Err(TransportError::TimedOut),
+                _ => reply,
+            }
+        })
+    }
+}
+
+fn next_writer_with_accept_delivery(
+    cluster: &Cluster,
+    delivery: AcceptDelivery,
+) -> (Writer, watch::Receiver<Option<KeeperId>>) {
+    let (witness, received) = watch::channel(None);
+    let transport = Arc::new(AcceptTransport {
+        transport: cluster.transport(super::NEXT_WRITERS[0]).unwrap(),
+        delivery,
+        witness,
+    });
+    let keepers = cluster.keepers();
+    let anchor = Arc::new(cluster.anchor().clone());
+    let proofs = Arc::new(NetworkAuthority::new(
+        anchor.clone(),
+        transport,
+        move || keepers.clone(),
+    ));
+    let writer = Writer::with_proposal(
+        proofs.clone(),
+        anchor,
+        proofs,
+        super::next_session(1).proposal,
+    );
+    (writer, received)
+}
+
+#[test]
+fn seeded_next_batches_during_crash_and_reply_loss() {
+    use super::{NEXT_LIMITS, NEXT_WRITERS, advance_next_clock, next_options, next_seeds};
+    use journal_contract::{
+        next::{Guard, JournalError, Mode, Tenure},
+        spec::{Mut, Obs, Value as NextValue},
+    };
+
+    next_seeds(|seed| async move {
+        let mut cluster = Cluster::in_memory(next_options(seed)).await.unwrap();
+        let keepers = cluster.keepers();
+        let delivery = match seed % 3 {
+            0 => AcceptDelivery::Normal,
+            1 => AcceptDelivery::CancelAfterAccept(keepers[(seed / 3) as usize % keepers.len()]),
+            _ => AcceptDelivery::LoseAcceptReplies,
+        };
+        let (writer, mut first_accept) = next_writer_with_accept_delivery(&cluster, delivery);
+        let history = super::NextHistory::create(&writer, cluster.genesis(8)).await;
+        assert_eq!(
+            history
+                .call(&writer, 1, Mut::Seal(Epoch(1), Guard::None))
+                .await,
+            Ok(NextValue::Position(Lsn(0))),
+        );
+
+        let count = seed % 4 + 1;
+        let records = (1..=count)
+            .map(|index| (Lsn(index), Bytes::from(vec![seed as u8, index as u8])))
+            .collect::<Vec<_>>();
+        let append = Mut::Append(
+            Epoch(1),
+            Lsn(1),
+            records.iter().map(|(_, bytes)| bytes.clone()).collect(),
+        );
+        match delivery {
+            AcceptDelivery::Normal => {
+                let result = history.call(&writer, 1, append).await;
+                assert_eq!(result, Ok(NextValue::Position(Lsn(count))), "seed {seed}");
+            }
+            AcceptDelivery::CancelAfterAccept(keeper) => {
+                let accepted = async {
+                    first_accept
+                        .wait_for(|received| *received == Some(keeper))
+                        .await
+                        .unwrap();
+                };
+                history.crash_during(&writer, 1, append, accepted).await;
+            }
+            AcceptDelivery::LoseAcceptReplies => {
+                let lose_reply = async {
+                    first_accept.wait_for(Option::is_some).await.unwrap();
+                    // The client deadline can pass once a real reply went missing.
+                    advance_next_clock(Duration::from_secs(30)).await;
+                };
+                let (result, ()) = tokio::join!(history.call(&writer, 1, append), lose_reply);
+                assert_eq!(result, Err(JournalError::Unavailable), "seed {seed}");
+            }
+            AcceptDelivery::WitnessFence => unreachable!(),
+        }
+        drop(writer);
+
+        let restart = cluster.journal(NEXT_WRITERS[0]).unwrap();
+        assert_eq!(
+            history
+                .call(&restart, 2, Mut::Seal(Epoch(1), Guard::None))
+                .await,
+            Err(JournalError::Fenced {
+                current: Epoch(1),
+                tenure: Tenure::Writer
+            }),
+        );
+        let Ok(NextValue::Position(head)) = history
+            .call(&restart, 2, Mut::Seal(Epoch(2), Guard::None))
+            .await
+        else {
+            panic!("post-crash seal failed in seed {seed}");
+        };
+        assert!(head.0 <= count);
+        if matches!(delivery, AcceptDelivery::Normal) {
+            assert_eq!(head, Lsn(count), "acknowledged batch lost in seed {seed}");
+        }
+        let Ok(NextValue::View(view)) = history
+            .call(&restart, 2, Obs::Head(Mode::Acknowledged))
+            .await
+        else {
+            panic!("post-crash acknowledged view failed in seed {seed}");
+        };
+        assert_eq!(view.head, head);
+        let Ok(NextValue::Page(page)) = history
+            .call(&restart, 2, Obs::Read(Lsn(1), count as usize))
+            .await
+        else {
+            panic!("post-crash committed page missing in seed {seed}");
+        };
+        assert_eq!(page.head, head);
+        assert_eq!(
+            page.records,
+            records[..head.0 as usize],
+            "wrong adopted prefix in seed {seed}"
+        );
+        history.check("batch crash and same-identity restart", seed, NEXT_LIMITS);
+        cluster.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn seeded_next_forced_d5_adoption() {
+    use super::{NEXT_LIMITS, NEXT_WRITERS, advance_next_clock, next_options, next_seeds};
+    use journal_contract::{
+        next::{Guard, JournalError, Mode, Tenure},
+        spec::{Mut, Obs, Value as NextValue},
+    };
+
+    next_seeds(|seed| async move {
+        let mut cluster = Cluster::in_memory(next_options(seed)).await.unwrap();
+        let (writer, mut refused) =
+            next_writer_with_accept_delivery(&cluster, AcceptDelivery::WitnessFence);
+        let successor = cluster.journal(NEXT_WRITERS[2]).unwrap();
+        let [k1, k2, k3]: [KeeperId; 3] = cluster.keepers().try_into().unwrap();
+        let history = super::NextHistory::create(&writer, cluster.genesis(10)).await;
+        assert_eq!(
+            history
+                .call(&writer, 1, Mut::Seal(Epoch(1), Guard::None))
+                .await,
+            Ok(NextValue::Position(Lsn(0))),
+        );
+
+        let payload = Bytes::copy_from_slice(&seed.to_le_bytes());
+        let old_network = cluster.transport(NEXT_WRITERS[0]).unwrap();
+        next_minority_append(&history, &*old_network, k1, payload.clone()).await;
+        let interrupted = cluster.transport(NEXT_WRITERS[1]).unwrap();
+        next_promises(&history, &*interrupted, &[k1, k2], Epoch(2)).await;
+
+        cluster.partition(NEXT_WRITERS[0], k3);
+        // The writer can send Accept before learning about the new promises.
+        // In that case the caller may receive an uncertain outcome.
+        let retry = {
+            let retry = history.call(
+                &writer,
+                1,
+                Mut::Append(Epoch(1), Lsn(1), vec![payload.clone()]),
+            );
+            tokio::pin!(retry);
+            tokio::select! {
+                result = &mut retry => result,
+                witness = refused.wait_for(Option::is_some) => {
+                    let keeper = (*witness.unwrap()).unwrap();
+                    assert!(keeper == k1 || keeper == k2);
+                    // The caller can give up once a real keeper has refused its Accept.
+                    advance_next_clock(Duration::from_secs(30)).await;
+                    retry.await
+                }
+            }
+        };
+        assert!(
+            matches!(
+                retry,
+                Err(JournalError::Unavailable
+                    | JournalError::Fenced {
+                        current: Epoch(2),
+                        tenure: Tenure::Writer
+                    })
+            ),
+            "old writer retry in seed {seed}: {retry:?}",
+        );
+
+        cluster.partition(NEXT_WRITERS[2], k1);
+        let Ok(NextValue::View(before)) = history
+            .call(&successor, 3, Obs::Head(Mode::Acknowledged))
+            .await
+        else {
+            panic!("D5 observer did not reach k2 and k3 in seed {seed}");
+        };
+        assert_eq!(before.head, Lsn(0));
+        drop(writer);
+        cluster.heal();
+
+        cluster.partition(NEXT_WRITERS[2], k2);
+        assert_eq!(
+            history
+                .call(&successor, 3, Mut::Seal(Epoch(3), Guard::None))
+                .await,
+            Ok(NextValue::Position(Lsn(1))),
+        );
+        let Ok(NextValue::Page(page)) = history.call(&successor, 3, Obs::Read(Lsn(1), 1)).await
+        else {
+            panic!("D5 adopted page is absent in seed {seed}");
+        };
+        assert_eq!(page.records, vec![(Lsn(1), payload)]);
+        history.check("forced D5 minority adoption", seed, NEXT_LIMITS);
+        cluster.shutdown().await.unwrap();
+    });
 }
