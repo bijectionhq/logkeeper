@@ -6,10 +6,12 @@ use std::{fmt, time::Duration};
 
 pub use crate::{BoxFuture, Epoch, Identity, Lsn, MAX_APPEND_RECORDS, StreamId};
 
+mod guard;
 mod reference;
 mod storage;
 mod tenure;
 
+pub use guard::Guard;
 pub use reference::{FileJournal, Limits, MemoryJournal};
 pub use tenure::Tenure;
 
@@ -131,8 +133,9 @@ pub trait Journal: Reader {
     /// Installs the caller's seal and returns the head, including any adopted records.
     ///
     /// The same session can re-seal its epoch. Another session needs a higher epoch.
-    /// Seals remain available after an end and return the final size.
-    fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>>;
+    /// Seals remain available after an end and return the final size. A quiet
+    /// guard can delay acquisition of a different seal.
+    fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>>;
 
     /// Appends a contiguous batch under the caller's seal. Retained retries must match
     /// both the original epoch and bytes. A definite refusal commits none of the batch.

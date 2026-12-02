@@ -39,8 +39,8 @@ impl Op {
             Self::Mutation(Mut::Create(_)) => {
                 panic!("record creation with Recorder::create and the genesis")
             }
-            Self::Mutation(Mut::Seal(epoch)) => {
-                let call = journal.seal(stream, *epoch);
+            Self::Mutation(Mut::Seal(epoch, guard)) => {
+                let call = journal.seal(stream, *epoch, *guard);
                 Box::pin(async move { call.await.map(Value::Position) })
             }
             Self::Mutation(Mut::Append(epoch, at, records)) => {
@@ -94,7 +94,7 @@ impl Call {
 
     fn seal(&self) -> Option<Epoch> {
         match self.op {
-            Op::Mutation(Mut::Seal(epoch)) => Some(epoch),
+            Op::Mutation(Mut::Seal(epoch, _)) => Some(epoch),
             _ => None,
         }
     }
@@ -612,7 +612,12 @@ mod tests {
     fn setup() -> Vec<Call> {
         vec![
             call(FIRST, 0, Mut::Create(STREAM), Ok(Value::Stream(STREAM))),
-            call(FIRST, 2, Mut::Seal(Epoch(1)), Ok(Value::Position(Lsn(0)))),
+            call(
+                FIRST,
+                2,
+                Mut::Seal(Epoch(1), crate::next::Guard::None),
+                Ok(Value::Position(Lsn(0))),
+            ),
         ]
     }
 
@@ -697,9 +702,19 @@ mod tests {
                 Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
                 Err(JournalError::Unavailable),
             ),
-            call(SECOND, 6, Mut::Seal(Epoch(2)), earlier_higher_seal),
+            call(
+                SECOND,
+                6,
+                Mut::Seal(Epoch(2), crate::next::Guard::None),
+                earlier_higher_seal,
+            ),
             call(SECOND, 8, Obs::Head(Mode::Linearizable), view(2)),
-            call(THIRD, 10, Mut::Seal(Epoch(3)), Ok(Value::Position(Lsn(1)))),
+            call(
+                THIRD,
+                10,
+                Mut::Seal(Epoch(3), crate::next::Guard::None),
+                Ok(Value::Position(Lsn(1))),
+            ),
         ]);
         history
     }

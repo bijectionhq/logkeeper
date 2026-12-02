@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use journal_contract::{
     conformance::next::history::{Call, Op, linearizable},
-    next::{Epoch, JournalError, Lsn, Mode, Page, Result, StreamId, Tenure, View},
+    next::{Epoch, Guard, JournalError, Lsn, Mode, Page, Result, StreamId, Tenure, View},
     spec::{Limits, Mut, Obs, Session, Value},
 };
 use serde::Deserialize;
@@ -76,7 +76,19 @@ fn decode_op(op: &Json, stream: StreamId) -> io::Result<Op> {
             }
             Mut::Create(stream).into()
         }
-        "seal" => Mut::Seal(epoch()?).into(),
+        "seal" => {
+            let guard = match op.get("guard") {
+                None | Some(Json::Null) => Guard::None,
+                Some(guard) => match field::<String>(guard, "kind")?.as_str() {
+                    "none" => Guard::None,
+                    "quiet" => Guard::Quiet {
+                        ms: field(guard, "ms")?,
+                    },
+                    _ => return Err(invalid("unknown writer seal guard")),
+                },
+            };
+            Mut::Seal(epoch()?, guard).into()
+        }
         "append" => {
             let records: Vec<Vec<u8>> = field(op, "records")?;
             let records = records.into_iter().map(Bytes::from).collect();

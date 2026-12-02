@@ -92,7 +92,11 @@ kernel. Each writer handle owns its proposal, including when two handles use
 the same authenticated identity. To end a stream, seal it and call
 `end(stream, epoch, size)` with the exact returned head. Reads expose the
 terminal state, so a reader at the end returns without waiting. A new
-session may seal the ended stream and trim its final prefix.
+session may seal the ended stream and trim its final prefix. Use
+`Guard::None` to acquire a Writer seal immediately under the epoch rules,
+or `Guard::Quiet { ms }` to require keeper-measured quiet. A proposal that
+only fails the quiet check can be retried at the same epoch.
+
 
 The next memory and file references share `journal_contract::spec`.
 Use `next::FileJournal::open` with a fresh file for the next reference

@@ -18,17 +18,31 @@ fn same_identity_opens_an_independent_session() {
         let restart = journal.handle(identity());
         let reader = journal.handle_without_write(identity());
         let stream = writer.create(genesis()).await.unwrap();
-        assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
-        assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
         assert_eq!(
-            restart.seal(stream, Epoch(1)).await,
+            writer
+                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .await,
+            Ok(Lsn(0))
+        );
+        assert_eq!(
+            writer
+                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .await,
+            Ok(Lsn(0))
+        );
+        assert_eq!(
+            restart
+                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .await,
             Err(JournalError::Fenced {
                 current: Epoch(1),
                 tenure: Tenure::Writer
             })
         );
         assert_eq!(
-            reader.seal(stream, Epoch(2)).await,
+            reader
+                .seal(stream, Epoch(2), crate::next::Guard::None)
+                .await,
             Err(JournalError::Unauthorized)
         );
         assert!(writer.head(stream, Mode::Linearizable).await.unwrap().mine);
@@ -51,7 +65,12 @@ fn persisted_deltas_recover_the_floor_records_and_end_under_a_fresh_session() {
         let journal = FileJournal::open(&path, limits).unwrap();
         let writer = journal.handle(identity());
         assert_eq!(writer.create(genesis()).await, Ok(stream));
-        assert_eq!(writer.seal(stream, Epoch(1)).await, Ok(Lsn(0)));
+        assert_eq!(
+            writer
+                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .await,
+            Ok(Lsn(0))
+        );
         let record = Bytes::from_static(b"long");
         assert_eq!(
             writer
@@ -80,13 +99,20 @@ fn persisted_deltas_recover_the_floor_records_and_end_under_a_fresh_session() {
         let journal = FileJournal::open(&path, limits).unwrap();
         let restart = journal.handle(identity());
         assert_eq!(
-            restart.seal(stream, Epoch(1)).await,
+            restart
+                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .await,
             Err(JournalError::Fenced {
                 current: Epoch(1),
                 tenure: Tenure::Writer
             })
         );
-        assert_eq!(restart.seal(stream, Epoch(2)).await, Ok(Lsn(2)));
+        assert_eq!(
+            restart
+                .seal(stream, Epoch(2), crate::next::Guard::None)
+                .await,
+            Ok(Lsn(2))
+        );
         let view = restart.head(stream, Mode::Linearizable).await.unwrap();
         assert_eq!(view.floor, Lsn(2));
         assert_eq!(view.retained_bytes, Some(4));
@@ -116,7 +142,10 @@ fn end_releases_a_waiting_reader_and_disables_new_waits() {
         let writer = journal.handle(identity());
         let reader = journal.reader(identity());
         let stream = writer.create(genesis()).await.unwrap();
-        writer.seal(stream, Epoch(1)).await.unwrap();
+        writer
+            .seal(stream, Epoch(1), crate::next::Guard::None)
+            .await
+            .unwrap();
         let before = tokio::time::Instant::now();
         let mut read = reader.read(stream, Lsn(1), 10, Duration::from_secs(30));
         std::future::poll_fn(|cx| {
@@ -134,5 +163,34 @@ fn end_releases_a_waiting_reader_and_disables_new_waits() {
                 .ended
         );
         assert_eq!(before.elapsed(), Duration::ZERO);
+    });
+}
+
+#[test]
+fn guarded_writer_waits_for_recent_activity() {
+    block_on(async {
+        let journal = MemoryJournal::default();
+        let writer = journal.handle(identity());
+        let next = journal.handle(identity());
+        let stream = writer.create(genesis()).await.unwrap();
+        let quiet = Guard::Quiet { ms: 100 };
+        assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(0)));
+        assert_eq!(
+            writer
+                .append(stream, Epoch(1), Lsn(1), vec![Bytes::from_static(b"x")])
+                .await,
+            Ok(Lsn(1))
+        );
+        assert_eq!(
+            next.seal(stream, Epoch(2), quiet).await,
+            Err(JournalError::Unavailable)
+        );
+        assert_eq!(writer.seal(stream, Epoch(1), quiet).await, Ok(Lsn(1)));
+        assert!(
+            writer.head(stream, Mode::Linearizable).await.unwrap().mine,
+            "a quiet refusal cannot fence the holder"
+        );
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(next.seal(stream, Epoch(2), quiet).await, Ok(Lsn(1)));
     });
 }

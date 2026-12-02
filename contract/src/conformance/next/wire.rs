@@ -3,7 +3,7 @@
 
 use super::history::{Call, Op};
 use crate::{
-    next::{JournalError, Mode, Result, StreamId, Tenure},
+    next::{Guard, JournalError, Mode, Result, StreamId, Tenure},
     spec::{Limits, Mut, Obs, Value},
 };
 use std::{
@@ -51,9 +51,14 @@ fn operation(out: &mut String, op: &Op) -> fmt::Result {
         Op::Mutation(Mut::Create(stream)) => {
             write!(out, "{{\"kind\":\"create\",\"stream\":{}}}", stream.0)
         }
-        Op::Mutation(Mut::Seal(epoch)) => {
-            write!(out, "{{\"kind\":\"seal\",\"epoch\":{}}}", epoch.0)
-        }
+        Op::Mutation(Mut::Seal(epoch, guard)) => match guard {
+            Guard::None => write!(out, "{{\"kind\":\"seal\",\"epoch\":{}}}", epoch.0),
+            Guard::Quiet { ms } => write!(
+                out,
+                "{{\"kind\":\"seal\",\"epoch\":{},\"guard\":{{\"kind\":\"quiet\",\"ms\":{ms}}}}}",
+                epoch.0,
+            ),
+        },
         Op::Mutation(Mut::Append(epoch, at, records)) => {
             write!(
                 out,

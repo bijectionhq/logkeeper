@@ -1,8 +1,8 @@
 use super::{
-    BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, Mode, Page, Reader, Result,
-    StreamId, View, storage::Storage,
+    BoxFuture, Epoch, Genesis, Guard, Identity, Journal, JournalError, Lsn, Mode, Page, Reader,
+    Result, StreamId, View, storage::Storage,
 };
-use crate::spec::{self, Live, Mut, Session, Stream, Value};
+use crate::spec::{self, Delta, Live, Mut, Session, Stream, Value};
 use bytes::Bytes;
 use std::{
     collections::HashMap,
@@ -17,6 +17,14 @@ use std::{
     task::{Poll, Waker},
     time::Duration,
 };
+
+#[cfg(not(test))]
+use std::time::Instant;
+#[cfg(test)]
+use tokio::time::Instant;
+
+// Reference fixtures have an opaque genesis and use the minimum protocol quiet period.
+const QUIET_MS: u64 = 10_000;
 
 pub use crate::spec::Limits;
 
@@ -78,6 +86,7 @@ struct Engine {
     limits: Limits,
     inner: Mutex<Inner>,
     generation: u64,
+    restarted: Instant,
     next_session: AtomicU64,
     next_reader: AtomicU64,
 }
@@ -88,6 +97,7 @@ struct Inner {
     streams: HashMap<StreamId, Stream>,
     storage: Option<Storage>,
     failed: bool,
+    activity: HashMap<StreamId, Instant>,
     readers: HashMap<StreamId, Wakeups>,
 }
 
@@ -127,9 +137,11 @@ impl Engine {
                 streams,
                 storage,
                 failed: false,
+                activity: HashMap::new(),
                 readers: HashMap::new(),
             }),
             generation,
+            restarted: Instant::now(),
             next_session: AtomicU64::new(0),
             next_reader: AtomicU64::new(0),
         }
@@ -165,9 +177,32 @@ impl Engine {
             });
             return Err(error.unwrap_or(JournalError::Unavailable));
         };
+        if let Mut::Seal(_, Guard::Quiet { ms }) = mutation
+            && matches!(&change, Some(Delta::Sealed(..)))
+            && current.live().and_then(Live::sealed).is_some()
+        {
+            let touched = inner
+                .activity
+                .get(&stream)
+                .copied()
+                .unwrap_or(self.restarted);
+            let quiet = Duration::from_millis((*ms).min(QUIET_MS));
+            if Instant::now().saturating_duration_since(touched) < quiet {
+                // Refusing for activity does not witness a promise at the requested epoch.
+                return Err(JournalError::Unavailable);
+            }
+        }
+
         let Some(delta) = change else {
+            if matches!(mutation, Mut::Seal(..)) {
+                inner.activity.insert(stream, Instant::now());
+            }
             return Ok(value);
         };
+        let activity = matches!(
+            &delta,
+            Delta::Sealed(..) | Delta::Appended(..) | Delta::Ended(_)
+        );
 
         if let Some(storage) = &mut inner.storage
             && storage.persist(stream, &delta).is_err()
@@ -182,6 +217,9 @@ impl Engine {
         }
 
         assert!(spec::apply(inner.streams.entry(stream).or_default(), delta));
+        if activity {
+            inner.activity.insert(stream, Instant::now());
+        }
         let wake = inner.readers.remove(&stream);
         drop(inner);
         for waker in wake.into_iter().flat_map(HashMap::into_values) {
@@ -191,7 +229,7 @@ impl Engine {
     }
 
     fn head(&self, stream: StreamId, session: &Session, mode: Mode) -> Result<View> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         inner.available()?;
         let mut view = spec::view(
             inner.streams.get(&stream).ok_or(JournalError::NotFound)?,
@@ -200,6 +238,8 @@ impl Engine {
         .ok_or(JournalError::NotFound)?;
         if mode == Mode::Acknowledged {
             view.mine = false;
+        } else if view.mine {
+            inner.activity.insert(stream, Instant::now());
         }
         Ok(view)
     }
@@ -295,9 +335,9 @@ impl Journal for Handle {
         })
     }
 
-    fn seal(&self, stream: StreamId, epoch: Epoch) -> BoxFuture<'_, Result<Lsn>> {
+    fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
-            match self.mutate(stream, Mut::Seal(epoch))? {
+            match self.mutate(stream, Mut::Seal(epoch, guard))? {
                 Value::Position(head) => Ok(head),
                 _ => unreachable!("a seal returns the head"),
             }

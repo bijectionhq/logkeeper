@@ -124,7 +124,12 @@ impl Journal for Broken {
         })
     }
 
-    fn seal(&self, stream: StreamId, epoch: Epoch) -> crate::BoxFuture<'_, Result<Lsn>> {
+    fn seal(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        guard: crate::next::Guard,
+    ) -> crate::BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             if self.on(stream, 4, Fault::ResealReelects)
                 && self
@@ -138,7 +143,7 @@ impl Journal for Broken {
                     tenure: Tenure::Writer,
                 });
             }
-            let result = self.journal.seal(stream, epoch).await;
+            let result = self.journal.seal(stream, epoch, guard).await;
             match result {
                 Err(Fenced { .. }) if self.on(stream, 2, Fault::BothSealersWin) => Ok(Lsn(0)),
                 Err(Fenced { tenure, .. }) if self.on(stream, 3, Fault::RequestedFenceEpoch) => {
@@ -310,7 +315,7 @@ fn control_nc_f_fenced_after_commit() {
                 .create(writer, session(0), genesis(30))
                 .await
                 .unwrap();
-            let seal = Mut::Seal(Epoch(1)).into();
+            let seal = Mut::Seal(Epoch(1), crate::next::Guard::None).into();
             record(&recorder, stream, writer, 0, seal).await.unwrap();
             let invocation = recorder.begin();
             let records = one(b"a");
@@ -319,9 +324,15 @@ fn control_nc_f_fenced_after_commit() {
                 .await
                 .unwrap();
             let competitor = clients.writer(1);
-            record(&recorder, stream, competitor, 1, Mut::Seal(Epoch(2)).into())
-                .await
-                .unwrap();
+            record(
+                &recorder,
+                stream,
+                competitor,
+                1,
+                Mut::Seal(Epoch(2), crate::next::Guard::None).into(),
+            )
+            .await
+            .unwrap();
             recorder.finish(
                 stream,
                 invocation,
@@ -359,9 +370,15 @@ fn control_nc_f_non_prefix_unavailable() {
                 .create(writer, session(0), genesis(31))
                 .await
                 .unwrap();
-            record(&recorder, stream, writer, 0, Mut::Seal(Epoch(1)).into())
-                .await
-                .unwrap();
+            record(
+                &recorder,
+                stream,
+                writer,
+                0,
+                Mut::Seal(Epoch(1), crate::next::Guard::None).into(),
+            )
+            .await
+            .unwrap();
             let invocation = recorder.begin();
             let records = vec![
                 Bytes::from_static(b"a"),
