@@ -3,6 +3,7 @@
 - Commit: `2c0063164a174a7f8c065e3eb48ff5d6e285e3d7`
 - Host: `sachas-mini`
 - Result: **passed after workspace retry**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W2/2c0063164a174a7f8c065e3eb48ff5d6e285e3d7/W2-kwire-6d7yrmf2/`
 
 | Command | Exit | Duration | Outcome | Log |
