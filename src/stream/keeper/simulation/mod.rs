@@ -841,3 +841,76 @@ fn record_failure(
         Err(error) => eprintln!("Logkeeper DST could not write failure artifacts: {error}"),
     }
 }
+
+/// Records the next contract calls on the simulator's event timeline.
+struct NextHistory {
+    stream: StreamId,
+    calls: journal_contract::conformance::next::history::Recorder,
+}
+
+impl NextHistory {
+    async fn create(
+        writer: &dyn journal_contract::next::Journal,
+        genesis: journal_contract::next::Genesis,
+    ) -> Self {
+        use journal_contract::spec::Value as NextValue;
+
+        let stream = genesis.stream_id();
+        let calls = journal_contract::conformance::next::history::Recorder::default();
+        assert_eq!(
+            calls.create(writer, next_session(1), genesis).await,
+            Ok(NextValue::Stream(stream))
+        );
+        Self { stream, calls }
+    }
+
+    async fn call(
+        &self,
+        journal: &dyn journal_contract::next::Journal,
+        proposal: u128,
+        op: impl Into<journal_contract::conformance::next::history::Op>,
+    ) -> journal_contract::next::Result<journal_contract::spec::Value> {
+        use journal_contract::next::{JournalError, Tenure};
+
+        let op = op.into();
+        let call = op.call(journal, self.stream);
+        let result = self
+            .calls
+            .call(
+                self.stream,
+                next_session(proposal),
+                Tenure::Writer,
+                op,
+                call,
+            )
+            .await;
+        assert_ne!(result, Err(JournalError::Corrupted), "healthy next fixture");
+        result
+    }
+}
+
+fn next_session(proposal: u128) -> journal_contract::spec::Session {
+    journal_contract::spec::Session {
+        proposal,
+        may_write: true,
+    }
+}
+
+const NEXT_WRITERS: [&str; 3] = [
+    "urn:logkeeper:client:w5-sim-writer-1",
+    "urn:logkeeper:client:w5-sim-writer-2",
+    "urn:logkeeper:client:w5-sim-writer-3",
+];
+const NEXT_READER: &str = "urn:logkeeper:client:w5-sim-reader";
+const NEXT_LIMITS: journal_contract::next::Limits = journal_contract::next::Limits {
+    max_record_bytes: 96,
+    max_append_bytes: 384,
+    quota_bytes: 512,
+};
+
+fn next_options(seed: u64) -> crate::stream::testing::next::Options {
+    crate::stream::testing::next::Options::new(NEXT_WRITERS)
+        .clients([NEXT_READER])
+        .limits(NEXT_LIMITS)
+        .seed(seed)
+}
