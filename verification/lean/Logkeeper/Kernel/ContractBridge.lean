@@ -1,0 +1,274 @@
+import Logkeeper.Contract.Check
+import Logkeeper.Contract.Refinement
+import Logkeeper.Kernel.Impl
+import Logkeeper.Kernel.Laws
+import Logkeeper.Kernel.TraceCheck
+
+namespace Logkeeper.Kernel.ContractBridge
+
+set_option warningAsError true
+
+def tenure : Tenure → Logkeeper.Contract.Tenure
+  | .writer => .writer
+  | .custody => .custody
+
+/-- The contract's opaque proposal distinguishes two sessions even when their
+transport principals picked the same proposal number. -/
+def sessionId (b : Ballot) : Nat :=
+  b.proposal * (2 ^ 256) + b.identity.val
+
+def holder (b : Ballot) : Logkeeper.Contract.Holder :=
+  ⟨sessionId b, tenure b.tenure⟩
+
+theorem sessionId_projections {a b : Ballot} (same : sessionId a = sessionId b) :
+    a.identity = b.identity ∧ a.proposal = b.proposal := by
+  let base : Nat := 2 ^ 256
+  have withinA : a.identity.val < base := a.identity.isLt
+  have withinB : b.identity.val < base := b.identity.isLt
+  change a.proposal * base + a.identity.val = b.proposal * base + b.identity.val at same
+  have key := congrArg (· % base) same
+  have proposal := congrArg (· / base) same
+  have basePositive : 0 < base := by decide
+  simp [Nat.mod_eq_of_lt withinA, Nat.mod_eq_of_lt withinB] at key
+  rw [Nat.mul_comm a.proposal base, Nat.mul_comm b.proposal base,
+    Nat.mul_add_div basePositive, Nat.mul_add_div basePositive,
+    Nat.div_eq_of_lt withinA, Nat.div_eq_of_lt withinB, Nat.add_zero, Nat.add_zero] at proposal
+  exact ⟨Fin.ext key, proposal⟩
+
+def guard : Guard → Logkeeper.Contract.Guard
+  | .none => .none
+  | .quiet ms => .quiet ms
+
+def limits (params : Params) : Logkeeper.Contract.Limits :=
+  ⟨params.maxRecordBytes, params.maxBatchBytes, params.quotaBytes⟩
+
+/-- Links update the epoch of subsequent records without consuming an LSN. -/
+def projectRecords (epoch : Nat) :
+    List (Entry Logkeeper.Contract.Bytes) → List Logkeeper.Contract.Record
+  | [] => []
+  | .record bytes :: rest => (epoch, bytes) :: projectRecords epoch rest
+  | .link (.seal next _ _ _) :: rest => projectRecords next rest
+  | .link _ :: rest => projectRecords epoch rest
+
+theorem records_projection_exact (entries : List (Entry Logkeeper.Contract.Bytes)) (epoch : Nat) :
+    (projectRecords epoch entries).map Prod.snd = records entries := by
+  induction entries generalizing epoch with
+  | nil => rfl
+  | cons entry rest ih =>
+      cases entry with
+      | record bytes =>
+          simp only [projectRecords, List.map_cons]
+          change (bytes :: (projectRecords epoch rest).map Prod.snd) = bytes :: records rest
+          rw [ih epoch]
+      | link link =>
+          cases link <;> exact ih _
+
+theorem records_projection_prefix {earlier later : List (Entry Logkeeper.Contract.Bytes)}
+    (ordered : earlier <+: later) (epoch : Nat) :
+    projectRecords epoch earlier <+: projectRecords epoch later := by
+  obtain ⟨extra, rfl⟩ := ordered
+  induction earlier generalizing epoch with
+  | nil => exact List.nil_prefix
+  | cons entry rest ih =>
+      cases entry with
+      | record bytes => exact List.cons_prefix_cons.mpr ⟨rfl, ih epoch⟩
+      | link link => cases link <;> exact ih _
+
+open _root_.Logkeeper.Kernel.System
+
+section SealProjection
+
+variable [PayloadSize Logkeeper.Contract.Bytes]
+
+/-- The selected history Seal identifies its full ballot through the system
+seed index. The contract projects that ballot to its opaque holder identifier. -/
+noncomputable def projectSeal (s : System Logkeeper.Contract.Bytes)
+    (history : List (Entry Logkeeper.Contract.Bytes)) : Option (Nat × Logkeeper.Contract.Holder) := by
+  classical
+  exact match latestSeal history with
+  | some (Link.seal epoch size proposal tenure) =>
+      if found : ∃ ballot seed, s.seed ballot = some seed ∧
+          (Link.seal epoch size proposal tenure).isSeal ballot = true then
+        some (epoch, holder (Classical.choose found))
+      else none
+  | _ => none
+
+/-- Exact, stable projection for the latest Seal in a committed cut. -/
+theorem projectSeal_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (epoch size proposal : Nat) (tenure : Tenure)
+    (last : latestSeal history = some (.seal epoch size proposal tenure))
+    {ballot : Ballot} {seed : List (Entry Logkeeper.Contract.Bytes)} (issued : s.seed ballot = some seed)
+    (marker : (Link.seal epoch size proposal tenure).isSeal ballot = true) :
+    projectSeal s history = some (epoch, holder ballot) := by
+  classical
+  have found : ∃ owner install, s.seed owner = some install ∧
+      (Link.seal epoch size proposal tenure).isSeal owner = true := ⟨ballot, seed, issued, marker⟩
+  unfold projectSeal
+  rw [last]
+  simp only [dite_eq_left found]
+  obtain ⟨_, selected, binds⟩ := Classical.choose_spec found
+  rw [seal_link_has_one_owner reached selected issued epoch size proposal tenure binds marker]
+
+theorem committed_seal_projection {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (epoch size proposal : Nat) (tenure : Tenure)
+    (last : latestSeal history = some (.seal epoch size proposal tenure)) :
+    ∃ ballot seed, s.seed ballot = some seed ∧ (Link.seal epoch size proposal tenure).isSeal ballot = true ∧
+      projectSeal s history = some (epoch, holder ballot) := by
+  have included := List.mem_reverse.mp (List.mem_of_find?_eq_some last)
+  obtain ⟨owner, seed, issued, binds⟩ := committed_seal_owner reached committed epoch size proposal tenure included
+  exact ⟨owner, seed, issued, binds, projectSeal_exact reached epoch size proposal tenure last issued binds⟩
+
+end SealProjection
+
+/-- The public driver may report a definite Seal fence after a confirmed
+publication supplies the excluding ballot. -/
+structure PublishedSealFence {Payload : Type} (g : Genesis) (s : System Payload) (request : Ballot) where
+  ballot : Ballot
+  history : List (Entry Payload)
+  seed : List (Entry Payload)
+  installed : s.seed ballot = some seed
+  committed : Committed g s history
+  published : Quorum (members (gov g history history.length))
+    (fun member => PublishedCopy s ballot member history)
+  latest : (latestSeal history).any (Link.isSeal ballot) = true
+  excludes : request.epoch < ballot.epoch ∨ (request.epoch = ballot.epoch ∧ request ≠ ballot)
+
+private def sealFenceReport : Option Ballot → Logkeeper.Contract.Response
+  | some ballot => .err (.fenced ballot.epoch (tenure ballot.tenure))
+  | none => .err .unavailable
+
+/-- A Promise-only fence stays uncertain until the driver obtains publication
+evidence. The keeper protocol and installation still use their raw replies. -/
+def resolveSealFence {Payload : Type} {g : Genesis} {s : System Payload} {request : Ballot}
+    (evidence : Option (PublishedSealFence g s request)) : Logkeeper.Contract.Response :=
+  sealFenceReport (evidence.map PublishedSealFence.ballot)
+
+theorem resolved_fence_has_publication {Payload : Type} {g : Genesis} {s : System Payload}
+    {request : Ballot} {evidence : Option (PublishedSealFence g s request)}
+    {epoch : Nat} {owner : Logkeeper.Contract.Tenure}
+    (answered : resolveSealFence evidence = .err (.fenced epoch owner)) :
+    ∃ fence, evidence = some fence ∧ epoch = fence.ballot.epoch ∧ owner = tenure fence.ballot.tenure := by
+  cases evidence with
+  | none => simp [resolveSealFence, sealFenceReport] at answered
+  | some fence =>
+      have fields := Logkeeper.Contract.Error.fenced.inj (Logkeeper.Contract.Response.err.inj answered)
+      exact ⟨fence, rfl, fields.1.symm, fields.2.symm⟩
+
+/-- A promised ballot can fence a call before its Seal commits. The
+committed Seal alone therefore cannot justify every definite fence frame. -/
+theorem committed_seal_insufficient_for_fence {observed : Logkeeper.Contract.Observed}
+    {frame : Logkeeper.Contract.KernelFrame} (epoch current : Nat)
+    (guard : Logkeeper.Contract.Guard) (tenure : Logkeeper.Contract.Tenure)
+    {live : Logkeeper.Contract.Live}
+    (call : frame.work.call.op = .mut (.seal epoch guard))
+    (result : frame.work.call.result = .err (.fenced current tenure))
+    (authorized : frame.work.call.session.authorized = true)
+    (atom : frame.atom = .whole)
+    (projection : frame.before.state.stream = .live live) (unsealed : live.sealed = none) :
+    ¬ frame.Ordinary observed := by
+  intro valid
+  have taken := valid.1
+  simp [Logkeeper.Contract.ordinary, atom, call, result, projection, Logkeeper.Contract.Spec.decide,
+    Logkeeper.Contract.Spec.sealRefusals, Logkeeper.Contract.Spec.rejectWhen,
+    Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Spec.decideWith,
+    Logkeeper.Contract.guarded, authorized, unsealed, Logkeeper.Contract.Response.unknown] at taken
+
+open Logkeeper.Contract
+
+private def author (proposal : Nat) : Logkeeper.Contract.Session :=
+  ⟨holder ⟨proposal, 0, proposal, .writer⟩, true⟩
+private def testLimits : Logkeeper.Contract.Limits := ⟨4, 8, 10_000⟩
+
+private def retiredEnsembleHistory : Logkeeper.Contract.History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 3, 4, 5, .mut (.seal 3 .none), .err .unavailable⟩,
+   ⟨author 2, 6, 7, .mut (.seal 2 .none), .err (.fenced 3 .writer)⟩,
+   ⟨author 1, 8, 9, .mut (.append 1 1 [[17]]), .ok (.position 1)⟩]
+
+private def sealResponse : List (TraceCheck.SealEffect Nat) → Option Logkeeper.Contract.Response
+  | [.complete .unavailable] => some (.err .unavailable)
+  | [.complete (.fenced ballot)] => some (.err (.fenced ballot.epoch (tenure ballot.tenure)))
+  | _ => none
+
+private def appendResponse : List (Holder.Effect Nat) → Option Logkeeper.Contract.Response
+  | [.resolve _ (.ok size)] => some (.ok (.position size))
+  | _ => none
+
+private def projectRetiredEnsemble : Option Logkeeper.Contract.History := do
+  let (higher, intermediate, appended) := TraceCheck.Adoption.retiredEnsembleResults
+  let higherReply ← sealResponse higher
+  let fencedReply ← sealResponse intermediate
+  let appendReply ← appendResponse appended
+  some [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+    ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+    ⟨author 3, 4, 5, .mut (.seal 3 .none), higherReply⟩,
+    ⟨author 2, 6, 7, .mut (.seal 2 .none), fencedReply⟩,
+    ⟨author 1, 8, 9, .mut (.append 1 1 [[17]]), appendReply⟩]
+
+private def enumerate (limits : Logkeeper.Contract.Limits) (history : Logkeeper.Contract.History) :
+    Nat → Logkeeper.Contract.Node → Bool
+  | 0, node => node.finished
+  | fuel + 1, node =>
+      node.finished || (successors limits history node).any (enumerate limits history fuel)
+
+private theorem enumerate_complete {limits history node}
+    (valid : Schedule limits history node) {fuel : Nat} (enough : node.pending ≤ fuel) :
+    enumerate limits history fuel node = true := by
+  induction valid generalizing fuel with
+  | done complete => cases fuel <;> simp [enumerate, complete]
+  | step step _ prior =>
+      have consumes := successors_pending step
+      cases fuel with
+      | zero => omega
+      | succ fuel =>
+          simp only [enumerate, Bool.or_eq_true]
+          exact .inr (List.any_eq_true.mpr ⟨_, step, prior (by omega)⟩)
+
+private theorem enumerate_sound {limits history node fuel}
+    (accepted : enumerate limits history fuel node = true) : Schedule limits history node := by
+  induction fuel generalizing node with
+  | zero => exact .done accepted
+  | succ fuel ih =>
+      simp only [enumerate, Bool.or_eq_true, List.any_eq_true] at accepted
+      obtain finished | ⟨next, step, accepted⟩ := accepted
+      · exact .done finished
+      · exact .step step (ih accepted)
+
+#eval check testLimits retiredEnsembleHistory
+
+/-- The current contract cannot place the definite fence from the old
+ensemble while leaving the still-publishing holder authorized. -/
+theorem retired_ensemble_fence_is_not_linearizable :
+    ¬ Linearizable testLimits retiredEnsembleHistory := by
+  intro legal
+  let node := initial testLimits retiredEnsembleHistory
+  have observed := enumerate_complete legal.2 (Nat.le_refl node.pending)
+  have rejected : enumerate testLimits retiredEnsembleHistory node.pending node = false := by decide
+  rw [rejected] at observed
+  contradiction
+
+theorem retired_ensemble_has_no_kernel_laws :
+    ¬ Nonempty (KernelLaws ⟨testLimits, retiredEnsembleHistory⟩) := by
+  intro witness
+  obtain ⟨laws⟩ := witness
+  exact retired_ensemble_fence_is_not_linearizable (kernel_refines_contract laws)
+
+/-- The current protocol outputs project to a history with no Contract
+law instance. A published fence is needed before returning the definite error. -/
+theorem retired_ensemble_outputs_prevent_bridge :
+    projectRetiredEnsemble = some retiredEnsembleHistory ∧
+      ¬ Nonempty (KernelLaws ⟨testLimits, retiredEnsembleHistory⟩) :=
+  ⟨rfl, retired_ensemble_has_no_kernel_laws⟩
+
+private def retiredEnsembleAfterConfirmation : History :=
+  retiredEnsembleHistory.modify 3 fun call => {call with result := sealFenceReport none}
+
+theorem retired_ensemble_uncertain_fence_is_linearizable :
+    Linearizable testLimits retiredEnsembleAfterConfirmation := by
+  let node := initial testLimits retiredEnsembleAfterConfirmation
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
+end Logkeeper.Kernel.ContractBridge

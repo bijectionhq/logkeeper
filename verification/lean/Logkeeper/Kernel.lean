@@ -1,3 +1,4 @@
+import Logkeeper.Kernel.ContractBridge
 import Logkeeper.Kernel.Impl
 import Logkeeper.Kernel.Interface
 import Logkeeper.Kernel.Laws

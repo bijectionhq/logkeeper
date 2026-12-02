@@ -681,3 +681,64 @@ theorem learner_floor_requires_full_prefix :
   exact ⟨rfl, rfl⟩
 
 end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private def removed : KeeperId := 2
+private def learner : KeeperId := 3
+private def destination : Holder.Destination := ⟨2, member learner, 3, 0⟩
+
+private def moveStarted : Run :=
+  let copy := play published (request removed (.join genesis .create))
+  (runHolder 4 (installedHolder, copy) (.startMove destination)).1
+
+private def moveIssued : Run :=
+  let ready := driveRun moveStarted learner
+  let held := (runHolder 1 ready (.hold 8)).1
+  let nextHolder := (runHolder 1 held .issueMove).1.1
+  let link := destination.link 1 0
+  (nextHolder, held.2.issue (b 1) (.link link))
+
+private def moved : Run :=
+  let chosen := ([learner, 0, 1] : List KeeperId).foldl driveRun moveIssued
+  let published := ([learner, 0, 1] : List KeeperId).foldl driveRun chosen
+  (runHolder 1 published .finishMove).1
+
+private def higher := Seal.start (Payload := Nat) genesis [] (b 3) .none 8
+private def higherA := play moved.2 (request 0 (.promise (b 3) .none))
+private def higherBoth := play higherA (request removed (.promise (b 3) .none))
+private def higherUnavailable :=
+  Seal.advance (querySeal (querySeal higher 0 moved.2) removed higherA) .exhaust
+
+private def intermediate := Seal.start (Payload := Nat) genesis [] (b 2) .none 8
+private def intermediateA := play higherBoth (request 0 (.promise (b 2) .none))
+private def intermediateBoth := play intermediateA (request removed (.promise (b 2) .none))
+private def intermediateFenced :=
+  Seal.advance (querySeal (querySeal intermediate 0 higherBoth) removed intermediateA) .elect
+
+private def afterFenceAppend : Run × List (Holder.Effect Nat) :=
+  let submitted := (runHolder 1 (moved.1, intermediateBoth) (.submit 21 1 [17])).1
+  let issued := (submitted.1, submitted.2.issue (b 1) row)
+  let chosen := ([1, learner] : List KeeperId).foldl driveRun issued
+  let published := ([1, learner] : List KeeperId).foldl driveRun chosen
+  runHolder 1 published (.finish 21)
+
+/-- Actual Seal and Append outcomes after an attempt used a retired ensemble. -/
+def retiredEnsembleResults : List (SealEffect Nat) × List (SealEffect Nat) × List (Holder.Effect Nat) :=
+  (higherUnavailable.2.map sealEffect, intermediateFenced.2.map sealEffect, afterFenceAppend.2)
+
+/-- A promise majority on a retired ensemble can produce a fence for an
+intermediate seal while the current holder still publishes on the new ensemble. -/
+theorem retired_ensemble_fence_leaves_live_holder :
+    Holder.governing moved.1 = [(member 0, 0), (member 1, 1), (member learner, 3)] ∧
+      Holder.published moved.1 = 2 ∧
+      completedAs higherUnavailable.2 none = true ∧
+      completedAs intermediateFenced.2 (some (b 3)) = true ∧
+      afterFenceAppend.2 = [.resolve 21 (.ok 1)] := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
