@@ -61,7 +61,7 @@ mod machine {
 
     use journal_history::{
         KeeperId, Lsn,
-        kernel::{Ballot, Ensemble, Link, LinkKind, Tenure},
+        kernel::{Ballot, Ensemble, Entry, Link, LinkKind, Tenure, authority::gov},
     };
 
     use crate::stream::{
@@ -105,6 +105,7 @@ mod machine {
     struct Target {
         ballot: Option<Ballot>,
         cut: u64,
+        floor: Lsn,
     }
 
     #[derive(Clone)]
@@ -124,17 +125,37 @@ mod machine {
             self.promised == ballot && self.synced == ballot
         }
 
-        fn view(&self, known: &Known, caller: Option<Ballot>) -> Option<ObservedView> {
-            let chain = known
+        fn committed_chain<'a>(&'a self, known: &'a Known) -> impl Iterator<Item = &'a Link> {
+            known
                 .links
                 .iter()
                 .chain(&self.links)
                 .enumerate()
-                .take_while(|(index, link)| link.at.0.saturating_add(*index as u64) < self.cut);
+                .take_while(|(index, link)| link.at.0.saturating_add(*index as u64) < self.cut)
+                .map(|(_, link)| link)
+        }
+
+        fn ensemble(&self, known: &Known) -> Ensemble {
+            let chain: Vec<_> = self
+                .committed_chain(known)
+                .cloned()
+                .map(Entry::<()>::Link)
+                .collect();
+            gov(&known.genesis, &chain, chain.len() as u64)
+        }
+
+        fn confirmable(&self, known: &Known, target: Target) -> bool {
+            self.eligible(target.ballot)
+                && self.view(known, None).is_some()
+                && covers_target(target.cut, self.cut)
+                && covers_target(target.floor.0, self.floor.0)
+        }
+
+        fn view(&self, known: &Known, caller: Option<Ballot>) -> Option<ObservedView> {
             let mut last_seal = None;
             let mut ended = false;
             let mut length = 0;
-            for (_, link) in chain {
+            for link in self.committed_chain(known) {
                 length += 1;
                 match link.kind {
                     LinkKind::Seal { proposal, tenure } => {
@@ -245,51 +266,51 @@ mod machine {
             let Some((known, named)) = ensembles.split_first() else {
                 return self.finish(ObserveOutcome::Refused(Failure::Unavailable));
             };
-            let usable = |sample: &Sample| sample.view(&self.known, None).is_some();
-            let quorate = |ensemble, eligible: &dyn Fn(&Sample) -> bool| {
-                has_majority(ensemble, |keeper| self.sample(keeper).is_some_and(eligible))
-            };
-            let known_ok = quorate(known, &usable);
-            let named_ok = named.iter().all(|ensemble| quorate(ensemble, &usable));
-            let best = |eligible: &dyn Fn(&Sample) -> bool| {
-                self.slots
-                    .keys()
-                    .copied()
-                    .filter_map(|keeper| {
-                        self.sample(keeper)
-                            .filter(|sample| eligible(sample))
-                            .map(|sample| (keeper, sample))
-                    })
-                    .max_by_key(|(_, sample)| (sample.cut, sample.floor))
-            };
             let mut sampled = None;
             let confirmed = match self.mode {
-                ObserveMode::Acknowledged if result(known_ok, named_ok, false, false, false) => {
-                    best(&usable)
+                ObserveMode::Acknowledged => {
+                    let usable = |sample: &Sample| sample.view(&self.known, None).is_some();
+                    let known_ok = self.quorate(known, usable);
+                    let named_ok = named.iter().all(|ensemble| self.quorate(ensemble, usable));
+                    if result(known_ok, named_ok, false, false, false) {
+                        self.samples()
+                            .filter(|(_, sample)| usable(sample))
+                            .max_by_key(|(_, sample)| (sample.cut, sample.floor))
+                    } else {
+                        None
+                    }
                 }
-                ObserveMode::Acknowledged => None,
                 ObserveMode::Linearizable(_) => {
-                    sampled = self.target.or_else(|| self.sample_target(&ensembles));
-                    sampled.and_then(|target| {
-                        let confirms = |sample: &Sample| {
-                            usable(sample)
-                                && sample.eligible(target.ballot)
-                                && covers_target(target.cut, sample.cut)
-                        };
-                        let published = ensembles
-                            .iter()
-                            .all(|ensemble| quorate(ensemble, &confirms));
-                        result(known_ok, named_ok, true, true, published)
-                            .then(|| best(&confirms))
-                            .flatten()
-                    })
+                    let known_ok = self.quorate(known, |_| true);
+                    let named_ok = named
+                        .iter()
+                        .all(|ensemble| self.quorate(ensemble, |_| true));
+                    sampled = self.target;
+                    if sampled.is_none() && known_ok && named_ok {
+                        sampled = self.sample_target();
+                    }
+                    let published = sampled.and_then(|target| self.published_sample(target));
+                    if result(
+                        known_ok,
+                        named_ok,
+                        true,
+                        sampled.is_some(),
+                        published.is_some(),
+                    ) {
+                        published
+                    } else {
+                        None
+                    }
                 }
             };
             if let Some((keeper, sample)) = confirmed {
                 let view = sample.view(&self.known, caller).unwrap();
                 return self.finish(ObserveOutcome::Observed { keeper, view });
             }
-            if missing_majority(known, |keeper| self.vote(keeper)) {
+            if ensembles
+                .iter()
+                .any(|ensemble| missing_majority(ensemble, |keeper| self.vote(keeper)))
+            {
                 self.done = true;
                 return vec![Effects::Locate];
             }
@@ -387,24 +408,62 @@ mod machine {
             }
         }
 
-        fn sample_target(&self, ensembles: &[Ensemble]) -> Option<Target> {
-            let samples = || self.slots.keys().filter_map(|keeper| self.sample(*keeper));
-            let ballot = samples()
-                .max_by_key(|sample| sample.promised.map(|ballot| ballot.epoch))?
-                .promised;
-            if !ensembles.iter().all(|ensemble| {
-                has_majority(ensemble, |keeper| {
-                    self.sample(keeper)
-                        .is_some_and(|sample| sample.eligible(ballot))
+        fn samples(&self) -> impl Iterator<Item = (KeeperId, &Sample)> {
+            self.slots.iter().filter_map(|(&keeper, slot)| match slot {
+                Slot::Observed(sample) => Some((keeper, sample)),
+                _ => None,
+            })
+        }
+
+        fn quorate(&self, ensemble: &Ensemble, eligible: impl Fn(&Sample) -> bool) -> bool {
+            has_majority(ensemble, |keeper| {
+                self.sample(keeper).is_some_and(&eligible)
+            })
+        }
+
+        fn sample_target(&self) -> Option<Target> {
+            let (_, newest) = self
+                .samples()
+                .filter(|(_, sample)| {
+                    sample.eligible(sample.promised)
+                        && self.quorate(&sample.ensemble(&self.known), |other| {
+                            other.eligible(sample.promised)
+                        })
                 })
-            }) {
-                return None;
+                .max_by_key(|(_, sample)| sample.promised.map(|ballot| ballot.epoch))?;
+            let ballot = newest.promised;
+            let mut target = Target {
+                ballot,
+                cut: 0,
+                floor: Lsn(1),
+            };
+            for (_, sample) in self.samples() {
+                if sample.eligible(ballot) {
+                    target.cut = target.cut.max(sample.len);
+                    target.floor = target.floor.max(sample.floor);
+                } else {
+                    target.cut = target.cut.max(sample.cut);
+                }
             }
-            let cut = samples()
-                .filter(|sample| sample.eligible(ballot))
-                .map(|sample| sample.len)
-                .max()?;
-            Some(Target { ballot, cut })
+            Some(target)
+        }
+
+        fn published_sample(&self, target: Target) -> Option<(KeeperId, &Sample)> {
+            self.samples()
+                .filter(|(_, sample)| {
+                    sample.confirmable(&self.known, target)
+                        && self.quorate(&sample.ensemble(&self.known), |other| {
+                            other.confirmable(
+                                &self.known,
+                                Target {
+                                    ballot: target.ballot,
+                                    cut: sample.cut,
+                                    floor: sample.floor,
+                                },
+                            )
+                        })
+                })
+                .max_by_key(|(_, sample)| (sample.floor, sample.cut))
         }
 
         fn finish<P>(&mut self, outcome: ObserveOutcome) -> Vec<Effects<P, ObserveOutcome>> {
@@ -418,7 +477,7 @@ mod machine {
 mod machine_tests {
     use journal_history::{
         KeeperId, Lsn,
-        kernel::{Link, LinkKind, Tenure},
+        kernel::{Ballot, Link, LinkKind, Tenure},
     };
 
     use crate::stream::{
@@ -444,13 +503,17 @@ mod machine_tests {
     }
 
     fn observed(len: u64, cut: u64, links: Vec<Link>) -> KReply<Vec<u8>> {
+        sample(len, cut, Lsn(1), ballot(1), links)
+    }
+
+    fn sample(len: u64, cut: u64, floor: Lsn, ballot: Ballot, links: Vec<Link>) -> KReply<Vec<u8>> {
         KReply::Observed {
             len,
             cut,
             links,
-            floor: Lsn(1),
-            promised: Some(ballot(1)),
-            synced: Some(ballot(1)),
+            floor,
+            promised: Some(ballot),
+            synced: Some(ballot),
             ended: false,
             retained_bytes: 0,
             idle_ms: 0,
@@ -522,6 +585,80 @@ mod machine_tests {
         assert!(
             matches!(result.as_slice(), [Effects::Resolve(ObserveOutcome::Observed { view, .. })]
             if view.head == Lsn(1) && view.mine)
+        );
+    }
+
+    #[test]
+    fn linearizable_observer_waits_for_the_pinned_floor() {
+        let mut observe = Observe::new(known(), ObserveMode::Linearizable(Some(ballot(1))), 1);
+        let advanced = || sample(2, 2, Lsn(2), ballot(1), Vec::new());
+        observe.advance::<Vec<u8>>(RoundEvent::Start);
+        assert!(
+            observe
+                .advance(RoundEvent::Reply(KeeperId(1), advanced()))
+                .is_empty()
+        );
+        assert!(
+            observe
+                .advance(RoundEvent::Reply(KeeperId(2), observed(2, 2, Vec::new())))
+                .is_empty()
+        );
+        assert!(matches!(
+            observe
+                .advance(RoundEvent::Reply(KeeperId(3), observed(2, 2, Vec::new())))
+                .as_slice(),
+            [Effects::Retry]
+        ));
+        observe.advance::<Vec<u8>>(RoundEvent::Timer);
+        assert!(
+            observe
+                .advance(RoundEvent::Reply(KeeperId(1), advanced()))
+                .is_empty()
+        );
+        assert!(
+            matches!(observe.advance(RoundEvent::Reply(KeeperId(2), advanced())).as_slice(),
+            [Effects::Resolve(ObserveOutcome::Observed { view, .. })] if view.floor == Lsn(2) && view.mine)
+        );
+    }
+
+    #[test]
+    fn former_members_supply_discovery_without_publishing_the_new_ballot() {
+        let (replacement, zone) = member(4);
+        let change = Link {
+            epoch: 1,
+            at: Lsn(0),
+            kind: LinkKind::Reconfigure {
+                slot: 2,
+                member: replacement,
+                zone,
+                roster_at: Lsn(1),
+            },
+        };
+        let b = ballot(2);
+        let seal = Link {
+            epoch: b.epoch,
+            at: Lsn(0),
+            kind: LinkKind::Seal {
+                proposal: b.proposal,
+                tenure: b.tenure,
+            },
+        };
+        let latest = || sample(3, 3, Lsn(1), b, vec![change.clone(), seal.clone()]);
+        let mut observe = Observe::new(known(), ObserveMode::Linearizable(Some(b)), 0);
+        observe.advance::<Vec<u8>>(RoundEvent::Start);
+        let discovery = observe.advance(RoundEvent::Reply(KeeperId(1), latest()));
+        assert!(
+            matches!(discovery.as_slice(), [Effects::Send(batch)] if batch.len() == 1 && batch[0].0 == KeeperId(4))
+        );
+        assert!(
+            observe
+                .advance(RoundEvent::Reply(KeeperId(3), observed(1, 1, Vec::new())))
+                .is_empty()
+        );
+        observe.advance::<Vec<u8>>(RoundEvent::Expired(KeeperId(2)));
+        assert!(
+            matches!(observe.advance(RoundEvent::Reply(KeeperId(4), latest())).as_slice(),
+            [Effects::Resolve(ObserveOutcome::Observed { view, .. })] if view.epoch == Some(2) && view.cut == 3 && view.mine)
         );
     }
 }

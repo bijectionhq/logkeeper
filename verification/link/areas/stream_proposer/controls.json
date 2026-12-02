@@ -32,8 +32,8 @@
     "name": "lean-observe-result",
     "theorem": "link_observe_result",
     "file": "verification/link/areas/stream_proposer/Equivalences.lean",
-    "find": "  (Observe.samples state keeper).any (Observe.confirmable state ballot target)",
-    "replace": "  (Observe.samples state keeper).any (Observe.eligible ballot)"
+    "find": "  Observe.confirmable state target sample && Observe.publicationMajority state target.ballot sample",
+    "replace": "  Observe.eligible target.ballot sample && Observe.publicationMajority state target.ballot sample"
   },
   {
     "name": "verus-ticket-measure",
