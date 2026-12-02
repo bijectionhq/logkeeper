@@ -72,6 +72,20 @@ impl Io {
             Outcome::Lose => Err(io::Error::other(Lost)),
         }
     }
+
+    /// Wait at a storage boundary and return a scheduled I/O error on loss.
+    ///
+    /// A failed sync does not alter the live file. The crash test selects
+    /// the durable bytes separately when it reconstructs the disk image.
+    pub async fn complete_storage(&self, effect: Effect) -> io::Result<()> {
+        match self.wait(effect).await? {
+            Outcome::Complete => Ok(()),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Outcome::Lose => Err(io::Error::from_raw_os_error(libc::EIO)),
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            Outcome::Lose => Err(io::Error::other("simulated storage I/O failure")),
+        }
+    }
 }
 
 pub struct Scheduler {
@@ -289,6 +303,37 @@ mod tests {
             request(Owner::Logkeeper)
         );
         [host.unwrap(), rtdb.unwrap(), keeper.unwrap()]
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn storage_loss_injects_eio_on_replay() {
+        let quiescence = Quiescence::default();
+        let mut runtime = Builder::new_current_thread();
+        quiescence.install(&mut runtime);
+        runtime
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let effect = Effect::new(Owner::Logkeeper, "keeper", "wal.sync");
+                let (mut scheduler, io) = Scheduler::new(1, quiescence.clone());
+                let result = scheduler
+                    .drive(io.complete_storage(effect.clone()), None, |_| Outcome::Lose)
+                    .await
+                    .unwrap();
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+                let (mut replay, io) = Scheduler::new(1, quiescence);
+                let result = replay
+                    .drive(io.complete_storage(effect), Some(scheduler.trace()), |_| {
+                        unreachable!("the replay outcome comes from the recording")
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+                assert_eq!(replay.trace(), scheduler.trace());
+            });
     }
 
     #[test]

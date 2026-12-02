@@ -306,3 +306,56 @@ async fn a_torn_final_frame_is_cut_and_the_committed_history_survives() {
     let page = within(successor.read(stream, Lsn(1), 10, Duration::ZERO)).await.unwrap();
     assert_eq!(page.records, (1..=RECORDS).map(|at| (Lsn(at), record(at))).collect::<Vec<_>>());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_segment_shorter_than_its_published_end_refuses_restart() {
+    let mut cluster = Cluster::in_memory(Options::new([APP, SUCCESSOR]))
+        .await
+        .unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let (_, [_, keeper, _]) = committed_on_exactly(&cluster, &writer).await;
+    drop(writer);
+    cluster.stop(keeper).await.unwrap();
+
+    let segment = segments(&cluster, keeper).pop().unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(segment)
+        .unwrap();
+    let len = file.metadata().unwrap().len();
+    assert!(len > 0);
+    file.set_len(len - 1).unwrap();
+    drop(file);
+
+    let error = within(cluster.restart(keeper)).await.unwrap_err();
+    assert!(
+        error.to_string().contains("differs from its durable end"),
+        "a short published segment must refuse startup: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrupted_published_marker_refuses_restart() {
+    let mut cluster = Cluster::in_memory(Options::new([APP, SUCCESSOR]))
+        .await
+        .unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let (_, [_, keeper, _]) = committed_on_exactly(&cluster, &writer).await;
+    drop(writer);
+    cluster.stop(keeper).await.unwrap();
+
+    let marker = segments(&cluster, keeper)
+        .pop()
+        .unwrap()
+        .with_extension("end");
+    let mut bytes = std::fs::read(&marker).unwrap();
+    let last = bytes.last_mut().expect("the keeper wrote a durable marker");
+    *last ^= 1;
+    std::fs::write(marker, bytes).unwrap();
+
+    let error = within(cluster.restart(keeper)).await.unwrap_err();
+    assert!(
+        error.to_string().contains("invalid keeper WAL durable end"),
+        "the keeper must refuse an untrustworthy published prefix: {error}"
+    );
+}

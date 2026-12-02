@@ -154,6 +154,32 @@ pub fn sync_directory(path: &Path) -> std::io::Result<()> {
     sync_file(&open_for_sync(path)?)
 }
 
+/// Flushes the kernel keeper's data and metadata all the way to the device.
+///
+/// The kernel keeper uses this regardless of the legacy process-wide mode.
+/// An unsupported full flush is a fail-stop I/O error.
+pub fn sync_full(file: &File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the descriptor is owned by `file` for the duration of the call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Publishes directory entry changes using the kernel keeper's full flush.
+pub fn sync_full_directory(path: &Path) -> std::io::Result<()> {
+    sync_full(&open_for_sync(path)?)
+}
+
 fn open_for_sync(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
@@ -239,5 +265,15 @@ mod tests {
             flush(&file, mode).unwrap();
             flush(&open_for_sync(directory.path()).unwrap(), mode).unwrap();
         }
+    }
+
+    #[test]
+    fn kernel_full_flush_supports_files_and_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        std::fs::write(&path, b"durable").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        sync_full(&file).unwrap();
+        sync_full_directory(directory.path()).unwrap();
     }
 }
