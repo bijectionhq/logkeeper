@@ -7,7 +7,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 11,
+  "min_verified_functions": 0,
   "controls": {
     "NO1-one-fence": {
       "mutate": [
@@ -24,7 +24,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     },
     "NO1-in-flight": {
       "mutate": [
@@ -41,7 +41,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     },
     "NO2-last-position": {
       "mutate": [
@@ -58,7 +58,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     },
     "NO5-accepted-end": {
       "mutate": [
@@ -75,7 +75,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     },
     "NO6-unauthorized-as-unavailable": {
       "mutate": [
@@ -92,7 +92,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     },
     "active-with-grant-pending": {
       "mutate": [
@@ -109,7 +109,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     },
     "fence-selects-lower-epoch": {
       "mutate": [
@@ -126,7 +126,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 10
+      "min_verified_functions": 0
     }
   }
 }

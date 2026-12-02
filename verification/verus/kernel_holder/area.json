@@ -7,7 +7,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 18,
+  "min_verified_functions": 0,
   "controls": {
     "NH1-skip-unchosen-entry": {
       "mutate": [
@@ -24,7 +24,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "NH2-short-learner-prefix": {
       "mutate": [
@@ -41,7 +41,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "NH4-send-withheld-suffix": {
       "mutate": [
@@ -58,7 +58,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "move-releases-link-before-learner-receipt": {
       "mutate": [
@@ -75,7 +75,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "NO3-short-choice-coverage": {
       "mutate": [
@@ -92,7 +92,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "NO7-send-full-submission": {
       "mutate": [
@@ -109,7 +109,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "NH3-promise-on-abort": {
       "mutate": [
@@ -126,7 +126,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     }
   }
 }

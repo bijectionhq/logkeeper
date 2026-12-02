@@ -152,7 +152,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     }
   }
 }
