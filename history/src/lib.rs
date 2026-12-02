@@ -10,6 +10,7 @@ mod chain;
 mod encoding;
 mod genesis;
 mod grant;
+pub mod kernel;
 mod opening;
 pub mod merkle;
 mod proof;
