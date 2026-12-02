@@ -86,6 +86,47 @@
         }
       ],
       "min_verified_functions": 19
+    },
+    "split-includes-the-full-width": {
+      "defect": "Use a power at most size, including size itself.",
+      "mutate": [
+        {
+          "file": "history/src/attest/merkle_layout.rs",
+          "find": "    power_at_most(size - 1)\n",
+          "replace": "    power_at_most(size)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/attest/merkle_layout.rs",
+          "function": "split",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "history/src/attest/merkle_layout.rs",
+          "function": "split",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 19
+    },
+    "produced-path-has-trailing-sibling": {
+      "defect": "Emit a spurious sibling for a singleton tree.",
+      "mutate": [
+        {
+          "file": "history/src/attest/merkle_tree.rs",
+          "find": "        return Vec::new();\n",
+          "replace": "        return vec![leaves[0]];\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/attest/merkle_tree.rs",
+          "function": "produced_path",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 19
     }
   }
 }

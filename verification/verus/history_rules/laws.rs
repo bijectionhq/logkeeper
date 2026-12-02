@@ -1,3 +1,4 @@
+use super::authority::{set_slot, zone_count_ok};
 use super::production::*;
 use vstd::prelude::*;
 
@@ -27,11 +28,20 @@ fn a_link_continues_index_digest_and_at(
     assert(accepted == (stream && index && previous && next));
 }
 
-fn a_reconfigure_binds_the_roster_and_requires_certification(
-    certified: bool, roster: bool,
-) {
-    let accepted = step_rule(true, true, true, true, certified, roster);
-    assert(accepted == (certified && roster));
+fn a_reconfigure_changes_one_slot_to_an_enrolled_member<T>(
+    outgoing: &mut Vec<T>, slot: usize, member: T, certified: bool, enrolled: bool,
+)
+    requires slot < old(outgoing)@.len(), old(outgoing)@[slot as int] != member,
+{
+    let ghost before = outgoing@;
+    // The verified kernel applies the move, and verifier admission couples it
+    // to the certified input and its authenticated roster lookup.
+    set_slot(outgoing, slot, member);
+    let accepted = step_rule(true, true, true, true, certified, enrolled);
+    assert(accepted ==> certified && enrolled
+        && outgoing@ == before.update(slot as int, member)) by {
+        assert(outgoing@ =~= before.update(slot as int, member));
+    }
 }
 
 fn a_head_lies_in_its_cut(size: u64, empty: bool, cut: bool) {
@@ -54,9 +64,10 @@ fn genesis_checks_its_identity_and_roster(id: bool, journal: bool, enrolled: boo
     assert(accepted == (id && journal && enrolled));
 }
 
-fn genesis_checks_params_and_domains(params: bool, ensemble: bool) {
+fn genesis_checks_params_and_domains(params: bool, zone_members: usize, f: u8) {
+    let ensemble = zone_count_ok(zone_members, f);
     let accepted = genesis_ok(true, true, true, params, ensemble);
-    assert(accepted == (params && ensemble));
+    assert(accepted == (params && zone_members <= f as usize));
 }
 
 fn a_keeper_id_is_never_reused(seen: bool) {

@@ -141,7 +141,7 @@
       "expect": [
         {
           "file": "verification/verus/history_rules/laws.rs",
-          "function": "a_reconfigure_binds_the_roster_and_requires_certification",
+          "function": "a_reconfigure_changes_one_slot_to_an_enrolled_member",
           "category": "assertion failed"
         }
       ],
@@ -234,6 +234,98 @@
         {
           "file": "verification/verus/history_rules/laws.rs",
           "function": "a_page_payload_matches_its_archived_digest",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "accept-empty-root-at-nonzero-size": {
+      "defect": "Allow an empty root at nonzero size.",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (cut_ok && (size == 0) == root_is_empty && (!ended || size == end))",
+          "replace": "    ensures out == (cut_ok && (size != 0 || root_is_empty) && (!ended || size == end))"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    cut_ok && (size == 0) == root_is_empty && (!ended || size == end)",
+          "replace": "    cut_ok && (size != 0 || root_is_empty) && (!ended || size == end)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "an_empty_root_is_exactly_size_zero",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "reuse-retired-keeper-id": {
+      "defect": "Allow enrollment of a retired keeper ID.",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == if enrolling { !seen } else { active }",
+          "replace": "    ensures out == if enrolling { !active } else { active }"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    if enrolling { !seen } else { active }",
+          "replace": "    if enrolling { !active } else { active }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_keeper_id_is_never_reused",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "page-start-before-floor": {
+      "defect": "Accept a page starting below its retained floor.",
+      "mutate": [
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    ensures out == (from != 0 && from >= floor && (n == 0 || from as int + n as int - 1 <= end as int))",
+          "replace": "    ensures out == (from != 0 && (n == 0 || from as int + n as int - 1 <= end as int))"
+        },
+        {
+          "file": "history/src/attest/verify/rules.rs",
+          "find": "    from != 0 && from >= floor && (n == 0 || (from <= end && n - 1 <= end - from))",
+          "replace": "    from != 0 && (n == 0 || (from <= end && n - 1 <= end - from))"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_page_is_contiguous_within_floor_and_end",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
+    },
+    "na2-overfull-genesis-zone": {
+      "defect": "Permit f + 1 keepers in one zone.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    ensures out == (count <= f as usize)",
+          "replace": "    ensures out == (count <= f as usize + 1)"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    count <= f as usize\n",
+          "replace": "    count <= f as usize + 1\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "genesis_checks_params_and_domains",
           "category": "assertion failed"
         }
       ],
