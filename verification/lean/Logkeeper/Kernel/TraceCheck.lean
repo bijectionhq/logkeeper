@@ -40,11 +40,14 @@ private def step (keeper : KeeperId) (life : Life Nat) (request : KRequest Nat) 
 private def joined (keeper : KeeperId) : Life Nat :=
   step keeper .absent (.join (genesis 3) .create)
 
-private def firstVote (keeper : KeeperId) : Life Nat :=
-  let promised := step keeper (joined keeper) (.promise (ballot 1) .none)
+private def firstVoteIn (count : Nat) (keeper : KeeperId) : Life Nat :=
+  let copy := step keeper .absent (.join (genesis count) .create)
+  let promised := step keeper copy (.promise (ballot 1) .none)
   let sealed := step keeper promised (.accept (ballot 1) 0 [sealEntry 1 0] 0 1)
   let published := step keeper sealed (.accept (ballot 1) 1 [] 1 1)
   step keeper published (.accept (ballot 1) 1 [.record 10] 1 1)
+
+private def firstVote : KeeperId → Life Nat := firstVoteIn 3
 
 private def log (life : Life Nat) : List (Entry Nat) :=
   match life with
@@ -94,11 +97,13 @@ theorem writer_guard_uses_requested_duration :
     (Keeper.step (firstVote 0) (.promise (ballot 2) (.quiet 20_000))
       {ctx 0 with idleMs := 10_000}).2.1 = .busy := by decide
 
-private def canWrite (n losses : Nat) : Bool :=
-  decide (majority n (n - losses))
+private def survivesLoss (count losses : Nat) : Bool :=
+  let copies := (List.range count).map fun keeper =>
+    (keeper, if keeper < losses then .gone else firstVoteIn count keeper)
+  witnessedBy [sealEntry 1 0, .record 10] copies
 
-#eval canWrite 3 1
-#eval canWrite 5 2
+#eval survivesLoss 3 1
+#eval survivesLoss 5 2
 #eval partialSeedFork
 
 end Examples
