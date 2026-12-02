@@ -1004,6 +1004,74 @@ theorem committed_seal_insufficient_for_fence {observed : Logkeeper.Contract.Obs
 
 open Logkeeper.Contract
 
+private theorem writer_mutation_refusal_contains_fence (limits : Limits) (live : Live) (call : Call)
+    (op : Mut) (epoch : Nat) (invoked : call.op = .mut op) (mutation : call.adoptionEpoch = some epoch)
+    (notOwner : Spec.holds live.sealed call.session epoch = false) :
+    .fenced ∈ (Spec.decide limits (.live live) call.session op).refusals := by
+  have refuses : Refusal.fenced ∈ Spec.writerRefusals live call.session epoch := by
+    simp [Spec.writerRefusals, notOwner, Spec.forbid]
+  cases op <;> simp only [Call.adoptionEpoch, invoked, Option.some.injEq] at mutation <;> try contradiction
+  case trim era through =>
+    subst era
+    exact List.mem_append_left _ refuses
+  case endStream era size =>
+    subst era
+    exact List.mem_append_left _ refuses
+  case append era first batch =>
+    subst era
+    have refusal : Refusal.fenced ∈ Spec.appendRefusals limits (.live live) call.session epoch first batch :=
+      List.mem_append_left _ (List.mem_append_left _ refuses)
+    cases batch with
+    | nil => simpa [Spec.decide, Spec.decideAppend, Spec.decideWith, Spec.scan] using List.mem_append_right (Spec.argRefusals limits first []) refusal
+    | cons bytes rest =>
+      let put := Spec.put limits (.live live) call.session epoch first bytes
+      have blocked : Refusal.fenced ∈ put.refusals := List.mem_append_left _ (List.mem_append_left _ refuses)
+      have nonempty : put.refusals.isEmpty = false := List.isEmpty_eq_false_iff_exists_mem.mpr ⟨_, blocked⟩
+      have stops : put.success = none := by
+        change (if put.refusals.isEmpty then some _ else none) = none
+        simp [nonempty]
+      simp only [Spec.decide, Spec.decideAppend, Spec.scan, show Spec.put limits (.live live) call.session epoch first bytes = put from rfl,
+        stops, List.isEmpty_cons, nonempty, Bool.not_false, Bool.false_or, ite_true, Spec.decideWith]
+      exact List.mem_append_right _ (List.mem_append_left _ refusal)
+
+/-- A confirmed excluding Seal justifies an exact fence for an append,
+trim or End inside that mutation's call window. -/
+theorem published_writer_fence_ordinary {Payload : Type} {g : Genesis} {s : System Payload}
+    {request : Ballot} (proof : PublishedSealFence g s request)
+    (x : Observed) (frame : KernelFrame) (live : Live) (op : Mut)
+    (projection : frame.before.state.stream = .live live)
+    (visible : live.sealed = some (proof.ballot.epoch, holder proof.ballot))
+    (operation : frame.work.call.op = .mut op)
+    (mutation : frame.work.call.adoptionEpoch = some request.epoch)
+    (caller : frame.work.call.session.holder = holder request)
+    (reported : frame.work.call.result = resolveSealFence (some proof)) (whole : frame.atom = .whole)
+    (inert : frame.after.state = frame.before.state) (outsideAdoption : frame.before.state.adoptingBefore = none)
+    (attempt : ∃ call ∈ x.calls, call.sealEpoch = some proof.ballot.epoch ∧
+      call.session.holder = holder proof.ballot ∧ call.invocation < frame.work.call.response) : frame.Ordinary x := by
+  have notOwner : Spec.holds live.sealed frame.work.call.session request.epoch = false := by
+    apply Bool.eq_false_iff.mpr
+    intro owner
+    have same := Option.some.inj (visible.symm.trans (holds_iff.mp owner).1)
+    have epoch := congrArg Prod.fst same
+    have matched := (congrArg Prod.snd same).trans caller
+    rcases proof.excludes with newer | ⟨_, different⟩
+    · exact (Nat.ne_of_lt newer) epoch.symm
+    · exact different (holder_eq_at_epoch epoch.symm matched.symm)
+  have eligible := writer_mutation_refusal_contains_fence x.limits live frame.work.call op request.epoch operation mutation notOwner
+  have epoch : op.epoch = some request.epoch := by
+    cases op <;> simp_all [Call.adoptionEpoch, Mut.epoch]
+  have hintOrder := proof.excludes.elim Nat.le_of_lt (fun equality => Nat.le_of_eq equality.1)
+  obtain ⟨called, member, sealed, owned, invoked⟩ := attempt
+  have answer : frame.work.call.result = .err (.fenced proof.ballot.epoch (tenure proof.ballot.tenure)) := reported
+  have validHint : fenceHint x.calls frame.work.call request.epoch = true := by
+    simp only [fenceHint, answer, Bool.and_eq_true, Nat.ble_eq]
+    exact ⟨hintOrder, List.any_eq_true.mpr ⟨called, member, by simp [sealed, owned, holder, Nat.blt_eq, invoked]⟩⟩
+  have permits : ((Spec.decide x.limits (.live live) frame.work.call.session op).refusals.any
+      (Refusal.matches (Stream.live live).head (.fenced proof.ballot.epoch (tenure proof.ballot.tenure)))) = true :=
+    List.any_eq_true.mpr ⟨.fenced, eligible, rfl⟩
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [ordinary, whole, operation, answer, projection, Response.unknown, permits, epoch, validHint, guarded, inert]
+
 private def author (proposal : Nat) : Logkeeper.Contract.Session :=
   ⟨holder ⟨proposal, 0, proposal, .writer⟩, true⟩
 private def testLimits : Logkeeper.Contract.Limits := ⟨4, 8, 10_000⟩
