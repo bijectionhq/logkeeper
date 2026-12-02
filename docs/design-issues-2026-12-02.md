@@ -237,3 +237,88 @@ Severities are estimates.
 4. Harden keeper durability (items 12, 15–20).
    Use five voters, add stop and termination protection, stop replacing keepers on allowlist changes, exit on WAL failure, and qualify power-cut behaviour on target hardware.
 5. Finish the kernel cutover, retire the earlier design, and review the decisions approved together (items 44–47).
+
+## Path to a serverless cell
+
+Target: no fixed stateful fleet sized by an operator, capacity that follows demand in both directions, idle cost near zero, and no ceiling per cell or per database.
+Items in parentheses refer to the inventory above.
+
+### Fundamental limits
+
+| Blocker | Why it caps scale | What would remove it |
+| --- | --- | --- |
+| One holder and one stream per database (31) | A database's write throughput is bounded by one node and one quorum append. Adding workers does not help a hot database. | Partitioned ordering across holders, which exists only as a parked TLA model (E38), or an accepted per-database limit with application-level sharding. |
+| A quorum log on local disks (12, 16, 32) | Low-latency quorum durability needs self-run stateful storage. It can be made elastic, but it remains a fleet with a cost floor. | An elastic keeper tier, or a log on a managed store such as S3 Express One Zone or DynamoDB conditional writes, trading latency. |
+
+### Keeper fleet
+
+This is the main component that is not serverless.
+
+1. Keepers are fixed EC2 instances on instance-store NVMe, with no autoscaling group. A stop wipes a keeper (16).
+2. A module allows at most nine keepers, with three fixed bootstrap slots (32).
+3. Enrollment is manual: a Terraform slot, a staged route rolled out to every client, then `journal enroll`, one keeper at a time. Retirement is also manual (40).
+4. Ensembles are fixed at three, and a cell has one journal. The journal stream that governs enrollment is itself three copies (12).
+5. New streams are placed by rendezvous over the roster, but nothing moves existing streams onto new keepers for balance. Live reconfiguration runs only on loss or retirement. This is inferred from the specification and not checked in code.
+6. The fleet cannot scale to zero. A parked cell still pays for its keepers.
+7. Operations are manual and disruptive (17, 38–40).
+   - Certificate renewal every 90 days by restarting each keeper.
+   - Replace-on-change for allowlist edits.
+   - No upgrade path.
+   - Unexposed metrics.
+   - A hand-run repairer.
+8. Keepers host the signed clock mount used by timed originals and clock agreement. Any replacement of the log must also replace that service.
+
+Options:
+
+- **Elastic keepers.** An autoscaling group with automatic enroll and retire, spare selection and stream rebalancing through live reconfiguration, five voters, and several journals per cell. This is serverless to the user, not to the operator.
+- **Managed log.** The log runs on a managed store. This is serverless, but it is a Logkeeper redesign.
+
+### Directory and control plane
+
+9. The default directory is a single process with a JSON state file. The DynamoDB directory is behind a non-default feature (5).
+10. The directory is on every connection and every consistent read. At large scale it is a hot spot even on DynamoDB (6).
+11. Control loops run consistent full scans every second, which is O(cell) work per second per component (33).
+12. Controllers have no leader election. Directory sizing ignores many forks per deployment (41).
+13. Worker autoscaling lives outside RTDB, in the Go cell controller and ECS.
+    RTDB exposes only status signals (`status --placements-only`, `--load-listen`).
+    The loop from demand to ECS capacity is not in this codebase.
+
+### Workers
+
+Workers are stateless, but adding or removing them has little effect today.
+
+14. Rebalancing is off by default, so scaling out helps only new or unheld databases (41).
+15. Failover is lazy, and retries have no backoff. Scale-in or node loss causes retry storms (23–24).
+16. Node fragility interacts badly with autoscaling. Load-driven scaling will trigger all three (1, 3, 4).
+    - A directory blip of about 2 s disables a node permanently.
+    - A transient error drops the writer.
+    - The prober kills slow nodes.
+17. Moving a database means a cold replay. Warm replicas exist but are opt-in.
+18. Each node has fixed object-storage limits: 16 concurrent requests and no retry on `SlowDown` (22).
+
+### Beyond one cell
+
+19. The cell is the unit of scale, and one keeper journal, one directory and one secret bound it. Unbounded scale means many cells under a regional controller.
+20. Cross-cell moves are not production-qualified, and the source reaper lacks its key authority (53).
+21. The Flight gateway serves one cell, is tied to the writer, and has no cross-cell routing (53).
+22. Hosted recovery requires versioned S3 with Object Lock. Multi mode has no GCS or Azure backend.
+
+### Tenant isolation on a shared fleet
+
+23. One HMAC secret per cell, plaintext control and gateway traffic, and an unauthenticated directory (7–9). On a shared elastic fleet, one compromised worker reaches every tenant.
+24. Per-epoch storage credentials (21) and per-stream authorization in Logkeeper (10) are open. Both are required for tenant isolation on shared infrastructure.
+
+### Readiness
+
+25. RTDB Multi has never been compiled or tested, and neither system has run in production.
+26. The kernel cutover has not happened. Two designs coexist, and its decisions were approved together (44–45).
+
+### Order of work
+
+1. Make nodes resilient (16). Without this, autoscaling makes things worse.
+2. Make DynamoDB the default directory, remove full scans, cache routing, and take the directory off the read path (9–12).
+3. Enable rebalancing and proactive failover with backoff, make warm replicas the default, and connect the autoscaling loop to ECS (13–17).
+4. Secure the control plane and isolate tenants (23–24).
+5. Choose the keeper strategy: elastic keepers or a managed log. This choice decides whether the cell is serverless.
+6. Qualify multi-cell operation (19–22).
+7. Build partitioned ordering only if one tenant must exceed one node.
