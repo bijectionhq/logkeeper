@@ -99,10 +99,10 @@ impl Mux {
             let (reply, answer) = oneshot::channel();
             {
                 let mut current = self.current.lock();
-                let live = current
+                let spawned = current
                     .as_ref()
-                    .is_some_and(|connection| !connection.closed.load(Ordering::Acquire));
-                if !live {
+                    .is_none_or(|connection| connection.closed.load(Ordering::Acquire));
+                if spawned {
                     *current = Some(self.spawn(None));
                 }
                 let call = Call {
@@ -114,6 +114,10 @@ impl Mux {
                     current.as_ref().expect("connection").queue.send(call)
                 {
                     current.take();
+                    // A shutting-down runtime can drop the new task before enqueue.
+                    if spawned {
+                        return Err(TransportError::Unreachable);
+                    }
                     request = call.request;
                     continue;
                 }
