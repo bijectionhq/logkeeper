@@ -197,6 +197,17 @@ impl Writer {
         })
     }
 
+    /// Opens a distinct proposer on the same transport and journal anchor.
+    /// A hosted residence uses this when it must own a separate writer grant.
+    pub fn new_proposer(&self) -> Result<Self> {
+        let mut writer = Self::new(
+            self.io.transport.inner().clone(), self.keepers.iter().copied(), (*self.anchor).clone(),
+        )?.with_io(self.io.append_records, self.io.transport.interval());
+        writer.seal_policy = self.seal_policy.clone();
+        writer.timed_authority = self.timed_authority.clone();
+        Ok(writer)
+    }
+
     fn with_io(mut self, append_records: usize, interval: std::time::Duration) -> Self {
         self.io = Arc::new(Io {
             transport: Arc::new(Certifying::new(self.io.transport.inner().clone(), interval)),
