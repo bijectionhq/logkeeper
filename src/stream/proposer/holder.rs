@@ -178,7 +178,7 @@ mod machine {
         KeeperId, Lsn,
         kernel::{
             Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind, Member, Tenure, Zone,
-            authority::Prefix,
+            authority::{Prefix, voters},
         },
     };
 
@@ -339,7 +339,7 @@ mod machine {
         issued: Vec<KernelEntry<P>>,
         prefix: Prefix,
         records: Vec<u64>,
-        moves: Vec<(u64, Ensemble)>,
+        moves: Vec<(u64, Vec<Ensemble>)>,
         first_own_lsn: Lsn,
         floor: Lsn,
         inherited: u64,
@@ -463,38 +463,49 @@ mod machine {
             let index = self.len();
             match &entry {
                 Entry::Record(_) if self.prefix.push_record() => self.records.push(index),
-                Entry::Link(link) if self.prefix.push_link(link) => {
-                    if matches!(link.kind, LinkKind::Reconfigure { .. }) {
-                        self.moves.push((index, self.prefix.ensemble.clone()));
-                    }
-                }
+                Entry::Link(link) if self.prefix.push_link(link) => {}
                 _ => return false,
             }
+            let changes_ensemble = matches!(
+                entry,
+                Entry::Link(Link {
+                    kind: LinkKind::Reconfigure { .. },
+                    ..
+                })
+            );
             self.issued.push(entry);
+            if changes_ensemble {
+                self.moves
+                    .push((index, voters(&self.genesis, &self.issued, index)));
+            }
             true
         }
 
-        fn voters(&self, index: u64) -> (&Ensemble, Option<&Ensemble>) {
+        /// Reconfiguration positions cache the shared authority rule. Record
+        /// positions use the last incoming ensemble, or the genesis ensemble.
+        fn voters(&self, index: u64) -> &[Ensemble] {
             let slot = self
                 .moves
                 .partition_point(|(position, _)| *position < index);
-            let outgoing = self
-                .moves
-                .get(slot.wrapping_sub(1))
-                .map_or(&self.genesis.members, |(_, ensemble)| ensemble);
-            let incoming = self
+            if let Some((_, groups)) = self
                 .moves
                 .get(slot)
                 .filter(|(position, _)| *position == index)
-                .map(|(_, ensemble)| ensemble);
-            (outgoing, incoming)
+            {
+                return groups;
+            }
+            let previous = slot.checked_sub(1).and_then(|pos| self.moves.get(pos));
+            let ensemble = previous
+                .and_then(|(_, groups)| groups.last())
+                .unwrap_or(&self.genesis.members);
+            std::slice::from_ref(ensemble)
         }
 
         fn majorities(&self, index: u64, voted: impl Fn(KeeperId) -> bool) -> bool {
-            let (outgoing, incoming) = self.voters(index);
+            let groups = self.voters(index);
             entry_has_majorities(
-                has_majority(outgoing, &voted),
-                incoming.is_none_or(|e| has_majority(e, &voted)),
+                has_majority(&groups[0], &voted),
+                groups[1..].iter().all(|e| has_majority(e, &voted)),
             )
         }
 
@@ -797,11 +808,11 @@ mod machine {
             let names =
                 |ensemble: &Ensemble| ensemble.iter().any(|(member, _)| member.keeper == keeper);
             names(&self.prefix.ensemble)
-                || names(self.voters(self.published).0)
+                || names(&self.voters(self.published)[0])
                 || self
                     .moves
                     .iter()
-                    .any(|(index, ensemble)| *index >= self.published && names(ensemble))
+                    .any(|(index, groups)| *index >= self.published && groups.iter().any(names))
                 || self
                     .moving
                     .as_ref()
@@ -903,7 +914,7 @@ mod machine {
                     _ => None,
                 })
                 .max();
-            let governing = self.voters(self.published).0;
+            let governing = &self.voters(self.published)[0];
             let publication = self
                 .waiting
                 .values()
@@ -1063,7 +1074,7 @@ mod machine {
                     {
                         return Some(Ok(Success::Appended(*last)));
                     }
-                    let ensemble = self.voters(fence_position(span.start, span.end - 1)).0;
+                    let ensemble = &self.voters(fence_position(span.start, span.end - 1))[0];
                     let held = self.lanes.values().any(|lane| lane.may_hold(span));
                     let sending = self.lanes.values().any(|lane| lane.sending(span));
                     match blocked(
@@ -1084,7 +1095,7 @@ mod machine {
                     end_committed_at(*index, self.published).then_some(Ok(Success::Ended))
                 }
                 Operation::Trim { through } => {
-                    let ensemble = self.voters(self.published).0;
+                    let ensemble = &self.voters(self.published)[0];
                     has_majority(ensemble, |keeper| {
                         self.lanes
                             .get(&keeper)
@@ -1093,7 +1104,7 @@ mod machine {
                     .then_some(Ok(Success::Trimmed))
                 }
                 Operation::Publish { cut, round } => {
-                    let ensemble = self.voters(self.published).0;
+                    let ensemble = &self.voters(self.published)[0];
                     (*cut <= self.published
                         && has_majority(ensemble, |keeper| {
                             self.lanes.get(&keeper).is_some_and(|lane| {
