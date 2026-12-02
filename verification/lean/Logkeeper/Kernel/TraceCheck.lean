@@ -645,11 +645,13 @@ private def runSeal : Nat → Sealing → Seal.Event Nat → Sealing × List (Se
       | [.seeded recovery] => ((next, kernel.finishSeal next.ballot recovery.seed), emitted)
       | _ => ((next, kernel), emitted)
 
-private def appendedRun (ticket : Nat) : Run :=
+private def appendWithoutMove (ticket : Nat) : Run × List (Holder.Effect Nat) :=
   let submitted := (runHolder 1 (installedHolder, published) (.submit ticket 1 [17])).1
   let issued := (submitted.1, submitted.2.issue (b 1) row)
   let written := ([0, 1, 0, 1] : List KeeperId).foldl driveRun issued
-  (runHolder 1 written (.finish ticket)).1
+  runHolder 1 written (.finish ticket)
+
+private def appendedRun (ticket : Nat) : Run := (appendWithoutMove ticket).1
 
 private def endedRun : Run :=
   let acknowledged := appendedRun 8
@@ -751,12 +753,25 @@ private def moveStarted : Run :=
   let copy := play published (request removed (.join genesis .create))
   (runHolder 4 (installedHolder, copy) (.startMove destination)).1
 
-private def moveIssued : Run :=
+private def moveHeld : Run :=
   let ready := driveRun moveStarted learner
-  let held := (runHolder 1 ready (.hold 8)).1
-  let nextHolder := (runHolder 1 held .issueMove).1.1
+  (runHolder 1 ready (.hold 8)).1
+
+private def moveIssued : Run :=
+  let nextHolder := (runHolder 1 moveHeld .issueMove).1.1
   let link := destination.link 1 0
-  (nextHolder, held.2.issue (b 1) (.link link))
+  (nextHolder, moveHeld.2.issue (b 1) (.link link))
+
+/-- A move can hold a fresh append even when both ensembles have all their
+copies. Loss bounds alone cannot equate outcomes at a finite call deadline. -/
+theorem move_hold_can_delay_append_without_loss :
+    Holder.holding moveHeld.1.moving = true ∧
+      ([0, 1, removed, learner] : List KeeperId).all (fun keeper =>
+        match moveHeld.2.images keeper with | .live _ => true | _ => false) = true ∧
+      Holder.submit moveHeld.1 8 1 [17] = (moveHeld.1, []) ∧
+      (runHolder 1 (([0, 1, 0, 1] : List KeeperId).foldl driveRun moveHeld) (.finish 8)).2 = [] ∧
+      (appendWithoutMove 8).2 = [.resolve 8 (.ok 1)] := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 private def moved : Run :=
   let chosen := ([learner, 0, 1] : List KeeperId).foldl driveRun moveIssued
