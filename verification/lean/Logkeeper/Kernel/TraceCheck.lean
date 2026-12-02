@@ -1,5 +1,6 @@
 import Logkeeper.Kernel.Keeper
 import Logkeeper.Kernel.Quorum
+import Logkeeper.Kernel.System
 
 namespace Logkeeper.Kernel.TraceCheck
 
@@ -102,3 +103,279 @@ private def canWrite (n losses : Nat) : Bool :=
 
 end Examples
 end Logkeeper.Kernel.TraceCheck
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private instance : PayloadSize Nat := ⟨fun _ => 1⟩
+private abbrev Model := System Nat
+
+private def member (k : KeeperId) : Member := ⟨k, k + 10⟩
+
+private def genesis : Genesis :=
+  ⟨0, 0, 0, 0, ⟨3, 10_000, 32, 4, 8⟩,
+    [(member 0, 0), (member 1, 1), (member 2, 2)]⟩
+
+private def b (epoch : Nat) : Ballot := ⟨epoch, 0, epoch, .writer⟩
+private def ctx (k : KeeperId) : Ctx := ⟨0, .writer, k, k + 10, 0⟩
+private def request (k : KeeperId) (req : KRequest Nat) : Message Nat := ⟨req, ctx k⟩
+
+private def play (s : Model) (m : Message Nat) : Model :=
+  (s.send m).deliver m
+
+private def deliveredBy (s : Model) (m : Message Nat) : Delivery Nat :=
+  .step m (s.keepers m.context.member)
+
+private theorem played {s : Model} (reachable : Reachable genesis s) (m : Message Nat)
+    (admit : CanSend genesis s m) : Reachable genesis (play s m) :=
+  ⟨reachable.1, .next (.next reachable.2 (.send m admit)) (.deliver m List.mem_cons_self)⟩
+
+private theorem two_members (supports : Member → Prop)
+    (left : supports (member 0)) (right : supports (member 1)) :
+    Quorum (members genesis.members) supports := by
+  refine ⟨fun k => decide (k = member 0 ∨ k = member 1), by decide, ?_⟩
+  intro k _ voted
+  rcases of_decide_eq_true voted with rfl | rfl
+  · exact left
+  · exact right
+
+private def joinedA : Model := play initial (request 0 (.join genesis .create))
+private def joined : Model := play joinedA (request 1 (.join genesis .create))
+
+private def gA : Message Nat := request 0 (.promise (b 1) .none)
+private def gB : Message Nat := request 1 (.promise (b 1) .none)
+private def grantedA : Model := play joined gA
+private def granted : Model := play grantedA gB
+
+private def promiseA : Delivery Nat := deliveredBy joined gA
+private def promiseB : Delivery Nat := deliveredBy grantedA gB
+private def joinedImage : Sigma Nat := {genesis}
+
+private def firstRound : SealRound genesis granted (b 1) where
+  known := []
+  promises := [promiseA, promiseB]
+  winner := none
+  knownCommitted := Or.inl rfl
+  granted := by
+    intro d listed
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at listed
+    rcases listed with rfl | rfl
+    · exact ⟨joinedImage, List.mem_cons_of_mem _ List.mem_cons_self, ⟨.none, rfl⟩, rfl, rfl⟩
+    · exact ⟨joinedImage, List.mem_cons_self, ⟨.none, rfl⟩, rfl, rfl⟩
+  olderSnapshots := by
+    intro d listed image vote saved hasVote
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at listed
+    rcases listed with rfl | rfl <;>
+      have same := Life.live.inj (show Life.live joinedImage = Life.live image from saved) <;>
+      subst image <;> contradiction
+  quorate := by
+    intro ensemble named
+    change ensemble ∈ [genesis.members] at named
+    have exactEnsemble := List.mem_singleton.mp named
+    subst ensemble
+    exact two_members _ ⟨promiseA, List.mem_cons_self, rfl⟩
+      ⟨promiseB, List.mem_cons_of_mem _ List.mem_cons_self, rfl⟩
+  winnerSource := by simp
+  winnerFresh := by simp
+  rankMax := by
+    intro d listed image saved hasVote
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at listed
+    rcases listed with rfl | rfl <;>
+      have same := Life.live.inj (show Life.live joinedImage = Life.live image from saved) <;>
+      subst image <;> contradiction
+
+private def seal₁ : Entry Nat := .link (ownSeal (b 1) ([] : List (Entry Nat)))
+private def ready₁ : Model := granted.finishSeal (b 1) firstRound.history
+private def vote₁ (k : KeeperId) : Message Nat := request k (.accept (b 1) 0 [seal₁] 0 1)
+private def votedA : Model := play ready₁ (vote₁ 0)
+private def voted₁ : Model := play votedA (vote₁ 1)
+
+private theorem assemble : Reachable genesis ready₁ := by
+  have initialized : Reachable genesis (initial : Model) := by
+    refine ⟨?_, .refl _⟩
+    refine ⟨by decide, by decide, by decide, by decide, by decide⟩
+  have playedA : Reachable genesis joinedA := played initialized _ rfl
+  have joinedBoth : Reachable genesis joined := played playedA _ rfl
+  have aPrompt : Reachable genesis grantedA := played joinedBoth _ trivial
+  have electing : Reachable genesis granted := played aPrompt _ trivial
+  exact ⟨initialized.1, .next electing.2 (.sealDone (b 1) firstRound rfl (by decide))⟩
+
+private theorem vote₁_admissible (k : KeeperId) {s : Model}
+    (seeded : s.seed (b 1) = some [seal₁]) (queue : s.issued (b 1) = [seal₁]) :
+    CanSend genesis s (vote₁ k) := by
+  simp only [CanSend, vote₁, request, seeded, queue]
+  exact ⟨rfl, Nat.zero_le _, List.prefix_rfl, Nat.zero_le _, ⟨b 1, .empty _⟩, Or.inl trivial, by decide⟩
+
+private theorem reached_voted : Reachable genesis voted₁ :=
+  played (played assemble _ (vote₁_admissible 0 rfl rfl)) _ (vote₁_admissible 1 rfl rfl)
+
+private theorem first_is_chosen : Chosen genesis voted₁ (b 1) [seal₁] := by
+  refine .extend (.empty (b 1)) (Nat.le_refl _) ?_
+  intro ensemble found
+  change ensemble ∈ [genesis.members] at found
+  have same := List.mem_singleton.mp found
+  subst ensemble
+  apply two_members
+  · exact ⟨[seal₁], ⟨deliveredBy ready₁ (vote₁ 0), List.mem_cons_of_mem _ List.mem_cons_self,
+      rfl, 0, [seal₁], 0, 1, 1, _, rfl, rfl, rfl, rfl, rfl⟩, List.prefix_rfl⟩
+  · exact ⟨[seal₁], ⟨deliveredBy votedA (vote₁ 1), List.mem_cons_self,
+      rfl, 0, [seal₁], 0, 1, 1, _, rfl, rfl, rfl, rfl, rfl⟩, List.prefix_rfl⟩
+
+
+private theorem accepted_from_zero (s : Model) (ballot : Ballot) (k cut : Nat)
+    (log : List (Entry Nat)) (seeded : (s.seed ballot).isSome)
+    (issued : s.issued ballot = log) (inLog : cut ≤ log.length)
+    (chosen : Committed genesis s (log.take cut)) :
+    CanSend genesis s (request k (.accept ballot 0 log cut 1)) := by
+  simp only [CanSend, request, issued, List.drop_zero]
+  exact ⟨seeded, Nat.zero_le _, List.prefix_rfl, inLog, chosen, Or.inl trivial, by decide⟩
+
+private theorem play_keeps_choice {s : Model} {ballot : Ballot} {log : List (Entry Nat)}
+    (m : Message Nat) (chosen : Chosen genesis s ballot log) :
+    Chosen genesis (play s m) ballot log :=
+  chosen_of_deliveries (List.subset_cons_self _ _) chosen
+
+private def publish (k : KeeperId) : Message Nat := request k (.accept (b 1) 0 [seal₁] 1 1)
+private def publishedA : Model := play voted₁ (publish 0)
+private def published : Model := play publishedA (publish 1)
+private def row : Entry Nat := .record 17
+private def issued : Model := published.issue (b 1) row
+private def oneLane : Model := play issued (request 0 (.accept (b 1) 0 [seal₁, row] 1 1))
+private def checkShort (k : KeeperId) : Message Nat := request k (.observe none 0)
+private def observedA : Model := play oneLane (checkShort 0)
+private def observed : Model := play observedA (checkShort 1)
+
+private theorem before_adoption : Reachable genesis observed := by
+  have pubA : Reachable genesis publishedA :=
+    played reached_voted _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
+      ⟨b 1, first_is_chosen⟩)
+  have didPublish : Reachable genesis published :=
+    played pubA _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
+      ⟨b 1, play_keeps_choice (publish 0) first_is_chosen⟩)
+  have appended : Reachable genesis issued :=
+    ⟨didPublish.1, .next didPublish.2 (.issue (b 1) row ⟨rfl, rfl, Or.inl rfl, trivial⟩)⟩
+  have oneAccepted : Reachable genesis oneLane :=
+    played appended _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
+      ⟨b 1, chosen_of_deliveries (s := published) (t := issued) (List.Subset.refl _)
+        (play_keeps_choice (publish 1) (play_keeps_choice (publish 0) first_is_chosen))⟩)
+  exact played (played oneAccepted (checkShort 0) trivial) (checkShort 1) trivial
+
+private def promptA : Message Nat := request 0 (.promise (b 2) .none)
+private def promptB : Message Nat := request 1 (.promise (b 2) .none)
+private def surveyedA : Model := play observed promptA
+private def surveyed : Model := play surveyedA promptB
+private def savedA : Delivery Nat := deliveredBy observed promptA
+private def savedB : Delivery Nat := deliveredBy surveyedA promptB
+
+private def acceptedA : Sigma Nat :=
+  {genesis, promised := some (b 1), synced := some (b 1), log := [seal₁, row], cut := 1}
+
+private def acceptedB : Sigma Nat :=
+  {genesis, promised := some (b 1), synced := some (b 1), log := [seal₁], cut := 1}
+
+private theorem from_saved {d : Delivery Nat} (fromEither : d ∈ [savedA, savedB]) :
+    (d = savedA ∧ d.before = .live acceptedA) ∨ (d = savedB ∧ d.before = .live acceptedB) := by
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at fromEither
+  rcases fromEither with rfl | rfl
+  · exact Or.inl ⟨rfl, rfl⟩
+  · exact Or.inr ⟨rfl, rfl⟩
+
+private def secondRound : SealRound genesis surveyed (b 2) where
+  known := []
+  promises := [savedA, savedB]
+  winner := some acceptedA
+  knownCommitted := Or.inl rfl
+  granted := by
+    intro d listed
+    rcases from_saved listed with ⟨rfl, previous⟩ | ⟨rfl, previous⟩
+    · exact ⟨acceptedA, List.mem_cons_of_mem _ List.mem_cons_self, ⟨.none, rfl⟩, previous, rfl⟩
+    · exact ⟨acceptedB, List.mem_cons_self, ⟨.none, rfl⟩, previous, rfl⟩
+  olderSnapshots := by
+    intro d listed image vote previous ranked
+    rcases from_saved listed with ⟨_, a⟩ | ⟨_, a⟩ <;>
+      have same := Life.live.inj (previous.symm.trans a) <;>
+      subst image <;>
+      have epoch := Option.some.inj ranked <;>
+      subst vote <;> decide
+  quorate := by
+    intro ensemble named
+    change ensemble ∈ [genesis.members] at named
+    have exactEnsemble := List.mem_singleton.mp named
+    subst ensemble
+    exact two_members _ ⟨savedA, List.mem_cons_self, rfl⟩
+      ⟨savedB, List.mem_cons_of_mem _ List.mem_cons_self, rfl⟩
+  winnerSource := by
+    intro state selected
+    have same := Option.some.inj selected
+    subst state
+    exact ⟨savedA, List.mem_cons_self, rfl, rfl⟩
+  winnerFresh := by
+    intro state selected
+    have same := Option.some.inj selected
+    subst state
+    rfl
+  rankMax := by
+    intro d listed image previous _
+    refine ⟨acceptedA, rfl, ?_⟩
+    rcases from_saved listed with ⟨_, a⟩ | ⟨_, a⟩ <;>
+      have same := Life.live.inj (previous.symm.trans a) <;>
+      subst image <;>
+      exact ⟨by decide, fun _ => by decide⟩
+
+private def ready₂ : Model := surveyed.finishSeal (b 2) secondRound.history
+private def recoverEntry (k : KeeperId) : Message Nat :=
+  request k (.accept (b 2) 0 secondRound.history 0 1)
+private def recoveredA : Model := play ready₂ (recoverEntry 0)
+private def recovered : Model := play recoveredA (recoverEntry 1)
+
+private theorem after_adoption : Reachable genesis recovered := by
+  have prepared : Reachable genesis surveyed :=
+    played (played before_adoption promptA trivial) promptB trivial
+  have decided : Reachable genesis ready₂ :=
+    ⟨prepared.1, .next prepared.2 (.sealDone (b 2) secondRound rfl (by decide))⟩
+  exact played (played decided _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide) ⟨b 2, .empty (b 2)⟩))
+    _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide) ⟨b 2, .empty (b 2)⟩)
+
+private theorem recovered_record : Chosen genesis recovered (b 2) [seal₁, row] := by
+  let voted (history : List (Entry Nat)) (initialPart : history <+: secondRound.history) :=
+    two_members (fun k => Holds recovered (b 2) k history)
+      ⟨secondRound.history, ⟨deliveredBy ready₂ (recoverEntry 0),
+        List.mem_cons_of_mem _ List.mem_cons_self, rfl, 0, secondRound.history, 0, 1, 3, _,
+        rfl, rfl, rfl, rfl, rfl⟩, initialPart⟩
+      ⟨secondRound.history, ⟨deliveredBy recoveredA (recoverEntry 1),
+        List.mem_cons_self, rfl, 0, secondRound.history, 0, 1, 3, _,
+        rfl, rfl, rfl, rfl, rfl⟩, initialPart⟩
+  apply Chosen.extend (earlier := b 2) (history := [seal₁]) (entry := row)
+  · refine .extend (.empty (b 2)) (Nat.le_refl _) ?_
+    intro ensemble named
+    change ensemble ∈ [genesis.members] at named
+    have same := List.mem_singleton.mp named
+    subst ensemble
+    exact voted [seal₁] (List.prefix_append [seal₁] _)
+  · exact Nat.le_refl _
+  · intro ensemble named
+    change ensemble ∈ [genesis.members] at named
+    have same := List.mem_singleton.mp named
+    subst ensemble
+    exact voted [seal₁, row] (List.prefix_append [seal₁, row] _)
+
+/-- KL20's recovery schedule. The old writer's record was accepted on one
+lane. Both observations show the prior cut. A later seal adopts the record
+and its installation quorum makes that record committed. -/
+theorem adoption_witness :
+    ∃ before after : Model,
+      Reachable genesis before ∧ Reachable genesis after ∧
+      (deliveredBy oneLane (checkShort 0)) ∈ before.delivered ∧
+      (deliveredBy observedA (checkShort 1)) ∈ before.delivered ∧
+      (deliveredBy oneLane (checkShort 0)).answer =
+        .observed 2 1 1 (some (b 1)) (some (b 1)) false 0 0 [ownSeal (Payload := Nat) (b 1) []] ∧
+      (deliveredBy observedA (checkShort 1)).answer =
+        .observed 1 1 1 (some (b 1)) (some (b 1)) false 0 0 [ownSeal (Payload := Nat) (b 1) []] ∧
+      after.seed (b 2) = some secondRound.history ∧ Chosen genesis after (b 2) [seal₁, row] := by
+  exact ⟨observed, recovered, before_adoption, after_adoption,
+    List.mem_cons_of_mem _ List.mem_cons_self, List.mem_cons_self, rfl, rfl, rfl, recovered_record⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
