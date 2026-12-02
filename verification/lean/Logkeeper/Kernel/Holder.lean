@@ -42,6 +42,9 @@ structure Lane where
   acked : Nat := 0
   published : Nat := 0
   floor : Lsn := 0
+  publication : Option (Ticket × Nat) := none
+  needsPromise : Bool := false
+  promiseFlight : Option Ticket := none
   flight : Option (Ticket × AcceptFlight) := none
   uncertain : List AcceptFlight := []
   vote : Option Outcome.Vote := none
@@ -69,12 +72,13 @@ inductive Move where
 inductive Operation where
   | submit (span : Span)
   | end_ (index : Nat) (size : Lsn)
-  | reseal (cut : Nat)
+  | reseal (cut : Nat) (firstRpc : Ticket)
   deriving DecidableEq, Repr
 
 structure State (Payload : Type) where
   genesis : Genesis
   ballot : Ballot
+  guard : Guard := .none
   issued : List (Entry Payload)
   firstOwnLsn : Lsn
   inheritedCut : Nat
@@ -99,6 +103,7 @@ inductive Event (Payload : Type) where
   | reseal (ticket : Ticket)
   | startMove (destination : Destination)
   | drive (keeper : KeeperId) (maxEntries : Nat)
+  | renew (keeper : KeeperId)
   | hold (maxEntries : Nat)
   | issueMove
   | reply (rpc : Ticket) (keeper : KeeperId) (reply : KReply Payload)
@@ -112,8 +117,8 @@ inductive Event (Payload : Type) where
 abbrev Transition (Payload : Type) := State Payload × List (Effect Payload)
 
 def ofSeed (genesis : Genesis) (ballot : Ballot) (seed : List (Entry Payload))
-    (inheritedCut : Nat) (floor : Lsn) : State Payload :=
-  { genesis, ballot, issued := seed, firstOwnLsn := (records seed).length + 1,
+    (inheritedCut : Nat) (floor : Lsn) (guard : Guard := .none) : State Payload :=
+  { genesis, ballot, guard, issued := seed, firstOwnLsn := (records seed).length + 1,
     inheritedCut := min inheritedCut seed.length, sealCut := seed.length, floor }
 
 def head (state : State Payload) : Lsn := (records state.issued).length
@@ -267,7 +272,8 @@ def moveAdmissible (state : State Payload) (destination : Destination) : Bool :=
 private def startMove (state : State Payload) (destination : Destination) : Transition Payload :=
   let keeper := destination.member.keeper
   let lane := state.lanes keeper
-  if state.closed || state.moving ≠ .idle || lane.flight.isSome || !moveAdmissible state destination then
+  if state.closed || state.moving ≠ .idle || lane.flight.isSome || lane.promiseFlight.isSome ||
+      !moveAdmissible state destination then
     (state, [])
   else
     let lanes := Outcome.put state.lanes keeper { lane with vote := none }
@@ -313,11 +319,27 @@ private def participating (state : State Payload) (keeper : KeeperId) : Bool :=
       (fun ensemble => (Outcome.keepers ensemble).contains keeper)) ||
     catchingUp state.moving keeper
 
+/-- A re-seal accepts only publication acknowledgements to requests issued
+within its own operation. -/
+def publicationAfter (lane : Lane) (firstRpc : Ticket) (cut : Nat) : Bool :=
+  lane.publication.any fun (rpc, published) => firstRpc ≤ rpc && cut ≤ published
+
+def resealReady (state : State Payload) (cut : Nat) (firstRpc : Ticket) : Bool :=
+  cut ≤ published state &&
+    Outcome.majority (gov state.genesis state.issued (published state)) (fun keeper =>
+      publicationAfter (state.lanes keeper) firstRpc cut)
+
+private def needsResealAck (state : State Payload) (lane : Lane) : Bool :=
+  state.waiting.any fun (_, operation) => match operation with
+    | .reseal cut firstRpc => !publicationAfter lane firstRpc cut
+    | _ => false
+
 /-- One driver ticket carries one exact slice and publication cut. A short
 copy may advance entries and publication together, up to the copied prefix. -/
 def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Transition Payload :=
   let lane := state.lanes keeper
-  if state.closed || lane.flight.isSome || !participating state keeper then (state, [])
+  if state.closed || lane.flight.isSome || lane.promiseFlight.isSome || lane.needsPromise ||
+      !participating state keeper then (state, [])
   else
     -- Installing the new ballot is one logical Accept through its own Seal.
     -- Wire and WAL framing can split the transfer below this interface.
@@ -326,7 +348,8 @@ def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Trans
     let stop := lane.acked + entries.length
     let cut := min stop (chosen state)
     let needsBarrierAck := catchingUp state.moving keeper && lane.vote != some .ok
-    if entries.isEmpty && cut ≤ lane.published && state.floor ≤ lane.floor && !needsBarrierAck then
+    if entries.isEmpty && cut ≤ lane.published && state.floor ≤ lane.floor &&
+        !needsBarrierAck && !needsResealAck state lane then
       (state, [])
     else
       let rpc := state.nextRpc
@@ -335,6 +358,20 @@ def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Trans
          nextRpc := rpc + 1
          lanes := Outcome.put state.lanes keeper { lane with flight := some (rpc, flight), vote := none } },
        [.send rpc keeper (.accept state.ballot lane.acked entries cut state.floor)])
+
+/-- Repair a missed promise only in an ordinary holder round with work pending.
+Renewal keeps the original ballot and guard and never runs as part of a move. -/
+def renew (state : State Payload) (keeper : KeeperId) : Transition Payload :=
+  let lane := state.lanes keeper
+  let working := !state.waiting.isEmpty || chosen state < state.issued.length
+  if state.closed || state.moving ≠ .idle || lane.flight.isSome || lane.promiseFlight.isSome ||
+      !lane.needsPromise || !working || !(Outcome.keepers (governing state)).contains keeper then
+    (state, [])
+  else
+    let rpc := state.nextRpc
+    let renewLane := { lane with promiseFlight := some rpc, vote := none }
+    ({ state with nextRpc := rpc + 1, lanes := Outcome.put state.lanes keeper renewLane },
+     [.send rpc keeper (.promise state.ballot state.guard)])
 
 private def abortMove (state : State Payload) : Transition Payload :=
   ({ state with moving := .idle }, [.moveDone .unavailable])
@@ -351,15 +388,37 @@ private def receiveAccept (state : State Payload) (rpc : Ticket) (keeper : Keepe
         | _ => false
       let vote := if confirmed then .ok else (reply.map Outcome.refusal).getD .unavailable
       let uncertain := if reply.isNone then flight :: lane.uncertain else lane.uncertain
+      let needsPromise : Bool := match reply with
+        | some (.fenced promised) => promised.all (fun current => current.epoch < state.ballot.epoch)
+        | _ => false
       let lane := { lane with
         flight := none
         vote := some vote
         uncertain := uncertain
+        needsPromise := needsPromise
+        publication := if confirmed then some (rpc, flight.cut) else lane.publication
         acked := if confirmed then max lane.acked flight.stop else lane.acked
         published := if confirmed then max lane.published flight.cut else lane.published
         floor := if confirmed then max lane.floor flight.floor else lane.floor }
       ({ state with lanes := Outcome.put state.lanes keeper lane }, [])
   | none => (state, [])
+
+private def receiveLane (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
+    (reply : Option (KReply Payload)) : Transition Payload :=
+  let lane := state.lanes keeper
+  if lane.promiseFlight = some rpc then
+    let granted : Bool := match reply with
+      | some (.promised ..) => true
+      | _ => false
+    let needsPromise : Bool := match reply with
+      | some (.promised ..) | some (.fenced _) | some .gone | some .departed | some .unauthorized => false
+      | _ => true
+    let next := { lane with
+      promiseFlight := none
+      needsPromise := needsPromise
+      vote := if granted then none else some ((reply.map Outcome.refusal).getD .unavailable) }
+    ({ state with lanes := Outcome.put state.lanes keeper next }, [])
+  else receiveAccept state rpc keeper reply
 
 def receive (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
     (reply : Option (KReply Payload)) : Transition Payload :=
@@ -374,25 +433,27 @@ def receive (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
           ({ state with moving := .promising destination next, nextRpc := next + 1 },
            [.send next keeper (.promise state.ballot .none)])
       | _ => abortMove state
-    else receiveAccept state rpc keeper reply
+    else receiveLane state rpc keeper reply
   | .promising destination pending =>
     if rpc = pending && keeper = destination.member.keeper then
       match reply with
-      | some (.promised _ _ _ _) => ({ state with moving := .catchingUp destination }, [])
+      | some (.promised _ _ _ _) =>
+        let lane := { state.lanes keeper with needsPromise := false }
+        ({ state with moving := .catchingUp destination, lanes := Outcome.put state.lanes keeper lane }, [])
       | _ => abortMove state
-    else receiveAccept state rpc keeper reply
+    else receiveLane state rpc keeper reply
   | .catchingUp destination | .holding destination =>
-    let (next, effects) := receiveAccept state rpc keeper reply
+    let (next, effects) := receiveLane state rpc keeper reply
     if keeper = destination.member.keeper && (state.lanes keeper).flight.any (fun p => p.1 == rpc) &&
         ((next.lanes keeper).vote != some .ok) then abortMove next
     else (next, effects)
-  | _ => receiveAccept state rpc keeper reply
+  | _ => receiveLane state rpc keeper reply
 
 private def operationOutcome (state : State Payload) : Operation → Option Result
   | .submit span => appendOutcome state span
   | .end_ index size => if index < published state then some (.ok size) else none
-  | .reseal cut =>
-      if cut ≤ published state then some (.ok (cutOf state.issued cut).1) else none
+  | .reseal cut firstRpc =>
+      if resealReady state cut firstRpc then some (.ok (cutOf state.issued cut).1) else none
 
 private def finish (state : State Payload) (ticket : Ticket) : Transition Payload :=
   match state.waiting.lookup ticket |>.bind (operationOutcome state) with
@@ -448,14 +509,13 @@ def superseded [DecidableEq Payload] (state successor : State Payload) : Transit
           else if adopted.length ≤ span.first then .fenced successor.ballot
           else .unavailable
         | .end_ index size => if exactPrefix state adopted (index + 1) then .ok size else .unavailable
-        | .reseal cut =>
-          if exactPrefix state adopted cut then .ok (cutOf state.issued cut).1 else .unavailable
+        | .reseal .. => .unavailable
 
-/-- Own re-seal creates a publication waiter for the already chosen cut. It
-leaves the ballot and issued history untouched. -/
+/-- Own re-seal pins the chosen cut and the next request ticket. The existing
+ballot and history stay in place while fresh publication replies confirm them. -/
 def reseal (state : State Payload) (ticket : Ticket) : Transition Payload :=
   if state.closed then (state, [.resolve ticket .unavailable])
-  else ({ state with waiting := state.waiting ++ [(ticket, .reseal (chosen state))] }, [])
+  else ({ state with waiting := state.waiting ++ [(ticket, .reseal (chosen state) state.nextRpc)] }, [])
 
 def advance [DecidableEq Payload] [PayloadSize Payload] (state : State Payload) :
     Event Payload → Transition Payload
@@ -464,6 +524,7 @@ def advance [DecidableEq Payload] [PayloadSize Payload] (state : State Payload) 
   | .reseal ticket => reseal state ticket
   | .startMove destination => startMove state destination
   | .drive keeper maxEntries => drive state keeper maxEntries
+  | .renew keeper => renew state keeper
   | .hold maxEntries => if state.closed then (state, []) else hold state maxEntries
   | .issueMove => issueMove state
   | .reply rpc keeper reply => if state.closed then (state, []) else receive state rpc keeper (some reply)
@@ -528,6 +589,8 @@ theorem drive_carries_floor (state : State Payload) (keeper : KeeperId) (limit r
 
 theorem floor_lag_sends_empty_accept (state : State Payload) (keeper : KeeperId) (limit : Nat)
     (openHolder : state.closed = false) (idle : (state.lanes keeper).flight = none)
+    (noPromiseInFlight : (state.lanes keeper).promiseFlight = none)
+    (alreadyPromised : (state.lanes keeper).needsPromise = false)
     (member : (Outcome.keepers (governing state)).contains keeper = true)
     (caughtUp : (state.lanes keeper).acked = state.issued.length)
     (lagging : (state.lanes keeper).floor < state.floor) :
@@ -535,7 +598,16 @@ theorem floor_lag_sends_empty_accept (state : State Payload) (keeper : KeeperId)
       (.accept state.ballot state.issued.length [] (min state.issued.length (chosen state)) state.floor)] := by
   have canSend : participating state keeper = true := by
     simp only [participating, member, Bool.true_or]
-  simp [drive, openHolder, idle, canSend, caughtUp, Nat.not_le.mpr lagging]
+  simp [drive, openHolder, idle, noPromiseInFlight, alreadyPromised, canSend, caughtUp, Nat.not_le.mpr lagging]
+
+theorem old_publication_cannot_confirm (lane : Lane) (rpc firstRpc : Ticket) (published cut : Nat)
+    (old : rpc < firstRpc) (previous : lane.publication = some (rpc, published)) :
+    publicationAfter lane firstRpc cut = false := by
+  simp [publicationAfter, previous, Nat.not_le.mpr old]
+
+theorem renewal_does_not_run_during_move (state : State Payload) (keeper : KeeperId)
+    (moving : state.moving ≠ .idle) : renew state keeper = (state, []) := by
+  simp [renew, moving]
 
 theorem own_reseal_preserves_ballot_and_issued (state : State Payload) (ticket : Ticket) :
     (reseal state ticket).1.ballot = state.ballot ∧
@@ -613,6 +685,8 @@ theorem append_ok_covers_span (state : State Payload) (span : Span) (last : Lsn)
 #print axioms floor_lag_sends_empty_accept
 #print axioms trim_floor_monotone
 #print axioms custody_floor_unchanged
+#print axioms old_publication_cannot_confirm
+#print axioms renewal_does_not_run_during_move
 #print axioms own_reseal_preserves_ballot_and_issued
 #print axioms partial_seed_is_not_a_vote
 #print axioms published_le_chosen

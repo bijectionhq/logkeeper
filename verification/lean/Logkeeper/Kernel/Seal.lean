@@ -222,6 +222,7 @@ private def elect [DecidableEq Payload] (state : State Payload) : Transition Pay
   match recover state with
   | some recovery =>
     let holder := Holder.ofSeed state.genesis state.ballot recovery.seed recovery.inheritedCut recovery.floor
+      state.guard
     let holder := { holder with nextRpc := state.nextRpc }
     ({ state with phase := .installing holder }, [.seeded recovery])
   | none =>
