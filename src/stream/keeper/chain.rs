@@ -319,7 +319,7 @@ mod implementation {
             let current = self.grant();
             let ballot = self.links.last().map_or(Epoch(0), |held| held.link.epoch);
             match &link.kind {
-                LinkKind::Stabilize { .. } if !self.journal && self.close.is_none() && link.epoch > ballot => {
+                LinkKind::Stabilize { .. } if !self.journal && (self.close.is_none() || current.is_some()) && link.epoch > ballot => {
                     let legacy = self.links.iter().rev().find_map(|held| match &held.link.kind {
                         LinkKind::Seal { identity, proposal } => Some((held.link.epoch, grant_identity(identity, *proposal))),
                         _ => None,
@@ -331,7 +331,7 @@ mod implementation {
                         release: None,
                     })))
                 }
-                LinkKind::Grant(transition) if link.epoch == ballot && !self.links.iter().any(|held| {
+                LinkKind::Grant(transition) if self.close.is_none() && link.epoch == ballot && !self.links.iter().any(|held| {
                     matches!(held.link.kind, LinkKind::Grant(prior) if prior.operation == transition.operation)
                 }) => {
                     let actor = self.links.iter().rev().find_map(|held| match &held.link.kind {
@@ -342,6 +342,9 @@ mod implementation {
                         return Err(refused());
                     }
                     current.and_then(|grant| grant.apply(*transition, link.at)).map(Some).ok_or_else(refused)
+                }
+                LinkKind::Close { .. } if !self.journal && self.close.is_none() && link.epoch > ballot => {
+                    Ok(current.map(WriterGrant::close))
                 }
                 LinkKind::Stabilize { .. } | LinkKind::Grant(_) => Err(refused()),
                 LinkKind::Seal { .. } | LinkKind::Close { .. } if current.is_some() => Err(refused()),

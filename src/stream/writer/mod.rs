@@ -472,6 +472,7 @@ impl Writer {
             if attempt == CLOSE_ATTEMPTS {
                 break;
             }
+            let managed = tip.grant.is_some();
             let sealed = self
                 .following(stream, |stream| async move {
                     let current = self.promised(&stream).await?;
@@ -479,7 +480,7 @@ impl Writer {
                     if let Some(policy) = &self.seal_policy {
                         policy.authorize(stream.id, epoch, self.io.transport.identity())?;
                     }
-                    self.seal_stream_as(&stream, epoch, Some(close), false).await
+                    self.seal_stream_as(&stream, epoch, Some(close), managed).await
                 })
                 .await;
             if !matches!(
@@ -996,11 +997,16 @@ impl Writer {
             Some(active) => active,
             None => {
                 let epoch = match self.promised(stream).await {
-                    Ok(promised) => Epoch(promised.0 + 1),
+                    Ok(promised) => Epoch(promised.0.checked_add(1).ok_or(JournalError::Unavailable)?),
                     Err(JournalError::Deleted) => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                self.seal_stream(stream, epoch).await?;
+                let tip = self.chain_of(stream.id).await?.chain.checkpoint();
+                let managed = tip.grant.is_some();
+                if managed && tip.closed_floor.is_none() {
+                    return Err(JournalError::Unavailable);
+                }
+                self.seal_stream_as(stream, epoch, None, managed).await?;
                 stream
                     .active
                     .lock()

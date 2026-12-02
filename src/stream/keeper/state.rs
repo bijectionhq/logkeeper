@@ -598,7 +598,7 @@ pub(super) fn decide(
         && match request {
             Request::Seal { .. } => state.chain.as_ref().and_then(Chain::grant).is_some(),
             Request::Prepare { epoch, .. } => epoch.0 == 0 || state.opening_namespace()
-                || state.chain.as_ref().is_none_or(|chain| chain.journal() || chain.closed_cut().is_some()),
+                || state.chain.as_ref().is_none_or(|chain| chain.journal() || chain.closed_cut().is_some() && chain.grant().is_none()),
             _ => false,
         }
     {
@@ -1347,6 +1347,7 @@ impl Stream {
                         // Placement maintenance follows the physical ballot and
                         // still needs the incoming member's exact admission.
                         LinkKind::Reconfigure { .. } => None,
+                        LinkKind::Delete if chain.closed_cut().is_some() => None,
                         _ => {
                             if chain.grant().is_some_and(|grant| !actor.is_some_and(|actor| grant.holds(actor))) {
                                 return Ok(Err(Refusal::Unauthorized));

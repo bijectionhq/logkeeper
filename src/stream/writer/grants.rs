@@ -154,6 +154,9 @@ impl Writer {
             .clone()
             .ok_or(JournalError::Unavailable)?;
         let _placement = active.reconfiguring.write().await;
+        if active.recovery.is_closed() {
+            return Err(JournalError::Conflict { head: active.head() });
+        }
         let command = GrantTransition {
             operation,
             actor: self.grant_actor(),
