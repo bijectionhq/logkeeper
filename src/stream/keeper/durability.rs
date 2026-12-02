@@ -276,4 +276,15 @@ mod tests {
         sync_full(&file).unwrap();
         sync_full_directory(directory.path()).unwrap();
     }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn kernel_full_flush_surfaces_unsupported_devices() {
+        use std::os::fd::AsRawFd;
+
+        let device = File::open("/dev/null").unwrap();
+        // SAFETY: the descriptor belongs to the open device for this call.
+        assert_eq!(unsafe { libc::fsync(device.as_raw_fd()) }, 0);
+        assert!(sync_full(&device).is_err());
+    }
 }
