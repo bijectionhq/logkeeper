@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 )]
 pub enum SyncMode {
     /// `fsync`, which on Apple platforms leaves the data in the drive's
-    /// write cache.
+    /// write cache. Available only in test builds.
+    #[cfg(feature = "testing")]
     Fsync,
     /// `F_FULLFSYNC` on Apple platforms, which survives power loss.
     #[default]
@@ -36,17 +37,19 @@ static MODE: AtomicU8 = AtomicU8::new(UNSET);
 impl SyncMode {
     fn code(self) -> u8 {
         match self {
+            #[cfg(feature = "testing")]
             SyncMode::Fsync => 1,
             SyncMode::Full => 2,
         }
     }
 
     fn decode(code: u8) -> Self {
+        #[cfg(feature = "testing")]
         if code == SyncMode::Fsync.code() {
-            SyncMode::Fsync
-        } else {
-            SyncMode::Full
+            return SyncMode::Fsync;
         }
+        let _ = code;
+        SyncMode::Full
     }
 
     /// Makes `self` the mode of every durable write in this process.
@@ -115,7 +118,12 @@ pub fn sync_data(file: &File) -> std::io::Result<()> {
 
 /// Flushes a file's data and metadata to the device in `mode`.
 pub fn flush(file: &File, mode: SyncMode) -> std::io::Result<()> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(not(feature = "testing"))]
+    {
+        let _ = mode;
+        sync_full(file)
+    }
+    #[cfg(all(feature = "testing", target_vendor = "apple"))]
     {
         use std::os::fd::AsRawFd;
         let descriptor = file.as_raw_fd();
@@ -142,7 +150,7 @@ pub fn flush(file: &File, mode: SyncMode) -> std::io::Result<()> {
             Err(std::io::Error::last_os_error())
         }
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(all(feature = "testing", not(target_vendor = "apple")))]
     {
         let _ = mode;
         file.sync_all()
@@ -163,11 +171,16 @@ pub fn sync_full(file: &File) -> std::io::Result<()> {
     {
         use std::os::fd::AsRawFd;
 
-        // SAFETY: the descriptor is owned by `file` for the duration of the call.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
-            return Err(std::io::Error::last_os_error());
+        loop {
+            // SAFETY: the descriptor is owned by `file` for the duration of the call.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
+            }
         }
-        Ok(())
     }
     #[cfg(not(target_vendor = "apple"))]
     {
@@ -227,21 +240,27 @@ mod tests {
             SyncMode::decode(mode.load(Ordering::Acquire)),
             SyncMode::Full
         );
-        install_into(&mode, SyncMode::Fsync);
-        assert_eq!(
-            SyncMode::decode(mode.load(Ordering::Acquire)),
-            SyncMode::Fsync
-        );
+        #[cfg(feature = "testing")]
+        {
+            install_into(&mode, SyncMode::Fsync);
+            assert_eq!(
+                SyncMode::decode(mode.load(Ordering::Acquire)),
+                SyncMode::Fsync
+            );
+        }
         install_into(&mode, SyncMode::Full);
         assert_eq!(
             SyncMode::decode(mode.load(Ordering::Acquire)),
             SyncMode::Full
         );
-        install_into(&mode, SyncMode::Fsync);
-        assert_eq!(
-            SyncMode::decode(mode.load(Ordering::Acquire)),
-            SyncMode::Full
-        );
+        #[cfg(feature = "testing")]
+        {
+            install_into(&mode, SyncMode::Fsync);
+            assert_eq!(
+                SyncMode::decode(mode.load(Ordering::Acquire)),
+                SyncMode::Full
+            );
+        }
         assert_eq!(SyncMode::default(), SyncMode::Full);
     }
 
@@ -250,7 +269,10 @@ mod tests {
     fn configurations_name_the_mode_in_lowercase() {
         let parse = |text: &str| serde_json::from_str::<SyncMode>(text);
         assert_eq!(parse("\"full\"").unwrap(), SyncMode::Full);
+        #[cfg(feature = "testing")]
         assert_eq!(parse("\"fsync\"").unwrap(), SyncMode::Fsync);
+        #[cfg(not(feature = "testing"))]
+        assert!(parse("\"fsync\"").is_err());
         assert!(parse("\"Full\"").is_err());
         assert!(parse("\"fdatasync\"").is_err());
     }
@@ -261,7 +283,12 @@ mod tests {
         let path = directory.path().join("file");
         std::fs::write(&path, b"durable").unwrap();
         let file = File::options().read(true).write(true).open(&path).unwrap();
-        for mode in [SyncMode::Fsync, SyncMode::Full] {
+        let modes = [
+            #[cfg(feature = "testing")]
+            SyncMode::Fsync,
+            SyncMode::Full,
+        ];
+        for mode in modes {
             flush(&file, mode).unwrap();
             flush(&open_for_sync(directory.path()).unwrap(), mode).unwrap();
         }

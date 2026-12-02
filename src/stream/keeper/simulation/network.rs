@@ -15,7 +15,9 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 
 use super::playback::{Decision, Divergence, Schedule, Step, Tape, WalOutcome};
-use super::super::{Allow, CallResult, Engine, Limits, Work, durability::SyncMode};
+#[cfg(feature = "testing")]
+use super::super::durability::SyncMode;
+use super::super::{Allow, CallResult, Engine, Limits, Work};
 use crate::stream::wire::*;
 
 pub(super) const ENSEMBLE: [KeeperId; 3] = [KeeperId(1), KeeperId(2), KeeperId(3)];
@@ -125,6 +127,7 @@ impl Network {
     pub(super) fn new(seed: u64, limits: Limits) -> Arc<Self> {
         // The simulator injects lost and torn writes itself. Ordinary fsync
         // is sufficient to realign the WAL and its durable boundary here.
+        #[cfg(feature = "testing")]
         SyncMode::Fsync.install();
         let mut network = Self {
             root: tempfile::tempdir().unwrap(),

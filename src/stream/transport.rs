@@ -93,9 +93,9 @@ pub struct Config {
     pub history: HistoryConfig,
     /// The timed-original clock mount, on a keeper that stages originals.
     pub clock: Option<ClockConfig>,
-    /// How durable writes reach stable storage: `"full"` (the default) or
-    /// `"fsync"`. On Apple platforms only `"full"`, which issues
-    /// `F_FULLFSYNC`, survives power loss; elsewhere both flush alike.
+    /// How durable writes reach stable storage: `"full"` (the default, and the
+    /// only mode accepted in production builds). Test builds (`testing`) also
+    /// accept `"fsync"`, which on Apple platforms skips `F_FULLFSYNC`.
     #[serde(default)]
     pub sync_mode: SyncMode,
     /// The background scrub of acknowledged data: on by default at 32 MiB/s,
