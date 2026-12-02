@@ -1,4 +1,5 @@
 import Logkeeper.Contract.Check
+import Logkeeper.Contract.Laws
 import Logkeeper.Contract.Refinement
 import Logkeeper.Kernel.Impl
 import Logkeeper.Kernel.Laws
@@ -411,6 +412,40 @@ theorem project_own_seal_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes}
   have authority := projectSeal_exact reached b.epoch (records history).length b.proposal b.tenure last installed ballot
   simp only [projectLive, sameRecords, ended, authority]
 
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- Committing End changes only the terminal field at its existing LSN. -/
+theorem project_end_cut (s : System Logkeeper.Contract.Bytes) (history : List (Entry Logkeeper.Contract.Bytes))
+    (epoch size floor : Nat) (openStream : endSize (links history) = none) :
+    projectLive s (history ++ [.link (.end_ epoch size)]) floor =
+      {projectLive s history floor with ended := some size} := by
+  have sameRecords : projectRecords 0 (history ++ [.link (.end_ epoch size)]) = projectRecords 0 history := by
+    rw [projectRecords_append]
+    exact List.append_nil _
+  have sameSeal : latestSeal (history ++ [.link (.end_ epoch size)]) = latestSeal history := by
+    rw [latestSeal, links_append, List.reverse_append]
+    rfl
+  have ended : endSize (links (history ++ [.link (.end_ epoch size)])) = some size := by
+    rw [links_append, endSize_append, openStream]
+    rfl
+  simp only [projectLive, projectSeal, sameRecords, sameSeal, ended]
+
+/-- Put at a holder's next committed LSN adds its bytes under the current Seal. -/
+theorem project_record_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
+    {seed history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (installed : s.seed b = some seed) (afterSeal : seed <+: history) (issued : history <+: s.issued b)
+    (bytes : Logkeeper.Contract.Bytes) (floor : Lsn) :
+    projectLive s (history ++ [.record bytes]) floor =
+      Logkeeper.Contract.Spec.addRecord (projectLive s history floor) (b.epoch, bytes) := by
+  have record := project_appended_records reached installed afterSeal issued [bytes]
+  have sameLinks : links (history ++ [.record bytes]) = links history := by
+    rw [links_append]
+    exact List.append_nil _
+  have sameSeal : latestSeal (history ++ [.record bytes]) = latestSeal history := by
+    unfold latestSeal
+    rw [sameLinks]
+  simp only [List.map_cons, List.map_nil] at record
+  simp only [projectLive, Logkeeper.Contract.Spec.addRecord, record, projectSeal, sameSeal, sameLinks]
+
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) :
@@ -543,6 +578,37 @@ theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.By
 
 end SealProjection
 
+theorem projected_record_put_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot)
+    (bytes : Logkeeper.Contract.Bytes) (position : Lsn)
+    (projection : frame.before.state.stream = .live live)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (available : live.floor ≤ position) (atTail : position = live.head + 1)
+    (openStream : live.ended = none)
+    (room : Logkeeper.Contract.Spec.retained live.log live.floor live.head + bytes.length ≤ x.limits.quota)
+    (put : frame.atom = .put ballot.epoch position bytes)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have canWrite : frame.work.call.session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed frame.work.call.session ballot.epoch = true :=
+    Logkeeper.Contract.holds_iff.mpr ⟨by rw [requester, active], by simp [requester, holder, tenure, writer]⟩
+  have writerRefusals := Logkeeper.Contract.writerRefusals_nil.mpr ⟨canWrite, holds⟩
+  have floorOk : live.floor ≤ live.head + 1 := atTail ▸ available
+  have noRecord : live.log[live.head]? = none := by
+    exact List.getElem?_eq_none (by simp [Logkeeper.Contract.Live.head])
+  have added : (Logkeeper.Contract.Spec.put x.limits (.live live) frame.work.call.session
+      ballot.epoch position bytes).success = some (.position position,
+        .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))) := by
+    simp [Logkeeper.Contract.Spec.put, Logkeeper.Contract.Spec.decidePut, Logkeeper.Contract.decideWith_success,
+      writerRefusals, Logkeeper.Contract.Spec.Scalar.belowFloor, floorOk, Logkeeper.Contract.Spec.recordRefusals,
+      Logkeeper.Contract.Spec.Scalar.putGap, noRecord, atTail, openStream, Nat.not_lt_of_ge room,
+      Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid]
+  exact ⟨by simp [Logkeeper.Contract.ordinary, put, projection, added, after], by simp [outsideAdoption]⟩
+
 theorem projected_append_ack_frame_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (epoch first : Nat) (batch : List Logkeeper.Contract.Bytes)
     (op : frame.work.call.op = .mut (.append epoch first batch))
@@ -558,16 +624,16 @@ theorem projected_append_ack_frame_ordinary (x : Logkeeper.Contract.Observed)
   simp [Logkeeper.Contract.ordinary, acknowledging, Logkeeper.Contract.guarded, ack, inert]
 
 theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
-    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (view : Observe.View)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (view : Logkeeper.Contract.View)
     (projection : frame.before.state.stream = .live live)
-    (exactView : projectView view = Logkeeper.Contract.Spec.view live frame.work.call.session)
+    (exactView : view = Logkeeper.Contract.Spec.view live frame.work.call.session)
     (op : frame.work.call.op = .obs (.head .linearizable))
-    (returned : frame.work.call.result = .ok (.view (projectView view)))
+    (returned : frame.work.call.result = .ok (.view view))
     (acknowledged : Logkeeper.Contract.ackLower x.calls frame.work.call ≤ view.head)
     (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
   have covers : Logkeeper.Contract.observationAck x.calls frame.work.call (.head .linearizable) = true := by
-    simpa [Logkeeper.Contract.observationAck, returned, projectView, Nat.ble_eq] using acknowledged
+    simpa [Logkeeper.Contract.observationAck, returned, Nat.ble_eq] using acknowledged
   have permits : Logkeeper.Contract.Spec.permits frame.before.state.stream frame.before.state.installed
       frame.work.call.session (.head .linearizable) frame.work.call.result = true := by
     simp [Logkeeper.Contract.Spec.permits, projection, returned, exactView]
@@ -591,22 +657,17 @@ theorem projected_seal_ordinary (x : Logkeeper.Contract.Observed) (frame : Logke
       (.live {live with sealed := some (ballot.epoch, holder ballot)}) frame.work.call)
     (closesAdoption : ∀ lower, frame.before.state.adoptingBefore = some lower → lower < ballot.epoch) :
     frame.Ordinary x := by
-  have fence : (live.sealed.any fun authority =>
-      Logkeeper.Contract.Spec.Scalar.sealRefuses authority.1 ballot.epoch
-        (decide (authority.2 = holder ballot))) = false := by
+  have admitted : Logkeeper.Contract.Spec.decideSeal live.sealed frame.work.call.session ballot.epoch = true := by
     cases sealed : live.sealed with
-    | none => rfl
+    | none => simp [Logkeeper.Contract.Spec.decideSeal, authorized]
     | some authority =>
       obtain ⟨current, owner⟩ := authority
-      rcases canSeal current owner sealed with newer | ⟨same, owned⟩
-      · simp [Logkeeper.Contract.Spec.Scalar.sealRefuses, Nat.not_lt_of_ge (Nat.le_of_lt newer),
-          Ne.symm (Nat.ne_of_lt newer)]
-      · simp [Logkeeper.Contract.Spec.Scalar.sealRefuses, same, owned]
+      simpa [Logkeeper.Contract.Spec.decideSeal, sealed, authorized, requester] using canSeal current owner sealed
+  have sealed := Logkeeper.Contract.seal_admitted (limits := x.limits) (guard := guard policy) admitted
+  rw [requester] at sealed
   have base : Logkeeper.Contract.ordinary x.limits x.calls frame.before.state frame.work.call frame.atom =
       some frame.after.state := by
-    simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, Logkeeper.Contract.Spec.decide,
-      Logkeeper.Contract.Spec.sealRefusals, authorized, fence, Logkeeper.Contract.Spec.rejectWhen,
-      Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Spec.decideWith, requester,
+    simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, sealed,
       Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck, Nat.ble_eq.mpr acknowledged, after]
   refine ⟨base, fun lower pending => ⟨?_, ?_⟩⟩
   · simp [Logkeeper.Contract.Call.sealEpoch, op, Nat.blt_eq.mpr (closesAdoption lower pending)]
@@ -638,6 +699,31 @@ theorem projected_trim_ordinary (x : Logkeeper.Contract.Observed) (frame : Logke
     Logkeeper.Contract.Spec.rejectWhen, position, Logkeeper.Contract.Spec.decideWith,
     Logkeeper.Contract.Spec.Scalar.floorAfterTrim, Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck,
     Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
+
+/-- Committing End or acknowledging the same terminal size preserves the
+writer's authority and the exact head. -/
+theorem projected_end_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (live : Logkeeper.Contract.Live) (ballot : Ballot) (size : Lsn)
+    (projection : frame.before.state.stream = .live live)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true) (atHead : size = live.head)
+    (ended : live.ended = none ∨ live.ended = some size)
+    (op : frame.work.call.op = .mut (.endStream ballot.epoch size))
+    (returned : frame.work.call.result = .ok .unit) (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with stream := .live {live with ended := some size}})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have canWrite : frame.work.call.session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed frame.work.call.session ballot.epoch = true := by
+    simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  rcases ended with ended | ended <;>
+    simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, Logkeeper.Contract.Spec.decide,
+      Logkeeper.Contract.Spec.writerRefusals, canWrite, holds, Logkeeper.Contract.Spec.forbid,
+      Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.Scalar.equalSize, ended, atHead,
+      Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck,
+      Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
 
 /-- The public driver may report a definite Seal fence after a confirmed
 publication supplies the excluding ballot. -/
@@ -702,7 +788,8 @@ private theorem witnessed_seal_fence_ordinary {request current hint : Ballot}
     refine ⟨hintOrder, List.any_eq_true.mpr ⟨called, member, ?_⟩⟩
     simp [sealed, owned, holder, Nat.blt_eq, invoked]
   refine ⟨?_, by simp [outsideAdoption]⟩
-  simp [Logkeeper.Contract.ordinary, whole, operation, reported, projection, Logkeeper.Contract.Spec.decide,
+  simp [-Logkeeper.Contract.sealRefuses_holder, Logkeeper.Contract.ordinary, whole, operation, reported, projection,
+    Logkeeper.Contract.Spec.decide,
     Logkeeper.Contract.Response.unknown, Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.Spec.sealRefusals, visible, rejects,
     Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Refusal.matches, Logkeeper.Contract.Mut.epoch,
     validHint, Logkeeper.Contract.guarded, inert]
