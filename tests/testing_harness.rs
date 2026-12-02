@@ -944,6 +944,7 @@ async fn ordered_grants_preserve_the_incumbent_across_a_losing_recovery_ballot()
     assert!(candidate.append(stream, E1, Lsn(2), vec![record("wrong writer")]).await.is_err());
 
     assert_eq!(incumbent.resume_grant(stream, E1).await.unwrap(), Lsn(1));
+    assert_eq!(incumbent.append(stream, E1, Lsn(1), vec![record("record 1")]).await, Ok(Lsn(1)));
     assert_eq!(incumbent.append(stream, E1, Lsn(2), vec![record("still the writer")]).await, Ok(Lsn(2)));
     let cut = incumbent.grant_cut(stream).await.unwrap();
     assert_eq!(incumbent.change_grant(&cut, 1, renewed).await, Ok(GrantOutcome::Applied(grant)));

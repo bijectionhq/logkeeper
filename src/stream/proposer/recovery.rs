@@ -400,6 +400,16 @@ impl Recovery {
         at <= self.history.tail && self.epoch_of(at) == Some(epoch)
     }
 
+    pub(in crate::stream) fn logical_epoch_of(&self, at: Lsn) -> Option<Epoch> {
+        let links = self.links.iter().take_while(|link| link.at < at);
+        if let Some(grant) = journal_history::WriterGrant::from_links(links) {
+            return Some(grant.generation);
+        }
+        self.links.iter().rev().find(|link| {
+            link.at < at && matches!(link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. })
+        }).map(|link| link.epoch)
+    }
+
     /// The chosen links a keeper with committed chain head `committed` lacks
     /// and that sit before the record at `before`: a Sync repeats links from
     /// its target's committed chain head so the target can link them.

@@ -374,11 +374,20 @@ impl Active {
         // Check retained bytes before publishing. Caller-supplied bytes are never
         // sent in a lane Append until the writer has assigned them a position.
         let last = Lsn(at.0 + payloads.len() as u64 - 1);
-        // A retry repeats this epoch's records. A record the seal adopted from
-        // an earlier epoch is never this writer's, however equal its bytes.
+        // Managed writers keep their logical generation across recovery. Its
+        // records may have different physical ballots but the generation is
+        // monotonic, so checking the ends covers the adopted range.
         let adopted = Lsn(last.0.min(self.recovery.tail().0));
-        if (at.0..=adopted.0).any(|position| !self.recovery.holds(self.epoch, Lsn(position))) {
-            return Err(JournalError::Conflict { head: self.head() });
+        if at <= adopted {
+            let grant = *self.grant.lock();
+            let same_writer = if let Some(grant) = grant {
+                [at, adopted].into_iter().all(|position| {
+                    self.recovery.logical_epoch_of(position) == Some(grant.generation)
+                })
+            } else {
+                (at.0..=adopted.0).all(|position| self.recovery.holds(self.epoch, Lsn(position)))
+            };
+            if !same_writer { return Err(JournalError::Conflict { head: self.head() }); }
         }
         let accepted = {
             let state = self.state.lock();
