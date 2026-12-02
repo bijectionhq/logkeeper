@@ -42,6 +42,8 @@ mod cluster;
 mod fault_journal;
 mod faults;
 mod pki;
+#[cfg(test)]
+mod selftest;
 
 pub use clock::BOUND_ERROR_MICROS;
 pub use cluster::{Cluster, HARNESS_PRINCIPAL, Options, TIMED_PAYLOAD_BYTES, Tamper, tamper};
