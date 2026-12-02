@@ -586,3 +586,87 @@ theorem adopted_after_unavailable :
   exact ⟨rfl, rfl, rfl, before_adoption, after_adoption, recovered_record⟩
 
 end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private abbrev Run := Holder.State Nat × Model
+
+private def runHolder : Nat → Run → Holder.Event Nat → Run × List (Holder.Effect Nat)
+  | 0, prior, _ => (prior, [])
+  | fuel + 1, (holder, kernel), event =>
+      let (nextHolder, emitted) := Holder.advance holder event
+      match emitted with
+      | [.send rpc keeper payload] =>
+          let call := request keeper payload
+          let delivery := deliveredBy kernel call
+          runHolder fuel (nextHolder, play kernel call) (.reply rpc keeper delivery.answer)
+      | _ => ((nextHolder, kernel), emitted)
+
+private def driveRun (prior : Run) (keeper : KeeperId) : Run :=
+  (runHolder 3 prior (.drive keeper 8)).1
+
+end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private abbrev Sealing := Seal.State Nat × Model
+
+private def runSeal : Nat → Sealing → Seal.Event Nat → Sealing × List (Seal.Effect Nat)
+  | 0, prior, _ => (prior, [])
+  | fuel + 1, (machine, kernel), event =>
+      let (next, emitted) := Seal.advance machine event
+      match emitted with
+      | [.send rpc keeper payload] =>
+          let call := request keeper payload
+          let delivery := deliveredBy kernel call
+          runSeal fuel (next, play kernel call) (.reply rpc keeper delivery.answer)
+      | [.seeded recovery] => ((next, kernel.finishSeal next.ballot recovery.seed), emitted)
+      | _ => ((next, kernel), emitted)
+
+private def endedRun : Run :=
+  let submitted := (runHolder 1 (installedHolder, published) (.submit 8 1 [17])).1
+  let issued := (submitted.1, submitted.2.issue (b 1) row)
+  let written := ([0, 1, 0, 1] : List KeeperId).foldl driveRun issued
+  let acknowledged := (runHolder 1 written (.finish 8)).1
+  let ended := (runHolder 1 acknowledged (.end_ 9 1)).1
+  let issuedEnd := (ended.1, ended.2.issue (b 1) (.link (.end_ 1 1)))
+  ([0, 1, 0, 1] : List KeeperId).foldl driveRun issuedEnd
+
+private def driveNewSeal (prior : Sealing) (keeper : KeeperId) : Sealing :=
+  (runSeal 4 prior (.drive keeper 8)).1
+
+private def sealAfterEnd : Sealing × List (Seal.Effect Nat) :=
+  let fresh := Seal.start genesis [] (b 2) .none 8
+  let contacted := ([0, 1, 2] : List KeeperId).foldl
+    (fun prior keeper => (runSeal 4 prior (.contact keeper)).1) (fresh, endedRun.2)
+  let elected := (runSeal 1 contacted .elect).1
+  let installed := ([0, 1, 0, 1] : List KeeperId).foldl driveNewSeal elected
+  runSeal 1 installed .finish
+
+private def returnedEnded (effects : List (Seal.Effect Nat)) : Bool :=
+  match effects with
+  | [.complete (.sealed holder head _ _ (some size))] =>
+      holder.ballot == b 2 && head == 1 && size == 1
+  | _ => false
+
+private def viewAfterEnd : Option (KeeperId × Observe.View) :=
+  let sealedKernel := sealAfterEnd.1.2
+  let sampled := observeAt (observeAt reader 0 sealedKernel) 1 sealedKernel
+  Observe.acknowledged sampled
+
+/-- C6. A higher seal succeeds at the terminal size. Its subsequent view
+retains the End marker and the same record count. -/
+theorem seal_after_end_returns_size_and_ended_view :
+    returnedEnded sealAfterEnd.2 = true ∧
+      viewAfterEnd.any (fun (_, view) => view.head == 1 && view.ended) = true := by
+  exact ⟨rfl, rfl⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
