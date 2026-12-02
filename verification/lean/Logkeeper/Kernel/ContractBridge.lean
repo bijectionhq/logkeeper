@@ -535,6 +535,97 @@ theorem confirmed_holder_projection_exact {g : Genesis} {s : System Logkeeper.Co
   rw [sameHistory, sameFloor]
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
+open Logkeeper.Contract in
+private theorem complete_append_scan_fits_quota (limits : Limits) (session : Session) (epoch : Nat)
+    (live : Live) (first : Lsn) (batch : List Bytes)
+    (adds : batch.drop (live.head + 1 - first) ≠ [])
+    (completed : (Spec.scan limits session epoch first (.live live) batch).2 = []) :
+    Spec.retained live.log live.floor live.head + ((batch.drop (live.head + 1 - first)).map List.length).sum ≤
+      limits.quota := by
+  induction batch generalizing live first with
+  | nil => simp at adds
+  | cons bytes rest ih =>
+    obtain ⟨_, next, admitted⟩ := scan_first completed
+    have facts := put_facts admitted
+    have remaining : (Spec.scan limits session epoch (first + 1) next rest).2 = [] := by
+      simpa [Spec.scan, admitted] using completed
+    simp only [Spec.put, Spec.decidePut, decideWith_success] at admitted
+    by_cases atTail : first = live.head + 1
+    · let extended := Spec.addRecord live (epoch, bytes)
+      have afterPut : next = .live extended := by simpa [atTail, extended] using admitted.2.2
+      have absent : live.log[first - 1]? = none := by simp [atTail, Live.head]
+      have checked := (List.append_eq_nil_iff.mp admitted.1).2
+      unfold Spec.recordRefusals at checked
+      have capacity := (List.append_eq_nil_iff.mp checked).2
+      simp only [absent, ite_eq_left atTail] at capacity
+      have oneFits := Nat.le_of_not_gt (of_decide_eq_false ((rejectWhen_nil _ _).mp
+        (List.append_eq_nil_iff.mp capacity).2))
+      have offset : live.floor - 1 ≤ live.log.length := by
+        apply Nat.sub_le_iff_le_add.mpr
+        simpa [Stream.floor, atTail, Live.head] using facts.bounds.1
+      have longer : extended.head = live.head + 1 := by simp [extended, Spec.addRecord, Live.head]
+      have retained : Spec.retained extended.log extended.floor extended.head =
+          Spec.retained live.log live.floor live.head + bytes.length := by
+        simp only [Spec.retained, extended, Spec.addRecord, Live.head, List.take_length]
+        rw [List.drop_append_of_le_length offset, List.foldl_append]
+        rfl
+      cases rest with
+      | nil => simpa [atTail] using oneFits
+      | cons nextBytes more =>
+        rw [afterPut] at remaining
+        have fits := ih extended (first + 1) (by simp [longer, atTail]) remaining
+        rw [retained] at fits
+        simpa [longer, atTail, Nat.add_assoc] using fits
+    · have unchanged : next = .live live := by simpa [atTail] using admitted.2.2
+      rw [unchanged] at remaining
+      have bound : first ≤ live.head + 1 := facts.bounds.2.2
+      have inside := Nat.lt_of_le_of_ne bound atTail
+      have dropOverlap : (bytes :: rest).drop (live.head + 1 - first) =
+          rest.drop (live.head + 1 - (first + 1)) := by
+        rw [show live.head + 1 - first = live.head + 1 - (first + 1) + 1 by
+          rw [← Nat.sub_sub, Nat.sub_add_cancel (Nat.le_sub_of_add_le' inside)]]
+        rfl
+      rw [dropOverlap] at adds ⊢
+      exact ih live (first + 1) adds remaining
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+open Logkeeper.Contract in
+/-- The retained bytes and a newly appended suffix together justify Full
+at the confirmed cut. Matching overlap is charged only once. -/
+theorem projected_full_append_ordinary (x : Observed) (frame : KernelFrame)
+    (live : Live) (epoch first : Nat) (batch : List Bytes)
+    (projection : frame.before.state.stream = .live live) (positive : 0 < first)
+    (within : first ≤ live.head + 1) (adds : batch.drop (live.head + 1 - first) ≠ [])
+    (exceeds : x.limits.quota < Spec.retained live.log live.floor live.head +
+      ((batch.drop (live.head + 1 - first)).map List.length).sum)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err .full)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have stopped : (Spec.scan x.limits frame.work.call.session epoch first (.live live) batch).2 ≠ [] := by
+    intro completed
+    exact (Nat.not_le_of_lt exceeds) (complete_append_scan_fits_quota _ _ _ _ _ _ adds completed)
+  have room : live.head + 1 - first < batch.length := by
+    exact Nat.lt_of_not_ge (fun covered => adds (List.drop_eq_nil_of_le covered))
+  have remaining : live.log.length - (first - 1) = live.head + 1 - first := by
+    change live.head - (first - 1) = live.head + 1 - first
+    rw [← Nat.add_sub_add_right, Nat.sub_add_cancel positive]
+  have overlap : ((live.log.drop (first - 1)).take batch.length).length = live.head + 1 - first := by
+    simp only [List.length_take, List.length_drop, remaining, Nat.min_eq_right (Nat.le_of_lt room)]
+  have included : .exact .full ∈ Spec.appendStateRefusals x.limits live first epoch batch := by
+    dsimp only [Spec.appendStateRefusals]
+    rw [overlap]
+    apply List.mem_append_right
+    simp [Spec.rejectWhen, Spec.forbid, Nat.ne_of_gt positive, within, adds]
+    simpa only [List.map_drop] using exceeds
+  have reason : .exact .full ∈ (Spec.decide x.limits frame.before.state.stream frame.work.call.session
+      (.append epoch first batch)).refusals := by
+    simp [projection, Spec.decide, Spec.decideAppend, Spec.decideWith, List.isEmpty_eq_false_iff.mpr stopped,
+      Spec.appendRefusals, included]
+  exact projected_append_refusal_ordinary x frame epoch first batch .full (.exact .full)
+    reason (by simp [Refusal.matches]) op returned rfl (by simp [fenceHint, returned]) whole inert outsideAdoption
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem append_past_end_refusal (contractLimits : Logkeeper.Contract.Limits)
     (live : Logkeeper.Contract.Live) (session : Logkeeper.Contract.Session) (epoch first size : Nat)
     (batch : List Logkeeper.Contract.Bytes) (ended : live.ended = some size)
