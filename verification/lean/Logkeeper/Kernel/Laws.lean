@@ -3713,6 +3713,33 @@ theorem confirmed_covers_prior_cut {g : Genesis} {invoked : System Payload}
     (sample_target_covers_reply_cut pinned member.keeper sample contacted matched fits)
     (confirmed_target_lower answered))
 
+/-- A read that covers both bounds of its confirming replies also covers
+every floor carried to a majority of an ensemble it names. -/
+theorem confirmed_covers_prior_floor {g : Genesis} {invoked : System Payload}
+    {state : Observe.State} {target : Observe.Target} {caller : Option Ballot}
+    {source : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed state caller target = some (source, view))
+    (covers : coversConfirmationFrontier state view = true)
+    {ensemble : Ensemble} (named : ensemble ∈ Observe.required state) (floor : Lsn)
+    (published : Quorum (members ensemble) (fun member =>
+      ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
+        before.keepers member = .live image ∧ floor ≤ image.floor ∧ Steps g before invoked))
+    (replies : ∀ k sample, Observe.samples state k = some sample →
+      k ∈ state.contacted ∧ ∃ (read : System Payload) (image : Sigma Payload),
+        Steps g invoked read ∧ read.images k = .live image ∧
+          sample = observeSnapshot image state.known.length) : floor ≤ view.floor := by
+  have sampled := (Observe.confirmation_needs_publication state caller target source view answered).1
+  obtain ⟨member, _, publishedCopy, observation⟩ :=
+    quorum_overlap published (samples_cover_known_ensemble named sampled)
+  obtain ⟨before, earlier, atPublication, stored, carried, invokedAfter⟩ := publishedCopy
+  obtain ⟨sample, matched⟩ := observation
+  obtain ⟨contacted, sampledState, image, started, alive, measured⟩ := replies member.keeper sample matched
+  have retained := (live_cut_floor_persists atPublication (invokedAfter.append started) stored alive).2
+  have lower : floor ≤ sample.floor := by
+    rw [measured]
+    exact Nat.le_trans carried retained
+  exact Nat.le_trans lower (confirmation_covers_sample covers contacted matched).2
+
 end Logkeeper.Kernel
 
 namespace Logkeeper.Kernel
@@ -4204,8 +4231,8 @@ theorem confirmed_unsealed_view {g : Genesis} {invoked returned : System Payload
   cases caller <;> simp [observeSnapshot, Keeper.committedEnd, Keeper.committedLog, empty, floor, noCut,
     links, records, endSize, noPromise, Keeper.retainedBytes] <;> exact ⟨rfl, by intro _ impossible; cases impossible⟩
 
-/-- Confirmed reads leave a quorum witness for their returned cut. A later
-read that discovers this ensemble crosses that quorum in its sampling round. -/
+/-- Confirmed reads leave a quorum witness for both bounds. A later read
+that discovers this ensemble can cross that quorum in its sampling round. -/
 theorem confirmed_view_published {g : Genesis} {invoked returned : System Payload}
     (reached : Reachable g invoked) {known : List (Entry Payload)}
     (knownCommitted : Committed g invoked known)
@@ -4217,7 +4244,7 @@ theorem confirmed_view_published {g : Genesis} {invoked returned : System Payloa
       Quorum (members (gov g history history.length)) (fun member =>
         ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
           before.keepers member = .live image ∧ history <+: Keeper.committedLog image ∧
-          Steps g before returned) := by
+          view.floor ≤ image.floor ∧ Steps g before returned) := by
   obtain ⟨selected, matched, computed, _, published⟩ := confirmed_origin answered
   obtain ⟨_, atRead, image, started, returnedAfter, arrived, sampled⟩ := receiptWindow keeper selected matched
   let history := Keeper.committedLog image
@@ -4254,6 +4281,7 @@ theorem confirmed_view_published {g : Genesis} {invoked returned : System Payloa
           simpa only [matchedCopy, Option.any_some] using counted
         have covers : selected.cut ≤ sample.cut :=
           of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).1).2
+        have floorCovers : selected.floor ≤ sample.floor := of_decide_eq_true (Bool.and_eq_true_iff.mp checked).2
         obtain ⟨_, atCopy, stored, began, completed, alive, exactSample⟩ :=
           receiptWindow member.keeper sample matchedCopy
         have atSupport : Reachable g atCopy := ⟨reached.1, reached.2.append began⟩
@@ -4269,7 +4297,12 @@ theorem confirmed_view_published {g : Genesis} {invoked returned : System Payloa
           rcases agrees with included | reverse
           · exact included
           · exact List.prefix_of_prefix_length_le List.prefix_rfl reverse covers
-        exact ⟨atCopy, stored, atSupport, alive, retains, completed⟩
+        have floorRetained : view.floor ≤ stored.floor := by
+          rw [computed]
+          change selected.floor ≤ stored.floor
+          rw [exactSample] at floorCovers
+          exact floorCovers
+        exact ⟨atCopy, stored, atSupport, alive, retains, floorRetained, completed⟩
 
 end Logkeeper.Kernel
 
@@ -4302,7 +4335,7 @@ theorem confirmed_view_monotone {g : Genesis} {firstInvoked firstReturned nextIn
   have published : Quorum (members (gov g history history.length)) (fun member =>
       ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
         before.keepers member = .live image ∧ history <+: Keeper.committedLog image ∧ Steps g before nextInvoked) :=
-    quorate.mono fun _ _ ⟨atCopy, image, live, stored, holds, completed⟩ =>
+    quorate.mono fun _ _ ⟨atCopy, image, live, stored, holds, _, completed⟩ =>
       ⟨atCopy, image, live, stored, holds, completed.append interval⟩
   rw [exactCut]
   apply confirmed_covers_prior_cut pinned nextAnswer (discovered history chosen exactCut.symm) published
