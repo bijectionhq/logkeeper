@@ -167,9 +167,14 @@ pub(crate) enum Decision<'a, K, Destination = K> {
     Degraded,
     Lost,
     Failed,
-    Seal { epoch: u64 },
+    Seal {
+        epoch: u64,
+    },
     RetrySame,
-    Reconfigure { due: Due, destination: Destination },
+    Reconfigure {
+        cause: Due,
+        destination: Destination,
+    },
 }
 
 #[cfg(verus_keep_ghost)]
@@ -503,7 +508,7 @@ fn action(
         out matches Decision::RetrySame ==> (
             last == Some(SealResult::Unavailable) && has_attempt && retries_left > 0
         ),
-        out matches Decision::Reconfigure { due: cause, destination } ==> (
+        out matches Decision::Reconfigure { cause, destination } ==> (
             last == Some(SealResult::Sealed) && obs.destination == Some(destination)
             && (match cause {
                 Due::Lost(slot) => slot < obs.status@.len()
@@ -553,10 +558,7 @@ pub(crate) fn decide<K, Destination: Copy>(
         Action::Seal { epoch } => Decision::Seal { epoch },
         Action::RetrySame => Decision::RetrySame,
         Action::Move => match obs.destination {
-            Some(destination) => Decision::Reconfigure {
-                due: cause,
-                destination,
-            },
+            Some(destination) => Decision::Reconfigure { cause, destination },
             None => Decision::Degraded,
         },
     }
@@ -669,7 +671,7 @@ mod tests {
         assert_eq!(
             decide(&obs, LANE, Some(SealResult::Sealed), true, 0),
             Decision::Reconfigure {
-                due: Due::Lost(0),
+                cause: Due::Lost(0),
                 destination: 4
             }
         );
@@ -678,7 +680,7 @@ mod tests {
         assert_eq!(
             decide(&obs, LANE, Some(SealResult::Sealed), true, 0),
             Decision::Reconfigure {
-                due: Due::Rotate(0),
+                cause: Due::Rotate(0),
                 destination: 1
             }
         );

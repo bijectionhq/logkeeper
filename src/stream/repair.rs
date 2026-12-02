@@ -695,3 +695,12 @@ async fn check(
 }
 
 pub(crate) mod decide;
+
+mod assessment;
+pub(crate) mod authority;
+mod client;
+mod custodian;
+mod discovery;
+pub(crate) mod pass;
+#[cfg(all(test, feature = "testing"))]
+mod replay;
