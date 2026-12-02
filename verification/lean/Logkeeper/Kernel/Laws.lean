@@ -4406,4 +4406,65 @@ theorem committed_seal_exclusion_monotone {g : Genesis} {s : System Payload}
         · exact .inl (equal ▸ strict)
       · exact one_owner_per_epoch reached installed seeded sameEpoch ▸ excludes
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem committed_length_bounded (g : Genesis) (s : System Payload) :
+    ∃ bound : Nat, ∀ history, Committed g s history → history.length ≤ bound := by
+  let lengthOf := fun d : Delivery Payload => match d.after with
+    | .live image => image.log.length
+    | _ => 0
+  refine ⟨s.delivered.foldl (fun low d => max low (lengthOf d)) 0, ?_⟩
+  intro history committed
+  by_cases empty : history = []
+  · simp [empty]
+  · obtain ⟨_, chosen⟩ := committed
+    have quorum := PrefixAgreement.final_quorum chosen empty
+    obtain ⟨_, _, ⟨_, ⟨d, recorded, vote⟩, included⟩, _⟩ := quorum_overlap quorum quorum
+    obtain ⟨_, _, _, _, _, _, image, _, _, copied, _, rawLog⟩ := vote
+    have measured : lengthOf d = image.log.length := by simp [lengthOf, copied]
+    exact Nat.le_trans ((rawLog ▸ included).length_le)
+      (measured ▸ ((fold_max_covers s.delivered lengthOf 0).2 d recorded))
+
+/-- Every reachable state's committed histories have one maximal prefix.
+Its length is bounded by the finite durable delivery history. -/
+theorem exists_committed_tip {g : Genesis} {s : System Payload} (reached : Reachable g s) :
+    ∃ tip, Committed g s tip ∧ ∀ history, Committed g s history → history <+: tip := by
+  classical
+  have longest (bound : Nat) : (∀ history, Committed g s history → history.length ≤ bound) →
+      ∃ tip, Committed g s tip ∧ ∀ history, Committed g s history → history.length ≤ tip.length := by
+    induction bound with
+    | zero =>
+        intro sizes
+        exact ⟨[], ⟨_, .empty ⟨0, 0, 0, .writer⟩⟩, fun history h => sizes history h⟩
+    | succ limit prior =>
+        intro sizes
+        by_cases top : ∃ history, Committed g s history ∧ history.length = limit + 1
+        · obtain ⟨tip, chosen, size⟩ := top
+          refine ⟨tip, chosen, fun history h => ?_⟩
+          rw [size]
+          exact sizes history h
+        · apply prior
+          intro history chosen
+          have limitLength := sizes history chosen
+          have below : history.length ≠ limit + 1 := fun same => top ⟨history, chosen, same⟩
+          omega
+  obtain ⟨bound, sizes⟩ := committed_length_bounded g s
+  obtain ⟨tip, committed, maximal⟩ := longest bound sizes
+  refine ⟨tip, committed, ?_⟩
+  intro history chosen
+  rcases one_history reached chosen committed with earlier | later
+  · exact earlier
+  · exact (later.eq_of_length_le (maximal history chosen)).symm ▸ List.prefix_rfl
+
+noncomputable def committedTip {g : Genesis} {s : System Payload} (reached : Reachable g s) : List (Entry Payload) :=
+  Classical.choose (exists_committed_tip reached)
+
+theorem committed_tip_spec {g : Genesis} {s : System Payload} (reached : Reachable g s) :
+    Committed g s (committedTip reached) ∧
+      ∀ history, Committed g s history → history <+: committedTip reached :=
+  Classical.choose_spec (exists_committed_tip reached)
+
+theorem committed_tip_grows {g : Genesis} {s t : System Payload} (before : Reachable g s)
+    (after : Reachable g t) (elapsed : Steps g s t) : committedTip before <+: committedTip after :=
+  (committed_tip_spec after).2 _ (committed_stable (committed_tip_spec before).1 elapsed)
+
 end Logkeeper.Kernel.System

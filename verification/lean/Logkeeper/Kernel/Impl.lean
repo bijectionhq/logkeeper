@@ -1,5 +1,6 @@
 import Logkeeper.Kernel.Laws
 import Logkeeper.Kernel.Holder
+import Logkeeper.Kernel.Interface
 import Logkeeper.Kernel.Seal
 
 namespace Logkeeper.Kernel
@@ -3712,6 +3713,66 @@ theorem DriverTimeline.between {g : Genesis} (timeline : DriverTimeline g Payloa
         exact .refl _
       · have reached := (timeline.reached (position := point) (by omega)).inv
         exact (prior (by omega) (by omega)).append ((impl_refines reached (timeline.advance point (by omega))).2)
+
+noncomputable def DriverTimeline.tipAt {g : Genesis} (timeline : DriverTimeline g Payload)
+    (position : Nat) (bounded : position ≤ timeline.stop) : List (Entry Payload) :=
+  committedTip (impl_laws (timeline.reached bounded))
+
+theorem DriverTimeline.tip_grows {g : Genesis} (timeline : DriverTimeline g Payload)
+    {first last : Nat} (ordered : first ≤ last) (bounded : last ≤ timeline.stop) :
+    timeline.tipAt first (Nat.le_trans ordered bounded) <+: timeline.tipAt last bounded :=
+  committed_tip_grows (impl_laws (timeline.reached (Nat.le_trans ordered bounded)))
+    (impl_laws (timeline.reached bounded)) (timeline.between ordered bounded)
+
+/-- Ordinals identify prefixes when one delivered event chooses several
+entries. Each available cut is already committed after that event. -/
+noncomputable def DriverTimeline.eventCut {g : Genesis} (timeline : DriverTimeline g Payload)
+    (position ordinal : Nat) (inside : position < timeline.stop) : List (Entry Payload) :=
+  (timeline.tipAt (position + 1) inside).take
+    ((timeline.tipAt position (Nat.le_of_lt inside)).length + ordinal)
+
+theorem DriverTimeline.event_cut_committed {g : Genesis} (timeline : DriverTimeline g Payload)
+    (position ordinal : Nat) (inside : position < timeline.stop) :
+    Committed g (abs (timeline.state (position + 1))) (timeline.eventCut position ordinal inside) := by
+  have reached := impl_laws (timeline.reached (position := position + 1) inside)
+  exact (committed_tip_spec reached).1.prefix (List.take_prefix _ _)
+
+def DriverTimeline.keeperCut {g : Genesis} (timeline : DriverTimeline g Payload)
+    (keeper : KeeperId) (time : Nat) : List (Entry Payload) :=
+  match (abs (timeline.state (min time timeline.stop))).images keeper with
+  | .live image => Keeper.committedLog image
+  | _ => []
+
+/-- The attestation interface uses the same durable history after every
+prefix of the driver execution. Durability supplies the leaf hypothesis. -/
+noncomputable def DriverTimeline.attestationInterface {g : Genesis} {Digest : Type}
+    (timeline : DriverTimeline g Payload) (leaf : Payload → Digest)
+    (leafAt : KeeperId → Nat → Lsn → Option Digest)
+    (leaves : ∀ keeper time lsn payload, 0 < lsn →
+      (records (timeline.keeperCut keeper time))[lsn - 1]? = some payload →
+      leafAt keeper time lsn = some (leaf payload)) : Interface Payload Digest where
+  genesis := g
+  leaf := leaf
+  history := fun time => timeline.tipAt (min time timeline.stop) (Nat.min_le_right _ _)
+  keeperCut := timeline.keeperCut
+  leafAt := leafAt
+  grows := by
+    intro earlier later ordered
+    apply timeline.tip_grows
+    exact Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) ordered, Nat.min_le_right _ _⟩
+  keeperCutPrefix := by
+    intro keeper time
+    let position := min time timeline.stop
+    let kernel := abs (timeline.state position)
+    have reached : Reachable g kernel := impl_laws (timeline.reached (Nat.min_le_right time timeline.stop))
+    change (match kernel.images keeper with
+      | .live image => Keeper.committedLog image
+      | _ => []) <+: committedTip reached
+    split
+    · rename_i image live
+      exact (committed_tip_spec reached).2 _ (keeper_cut_committed (member := ⟨keeper, 0⟩) reached live)
+    · exact List.nil_prefix
+  leavesDurable := leaves
 
 /-- Each selected Observe sample retains the driver's matching delivered wire
 reply and its delivery position, within the call's invocation and return. -/
