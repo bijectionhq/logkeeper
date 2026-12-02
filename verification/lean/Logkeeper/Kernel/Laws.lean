@@ -3117,14 +3117,14 @@ private def observedCandidates (state : Observe.State) (eligible : Observe.Sampl
 private theorem candidate_sample {state : Observe.State} {eligible : Observe.Sample → Bool}
     {keeper : KeeperId} {sample : Observe.Sample}
     (present : (keeper, sample) ∈ observedCandidates state eligible) :
-    Observe.samples state keeper = some sample ∧ eligible sample = true := by
-  obtain ⟨copy, _, reported⟩ := List.mem_filterMap.mp present
+    Observe.samples state keeper = some sample ∧ eligible sample = true ∧ keeper ∈ state.contacted := by
+  obtain ⟨copy, contacted, reported⟩ := List.mem_filterMap.mp present
   cases value : Observe.samples state copy with
   | none => simp [value] at reported
   | some seen =>
       cases admitted : eligible seen <;> simp [value, admitted] at reported
       obtain ⟨rfl, rfl⟩ := reported
-      exact ⟨value, admitted⟩
+      exact ⟨value, admitted, contacted⟩
 
 theorem acknowledged_selects_maximum_cut (state : Observe.State) (source : KeeperId)
     (view : Observe.View) (responded : Observe.acknowledged state = some (source, view))
@@ -3168,7 +3168,7 @@ private theorem confirmed_origin {state : Observe.State} {caller : Option Ballot
     obtain ⟨⟨source, sample⟩, selected, returned⟩ := Option.bind_eq_some_iff.mp confirmed
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
     have picked := Outcome.bestBy_mem selected
-    obtain ⟨fromSample, admitted⟩ := candidate_sample picked
+    obtain ⟨fromSample, admitted, _⟩ := candidate_sample picked
     have confirms := Bool.and_eq_true_iff.mp admitted
     exact ⟨sample, fromSample, rfl, confirms.1, confirms.2⟩
 
@@ -3357,6 +3357,33 @@ private theorem fold_max_covers {Item : Type} (items : List Item) (measure : Ite
       · exact Nat.le_trans (Nat.le_max_right _ _) later.1
       · exact later.2 item inTail
 
+private theorem sample_target_origin {state : Observe.State} {target : Observe.Target}
+    (answered : Observe.sampleTarget state = some target) :
+    ∃ keeper sample, Observe.samples state keeper = some sample ∧
+      sample.promised = target.ballot ∧ sample.synced = target.ballot ∧ sample.len ≤ target.cut := by
+  unfold Observe.sampleTarget at answered
+  split at answered
+  · contradiction
+  · let candidate := fun sample => Observe.eligible sample.promised sample &&
+      Outcome.majority (Observe.committedEnsemble state sample) (fun keeper =>
+        (Observe.samples state keeper).any (Observe.eligible sample.promised))
+    change (Outcome.bestBy _ (observedCandidates state candidate)).bind _ = some target at answered
+    obtain ⟨⟨source, winner⟩, selected, returned⟩ := Option.bind_eq_some_iff.mp answered
+    obtain ⟨matched, admitted, contacted⟩ := candidate_sample (Outcome.bestBy_mem selected)
+    have eligible : Observe.eligible winner.promised winner = true := (Bool.and_eq_true_iff.mp admitted).1
+    have synced : winner.synced = winner.promised := by
+      simpa [Observe.eligible] using eligible
+    have ballot : winner.promised = target.ballot := congrArg Observe.Target.ballot (Option.some.inj returned)
+    let copies := observedCandidates state (fun _ => true)
+    let measure := fun (copy : KeeperId × Observe.Sample) =>
+      if Observe.eligible winner.promised copy.2 then copy.2.len else copy.2.cut
+    have cut : target.cut = copies.foldl (fun low copy => max low (measure copy)) 0 :=
+      congrArg Observe.Target.cut (Option.some.inj returned).symm
+    have included : (source, winner) ∈ copies := by
+      exact List.mem_filterMap.mpr ⟨source, contacted, by rw [matched]; rfl⟩
+    have bound := (fold_max_covers copies measure 0).2 (source, winner) included
+    exact ⟨source, winner, matched, ballot, synced.trans ballot, by simpa [cut, measure, eligible] using bound⟩
+
 /-- The sampling round pins every observed cut, including cuts from an
 older ballot. Accepted but unpublished entries are counted only at the
 selected ballot. -/
@@ -3493,7 +3520,7 @@ private theorem recovery_sends_no_accept (state : Seal.State Payload) (recoverin
       · change Seal.Effect.send ticket keeper (.accept b start entries cut floor) ∈
           ((match Seal.report state with | some result => _ | none => _) : Seal.Transition Payload).2 at sent
         split at sent <;> simp at sent
-  | drive | finish | exhaust => simp [Seal.advance, Seal.phaseNext, recovering] at sent
+  | _ => simp [Seal.advance, Seal.phaseNext, recovering] at sent
 
 private theorem leaves_recovery (state : Seal.State Payload) (event : Seal.Event Payload)
     (left : state.phase ≠ .recovering) : (Seal.advance state event).1.phase ≠ .recovering := by
@@ -3502,13 +3529,9 @@ private theorem leaves_recovery (state : Seal.State Payload) (event : Seal.Event
   | done => simp [Seal.advance, Seal.phaseNext, phase]
   | installing holder =>
       cases event <;> simp only [Seal.advance, Seal.phaseNext, phase]
-      · intro same; cases same
-      · intro same; cases same
-      · intro same; cases same
-      · intro same; cases same
-      · intro same; cases same
-      · split <;> first | exact left | intro same; cases same
-      · intro same; cases same
+      all_goals first
+        | intro same; cases same
+        | split <;> first | exact left | intro same; cases same
 
 private theorem fence_only_in_recovery (state : Seal.State Payload) (event : Seal.Event Payload)
     (b : Ballot) (refused : Seal.Effect.complete (.fenced b) ∈ (Seal.advance state event).2) :
@@ -3518,19 +3541,13 @@ private theorem fence_only_in_recovery (state : Seal.State Payload) (event : Sea
   | done => simp [Seal.advance, Seal.phaseNext, phase] at refused
   | installing holder =>
       cases event <;> simp only [Seal.advance, Seal.phaseNext, phase] at refused
-      · exact False.elim (List.not_mem_nil refused)
-      · exact False.elim (by
-          obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
-          cases effect <;> cases mapped)
-      · exact False.elim (by
-          obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
-          cases effect <;> cases mapped)
-      · exact False.elim (List.not_mem_nil refused)
-      · exact False.elim (by
-          obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
-          cases effect <;> cases mapped)
-      · split at refused <;> simp at refused
-      · simp at refused
+      all_goals first
+        | exact False.elim (List.not_mem_nil refused)
+        | exact False.elim (by
+            obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
+            cases effect <;> cases mapped)
+        | split at refused <;> simp at refused
+        | simp at refused
 
 inductive SealRun : Seal.State Payload → List (Seal.Effect Payload) → Seal.State Payload → Prop
   | initial (state : Seal.State Payload) : SealRun state [] state
@@ -3615,6 +3632,139 @@ theorem issued_epoch {g : Genesis} {s : System Payload} {b : Ballot}
           · simpa only [System.issue, replace, ite_eq_right same] using prior seeded
       | _ => exact prior seeded
 
+private theorem issued_seed_tail {g : Genesis} {s : System Payload} {b : Ballot}
+    {seed : List (Entry Payload)} (reached : Reachable g s) (seeded : s.seed b = some seed) :
+    ∃ tail, s.issued b = seed ++ tail ∧
+      ∀ epoch size proposal tenure, Entry.link (.seal epoch size proposal tenure) ∉ tail := by
+  have trail := reached.2
+  clear reached
+  induction trail with
+  | refl => contradiction
+  | next _ edge prior =>
+      cases edge with
+      | sealDone ballot round fresh valid =>
+          by_cases same : b = ballot
+          · subst ballot
+            have selected : round.history = seed := by simpa [finishSeal, replace] using seeded
+            exact ⟨[], by simp [finishSeal, replace, selected], by simp⟩
+          · obtain ⟨tail, queue, clean⟩ := prior (by simpa [finishSeal, replace, same] using seeded)
+            exact ⟨tail, by simpa [finishSeal, replace, same] using queue, clean⟩
+      | issue ballot entry admitted =>
+          obtain ⟨tail, queue, clean⟩ := prior seeded
+          by_cases same : b = ballot
+          · subst ballot
+            refine ⟨tail ++ [entry], by simp [System.issue, replace, queue, List.append_assoc], ?_⟩
+            intro epoch size proposal tenure seen
+            rcases List.mem_append.mp seen with older | new
+            · exact clean _ _ _ _ older
+            · have same := List.mem_singleton.mp new
+              subst entry
+              exact admitted.2.2.2
+          · exact ⟨tail, by simpa [System.issue, replace, same] using queue, clean⟩
+      | _ => exact prior seeded
+
+/-- Every committed cut between a ballot's seed and its issue queue has
+that ballot's Seal as its latest one. -/
+theorem latest_seal_of_seeded_prefix {g : Genesis} {s : System Payload} {b : Ballot}
+    {seed history : List (Entry Payload)} (reached : Reachable g s) (seeded : s.seed b = some seed)
+    (installed : seed <+: history) (covered : history <+: s.issued b) :
+    ∃ adopted : List (Entry Payload), latestSeal history = some (ownSeal b adopted) := by
+  obtain ⟨adopted, _, seedShape, _, _⟩ := seed_shape reached b seed seeded
+  obtain ⟨tail, issued, clean⟩ := issued_seed_tail reached seeded
+  obtain ⟨extension, rfl⟩ := installed
+  rw [issued] at covered
+  have suffixPrefix : extension <+: tail := (List.prefix_append_right_inj seed).mp covered
+  have noSeal : (links extension).reverse.find? (fun link => match link with
+      | .seal .. => true
+      | _ => false) = none := by
+    apply List.find?_eq_none.mpr
+    intro link found
+    obtain ⟨entry, present, body⟩ := List.mem_filterMap.mp (List.mem_reverse.mp found)
+    cases entry with
+    | record => simp [Entry.link?] at body
+    | link seen =>
+        obtain rfl : seen = link := Option.some.inj body
+        cases seen with
+        | «seal» epoch size proposal tenure => exact False.elim (clean _ _ _ _ (suffixPrefix.subset present))
+        | reconfigure | end_ => exact Bool.false_ne_true
+  refine ⟨adopted, ?_⟩
+  rw [latestSeal, links_append, List.reverse_append, List.find?_append, noSeal, seedShape,
+    links_append, List.reverse_append]
+  simp [links, Entry.link?, ownSeal]
+
+private theorem ranked_copy_seed {g : Genesis} {s : System Payload} {keeper : KeeperId} {image : Sigma Payload}
+    {b : Ballot} (reached : Reachable g s) (live : s.images keeper = .live image)
+    (synced : image.synced = some b) :
+    ∃ seed, s.seed b = some seed ∧ seed <+: image.log ∧ image.log <+: s.issued b := by
+  obtain ⟨index⟩ := reachable_acceptors reached
+  have projects := index.image keeper
+  rw [live] at projects
+  have latest : (index.acceptor keeper).latest = some ⟨b, image.log⟩ := by
+    rw [projects.2]
+    simp [sigmaVote, synced]
+  have recorded := ((DurableAcceptor.reachable_sound (index.reachable keeper)).latestRecorded _ latest).1
+  exact votes_follow_issuer (member := ⟨keeper, 0⟩) reached ((index.votes keeper _).mp recorded)
+
+private theorem unpromised_step_empty (life : Life Payload) (message : Message Payload)
+    (prior : ∀ image, life = .live image → image.promised = none → image.log = [] ∧ image.floor = 1)
+    {image : Sigma Payload} (after : (Delivery.step message life).after = .live image)
+    (unpromised : image.promised = none) : image.log = [] ∧ image.floor = 1 := by
+  change (Keeper.step life message.request message.context).1 = .live image at after
+  cases life with
+  | absent =>
+      rcases Keeper.step_absent message.request message.context with stayed | ⟨genesis, joined, _⟩
+      · rw [stayed] at after
+        contradiction
+      · have initialized := Life.live.inj (after.symm.trans joined)
+        subst image
+        exact ⟨rfl, rfl⟩
+  | gone =>
+      rw [Keeper.step_gone] at after
+      contradiction
+  | departed chain =>
+      rw [Keeper.step_departed] at after
+      contradiction
+  | live before =>
+      have changeImage := Keeper.step_changes before message.request message.context
+      rw [after] at changeImage
+      generalize message.request = request at changeImage
+      cases changeImage with
+      | unchanged => exact prior _ rfl unpromised
+      | promise => contradiction
+      | accept _ _ _ _ _ _ _ promised =>
+          have impossible := promised.symm.trans unpromised
+          cases impossible
+      | trim _ _ _ _ promised =>
+          have impossible := promised.symm.trans unpromised
+          cases impossible
+
+private theorem unpromised_copy_empty {g : Genesis} {s : System Payload} {keeper : KeeperId}
+    {image : Sigma Payload} (reached : Reachable g s) (live : s.images keeper = .live image)
+    (unpromised : image.promised = none) : image.log = [] ∧ image.floor = 1 := by
+  have trail := reached.2
+  clear reached
+  revert image
+  induction trail with
+  | refl => intro image live; contradiction
+  | next _ edge prior =>
+      intro image live unpromised
+      cases edge with
+      | deliver message pending =>
+          by_cases same : keeper = message.context.keeper
+          · subst keeper
+            exact unpromised_step_empty _ message (fun _ alive noPromise => prior alive noPromise)
+              (by simpa [System.deliver, System.replace] using live) unpromised
+          · exact prior (by simpa [System.deliver, System.replace, same] using live) unpromised
+      | lose member =>
+          by_cases same : keeper = member.keeper
+          · simp [lose, replace, same] at live
+          · exact prior (by simpa [lose, replace, same] using live) unpromised
+      | wipe retired =>
+          by_cases same : keeper = retired
+          · simp [wipe, same] at live
+          · exact prior (by simpa [wipe, same] using live) unpromised
+      | _ => exact prior live unpromised
+
 end Logkeeper.Kernel.System
 
 namespace Logkeeper.Kernel
@@ -3663,6 +3813,125 @@ theorem observe_linearizable {g : Genesis} {invoked returned : System Payload}
     exactView ▸ cut, exactView ▸ head, exactView ▸ floor, ?_, ?_, exactView ▸ metadata, exactView ▸ mine⟩
   · exact exactView ▸ of_decide_eq_true (Bool.and_eq_true_iff.mp bounds.1).2
   · exact exactView ▸ of_decide_eq_true bounds.2
+
+/-- A sealed confirmation includes the Seal from its sampling ballot. Its
+mine bit is true exactly when the caller supplied that ballot. -/
+theorem confirmed_uses_sampled_seal {g : Genesis} {invoked returned : System Payload}
+    (reached : Reachable g invoked) {known : List (Entry Payload)}
+    (knownCommitted : Committed g invoked known)
+    {sampling confirming : Observe.State} (knows : confirming.known = links known)
+    (samplingWindow : ObservationWindow g invoked returned sampling)
+    (confirmingWindow : ObservationWindow g invoked returned confirming)
+    {target : Observe.Target} {b : Ballot} (ballot : target.ballot = some b)
+    (pinned : Observe.sampleTarget sampling = some target)
+    {caller : Option Ballot} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed confirming caller target = some (keeper, view)) :
+    ∃ (atRead : System Payload) (image : Sigma Payload) (adopted : List (Entry Payload)),
+      Steps g invoked atRead ∧ Steps g atRead returned ∧ atRead.images keeper = .live image ∧
+      latestSeal (Keeper.committedLog image) = some (ownSeal b adopted) ∧
+      (view.mine = true ↔ caller = some b) := by
+  obtain ⟨firstKeeper, firstSample, firstMatched, _, firstSynced, firstLen⟩ := sample_target_origin pinned
+  obtain ⟨_, firstRead, firstImage, firstStarted, firstFinished, firstLive, firstExact⟩ :=
+    samplingWindow firstKeeper firstSample firstMatched
+  have firstReachable : Reachable g firstRead := ⟨reached.1, reached.2.append firstStarted⟩
+  have firstRanked : firstImage.synced = some b := by
+    rw [firstExact, ballot] at firstSynced
+    exact firstSynced
+  obtain ⟨firstSeed, firstInstalled, firstPrefix, _⟩ := ranked_copy_seed firstReachable firstLive firstRanked
+  obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
+  obtain ⟨_, atRead, image, started, finished, live, exactSample⟩ := confirmingWindow keeper sample matched
+  have eligible := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ready).1).1).1
+  have fields : sample.promised = some b ∧ sample.synced = some b := by
+    simpa [Observe.eligible, ballot] using eligible
+  have ranked : image.synced = some b := by
+    have actual := fields.2
+    rw [exactSample] at actual
+    exact actual
+  have atReadReachable : Reachable g atRead := ⟨reached.1, reached.2.append started⟩
+  obtain ⟨seed, installed, seeded, issued⟩ := ranked_copy_seed atReadReachable live ranked
+  have sameSeed := Option.some.inj ((firstFinished.seed_stable firstInstalled).symm.trans
+    (finished.seed_stable installed))
+  have fits := reach_copies_agree atReadReachable keeper
+  rw [live] at fits
+  have committedLength : (Keeper.committedLog image).length = image.cut := by
+    simp [Keeper.committedLog, Nat.min_eq_left fits.cutFits]
+  have targetCut : target.cut ≤ image.cut := by
+    have bound := of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ready).1).2
+    rw [exactSample] at bound
+    exact bound
+  have firstBound : firstSeed.length ≤ target.cut := by
+    rw [firstExact] at firstLen
+    exact Nat.le_trans firstPrefix.length_le firstLen
+  have seedDurable : seed <+: Keeper.committedLog image :=
+    List.prefix_of_prefix_length_le seeded (List.take_prefix _ _) (by
+      simpa only [committedLength, ← sameSeed] using (Nat.le_trans firstBound targetCut))
+  obtain ⟨adopted, latest⟩ := latest_seal_of_seeded_prefix atReadReachable installed seedDurable
+    ((List.take_prefix _ _).trans issued)
+  refine ⟨atRead, image, adopted, started, finished, live, latest, ?_⟩
+  have validImage := (reach_copies_valid atReadReachable).1 keeper image live
+  have exactChain := reconstruct_cut_chain validImage.2
+    (committed_valid atReadReachable (committed_stable knownCommitted started)) fits.cutFits
+    (one_history atReadReachable (committed_stable knownCommitted started)
+      (keeper_cut_committed (member := ⟨keeper, 0⟩) atReadReachable live))
+  have parsed : (Observe.committedChain confirming.known sample).reverse.find? (fun link => match link with
+      | .seal .. => true
+      | _ => false) = some (ownSeal b adopted) := by
+    rw [exactSample, knows, exactChain]
+    exact latest
+  rw [computed]
+  change (caller.any fun owner => sample.promised == some owner && sample.synced == some owner &&
+    ((Observe.committedChain confirming.known sample).reverse.find? (fun link => match link with
+      | .seal .. => true
+      | _ => false)).any (Link.isSeal owner)) = true ↔ _
+  rw [fields.1, fields.2, parsed]
+  cases caller with
+  | none => simp
+  | some owner =>
+      by_cases same : owner = b
+      · subst owner
+        simp [Link.isSeal, ownSeal]
+      · simp [same, Ne.symm same]
+
+/-- A successful unsealed confirmation observes the initial live image. -/
+theorem confirmed_unsealed_view {g : Genesis} {invoked returned : System Payload}
+    (reached : Reachable g invoked) {known : List (Entry Payload)}
+    (knownCommitted : Committed g invoked known)
+    {state : Observe.State} (knows : state.known = links known)
+    (receiptWindow : ObservationWindow g invoked returned state)
+    {target : Observe.Target} (unsealed : target.ballot = none)
+    {caller : Option Ballot} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed state caller target = some (keeper, view)) :
+    view = ⟨0, 0, 1, none, none, false, false, 0⟩ := by
+  obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
+  obtain ⟨_, atRead, image, started, _, live, exactSample⟩ := receiptWindow keeper sample matched
+  have eligible := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ready).1).1).1
+  have promise : sample.promised = none := by
+    have fields : sample.promised = none ∧ sample.synced = none := by
+      simpa [Observe.eligible, unsealed] using eligible
+    exact fields.1
+  have noPromise : image.promised = none := by
+    rw [exactSample] at promise
+    exact promise
+  have atReadReachable : Reachable g atRead := ⟨reached.1, reached.2.append started⟩
+  obtain ⟨empty, floor⟩ := unpromised_copy_empty atReadReachable live noPromise
+  have fits := reach_copies_agree atReadReachable keeper
+  rw [live] at fits
+  have noCut : image.cut = 0 := by
+    have bound := fits.cutFits
+    simpa [empty] using bound
+  have knownBefore := committed_stable knownCommitted started
+  have validImage := (reach_copies_valid atReadReachable).1 keeper image live
+  have exactChain := reconstruct_cut_chain validImage.2 (committed_valid atReadReachable knownBefore)
+    fits.cutFits (one_history atReadReachable knownBefore
+      (keeper_cut_committed (member := ⟨keeper, 0⟩) atReadReachable live))
+  have noChain : Observe.committedChain state.known sample = [] := by
+    rw [exactSample, knows, exactChain]
+    simp [Keeper.committedLog, empty, links]
+  rw [computed]
+  unfold Observe.view
+  rw [noChain, exactSample]
+  cases caller <;> simp [observeSnapshot, Keeper.committedEnd, Keeper.committedLog, empty, floor, noCut,
+    links, records, endSize, noPromise, Keeper.retainedBytes] <;> exact ⟨rfl, by intro _ impossible; cases impossible⟩
 
 /-- Confirmed reads leave a quorum witness for their returned cut. A later
 read that discovers this ensemble crosses that quorum in its sampling round. -/
