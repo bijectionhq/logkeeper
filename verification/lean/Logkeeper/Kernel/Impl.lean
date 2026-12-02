@@ -2510,6 +2510,7 @@ inductive HolderLocalEvent (Payload : Type) where
   | finish (ticket : Nat)
   | finishMove
   | hold (maxEntries : Nat)
+  | endRetry (ticket : Nat) (size : Lsn)
   | reseal (ticket : Nat)
   | trimmed (through : Lsn) (replies : List (KeeperId × Lsn))
   | superseded (successor : Holder.State Payload)
@@ -2519,6 +2520,7 @@ def HolderLocalEvent.machine : HolderLocalEvent Payload → Holder.Event Payload
   | .finish ticket => .finish ticket
   | .finishMove => .finishMove
   | .hold maxEntries => .hold maxEntries
+  | .endRetry ticket size => .end_ ticket size
   | .reseal ticket => .reseal ticket
   | .trimmed through replies => .trimmed through replies
   | .superseded successor => .superseded successor
@@ -2526,6 +2528,7 @@ def HolderLocalEvent.machine : HolderLocalEvent Payload → Holder.Event Payload
 
 def HolderLocalEvent.enabled (state : ImplState Payload) (holder : Holder.State Payload) :
     HolderLocalEvent Payload → Prop
+  | .endRetry ticket size => (Holder.proposeEnd holder ticket size).1.issued = holder.issued
   | .trimmed through replies => ∀ keeper floor, (keeper, floor) ∈ replies →
       ∃ reply ∈ state.kernel.delivered, reply.message.context.keeper = keeper ∧
         reply.message.request = .trim holder.ballot through ∧ reply.answer = .trimmed floor
@@ -2550,7 +2553,8 @@ private theorem HolderLocalFrame.ofLanes {holder next : Holder.State Payload}
     (floor : holder.floor ≤ next.floor) : HolderLocalFrame holder next :=
   ⟨genesis, ballot, issued, sealCut, inherited, fun keeper => ⟨by rw [lanes], by rw [lanes]⟩, floor⟩
 
-private theorem holder_local_frame (holder : Holder.State Payload) (event : HolderLocalEvent Payload) :
+private theorem holder_local_frame (state : ImplState Payload) (holder : Holder.State Payload)
+    (event : HolderLocalEvent Payload) (enabled : event.enabled state holder) :
     HolderLocalFrame holder (Holder.advance holder event.machine).1 := by
   cases event with
   | finish ticket =>
@@ -2572,6 +2576,12 @@ private theorem holder_local_frame (holder : Holder.State Payload) (event : Hold
         split
         · split <;> exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
         · exact .ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+  | endRetry ticket size =>
+      change HolderLocalFrame holder (Holder.proposeEnd holder ticket size).1
+      apply HolderLocalFrame.ofLanes _ _ enabled _ _ _
+      all_goals
+        unfold Holder.proposeEnd
+        repeat' first | rfl | exact Nat.le_refl _ | split
   | reseal ticket =>
       change HolderLocalFrame holder (Holder.reseal holder ticket).1
       unfold Holder.reseal
@@ -2633,7 +2643,8 @@ def ImplState.holderLocal (state : ImplState Payload) (b : Ballot) (holder : Hol
 
 theorem impl_holder_local_refines {g : Genesis} {state : ImplState Payload}
     (safe : Inv g state) (b : Ballot) (holder : Holder.State Payload)
-    (present : state.holders b = some holder) (event : HolderLocalEvent Payload) :
+    (present : state.holders b = some holder) (event : HolderLocalEvent Payload)
+    (enabled : event.enabled state holder) :
     let after := state.holderLocal b holder event
     Inv g after ∧ Steps g (abs state) (abs after) := by
   refine ⟨⟨safe.reachable, safe.transport, ?_, safe.writers⟩, .refl _⟩
@@ -2643,7 +2654,7 @@ theorem impl_holder_local_refines {g : Genesis} {state : ImplState Payload}
     have actual : (Holder.advance holder event.machine).1 = h := Option.some.inj (by
       simpa only [ImplState.holderLocal, System.replace, ite_true] using installed)
     subst h
-    exact (safe.holders b holder present).local (holder_local_frame holder event)
+    exact (safe.holders b holder present).local (holder_local_frame state holder event enabled)
   · exact safe.holders q h (by simpa only [ImplState.holderLocal, System.replace, ite_eq_right same] using installed)
 
 inductive HolderRequestEvent where
@@ -3184,7 +3195,7 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact impl_issue_move_refines safe session actor b holder present destination holding changed discipline
   | issueEnd session actor b holder present ticket size changed discipline =>
       exact impl_issue_end_refines safe session actor b holder present ticket size changed discipline
-  | localHolder b holder present event _ => exact impl_holder_local_refines safe b holder present event
+  | localHolder b holder present event enabled => exact impl_holder_local_refines safe b holder present event enabled
   | holderRequest actor b holder present ctx event =>
       exact impl_holder_request_refines safe actor b holder present ctx event
   | admissionReply actor b holder present reply _ _ matching =>
