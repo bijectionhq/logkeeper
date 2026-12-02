@@ -91,6 +91,7 @@ struct Lane {
 struct Failure {
     revision: u64,
     at: Lsn,
+    sent_through: Option<Lsn>,
     error: JournalError,
 }
 
@@ -756,6 +757,7 @@ impl State {
                 lane.failure = Some(Failure {
                     revision,
                     at,
+                    sent_through,
                     error,
                 });
                 if let Some(last) = sent_through.filter(|_| uncertain) {
@@ -1091,7 +1093,8 @@ impl State {
         let failed_at_first = self.members(first).iter().all(|lane| {
             lane.failure.as_ref().is_some_and(|failure| {
                 failure.revision == self.revision
-                    && failure.at == first
+                    && failure.at <= first
+                    && failure.sent_through.is_some_and(|last| last >= first)
                     && matches!(
                         failure.error,
                         JournalError::Full { .. } | JournalError::TooLarge { .. }
@@ -1099,7 +1102,9 @@ impl State {
             })
         });
         if failed_at_first && first > self.uncertain_through {
-            // Every lane finished without accepting the first pending record.
+            // Every lane refused an atomic batch containing the first pending
+            // record. A lagging lane may have sent that record with committed
+            // records it still needs.
             // An earlier unanswered request covering it would still own its bytes.
             let error = self.impossible(first).unwrap();
             for (_, mut pending) in std::mem::take(&mut self.pending) {
@@ -1219,6 +1224,7 @@ mod tests {
                     failure: Some(Failure {
                         revision: 1,
                         at: Lsn(5),
+                        sent_through: Some(Lsn(5)),
                         error: JournalError::Unavailable,
                     }),
                     ..Lane::default()
@@ -1232,6 +1238,7 @@ mod tests {
                     failure: Some(Failure {
                         revision: 1,
                         at: Lsn(1),
+                        sent_through: None,
                         error: JournalError::Unavailable,
                     }),
                     ..Lane::default()
@@ -1250,6 +1257,43 @@ mod tests {
     }
 
     #[test]
+    fn a_capacity_refusal_covers_the_pending_record_in_a_catch_up_batch() {
+        let accepted = [Lsn(2), Lsn(2), Lsn(1)];
+        let mut state = state(
+            Lsn(2),
+            Lsn(1),
+            accepted.map(|tail| Lane {
+                accepted: Some(tail),
+                ..Lane::default()
+            }),
+        );
+        state.revision = 1;
+        let first = Lsn(3);
+        state.pending.insert(
+            first,
+            Pending {
+                payload: Entry::Ordinary(bytes::Bytes::from_static(b"pending")),
+                waiters: vec![1],
+            },
+        );
+        let error = JournalError::Full { floor: Lsn(1) };
+        let mut completed = Vec::new();
+        for (keeper, tail) in ENSEMBLE.into_iter().zip(accepted) {
+            let flight = Flight {
+                at: Lsn(tail.0 + 1),
+                published: None,
+                floor: None,
+                sent_through: Some(first),
+                chain: None,
+                revision: 1,
+            };
+            completed.extend(state.receive(Epoch(1), keeper, flight, Err(error.clone())));
+        }
+        assert_eq!(completed, vec![(1, Err(error))]);
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
     fn a_new_payload_behind_a_fenced_uncertain_append_is_fenced_after_a_retry() {
         let fenced = |current| Lane {
             accepted: Some(Lsn(1)),
@@ -1257,6 +1301,7 @@ mod tests {
             failure: Some(Failure {
                 revision: 1,
                 at: Lsn(2),
+                sent_through: Some(Lsn(2)),
                 error: JournalError::Fenced { current },
             }),
             ..Lane::default()
@@ -1409,6 +1454,7 @@ mod tests {
             state.lanes.get_mut(&keeper).unwrap().failure = Some(Failure {
                 revision: 2,
                 at: Lsn(3),
+                sent_through: None,
                 error: JournalError::Fenced { current: Epoch(5) },
             });
         }
