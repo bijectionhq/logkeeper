@@ -1515,6 +1515,43 @@ KGuardedSealNext ==
                    !.reply = KGuardedReply(kernel.nodes[2])],6)
       [] OTHER -> FALSE
 
+\* The first Holder can reach only keeper 3 after a higher ballot fences its
+\* majority. A later seal can adopt a durable minority suffix from keeper 3.
+KPending == Append(KOld,KRecord(2))
+KWithholdNext ==
+    CASE kernel.pc = 0 ->
+        \E unanswered \in BOOLEAN :
+            LET p == kernel.nodes[3]
+                q == IF unanswered THEN KAccept(p,KW1,KPending,Len(KOld),1,KLeaves(KPending)) ELSE p
+            IN KGo([kernel EXCEPT !.nodes[3] = q, !.seen = IF unanswered THEN {3} ELSE {}],1)
+      [] kernel.pc = 1 ->
+        LET n == [kernel.nodes EXCEPT ![1] = KPromiseFor(@,KW2), ![2] = KPromiseFor(@,KW2)]
+            refused == {k \in {1,2} : KPReplyFor(n[k],KW1) = "Fenced"}
+        IN /\ KQuorum(refused,KGen)
+           /\ KGo([kernel EXCEPT !.nodes = n,
+                       !.reply = IF kernel.seen = {} \/ Fault = "fence-in-flight"
+                                 THEN "Fenced" ELSE "Unavailable"],2)
+      [] kernel.pc = 2 ->
+        LET p == kernel.nodes[3]
+            q == IF kernel.reply = "Fenced" /\ Fault = "no-withhold"
+                 THEN KAccept(p,KW1,KPending,Len(KOld),1,KLeaves(KPending)) ELSE p
+        IN KGo([kernel EXCEPT !.nodes[3] = q],3)
+      [] kernel.pc = 3 ->
+        LET targets == {2,3}
+            n == [kernel.nodes EXCEPT ![3] = KPromiseFor(@,KW2)]
+        IN /\ \A k \in targets : n[k].promised = KW2
+           /\ \E k \in targets :
+                /\ \A j \in targets : KRankLE(n[j],n[k])
+                /\ KGo([kernel EXCEPT !.nodes = n, !.issued = Append(n[k].log,KSeal(KW2))],4)
+      [] kernel.pc = 4 ->
+        LET h == kernel.issued
+            targets == {2,3}
+            w == KBatch(kernel,KW2,h,targets,Len(KOld),1)
+            pub == KPublish(w,KW2,h,targets,1)
+        IN /\ KPublished(pub,h,targets)
+           /\ KGo(pub,5)
+      [] OTHER -> FALSE
+
 KWipeNext ==
     CASE kernel.pc = 0 ->
         \E lost \in {{1},{1,2}} :
@@ -1571,6 +1608,7 @@ KernelNext ==
       [] Scenario = "five-keeper-2-2-1" -> KZoneNext
       [] Scenario = "ballot-promises" -> KBallotNext
       [] Scenario = "guarded-seal" -> KGuardedSealNext
+      [] Scenario = "withhold-fenced" -> KWithholdNext
       [] Scenario = "leaves-below-floor" -> KLeafNext
       [] Scenario = "stale-reader-after-move" -> KObserveNext
       [] Scenario = "stale-discard" -> KDiscardNext
@@ -1630,6 +1668,7 @@ KernelGuardedReady ==
 KernelGuardedSealCovers == kernel.pc >= 5 => Prefix(kernel.result,kernel.issued)
 KernelGuardedRetry ==
     kernel.pc = 6 => kernel.reply = "Promised" /\ kernel.nodes[4].promised = KW2
+KernelNoCommittedFenced == kernel.reply = "Fenced" => ~KCommitted(kernel,KPending)
 KernelJoinerHoldsHistory ==
     (kernel.pc = 3 /\ kernel.reply = "Accepted") \/ kernel.pc = 4 =>
         /\ Prefix(KOld,kernel.nodes[4].log)
@@ -1677,6 +1716,10 @@ KGuardedSealReturned ==
     /\ kernel.reply = "Promised" /\ kernel.nodes[4].promised = KW2
 NoKernelShortGuardSeal == ~(kernel.route = "shorter" /\ KGuardedSealReturned)
 NoKernelLongGuardSeal == ~(kernel.route = "longer" /\ KGuardedSealReturned)
+NoKernelFencedWithheld ==
+    ~(kernel.pc = 5 /\ kernel.reply = "Fenced" /\ ~KCommitted(kernel,KPending))
+NoKernelUncertainAdopted ==
+    ~(kernel.pc = 5 /\ kernel.reply = "Unavailable" /\ KCommitted(kernel,KPending))
 NoKernelLeafMove ==
     ~(kernel.pc = 4 /\ kernel.issued \in kernel.committed /\
       kernel.nodes[4].floor = 2 /\ KLeafSet(KOld,1,1) \subseteq kernel.nodes[4].leaves)

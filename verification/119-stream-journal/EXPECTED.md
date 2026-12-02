@@ -166,6 +166,7 @@ scenario-specific invariants in [the runner](run.py).
 | `five-keeper-2-2-1` | 20 |
 | `ballot-promises` | 9 |
 | `guarded-seal` | 14 |
+| `withhold-fenced` | 11 |
 | `leaves-below-floor` | 6 |
 | `stale-reader-after-move` | 74 |
 | `stale-discard` | 2 |
@@ -187,6 +188,8 @@ scenario-specific invariants in [the runner](run.py).
 | `ballot-promises` | `NoKernelFullBallot` | The fencing quorum reports epoch 3 in Custody tenure while a minority already holds epoch 4. A quiet custody grant, its retry, and the fresh learner's grant succeed. | 8 |
 | `guarded-seal` | `NoKernelShortGuardSeal` | With a requested interval shorter than Custody's, the contender waits for that interval after the append, then seals with the new record. | 6 |
 | `guarded-seal` | `NoKernelLongGuardSeal` | The same race preserves the full requested interval when it exceeds Custody's, and the identical retry and fresh learner succeed. | 6 |
+| `withhold-fenced` | `NoKernelFencedWithheld` | The old holder reports `Fenced` and the next seal omits the withheld record. | 5 |
+| `withhold-fenced` | `NoKernelUncertainAdopted` | A lost reply leaves a durable minority suffix that the next seal adopts after `Unavailable`. | 5 |
 | `leaves-below-floor` | `NoKernelLeafMove` | The learner has floor 2 and the first record's leaf when the move commits. | 4 |
 | `leaves-below-floor` | `NoKernelLeafRefusal` | The missing leaf withholds the learner's admission reply. | 3 |
 | `stale-reader-after-move` | `NoKernelVerifiedRead` | A stale Acknowledged reader verifies the complete published cut after two moves. | 5 |
@@ -219,6 +222,8 @@ scenario-specific invariants in [the runner](run.py).
 | `guarded-seal` | `writer-clips-guard` | `KernelGuardedWriterNotFenced` | 3 |
 | `guarded-seal` | `writer-raises-guard` | `KernelGuardedReady` | 4 |
 | `guarded-seal` | `guarded-retry-waits` | `KernelGuardedRetry` | 6 |
+| `withhold-fenced` | `no-withhold` | `KernelNoCommittedFenced` | 5 |
+| `withhold-fenced` | `fence-in-flight` | `KernelNoCommittedFenced` | 5 |
 | `leaves-below-floor` | `early-admission` | `KernelJoinerHoldsHistory` | 3 |
 | `stale-reader-after-move` | `reader-skips-named` | `KernelReadCoversAck` | 3 |
 | `stale-reader-after-move` | `read-accepted-tail` | `KernelReadCommitted` | 4 |
