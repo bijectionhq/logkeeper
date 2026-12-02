@@ -1,5 +1,6 @@
 import Logkeeper.Kernel.Observe
 import Logkeeper.Kernel.Prefix
+import Logkeeper.Kernel.Seal
 
 import Logkeeper.Kernel.Keeper
 import Logkeeper.Kernel.Quorum
@@ -3124,5 +3125,78 @@ theorem confirmed_committed_cut {g : Genesis} {s : System Payload} {known : List
     ?_, ?_, computed ▸ mine⟩
   · exact computed ▸ targetCut
   · exact computed ▸ targetFloor
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload]
+
+/-- Recovering Seal attempts emit Fetch in response to replies. Accepts
+belong to the later installation phase. -/
+theorem seal_recovery_reply_only_fetches {state : Seal.State Payload} {keeper target : KeeperId}
+    {rpc responseTicket : Nat} {reply : KReply Payload} {request : KRequest Payload}
+    (recovering : state.phase = .recovering)
+    (emitted : Seal.Effect.send responseTicket target request ∈
+      (Seal.advance state (.reply rpc keeper reply)).2) :
+    target = keeper ∧ ∃ start limit, request = .fetch state.ballot start limit := by
+  simp only [Seal.advance, Seal.phaseNext, recovering] at emitted
+  change Seal.Effect.send responseTicket target request ∈
+    ((match state.lanes keeper with
+    | some (.promising pending) => _
+    | some (.fetching pending grant fetched requested) => _
+    | _ => _) : Seal.Transition Payload).2 at emitted
+  cases phase : state.lanes keeper with
+  | none =>
+      simp only [phase] at emitted
+      exact False.elim (List.not_mem_nil emitted)
+  | some lane =>
+      cases lane with
+      | ready | refused =>
+          simp only [phase] at emitted
+          exact False.elim (List.not_mem_nil emitted)
+      | promising pending =>
+          simp only [phase] at emitted
+          by_cases matching : rpc = pending
+          · subst pending
+            simp only [ne_eq, not_true_eq_false, ite_false] at emitted
+            cases reply <;> try exact False.elim (List.not_mem_nil emitted)
+            rename_i synced len cut floor
+            change Seal.Effect.send responseTicket target request ∈
+              ((if cut ≤ len then _ else _) : Seal.Transition Payload).2 at emitted
+            split at emitted
+            · change Seal.Effect.send responseTicket target request ∈
+                ((if _ then _ else _) : Seal.Transition Payload).2 at emitted
+              split at emitted
+              · exact False.elim (List.not_mem_nil emitted)
+              · have sent := (Seal.Effect.send.inj (List.mem_singleton.mp emitted)).2
+                exact ⟨sent.1, _, _, sent.2⟩
+            · exact False.elim (List.not_mem_nil emitted)
+          · simp only [ne_eq, matching, not_false_eq_true, ite_true] at emitted
+            exact False.elim (List.not_mem_nil emitted)
+      | fetching pending grant fetched requested =>
+          simp only [phase] at emitted
+          by_cases matching : rpc = pending
+          · subst pending
+            simp only [ne_eq, not_true_eq_false, ite_false] at emitted
+            cases reply <;> try exact False.elim (List.not_mem_nil emitted)
+            rename_i offset entries
+            change Seal.Effect.send responseTicket target request ∈
+              ((if offset = fetched.length && !entries.isEmpty && entries.length ≤ requested then
+                  _ else _) : Seal.Transition Payload).2 at emitted
+            split at emitted
+            · change Seal.Effect.send responseTicket target request ∈
+                ((if _ then _ else _) : Seal.Transition Payload).2 at emitted
+              split at emitted
+              · exact False.elim (List.not_mem_nil emitted)
+              · have sent := (Seal.Effect.send.inj (List.mem_singleton.mp emitted)).2
+                exact ⟨sent.1, _, _, sent.2⟩
+            · exact False.elim (List.not_mem_nil emitted)
+          · simp only [ne_eq, matching, not_false_eq_true, ite_true] at emitted
+            exact False.elim (List.not_mem_nil emitted)
 
 end Logkeeper.Kernel
