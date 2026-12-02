@@ -281,6 +281,263 @@ pub mod kernel {
 
     use super::{invalid, retry, sign_possession, verify_possession};
 
+    #[cfg(feature = "stream")]
+    pub use client::ClientTransport;
+
+    #[cfg(feature = "stream")]
+    mod client {
+        use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+
+        use futures::future::try_join_all;
+        use journal_contract::BoxFuture;
+        use journal_history::{KeeperId, kernel::IdentityId};
+        use tokio::{net::TcpStream, time::timeout};
+        use tokio_rustls::{
+            TlsConnector,
+            client::TlsStream,
+            rustls::{
+                self, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+                client::{
+                    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+                    verify_server_cert_signed_by_trust_anchor,
+                },
+                crypto::{
+                    WebPkiSupportedAlgorithms, ring, verify_tls12_signature, verify_tls13_signature,
+                },
+                pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+                server::ParsedCertificate,
+                version::TLS13,
+            },
+        };
+
+        use crate::stream::{
+            kwire::{ALPN, Reply, Request, Transport, TransportError, codec},
+            transport::{Credentials, client_identity, identity_id, keeper_id, leaf},
+        };
+
+        use super::invalid;
+
+        /// The journal tool's authenticated connections to named kernel keepers.
+        pub struct ClientTransport {
+            connector: TlsConnector,
+            identity: IdentityId,
+            routes: BTreeMap<KeeperId, String>,
+            deadline: Duration,
+        }
+
+        impl ClientTransport {
+            pub fn new(
+                credentials: &Credentials,
+                routes: &[(KeeperId, String)],
+                deadline: Duration,
+            ) -> io::Result<Self> {
+                let mut client = Self::open(credentials, deadline)?;
+                client.install_routes(routes)?;
+                Ok(client)
+            }
+
+            /// Discover and bind unnamed bootstrap routes over TLS. The named
+            /// result preserves the caller's slot order in the journal genesis.
+            pub async fn discover(
+                credentials: &Credentials,
+                url: &str,
+                deadline: Duration,
+            ) -> io::Result<(Self, Vec<(KeeperId, String)>)> {
+                let endpoints = url
+                    .strip_prefix("logkeeper+tls://")
+                    .ok_or_else(|| invalid("invalid journal URL scheme"))?;
+                let mut client = Self::open(credentials, deadline)?;
+                let dialer = &client;
+                let routes = timeout(
+                    deadline,
+                    try_join_all(endpoints.split(',').map(|endpoint| async move {
+                        let (expected, address) = match endpoint.split_once('@') {
+                            Some((keeper, address)) => (
+                                Some(KeeperId(
+                                    uuid::Uuid::parse_str(keeper)
+                                        .map_err(|_| invalid("invalid journal URL keeper UUID"))?
+                                        .as_u128(),
+                                )),
+                                address,
+                            ),
+                            None => (None, endpoint),
+                        };
+                        if address.is_empty() || address.contains(['/', '?', '#', '@']) {
+                            return Err(invalid("invalid journal URL keeper address"));
+                        }
+                        let (keeper, _) = dialer.connect(address, expected).await?;
+                        Ok((keeper, address.to_owned()))
+                    })),
+                )
+                .await??;
+                client.install_routes(&routes)?;
+                Ok((client, routes))
+            }
+
+            fn open(credentials: &Credentials, deadline: Duration) -> io::Result<Self> {
+                let chain = CertificateDer::pem_file_iter(&credentials.certificate)
+                    .map_err(io::Error::other)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(io::Error::other)?;
+                let identity = identity_id(&client_identity(leaf(Some(&chain))?)?);
+                let provider = Arc::new(ring::default_provider());
+                let verifier = Arc::new(KeeperVerifier {
+                    roots: credentials.root_store()?,
+                    algorithms: provider.signature_verification_algorithms,
+                });
+                let mut config = ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&TLS13])
+                    .map_err(io::Error::other)?
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_auth_cert(chain, credentials.key()?)
+                    .map_err(io::Error::other)?;
+                config.alpn_protocols = vec![ALPN.to_vec()];
+                config.enable_sni = false;
+                config.resumption = rustls::client::Resumption::disabled();
+                Ok(Self {
+                    connector: TlsConnector::from(Arc::new(config)),
+                    identity,
+                    routes: BTreeMap::new(),
+                    deadline,
+                })
+            }
+
+            fn install_routes(&mut self, routes: &[(KeeperId, String)]) -> io::Result<()> {
+                for (keeper, address) in routes {
+                    if keeper.0 == 0 || self.routes.insert(*keeper, address.clone()).is_some() {
+                        return Err(invalid("journal routes must name distinct nonzero keepers"));
+                    }
+                }
+                Ok(())
+            }
+
+            async fn connect(
+                &self,
+                address: &str,
+                expected: Option<KeeperId>,
+            ) -> io::Result<(KeeperId, TlsStream<TcpStream>)> {
+                let tcp = TcpStream::connect(address).await?;
+                tcp.set_nodelay(true)?;
+                // Verification binds the CA and keeper URI. Discovery has no
+                // keeper ID until it has authenticated that certificate.
+                let name = ServerName::try_from("logkeeper").expect("valid TLS placeholder");
+                let channel = self.connector.connect(name, tcp).await?;
+                let tls = channel.get_ref().1;
+                let keeper = keeper_id(leaf(tls.peer_certificates())?)?;
+                if tls.alpn_protocol() != Some(ALPN) || expected.is_some_and(|id| id != keeper) {
+                    return Err(invalid(
+                        "kernel keeper endpoint identity or protocol mismatch",
+                    ));
+                }
+                Ok((keeper, channel))
+            }
+
+            async fn exchange(
+                &self,
+                keeper: KeeperId,
+                request: Request,
+            ) -> Result<Reply, TransportError> {
+                let address = self
+                    .routes
+                    .get(&keeper)
+                    .ok_or(TransportError::Unreachable)?;
+                let (_, mut channel) =
+                    self.connect(address, Some(keeper)).await.map_err(|error| {
+                        match error.kind() {
+                            io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => {
+                                protocol(error)
+                            }
+                            _ => TransportError::Unreachable,
+                        }
+                    })?;
+                codec::write_request(&mut channel, &request)
+                    .await
+                    .map_err(protocol)?;
+                codec::read_reply(&mut channel).await.map_err(protocol)
+            }
+        }
+
+        impl Transport for ClientTransport {
+            fn identity_id(&self) -> IdentityId {
+                self.identity
+            }
+
+            fn call(
+                &self,
+                keeper: KeeperId,
+                request: Request,
+            ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+                Box::pin(async move {
+                    let extra = match &request {
+                        Request::Read { wait_ms, .. } => Duration::from_millis(u64::from(*wait_ms)),
+                        _ => Duration::ZERO,
+                    };
+                    timeout(
+                        self.deadline.saturating_add(extra),
+                        self.exchange(keeper, request),
+                    )
+                    .await
+                    .unwrap_or(Err(TransportError::TimedOut))
+                })
+            }
+        }
+
+        fn protocol(error: io::Error) -> TransportError {
+            TransportError::Protocol(error.to_string())
+        }
+
+        #[derive(Debug)]
+        struct KeeperVerifier {
+            roots: RootCertStore,
+            algorithms: WebPkiSupportedAlgorithms,
+        }
+
+        impl ServerCertVerifier for KeeperVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp: &[u8],
+                now: UnixTime,
+            ) -> Result<ServerCertVerified, rustls::Error> {
+                let certificate = ParsedCertificate::try_from(end_entity)?;
+                verify_server_cert_signed_by_trust_anchor(
+                    &certificate,
+                    &self.roots,
+                    intermediates,
+                    now,
+                    self.algorithms.all,
+                )?;
+                keeper_id(end_entity).map_err(|_| rustls::CertificateError::NotValidForName)?;
+                Ok(ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                signature: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                verify_tls12_signature(message, cert, signature, &self.algorithms)
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                signature: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                verify_tls13_signature(message, cert, signature, &self.algorithms)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                self.algorithms.supported_schemes()
+            }
+        }
+    }
+
     /// Enrollment is authenticated by the node transport and binds the history
     /// key named in the response to a proof of possession in its own domain.
     pub fn enrollment(

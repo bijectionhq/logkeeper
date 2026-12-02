@@ -41,6 +41,8 @@ async fn main() -> ExitCode {
         println!("       {}", &JOURNAL_INIT_USAGE["Usage: ".len()..]);
         #[cfg(feature = "stream")]
         println!("       {}", &JOURNAL_ROSTER_USAGE["Usage: ".len()..]);
+        #[cfg(feature = "stream")]
+        println!("       {}", &journal_kernel::USAGE["Usage: ".len()..]);
         #[cfg(feature = "testing")]
         println!("       {}", &prove::USAGE["Usage: ".len()..]);
         #[cfg(feature = "testing")]
@@ -251,6 +253,7 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     use std::time::Duration;
 
     match args.first().map(String::as_str) {
+        Some("kernel") => journal_kernel::run(&args[1..]).await,
         #[cfg(feature = "testing")]
         Some("prove") => prove::run(&args[1..]).await,
         #[cfg(feature = "testing")]
@@ -276,6 +279,9 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             let endpoints = url
                 .strip_prefix("logkeeper+tls://")
                 .ok_or(JOURNAL_INIT_USAGE)?;
+            if endpoints.split(',').count() == usize::from(journal_kernel::BOOTSTRAP_MEMBERS) {
+                return journal_kernel::init(url, tls, out).await;
+            }
             if endpoints.split(',').count() != 3 {
                 return Err("journal init requires exactly three bootstrap endpoints".into());
             }
@@ -359,6 +365,10 @@ async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         _ => Err(format!("{JOURNAL_INIT_USAGE}\n{JOURNAL_ROSTER_USAGE}").into()),
     }
 }
+
+#[cfg(feature = "stream")]
+#[path = "commands/journal_kernel.rs"]
+mod journal_kernel;
 
 #[cfg(feature = "testing")]
 #[path = "commands/prove.rs"]
