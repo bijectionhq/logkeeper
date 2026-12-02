@@ -53,6 +53,15 @@
     "stream_chain": [
       "link_true_of"
     ],
+    "stream_checkpoint": [
+      "link_checkpoint_step"
+    ],
+    "stream_durable": [
+      "link_gate_halt",
+      "link_gate_release",
+      "link_may_discard",
+      "link_reserve_admits"
+    ],
     "stream_repair": [
       "link_decide_reports",
       "link_decide_retries",
@@ -64,7 +73,9 @@
       "link_append_wal_writer",
       "link_append_writer",
       "link_checksum_matches",
+      "link_classify",
       "link_decode_word32",
+      "link_durable_end_wire",
       "link_encode_word32",
       "link_extent_fits",
       "link_extent_wire",
@@ -99,22 +110,9 @@
       "link_seal_phase_next",
       "link_seal_report"
     ],
-    "stream_checkpoint": [
-      "link_checkpoint_step"
-    ],
-    "stream_durable": [
-      "link_gate_halt",
-      "link_gate_release",
-      "link_may_discard",
-      "link_reserve_admits"
-    ],
     "stream_proposer": [
       "link_observe_result",
       "link_ticket_measure"
-    ],
-    "stream_wal": [
-      "link_classify",
-      "link_durable_end_wire"
     ]
   }
 }
