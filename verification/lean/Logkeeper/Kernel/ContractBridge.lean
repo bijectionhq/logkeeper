@@ -675,6 +675,29 @@ theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.By
 
 end SealProjection
 
+private theorem projected_record_put_success (quota : Logkeeper.Contract.Limits)
+    (session : Logkeeper.Contract.Session) (live : Logkeeper.Contract.Live) (ballot : Ballot)
+    (bytes : Logkeeper.Contract.Bytes) (position : Lsn)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : session.holder = holder ballot) (authorized : session.authorized = true)
+    (available : live.floor ≤ position) (atTail : position = live.head + 1)
+    (openStream : live.ended = none)
+    (room : Logkeeper.Contract.Spec.retained live.log live.floor live.head + bytes.length ≤ quota.quota) :
+    (Logkeeper.Contract.Spec.put quota (.live live) session ballot.epoch position bytes).success =
+      some (.position position, .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))) := by
+  have canWrite : session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed session ballot.epoch = true :=
+    Logkeeper.Contract.holds_iff.mpr ⟨by rw [requester, active], by simp [requester, holder, tenure, writer]⟩
+  have writerRefusals := Logkeeper.Contract.writerRefusals_nil.mpr ⟨canWrite, holds⟩
+  have floorOk : live.floor ≤ live.head + 1 := atTail ▸ available
+  have noRecord : live.log[live.head]? = none := by
+    exact List.getElem?_eq_none (by simp [Logkeeper.Contract.Live.head])
+  simp [Logkeeper.Contract.Spec.put, Logkeeper.Contract.Spec.decidePut, Logkeeper.Contract.decideWith_success,
+    writerRefusals, Logkeeper.Contract.Spec.Scalar.belowFloor, floorOk, Logkeeper.Contract.Spec.recordRefusals,
+    Logkeeper.Contract.Spec.Scalar.putGap, noRecord, atTail, openStream, Nat.not_lt_of_ge room,
+    Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid]
+
 theorem projected_record_put_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot)
     (bytes : Logkeeper.Contract.Bytes) (position : Lsn)
@@ -689,22 +712,47 @@ theorem projected_record_put_ordinary (x : Logkeeper.Contract.Observed)
     (after : frame.after.state = {frame.before.state with
       stream := .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))})
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
-  have canWrite : frame.work.call.session.mayWrite = true := by
-    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
-  have holds : Logkeeper.Contract.Spec.holds live.sealed frame.work.call.session ballot.epoch = true :=
-    Logkeeper.Contract.holds_iff.mpr ⟨by rw [requester, active], by simp [requester, holder, tenure, writer]⟩
-  have writerRefusals := Logkeeper.Contract.writerRefusals_nil.mpr ⟨canWrite, holds⟩
-  have floorOk : live.floor ≤ live.head + 1 := atTail ▸ available
-  have noRecord : live.log[live.head]? = none := by
-    exact List.getElem?_eq_none (by simp [Logkeeper.Contract.Live.head])
-  have added : (Logkeeper.Contract.Spec.put x.limits (.live live) frame.work.call.session
-      ballot.epoch position bytes).success = some (.position position,
-        .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))) := by
-    simp [Logkeeper.Contract.Spec.put, Logkeeper.Contract.Spec.decidePut, Logkeeper.Contract.decideWith_success,
-      writerRefusals, Logkeeper.Contract.Spec.Scalar.belowFloor, floorOk, Logkeeper.Contract.Spec.recordRefusals,
-      Logkeeper.Contract.Spec.Scalar.putGap, noRecord, atTail, openStream, Nat.not_lt_of_ge room,
-      Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid]
+  have added := projected_record_put_success x.limits frame.work.call.session live ballot bytes position
+    active writer requester authorized available atTail openStream room
   exact ⟨by simp [Logkeeper.Contract.ordinary, put, projection, added, after], by simp [outsideAdoption]⟩
+
+/-- Adoption uses the issuing ballot to validate the unknown put and then
+restores the visible authority until the adopting Seal takes effect. -/
+theorem projected_record_put_adopted (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot)
+    (bytes : Logkeeper.Contract.Bytes) (position : Lsn)
+    (projection : frame.before.state.stream = .live live) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (uncertain : frame.work.call.result.unknown = true)
+    (recorded : (ballot.epoch, holder ballot) ∈ frame.before.state.installed)
+    (withinEpoch : ∀ epoch, frame.before.state.returnedEpoch = some epoch → epoch ≤ ballot.epoch)
+    (attributed : frame.work.call.adoptionEpoch = some ballot.epoch)
+    (available : live.floor ≤ position) (atTail : position = live.head + 1)
+    (openStream : live.ended = none)
+    (room : Logkeeper.Contract.Spec.retained live.log live.floor live.head + bytes.length ≤ x.limits.quota)
+    (put : frame.atom = .put ballot.epoch position bytes)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))
+      adoptingBefore := some (max (frame.before.state.adoptingBefore.getD 0) ballot.epoch)}) : frame.Adopted x := by
+  have listed : (frame.before.state.installed.any fun installed =>
+      decide (installed = (ballot.epoch, frame.work.call.session.holder))) = true := by
+    rw [requester]
+    exact List.any_eq_true.mpr ⟨_, recorded, decide_eq_true rfl⟩
+  have beforeReturn : (frame.before.state.returnedEpoch.all fun epoch => Nat.ble epoch ballot.epoch) = true := by
+    cases returned : frame.before.state.returnedEpoch with
+    | none => rfl
+    | some epoch => exact Nat.ble_eq.mpr (withinEpoch epoch returned)
+  have canAdopt : frame.before.state.canAdopt frame.work.call ballot.epoch = true := by
+    simp [Logkeeper.Contract.State.canAdopt, uncertain, listed, beforeReturn]
+  let temporary := {live with sealed := some (ballot.epoch, holder ballot)}
+  have added := projected_record_put_success x.limits frame.work.call.session temporary ballot bytes position
+    rfl writer requester authorized available atTail openStream room
+  have override : frame.before.state.overrideHolder ballot.epoch frame.work.call.session.holder = .live temporary := by
+    simp [Logkeeper.Contract.State.overrideHolder, projection, requester, temporary]
+  simp [Logkeeper.Contract.KernelFrame.Adopted, Logkeeper.Contract.adopted, attributed, canAdopt,
+    Logkeeper.Contract.adoptionDecision, put, override, added, Logkeeper.Contract.State.restoreHolder,
+    projection, temporary, Logkeeper.Contract.Spec.addRecord, Logkeeper.Contract.Stream.sealed, after]
 
 theorem projected_append_ack_frame_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (epoch first : Nat) (batch : List Logkeeper.Contract.Bytes)
