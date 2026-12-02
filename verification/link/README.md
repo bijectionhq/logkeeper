@@ -29,6 +29,8 @@ manifest, proofs, mutations, and new inventory rows. The
    use `{"reference": "…", "theorem": "link_…"}` when D.4 specifies a
    different theorem name. Additional Lean source files beside the proof are
    imported as `Logkeeper.Generated.Areas.<area>.<file stem>`.
+   Import the reference modules used by the proofs directly so the Lean
+   controls can rebuild those prerequisites in isolation.
 3. Add a Rust-side and a Lean-side mutation per D.4 link to the area's
    `controls.json`. Add new declarations and their coverage to the area's
    `inventory.md` using the same four-column table as the legacy inventory.
@@ -51,6 +53,7 @@ location. Record remaining projection gaps in the inventory.
 - Signed `i64` values use `Int` and range from `-2^63` through `2^63 - 1`.
   The representation supports signed comparisons and promotion to
   mathematical `int`.
+- Natural division by a positive literal uses Lean's natural division.
 - Bytes use `UInt8`. A Rust array `[T; N]` is a Lean `Vector T N`. Its
   shallow `@` view takes the list of elements. Both `Seq<T>` and the shallow
   `Vec<T>` view use `List T`, including sequences of products from Rust

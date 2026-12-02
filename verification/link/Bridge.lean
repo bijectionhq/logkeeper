@@ -1,4 +1,4 @@
-import Logkeeper
+import Std
 
 namespace Logkeeper.Generated
 

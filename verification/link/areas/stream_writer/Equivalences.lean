@@ -1,4 +1,7 @@
 import Logkeeper.Generated.Verus
+import Logkeeper.Legacy.StreamHead
+import Logkeeper.Legacy.StreamReconfiguration
+import Logkeeper.Legacy.StreamWriter
 
 set_option warningAsError true
 set_option autoImplicit false

@@ -1,4 +1,5 @@
 import Logkeeper.Generated.Verus
+import Logkeeper.Legacy.StreamProposer
 
 set_option warningAsError true
 set_option autoImplicit false

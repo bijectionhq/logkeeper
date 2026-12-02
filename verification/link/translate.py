@@ -101,7 +101,7 @@ INFIX = {
     "==>": 1, "implies": 1, "<==>": 1,
     "||": 2, "&&": 3, "==": 4, "!=": 4, "=~=": 4,
     "<": 5, "<=": 5, ">": 5, ">=": 5,
-    "+": 6, "-": 6, "*": 7, "as": 8,
+    "+": 6, "-": 6, "*": 7, "/": 7, "as": 8,
 }
 ORDER = {"<", "<=", ">", ">="}
 
@@ -726,6 +726,12 @@ class Emitter:
                 return INT
             return operand
         if tag == "binary":
+            if p[0] == "/":
+                divisor = p[2]
+                if (self.infer(p[1], env) == NAT and divisor[0] == "literal"
+                        and divisor[2] in (None, "nat") and int(divisor[1]) > 0):
+                    return NAT
+                raise Unsupported("division requires a nat dividend and a positive nat literal divisor")
             if p[0] in ("+", "-", "*"):
                 left, right = (self.infer(e, env) for e in p[1:])
                 if left and left.name == "Seq" and p[0] == "+":
@@ -1178,7 +1184,7 @@ class Emitter:
                 result = PROP
             else:
                 kind = self.join(self.infer(left, env), self.infer(right, env))
-                if op in ("+", "-", "*"):
+                if op in ("+", "-", "*", "/"):
                     result = observed or expected
                     if result is None:
                         raise Unsupported(f"ambiguous operands of {op}")
@@ -1274,5 +1280,15 @@ class Emitter:
         if definition.decreases:
             parts = definition.decreases.split(".")
             code += "termination_by " + ident(parts[0]) + ("." + parts[1] if len(parts) == 2 else "") + "\n"
-            code += "decreasing_by simp_all; first | omega | (unfold asNatural; split <;> omega)\n"
+            code += (
+                "decreasing_by\n"
+                "  all_goals\n"
+                "    simp_all <;> first\n"
+                "    | omega\n"
+                "    | unfold asNatural; split <;> omega\n"
+                "    | apply Nat.lt_of_not_ge; solve_by_elim only [not_or.mp, And.right]\n"
+                "    | apply Nat.sub_lt\n"
+                "      · exact List.length_pos_iff.mpr (by grind)\n"
+                "      · decide\n"
+            )
         return code
