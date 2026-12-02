@@ -1,0 +1,128 @@
+[
+  {
+    "name": "verus-kernel_authority-majority",
+    "theorem": "link_majority",
+    "file": "history/src/kernel/authority.rs",
+    "find": "2 * count as int > n as int",
+    "replace": "2 * count as int >= n as int"
+  },
+  {
+    "name": "lean-kernel_authority-majority",
+    "theorem": "link_majority",
+    "file": "verification/link/areas/kernel_authority/Projection.lean",
+    "find": "def ensembleSize (n : UInt8) : Nat := n.toNat",
+    "replace": "def ensembleSize (n : UInt8) : Nat := n.toNat + 1"
+  },
+  {
+    "name": "verus-kernel_authority-gov",
+    "theorem": "link_gov",
+    "file": "history/src/kernel/authority.rs",
+    "find": "if i == slot as int { member }",
+    "replace": "if i == slot as int + 1 { member }"
+  },
+  {
+    "name": "lean-kernel_authority-gov",
+    "theorem": "link_gov",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "(links (log.take i)).foldl applyLink g.members",
+    "replace": "(links (log.take i)).foldl applyLink g.members.reverse"
+  },
+  {
+    "name": "verus-kernel_authority-voters",
+    "theorem": "link_voters",
+    "file": "history/src/kernel/authority.rs",
+    "find": "if i == 0 { outgoing } else { next }",
+    "replace": "if i == 0 { next } else { outgoing }"
+  },
+  {
+    "name": "lean-kernel_authority-voters",
+    "theorem": "link_voters",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "[before, gov g log (i + 1)]",
+    "replace": "[gov g log (i + 1), before]"
+  },
+  {
+    "name": "verus-kernel_authority-epoch_at",
+    "theorem": "link_epoch_at",
+    "file": "history/src/kernel/authority.rs",
+    "find": "ats[0].0 >= at.0",
+    "replace": "ats[0].0 > at.0"
+  },
+  {
+    "name": "lean-kernel_authority-epoch_at",
+    "theorem": "link_epoch_at",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "takeWhile (fun link => link.1 < atLsn)",
+    "replace": "takeWhile (fun link => link.1 \u2264 atLsn)"
+  },
+  {
+    "name": "verus-kernel_authority-valid_next",
+    "theorem": "link_valid_next",
+    "file": "history/src/kernel/authority.rs",
+    "find": "\n        LinkClass::Seal => !has_epoch || previous < epoch,",
+    "replace": "\n        LinkClass::Seal => !has_epoch || previous <= epoch,"
+  },
+  {
+    "name": "lean-kernel_authority-valid_next",
+    "theorem": "link_valid_next",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "epoch.all fun prev => prev < e",
+    "replace": "epoch.all fun prev => prev \u2264 e"
+  },
+  {
+    "name": "verus-kernel_authority-domain_ok",
+    "theorem": "link_domain_ok",
+    "file": "history/src/kernel/authority.rs",
+    "find": "ensures out == (count <= f as usize)",
+    "replace": "ensures out == (count < f as usize)"
+  },
+  {
+    "name": "lean-kernel_authority-domain_ok",
+    "theorem": "link_domain_ok",
+    "file": "verification/link/areas/kernel_authority/Projection.lean",
+    "find": "def domainLimit (f : UInt8) : Nat := f.toNat",
+    "replace": "def domainLimit (f : UInt8) : Nat := f.toNat + 1"
+  },
+  {
+    "name": "verus-kernel_authority-cut_ok",
+    "theorem": "link_cut_ok",
+    "file": "history/src/kernel/authority.rs",
+    "find": "ensures out == (in_range && lower_fits && upper_fits)",
+    "replace": "ensures out == (in_range && lower_fits)"
+  },
+  {
+    "name": "lean-kernel_authority-cut_ok",
+    "theorem": "link_cut_ok",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "(ats[link]?.all fun pos => size \u2264 pos) = true",
+    "replace": "(ats[link]?.all fun pos => size < pos) = true"
+  },
+  {
+    "name": "verus-kernel_authority-rank",
+    "theorem": "link_rank",
+    "file": "history/src/kernel/authority.rs",
+    "find": "ensures out == (epoch, len)",
+    "replace": "ensures out == (epoch, 0u64)"
+  },
+  {
+    "name": "lean-kernel_authority-rank",
+    "theorem": "link_rank",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "(synced.map Ballot.epoch, len)",
+    "replace": "(synced.map Ballot.epoch, len + 1)"
+  },
+  {
+    "name": "verus-kernel_authority-named_ensembles",
+    "theorem": "link_named_ensembles",
+    "file": "history/src/kernel/authority.rs",
+    "find": "if i == ensembles.len() { ensemble }",
+    "replace": "if i == 0 { ensemble }"
+  },
+  {
+    "name": "lean-kernel_authority-named_ensembles",
+    "theorem": "link_named_ensembles",
+    "file": "verification/lean/Logkeeper/Kernel/Entry.lean",
+    "find": "initial :: replies.flatMap (changedEnsembles initial)",
+    "replace": "initial :: replies.reverse.flatMap (changedEnsembles initial)"
+  }
+]
