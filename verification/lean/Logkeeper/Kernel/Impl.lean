@@ -2138,6 +2138,33 @@ def ImplState.driveInstallation (state : ImplState Payload) (actor : Nat) (machi
   let queued := state.holderDrive actor machine.ballot holder ctx maxEntries
   queued.recordSealEvent actor machine holder (.drive ctx.keeper maxEntries)
 
+omit [PayloadSize Payload] in
+theorem seal_drive_installs_holder_state (machine : Seal.State Payload) (holder : Holder.State Payload)
+    (keeper : KeeperId) (limit : Nat) :
+    (Seal.advance {machine with phase := .installing holder} (.drive keeper limit)).1.phase =
+      .installing (Holder.drive holder keeper limit).1 :=
+  rfl
+
+theorem seal_reply_installs_holder_state (machine : Seal.State Payload) (holder : Holder.State Payload)
+    (active : holder.closed = false) (rpc : Nat) (keeper : KeeperId) (reply : KReply Payload) :
+    (Seal.advance {machine with phase := .installing holder} (.reply rpc keeper reply)).1.phase =
+      .installing (Holder.advance holder (.reply rpc keeper reply)).1 := by
+  have opened : (Holder.advance holder (.reply rpc keeper reply)).1 =
+      (Holder.receive holder rpc keeper (some reply)).1 := by
+    simp only [Holder.advance, active, Bool.false_eq_true, ite_false]
+  rw [opened]
+  rfl
+
+theorem seal_expiry_installs_holder_state (machine : Seal.State Payload) (holder : Holder.State Payload)
+    (active : holder.closed = false) (rpc : Nat) (keeper : KeeperId) :
+    (Seal.advance {machine with phase := .installing holder} (.expired rpc keeper)).1.phase =
+      .installing (Holder.advance holder (.expired rpc keeper)).1 := by
+  have opened : (Holder.advance holder (.expired rpc keeper)).1 =
+      (Holder.receive holder rpc keeper none).1 := by
+    simp only [Holder.advance, active, Bool.false_eq_true, ite_false]
+  rw [opened]
+  rfl
+
 theorem impl_seal_installation_drive_refines {g : Genesis} {state : ImplState Payload}
     (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
     (present : state.holders machine.ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
