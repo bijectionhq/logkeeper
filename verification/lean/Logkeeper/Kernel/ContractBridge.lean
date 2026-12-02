@@ -1322,4 +1322,33 @@ theorem overlapping_head_views_share_a_linearization_after_confirmation :
   let node := initial testLimits (overlappingHeadHistory headBeforeTrim headAfterTrim)
   exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
 
+private def oneRecordUntrimmed : View := ⟨1, 1, some 1, some .writer, false, false, some 1⟩
+
+private def moveFloorHistory (prior later : View) : History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 1, 4, 5, .mut (.append 1 1 [[17]]), .ok (.position 1)⟩,
+   ⟨author 1, 6, 7, .mut (.trim 1 1), .err .unavailable⟩,
+   ⟨author 2, 8, 9, .obs (.head .linearizable), .ok (.view prior)⟩,
+   ⟨author 3, 12, 13, .obs (.head .linearizable), .ok (.view later)⟩]
+
+private def projectMoveObserved : Option History :=
+  match TraceCheck.Adoption.moveObservedFloors with
+  | ([.moveDone (.ok 1)], some (_, prior), some (_, later)) =>
+    some (moveFloorHistory (projectView prior) (projectView later))
+  | _ => none
+
+/-- Disjoint Head calls ordered around a move cannot return a decreasing
+floor, including when the preceding Trim returned Unavailable. -/
+theorem a_move_cannot_hide_a_confirmed_trim_in_the_contract :
+    projectMoveObserved = some (moveFloorHistory shorterHeadAfterTrim oneRecordUntrimmed) ∧
+      ¬ Linearizable testLimits (moveFloorHistory shorterHeadAfterTrim oneRecordUntrimmed) := by
+  refine ⟨?_, enumerate_rejects (by decide)⟩
+  rw [projectMoveObserved, TraceCheck.Adoption.move_can_hide_published_floor] <;> rfl
+
+theorem carrying_the_trim_floor_refines_the_observed_move :
+    Linearizable testLimits (moveFloorHistory shorterHeadAfterTrim shorterHeadAfterTrim) := by
+  let node := initial testLimits (moveFloorHistory shorterHeadAfterTrim shorterHeadAfterTrim)
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
 end Logkeeper.Kernel.ContractBridge

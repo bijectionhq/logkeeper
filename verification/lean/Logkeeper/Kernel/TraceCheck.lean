@@ -645,11 +645,14 @@ private def runSeal : Nat → Sealing → Seal.Event Nat → Sealing × List (Se
       | [.seeded recovery] => ((next, kernel.finishSeal next.ballot recovery.seed), emitted)
       | _ => ((next, kernel), emitted)
 
-private def endedRun : Run :=
-  let submitted := (runHolder 1 (installedHolder, published) (.submit 8 1 [17])).1
+private def appendedRun (ticket : Nat) : Run :=
+  let submitted := (runHolder 1 (installedHolder, published) (.submit ticket 1 [17])).1
   let issued := (submitted.1, submitted.2.issue (b 1) row)
   let written := ([0, 1, 0, 1] : List KeeperId).foldl driveRun issued
-  let acknowledged := (runHolder 1 written (.finish 8)).1
+  (runHolder 1 written (.finish ticket)).1
+
+private def endedRun : Run :=
+  let acknowledged := appendedRun 8
   let ended := (runHolder 1 acknowledged (.end_ 9 1)).1
   let issuedEnd := (ended.1, ended.2.issue (b 1) (.link (.end_ 1 1)))
   ([0, 1, 0, 1] : List KeeperId).foldl driveRun issuedEnd
@@ -852,6 +855,59 @@ theorem confirmation_waits_for_head_and_floor :
     jointFrontier (readBy laterTrim [1, 2] floorWaiting) = none ∧
     jointFrontier (readBy combinedFrontier [1, 2] floorWaiting) =
       some (2, ⟨3, 2, 2, some 1, some .writer, false, false, 1⟩) := by
+  exact ⟨rfl, rfl⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private def issuedRecordRun : Run :=
+  let (holder, kernel) := appendedRun 50
+  let joined := play kernel (request removed (.join genesis .create))
+  let promised := play joined (request removed (.promise (b 1) .none))
+  (holder, play promised (request removed (.accept (b 1) 0 [seal₁, row] 2 1)))
+
+private def trimWithDelayedReplies : Run :=
+  let (holder, kernel) := issuedRecordRun
+  (holder, ([0, removed] : List KeeperId).foldl (fun kernel keeper =>
+    play kernel (request keeper (.trim (b 1) 1))) kernel)
+
+private def moveRecordRun (before : Run) : Run × List (Holder.Effect Nat) :=
+  let started := (runHolder 4 before (.startMove destination)).1
+  let ready := driveRun started learner
+  let held := (runHolder 1 ready (.hold 8)).1
+  let nextHolder := (runHolder 1 held .issueMove).1.1
+  let link := destination.link 1 1
+  let issued := (nextHolder, held.2.issue (b 1) (.link link))
+  let chosen := ([learner, 0, 1] : List KeeperId).foldl driveRun issued
+  let advanced := ([learner, 0, 1] : List KeeperId).foldl driveRun chosen
+  runHolder 1 advanced .finishMove
+
+/-- Waiting for the cut and floor from all confirming samples still allows
+an acknowledged floor to disappear from a new ensemble. -/
+def moveObservedFloors : List (Holder.Effect Nat) × Option (KeeperId × Observe.View) × Option (KeeperId × Observe.View) :=
+  let (moved, effects) := moveRecordRun trimWithDelayedReplies
+  let old := readBy trimWithDelayedReplies.2 [0, removed] headReader
+  let new := readBy moved.2 [1, learner] (Observe.start genesis (links moved.1.issued) (.linearizable none) 1)
+  (effects, jointFrontier old, jointFrontier new)
+
+theorem move_can_hide_published_floor :
+    moveObservedFloors =
+      ([.moveDone (.ok 1)], some (2, ⟨2, 1, 2, some 1, some .writer, false, false, 0⟩),
+        some (3, ⟨3, 1, 1, some 1, some .writer, false, false, 1⟩)) := rfl
+
+/-- Accounting for the delivered trim quorum before moving carries the floor
+through learner admission and joint publication. -/
+theorem move_carries_confirmed_floor_after_trim_receipts :
+    let accounted := (runHolder 1 trimWithDelayedReplies (.trimmed 1 [(0, 2), (removed, 2)])).1
+    let (moved, effects) := moveRecordRun accounted
+    let new := readBy moved.2 [1, learner] (Observe.start genesis (links moved.1.issued) (.linearizable none) 1)
+    effects = [.moveDone (.ok 1)] ∧
+      jointFrontier new = some (3, ⟨3, 1, 2, some 1, some .writer, false, false, 0⟩) := by
   exact ⟨rfl, rfl⟩
 
 end Logkeeper.Kernel.TraceCheck.Adoption
