@@ -15,6 +15,7 @@ pub struct WriterGrant {
     pub release: Option<ReleasedGrant>,
     pub roster: Option<WriterRoster>,
     pub pause: Option<u128>,
+    pub admission_order: u64,
 }
 
 /// The two authenticated proposers admitted to acquire a protected writer grant.
@@ -84,8 +85,8 @@ pub enum GrantChange {
     },
     SetRoster(WriterRoster),
     Recommission { roster: WriterRoster, elapsed: i64 },
-    Pause,
-    Resume { pause: u128 },
+    Pause { order: u64 },
+    Resume { order: u64, pause: u128 },
 }
 
 /// The link's position and predecessor digest identify the ordered cut.
@@ -124,7 +125,8 @@ impl WriterGrant {
                 | (u8::from(self.expires.is_some()) << 1)
                 | (u8::from(self.release.is_some()) << 2)
                 | (u8::from(self.roster.is_some()) << 3)
-                | (u8::from(self.pause.is_some()) << 4),
+                | (u8::from(self.pause.is_some()) << 4)
+                | (u8::from(self.admission_order != 0) << 5),
         );
         if let Some(holder) = self.holder {
             out.extend_from_slice(&holder);
@@ -141,6 +143,9 @@ impl WriterGrant {
         }
         if let Some(pause) = self.pause {
             put_u128(out, pause);
+        }
+        if self.admission_order != 0 {
+            put_u64(out, self.admission_order);
         }
     }
 
@@ -163,6 +168,7 @@ impl WriterGrant {
                         release: None,
                         roster: None,
                         pause: None,
+                        admission_order: 0,
                     }));
                 }
                 crate::LinkKind::Grant(transition) => {
@@ -219,11 +225,16 @@ impl WriterGrant {
             {
                 Self { roster: Some(roster), ..self.close() }
             }
-            GrantChange::Pause if is_funding_authority && self.pause.is_none() => {
-                Self { pause: Some(transition.operation), ..self }
+            GrantChange::Pause { order }
+                if is_funding_authority && self.admission_order < order && self.pause.is_none() =>
+            {
+                Self { pause: Some(transition.operation), admission_order: order, ..self }
             }
-            GrantChange::Resume { pause } if is_funding_authority && self.pause == Some(pause) => {
-                Self { pause: None, ..self }
+            GrantChange::Resume { order, pause }
+                if is_funding_authority && self.admission_order < order && pause != 0
+                    && self.pause.is_none_or(|current| current == pause) =>
+            {
+                Self { pause: None, admission_order: order, ..self }
             }
             GrantChange::Acquire {
                 elapsed,
@@ -247,6 +258,7 @@ impl WriterGrant {
                     release: None,
                     roster: self.roster,
                     pause: None,
+                    admission_order: self.admission_order,
                 }
             }
             _ => return None,
@@ -290,9 +302,13 @@ impl GrantTransition {
                 roster.put(out);
                 put_u64(out, elapsed as u64);
             }
-            GrantChange::Pause => put_u8(out, 6),
-            GrantChange::Resume { pause } => {
+            GrantChange::Pause { order } => {
+                put_u8(out, 6);
+                put_u64(out, order);
+            }
+            GrantChange::Resume { order, pause } => {
                 put_u8(out, 7);
+                put_u64(out, order);
                 put_u128(out, pause);
             }
         }
@@ -324,8 +340,8 @@ impl GrantTransition {
             }
             4 => GrantChange::SetRoster(WriterRoster::take(input)?),
             5 => GrantChange::Recommission { roster: WriterRoster::take(input)?, elapsed: input.u64()? as i64 },
-            6 => GrantChange::Pause,
-            7 => GrantChange::Resume { pause: input.u128()? },
+            6 => GrantChange::Pause { order: input.u64()? },
+            7 => GrantChange::Resume { order: input.u64()?, pause: input.u128()? },
             _ => return Err(ProofError::Encoding),
         };
         Ok(Self {
