@@ -1212,6 +1212,10 @@ async fn only_the_registered_funding_authority_can_replace_all_expired_candidate
     let authority = funding_identity(&Identity::from_static(ADMIN));
     let original = WriterRoster::new(primary.grant_actor(), standby.grant_actor(), [7; 32], authority).unwrap();
     assert!(matches!(primary.change_grant(&cut, 2, GrantChange::SetRoster(original)).await, Ok(GrantOutcome::Applied(_))));
+    let cut = primary.grant_cut(stream).await.unwrap();
+    let substitute = WriterRoster::new(primary.grant_actor(), next_standby.grant_actor(), [8; 32], authority).unwrap();
+    assert_eq!(primary.change_grant(&cut, 8, GrantChange::SetRoster(substitute)).await, Ok(GrantOutcome::Changed));
+    assert_eq!(primary.grant_cut(stream).await.unwrap().grant().roster, Some(original));
 
     let roster = WriterRoster::new(replacement.grant_actor(), next_standby.grant_actor(), [8; 32], authority).unwrap();
     let change = GrantChange::Recommission { roster, elapsed: 101 };
