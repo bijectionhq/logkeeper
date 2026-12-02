@@ -980,4 +980,36 @@ theorem same_session_confirmed_owner_is_linearizable :
     simp [sameSessionHeadConfirmed, sameSessionHeadHistory, oldCallerView, projectConfirmedView, projectView,
     List.modify, author, holder, sessionId, tenure]
 
+private def headBeforeTrim : View := ⟨2, 1, some 1, some .writer, false, false, some 2⟩
+private def shorterHeadAfterTrim : View := ⟨1, 2, some 1, some .writer, false, false, some 0⟩
+private def headAfterTrim : View := ⟨2, 2, some 1, some .writer, false, false, some 1⟩
+
+private def overlappingHeadHistory (earlier later : View) : History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 1, 4, 8, .mut (.append 1 1 [[17]]), .ok (.position 1)⟩,
+   ⟨author 2, 5, 18, .obs (.head .linearizable), .ok (.view later)⟩,
+   ⟨author 1, 9, 20, .mut (.append 1 2 [[18]]), .ok (.position 2)⟩,
+   ⟨author 3, 10, 14, .obs (.head .linearizable), .ok (.view earlier)⟩,
+   ⟨author 1, 11, 17, .mut (.trim 1 1), .ok .unit⟩]
+
+private def projectOverlappingHeads : Option History := do
+  let (earlier, later) := TraceCheck.Adoption.incomparableHeadViews
+  let (_, firstView) ← earlier
+  let (_, nextView) ← later
+  return overlappingHeadHistory (projectView firstView) (projectView nextView)
+
+/-- Independently published head and floor bounds can be incompatible even
+when each individual read sees a committed cut and a publication majority. -/
+theorem overlapping_head_views_are_not_linearizable :
+    projectOverlappingHeads = some (overlappingHeadHistory headBeforeTrim shorterHeadAfterTrim) ∧
+      ¬ Linearizable testLimits (overlappingHeadHistory headBeforeTrim shorterHeadAfterTrim) := by
+  refine ⟨?_, enumerate_rejects (by decide)⟩
+  rw [projectOverlappingHeads, TraceCheck.Adoption.overlapping_heads_split_head_and_floor.2] <;> rfl
+
+theorem overlapping_head_views_share_a_linearization_after_confirmation :
+    Linearizable testLimits (overlappingHeadHistory headBeforeTrim headAfterTrim) := by
+  let node := initial testLimits (overlappingHeadHistory headBeforeTrim headAfterTrim)
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
 end Logkeeper.Kernel.ContractBridge

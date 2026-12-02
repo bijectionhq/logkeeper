@@ -3891,6 +3891,53 @@ theorem DriverTimeline.confirmed_at {g : Genesis} (timeline : DriverTimeline g P
     exact confirmable_sample_has_seal atInvocation (timeline.observe_window bounded samplingMatched)
       ballot pinned fromInvocation throughReturn live snapshot ready
 
+/-- Two returned views supported by the same ensemble must order both bounds
+together when each covers its confirming samples. Their publication majorities
+share a keeper whose two durable replies have a definite order. -/
+theorem DriverTimeline.confirmed_frontiers_comparable {g : Genesis} (timeline : DriverTimeline g Payload)
+    {firstInvocation firstResponse secondInvocation secondResponse : Nat}
+    (firstBound : firstResponse ≤ timeline.stop) (secondBound : secondResponse ≤ timeline.stop)
+    {first second : Observe.State} (firstMatched : timeline.ReadMatches firstInvocation firstResponse first)
+    (secondMatched : timeline.ReadMatches secondInvocation secondResponse second)
+    {firstCaller secondCaller : Option Ballot} {firstTarget secondTarget : Observe.Target}
+    {firstKeeper secondKeeper : KeeperId} {firstView secondView : Observe.View}
+    (firstAnswered : Observe.confirmed first firstCaller firstTarget = some (firstKeeper, firstView))
+    (secondAnswered : Observe.confirmed second secondCaller secondTarget = some (secondKeeper, secondView))
+    {firstSample secondSample : Observe.Sample}
+    (firstSelected : Observe.samples first firstKeeper = some firstSample)
+    (secondSelected : Observe.samples second secondKeeper = some secondSample)
+    (ensemble : Observe.committedEnsemble first firstSample = Observe.committedEnsemble second secondSample)
+    (firstCovers : coversConfirmationFrontier first firstView = true)
+    (secondCovers : coversConfirmationFrontier second secondView = true) :
+    (firstView.cut ≤ secondView.cut ∧ firstView.floor ≤ secondView.floor) ∨
+      (secondView.cut ≤ firstView.cut ∧ secondView.floor ≤ firstView.floor) := by
+  have firstQuorum := confirmed_sample_quorum firstAnswered firstSelected
+  have secondQuorum := confirmed_sample_quorum secondAnswered secondSelected
+  rw [← ensemble] at secondQuorum
+  obtain ⟨member, _, ⟨left, seenLeft, supportsLeftCut, supportsLeftFloor⟩,
+    ⟨right, seenRight, supportsRightCut, supportsRightFloor⟩⟩ := quorum_overlap firstQuorum secondQuorum
+  obtain ⟨contactedLeft, firstPoint, firstImage, _, firstInWindow, firstLive, exactLeft⟩ :=
+    timeline.read_at firstMatched seenLeft
+  obtain ⟨contactedRight, secondPoint, secondImage, _, secondInWindow, secondLive, exactRight⟩ :=
+    timeline.read_at secondMatched seenRight
+  have firstPointBound := Nat.le_trans (Nat.le_of_lt firstInWindow) firstBound
+  have secondPointBound := Nat.le_trans (Nat.le_of_lt secondInWindow) secondBound
+  rcases Nat.le_total firstPoint secondPoint with ordered | ordered
+  · have bigger : left.cut ≤ right.cut ∧ left.floor ≤ right.floor := by
+      rw [exactLeft, exactRight]
+      exact observe_snapshots_monotone (impl_laws (timeline.reached firstPointBound))
+        (timeline.between ordered secondPointBound) firstLive secondLive _ _
+    have covered := confirmation_covers_sample secondCovers contactedRight seenRight
+    exact Or.inl ⟨Nat.le_trans supportsLeftCut (Nat.le_trans bigger.1 covered.1),
+      Nat.le_trans supportsLeftFloor (Nat.le_trans bigger.2 covered.2)⟩
+  · have bigger : right.cut ≤ left.cut ∧ right.floor ≤ left.floor := by
+      rw [exactRight, exactLeft]
+      exact observe_snapshots_monotone (impl_laws (timeline.reached secondPointBound))
+        (timeline.between ordered firstPointBound) secondLive firstLive _ _
+    have covered := confirmation_covers_sample firstCovers contactedLeft seenLeft
+    exact Or.inr ⟨Nat.le_trans supportsRightCut (Nat.le_trans bigger.1 covered.1),
+      Nat.le_trans supportsRightFloor (Nat.le_trans bigger.2 covered.2)⟩
+
 /-- Create enters the machine execution using a real Join receipt. The same
 keeper image can then vote in an election. -/
 theorem impl_create_reaches_live {g : Genesis} (formed : g.WellFormed)

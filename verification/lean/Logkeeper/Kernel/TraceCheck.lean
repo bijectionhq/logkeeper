@@ -2,6 +2,7 @@ import Logkeeper.Kernel.Holder
 import Logkeeper.Kernel.Seal
 import Logkeeper.Kernel.Observe
 import Logkeeper.Kernel.Keeper
+import Logkeeper.Kernel.Laws
 import Logkeeper.Kernel.Quorum
 import Logkeeper.Kernel.System
 
@@ -785,5 +786,66 @@ theorem retired_ensemble_fence_leaves_live_holder :
       requestsLocate intermediateFenced.2 = true ∧
       afterFenceAppend.2 = [.resolve 21 (.ok 1)] := by
   exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private def readBy (kernel : Model) (readers : List KeeperId) (reader : Observe.State) : Observe.State :=
+  readers.foldl (fun reader keeper => observeAt reader keeper kernel) reader
+
+private def headReader : Observe.State := Observe.start genesis [] (.linearizable none) 1
+
+private def firstHead : Model :=
+  let agreed := play observed (request 1 (.accept (b 1) 1 [row] 1 1))
+  let published := ([0, 1] : List KeeperId).foldl (fun kernel keeper =>
+    play kernel (request keeper (.accept (b 1) 2 [] 2 1))) agreed
+  let joined := play published (request 2 (.join genesis .create))
+  let granted := play joined (request 2 (.promise (b 1) .none))
+  play granted (request 2 (.accept (b 1) 0 [seal₁, row] 2 1))
+
+private def secondHead : Model :=
+  let next := Entry.record 18
+  let issued := firstHead.issue (b 1) next
+  let voted := ([0, 1] : List KeeperId).foldl (fun kernel keeper =>
+    play kernel (request keeper (.accept (b 1) 2 [next] 2 1))) issued
+  ([0, 1] : List KeeperId).foldl (fun kernel keeper =>
+    play kernel (request keeper (.accept (b 1) 3 [] 3 1))) voted
+
+private def floorWaiting : Observe.State :=
+  (Observe.advance (Payload := Nat) (readBy observed [0, 1, 2] headReader) .evaluate).1
+
+private def laterTrim : Model := ([1, 2] : List KeeperId).foldl (fun kernel keeper =>
+  play kernel (request keeper (.trim (b 1) 1))) secondHead
+
+/-- Overlapping reads each confirm a majority. The first takes a later record
+cut, while the other takes the earlier cut with a higher trim floor. -/
+def incomparableHeadViews : Option (KeeperId × Observe.View) × Option (KeeperId × Observe.View) :=
+  (Observe.result (readBy secondHead [0, 1] headReader), Observe.result (readBy laterTrim [1, 2] floorWaiting))
+
+theorem overlapping_heads_split_head_and_floor :
+    floorWaiting.phase = .confirming ⟨some (b 1), 2, 1⟩ ∧
+    incomparableHeadViews =
+      (some (1, ⟨3, 2, 1, some 1, some .writer, false, false, 2⟩),
+       some (2, ⟨2, 1, 2, some 1, some .writer, false, false, 0⟩)) :=
+  ⟨rfl, rfl⟩
+
+private def jointFrontier (reader : Observe.State) : Option (KeeperId × Observe.View) :=
+  (Observe.result reader).filter fun (_, view) => coversConfirmationFrontier reader view
+
+private def combinedFrontier : Model :=
+  play laterTrim (request 2 (.accept (b 1) 2 [.record 18] 3 2))
+
+/-- Confirming both maxima rejects the split result and admits the next
+round once both copies publish the later head together with the new floor. -/
+theorem confirmation_waits_for_head_and_floor :
+    jointFrontier (readBy laterTrim [1, 2] floorWaiting) = none ∧
+    jointFrontier (readBy combinedFrontier [1, 2] floorWaiting) =
+      some (2, ⟨3, 2, 2, some 1, some .writer, false, false, 1⟩) := by
+  exact ⟨rfl, rfl⟩
 
 end Logkeeper.Kernel.TraceCheck.Adoption

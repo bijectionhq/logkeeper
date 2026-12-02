@@ -2163,15 +2163,15 @@ set_option warningAsError true
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
-private def RetainedCut (history : List (Entry Payload)) : Life Payload → Prop
+private def RetainedCut (history : List (Entry Payload)) (floor : Lsn) : Life Payload → Prop
   | .absent => False
-  | .live image => history <+: committedLog image
+  | .live image => history <+: committedLog image ∧ floor ≤ image.floor
   | _ => True
 
 private theorem deliver_retains_cut {g : Genesis} {s : System Payload}
-    (reached : Reachable g s) (message : Message Payload) {history : List (Entry Payload)}
-    (prior : RetainedCut history (s.images message.context.keeper)) :
-    RetainedCut history ((s.deliver message).images message.context.keeper) := by
+    (reached : Reachable g s) (message : Message Payload) {history : List (Entry Payload)} {floor : Lsn}
+    (prior : RetainedCut history floor (s.images message.context.keeper)) :
+    RetainedCut history floor ((s.deliver message).images message.context.keeper) := by
   have ran : (s.deliver message).images message.context.keeper =
       (Keeper.step (s.images message.context.keeper) message.request message.context).1 := by
     simp [System.deliver, System.replace, Delivery.step]
@@ -2199,18 +2199,21 @@ private theorem deliver_retains_cut {g : Genesis} {s : System Payload}
           have prefixAfter : committedLog image <+: committedLog after := by
             rw [← stable]
             exact List.take_prefix_take_left advance
-          exact prior.trans prefixAfter
+          have floorAfter : image.floor ≤ after.floor := by
+            generalize message.request = request at changed
+            cases changed <;> first | exact Nat.le_refl _ | exact Nat.le_max_left _ _
+          exact ⟨prior.1.trans prefixAfter, Nat.le_trans prior.2 floorAfter⟩
 
-/-- A keeper that can still answer retains its original committed cut after
-any suffix of the execution, including a rekey, a seal or a crash. -/
-theorem live_cut_persists {g : Genesis} {s t : System Payload} {keeper : KeeperId}
+/-- A keeper that can still answer retains its committed cut and passes its
+previous floor after any execution suffix. -/
+theorem live_cut_floor_persists {g : Genesis} {s t : System Payload} {keeper : KeeperId}
     {old current : Sigma Payload} (reached : Reachable g s) (steps : Steps g s t)
     (earlier : s.images keeper = .live old) (later : t.images keeper = .live current) :
-    committedLog old <+: committedLog current := by
-  have retained : RetainedCut (committedLog old) (t.images keeper) := by
+    committedLog old <+: committedLog current ∧ old.floor ≤ current.floor := by
+  have retained : RetainedCut (committedLog old) old.floor (t.images keeper) := by
     clear later
     induction steps with
-    | refl => rw [earlier]; exact List.prefix_rfl
+    | refl => rw [earlier]; exact ⟨List.prefix_rfl, Nat.le_refl _⟩
     | next previous edge prior =>
         have current : Reachable g _ := ⟨reached.1, reached.2.append previous⟩
         cases edge with
@@ -2229,6 +2232,12 @@ theorem live_cut_persists {g : Genesis} {s t : System Payload} {keeper : KeeperI
             · simpa [wipe, same] using prior
         | _ => exact prior
   simpa only [later, RetainedCut] using retained
+
+theorem live_cut_persists {g : Genesis} {s t : System Payload} {keeper : KeeperId}
+    {old current : Sigma Payload} (reached : Reachable g s) (steps : Steps g s t)
+    (earlier : s.images keeper = .live old) (later : t.images keeper = .live current) :
+    committedLog old <+: committedLog current :=
+  (live_cut_floor_persists reached steps earlier later).1
 
 end Logkeeper.Kernel.System
 
@@ -2574,6 +2583,22 @@ def observeSnapshot (image : Sigma Payload) (afterLink : Nat) : Observe.Sample :
   ⟨image.log.length, image.cut, image.floor, image.promised, image.synced,
     (Keeper.committedEnd image).isSome, Keeper.retainedBytes (Keeper.committedLog image) image.floor,
     (links image.log).drop afterLink⟩
+
+theorem observe_snapshots_monotone {g : Genesis} {s t : System Payload} {keeper : KeeperId}
+    {old current : Sigma Payload} (reached : Reachable g s) (steps : Steps g s t)
+    (earlier : s.images keeper = .live old) (later : t.images keeper = .live current)
+    (oldCursor newCursor : Nat) :
+    (observeSnapshot old oldCursor).cut ≤ (observeSnapshot current newCursor).cut ∧
+    (observeSnapshot old oldCursor).floor ≤ (observeSnapshot current newCursor).floor := by
+  obtain ⟨published, floor⟩ := live_cut_floor_persists reached steps earlier later
+  have oldFits := reach_copies_agree reached keeper
+  have currentFits := reach_copies_agree (show Reachable g t from ⟨reached.1, reached.2.append steps⟩) keeper
+  rw [earlier] at oldFits
+  rw [later] at currentFits
+  have cut : old.cut ≤ current.cut := by
+    simpa [Keeper.committedLog, Nat.min_eq_left oldFits.cutFits, Nat.min_eq_left currentFits.cutFits]
+      using published.length_le
+  exact ⟨cut, floor⟩
 
 def Observe.Sample.onWire (sample : Observe.Sample) (idleMs : Nat) : KReply Payload :=
   .observed sample.len sample.cut sample.floor sample.promised sample.synced sample.ended
@@ -3262,6 +3287,48 @@ theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
     obtain ⟨fromSample, admitted, _⟩ := candidate_sample picked
     have confirms := Bool.and_eq_true_iff.mp admitted
     exact ⟨sample, fromSample, rfl, confirms.1, confirms.2⟩
+
+/-- A confirming round must publish the head and floor bounds it saw
+together before returning a linearizable view. -/
+def coversConfirmationFrontier (state : Observe.State) (view : Observe.View) : Bool :=
+  state.contacted.all fun keeper =>
+    (Observe.samples state keeper).all fun sample => sample.cut ≤ view.cut && sample.floor ≤ view.floor
+
+theorem confirmation_covers_sample {state : Observe.State} {view : Observe.View}
+    (covers : coversConfirmationFrontier state view = true) {keeper : KeeperId} {sample : Observe.Sample}
+    (contacted : keeper ∈ state.contacted) (matched : Observe.samples state keeper = some sample) :
+    sample.cut ≤ view.cut ∧ sample.floor ≤ view.floor := by
+  have seen := List.all_eq_true.mp covers keeper contacted
+  simp only [matched, Option.all_some, Bool.and_eq_true, decide_eq_true_eq] at seen
+  exact seen
+
+theorem confirmed_sample_quorum {state : Observe.State} {caller : Option Ballot}
+    {target : Observe.Target} {keeper : KeeperId} {view : Observe.View} {selected : Observe.Sample}
+    (answered : Observe.confirmed state caller target = some (keeper, view))
+    (matched : Observe.samples state keeper = some selected) :
+    Quorum (members (Observe.committedEnsemble state selected)) (fun member =>
+      ∃ sample, Observe.samples state member.keeper = some sample ∧ view.cut ≤ sample.cut ∧ view.floor ≤ sample.floor) := by
+  obtain ⟨actual, recorded, returned, _, published⟩ := confirmed_origin answered
+  have same := Option.some.inj (matched.symm.trans recorded)
+  subst actual
+  let confirms := fun keeper => (Observe.samples state keeper).any
+    (Observe.confirmable state ⟨target.ballot, selected.cut, selected.floor⟩)
+  change Outcome.majority (Observe.committedEnsemble state selected) confirms = true at published
+  have majority := of_decide_eq_true published
+  refine ⟨confirms ∘ Member.keeper, ?_, ?_⟩
+  · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
+      Function.comp_def] using majority
+  · intro member _ counted
+    change (Observe.samples state member.keeper).any
+      (Observe.confirmable state ⟨target.ballot, selected.cut, selected.floor⟩) = true at counted
+    cases seen : Observe.samples state member.keeper with
+    | none => simp [seen] at counted
+    | some sample =>
+      have confirmed : Observe.confirmable state ⟨target.ballot, selected.cut, selected.floor⟩ sample = true := by
+        simpa only [seen, Option.any_some] using counted
+      have bounds := Bool.and_eq_true_iff.mp confirmed
+      exact ⟨sample, rfl, returned ▸ of_decide_eq_true (Bool.and_eq_true_iff.mp bounds.1).2,
+        returned ▸ of_decide_eq_true bounds.2⟩
 
 end Logkeeper.Kernel
 
