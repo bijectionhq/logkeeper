@@ -3895,3 +3895,100 @@ theorem reconfigure_chosen_through_learner {g : Genesis} {s : System Payload} {b
   · exact peerWaited d recorded learner exactCopy
 
 end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private theorem issued_seals_in_seed {g : Genesis} {s : System Payload} (reached : Reachable g s)
+    (b : Ballot) (epoch size proposal : Nat) (tenure : Tenure)
+    (present : Link.seal epoch size proposal tenure ∈ links (s.issued b)) :
+    ∃ seed, s.seed b = some seed ∧ Link.seal epoch size proposal tenure ∈ links seed := by
+  have trace := reached.2
+  clear reached
+  induction trace with
+  | refl => exact False.elim (List.not_mem_nil present)
+  | next _ edge prior =>
+      cases edge with
+      | sealDone ballot round fresh valid =>
+          by_cases same : b = ballot
+          · subst ballot
+            refine ⟨round.history, ?_, ?_⟩
+            · simp [System.finishSeal, System.replace]
+            · simpa only [System.finishSeal, System.replace, ite_true] using present
+          · have inherited := prior (by
+                simpa only [System.finishSeal, System.replace, ite_eq_right same] using present)
+            simpa only [System.finishSeal, System.replace, ite_eq_right same] using inherited
+      | issue ballot entry admitted =>
+          by_cases same : b = ballot
+          · subst ballot
+            simp only [System.issue, System.replace, ite_true, links_append, List.mem_append] at present
+            rcases present with old | new
+            · exact prior old
+            · cases entry with
+              | record => exact False.elim (List.not_mem_nil new)
+              | link link =>
+                  have equal := List.mem_singleton.mp new
+                  subst link
+                  exact False.elim admitted.2.2.2
+          · exact prior (by simpa only [System.issue, System.replace, ite_eq_right same] using present)
+      | _ => exact prior present
+
+private theorem issued_seal_owner {g : Genesis} {s : System Payload} (reached : Reachable g s)
+    (ballot : Ballot) (epoch size proposal : Nat) (tenure : Tenure)
+    (present : Link.seal epoch size proposal tenure ∈ links (s.issued ballot)) :
+    ∃ owner seed, s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true := by
+  let marker := Link.seal epoch size proposal tenure
+  have origin : ∀ bound (b : Ballot), b.epoch = bound → marker ∈ links (s.issued b) →
+      ∃ owner seed, s.seed owner = some seed ∧ marker.isSeal owner = true := by
+    intro bound
+    induction bound using Nat.strongRecOn with
+    | ind bound previous =>
+        intro b epochOf found
+        obtain ⟨seed, installed, included⟩ := issued_seals_in_seed reached b epoch size proposal tenure found
+        obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
+        have inSeed : marker ∈ links round.adopted ++ [ownSeal b round.adopted] := by
+          rw [← show links round.history = links round.adopted ++ [ownSeal b round.adopted] from
+            links_append _ _]
+          exact shape ▸ included
+        rcases List.mem_append.mp inSeed with inherited | current
+        · have adopted : seed.dropLast = round.adopted := by rw [shape]; simp [SealRound.history]
+          rcases seed_issued reached installed with empty | ⟨older, lower, explains⟩
+          · rw [← adopted, empty] at inherited
+            exact False.elim (List.not_mem_nil inherited)
+          · rw [adopted] at explains
+            exact previous older.epoch (epochOf ▸ lower) older rfl ((links_prefix explains).subset inherited)
+        · have own := List.mem_singleton.mp current
+          refine ⟨b, seed, installed, ?_⟩
+          rw [own]
+          simp [ownSeal, Link.isSeal]
+  exact origin ballot.epoch ballot rfl present
+
+/-- A committed Seal link identifies its unique ballot through the installed
+seed, including when a later ballot copied that link during recovery. -/
+theorem committed_seal_owner {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
+    (reached : Reachable g s) (committed : Committed g s history) (epoch size proposal : Nat)
+    (tenure : Tenure) (present : Link.seal epoch size proposal tenure ∈ links history) :
+    ∃ owner seed, s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true := by
+  obtain ⟨ballot, choice⟩ := committed
+  have nonempty : history ≠ [] := by
+    intro empty
+    exact List.not_mem_nil (empty ▸ present)
+  have quorum := PrefixAgreement.final_quorum choice nonempty
+  obtain ⟨member, _, ⟨log, held, includes⟩, _⟩ := quorum_overlap quorum quorum
+  obtain ⟨_, _, _, queue⟩ := votes_follow_issuer reached held
+  exact issued_seal_owner reached ballot epoch size proposal tenure ((links_prefix (includes.trans queue)).subset present)
+
+theorem seal_link_has_one_owner {g : Genesis} {s : System Payload} {a b : Ballot}
+    {seedA seedB : List (Entry Payload)} (reached : Reachable g s)
+    (first : s.seed a = some seedA) (second : s.seed b = some seedB)
+    (epoch size proposal : Nat) (tenure : Tenure)
+    (markA : (Link.seal epoch size proposal tenure).isSeal a = true)
+    (markB : (Link.seal epoch size proposal tenure).isSeal b = true) : a = b := by
+  have epochA := (of_decide_eq_true markA).1
+  have epochB := (of_decide_eq_true markB).1
+  exact one_owner_per_epoch reached first second (epochA.symm.trans epochB)
+
+end Logkeeper.Kernel.System
