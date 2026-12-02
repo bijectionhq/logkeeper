@@ -103,9 +103,10 @@ CONTROLS = (
             "Outcome.quorate (required state |>.take 1) (fun keeper => votes state keeper == some .ok)",
             "seal_needs_majorities"),
     Control("NS2", "KL9b", "Seal",
-            "  | _ => none\n\nprivate def elect",
-            "  | .installing _ => some (.fenced state.ballot)\n  | _ => none\n\nprivate def elect",
-            "no_definite_report_during_install"),
+            "      ({ state with phase := .done }, [.complete result])\n    else (state, [])",
+            "      ({ state with phase := .done }, [.complete result, .complete (.fenced state.ballot)])\n"
+            "    else (state, [])",
+            "fence_only_in_recovery"),
     Control("NS3", "KL11", "Holder",
             "else ({ state with waiting := state.waiting ++ [(ticket, .reseal (chosen state) state.nextRpc)] }, [])",
             "else ({ state with issued := [], waiting := state.waiting ++ [(ticket, .reseal (chosen state) state.nextRpc)] }, [])",

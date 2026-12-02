@@ -3200,3 +3200,232 @@ theorem seal_recovery_reply_only_fetches {state : Seal.State Payload} {keeper ta
             exact False.elim (List.not_mem_nil emitted)
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+private theorem fold_max_covers {Item : Type} (items : List Item) (measure : Item → Nat)
+    (start : Nat) : start ≤ items.foldl (fun low item => max low (measure item)) start ∧
+      ∀ item ∈ items, measure item ≤ items.foldl (fun low item => max low (measure item)) start := by
+  induction items generalizing start with
+  | nil => exact ⟨Nat.le_refl _, fun _ impossible => False.elim (List.not_mem_nil impossible)⟩
+  | cons head tail ih =>
+      have later := ih (max start (measure head))
+      refine ⟨Nat.le_trans (Nat.le_max_left _ _) later.1, ?_⟩
+      intro item found
+      rcases List.mem_cons.mp found with rfl | inTail
+      · exact Nat.le_trans (Nat.le_max_right _ _) later.1
+      · exact later.2 item inTail
+
+/-- The sampling round pins every observed cut, including cuts from an
+older ballot. Accepted but unpublished entries are counted only at the
+selected ballot. -/
+theorem sample_target_covers_reply_cut {state : Observe.State} {target : Observe.Target}
+    (answered : Observe.sampleTarget state = some target) (keeper : KeeperId)
+    (sample : Observe.Sample) (contacted : keeper ∈ state.contacted)
+    (matched : Observe.samples state keeper = some sample) (stored : sample.cut ≤ sample.len) :
+    sample.cut ≤ target.cut := by
+  unfold Observe.sampleTarget at answered
+  split at answered
+  · contradiction
+  · change (Outcome.bestBy _ _).bind _ = some target at answered
+    obtain ⟨⟨source, winner⟩, _, returned⟩ := Option.bind_eq_some_iff.mp answered
+    let copies := observedCandidates state (fun _ => true)
+    let measure := fun (copy : KeeperId × Observe.Sample) =>
+      if Observe.eligible winner.promised copy.2 then copy.2.len else copy.2.cut
+    have cut : target.cut = copies.foldl (fun low copy => max low (measure copy)) 0 :=
+      congrArg Observe.Target.cut (Option.some.inj returned).symm
+    have included : (keeper, sample) ∈ copies := by
+      apply List.mem_filterMap.mpr
+      exact ⟨keeper, contacted, by rw [matched]; rfl⟩
+    rw [cut]
+    exact Nat.le_trans (by dsimp only [measure]; split <;> first | exact stored | exact Nat.le_refl _)
+      ((fold_max_covers copies measure 0).2 (keeper, sample) included)
+
+private theorem confirmed_target_lower {state : Observe.State} {caller : Option Ballot}
+    {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed state caller target = some (keeper, view)) : target.cut ≤ view.cut := by
+  obtain ⟨sample, _, rfl, ready, _⟩ := confirmed_origin answered
+  exact of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ready).1).2
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private theorem samples_cover_known_ensemble {state : Observe.State} {ensemble : Ensemble}
+    (named : ensemble ∈ Observe.required state) (observed : Observe.observedQuorums state = true) :
+    Quorum (members ensemble) (fun member => ∃ sample, Observe.samples state member.keeper = some sample) := by
+  let responds := fun k => (Observe.samples state k).any (fun _ => true)
+  change Outcome.quorate (Observe.required state) responds = true at observed
+  simp only [Outcome.quorate, Bool.and_eq_true, List.all_eq_true] at observed
+  have majority := of_decide_eq_true (observed.2 ensemble named)
+  refine ⟨responds ∘ Member.keeper, ?_, ?_⟩
+  · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
+      Function.comp_def] using majority
+  · intro member _ counted
+    change (Observe.samples state member.keeper).any (fun _ => true) = true at counted
+    cases matched : Observe.samples state member.keeper with
+    | none => simp [matched] at counted
+    | some sample => exact ⟨sample, rfl⟩
+
+/-- A confirming read covers any publication that completed before the
+sampling round, including one through an ensemble learned by discovery. -/
+theorem confirmed_covers_prior_cut {g : Genesis} {invoked : System Payload}
+    {sampling confirming : Observe.State} {target : Observe.Target} {caller : Option Ballot}
+    {source : KeeperId} {view : Observe.View}
+    (pinned : Observe.sampleTarget sampling = some target)
+    (answered : Observe.confirmed confirming caller target = some (source, view))
+    {ensemble : Ensemble} (named : ensemble ∈ Observe.required sampling) {history : List (Entry Payload)}
+    (published : Quorum (members ensemble) (fun member =>
+      ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
+        before.keepers member = .live image ∧ history <+: Keeper.committedLog image ∧
+        Steps g before invoked))
+    (replies : ∀ k sample, Observe.samples sampling k = some sample →
+      k ∈ sampling.contacted ∧ ∃ (read : System Payload) (image : Sigma Payload),
+        Steps g invoked read ∧ read.images k = .live image ∧
+          sample = observeSnapshot image sampling.known.length) :
+    history.length ≤ view.cut := by
+  have sampled : Observe.observedQuorums sampling = true := by
+    cases observed : Observe.observedQuorums sampling with
+    | true => rfl
+    | false => simp [Observe.sampleTarget, observed] at pinned
+  obtain ⟨member, _, publishedCopy, observation⟩ :=
+    quorum_overlap published (samples_cover_known_ensemble named sampled)
+  obtain ⟨before, earlier, atPublication, stored, prefixCut, invokedAfter⟩ := publishedCopy
+  obtain ⟨sample, matched⟩ := observation
+  obtain ⟨contacted, sampledState, image, started, alive, measured⟩ := replies member.keeper sample matched
+  have current := live_cut_persists atPublication (invokedAfter.append started) stored alive
+  have headBound := (prefixCut.trans current).length_le
+  have observedLength : (Keeper.committedLog image).length ≤ image.cut := List.length_take_le _ _
+  have smaller := Nat.le_trans headBound observedLength
+  have sampleCut : sample.cut = image.cut := congrArg Observe.Sample.cut measured
+  have fits : sample.cut ≤ sample.len := by
+    have reached : Reachable g sampledState := ⟨atPublication.1,
+      atPublication.2.append (invokedAfter.append started)⟩
+    have bounds := reach_copies_agree reached member.keeper
+    rw [alive] at bounds
+    rw [measured]
+    exact bounds.cutFits
+  rw [← sampleCut] at smaller
+  exact Nat.le_trans smaller (Nat.le_trans
+    (sample_target_covers_reply_cut pinned member.keeper sample contacted matched fits)
+    (confirmed_target_lower answered))
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload]
+
+private theorem recovery_expiry_has_no_effects (state : Seal.State Payload)
+    (recovering : state.phase = .recovering) (ticket : Nat) (keeper : KeeperId) :
+    (Seal.advance state (.expired ticket keeper)).2 = [] := by
+  simp only [Seal.advance, Seal.phaseNext, recovering]
+  change ((match state.lanes keeper with
+    | some (.promising pending) => _
+    | some (.fetching pending grant fetched requested) => _
+    | _ => _) : Seal.Transition Payload).2 = []
+  split
+  · split <;> rfl
+  · split <;> rfl
+  · rfl
+
+private theorem recovery_sends_no_accept (state : Seal.State Payload) (recovering : state.phase = .recovering)
+    (event : Seal.Event Payload) (ticket : Nat) (keeper : KeeperId) (b : Ballot)
+    (start cut floor : Nat) (entries : List (Entry Payload)) :
+    Seal.Effect.send ticket keeper (.accept b start entries cut floor) ∉ (Seal.advance state event).2 := by
+  intro sent
+  cases event with
+  | contact destination =>
+      have actual := Seal.contact_carries_guard state destination ticket keeper (.accept b start entries cut floor)
+        (by simpa only [Seal.advance, Seal.phaseNext, recovering] using sent)
+      cases actual.2
+  | reply rpc target reply =>
+      obtain ⟨_, _, _, fetch⟩ := seal_recovery_reply_only_fetches recovering sent
+      cases fetch
+  | expired rpc target => rw [recovery_expiry_has_no_effects state recovering rpc target] at sent; exact List.not_mem_nil sent
+  | elect =>
+      simp only [Seal.advance, Seal.phaseNext, recovering] at sent
+      change Seal.Effect.send ticket keeper (.accept b start entries cut floor) ∈
+        ((match Seal.recover state with | some recovery => _ | none => _) : Seal.Transition Payload).2 at sent
+      split at sent
+      · simp at sent
+      · change Seal.Effect.send ticket keeper (.accept b start entries cut floor) ∈
+          ((match Seal.report state with | some result => _ | none => _) : Seal.Transition Payload).2 at sent
+        split at sent <;> simp at sent
+  | drive | finish | exhaust => simp [Seal.advance, Seal.phaseNext, recovering] at sent
+
+private theorem leaves_recovery (state : Seal.State Payload) (event : Seal.Event Payload)
+    (left : state.phase ≠ .recovering) : (Seal.advance state event).1.phase ≠ .recovering := by
+  cases phase : state.phase with
+  | recovering => exact False.elim (left phase)
+  | done => simp [Seal.advance, Seal.phaseNext, phase]
+  | installing holder =>
+      cases event <;> simp only [Seal.advance, Seal.phaseNext, phase]
+      · intro same; cases same
+      · intro same; cases same
+      · intro same; cases same
+      · intro same; cases same
+      · intro same; cases same
+      · split <;> first | exact left | intro same; cases same
+      · intro same; cases same
+
+private theorem fence_only_in_recovery (state : Seal.State Payload) (event : Seal.Event Payload)
+    (b : Ballot) (refused : Seal.Effect.complete (.fenced b) ∈ (Seal.advance state event).2) :
+    state.phase = .recovering := by
+  cases phase : state.phase with
+  | recovering => rfl
+  | done => simp [Seal.advance, Seal.phaseNext, phase] at refused
+  | installing holder =>
+      cases event <;> simp only [Seal.advance, Seal.phaseNext, phase] at refused
+      · exact False.elim (List.not_mem_nil refused)
+      · exact False.elim (by
+          obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
+          cases effect <;> cases mapped)
+      · exact False.elim (by
+          obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
+          cases effect <;> cases mapped)
+      · exact False.elim (List.not_mem_nil refused)
+      · exact False.elim (by
+          obtain ⟨effect, _, mapped⟩ := List.mem_filterMap.mp refused
+          cases effect <;> cases mapped)
+      · split at refused <;> simp at refused
+      · simp at refused
+
+inductive SealRun : Seal.State Payload → List (Seal.Effect Payload) → Seal.State Payload → Prop
+  | initial (state : Seal.State Payload) : SealRun state [] state
+  | next {start before : Seal.State Payload} {earlier : List (Seal.Effect Payload)}
+      (trace : SealRun start earlier before) (event : Seal.Event Payload) :
+      SealRun start (earlier ++ (Seal.advance before event).2) (Seal.advance before event).1
+
+private theorem recovering_run_no_accept {first last : Seal.State Payload} {effects : List (Seal.Effect Payload)}
+    (trace : SealRun first effects last) (recovering : last.phase = .recovering)
+    (ticket : Nat) (keeper : KeeperId) (b : Ballot) (start cut floor : Nat) (entries : List (Entry Payload)) :
+    Seal.Effect.send ticket keeper (.accept b start entries cut floor) ∉ effects := by
+  induction trace with
+  | initial => exact List.not_mem_nil
+  | @next before earlier trace event prior =>
+      have still : before.phase = .recovering := Classical.byContradiction fun left =>
+        leaves_recovery before event left recovering
+      intro sent
+      rcases List.mem_append.mp sent with priorSend | outgoing
+      · exact prior still priorSend
+      · exact recovery_sends_no_accept before still event ticket keeper b start cut floor entries outgoing
+
+/-- KL9b. A Seal attempt that resolves Fenced has sent no Accept in any
+prior step or in the step producing the refusal. -/
+theorem fenced_seal_sent_no_accept {first before : Seal.State Payload} {effects : List (Seal.Effect Payload)}
+    (trace : SealRun first effects before) (event : Seal.Event Payload) (fence : Ballot)
+    (refused : Seal.Effect.complete (.fenced fence) ∈ (Seal.advance before event).2)
+    (ticket : Nat) (keeper : KeeperId) (b : Ballot) (start cut floor : Nat) (entries : List (Entry Payload)) :
+    Seal.Effect.send ticket keeper (.accept b start entries cut floor) ∉ effects ++ (Seal.advance before event).2 := by
+  have recovering := fence_only_in_recovery before event fence refused
+  intro sent
+  rcases List.mem_append.mp sent with earlier | current
+  · exact recovering_run_no_accept trace recovering ticket keeper b start cut floor entries earlier
+  · exact recovery_sends_no_accept before recovering event ticket keeper b start cut floor entries current
+
+end Logkeeper.Kernel
