@@ -47,6 +47,8 @@ name = "FixtureSupport"
     (model / "Extra.lean").write_text("def Fixture.delta : Nat := 2\n")
     (model / "Reference.lean").write_text('''def Fixture.atLeast (n m : Nat) : Prop := n ≥ m
 
+theorem Fixture.atLeast_self (n : Nat) : Fixture.atLeast n n := Nat.le_refl n
+
 def Fixture.summary : Nat := 12
 ''')
     (root / "spec.rs").write_text('''pub type Threshold = u128;
@@ -85,9 +87,11 @@ end Fixture.Portable.scalar
         {"name": "fixture-verus", "file": "spec.rs", "theorem": "link_at_least",
          "find": "out == (left >= right)", "replace": "out == (left > right)"},
         {"name": "fixture-lean", "file": "proofs/model/Fixture/Reference.lean", "theorem": "link_at_least",
-         "find": "n ≥ m", "replace": "n > m"},
+         "isolate": "Fixture.atLeast", "find": "n ≥ m", "replace": "n > m"},
         {"name": "fixture-generator", "file": "projection.txt", "theorem": "link_summary",
          "find": "3", "replace": "4"},
+        {"name": "fixture-generator-reference", "file": "proofs/model/Fixture/Reference.lean",
+         "theorem": "link_summary", "find": "summary : Nat := 12", "replace": "summary : Nat := 13"},
     ]))
     return link, package
 
@@ -100,7 +104,24 @@ def run_selftest(lake):
                    "--package", str(package.relative_to(root)), "--namespace", "Fixture.Portable",
                    "--root-import", "Fixture.Base", "--generators", str(link / "adapter.py")]
         result = subprocess.run(command, cwd=root, text=True, capture_output=True, check=False)
-        if result.returncode or "2 equivalences and 3 controls passed" not in result.stdout:
+        if result.returncode or "2 equivalences and 4 controls passed" not in result.stdout:
             raise ValueError(result.stdout + result.stderr)
         print(result.stdout, end="")
+
+        (link / "required.json").write_text(json.dumps({
+            "required": {"scalar": ["link_at_least"]},
+            "pending": {"scalar": ["link_pending"]},
+        }))
+        controls = link / "areas" / "scalar" / "controls.json"
+        controls.write_text(json.dumps([
+            control for control in json.loads(controls.read_text())
+            if control["name"] != "fixture-generator-reference"
+        ]))
+        result = subprocess.run([*command, "--check-coverage"], cwd=root,
+                                text=True, capture_output=True, check=False)
+        expected = ("Missing D.4 gate links:\n  scalar.link_pending\n"
+                    "Missing link controls:\n  scalar.link_summary: Lean")
+        if result.returncode != 1 or result.stderr.strip() != expected or result.stdout:
+            raise ValueError(result.stdout + result.stderr)
+        print("Registry audit rejected a missing floor link and a missing Lean control")
     print("Portable link self-test passed")

@@ -41,7 +41,8 @@ namespace and uses the supplied `read` function for checkout-relative input
 files. An adapter may also export `IMPORTS` and `LINKS`. Each `LINKS` entry gives
 a theorem and generated definition relative to `--namespace`, followed by the
 fully qualified Lean reference. `AUXILIARY_CHECKS` uses the same format for
-supporting theorems audited alongside the equivalences. The stock invocation
+supporting theorems audited alongside the equivalences. `CONTROLS` can add
+mutation entries by area. The stock invocation
 uses [the Logkeeper adapter](legacy_generators.py) for the existing WAL and
 Append projections. Use `--generators none` for a registry of translated specs
 only.
@@ -53,8 +54,9 @@ its model and pin the shared engine byte for byte.
 
 Run `python3 verification/link/run.py --selftest` to check the vendorable
 toolchain in a standalone fixture. It uses a different module namespace,
-custom bridge and generator imports, a relative Lake dependency, and three
-mutations. `--lake` also applies to the self-test.
+custom bridge and generator imports, a relative Lake dependency, paired
+mutations for both links, and a negative registry audit.
+`--lake` also applies to the self-test.
 
 ## Coverage and maintenance
 
@@ -126,6 +128,22 @@ Each area records mutations in `controls.json`. A control names its source
 builds the mutated definitions and prerequisites, then requires all Lean
 proof errors to occur inside the designated equivalence. The mutations run
 in the temporary package or in memory.
+
+Every registered equivalence, including a generator-adapter link, requires
+a failing mutation on the Verus or generator input and another on the Lean
+reference. The D.4 floor in `required.json` is checked by area and theorem
+name. During the cutover, the default invocation reports missing names in
+`pending` and enforces the `required` set and all registered links. Move
+pending names to `required` when their area manifests land. Run
+`python3 verification/link/run.py --check-coverage` to require the entire
+floor as well.
+
+The legacy adapter supplies additional controls in `legacy_controls.json`.
+Where an existing Lean law relies on a legacy definition, the runner
+elaborates a changed copy of that definition in its original scope. It
+rechecks the named equivalence with both an unchanged and a changed copy.
+Only the latter must fail. The original law and other equivalences remain
+in the temporary package.
 
 ## W8.0 whole-step spike
 

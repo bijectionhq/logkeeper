@@ -1,0 +1,402 @@
+{
+  "stream_keeper": [
+    {
+      "name": "legacy-lean-append-retry",
+      "theorem": "link_append_retry",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "appendAt",
+      "find": "then .retry",
+      "replace": "then .conflict"
+    },
+    {
+      "name": "legacy-lean-checked-tail",
+      "theorem": "link_checked_tail",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "check",
+      "find": "k.tail, k.head",
+      "replace": "k.head, k.head"
+    },
+    {
+      "name": "legacy-lean-live",
+      "theorem": "link_live",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "Keeper.live",
+      "find": "k.deleted = false",
+      "replace": "k.deleted = true"
+    },
+    {
+      "name": "legacy-lean-may-append",
+      "theorem": "link_may_append",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "MayAppend",
+      "find": "Synced k epoch",
+      "replace": "k.promised = epoch"
+    },
+    {
+      "name": "legacy-lean-may-read",
+      "theorem": "link_may_read",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "readPage",
+      "find": "if start < k.floor",
+      "replace": "if start ≤ k.floor"
+    },
+    {
+      "name": "legacy-lean-may-seal",
+      "theorem": "link_may_seal",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "SealAllowed",
+      "find": "k.promised = epoch ∧ k.identity = identity",
+      "replace": "k.promised = epoch"
+    },
+    {
+      "name": "legacy-lean-may-trim",
+      "theorem": "link_may_trim",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "MayTrim",
+      "find": "through ≤ k.head",
+      "replace": "through < k.head"
+    },
+    {
+      "name": "legacy-lean-preserves-head",
+      "theorem": "link_preserves_head",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "SameCommitted",
+      "find": "history.take k.head = k.history.take k.head",
+      "replace": "history = k.history"
+    },
+    {
+      "name": "legacy-lean-read-head",
+      "theorem": "link_read_head",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "readPage",
+      "find": "some ⟨k.floor, k.head,",
+      "replace": "some ⟨k.floor, k.tail,"
+    },
+    {
+      "name": "legacy-lean-record-charge",
+      "theorem": "link_record_charge",
+      "file": "verification/lean/Logkeeper/Legacy/StreamIO.lean",
+      "isolate": "RecordCharge",
+      "find": "max 1 len",
+      "replace": "max 2 len"
+    },
+    {
+      "name": "legacy-lean-seal-matches",
+      "theorem": "link_seal_matches",
+      "file": "verification/lean/Logkeeper/Legacy/StreamIO.lean",
+      "isolate": "SealMatches",
+      "find": "sameOwner = true ∧ stored = requested",
+      "replace": "stored = requested"
+    },
+    {
+      "name": "legacy-lean-sync-head-valid",
+      "theorem": "link_sync_head_valid",
+      "file": "verification/lean/Logkeeper/Legacy/StreamIO.lean",
+      "isolate": "SyncHeadAdmitted",
+      "find": " ∧ floor ≤ head + 1",
+      "replace": ""
+    },
+    {
+      "name": "legacy-verus-append-retry",
+      "theorem": "link_append_retry",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == (nonempty && last <= tail && identical)",
+      "replace": "ensures out == (nonempty && last <= tail)"
+    },
+    {
+      "name": "legacy-verus-checked-tail",
+      "theorem": "link_checked_tail",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == current))]",
+      "replace": "ensures out == _request_epoch))]"
+    },
+    {
+      "name": "legacy-verus-live",
+      "theorem": "link_live",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == !deleted",
+      "replace": "ensures out == deleted"
+    },
+    {
+      "name": "legacy-verus-may-append",
+      "theorem": "link_may_append",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == (promised && synced)",
+      "replace": "ensures out == promised"
+    },
+    {
+      "name": "legacy-verus-may-read",
+      "theorem": "link_may_read",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == (floor <= from)",
+      "replace": "ensures out == (floor < from)"
+    },
+    {
+      "name": "legacy-verus-may-trim",
+      "theorem": "link_may_trim",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == (through <= head)",
+      "replace": "ensures out == (through < head)"
+    },
+    {
+      "name": "legacy-verus-preserves-head",
+      "theorem": "link_preserves_head",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == (from > head || identical)",
+      "replace": "ensures out == (from >= head || identical)"
+    },
+    {
+      "name": "legacy-verus-read-head",
+      "theorem": "link_read_head",
+      "file": "src/stream/keeper/rules.rs",
+      "find": "ensures out == head))]",
+      "replace": "ensures out == _accepted))]"
+    }
+  ],
+  "stream_proposer": [
+    {
+      "name": "legacy-lean-matches-ticket",
+      "theorem": "link_matches_ticket",
+      "file": "verification/lean/Logkeeper/Legacy/StreamProposer.lean",
+      "isolate": "MatchesTicket",
+      "find": "issued = received",
+      "replace": "issued ≤ received"
+    },
+    {
+      "name": "legacy-lean-next-ticket",
+      "theorem": "link_next_ticket",
+      "file": "verification/lean/Logkeeper/Legacy/StreamProposer.lean",
+      "isolate": "NextTicket",
+      "find": "previous + 1",
+      "replace": "previous + 2"
+    }
+  ],
+  "stream_wal": [
+    {
+      "name": "legacy-lean-append-reader",
+      "theorem": "link_append_reader",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "AppendWireLayout",
+      "find": "(\"record\", 10)",
+      "replace": "(\"record\", 18)"
+    },
+    {
+      "name": "legacy-lean-append-wal-writer",
+      "theorem": "link_append_wal_writer",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "AppendWireLayout",
+      "find": "(\"record\", 10)",
+      "replace": "(\"record\", 18)"
+    },
+    {
+      "name": "legacy-lean-append-writer",
+      "theorem": "link_append_writer",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "AppendWireLayout",
+      "find": "(\"record\", 10)",
+      "replace": "(\"record\", 18)"
+    },
+    {
+      "name": "legacy-lean-checksum-matches",
+      "theorem": "link_checksum_matches",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "ChecksumMatches",
+      "find": "expected = actual",
+      "replace": "expected ≤ actual"
+    },
+    {
+      "name": "legacy-lean-decode-word32",
+      "theorem": "link_decode_word32",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "DecodeWord32",
+      "find": "byte 0 <<< 24",
+      "replace": "byte 0 <<< 16"
+    },
+    {
+      "name": "legacy-lean-encode-word32",
+      "theorem": "link_encode_word32",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "EncodeWord32",
+      "find": "word.extractLsb' 24 8",
+      "replace": "word.extractLsb' 16 8"
+    },
+    {
+      "name": "legacy-lean-extent-fits",
+      "theorem": "link_extent_fits",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "ExtentFits",
+      "find": "sequence ≤ boundary",
+      "replace": "sequence < boundary"
+    },
+    {
+      "name": "legacy-lean-extent-wire",
+      "theorem": "link_extent_wire",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "ExtentWire",
+      "find": "++ offset ++ length",
+      "replace": "++ length ++ offset"
+    },
+    {
+      "name": "legacy-lean-fragment-wire",
+      "theorem": "link_fragment_wire",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "FragmentWire",
+      "find": "stream ++ [flags]",
+      "replace": "[flags] ++ stream"
+    },
+    {
+      "name": "legacy-lean-frame-body-fits",
+      "theorem": "link_frame_body_fits",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "FrameBodyFits",
+      "find": "8 + length ≤ remaining",
+      "replace": "length ≤ remaining"
+    },
+    {
+      "name": "legacy-lean-frame-decode-wire",
+      "theorem": "link_frame_decode_wire",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "FrameDecodeWire",
+      "find": "stored = actual",
+      "replace": "stored ≤ actual"
+    },
+    {
+      "name": "legacy-lean-frame-wire",
+      "theorem": "link_frame_wire",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "FrameWire",
+      "find": "word (crc body) ++ body",
+      "replace": "body ++ word (crc body)"
+    },
+    {
+      "name": "legacy-lean-next-record-at",
+      "theorem": "link_next_record_at",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "NextRecord",
+      "find": "atLsn < 18446744073709551615",
+      "replace": "atLsn ≤ 18446744073709551615"
+    },
+    {
+      "name": "legacy-lean-place-extent",
+      "theorem": "link_place_extent",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "PlaceExtent",
+      "find": "some (length, offset + length)",
+      "replace": "some (length, offset)"
+    },
+    {
+      "name": "legacy-lean-publication",
+      "theorem": "link_publication",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "PublicationOrder",
+      "find": "events.foldlM",
+      "replace": "(events.drop 1).foldlM"
+    },
+    {
+      "name": "legacy-lean-replay-routes",
+      "theorem": "link_replay_routes",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "ReplayRoute",
+      "find": " ∧ hasIdentity = isSeal",
+      "replace": ""
+    },
+    {
+      "name": "legacy-lean-replayable-prefix",
+      "theorem": "link_replayable_prefix",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "durablePrefix",
+      "find": "(newest = true ∨ endOffset = bytes.length)",
+      "replace": "endOffset = bytes.length"
+    },
+    {
+      "name": "legacy-lean-round-publication",
+      "theorem": "link_round_publication",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "RoundPublicationOrder",
+      "find": ".publishEnd, .sign, .wakeReaders, .reply",
+      "replace": ".publishEnd, .reply, .sign, .wakeReaders"
+    },
+    {
+      "name": "legacy-lean-stream-index-wire",
+      "theorem": "link_stream_index_wire",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWAL.lean",
+      "isolate": "StreamIndexWire",
+      "find": "++ retained ++ staged",
+      "replace": "++ staged ++ retained"
+    }
+  ],
+  "stream_writer": [
+    {
+      "name": "legacy-lean-accepted-tail",
+      "theorem": "link_accepted_tail",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWriter.lean",
+      "isolate": "AcceptedTail",
+      "find": "max (min tail issued) last",
+      "replace": "max tail last"
+    },
+    {
+      "name": "legacy-lean-append-head",
+      "theorem": "link_append_head",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWriter.lean",
+      "isolate": "AppendHead",
+      "find": "min head last",
+      "replace": "max head last"
+    },
+    {
+      "name": "legacy-lean-can-sync-from",
+      "theorem": "link_can_sync_from",
+      "file": "verification/lean/Logkeeper/Legacy/StreamWriter.lean",
+      "isolate": "SyncStart",
+      "find": " ∧ (floor = start ∨ matched = true)",
+      "replace": ""
+    },
+    {
+      "name": "legacy-lean-acknowledged",
+      "theorem": "link_acknowledged",
+      "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+      "isolate": "QuorumAccepted",
+      "find": ".durable.votes ⟨epoch, held⟩",
+      "replace": ".durable.votes ⟨epoch + 1, held⟩"
+    },
+    {
+      "name": "legacy-lean-eligible-sample",
+      "theorem": "link_eligible_sample",
+      "file": "verification/lean/Logkeeper/Legacy/StreamHead.lean",
+      "isolate": "EligibleSample",
+      "find": " ∧ synced = highest",
+      "replace": ""
+    },
+    {
+      "name": "legacy-lean-fresh-sample",
+      "theorem": "link_fresh_sample",
+      "file": "verification/lean/Logkeeper/Legacy/StreamHead.lean",
+      "isolate": "FreshSample",
+      "find": "opened < sent",
+      "replace": "opened ≤ sent"
+    },
+    {
+      "name": "legacy-lean-head-quorum",
+      "theorem": "link_head_quorum",
+      "file": "verification/lean/Logkeeper/Legacy/StreamHead.lean",
+      "isolate": "HeadQuorum",
+      "find": "2 ≤ count",
+      "replace": "1 ≤ count"
+    },
+    {
+      "name": "legacy-lean-sample-index",
+      "theorem": "link_sample_index",
+      "file": "verification/lean/Logkeeper/Legacy/StreamHead.lean",
+      "isolate": "SampleIndex",
+      "find": "max a b",
+      "replace": "min a b"
+    },
+    {
+      "name": "legacy-lean-outranks",
+      "theorem": "link_outranks",
+      "file": "verification/lean/Logkeeper/Legacy/StreamReconfiguration.lean",
+      "isolate": "SealRankBelow",
+      "find": "∧ RankBelow a b",
+      "replace": "∧ tail a < tail b"
+    }
+  ]
+}

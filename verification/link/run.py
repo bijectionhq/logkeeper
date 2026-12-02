@@ -93,7 +93,10 @@ class Area:
         self.name = path.name
         self.specs = json.loads((path / "specs.json").read_text())
         self.types = self.specs.pop("types", {})
-        self.controls = json.loads((path / "controls.json").read_text())
+        self.controls = [
+            *json.loads((path / "controls.json").read_text()),
+            *getattr(project.generators, "CONTROLS", {}).get(self.name, ()),
+        ]
         self.package_path = project.module_path / "Areas" / self.name
         self.equivalences = self.package_path / "Equivalences.lean"
         self.module = f"{project.namespace}.Areas.{self.name}.Equivalences"
@@ -239,6 +242,56 @@ def audit_source(project, areas):
     return sum(Path(path).name in {"laws.rs", "proof.rs"} for path, _ in rows)
 
 
+def registered_links(project, areas):
+    links = [(f"{area}.{theorem}", f"{area}.{name}", reference)
+             for area, _, name, reference, theorem in bindings(areas) if reference is not None]
+    return links + list(getattr(project.generators, "LINKS", ()))
+
+
+def audit_registry(project, areas, require_floor):
+    names = set()
+    for theorem, _, _ in registered_links(project, areas):
+        if theorem in names:
+            raise ValueError(f"duplicate link {theorem}")
+        names.add(theorem)
+
+    sides = {"Verus", "Lean"}
+    coverage = {theorem: set() for theorem in names}
+    for area in areas:
+        for control in area.controls:
+            theorem = f"{area.name}.{control['theorem']}"
+            if theorem in coverage:
+                side = "Lean" if control["file"].endswith(".lean") else "Verus"
+                coverage[theorem].add(side)
+
+    manifest = project.link / "required.json"
+    floor = json.loads(manifest.read_text()) if manifest.is_file() else {}
+    required = {f"{area}.{theorem}" for area, theorems in floor.get("required", {}).items()
+                for theorem in theorems}
+    pending = {f"{area}.{theorem}" for area, theorems in floor.get("pending", {}).items()
+               for theorem in theorems}
+    missing = (required | pending) - names
+    unpaired = {theorem: sides - found for theorem, found in coverage.items() if found != sides}
+    errors = []
+    logkeeper = project.namespace == DEFAULT_NAMESPACE and (project.root / "verification/kernel/DECISIONS.md").is_file()
+    if (require_floor or logkeeper) and not (required | pending):
+        errors.append(f"D.4 gate link floor is absent from {manifest}")
+    if missing:
+        message = "Missing D.4 gate links:\n" + "\n".join(f"  {theorem}" for theorem in sorted(missing))
+        if require_floor or missing & required:
+            errors.append(message)
+        else:
+            print(message, file=sys.stderr, flush=True)
+    if unpaired:
+        errors.append("Missing link controls:\n" + "\n".join(
+            f"  {theorem}: {', '.join(sorted(unpaired[theorem]))}" for theorem in sorted(unpaired)
+        ))
+    if errors:
+        raise ValueError("\n".join(errors))
+    if required and not missing:
+        print("D.4 gate link floor present", flush=True)
+
+
 def audit_module(project, areas):
     """Require real theorems whose statements link the two named definitions."""
     lines = [
@@ -256,9 +309,7 @@ def audit_module(project, areas):
         "  unless axioms.all (allowed.contains ·) do",
         '    throwError "nonstandard axiom in {proof}: {axioms}"',
     ]
-    links = [(f"{area}.{theorem}", f"{area}.{name}", reference)
-             for area, _, name, reference, theorem in bindings(areas) if reference is not None]
-    links.extend(getattr(project.generators, "LINKS", ()))
+    links = registered_links(project, areas)
     checks = (*links, *getattr(project.generators, "AUXILIARY_CHECKS", ()))
     for theorem, definition, reference in checks:
         proof = f"{project.namespace}.{theorem}"
@@ -297,29 +348,63 @@ def replace_once(value, old, new, label):
     return value.replace(old, new, 1)
 
 
-def theorem_range(name, area, contents):
+def theorem_source(name, area, contents):
     match = re.search(
-        rf"^theorem {re.escape(name)}\b[\s\S]*?(?=^(?:(?:private )?(?:theorem|def|lemma|example|end)\b)|\Z)",
+        rf"^theorem {re.escape(name)}\b[\s\S]*?"
+        r"(?=^(?:(?:private )?(?:theorem|def|lemma|example|namespace|section|end)\b|/--|/-!)|\Z)",
         contents, re.M,
     )
     if match is None:
         raise ValueError(f"could not locate {area}.{name}")
-    start = contents.index(f"theorem {name}", match.start(), match.end())
-    return contents.count("\n", 0, start) + 1, contents.count("\n", 0, match.end()) + 1
+    return match.span()
 
 
-def reject_at(lake, package, area, theorem, equivalences, targets):
+def isolated_control(original, equivalences, area, control):
+    """Test a changed model definition without rebuilding its proof clients against it."""
+    definition = control["isolate"]
+    match = re.search(rf"^def {re.escape(definition)}(?=\s)[\s\S]*?(?=^\S|\Z)", original, re.M)
+    if match is None:
+        raise ValueError(f"{control['name']}: cannot locate definition {definition}")
+
+    declaration = match.group().rstrip()
+    changed = replace_once(declaration, control["find"], control["replace"], control["name"])
+    short_name = definition.rsplit(".", 1)[-1]
+    start, stop = theorem_source(control["theorem"], area.name, equivalences)
+    qualifier = r"(?<=\.)" if short_name != definition else r"(?<![\w'])"
+    reference = re.compile(rf"{qualifier}{re.escape(short_name)}(?![\w'])")
+    theorem = equivalences[start:stop].rstrip()
+    if not reference.search(theorem):
+        raise ValueError(f"{control['name']}: {definition} is absent from {control['theorem']}")
+
+    definitions = []
+    proof = equivalences[:stop].rstrip() + "\n\n"
+    # Check the same substitution with unchanged semantics before accepting a rejection.
+    for scope, body in (("LinkControlBaseline", declaration), ("LinkControl", changed)):
+        shadow = f"{short_name}_{scope}"
+        qualified = definition.removesuffix(short_name) + shadow
+        # An abbreviation lets Lean infer Decidable for the publication predicates.
+        definitions.append("set_option linter.unusedVariables false in\n"
+                           f"abbrev {qualified}{body[len('def ' + definition):]}\n\n")
+        proof += f"namespace {scope}\n\n"
+        line = proof.count("\n") + 1
+        proof += reference.sub(shadow, theorem) + f"\n\nend {scope}\n\n"
+    mutated = original[:match.end()] + "".join(definitions) + original[match.end():]
+    return mutated, proof + equivalences[stop:], (line, line + theorem.count("\n") + 1)
+
+
+def reject_at(lake, package, area, theorem, lines, targets):
     # First verify that the mutated source and all prerequisites still elaborate.
     build(lake, package, *targets)
     result = run(lake, package, "env", "lean", "--json", str(area.equivalences))
-    start, stop = theorem_range(theorem, area.name, equivalences)
+    start, stop = lines
     messages = [json.loads(line) for line in result.stdout.splitlines()]
     errors = [m for m in messages if m["severity"] == "error"]
+    proof = (package / area.equivalences).resolve()
     if (result.returncode == 0 or not errors or result.stderr or
-            not all(Path(m["fileName"]).name == "Equivalences.lean" and
+            not all((package / m["fileName"]).resolve() == proof and
                     start <= m["pos"]["line"] < stop and
                     m["data"].startswith(("unsolved goals", "Tactic `", "Type mismatch",
-                                               "Application type mismatch",
+                                               "Application type mismatch", "Not a definitional equality",
                                                "'change' tactic failed", "omega could not prove the goal"))
                     for m in errors)):
         raise ValueError(f"expected rejection only at {area.name}.{theorem}\n{result.stdout}{result.stderr}")
@@ -335,9 +420,9 @@ def check_controls(lake, package, baseline, project, areas):
         for control in area.controls:
             path = control["file"]
             original = (project.root / path).read_text()
-            mutated = original
-            for edit in control.get("edits", [control]):
-                mutated = replace_once(mutated, edit["find"], edit["replace"], control["name"])
+            proof = equivalences
+            start, stop = theorem_source(control["theorem"], area.name, proof)
+            lines = (proof.count("\n", 0, start) + 1, proof.count("\n", 0, stop) + 1)
             if path.endswith(".lean"):
                 relative = area.lean_target(path)
                 if relative == area.equivalences:
@@ -346,20 +431,38 @@ def check_controls(lake, package, baseline, project, areas):
                 targets = (*imports, ".".join(relative.with_suffix("").parts))
             else:
                 target = verus_module
-                mutated = generate(project, areas, {path: mutated})
-                original = baseline
                 targets = (*imports, f"{project.namespace}.Verus")
+
+            if "isolate" in control:
+                if target == verus_module:
+                    raise ValueError(f"{control['name']}: isolate requires a Lean source")
+                mutated, proof, lines = isolated_control(original, proof, area, control)
+            else:
+                mutated = original
+                for edit in control.get("edits", [control]):
+                    mutated = replace_once(mutated, edit["find"], edit["replace"], control["name"])
+                if target == verus_module:
+                    mutated = generate(project, areas, {path: mutated})
+                    original = baseline
+
             target.write_text(mutated)
+            proof_path = package / area.equivalences
+            if proof != equivalences:
+                proof_path.write_text(proof)
             try:
-                reject_at(lake, package, area, control["theorem"], equivalences, tuple(dict.fromkeys(targets)))
+                reject_at(lake, package, area, control["theorem"], lines, tuple(dict.fromkeys(targets)))
             finally:
                 target.write_text(original)
+                if proof != equivalences:
+                    proof_path.write_text(equivalences)
             print(f'{control["name"]}: rejected at {area.name}.{control["theorem"]}', flush=True)
     return sum(len(area.controls) for area in areas)
 
 
-def check_project(project, lake, emit=False):
+def check_project(project, lake, emit=False, require_floor=False):
     areas = load_areas(project)
+    if not emit:
+        audit_registry(project, areas, require_floor)
     verus = generate(project, areas)
     if emit:
         print(verus, end="")
@@ -390,6 +493,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--emit", action="store_true", help="write the generated definitions to stdout")
     mode.add_argument("--selftest", action="store_true", help="check a standalone portable link fixture")
+    mode.add_argument("--check-coverage", action="store_true", help="require the complete D.4 link floor")
     parser.add_argument("--lake", default=str(Path.home() / ".elan/bin/lake"))
     parser.add_argument("--package", type=Path, default=root / "verification/lean", help="Lean Lake package")
     parser.add_argument("--namespace", default=DEFAULT_NAMESPACE, help="namespace of the generated Lean modules")
@@ -410,7 +514,7 @@ def main(argv=None):
         adapter = stock
     generators = load_generators(Path(adapter).resolve()) if adapter and adapter != "none" else None
     project = Project(root, LINK, args.package.resolve(), args.namespace, args.root_import, generators)
-    check_project(project, args.lake, args.emit)
+    check_project(project, args.lake, args.emit, args.check_coverage)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
 """Logkeeper's temporary legacy WAL and Append projections."""
 
+import json
+from pathlib import Path
+
 from append_wire import generated_append_wire
 from stream_wal import generated_publication, generated_words
 
@@ -20,6 +23,7 @@ LINKS = tuple(
 AUXILIARY_CHECKS = (
     ("stream_wal.linked_wal_replays", "stream_wal.frame_wire", "Logkeeper.Legacy.StreamWAL.byteFrame"),
 )
+CONTROLS = json.loads(Path(__file__).with_name("legacy_controls.json").read_text())
 
 
 def generate(read):
