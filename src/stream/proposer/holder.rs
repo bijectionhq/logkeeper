@@ -272,6 +272,7 @@ mod machine {
         Accept(Accept),
         Join,
         Promise,
+        RefreshPromise,
         Trim(Lsn),
     }
 
@@ -336,13 +337,13 @@ mod machine {
     pub(crate) struct Holder<P> {
         genesis: Genesis,
         ballot: Ballot,
+        guard: Guard,
         issued: Vec<KernelEntry<P>>,
         prefix: Prefix,
         records: Vec<u64>,
         moves: Vec<(u64, Vec<Ensemble>)>,
         first_own_lsn: Lsn,
         floor: Lsn,
-        inherited: u64,
         seal_cut: u64,
         chosen: u64,
         published: u64,
@@ -359,6 +360,7 @@ mod machine {
         pub(crate) fn install(
             genesis: Genesis,
             ballot: Ballot,
+            guard: Guard,
             seed: Vec<KernelEntry<P>>,
             inherited: u64,
             floor: Lsn,
@@ -369,12 +371,12 @@ mod machine {
                 prefix: Prefix::from_genesis(&genesis),
                 genesis,
                 ballot,
+                guard,
                 issued: Vec::new(),
                 records: Vec::new(),
                 moves: Vec::new(),
                 first_own_lsn: Lsn(0),
                 floor,
-                inherited,
                 seal_cut: 0,
                 chosen: inherited,
                 published: inherited,
@@ -439,12 +441,6 @@ mod machine {
 
         pub(crate) fn ensemble(&self) -> &Ensemble {
             &self.prefix.ensemble
-        }
-
-        pub(crate) fn add_promise(&mut self, keeper: KeeperId, promise: Promise) {
-            self.lanes
-                .entry(keeper)
-                .or_insert_with(|| Lane::promised(promise));
         }
 
         pub(crate) fn has_pending_send(&self) -> bool {
@@ -819,6 +815,35 @@ mod machine {
                     .is_some_and(|movement| movement.keeper == keeper)
         }
 
+        /// A live member can return after missing the seal's promise round.
+        /// Maintenance retries the open ballot outside the move protocol.
+        fn refresh_promises(&mut self, sends: &mut Vec<(KeeperId, KRequest<P>)>) {
+            if self.published < self.seal_cut || self.moving.is_some() {
+                return;
+            }
+            for (member, _) in &self.prefix.ensemble {
+                let lane = self.lanes.entry(member.keeper).or_default();
+                if lane.promised
+                    || lane.flight.is_some()
+                    || matches!(
+                        lane.vote,
+                        Some(Vote::Fenced(_) | Vote::Unauthorized | Vote::Missing)
+                    )
+                {
+                    continue;
+                }
+                lane.flight = Some(Flight::RefreshPromise);
+                lane.vote = None;
+                sends.push((
+                    member.keeper,
+                    KRequest::Promise {
+                        b: self.ballot,
+                        guard: self.guard,
+                    },
+                ));
+            }
+        }
+
         fn accept_request(
             &self,
             lane: &Lane,
@@ -983,6 +1008,7 @@ mod machine {
                 .ensemble
                 .iter()
                 .any(|(member, _)| member.keeper == keeper);
+            let issued = self.len();
             let Some(lane) = self.lanes.get_mut(&keeper) else {
                 return;
             };
@@ -1023,6 +1049,14 @@ mod machine {
                         lane.floor = floor.0;
                     }
                 }
+                (Flight::RefreshPromise, Some(KReply::Promised { cut, floor, .. }))
+                    if cut <= issued && floor.0 > 0 =>
+                {
+                    lane.promised = true;
+                    lane.start = cut;
+                    lane.floor = floor.0;
+                }
+                (Flight::RefreshPromise, _) => {}
                 (Flight::Accept(accept), Some(KReply::Accepted { len }))
                     if len >= accept.entries.end =>
                 {
@@ -1063,15 +1097,9 @@ mod machine {
         fn outcome(&self, operation: &Operation) -> Option<Result<Success, Failure>> {
             match operation {
                 Operation::Append { span, last } => {
-                    if ticket_ready(span.end, self.chosen, self.published)
-                        && (span.start.max(self.inherited)..span.end).all(|index| {
-                            self.majorities(index, |keeper| {
-                                self.lanes
-                                    .get(&keeper)
-                                    .is_some_and(|lane| lane.published >= span.end)
-                            })
-                        })
-                    {
+                    // Publication has already checked each entry against
+                    // its own voters, including both sides of any move link.
+                    if ticket_ready(span.end, self.chosen, self.published) {
                         return Some(Ok(Success::Appended(*last)));
                     }
                     let ensemble = &self.voters(fence_position(span.start, span.end - 1))[0];
@@ -1232,6 +1260,7 @@ mod machine {
                             lane.retry = false;
                         }
                     }
+                    self.refresh_promises(&mut sends);
                 }
                 HolderEvent::Round(RoundEvent::Start) => {}
                 HolderEvent::Submit {

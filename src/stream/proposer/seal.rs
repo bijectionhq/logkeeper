@@ -555,6 +555,7 @@ mod machine {
             Holder::install(
                 self.known.genesis.clone(),
                 self.ballot,
+                self.guard,
                 seed,
                 inherited,
                 floor,
@@ -746,6 +747,10 @@ pub(crate) mod machine_tests {
     }
 
     fn opened() -> (Keepers, Holder<Payload>) {
+        open_with_missing(None)
+    }
+
+    fn open_with_missing(missing: Option<KeeperId>) -> (Keepers, Holder<Payload>) {
         let genesis = genesis();
         let mut keepers = Keepers::create(&genesis);
         let ballot = ballot(1);
@@ -786,7 +791,12 @@ pub(crate) mod machine_tests {
             if matches!(request, KRequest::Accept { .. }) {
                 accept_count += 1;
             }
-            effects = seal.advance(RoundEvent::Reply(keeper, keepers.reply(keeper, request)));
+            let event = if missing == Some(keeper) {
+                RoundEvent::Expired(keeper)
+            } else {
+                RoundEvent::Reply(keeper, keepers.reply(keeper, request))
+            };
+            effects = seal.advance(event);
         }
         assert!(accept_count >= 4);
         let mut holder = installed.unwrap();
@@ -860,6 +870,7 @@ pub(crate) mod machine_tests {
         let mut appended = false;
         let mut trimmed = false;
         let mut moved = false;
+        let mut retried = false;
         let mut learner_ready = false;
         let mut learner_received_floor = false;
         for _ in 0..50 {
@@ -878,6 +889,10 @@ pub(crate) mod machine_tests {
                         ticket: 3,
                         result: Ok(Success::Trimmed),
                     }) => trimmed = true,
+                    Effects::Resolve(HolderOutcome {
+                        ticket: 4,
+                        result: Ok(Success::Appended(Lsn(3))),
+                    }) => retried = true,
                     _ => panic!("expected a committed change"),
                 }
             }
@@ -900,6 +915,15 @@ pub(crate) mod machine_tests {
                     assert!(!effects.is_empty());
                     continue;
                 }
+                if moved && !retried {
+                    effects = holder.advance(HolderEvent::Submit {
+                        ticket: 4,
+                        at: Lsn(2),
+                        records: vec![vec![32], vec![33]],
+                    });
+                    assert!(!effects.is_empty());
+                    continue;
+                }
                 break;
             };
             if matches!(request, KRequest::Promise { .. } | KRequest::Join { .. }) {
@@ -915,14 +939,18 @@ pub(crate) mod machine_tests {
             {
                 learner_received_floor = true;
             }
+            if moved && keeper == KeeperId(1) {
+                effects = holder.advance(HolderEvent::Round(RoundEvent::Expired(keeper)));
+                continue;
+            }
             let reply = keepers.reply(keeper, request);
             if keeper == KeeperId(4) && matches!(reply, KReply::Accepted { len: 3.. }) {
                 learner_ready = true;
             }
             effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)));
         }
-        assert!(appended && trimmed && learner_ready && learner_received_floor && moved);
-        assert_eq!(holder.published_head(), Lsn(2));
+        assert!(appended && trimmed && learner_ready && learner_received_floor && moved && retried);
+        assert_eq!(holder.published_head(), Lsn(3));
         assert_eq!(holder.ensemble()[2], member(4));
     }
 
@@ -998,6 +1026,58 @@ pub(crate) mod machine_tests {
         assert!(
             matches!(install.as_slice(), [Effects::Send(batch)] if !batch.is_empty() && batch.iter().all(|(_, req)| matches!(req, KRequest::Accept { .. })))
         );
+    }
+
+    #[test]
+    fn the_open_ballot_recovers_a_member_that_missed_its_promise() {
+        let returning = KeeperId(3);
+        let (mut keepers, mut holder) = open_with_missing(Some(returning));
+        let active = holder.ballot();
+        let retry = holder.advance(HolderEvent::Round(RoundEvent::Timer));
+        let [Effects::Send(batch)] = retry.as_slice() else {
+            panic!("expected a returning lane")
+        };
+        assert!(
+            matches!(batch.as_slice(), [(keeper, KRequest::Promise { b, guard: Guard::None })]
+            if *keeper == returning && *b == active)
+        );
+        let mut pending = VecDeque::from(batch.clone());
+        while let Some((keeper, request)) = pending.pop_front() {
+            for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                keeper,
+                keepers.reply(keeper, request),
+            ))) {
+                let Effects::Send(batch) = effect else {
+                    panic!("maintenance has no waiter")
+                };
+                pending.extend(batch);
+            }
+        }
+        let mut effects = holder.advance(HolderEvent::Submit {
+            ticket: 21,
+            at: Lsn(1),
+            records: vec![vec![37]],
+        });
+        for _ in 0..50 {
+            for effect in effects.drain(..) {
+                match effect {
+                    Effects::Send(batch) => pending.extend(batch),
+                    Effects::Resolve(HolderOutcome {
+                        ticket: 21,
+                        result: Ok(Success::Appended(Lsn(1))),
+                    }) => return,
+                    _ => panic!("the recovered majority should publish"),
+                }
+            }
+            let (keeper, request) = pending.pop_front().unwrap();
+            let event = if keeper == KeeperId(1) {
+                RoundEvent::Expired(keeper)
+            } else {
+                RoundEvent::Reply(keeper, keepers.reply(keeper, request))
+            };
+            effects = holder.advance(HolderEvent::Round(event));
+        }
+        panic!("the recovered majority did not publish");
     }
 
     #[test]
