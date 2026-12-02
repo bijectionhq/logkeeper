@@ -5,6 +5,7 @@ mod chain;
 mod checkpoint;
 mod checkpoint_bytes;
 pub mod durability;
+pub mod kernel;
 mod ledger;
 mod membership;
 #[cfg(feature = "stream")]
