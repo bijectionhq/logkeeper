@@ -33,6 +33,11 @@
       "link_valid_next",
       "link_voters"
     ],
+    "kernel_holder": [
+      "link_holder_barrier_ready",
+      "link_holder_chosen",
+      "link_holder_refusal"
+    ],
     "kernel_keeper": [
       "link_accept_admits",
       "link_authorized",
@@ -46,6 +51,15 @@
       "link_step",
       "link_tenure_admits",
       "link_trim_admits"
+    ],
+    "kernel_outcome": [
+      "link_fenced_current",
+      "link_outcome_classify",
+      "link_reports_active"
+    ],
+    "kernel_seal": [
+      "link_seal_phase_next",
+      "link_seal_report"
     ],
     "stream_accept_wire": [
       "link_accept_layout"
@@ -61,6 +75,10 @@
       "link_gate_release",
       "link_may_discard",
       "link_reserve_admits"
+    ],
+    "stream_proposer": [
+      "link_observe_result",
+      "link_ticket_measure"
     ],
     "stream_repair": [
       "link_decide_reports",
@@ -95,24 +113,5 @@
       "link_accept_bound"
     ]
   },
-  "pending": {
-    "kernel_holder": [
-      "link_holder_barrier_ready",
-      "link_holder_chosen",
-      "link_holder_refusal"
-    ],
-    "kernel_outcome": [
-      "link_fenced_current",
-      "link_outcome_classify",
-      "link_reports_active"
-    ],
-    "kernel_seal": [
-      "link_seal_phase_next",
-      "link_seal_report"
-    ],
-    "stream_proposer": [
-      "link_observe_result",
-      "link_ticket_measure"
-    ]
-  }
+  "pending": {}
 }
