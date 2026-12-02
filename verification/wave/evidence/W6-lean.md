@@ -3,6 +3,7 @@
 - Commit: `dcf0a8642c51f4f0768e190b7aced1c12b0314e2`
 - Host: `sachas-mini`
 - Result: **passed**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W6/dcf0a8642c51f4f0768e190b7aced1c12b0314e2/W6-lean-tem9ibg7/`
 
 | Command | Exit | Duration | Outcome | Log |
