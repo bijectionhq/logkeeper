@@ -47,6 +47,12 @@
       "link_tenure_admits",
       "link_trim_admits"
     ],
+    "stream_repair": [
+      "link_decide_reports",
+      "link_decide_retries",
+      "link_decide_seals",
+      "link_due"
+    ],
     "stream_wal": [
       "link_append_reader",
       "link_append_wal_writer",
@@ -67,6 +73,9 @@
       "link_replayable_prefix",
       "link_round_publication",
       "link_stream_index_wire"
+    ],
+    "time_stamp": [
+      "link_accept_bound"
     ]
   },
   "pending": {
@@ -103,18 +112,9 @@
       "link_observe_result",
       "link_ticket_measure"
     ],
-    "stream_repair": [
-      "link_decide_reports",
-      "link_decide_retries",
-      "link_decide_seals",
-      "link_due"
-    ],
     "stream_wal": [
       "link_classify",
       "link_durable_end_wire"
-    ],
-    "time_stamp": [
-      "link_accept_bound"
     ]
   }
 }
