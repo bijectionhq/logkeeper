@@ -56,9 +56,14 @@ class PayloadSize (Payload : Type) where
 
 instance : PayloadSize ByteArray := ⟨ByteArray.size⟩
 
+inductive Guard where
+  | none
+  | quiet (ms : Nat)
+  deriving DecidableEq, Repr
+
 inductive KRequest (Payload : Type) where
   | join (genesis : Genesis) (role : JoinRole)
-  | promise (b : Ballot)
+  | promise (b : Ballot) (guard : Guard)
   | accept (b : Ballot) (start : Nat) (entries : List (Entry Payload)) (cut : Nat) (floor : Lsn)
   | fetch (b : Ballot) (fromIdx max : Nat)
   | trim (b : Ballot) (through : Nat)
@@ -104,12 +109,18 @@ def FenceAdmits (promised : Option Ballot) (b : Ballot) : Prop :=
 instance (promised : Option Ballot) (b : Ballot) : Decidable (FenceAdmits promised b) :=
   inferInstanceAs (Decidable (_ ∨ _ ∨ _))
 
-def GuardAdmits (promised : Option Ballot) (b : Ballot) (idleMs quietMs : Nat) : Prop :=
-  promised = none ∨ promised = some b ∨ b.tenure = .writer ∨ quietMs ≤ idleMs
+def GuardAdmits (promised : Option Ballot) (b : Ballot) (guard : Guard)
+    (idleMs quietMs : Nat) : Prop :=
+  promised = none ∨ promised = some b ∨
+    match b.tenure, guard with
+    | .writer, .none => True
+    | .writer, .quiet ms => ms ≤ idleMs
+    | .custody, _ => quietMs ≤ idleMs
 
-instance (promised : Option Ballot) (b : Ballot) (idleMs quietMs : Nat) :
-    Decidable (GuardAdmits promised b idleMs quietMs) :=
-  inferInstanceAs (Decidable (_ ∨ _ ∨ _ ∨ _))
+instance (promised : Option Ballot) (b : Ballot) (guard : Guard) (idleMs quietMs : Nat) :
+    Decidable (GuardAdmits promised b guard idleMs quietMs) := by
+  unfold GuardAdmits
+  cases b.tenure <;> cases guard <;> infer_instance
 
 namespace Keeper
 
@@ -148,11 +159,15 @@ def join (life : Life Payload) (genesis : Genesis) (role : JoinRole) (ctx : Ctx)
         else
           reply life .notMember
 
-def promise (guarded : Bool) (state : Sigma Payload) (b : Ballot) (ctx : Ctx) : Result Payload :=
+def guardRefusal (b : Ballot) (quietMs : Nat) : KReply Payload :=
+  if b.tenure = .writer then .busy else .active quietMs
+
+def promise (guarded : Bool) (state : Sigma Payload) (b : Ballot) (guard : Guard)
+    (ctx : Ctx) : Result Payload :=
   if ¬Authorized ctx b then reply (.live state) .unauthorized
   else if ¬FenceAdmits state.promised b then reply (.live state) (.fenced state.promised)
-  else if guarded && !decide (GuardAdmits state.promised b ctx.idleMs state.params.quietMs) then
-    reply (.live state) (.active state.params.quietMs)
+  else if guarded && !decide (GuardAdmits state.promised b guard ctx.idleMs state.params.quietMs) then
+    reply (.live state) (guardRefusal b state.params.quietMs)
   else
     (.live {state with promised := some b},
       .promised state.synced state.log.length state.cut state.floor, true)
@@ -275,7 +290,7 @@ def stepWithGuard [DecidableEq Payload] [PayloadSize Payload] (guarded : Bool) (
   | .join genesis role, _ => join life genesis role ctx
   | _, .absent | _, .gone => reply life .gone
   | _, .departed _ => reply life .departed
-  | .promise b, .live state => promise guarded state b ctx
+  | .promise b guard, .live state => promise guarded state b guard ctx
   | .accept b start entries cut floor, .live state => accept state b start entries cut floor ctx
   | .fetch b fromIdx maxEntries, .live state => fetch state b fromIdx maxEntries ctx
   | .trim b through, .live state => trim state b through ctx

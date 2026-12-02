@@ -40,7 +40,7 @@ private def joined (keeper : KeeperId) : Life Nat :=
   step keeper .absent (.join (genesis 3) .create)
 
 private def firstVote (keeper : KeeperId) : Life Nat :=
-  let promised := step keeper (joined keeper) (.promise (ballot 1))
+  let promised := step keeper (joined keeper) (.promise (ballot 1) .none)
   let sealed := step keeper promised (.accept (ballot 1) 0 [sealEntry 1 0] 0 1)
   let published := step keeper sealed (.accept (ballot 1) 1 [] 1 1)
   step keeper published (.accept (ballot 1) 1 [.record 10] 1 1)
@@ -72,12 +72,12 @@ def partialSeedFork : Bool :=
   let a := firstVote 0
   let b := firstVote 1
   let c := joined 2
-  let promisedA := step 0 a (.promise (ballot 2))
-  let promisedC := step 2 c (.promise (ballot 2))
+  let promisedA := step 0 a (.promise (ballot 2) .none)
+  let promisedC := step 2 c (.promise (ballot 2) .none)
   let winner2 := if older promisedA promisedC then promisedC else promisedA
   let c := step 2 promisedC (.accept (ballot 2) 0 ((log winner2).take 1) 1 1)
-  let a3 := step 0 promisedA (.promise (ballot 3))
-  let c3 := step 2 c (.promise (ballot 3))
+  let a3 := step 0 promisedA (.promise (ballot 3) .none)
+  let c3 := step 2 c (.promise (ballot 3) .none)
   let winner3 := if older a3 c3 then c3 else a3
   let history3 := log winner3 ++ [sealEntry 3 (records (log winner3)).length]
   let a3 := step 0 a3 (.accept (ballot 3) 1 (history3.drop 1) 1 1)
@@ -88,6 +88,10 @@ def partialSeedFork : Bool :=
     !(first.isPrefixOf history3) && !(history3.isPrefixOf first)
 
 theorem partial_seed_preserves_chosen : partialSeedFork = false := by decide
+
+theorem writer_guard_uses_requested_duration :
+    (Keeper.step (firstVote 0) (.promise (ballot 2) (.quiet 20_000))
+      {ctx 0 with idleMs := 10_000}).2.1 = .busy := by decide
 
 private def canWrite (n losses : Nat) : Bool :=
   decide (majority n (n - losses))
