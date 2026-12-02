@@ -527,6 +527,36 @@ theorem projected_ended_append_ordinary (x : Logkeeper.Contract.Observed)
     reason (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
     (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
+/-- A Holder's Ended append remains valid at the committed tip after later
+keeper actions, including a new seal on the terminal stream. -/
+theorem projected_holder_ended_reply_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) {g : Genesis} {source current : System Logkeeper.Contract.Bytes}
+    {ballot : Ballot} {active : Holder.State Logkeeper.Contract.Bytes}
+    (reached : Reachable g source) (later : Steps g source current)
+    (held : HolderAt g source ballot active) (ticket first size floor : Nat) (batch : List Logkeeper.Contract.Bytes)
+    (done : (Holder.submit active ticket first batch).2 = [.resolve ticket (.refused (.ended size))])
+    (op : frame.work.call.op = .mut (.append active.ballot.epoch first batch))
+    (returned : frame.work.call.result = .err (.ended size))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) :
+    let atCut : Reachable g current := ⟨reached.1, reached.2.append later⟩
+    frame.before.state.stream = .live (projectLive current (committedTip atCut) floor) → frame.Ordinary x := by
+  intro atCut projection
+  obtain ⟨committed, terminal, positive, nonempty, extendsHead⟩ :=
+    holder_ended_append_committed held ticket first batch done
+  have sizeBefore : Holder.head active = size := committed_end_head reached committed terminal
+  have tip := committed_tip_spec atCut
+  obtain ⟨suffix, extended⟩ := tip.2 _ (committed_stable committed later)
+  have marker : endSize (links (committedTip atCut)) = some size := by
+    rw [← extended, links_append, endSize_append, terminal] <;> rfl
+  let live := projectLive current (committedTip atCut) floor
+  have sizeAfter : live.head = size := by
+    change (projectRecords 0 (committedTip atCut)).length = size
+    rw [records_projection_length]
+    exact committed_end_head atCut tip.1 marker
+  exact projected_ended_append_ordinary x frame live active.ballot.epoch first size batch projection marker
+    positive nonempty (by simpa only [sizeAfter, sizeBefore] using extendsHead) op returned whole inert outsideAdoption
+
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem acknowledged_records_extend {earlier later : Logkeeper.Contract.Stream} {epoch first : Nat}
     {batch : List Logkeeper.Contract.Bytes} (ordered : earlier.log <+: later.log)

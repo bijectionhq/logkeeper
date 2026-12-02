@@ -2770,6 +2770,66 @@ theorem impl_refused_submit_stutters {state : ImplState Payload} {b : Ballot}
     · simp [System.replace, same]
   simp [ImplState.submit, unchanged, submitKernel, issueRecords, records, holders]
 
+/-- A returned Ended append identifies the Holder's complete committed
+cut. The refused batch would add a record beyond that cut. -/
+theorem holder_ended_append_committed {g : Genesis} {kernel : System Payload} {b : Ballot}
+    {holder : Holder.State Payload} (evidence : HolderAt g kernel b holder)
+    (ticket first : Nat) (batch : List Payload) {size : Lsn}
+    (returned : (Holder.submit holder ticket first batch).2 = [.resolve ticket (.refused (.ended size))]) :
+    Committed g kernel holder.issued ∧ endSize (links holder.issued) = some size ∧
+      0 < first ∧ batch ≠ [] ∧ Holder.head holder < first + batch.length - 1 := by
+  have reasons : Holder.refusal holder first batch = some (.ended size) ∧
+      holder.issued.length ≤ Holder.published holder := by
+    unfold Holder.submit at returned
+    split at returned
+    · cases returned
+    · split at returned
+      · rename_i refusal known
+        split at returned
+        · rename_i permitted
+          cases returned
+          exact ⟨known, of_decide_eq_true permitted⟩
+        · cases returned
+      · split at returned <;> cases returned
+  have published := Nat.le_trans reasons.2 (Holder.published_le_chosen holder)
+  obtain ⟨winner, _, chosen⟩ := holder_chosen_committed evidence.publication.toHolderEvidence
+    (Nat.le_refl holder.issued.length) published
+  have author : holder.ballot.tenure = .writer := by
+    by_cases writer : holder.ballot.tenure = .writer
+    · exact writer
+    · have refused := reasons.1
+      simp [Holder.refusal, writer] at refused
+  have shape : (batch.isEmpty || decide (first = 0) || decide (first + batch.length - 1 ≥ 2 ^ 64 - 1)) = false := by
+    cases invalid : (batch.isEmpty || decide (first = 0) || decide (first + batch.length - 1 ≥ 2 ^ 64 - 1))
+    · rfl
+    · have refused := reasons.1
+      simp [Holder.refusal, author, invalid] at refused
+  have ⟨form, _⟩ := Bool.or_eq_false_iff.mp shape
+  obtain ⟨nonempty, position⟩ := Bool.or_eq_false_iff.mp form
+  have terminal : endSize (links holder.issued) = some size ∧
+      (batch.drop (min batch.length (Holder.head holder + 1 - first))).isEmpty = false := by
+    have refused := reasons.1
+    dsimp only [Holder.refusal] at refused
+    repeat' split at refused
+    all_goals cases refused
+    have observed : (if (batch.drop (min batch.length (Holder.head holder + 1 - first))).isEmpty then
+        none else endSize (links holder.issued)) = some size := by assumption
+    split at observed
+    · cases observed
+    · exact ⟨observed, Bool.eq_false_iff.mpr (by assumption)⟩
+  have beyond : Holder.head holder + 1 - first < batch.length := by
+    by_cases remaining : Holder.head holder + 1 - first < batch.length
+    · exact remaining
+    · have overlap := Nat.min_eq_left (Nat.le_of_not_gt remaining)
+      simp [overlap] at terminal
+  have reaches : Holder.head holder + 1 < first + batch.length := by
+    by_cases starts : first ≤ Holder.head holder + 1
+    · exact (Nat.sub_lt_iff_lt_add' starts).mp beyond
+    · exact Nat.lt_of_lt_of_le (Nat.lt_of_not_ge starts) (Nat.le_add_right _ _)
+  exact ⟨⟨winner, by simpa using chosen⟩, terminal.1,
+    Nat.zero_lt_of_ne_zero (of_decide_eq_false position), List.isEmpty_eq_false_iff.mp nonempty,
+    Nat.lt_sub_iff_add_lt.mpr reaches⟩
+
 theorem impl_submit_refines {g : Genesis} {state : ImplState Payload}
     (safe : Inv g state) (session actor : Nat) (b : Ballot)
     (holder : Holder.State Payload) (present : state.holders b = some holder)
