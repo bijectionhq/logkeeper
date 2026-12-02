@@ -40,3 +40,11 @@ Owner ruling `b7456098` replaces the size check with a source review and decisio
 - `run_decide_replay.py` matched 24 model fixtures and rejected the wrong-epoch control. It then matched all 1,549 decisions from the closing Rust simulations.
 
 The archived `15.log` is the retired size check from the original runner invocation. The shared runner still registers it. The W7 report requests the registration update from `w80-gate`.
+
+## Production timestamp bound recheck
+
+- Commit: `076363e30a4703eea251199fd1e9b9048cb19960`
+- Worktree changes: none
+- Command: `python3 verification/verus/run.py --verus "$LK_TOOLS/verus" time_stamp` under the wave semaphore
+
+The area and both controls landed in `17a2e7c6`. The harness imports `history/src/stamp.rs` and verifies the shipped `accept_bound` with its existing `verus_spec` contracts. The clean recheck verified eight functions. `NT1-accept-f-stamps` failed at the outer loop's entry invariant, and `NT1-count-duplicate-keeper` failed at the loop's preservation invariant. Both diagnostics refer to `accept_bound` in the production file.
