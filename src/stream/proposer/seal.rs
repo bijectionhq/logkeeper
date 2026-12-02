@@ -242,6 +242,14 @@ mod machine {
                 .last()
                 .map_or(0, |link| link.at.0.saturating_add(self.links.len() as u64))
         }
+
+        fn excludes_ballot(&self, requested: Ballot) -> bool {
+            self.links.iter().any(|link| {
+                matches!(link.kind, LinkKind::Seal { proposal, tenure }
+                    if requested.epoch < link.epoch || (requested.epoch == link.epoch
+                        && (requested.proposal != proposal || requested.tenure != tenure)))
+            })
+        }
     }
 
     /// Reply and expiry events belong to the keeper's currently outstanding
@@ -525,11 +533,13 @@ mod machine {
                     })
                 })
                 .collect();
-            let Some(first) = required.first() else {
+            if required.is_empty() {
                 return self.refuse(Failure::Unavailable);
-            };
-            if missing_majority(first, |keeper| {
-                self.lanes.get(&keeper).and_then(|lane| lane.vote)
+            }
+            if required.iter().any(|ensemble| {
+                missing_majority(ensemble, |keeper| {
+                    self.lanes.get(&keeper).and_then(|lane| lane.vote)
+                })
             }) {
                 self.done = true;
                 return vec![Effects::Locate];
@@ -567,6 +577,10 @@ mod machine {
                 })
                 .find(|result| *result != Failure::Unavailable)
                 .unwrap_or(Failure::Unavailable);
+            if matches!(failure, Failure::Fenced(_)) && !self.known.excludes_ballot(self.ballot) {
+                self.done = true;
+                return vec![Effects::Locate];
+            }
             self.refuse(failure)
         }
 
@@ -1018,6 +1032,7 @@ pub(crate) mod machine_tests {
         let mut moved = false;
         let mut retried = false;
         let mut learner_ready = false;
+        let mut learner_link_accepted = false;
         let mut learner_received_floor = false;
         for _ in 0..50 {
             for effect in effects.drain(..) {
@@ -1079,6 +1094,7 @@ pub(crate) mod machine_tests {
                 matches!(entry, Entry::Link(Link { kind: LinkKind::Reconfigure { .. }, .. }))
             }));
             assert!(!links || learner_ready);
+            assert!(!links || keeper == KeeperId(4) || learner_link_accepted);
             if keeper == KeeperId(4)
                 && matches!(&request, KRequest::Accept { entries, floor: Lsn(2), .. } if
                 entries.iter().any(|entry| matches!(entry, Entry::Record(Record::Leaf(_)))))
@@ -1092,10 +1108,12 @@ pub(crate) mod machine_tests {
             let reply = keepers.reply(keeper, request);
             if keeper == KeeperId(4) && matches!(reply, KReply::Accepted { len: 3.. }) {
                 learner_ready = true;
+                learner_link_accepted |= links;
             }
             effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)));
         }
-        assert!(appended && trimmed && learner_ready && learner_received_floor && moved && retried);
+        assert!(appended && trimmed && learner_ready && learner_link_accepted && moved && retried);
+        assert!(learner_received_floor);
         assert_eq!(holder.published_head(), Lsn(3));
         assert_eq!(holder.ensemble()[2], member(4));
     }
@@ -1364,6 +1382,50 @@ pub(crate) mod machine_tests {
                 .as_slice(),
             [Effects::Resolve(SealOutcome::Refused(Failure::Unavailable))]
         ));
+    }
+
+    #[test]
+    fn a_promise_fence_requires_a_known_published_seal() {
+        let old = ballot(1);
+        let current = ballot(2);
+        let fence = Link {
+            epoch: current.epoch,
+            at: Lsn(0),
+            kind: LinkKind::Seal {
+                proposal: current.proposal,
+                tenure: current.tenure,
+            },
+        };
+        for links in [Vec::new(), vec![fence]] {
+            let witnessed = !links.is_empty();
+            let mut seal = Seal::new(
+                Known {
+                    genesis: genesis(),
+                    links,
+                },
+                old,
+                Guard::None,
+                |_: &Payload| [0; 32],
+            );
+            seal.advance(RoundEvent::Start);
+            let refused = KReply::Fenced {
+                promised: Some(current),
+            };
+            for keeper in [1, 2] {
+                assert!(
+                    seal.advance(RoundEvent::Reply(KeeperId(keeper), refused.clone()))
+                        .is_empty()
+                );
+            }
+            let outcome = seal.advance(RoundEvent::Reply(KeeperId(3), refused));
+            if witnessed {
+                assert!(
+                    matches!(outcome.as_slice(), [Effects::Resolve(SealOutcome::Refused(Failure::Fenced(candidate)))] if *candidate == current)
+                );
+            } else {
+                assert!(matches!(outcome.as_slice(), [Effects::Locate]));
+            }
+        }
     }
 
     #[test]

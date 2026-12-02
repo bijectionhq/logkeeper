@@ -44,6 +44,13 @@ pub fn withheld_entries_are_never_sent(issued: u64, first: u64) {
     assert(limit <= first && limit <= issued);
 }
 
+pub fn other_lanes_wait_for_the_learners_link(issued: u64, index: u64, accepted: Option<u64>)
+    requires index <= issued, !(accepted matches Some(end) && end > index),
+{
+    let limit = learner_first_limit(issued, index, false, accepted);
+    assert(limit == index);
+}
+
 pub fn refused_submission_cannot_send(
     too_large: bool, conflict: bool, trimmed: bool, retained: u64, added: u64, quota: u64,
 ) {

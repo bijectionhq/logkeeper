@@ -117,6 +117,24 @@ pub(crate) fn send_limit(issued: u64, withheld: Option<u64>) -> u64 {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if !destination && !(accepted matches Some(end) && end > index) && index < issued {
+        index
+    } else { issued },
+))]
+pub(crate) fn learner_first_limit(
+    issued: u64,
+    index: u64,
+    destination: bool,
+    accepted: Option<u64>,
+) -> u64 {
+    if destination || matches!(accepted, Some(end) if end > index) {
+        issued
+    } else {
+        send_limit(issued, Some(index))
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (!custody && expected == head && !records_pending && !ended)
 ))]
@@ -192,7 +210,7 @@ mod machine {
 
     use super::{
         SubmitDecision, barrier_ready, chosen, end_may_issue, entry_has_majorities,
-        promise_learner, refusal, send_limit, submit_may_send, ticket_ready,
+        learner_first_limit, promise_learner, refusal, send_limit, submit_may_send, ticket_ready,
     };
 
     pub(crate) type Ticket = u64;
@@ -487,6 +505,13 @@ mod machine {
 
         fn head_at(&self, cut: u64) -> Lsn {
             Lsn(self.records.partition_point(|index| *index < cut) as u64)
+        }
+
+        fn floor_cut(&self) -> u64 {
+            self.floor
+                .0
+                .checked_sub(2)
+                .map_or(0, |record| self.records[record as usize] + 1)
         }
 
         fn issue(&mut self, entry: KernelEntry<P>) -> bool {
@@ -880,22 +905,38 @@ mod machine {
 
         fn accept_request(
             &self,
+            keeper: KeeperId,
             lane: &Lane,
             publication: u64,
             barrier: bool,
         ) -> Option<(Accept, KRequest<P>)> {
             let from = lane.acked.unwrap_or(lane.start);
-            let ceiling = send_limit(self.len(), self.withheld);
-            if from > ceiling || self.seal_cut > ceiling {
+            let mut ceiling = send_limit(self.len(), self.withheld);
+            if let Some(Move {
+                keeper: destination,
+                phase: MovePhase::Linked(index),
+                ..
+            }) = &self.moving
+            {
+                ceiling = learner_first_limit(
+                    ceiling,
+                    *index,
+                    keeper == *destination,
+                    self.lanes[destination].acked,
+                );
+            }
+            let floor_cut = self.floor_cut();
+            let cut_limit = self.chosen.min(ceiling);
+            let needed = self.seal_cut.max(floor_cut);
+            if from > ceiling || needed > ceiling || floor_cut > cut_limit {
                 return None;
             }
-            // A partial seed must not rank as a new ballot. Keep the seal and
-            // every preceding entry in the same logical installation request.
-            let install_through = self.seal_cut.saturating_sub(from);
+            // Install the Seal and the evidence for the transmitted floor in
+            // one logical request, even when either is beyond this copy page.
+            let install_through = needed.saturating_sub(from);
             let mut to = from;
             let mut bytes = 0u64;
             let mut lsn = self.head_at(from).0;
-            let cut_limit = self.chosen.min(ceiling);
             let mut entries = Vec::new();
             for item in self.issued[from as usize..ceiling as usize]
                 .iter()
@@ -916,7 +957,7 @@ mod machine {
                             Record::Payload(payload) => payload.as_ref().len() as u64,
                             Record::Leaf(_) => 32,
                         };
-                        if to >= self.seal_cut
+                        if to >= needed
                             && !entries.is_empty()
                             && bytes.saturating_add(added)
                                 > u64::from(self.genesis.params.max_batch_bytes)
@@ -932,7 +973,7 @@ mod machine {
                 to += 1;
             }
             let cut = cut_limit.min(to);
-            let floor = Lsn(self.floor.0.min(self.head_at(cut).0.saturating_add(1)));
+            let floor = self.floor;
             if entries.is_empty()
                 && cut <= lane.published
                 && lane.acked.is_some()
@@ -1016,7 +1057,7 @@ mod machine {
                                     MovePhase::CatchingUp | MovePhase::Holding
                                 )
                         });
-                    self.accept_request(lane, publication, barrier)
+                    self.accept_request(keeper, lane, publication, barrier)
                         .map(|(accept, request)| (keeper, Flight::Accept(accept), request))
                 })
                 .collect();
@@ -1379,5 +1420,50 @@ mod machine {
 
     fn resolve<P>(ticket: Ticket, result: Result<Success, Failure>) -> Output<P> {
         Effects::Resolve(HolderOutcome { ticket, result })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::stream::proposer::seal::machine_tests::{ballot, genesis};
+
+        #[test]
+        fn a_learner_copy_carries_the_floor_past_the_normal_page() {
+            let b = ballot(1);
+            let seal = Link {
+                epoch: b.epoch,
+                at: Lsn(0),
+                kind: LinkKind::Seal {
+                    proposal: b.proposal,
+                    tenure: b.tenure,
+                },
+            };
+            let mut holder = Holder::install(
+                genesis(),
+                b,
+                Guard::None,
+                vec![Entry::Link(seal)],
+                0,
+                Lsn(1),
+                [],
+                |bytes: &[u8; 1]| [bytes[0]; 32],
+            )
+            .unwrap();
+            for _ in 0..COPY_ENTRIES + 1 {
+                assert!(holder.issue(Entry::Record(Record::Payload([7]))));
+            }
+            let chosen = holder.len();
+            holder.chosen = chosen;
+            holder.published = chosen;
+            holder.floor = Lsn(COPY_ENTRIES as u64 + 2);
+            let (_, request) = holder
+                .accept_request(KeeperId(4), &Lane::default(), 0, true)
+                .unwrap();
+            assert!(
+                matches!(request, KRequest::Accept { start: 0, entries, cut, floor, .. }
+                if cut == chosen && floor == holder.floor && entries.len() as u64 == chosen
+                && entries[1..].iter().all(|entry| matches!(entry, Entry::Record(Record::Leaf(_)))))
+            );
+        }
     }
 }

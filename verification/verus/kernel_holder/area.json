@@ -60,6 +60,23 @@
       ],
       "min_verified_functions": 17
     },
+    "move-releases-link-before-learner-receipt": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    if destination || matches!(accepted, Some(end) if end > index) {",
+          "replace": "    if destination || matches!(accepted, Some(end) if end >= index) {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "learner_first_limit",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
     "NO3-short-choice-coverage": {
       "mutate": [
         {
