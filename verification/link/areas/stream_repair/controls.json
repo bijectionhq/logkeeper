@@ -1,0 +1,62 @@
+[
+  {
+    "name": "verus-due-ignores-notfound",
+    "theorem": "link_due",
+    "file": "src/stream/repair/decide.rs",
+    "find": "\n            MemberStatus::NotFound => Some(DueKind::Lost),",
+    "replace": "\n            MemberStatus::NotFound => None,"
+  },
+  {
+    "name": "lean-due-ignores-notfound",
+    "theorem": "link_due",
+    "file": "verification/lean/Logkeeper/Takeover/Decide.lean",
+    "isolate": "statusDue",
+    "find": "  | .notFound | .retired => some (.lost slot)",
+    "replace": "  | .notFound => none\n  | .retired => some (.lost slot)"
+  },
+  {
+    "name": "verus-reports-degraded-with-a-destination",
+    "theorem": "link_decide_reports",
+    "file": "src/stream/repair/decide.rs",
+    "find": "        } else if !has_destination {\n            Some(Action::Degraded)",
+    "replace": "        } else if has_destination {\n            Some(Action::Degraded)"
+  },
+  {
+    "name": "lean-reports-loss-for-a-missing-destination",
+    "theorem": "link_decide_reports",
+    "file": "verification/lean/Logkeeper/Takeover/Decide.lean",
+    "isolate": "preflight",
+    "find": "      | none => .error .degraded",
+    "replace": "      | none => .error .lost"
+  },
+  {
+    "name": "verus-retry-ignores-budget",
+    "theorem": "link_decide_retries",
+    "file": "src/stream/repair/decide.rs",
+    "find": "\n        has_attempt && retries_left > 0",
+    "replace": "\n        has_attempt"
+  },
+  {
+    "name": "lean-retry-ignores-budget",
+    "theorem": "link_decide_retries",
+    "file": "verification/lean/Logkeeper/Takeover/Decide.lean",
+    "isolate": "choose",
+    "find": "if 0 < retries && obs.attempt.isSome then .retrySame else .unknown",
+    "replace": "if obs.attempt.isSome then .retrySame else .unknown"
+  },
+  {
+    "name": "verus-seal-at-the-observed-epoch",
+    "theorem": "link_decide_seals",
+    "file": "src/stream/repair/decide.rs",
+    "find": "Some((max_epoch + 1) as u64)",
+    "replace": "Some(max_epoch)"
+  },
+  {
+    "name": "lean-seals-at-the-observed-epoch",
+    "theorem": "link_decide_seals",
+    "file": "verification/lean/Logkeeper/Takeover/Decide.lean",
+    "isolate": "choose",
+    "find": ".seal (obs.observedEpochs.foldl max 0 + 1)",
+    "replace": ".seal (obs.observedEpochs.foldl max 0)"
+  }
+]
