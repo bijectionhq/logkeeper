@@ -54,14 +54,15 @@ def oracle(args):
     if args.checker:
         return [str(args.checker.resolve())]
     lake = shutil.which("lake") or Path.home() / ".elan" / "bin" / "lake"
-    # The lane gate builds Logkeeper.Contract immediately before replay. Run
-    # the same executable source through Lean using those proof artifacts.
-    source = LEAN / "Logkeeper" / "Contract"
-    compiled = LEAN / ".lake" / "build" / "lib" / "lean" / "Logkeeper" / "Contract" / "Check.olean"
-    inputs = [source / f"{module}.lean" for module in ("Types", "Spec", "History", "Check")]
-    if not compiled.is_file() or compiled.stat().st_mtime < max(file.stat().st_mtime for file in inputs):
+    # Reuse the lane gate's artifacts if Lake's dependency trace is current.
+    target = "Logkeeper.Contract.Check"
+    state = subprocess.run(
+        [str(lake), "--no-build", "query", target], cwd=LEAN,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    )
+    if state.returncode:
         wave = Path.home() / "code" / "lk-kernel-wave" / "heavy.sh"
-        build = [str(lake), "build", "Logkeeper.Contract.Check"]
+        build = [str(lake), "build", target]
         if wave.is_file():
             build.insert(0, str(wave))
         subprocess.run(build, cwd=LEAN, check=True, stdout=sys.stderr)
