@@ -520,11 +520,16 @@ private def completedAs (effects : List (Seal.Effect Nat)) (expected : Option Ba
   | [.complete (.fenced q)], some ballot => q == ballot
   | _, _ => false
 
-/-- Promise replies alone can fence a lower seal. The higher attempt expires
-before election or installation, and no committed Seal supplies the fence. -/
+private def requestsLocate (effects : List (Seal.Effect Nat)) : Bool :=
+  match effects with
+  | [.complete .locate] => true
+  | _ => false
+
+/-- A Promise-only fence asks the shell to locate verified authority. The
+higher attempt expires before election or installation. -/
 theorem promise_only_fence :
     Reachable genesis lowQuorum ∧ lowQuorum.seed (b 2) = none ∧
-      completedAs expiredHigh.2 none = true ∧ completedAs deniedLow.2 (some (b 2)) = true := by
+      completedAs expiredHigh.2 none = true ∧ requestsLocate deniedLow.2 = true := by
   have formed : genesis.WellFormed := assemble.1
   have first := played (⟨formed, .refl initial⟩ : Reachable genesis (initial : Model))
     (request 0 (.join genesis .create)) rfl
@@ -754,13 +759,13 @@ private def afterFenceAppend : Run × List (Holder.Effect Nat) :=
 def retiredEnsembleResults : List (SealEffect Nat) × List (SealEffect Nat) × List (Holder.Effect Nat) :=
   (higherUnavailable.2.map sealEffect, intermediateFenced.2.map sealEffect, afterFenceAppend.2)
 
-/-- A promise majority on a retired ensemble can produce a fence for an
-intermediate seal while the current holder still publishes on the new ensemble. -/
+/-- A promise majority on a retired ensemble requests verified authority.
+The current holder can still publish on the new ensemble. -/
 theorem retired_ensemble_fence_leaves_live_holder :
     Holder.governing moved.1 = [(member 0, 0), (member 1, 1), (member learner, 3)] ∧
       Holder.published moved.1 = 2 ∧
       completedAs higherUnavailable.2 none = true ∧
-      completedAs intermediateFenced.2 (some (b 3)) = true ∧
+      requestsLocate intermediateFenced.2 = true ∧
       afterFenceAppend.2 = [.resolve 21 (.ok 1)] := by
   exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 

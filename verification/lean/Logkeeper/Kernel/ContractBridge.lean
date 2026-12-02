@@ -286,6 +286,40 @@ theorem resolved_fence_has_publication {Payload : Type} {g : Genesis} {s : Syste
       have fields := Logkeeper.Contract.Error.fenced.inj (Logkeeper.Contract.Response.err.inj answered)
       exact ⟨fence, rfl, fields.1.symm, fields.2.symm⟩
 
+private theorem witnessed_seal_fence_ordinary {request current hint : Ballot}
+    (excludes : request.epoch < current.epoch ∨ (request.epoch = current.epoch ∧ request ≠ current))
+    (hintOrder : request.epoch ≤ hint.epoch)
+    (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (live : Logkeeper.Contract.Live) (policy : Logkeeper.Contract.Guard)
+    (projection : frame.before.state.stream = .live live)
+    (visible : live.sealed = some (current.epoch, holder current))
+    (operation : frame.work.call.op = .mut (.seal request.epoch policy))
+    (caller : frame.work.call.session.holder = holder request)
+    (reported : frame.work.call.result = .err (.fenced hint.epoch (tenure hint.tenure))) (whole : frame.atom = .whole)
+    (inert : frame.after.state = frame.before.state) (outsideAdoption : frame.before.state.adoptingBefore = none)
+    (attempt : ∃ call ∈ x.calls, call.sealEpoch = some hint.epoch ∧
+      call.session.holder = holder hint ∧ call.invocation < frame.work.call.response) :
+    frame.Ordinary x := by
+  have rejects : Logkeeper.Contract.Spec.Scalar.sealRefuses current.epoch request.epoch
+      (decide (holder current = frame.work.call.session.holder)) = true := by
+    rw [caller]
+    apply decide_eq_true
+    rcases excludes with newer | ⟨sameEpoch, other⟩
+    · exact .inl newer
+    · refine .inr ⟨sameEpoch, decide_eq_false ?_⟩
+      intro same
+      exact other (holder_eq_at_epoch sameEpoch same.symm)
+  obtain ⟨called, member, sealed, owned, invoked⟩ := attempt
+  have validHint : Logkeeper.Contract.fenceHint x.calls frame.work.call request.epoch = true := by
+    simp only [Logkeeper.Contract.fenceHint, reported, Bool.and_eq_true, Nat.ble_eq]
+    refine ⟨hintOrder, List.any_eq_true.mpr ⟨called, member, ?_⟩⟩
+    simp [sealed, owned, holder, Nat.blt_eq, invoked]
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, operation, reported, projection, Logkeeper.Contract.Spec.decide,
+    Logkeeper.Contract.Response.unknown, Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.Spec.sealRefusals, visible, rejects,
+    Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Refusal.matches, Logkeeper.Contract.Mut.epoch,
+    validHint, Logkeeper.Contract.guarded, inert]
+
 /-- A confirmed excluding Seal justifies the definite error at its projected
 cut. The attributed Seal invocation also supplies the public fence hint. -/
 theorem published_fence_ordinary {Payload : Type} {g : Genesis} {s : System Payload}
@@ -300,30 +334,73 @@ theorem published_fence_ordinary {Payload : Type} {g : Genesis} {s : System Payl
     (inert : frame.after.state = frame.before.state) (outsideAdoption : frame.before.state.adoptingBefore = none)
     (attempt : ∃ call ∈ x.calls, call.sealEpoch = some proof.ballot.epoch ∧
       call.session.holder = holder proof.ballot ∧ call.invocation < frame.work.call.response) :
+    frame.Ordinary x :=
+  witnessed_seal_fence_ordinary proof.excludes
+    (proof.excludes.elim Nat.le_of_lt (fun equality => Nat.le_of_eq equality.1)) x frame live policy
+    projection visible operation caller reported whole inert outsideAdoption attempt
+
+/-- A definite Seal report has a compact link from verified authority.
+The committed seed index binds that link to the full excluding ballot. -/
+theorem reported_fence_known_owner {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+    {g : Genesis} {s : System Payload} {machine : Seal.State Payload} {promise : Ballot}
+    (reached : Reachable g s) (verified : KnownChain g s machine.known)
+    (reported : Seal.report machine = some (.fenced promise)) :
+    ∃ history owner seed epoch size proposal tenure,
+      Committed g s history ∧ machine.known = links history ∧ Link.seal epoch size proposal tenure ∈ links history ∧
+      s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true ∧
+      (machine.ballot.epoch < owner.epoch ∨
+        (machine.ballot.epoch = owner.epoch ∧ machine.ballot ≠ owner)) := by
+  obtain ⟨link, listed, excludes⟩ := Seal.reported_fence_requires_known_seal machine promise reported
+  obtain ⟨history, chain, committed⟩ := verified
+  rw [chain] at listed
+  cases link with
+  | «seal» epoch size proposal tenure =>
+      obtain ⟨owner, seed, installed, binds⟩ := committed_seal_owner reached committed epoch size proposal tenure listed
+      have fields : epoch = owner.epoch ∧ proposal = owner.proposal ∧ tenure = owner.tenure := of_decide_eq_true binds
+      have excludes : machine.ballot.epoch < epoch ∨ (machine.ballot.epoch = epoch ∧
+          (machine.ballot.proposal ≠ proposal ∨ machine.ballot.tenure ≠ tenure)) := of_decide_eq_true excludes
+      rw [fields.1, fields.2.1, fields.2.2] at excludes
+      refine ⟨history, owner, seed, epoch, size, proposal, tenure, committed, chain, listed, installed, binds, ?_⟩
+      rcases excludes with newer | ⟨sameEpoch, other⟩
+      · exact .inl newer
+      · exact .inr ⟨sameEpoch, by intro same; simp [same] at other⟩
+  | reconfigure | end_ => contradiction
+
+/-- The W6 report uses the committed cut to justify refusal and the matched
+Keeper wire vote to justify the hint in the public error. -/
+theorem reported_fence_ordinary [PayloadSize Logkeeper.Contract.Bytes]
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} {machine : Seal.State Logkeeper.Contract.Bytes}
+    {hint : Ballot} {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (verified : KnownChain g s machine.known)
+    (knownInCut : machine.known <+: links history) (reported : Seal.report machine = some (.fenced hint))
+    (receipts : ∀ keeper, Seal.votes machine keeper = some (.fenced hint) →
+      ∃ d ∈ s.delivered, d.message.context.keeper = keeper ∧ d.answer = .fenced (some hint))
+    (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame) (floor : Lsn)
+    (projection : frame.before.state.stream = .live (projectLive s history floor))
+    (operation : frame.work.call.op = .mut (.seal machine.ballot.epoch (guard machine.guard)))
+    (caller : frame.work.call.session.holder = holder machine.ballot)
+    (responded : frame.work.call.result = .err (.fenced hint.epoch (tenure hint.tenure)))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none)
+    (attempt : ∃ call ∈ x.calls, call.sealEpoch = some hint.epoch ∧
+      call.session.holder = holder hint ∧ call.invocation < frame.work.call.response) :
     frame.Ordinary x := by
-  have excludes : Logkeeper.Contract.Spec.Scalar.sealRefuses proof.ballot.epoch request.epoch
-      (decide (holder proof.ballot = frame.work.call.session.holder)) = true := by
-    rw [caller]
-    apply decide_eq_true
-    rcases proof.excludes with newer | ⟨sameEpoch, other⟩
-    · exact .inl newer
-    · refine .inr ⟨sameEpoch, decide_eq_false ?_⟩
-      intro same
-      exact other (holder_eq_at_epoch sameEpoch same.symm)
-  have before : request.epoch ≤ proof.ballot.epoch :=
-    proof.excludes.elim Nat.le_of_lt (fun equality => Nat.le_of_eq equality.1)
-  obtain ⟨called, member, sealed, owned, invoked⟩ := attempt
-  have hint : Logkeeper.Contract.fenceHint x.calls frame.work.call request.epoch = true := by
-    simp only [Logkeeper.Contract.fenceHint, reported, resolveSealFence, Option.map_some, sealFenceReport,
-      Bool.and_eq_true, Nat.ble_eq]
-    refine ⟨before, List.any_eq_true.mpr ⟨called, member, ?_⟩⟩
-    simp [sealed, owned, holder, Nat.blt_eq, invoked]
-  refine ⟨?_, by simp [outsideAdoption]⟩
-  simp [Logkeeper.Contract.ordinary, whole, operation, reported, resolveSealFence, sealFenceReport,
-    projection, Logkeeper.Contract.Spec.decide, Logkeeper.Contract.Response.unknown,
-    Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.Spec.sealRefusals, visible, excludes,
-    Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Refusal.matches, Logkeeper.Contract.Mut.epoch,
-    hint, Logkeeper.Contract.guarded, inert]
+  obtain ⟨_, earlier, seed, epoch, size, proposal, owner, _, chain, listed, installed, owns, excludes⟩ :=
+    reported_fence_known_owner reached verified reported
+  have included := knownInCut.subset (chain.symm ▸ listed)
+  obtain ⟨current, currentSeed, link, last, seeded, binds, refuses⟩ :=
+    committed_seal_exclusion_monotone reached committed (List.prefix_rfl (l := history))
+      included installed owns excludes
+  obtain ⟨topEpoch, topSize, topProposal, topTenure, rfl⟩ := latest_seal_shape last
+  have epochOf := (of_decide_eq_true binds).1
+  have visible : (projectLive s history floor).sealed = some (current.epoch, holder current) := by
+    change projectSeal s history = _
+    rw [projectSeal_exact reached topEpoch topSize topProposal topTenure last seeded binds, epochOf]
+  obtain ⟨_, _, _, _, _, _, ordered⟩ := fenced_current_witnessed reached machine.ballot hint
+    (Seal.required machine) (Seal.votes machine) false (seal_report_fence_hint reported) receipts
+  exact witnessed_seal_fence_ordinary refuses
+    (ordered.elim Nat.le_of_lt (fun equal => Nat.le_of_eq equal.1)) x frame _ (guard machine.guard)
+    projection visible operation caller responded whole inert outsideAdoption attempt
 
 /-- A promised ballot can fence a call before its Seal commits. The
 committed Seal alone therefore cannot justify every definite fence frame. -/
@@ -358,7 +435,7 @@ private def retiredEnsembleHistory : Logkeeper.Contract.History :=
    ⟨author 1, 8, 9, .mut (.append 1 1 [[17]]), .ok (.position 1)⟩]
 
 private def sealResponse : List (TraceCheck.SealEffect Nat) → Option Logkeeper.Contract.Response
-  | [.complete .unavailable] => some (.err .unavailable)
+  | [.complete .unavailable] | [.complete .locate] => some (.err .unavailable)
   | [.complete (.fenced ballot)] => some (.err (.fenced ballot.epoch (tenure ballot.tenure)))
   | _ => none
 
@@ -428,13 +505,6 @@ theorem retired_ensemble_has_no_kernel_laws :
   obtain ⟨laws⟩ := witness
   exact retired_ensemble_fence_is_not_linearizable (kernel_refines_contract laws)
 
-/-- The current protocol outputs project to a history with no Contract
-law instance. A published fence is needed before returning the definite error. -/
-theorem retired_ensemble_outputs_prevent_bridge :
-    projectRetiredEnsemble = some retiredEnsembleHistory ∧
-      ¬ Nonempty (KernelLaws ⟨testLimits, retiredEnsembleHistory⟩) :=
-  ⟨rfl, retired_ensemble_has_no_kernel_laws⟩
-
 private def retiredEnsembleAfterConfirmation : History :=
   retiredEnsembleHistory.modify 3 fun call => {call with result := sealFenceReport none}
 
@@ -442,6 +512,13 @@ theorem retired_ensemble_uncertain_fence_is_linearizable :
     Linearizable testLimits retiredEnsembleAfterConfirmation := by
   let node := initial testLimits retiredEnsembleAfterConfirmation
   exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
+/-- The actual machine requests verified authority. If locating a publication
+fails, its uncertain public reply has a legal placement. -/
+theorem retired_ensemble_outputs_refine :
+    projectRetiredEnsemble = some retiredEnsembleAfterConfirmation ∧
+      Linearizable testLimits retiredEnsembleAfterConfirmation :=
+  ⟨rfl, retired_ensemble_uncertain_fence_is_linearizable⟩
 
 private def staleHolderHistory : History :=
   [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,

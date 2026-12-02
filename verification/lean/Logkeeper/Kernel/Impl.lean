@@ -123,6 +123,30 @@ theorem holder_drive_can_send {g : Genesis} {s : System Payload} {holder : Holde
       exact sliceAdmitted _
 
 
+/-- A peer's transfer through a newly issued link is backed by the
+learner's durable acknowledgement of that same prefix. -/
+theorem holder_drive_peer_waited_for_learner {g : Genesis} {s : System Payload}
+    {holder : Holder.State Payload} (evidence : HolderEvidence g s holder)
+    {index epoch size slot rosterAt : Nat} {incoming : Member} {zone : Zone}
+    (linked : holder.moving = .linked index)
+    (entry : holder.issued[index]? = some (.link (.reconfigure epoch size slot incoming zone rosterAt)))
+    {keeper limit rpc start cut floor : Nat} {entries : List (Entry Payload)}
+    (peer : keeper ≠ incoming.keeper) (nonempty : entries ≠ []) (crosses : index < start + entries.length)
+    (sent : Holder.Effect.send rpc keeper (.accept holder.ballot start entries cut floor) ∈
+      (Holder.drive holder keeper limit).2) :
+    AcceptedCopy s incoming holder.ballot (holder.issued.take (index + 1)) := by
+  have within := (Holder.drive_respects_transfer_bounds holder keeper limit rpc start cut floor entries sent).2 nonempty
+  have learner : index < (holder.lanes incoming.keeper).acked := by
+    apply Nat.lt_of_not_ge
+    intro behind
+    rw [Holder.move_waits_for_link_receipt holder keeper index epoch size slot rosterAt incoming zone
+      linked entry peer behind] at within
+    exact Nat.not_lt_of_ge within crosses
+  obtain ⟨d, recorded, actual, fromIdx, incomingEntries, outgoingCut, outgoingFloor, len, image,
+    acceptedRequest, answer, alive, copied⟩ := evidence.anchors incoming (Nat.lt_of_le_of_lt (Nat.zero_le _) learner)
+  exact ⟨d, recorded, actual, fromIdx, incomingEntries, outgoingCut, outgoingFloor, len, image,
+    acceptedRequest, answer, alive, (List.take_prefix_take_left (Nat.succ_le_of_lt learner)).trans copied⟩
+
 theorem holder_move_can_issue {g : Genesis} {s : System Payload}
     {holder : Holder.State Payload} (evidence : HolderEvidence g s holder)
     {destination : Holder.Destination} (holding : holder.moving = .holding destination)
@@ -684,6 +708,26 @@ theorem fenced_current_witnessed {g : Genesis} {s : System Payload}
   rcases Nat.lt_or_eq_of_le epoch with older | same
   · exact .inl older
   · exact .inr ⟨same, Ne.symm different⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem seal_report_fence_hint {machine : Seal.State Payload} {hinted : Ballot}
+    (reported : Seal.report machine = some (.fenced hinted)) :
+    Outcome.classify machine.ballot (Seal.required machine) (Seal.votes machine) false = .fenced hinted := by
+  cases phase : machine.phase with
+  | installing | done => simp [Seal.report, phase] at reported
+  | recovering =>
+      simp only [Seal.report, phase] at reported
+      split at reported
+      · simp at reported
+      · split at reported
+        · rename_i ballot classification
+          split at reported
+          · have ballotEq := Seal.Result.fenced.inj (Option.some.inj reported)
+            exact classification.trans (congrArg Outcome.Result.fenced ballotEq)
+          · simp at reported
+        · simp at reported
+        · simp at reported
+        · split at reported <;> simp at reported
 
 end Logkeeper.Kernel
 
@@ -2845,6 +2889,26 @@ theorem impl_holder_request_refines {g : Genesis} {state : ImplState Payload}
   dispatch_holder_refines safe actor b holder present ctx _
     (holder_request_admitted (safe.holders b holder present).publication.genesis event)
 
+def ImplState.renewInstallation (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
+    (holder : Holder.State Payload) (ctx : Ctx) : ImplState Payload :=
+  let queued := state.holderRequest actor machine.ballot holder ctx (.renew ctx.keeper)
+  queued.recordSealEvent actor machine holder (.renew ctx.keeper)
+
+omit [PayloadSize Payload] in
+theorem seal_renew_installs_holder_state (machine : Seal.State Payload) (holder : Holder.State Payload)
+    (keeper : KeeperId) :
+    (Seal.advance {machine with phase := .installing holder} (.renew keeper)).1.phase =
+      .installing (Holder.renew holder keeper).1 := rfl
+
+theorem impl_seal_installation_renew_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+    (present : state.holders machine.ballot = some holder) (ctx : Ctx) :
+    let after := state.renewInstallation actor machine holder ctx
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  obtain ⟨stable, sent⟩ :=
+    impl_holder_request_refines safe actor machine.ballot holder present ctx (.renew ctx.keeper)
+  exact ⟨⟨stable.reachable, stable.transport, stable.holders, stable.writers⟩, sent⟩
+
 /-- The issued Join or Promise owns the move's ticket until the response or
 expiry. Normal Accept replies use their own lane ticket. -/
 def Holder.Move.admissionRequest (move : Holder.Move) (keeper : KeeperId) (ticket : Nat)
@@ -3185,6 +3249,9 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
   | sealInstallDrive {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
       (installing : SealInstallation state actor machine holder) (ctx : Ctx) (maxEntries : Nat) :
       ImplNext g state (state.driveInstallation actor machine holder ctx maxEntries)
+  | sealInstallRenew {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+      (installing : SealInstallation state actor machine holder) (ctx : Ctx) :
+      ImplNext g state (state.renewInstallation actor machine holder ctx)
   | sealInstallAccepted {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
       (installing : SealInstallation state actor machine holder) (reply : TaggedReply Payload)
       (inFlight : reply ∈ state.transport.replies) (recipient : reply.tag.actor = actor)
@@ -3285,6 +3352,8 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | sealInstallDrive actor machine holder installation ctx maxEntries =>
       exact impl_seal_installation_drive_refines safe actor machine holder installation.current ctx maxEntries
+  | sealInstallRenew actor machine holder installation ctx =>
+      exact impl_seal_installation_renew_refines safe actor machine holder installation.current ctx
   | sealInstallAccepted actor machine holder installation reply inFlight _ receipt =>
       obtain ⟨stable, steps⟩ := impl_accept_refines safe machine.ballot holder installation.current reply inFlight
         receipt.request receipt.answer receipt.active receipt.routed receipt.notRenewal receipt.pending receipt.through
