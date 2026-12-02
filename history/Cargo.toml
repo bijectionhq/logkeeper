@@ -18,3 +18,7 @@ sha2 = "0.10"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
+
+[[test]]
+name = "differential"
+harness = false
