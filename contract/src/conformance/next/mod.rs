@@ -69,7 +69,7 @@ pub async fn run_with_clock<Timer, Move>(
     Move: Future<Output = Result<()>>,
 {
     within(
-        "next suite deadline",
+        "next directed checks deadline",
         Duration::from_secs(90),
         &sleep,
         async {
@@ -82,12 +82,20 @@ pub async fn run_with_clock<Timer, Move>(
             c7_move_during_append(&clients, &genesis, &move_stream).await;
             access(&clients, &genesis).await;
             size_and_quota(&clients, &genesis).await;
-            for seed in 0..24 {
-                seeded(&clients, &genesis, seed).await;
-            }
         },
     )
     .await;
+
+    // Each history runs several quorum rounds. Give each seed the same bound as the directed checks.
+    for seed in 0..24 {
+        within(
+            &format!("next seeded history {seed}"),
+            Duration::from_secs(90),
+            &sleep,
+            seeded(&clients, &genesis, seed),
+        )
+        .await;
+    }
 }
 
 async fn together<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
