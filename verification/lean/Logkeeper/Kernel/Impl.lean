@@ -1143,38 +1143,28 @@ private theorem fold_max_holds {Item : Type} {holds : Nat → Prop} (items : Lis
       · rw [Nat.max_eq_right above]
         exact witnessed head List.mem_cons_self
 
-/-- Every inherited cut comes from a known committed link or a matching
-durable Promise snapshot. The fresh Seal remains outside that cut. -/
-theorem recovery_inherited_committed {g : Genesis} {s : System Payload}
+private theorem witnessed_recovery_cut {g : Genesis} {s : System Payload}
     {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
-    (reached : Reachable g s) (fresh : s.seed state.ballot = none)
-    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
+    (reached : Reachable g s) (receipts : SealReceipts g s state)
+    (recovered : Seal.recover state = some recovery) (knownPrefix : receipts.known <+: recovery.seed) :
     CommittedBy g s state.ballot.epoch
       (recovery.seed.take (min recovery.inheritedCut recovery.seed.length)) := by
-  obtain ⟨round, seed, adopted, valid⟩ := election_refines reached fresh receipts recovered
-  obtain ⟨_, _, _, _, _, _, _, inherited⟩ := recovery_shape recovered
-  have seedShape : recovery.seed = recovery.adopted ++ [.link (ownSeal state.ballot recovery.adopted)] := by
-    rw [← seed, SealRound.history, adopted]
+  obtain ⟨_, _, _, _, _, shape, _, inherited⟩ := recovery_shape recovered
   have seedStart : recovery.adopted <+: recovery.seed := by
-    rw [seedShape]
-    exact List.prefix_append _ _
+    rcases shape with fresh | resumed
+    · rw [fresh.2]
+      exact List.prefix_append _ _
+    · rw [resumed.2.2]
+      exact List.prefix_rfl
   have knownWitness :
       CommittedBy g s state.ballot.epoch (recovery.seed.take (knownCut state.known)) := by
     rcases receipts.knownBefore with empty | ⟨previous, older, chosen⟩
     · rw [receipts.knownChain, empty]
       exact ⟨state.ballot, .empty _, Nat.le_refl _⟩
-    · have step : Next g s (s.finishSeal state.ballot recovery.seed) :=
-        seed ▸ Next.sealDone state.ballot round fresh valid
-      have after : Reachable g (s.finishSeal state.ballot recovery.seed) :=
-        ⟨reached.1, .next reached.2 step⟩
-      have installed : (s.finishSeal state.ballot recovery.seed).seed state.ballot = some recovery.seed := by
-        simp [System.finishSeal, System.replace]
-      have knownPrefix := seal_covers after installed (chosen_of_deliveries step.deliveries_mono chosen) older
-      have knownToSeed := knownPrefix.trans (List.dropLast_prefix _)
-      have bound : knownCut state.known ≤ receipts.known.length := by
+    · have bound : knownCut state.known ≤ receipts.known.length := by
         rw [receipts.knownChain]
         exact (committed_valid reached ⟨previous, chosen⟩).last_link_fits
-      rw [← take_of_prefix knownToSeed bound]
+      rw [← take_of_prefix knownPrefix bound]
       exact CommittedBy.prefix ⟨previous, chosen, Nat.le_of_lt older⟩ (List.take_prefix _ _)
   have copiedWitness : ∀ copy ∈ Seal.readyCopies state,
       CommittedBy g s state.ballot.epoch (recovery.seed.take (witnessedCut recovery.adopted copy)) := by
@@ -1206,6 +1196,40 @@ theorem recovery_inherited_committed {g : Genesis} {s : System Payload}
     rw [inherited]
     exact Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _)
   exact committed.prefix (List.take_prefix_take_left within)
+
+/-- Every inherited cut comes from a known committed link or a matching
+Promise snapshot. A fresh own Seal is outside that cut. -/
+theorem recovery_inherited_committed {g : Genesis} {s : System Payload}
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (reached : Reachable g s) (fresh : s.seed state.ballot = none)
+    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
+    CommittedBy g s state.ballot.epoch
+      (recovery.seed.take (min recovery.inheritedCut recovery.seed.length)) := by
+  apply witnessed_recovery_cut reached receipts recovered
+  rcases receipts.knownBefore with empty | ⟨previous, older, chosen⟩
+  · rw [empty]
+    exact List.nil_prefix
+  · have step := elected_seed_steps reached fresh receipts recovered
+    have after : Reachable g (s.finishSeal state.ballot recovery.seed) :=
+      ⟨reached.1, .next reached.2 step⟩
+    have installed : (s.finishSeal state.ballot recovery.seed).seed state.ballot = some recovery.seed := by
+      simp [System.finishSeal, System.replace]
+    exact (seal_covers after installed (chosen_of_deliveries step.deliveries_mono chosen) older).trans
+      (List.dropLast_prefix _)
+
+/-- A resumed installation keeps the same original seed and its publication
+bound even if some of the first attempt's replies were lost. -/
+theorem resumed_inherited_committed {g : Genesis} {s : System Payload}
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (reached : Reachable g s) (installed : s.seed state.ballot = some recovery.seed)
+    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
+    CommittedBy g s state.ballot.epoch
+      (recovery.seed.take (min recovery.inheritedCut recovery.seed.length)) := by
+  apply witnessed_recovery_cut reached receipts recovered
+  rcases receipts.knownBefore with empty | ⟨_, older, chosen⟩
+  · rw [empty]
+    exact List.nil_prefix
+  · exact (seal_covers reached installed chosen older).trans (List.dropLast_prefix _)
 
 /-- An installation retry may continue an unconsumed issue queue. Authority
 already used for a later entry cannot be reopened as a new holder. -/
@@ -1997,13 +2021,40 @@ private def installingHolder (machine : Seal.State Payload) (recovery : Seal.Rec
       recovery.inheritedCut recovery.floor machine.guard with
     nextRpc := machine.nextRpc }
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem installing_holder_at {g : Genesis} {kernel : System Payload}
+    {machine : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (genesis : machine.genesis = g) (queue : kernel.issued machine.ballot = recovery.seed)
+    (seed : kernel.seed machine.ballot = some recovery.seed) (floor : 0 < recovery.floor)
+    (inherited : CommittedBy g kernel machine.ballot.epoch
+      (recovery.seed.take (min recovery.inheritedCut recovery.seed.length))) :
+    HolderAt g kernel machine.ballot (installingHolder machine recovery) := by
+  refine ⟨rfl, ⟨⟨genesis, queue, ?_, floor, ?_, ?_, ?_, ?_⟩, ?_⟩, ⟨recovery.seed, seed, rfl⟩, ?_, ?_⟩
+  · simp [installingHolder, Holder.ofSeed, seed]
+  · obtain ⟨earlier, chosen, age⟩ := inherited
+    exact ⟨earlier, age, chosen⟩
+  · exact fun _ => Nat.zero_le _
+  · intro _ positive
+    exact False.elim ((Nat.lt_irrefl 0) positive)
+  · intro member positive
+    simp [Holder.voteLength, installingHolder, Holder.ofSeed] at positive
+  · intro _ positive
+    exact False.elim ((Nat.lt_irrefl 0) positive)
+  · exact Nat.min_le_right _ _
+  · exact fun _ => Nat.zero_le _
+
+omit [PayloadSize Payload] in
+private def ImplState.installElection (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
+    (recovery : Seal.Recovery Payload) : ImplState Payload :=
+  { state with
+    elections := System.replace state.elections actor (some (Seal.advance machine .elect).1)
+    holders := System.replace state.holders machine.ballot (some (installingHolder machine recovery)) }
+
 omit [PayloadSize Payload] in
 def ImplState.elect (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
     (recovery : Seal.Recovery Payload) : ImplState Payload :=
-  { state with
-    kernel := state.kernel.finishSeal machine.ballot recovery.seed
-    elections := System.replace state.elections actor (some (Seal.advance machine .elect).1)
-    holders := System.replace state.holders machine.ballot (some (installingHolder machine recovery)) }
+  let selected := {state with kernel := state.kernel.finishSeal machine.ballot recovery.seed}
+  selected.installElection actor machine recovery
 
 theorem impl_seal_election_refines {g : Genesis} {state : ImplState Payload}
     (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload)
@@ -2023,31 +2074,46 @@ theorem impl_seal_election_refines {g : Genesis} {state : ImplState Payload}
   by_cases same : b = machine.ballot
   · subst b
     have exactHolder : installingHolder machine recovery = holder := by
-      exact Option.some.inj (by simpa [after, ImplState.elect, System.replace] using present)
+      exact Option.some.inj (by simpa [after, ImplState.elect, ImplState.installElection, System.replace] using present)
     subst holder
-    refine ⟨rfl, ⟨⟨receipts.genesis, ?_, ?_, floor, ?_, ?_, ?_, ?_⟩, ?_⟩, ?_, ?_, ?_⟩
-    · simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
-    · simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
-    · obtain ⟨earlier, chosen, age⟩ := inherited
-      exact ⟨earlier, age, chosen_of_deliveries event.deliveries_mono chosen⟩
-    · exact fun _ => Nat.zero_le _
-    · intro _ positive
-      exact False.elim ((Nat.lt_irrefl 0) positive)
-    · intro member positive
-      simp [Holder.voteLength, installingHolder, Holder.ofSeed] at positive
-    · intro _ positive
-      exact False.elim ((Nat.lt_irrefl 0) positive)
-    · refine ⟨recovery.seed, ?_, rfl⟩
-      simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
-    · exact Nat.min_le_right _ _
-    · exact fun _ => Nat.zero_le _
+    have queue : after.kernel.issued machine.ballot = recovery.seed := by
+      change (state.kernel.finishSeal machine.ballot recovery.seed).issued machine.ballot = _
+      simp [System.finishSeal, System.replace]
+    have installed : after.kernel.seed machine.ballot = some recovery.seed := by
+      change (state.kernel.finishSeal machine.ballot recovery.seed).seed machine.ballot = _
+      simp [System.finishSeal, System.replace]
+    exact installing_holder_at receipts.genesis queue installed floor
+      (inherited.carry event.deliveries_mono (Nat.le_refl _))
   · have existing : state.holders b = some holder := by
-      simpa [after, ImplState.elect, System.replace, same] using present
+      simpa [after, ImplState.elect, ImplState.installElection, System.replace, same] using present
     have prior := safe.holders b holder existing
     have other : holder.ballot ≠ machine.ballot := fun equal => same (prior.ballot.symm.trans equal)
     refine prior.carry ?_ ?_ event.deliveries_mono
-    · simp [abs, ImplState.elect, System.finishSeal, System.replace, other]
-    · simp [abs, ImplState.elect, System.finishSeal, System.replace, other]
+    · simp [abs, ImplState.elect, ImplState.installElection, System.finishSeal, System.replace, other]
+    · simp [abs, ImplState.elect, ImplState.installElection, System.finishSeal, System.replace, other]
+
+
+/-- Retry an interrupted installation only while the original seed is the
+entire issue queue. Earlier durability remains evidence in the abstract state. -/
+theorem impl_seal_resume_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload) (recovery : Seal.Recovery Payload)
+    (receipts : SealReceipts g state.kernel machine)
+    (result : Seal.recover machine = some recovery) (seed : state.kernel.seed machine.ballot = some recovery.seed)
+    (unextended : (state.kernel.issued machine.ballot).length = recovery.seed.length) :
+    let after := state.installElection actor machine recovery
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  refine ⟨⟨safe.reachable, safe.transport, ?_, safe.writers⟩, .refl _⟩
+  intro b holder present
+  by_cases same : b = machine.ballot
+  · subst b
+    have exactHolder : installingHolder machine recovery = holder := Option.some.inj (by
+      simpa only [ImplState.installElection, System.replace, ite_true] using present)
+    subst holder
+    have queue := resumed_seed_matches_queue safe.reachable result seed unextended
+    exact installing_holder_at receipts.genesis (queue.elim And.left And.left) seed
+      (recovery_floor_positive result) (resumed_inherited_committed safe.reachable seed receipts result)
+  · exact safe.holders b holder (by
+      simpa only [ImplState.installElection, System.replace, ite_eq_right same] using present)
 
 end Logkeeper.Kernel
 
@@ -2692,6 +2758,12 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       (receipts : SealReceipts g state.kernel machine) (selected : Seal.recover machine = some recovery)
       (fresh : state.kernel.seed machine.ballot = none) :
       ImplNext g state (state.elect actor machine recovery)
+  | resumeElection {state} (actor : Nat) (machine : Seal.State Payload) (recovery : Seal.Recovery Payload)
+      (active : state.elections actor = some machine) (recovering : machine.phase = .recovering)
+      (receipts : SealReceipts g state.kernel machine) (selected : Seal.recover machine = some recovery)
+      (seed : state.kernel.seed machine.ballot = some recovery.seed)
+      (unextended : (state.kernel.issued machine.ballot).length = recovery.seed.length) :
+      ImplNext g state (state.installElection actor machine recovery)
   | drive {state} (actor : Nat) (ballot : Ballot) (holder : Holder.State Payload)
       (present : state.holders ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
       ImplNext g state (state.holderDrive actor ballot holder ctx maxEntries)
@@ -2754,6 +2826,8 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | election actor machine recovery _ _ receipts selected fresh =>
       exact impl_seal_election_refines safe actor machine recovery receipts selected fresh
+  | resumeElection actor machine recovery _ _ receipts selected seed unextended =>
+      exact impl_seal_resume_refines safe actor machine recovery receipts selected seed unextended
   | drive actor ballot holder present ctx maxEntries =>
       exact impl_holder_drive_refines safe actor ballot holder present ctx maxEntries
   | accepted b holder present reply inFlight _ _ _ _ _ request received active routed notRenewal pending stored through =>
