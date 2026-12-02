@@ -1789,3 +1789,245 @@ theorem domains_hold {g : Genesis} {s : System Payload} {history : List (Entry P
   simpa only [gov, List.take_length] using bounded
 
 end Logkeeper.Kernel.System
+namespace Logkeeper.Kernel.System
+
+open Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type}
+
+private theorem valid_suffix_concat (g : Genesis) (history a b : List (Entry Payload)) :
+    validSuffix g history (a ++ b) =
+      (validSuffix g history a && validSuffix g (history ++ a) b) := by
+  induction a generalizing history with
+  | nil => simp [validSuffix]
+  | cons entry rest ih =>
+      have join : history ++ entry :: rest = (history ++ [entry]) ++ rest := by
+        simp [List.append_assoc]
+      simp only [List.cons_append, validSuffix, ih, join, Bool.and_assoc]
+
+private theorem ValidHistory.checked {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) : validSuffix g [] history = true := by
+  induction valid with
+  | empty => rfl
+  | @append history entry earlier justified prior =>
+      simp [valid_suffix_concat, prior, validSuffix, justified]
+
+private theorem endSize_append (a b : List Link) :
+    endSize (a ++ b) = (endSize a).or (endSize b) := by
+  simp [endSize]
+
+def EntryAllowedAfterEnd (entry : Entry Payload) : Prop :=
+  match entry with
+  | .link (.seal ..) | .link (.reconfigure ..) => True
+  | _ => False
+
+private theorem next_after_end {g : Genesis} {history : List (Entry Payload)} {z : Lsn}
+    {entry : Entry Payload} (ended : endSize (links history) = some z)
+    (validated : validEntry g history entry = true) :
+    EntryAllowedAfterEnd entry ∧ entry.record? = none := by
+  cases entry with
+  | record payload => simp [validEntry, ended] at validated
+  | link link =>
+      cases link with
+      | «seal» | reconfigure => exact ⟨trivial, rfl⟩
+      | end_ epoch size =>
+          have allowed : ValidNext g history (.end_ epoch size) := of_decide_eq_true validated
+          have previous : endSize (links history) = none := allowed.2.2
+          rw [ended] at previous
+          contradiction
+
+private theorem suffix_after_end {g : Genesis} {history suffix : List (Entry Payload)} {size : Lsn}
+    (ended : endSize (links history) = some size)
+    (valid : validSuffix g history suffix = true) :
+    records suffix = [] ∧ ∀ entry ∈ suffix, EntryAllowedAfterEnd entry := by
+  induction suffix generalizing history with
+  | nil => simp [records]
+  | cons entry tail ih =>
+      obtain ⟨first, rest⟩ := Bool.and_eq_true_iff.mp valid
+      obtain ⟨link, noRecord⟩ := next_after_end ended first
+      have persistent : endSize (links (history ++ [entry])) = some size := by
+        simp [links_append, endSize_append, ended]
+      obtain ⟨none, allowed⟩ := ih persistent rest
+      constructor
+      · change List.filterMap Entry.record? (entry :: tail) = []
+        rw [List.filterMap_cons, noRecord]
+        exact none
+      · intro item present
+        rcases List.mem_cons.mp present with rfl | later
+        · exact link
+        · exact allowed item later
+
+variable [DecidableEq Payload] [PayloadSize Payload]
+
+/-- KL17a. Once the history contains the End, only Seal and Reconfigure
+links can extend it, with the original record count. -/
+theorem end_terminal {g : Genesis} {s : System Payload}
+    {history tail : List (Entry Payload)} {epoch size : Nat} (reached : Reachable g s)
+    (committed : Committed g s ((history ++ [.link (.end_ epoch size)]) ++ tail)) :
+    (records ((history ++ [.link (.end_ epoch size)]) ++ tail)).length = size ∧
+      ∀ entry ∈ tail, EntryAllowedAfterEnd entry := by
+  have checked := (committed_valid reached committed).checked
+  have splitEnd := valid_suffix_concat g [] (history ++ [Entry.link (Link.end_ epoch size)]) tail
+  rw [splitEnd] at checked
+  obtain ⟨endedPrefix, validTail⟩ := Bool.and_eq_true_iff.mp checked
+  rw [List.nil_append] at validTail
+  have splitPrefix := valid_suffix_concat g [] history [Entry.link (Link.end_ epoch size)]
+  rw [splitPrefix] at endedPrefix
+  have last := (Bool.and_eq_true_iff.mp endedPrefix).2
+  rw [List.nil_append] at last
+  have allowed : ValidNext g history (.end_ epoch size) := by
+    apply of_decide_eq_true
+    exact (Bool.and_eq_true_iff.mp last).1
+  have atEnd : size = (records history).length := allowed.1
+  have lastEnd : endSize (links (history ++ [.link (.end_ epoch size)])) = some size := by
+    have old : endSize (links history) = none := allowed.2.2
+    rw [links_append, endSize_append, old]
+    rfl
+  obtain ⟨noRecords, onlyLinks⟩ := suffix_after_end lastEnd validTail
+  have terminalRecord : records ([.link (.end_ epoch size)] : List (Entry Payload)) = [] := rfl
+  refine ⟨?_, onlyLinks⟩
+  simp only [records_append, terminalRecord, noRecords, List.append_nil]
+  exact atEnd.symm
+
+end Logkeeper.Kernel.System
+namespace Logkeeper.Kernel.Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+def lifeEnd (life : Life Payload) : Option Lsn :=
+  match life with
+  | .live state => committedEnd state
+  | .departed chain => endSize (chain.links.take chain.committedLinks)
+  | _ => none
+
+theorem ended_reply_origin (life : Life Payload) (request : KRequest Payload)
+    (ctx : Ctx) (size : Lsn)
+    (observed : (step life request ctx).2.1 = .ended size) :
+    lifeEnd life = some size := by
+  cases life <;> cases request <;>
+    simp only [step, stepWithGuard, join, accept, promise, fetch, trim, observe, discard,
+      guardRefusal, reply, lifeEnd] at observed ⊢ <;>
+    try contradiction
+  all_goals
+    repeat' first
+    | solve | contradiction | exact observed
+    | split at observed
+    | simp only [Option.elim] at observed
+  all_goals
+    simp_all
+
+end Logkeeper.Kernel.Keeper
+namespace Logkeeper.Kernel.System
+
+open Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private def DeparturesSound (g : Genesis) (s : System Payload) : Prop :=
+  ∀ keeper chain, s.images keeper = .departed chain →
+    ∃ history, Committed g s history ∧ links history = chain.links.take chain.committedLinks
+
+private theorem published_before_departure {g : Genesis} {s : System Payload} {m : Message Payload}
+    {chain : DepartedChain} (reached : Reachable g s) (prior : DeparturesSound g s)
+    (departure : (Delivery.step m (s.images m.context.keeper)).after = .departed chain) :
+    ∃ history, Committed g s history ∧ links history = chain.links.take chain.committedLinks := by
+  change (Keeper.step (s.images m.context.keeper) m.request m.context).1 = .departed chain at departure
+  cases was : s.images m.context.keeper with
+  | gone =>
+      rw [was, Keeper.step_gone] at departure
+      contradiction
+  | absent =>
+      rw [was] at departure
+      rcases Keeper.step_absent m.request m.context with stayed | ⟨_, joined, _⟩
+      · rw [stayed] at departure
+        contradiction
+      · rw [joined] at departure
+        contradiction
+  | departed past =>
+      rw [was, Keeper.step_departed] at departure
+      have same := Life.departed.inj departure
+      subst past
+      exact prior _ _ was
+  | live before =>
+      rw [was] at departure
+      have actual := Keeper.step_changes before m.request m.context
+      rw [departure] at actual
+      generalize m.request = request at actual
+      cases actual with
+      | discard =>
+          have committed := keeper_cut_committed (member := m.context.member) reached was
+          have prefixCut := links_prefix (List.take_prefix before.cut before.log)
+          exact ⟨committedLog before, committed, List.prefix_iff_eq_take.mp prefixCut⟩
+
+private theorem reached_departures {g : Genesis} {s : System Payload} (reached : Reachable g s) :
+    DeparturesSound g s := by
+  obtain ⟨formed, trail⟩ := reached
+  induction trail with
+  | refl => intro keeper chain departure; contradiction
+  | next previous edge ih =>
+      rename_i before after
+      intro keeper chain departure
+      have carry (earlier : ∃ history, Committed g before history ∧
+          links history = chain.links.take chain.committedLinks) :
+          ∃ history, Committed g after history ∧
+            links history = chain.links.take chain.committedLinks := by
+        obtain ⟨history, chosen, exactChain⟩ := earlier
+        exact ⟨history, committed_stable chosen (.next (.refl before) edge), exactChain⟩
+      cases edge with
+      | deliver message pending =>
+          by_cases same : keeper = message.context.keeper
+          · subst keeper
+            exact carry (published_before_departure ⟨formed, previous⟩ ih
+              (by simpa [System.deliver, System.replace] using departure))
+          · exact carry (ih keeper chain (by simpa [System.deliver, System.replace, same] using departure))
+      | lose member =>
+          by_cases same : keeper = member.keeper
+          · simp [lose, replace, same] at departure
+          · exact carry (ih keeper chain (by simpa [lose, replace, same] using departure))
+      | wipe retired =>
+          by_cases same : keeper = retired
+          · simp [wipe, same] at departure
+          · exact carry (ih keeper chain (by simpa [wipe, same] using departure))
+      | _ => exact carry (ih keeper chain departure)
+
+/-- KL17b. A definite Ended reply is backed by an End in a committed cut. -/
+theorem ended_reply_definite {g : Genesis} {s : System Payload} {delivery : Delivery Payload} {z : Lsn}
+    (reached : Reachable g s) (recorded : delivery ∈ s.delivered)
+    (answered : delivery.answer = .ended z) :
+    ∃ committed, Committed g s committed ∧ endSize (links committed) = some z := by
+  obtain ⟨formed, trail⟩ := reached
+  induction trail with
+  | refl => exact False.elim (List.not_mem_nil recorded)
+  | next previous edge ih =>
+      rename_i before after
+      have carry (prior : ∃ committed, Committed g before committed ∧ endSize (links committed) = some z) :
+          ∃ committed, Committed g after committed ∧ endSize (links committed) = some z := by
+        obtain ⟨h, committed, ended⟩ := prior
+        exact ⟨h, committed_stable committed (.next (.refl before) edge), ended⟩
+      cases edge with
+      | deliver message pending =>
+          rcases List.mem_cons.mp recorded with rfl | earlier
+          · have origin := ended_reply_origin (before.images message.context.keeper)
+                message.request message.context z answered
+            have prev : Reachable g before := ⟨formed, previous⟩
+            cases live : before.images message.context.keeper with
+            | live state =>
+                rw [live] at origin
+                exact carry ⟨_, keeper_cut_committed (member := message.context.member) prev live, origin⟩
+            | departed chain =>
+                rw [live] at origin
+                obtain ⟨history, committed, named⟩ := reached_departures prev _ _ live
+                exact carry ⟨history, committed, by simpa [named, lifeEnd] using origin⟩
+            | gone | absent =>
+                rw [live] at origin
+                contradiction
+          · exact carry (ih earlier)
+      | _ => exact carry (ih recorded)
+
+end Logkeeper.Kernel.System
