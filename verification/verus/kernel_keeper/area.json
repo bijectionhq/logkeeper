@@ -7,7 +7,11 @@
     "--verify-module",
     "production::rules",
     "--verify-module",
-    "laws"
+    "laws",
+    "--verify-module",
+    "production::transition",
+    "--verify-module",
+    "authority"
   ],
   "min_verified_functions": 0,
   "controls": {
@@ -228,7 +232,7 @@
       "min_verified_functions": 0
     },
     "NK13": {
-      "defect": "The guard applies to the learner\u2019s first promise.",
+      "defect": "The guard applies to the learner’s first promise.",
       "mutate": [
         {
           "file": "src/stream/keeper/kernel.rs",
@@ -264,7 +268,7 @@
       "min_verified_functions": 0
     },
     "NK15": {
-      "defect": "Create no longer requires the member\u2019s current key.",
+      "defect": "Create no longer requires the member’s current key.",
       "mutate": [
         {
           "file": "src/stream/keeper/kernel.rs",
@@ -396,6 +400,119 @@
           "file": "src/stream/keeper/kernel.rs",
           "find": "let activity = !entries.is_empty();",
           "replace": "let activity = false;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "accept",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "KK5": {
+      "defect": "An installed ballot can replace its uncommitted tail.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "                start: stable,",
+          "replace": "                start: if installed { state.cut } else { stable },"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "accept",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "KK6": {
+      "defect": "An incoming link can bypass ValidNext.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "                if link.epoch > b.epoch || wrong_seal || !history.prefix.push_link(link) {\n                    return Err(KReply::InvalidLink);\n                }",
+          "replace": "                if link.epoch > b.epoch || wrong_seal {\n                    return Err(KReply::InvalidLink);\n                }\n                history.prefix.push_link(link);"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "append_entry",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "KK9": {
+      "defect": "Fetch can report the wrong starting index for its returned entries.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "                unchanged(KReply::Entries { from, entries })",
+          "replace": "                unchanged(KReply::Entries { from: end, entries })"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "step",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "KK13": {
+      "defect": "A refused quiet guard still installs a promise.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "            promise_refusal(state.promised, b, guard, ctx, state.genesis.params.quiet_ms)\n        {\n            return unchanged(reply);\n        }",
+          "replace": "            promise_refusal(state.promised, b, guard, ctx, state.genesis.params.quiet_ms)\n        {\n            if matches!(reply, KReply::Busy | KReply::Active { .. }) {\n                return (Delta::Promise(b), reply, false);\n            }\n            return unchanged(reply);\n        }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "promise_effect",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "promise_effect",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "KK14": {
+      "defect": "The outcome for a Gone copy depends on stale backing entries outside its logical state.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "        rules::step(life, &KeeperView(log), req, ctx)",
+          "replace": "        if matches!(life, Life::Gone) && log.len() > 0 {\n            return unchanged(KReply::Departed);\n        }\n        rules::step(life, &KeeperView(log), req, ctx)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "step_from_view",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "KK15": {
+      "defect": "An Accept can report Busy for a record-free append while below the reserve.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "        if !reserve_admits(suffix.adds_record, below_reserve)",
+          "replace": "        if below_reserve || !reserve_admits(suffix.adds_record, below_reserve)"
         }
       ],
       "expect": [

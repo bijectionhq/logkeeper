@@ -2,6 +2,10 @@
 #![allow(unexpected_cfgs)]
 
 use super::Entry;
+#[cfg(not(verus_keep_ghost))]
+use super::{Ensemble, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Zone};
+#[cfg(verus_keep_ghost)]
+use crate::types::{Ensemble, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Zone};
 use crate::{LinkIndex, Lsn};
 
 #[cfg(verus_keep_ghost)]
@@ -24,9 +28,9 @@ pub fn zone_count_ok(count: usize, f: u8) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    pub(super) type SameZone = spec_fn(int, int) -> bool;
+    pub type SameZone = spec_fn(int, int) -> bool;
 
-    pub(super) open spec fn zone_size(same: SameZone, zone: int, n: nat) -> nat
+    pub open spec fn zone_size(same: SameZone, zone: int, n: nat) -> nat
         decreases n,
     {
         if n == 0 { 0 }
@@ -410,55 +414,335 @@ fn index(i: u64) -> usize {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-mod chain {
-    use super::super::{
-        Ballot, Ensemble, Entry, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Zone,
-    };
-    use super::{
-        LinkClass, domain_by, epoch_rank, index, link_rules, note_suffix, record_allowed, set_slot,
-        voter_ensembles,
-    };
-    use crate::Lsn;
-
-    pub fn params_ok(params: Params) -> bool {
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn spec_params_ok(params: Params) -> bool {
         params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= QUIET_MIN_MS
     }
 
-    pub fn genesis_ok(genesis: &Genesis) -> bool {
-        params_ok(genesis.params)
-            && genesis.members.len() == usize::from(genesis.params.n)
-            && ensemble_ok(&genesis.members, genesis.params.n / 2)
+    pub open spec fn spec_distinct(ensemble: Seq<(Member, Zone)>) -> bool {
+        forall|i: int, j: int| 0 <= j < i < ensemble.len() ==>
+            (#[trigger] ensemble[i]).0.keeper != (#[trigger] ensemble[j]).0.keeper
+            && ensemble[i].0.key@ != ensemble[j].0.key@
     }
 
+    pub open spec fn spec_ensemble_ok(ensemble: Seq<(Member, Zone)>, f: u8) -> bool {
+        let same = |a: int, b: int| ensemble[a].1@ == ensemble[b].1@;
+        spec_distinct(ensemble) && forall|i: int| 0 <= i < ensemble.len() ==>
+            #[trigger] zone_size(same, i, ensemble.len()) <= f
+    }
+
+    pub open spec fn spec_genesis_ok(genesis: Genesis) -> bool {
+        spec_params_ok(genesis.params) && genesis.members@.len() == genesis.params.n
+            && spec_ensemble_ok(genesis.members@, genesis.params.n / 2)
+    }
+
+    pub open spec fn spec_slot_changes(ensemble: Seq<(Member, Zone)>, slot: u8, member: Member, zone: Zone) -> bool {
+        slot < ensemble.len() && {
+            let current = ensemble[slot as int];
+            current.0.keeper != member.keeper || current.0.key@ != member.key@ || current.1@ != zone@
+        }
+    }
+
+    pub struct PrefixState {
+        pub head: int,
+        pub epoch: Option<u64>,
+        pub ended: Option<Lsn>,
+        pub ensemble: Seq<(Member, Zone)>,
+        pub f: u8,
+    }
+
+    pub open spec fn spec_genesis_prefix(genesis: Genesis) -> PrefixState {
+        PrefixState { head: 0, epoch: None, ended: None, ensemble: genesis.members@, f: genesis.params.n / 2 }
+    }
+
+    pub open spec fn spec_record_prefix(prefix: PrefixState) -> PrefixState {
+        PrefixState { head: prefix.head + 1, ..prefix }
+    }
+
+    pub open spec fn spec_moved(ensemble: Seq<(Member, Zone)>, link: Link) -> Seq<(Member, Zone)> {
+        match link.kind {
+            LinkKind::Reconfigure { slot, member, zone, .. } if spec_slot_changes(ensemble, slot, member, zone) =>
+                spec_govern_slot(ensemble, slot as usize, (member, zone)),
+            _ => ensemble,
+        }
+    }
+
+    pub open spec fn spec_link_prefix(prefix: PrefixState, link: Link) -> PrefixState {
+        PrefixState {
+            epoch: Some(link.epoch),
+            ended: if link.kind is End { Some(link.at) } else { prefix.ended },
+            ensemble: spec_moved(prefix.ensemble, link),
+            ..prefix
+        }
+    }
+
+    pub open spec fn spec_valid_next(prefix: PrefixState, link: Link) -> bool {
+        link.at.0 == prefix.head && match link.kind {
+            LinkKind::Seal { .. } => match prefix.epoch { Some(prev) => prev < link.epoch, None => true },
+            LinkKind::Reconfigure { slot, member, zone, .. } => prefix.epoch == Some(link.epoch)
+                && spec_slot_changes(prefix.ensemble, slot, member, zone)
+                && spec_ensemble_ok(spec_moved(prefix.ensemble, link), prefix.f),
+            LinkKind::End => prefix.epoch == Some(link.epoch) && prefix.ended.is_none(),
+        }
+    }
+
+    pub open spec fn spec_extend_prefix<P>(prefix: PrefixState, entry: Entry<P>) -> PrefixState {
+        match entry {
+            Entry::Record(_) => spec_record_prefix(prefix),
+            Entry::Link(link) => spec_link_prefix(prefix, link),
+        }
+    }
+
+    #[verifier::opaque]
+    pub open spec fn spec_prefix<P>(genesis: Genesis, prior: Seq<Entry<P>>) -> PrefixState
+        decreases prior.len(),
+    {
+        if prior.len() == 0 { spec_genesis_prefix(genesis) }
+        else { spec_extend_prefix(spec_prefix(genesis, prior.drop_last()), prior.last()) }
+    }
+
+    pub proof fn prefix_after<P>(genesis: Genesis, prior: Seq<Entry<P>>, entry: Entry<P>)
+        ensures spec_prefix(genesis, prior.push(entry)) == spec_extend_prefix(spec_prefix(genesis, prior), entry),
+    {
+        reveal_with_fuel(spec_prefix, 2);
+        assert(prior.push(entry).drop_last() =~= prior);
+    }
+
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_params_ok(params)))]
+pub fn params_ok(params: Params) -> bool {
+    params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= QUIET_MIN_MS
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_genesis_ok(*genesis)))]
+pub fn genesis_ok(genesis: &Genesis) -> bool {
+    params_ok(genesis.params)
+        && genesis.members.len() == usize::from(genesis.params.n)
+        && ensemble_ok(&genesis.members, genesis.params.n / 2)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (left@ == right@)))]
+fn key_equal(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 32, forall|j: int| 0 <= j < i ==> left@[j] == right@[j],
+        decreases 32 - i,
+    ))]
+    while i < 32 {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(left@ =~= right@); }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_ensemble_ok(ensemble@, f)))]
+fn ensemble_ok(ensemble: &[(Member, Zone)], f: u8) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= ensemble.len(),
+            forall|a: int, b: int| 0 <= b < a < i ==>
+                (#[trigger] ensemble@[a]).0.keeper != (#[trigger] ensemble@[b]).0.keeper
+                    && ensemble@[a].0.key@ != ensemble@[b].0.key@,
+        decreases ensemble.len() - i,
+    ))]
+    while i < ensemble.len() {
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant j <= i < ensemble.len(),
+                forall|a: int, b: int| 0 <= b < a < i ==>
+                    (#[trigger] ensemble@[a]).0.keeper != (#[trigger] ensemble@[b]).0.keeper
+                        && ensemble@[a].0.key@ != ensemble@[b].0.key@,
+                forall|b: int| 0 <= b < j ==> (#[trigger] ensemble@[b]).0.keeper != ensemble@[i as int].0.keeper
+                    && ensemble@[b].0.key@ != ensemble@[i as int].0.key@,
+            decreases i - j,
+        ))]
+        while j < i {
+            let member = ensemble[i].0;
+            let other = ensemble[j].0;
+            if member.keeper.0 == other.keeper.0 || key_equal(&member.key, &other.key) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    let same_zone = |i: usize, j: usize| ensemble[i].1 == ensemble[j].1;
+    #[cfg(verus_keep_ghost)]
+    let same_zone = verus_exec_expr!(|i: usize, j: usize| -> (out: bool)
+        requires i < ensemble.len(), j < ensemble.len(),
+        ensures out == (ensemble@[i as int].1@ == ensemble@[j as int].1@),
+        { ensemble[i].1 == ensemble[j].1 }
+    );
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost model = |i: int, j: int| ensemble@[i].1@ == ensemble@[j].1@; }
+    domain_by(
+        ensemble.len(),
+        f,
+        same_zone,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost(model)),
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == ensemble@))]
+fn copy_ensemble(ensemble: &[(Member, Zone)]) -> Ensemble {
+    let mut copy = Vec::with_capacity(ensemble.len());
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= ensemble.len(), copy@ == ensemble@.take(i as int),
+        decreases ensemble.len() - i,
+    ))]
+    while i < ensemble.len() {
+        copy.push((ensemble[i].0, ensemble[i].1.clone()));
+        i += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(copy@ =~= ensemble@.take(i as int)); }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(copy@ =~= ensemble@); }
+    copy
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == spec_slot_changes(old(ensemble)@, slot, member, *zone),
+    final(ensemble)@ == if out { spec_govern_slot(old(ensemble)@, slot as usize, (member, *zone)) }
+                       else { old(ensemble)@ },
+))]
+fn replace_slot(ensemble: &mut Ensemble, slot: u8, member: Member, zone: &Zone) -> bool {
+    let index = usize::from(slot);
+    if index >= ensemble.len() {
+        return false;
+    }
+    let current = &ensemble[index];
+    if current.0.keeper.0 == member.keeper.0
+        && key_equal(&current.0.key, &member.key)
+        && current.1 == *zone
+    {
+        return false;
+    }
+    set_slot(ensemble, index, (member, zone.clone()));
+    true
+}
+
+/// Syntactic facts about the entries before the next entry to be checked.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
+pub struct Prefix {
+    pub head: Lsn,
+    pub epoch: Option<u64>,
+    pub ended: Option<Lsn>,
+    pub ensemble: Ensemble,
+    #[cfg(not(verus_keep_ghost))]
+    f: u8,
+    #[cfg(verus_keep_ghost)]
+    pub f: u8,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl View for Prefix {
+        type V = PrefixState;
+
+        open spec fn view(&self) -> PrefixState {
+            PrefixState { head: self.head.0 as int, epoch: self.epoch, ended: self.ended, ensemble: self.ensemble@, f: self.f }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == spec_genesis_prefix(*genesis)))]
+pub fn genesis_prefix(genesis: &Genesis) -> Prefix {
+    Prefix {
+        head: Lsn(0),
+        epoch: None,
+        ended: None,
+        ensemble: copy_ensemble(&genesis.members),
+        f: genesis.params.n / 2,
+    }
+}
+
+impl Prefix {
+    #[cfg(not(verus_keep_ghost))]
+    pub fn from_genesis(genesis: &Genesis) -> Self {
+        genesis_prefix(genesis)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        out == (old(self)@.ended.is_none() && old(self)@.head < u64::MAX),
+        final(self)@ == if out { spec_record_prefix(old(self)@) } else { old(self)@ },
+    ))]
+    pub fn push_record(&mut self) -> bool {
+        if !record_allowed(self.ended.is_some()) || self.head.0 == u64::MAX {
+            return false;
+        }
+        self.head.0 += 1;
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        out == spec_valid_next(old(self)@, *link),
+        final(self)@ == if out { spec_link_prefix(old(self)@, *link) } else { old(self)@ },
+    ))]
+    pub fn push_link(&mut self, link: &Link) -> bool {
+        if !valid_next(self, link) {
+            return false;
+        }
+        if let LinkKind::Reconfigure {
+            slot, member, zone, ..
+        } = &link.kind
+        {
+            replace_slot(&mut self.ensemble, *slot, *member, zone);
+        }
+        self.epoch = Some(link.epoch);
+        if matches!(link.kind, LinkKind::End) {
+            self.ended = Some(link.at);
+        }
+        true
+    }
+}
+
+/// A link must sit at the current record head and follow the authority history.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_valid_next(prefix@, *link)))]
+pub fn valid_next(prefix: &Prefix, link: &Link) -> bool {
+    if link.at.0 != prefix.head.0 {
+        return false;
+    }
+    let (kind, moved) = match &link.kind {
+        LinkKind::Seal { .. } => (LinkClass::Seal, false),
+        LinkKind::Reconfigure {
+            slot, member, zone, ..
+        } => {
+            let mut next = copy_ensemble(&prefix.ensemble);
+            (
+                LinkClass::Reconfigure,
+                replace_slot(&mut next, *slot, *member, zone) && ensemble_ok(&next, prefix.f),
+            )
+        }
+        LinkKind::End => (LinkClass::End, false),
+    };
+    link_rules(
+        kind,
+        true,
+        prefix.epoch.is_some(),
+        prefix.epoch.unwrap_or(0),
+        link.epoch,
+        prefix.ended.is_some(),
+        moved,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod chain {
+    use super::super::{Ballot, Ensemble, Entry, Genesis, Link, LinkKind};
+    use super::{domain_by, epoch_rank, index, note_suffix, replace_slot, voter_ensembles};
     /// No zone may contain more than `f` entries.
     pub fn domain_ok<Z: Eq>(zones: &[Z], f: u8) -> bool {
         domain_by(zones.len(), f, |i, j| zones[i] == zones[j])
-    }
-
-    fn ensemble_ok(ensemble: &Ensemble, f: u8) -> bool {
-        for (i, (member, _)) in ensemble.iter().enumerate() {
-            if ensemble[..i]
-                .iter()
-                .any(|(other, _)| other.keeper == member.keeper || other.key == member.key)
-            {
-                return false;
-            }
-        }
-        let zones: Vec<_> = ensemble.iter().map(|(_, zone)| zone).collect();
-        domain_ok(&zones, f)
-    }
-
-    fn replace_slot(ensemble: &mut Ensemble, slot: u8, member: Member, zone: &Zone) -> bool {
-        let slot = usize::from(slot);
-        let Some(current) = ensemble.get(slot) else {
-            return false;
-        };
-        if current.0 == member && current.1 == *zone {
-            return false;
-        }
-        set_slot(ensemble, slot, (member, zone.clone()));
-        true
     }
 
     fn apply_move(ensemble: &mut Ensemble, link: &Link) {
@@ -494,77 +778,6 @@ mod chain {
         voter_ensembles(outgoing, None)
     }
 
-    /// Syntactic facts about the entries before the next entry to be checked.
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Prefix {
-        pub head: Lsn,
-        pub epoch: Option<u64>,
-        pub ended: Option<Lsn>,
-        pub ensemble: Ensemble,
-        f: u8,
-    }
-
-    impl Prefix {
-        pub fn from_genesis(genesis: &Genesis) -> Self {
-            Self {
-                head: Lsn(0),
-                epoch: None,
-                ended: None,
-                ensemble: genesis.members.clone(),
-                f: genesis.params.n / 2,
-            }
-        }
-
-        pub fn push_record(&mut self) -> bool {
-            if !record_allowed(self.ended.is_some()) || self.head.0 == u64::MAX {
-                return false;
-            }
-            self.head.0 += 1;
-            true
-        }
-
-        pub fn push_link(&mut self, link: &Link) -> bool {
-            if !valid_next(self, link) {
-                return false;
-            }
-            apply_move(&mut self.ensemble, link);
-            self.epoch = Some(link.epoch);
-            if matches!(link.kind, LinkKind::End) {
-                self.ended = Some(link.at);
-            }
-            true
-        }
-    }
-
-    /// A link must sit at the current record head and follow the authority history.
-    pub fn valid_next(prefix: &Prefix, link: &Link) -> bool {
-        if link.at != prefix.head {
-            return false;
-        }
-        let (kind, moved) = match &link.kind {
-            LinkKind::Seal { .. } => (LinkClass::Seal, false),
-            LinkKind::Reconfigure {
-                slot, member, zone, ..
-            } => {
-                let mut next = prefix.ensemble.clone();
-                (
-                    LinkClass::Reconfigure,
-                    replace_slot(&mut next, *slot, *member, zone) && ensemble_ok(&next, prefix.f),
-                )
-            }
-            LinkKind::End => (LinkClass::End, false),
-        };
-        link_rules(
-            kind,
-            true,
-            prefix.epoch.is_some(),
-            prefix.epoch.unwrap_or(0),
-            link.epoch,
-            prefix.ended.is_some(),
-            moved,
-        )
-    }
-
     pub fn rank(synced: Option<Ballot>, len: u64) -> (Option<u64>, u64) {
         epoch_rank(synced.map(|b| b.epoch), len)
     }
@@ -597,10 +810,12 @@ mod chain {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{cut_of, cut_ok, epoch_at};
+        use super::super::{Prefix, cut_of, cut_ok, epoch_at, genesis_ok, params_ok};
         use super::*;
-        use crate::LinkIndex;
-        use crate::{JournalId, KeeperId, kernel::Tenure};
+        use crate::{
+            JournalId, KeeperId, LinkIndex, Lsn,
+            kernel::{Member, Params, QUIET_MIN_MS, Tenure},
+        };
 
         fn member(id: u8) -> Member {
             Member {

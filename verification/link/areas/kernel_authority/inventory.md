@@ -26,3 +26,4 @@
 | `verification/verus/kernel_authority/laws.rs` | `after_end_only_seal_or_reconfigure_at_its_size` | Terminal admission keeps the final size and allows only Seal or Reconfigure | Verus proof |
 | `verification/verus/kernel_authority/laws.rs` | `the_epoch_of_a_record_is_the_last_link_strictly_before_it` | The governing epoch has the last strictly preceding link position | Verus proof |
 | `verification/verus/kernel_authority/laws.rs` | `epoch_lookup_obeys_the_strict_interval` | The shipped lookup implements the strict interval law | Verus proof |
+| `history/src/kernel/authority.rs` | `spec_valid_next` | Checks the authority prefix and the exact slot and domain conditions used by the linked `link_rules` projection. | Verus proof |

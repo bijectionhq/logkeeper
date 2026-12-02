@@ -8,6 +8,11 @@ use journal_history::{KeeperId, LinkIndex, Lsn};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use journal_history::kernel::authority::{
+    PrefixState, spec_genesis_ok, spec_prefix, spec_valid_next,
+};
+
 #[cfg(not(verus_keep_ghost))]
 pub use transition::{LogEntry, LogView, step_from_view as step};
 
@@ -654,40 +659,56 @@ mod rules {
     verus! {
         pub(super) trait StepLog<P>: Sized {
             spec fn history(&self) -> Seq<Entry<Record<P>>>;
-            spec fn valid_genesis(&self, genesis: Genesis) -> bool;
-            spec fn valid_link(&self, genesis: Genesis, prior: Seq<Entry<Record<P>>>, link: Link) -> bool;
+            spec fn payload_measure(&self) -> spec_fn(P) -> nat;
             spec fn end_at(&self, cut: u64) -> Option<Lsn>;
-            spec fn prefix_at(&self, state: Sigma, end: u64, floor: Lsn) -> Option<PrefixView>;
-            spec fn links_after(&self, cut: u64, after_link: LinkIndex) -> Option<DepartedChain>;
-            spec fn suffix_at(&self, state: Sigma, b: Ballot, start: u64, stable: u64, overlap: u64,
-                entries: Seq<Entry<Record<P>>>, cut: u64, requested_floor: Lsn, floor: Lsn)
-                -> Result<SuffixView, KReply<P>>;
+            spec fn prefix_at(&self, state: Sigma, end: u64, floor: Lsn) -> Option<(PrefixState, int)>;
+            spec fn links_after(&self, cut: u64, after_link: LinkIndex) -> Option<(Seq<Link>, int)>;
 
             fn len(&self) -> (out: u64)
                 ensures out == self.history().len();
             fn genesis_valid(&self, genesis: &Genesis) -> (out: bool)
-                ensures out == self.valid_genesis(*genesis);
+                ensures out == spec_genesis_ok(*genesis);
             fn committed_end(&self, cut: u64) -> (out: Option<Lsn>)
                 ensures out == self.end_at(cut);
             fn prefix(&self, state: &Sigma, end: u64, floor: Lsn) -> (out: Option<PrefixView>)
-                ensures out == self.prefix_at(*state, end, floor);
+                ensures match (out, self.prefix_at(*state, end, floor)) {
+                    (Some(view), Some((prefix, bytes))) => view.head.0 == prefix.head
+                        && view.ended == prefix.ended.is_some() && view.ensemble@ == prefix.ensemble
+                        && view.retained_bytes as int == if bytes <= u64::MAX { bytes } else { u64::MAX as int },
+                    (None, None) => true,
+                    _ => false,
+                };
             fn entries(&self, from: u64, end: u64) -> (out: Option<Vec<Entry<Record<P>>>>)
                 requires end <= self.history().len(),
                 ensures out.is_some() ==> out.unwrap()@ ==
                     if from >= end { Seq::empty() } else { self.history().subrange(from as int, end as int) };
             fn links(&self, cut: u64, after_link: LinkIndex) -> (out: Option<DepartedChain>)
-                ensures out == self.links_after(cut, after_link);
+                ensures match (out, self.links_after(cut, after_link)) {
+                    (Some(chain), Some((links, committed))) => chain.links@ == links && chain.committed_links.0 == committed,
+                    (None, None) => true,
+                    _ => false,
+                };
             fn check_suffix(
                 &self, state: &Sigma, b: Ballot, start: u64, stable: u64, overlap: u64,
                 entries: &[Entry<Record<P>>], cut: u64, requested_floor: Lsn, floor: Lsn,
             ) -> (out: Result<SuffixView, KReply<P>>)
-                requires overlap <= entries@.len(),
+                requires overlap <= entries@.len(), start <= stable <= self.history().len(),
+                    start as int + overlap <= stable, stable as int + entries@.len() - overlap <= u64::MAX,
+                    cut <= stable as int + entries@.len() - overlap,
                 ensures
-                    out == self.suffix_at(*state, b, start, stable, overlap, entries@, cut, requested_floor, floor),
+                    out matches Ok(suffix) ==> suffix.cut_head.0 == spec_prefix(state.genesis,
+                        (self.history().take(stable as int) + entries@.skip(overlap as int)).take(cut as int)).head,
+                    out matches Ok(suffix) ==> suffix.sealed == (spec_prefix(state.genesis,
+                        self.history().take(stable as int) + entries@.skip(overlap as int)).epoch == Some(b.epoch)),
                     out matches Ok(suffix) ==> suffix.adds_record ==
                         (exists|i: int| overlap <= i < entries@.len() && (#[trigger] entries@[i]) is Record),
-                    out is Ok ==> suffix_rules(self.history(), b, stable, entries@.skip(overlap as int), requested_floor,
-                        |before: Seq<Entry<Record<P>>>, link: Link| self.valid_link(state.genesis, before, link)),
+                    out is Ok ==> suffix_rules(state.genesis, self.history(), b, stable, entries@.skip(overlap as int), requested_floor),
+                    out matches Ok(suffix) ==> suffix.retained_bytes == retained_in(state.genesis,
+                        self.history().take(stable as int) + entries@.skip(overlap as int), floor,
+                        self.payload_measure()),
+                    out matches Ok(suffix) && !suffix.oversized ==> suffix_sizes_ok(state.genesis,
+                        self.history().take(stable as int), entries@.skip(overlap as int), floor,
+                        self.payload_measure()),
                     out matches Err(reply) ==> reply is Conflict || reply is InvalidLink || reply is Ended || reply is Trimmed;
         }
     }
@@ -722,7 +743,7 @@ mod rules {
                     Life::Absent => {
                         if role == JoinRole::Create && !spec_member(ctx, genesis.members@) {
                             spec_unchanged(KReply::NotMember)
-                        } else if !log.valid_genesis(genesis) {
+                        } else if !spec_genesis_ok(genesis) {
                             spec_unchanged(KReply::InvalidLink)
                         } else {
                             (Delta::Join(Sigma { genesis, promised: None, synced: None, cut: 0, floor: Lsn(1) }),
@@ -733,42 +754,73 @@ mod rules {
             }
         }
 
-        spec fn has_end<P>(log: Seq<Entry<Record<P>>>) -> bool {
-            exists|i: int| 0 <= i < log.len() && match (#[trigger] log[i]) {
-                Entry::Link(link) => link.kind is End,
-                _ => false,
-            }
-        }
-
-        spec fn has_seal<P>(log: Seq<Entry<Record<P>>>, b: Ballot) -> bool {
-            exists|i: int| 0 <= i < log.len() && match (#[trigger] log[i]) {
-                Entry::Link(link) => link.epoch == b.epoch && match link.kind {
-                    LinkKind::Seal { proposal, tenure } => proposal == b.proposal && tenure == b.tenure,
-                    _ => false,
-                },
-                _ => false,
-            }
-        }
-
         // KK6, KK8, KK20. The view reader establishes interpretation and storage
         // facts for each entry, in the order in which the delta installs them.
-        pub(super) closed spec fn suffix_rules<P>(
-            history: Seq<Entry<Record<P>>>, b: Ballot, stable: u64, suffix: Seq<Entry<Record<P>>>, floor: Lsn,
-            valid_link: spec_fn(Seq<Entry<Record<P>>>, Link) -> bool,
+        #[verifier::opaque]
+        pub(super) open spec fn suffix_entry_ok<P>(
+            prefix: journal_history::kernel::authority::PrefixState, b: Ballot, entry: Entry<Record<P>>, floor: Lsn,
         ) -> bool {
-            forall|i: int| 0 <= i < suffix.len() ==> {
-                let before = history.take(stable as int) + suffix.take(i);
-                match (#[trigger] suffix[i]) {
-                    Entry::Record(record) =>
-                        !has_end(before)
-                        && (b.tenure == Tenure::Custody ==> !has_seal(before, b))
-                        && (before.filter(|entry: Entry<Record<P>>| entry is Record).len() + 1 < floor.0
-                            ==> record is Leaf),
-                    Entry::Link(link) => valid_link(before, link)
-                        && link.epoch <= b.epoch
-                        && (b.tenure == Tenure::Custody && has_seal(before, b) ==> link.kind is Reconfigure),
+            match entry {
+                Entry::Record(record) =>
+                    prefix.ended.is_none()
+                    && (b.tenure == Tenure::Custody ==> prefix.epoch != Some(b.epoch))
+                    && (prefix.head + 1 < floor.0 ==> record is Leaf),
+                Entry::Link(link) => spec_valid_next(prefix, link)
+                    && link.epoch <= b.epoch
+                    && (b.tenure == Tenure::Custody && prefix.epoch == Some(b.epoch) ==> link.kind is Reconfigure),
+            }
+        }
+
+        pub(super) open spec fn suffix_rules<P>(
+            genesis: Genesis, history: Seq<Entry<Record<P>>>, b: Ballot, stable: u64,
+            suffix: Seq<Entry<Record<P>>>, floor: Lsn,
+        ) -> bool {
+            forall|i: int| 0 <= i < suffix.len() ==>
+                suffix_entry_ok(spec_prefix(genesis, history.take(stable as int) + suffix.take(i)), b,
+                    #[trigger] suffix[i], floor)
+        }
+
+        #[verifier::opaque]
+        pub(super) open spec fn retained_in<P>(genesis: Genesis, prior: Seq<Entry<Record<P>>>, floor: Lsn,
+            size: spec_fn(P) -> nat) -> int
+            decreases prior.len(),
+        {
+            if prior.len() == 0 { 0 }
+            else {
+                retained_in(genesis, prior.drop_last(), floor, size) + match prior.last() {
+                    Entry::Record(Record::Payload(p)) if spec_prefix(genesis, prior).head >= floor.0 => size(p) as int,
+                    _ => 0,
                 }
             }
+        }
+
+        pub(super) proof fn retained_after<P>(genesis: Genesis, prior: Seq<Entry<Record<P>>>,
+            entry: Entry<Record<P>>, floor: Lsn, size: spec_fn(P) -> nat)
+            ensures retained_in(genesis, prior.push(entry), floor, size) == retained_in(genesis, prior, floor, size)
+                + match entry {
+                    Entry::Record(Record::Payload(p)) if spec_prefix(genesis, prior.push(entry)).head >= floor.0 => size(p) as int,
+                    _ => 0,
+                },
+        {
+            reveal_with_fuel(retained_in, 2);
+            assert(prior.push(entry).drop_last() =~= prior);
+        }
+
+        pub(super) open spec fn admits_record_size<P>(prefix: PrefixState, entry: Entry<Record<P>>,
+            floor: Lsn, max: u32, size: spec_fn(P) -> nat) -> bool
+        {
+            match entry {
+                Entry::Record(Record::Payload(p)) if prefix.head + 1 >= floor.0 => size(p) <= max,
+                _ => true,
+            }
+        }
+
+        #[verifier::opaque]
+        pub(super) open spec fn suffix_sizes_ok<P>(genesis: Genesis, prior: Seq<Entry<Record<P>>>,
+            suffix: Seq<Entry<Record<P>>>, floor: Lsn, size: spec_fn(P) -> nat) -> bool
+        {
+            forall|i: int| 0 <= i < suffix.len() ==> admits_record_size(
+                spec_prefix(genesis, prior + suffix.take(i)), #[trigger] suffix[i], floor, genesis.params.max_record_bytes, size)
         }
 
         // KK4, KK5, KK6, KK8, KK11, KK15, KK19 and KK20. A delta retains the exact
@@ -782,7 +834,8 @@ mod rules {
                     let installed = spec_promised_matches(state.synced, b);
                     let overlap = supplied.len() - entries@.len();
                     let next_len = keep as int + entries@.len();
-                    let checked = log.suffix_at(state, b, start, keep, overlap as u64, supplied, cut, requested_floor, floor);
+                    let history = log.history().take(keep as int) + entries@;
+                    let sealed = spec_prefix(state.genesis, history).epoch == Some(b.epoch);
                     state.cut <= keep <= log.history().len() && start <= keep
                         && state.cut <= cut <= next_len
                         && cut as int == (if requested_cut <= state.cut { state.cut as int }
@@ -791,16 +844,18 @@ mod rules {
                         && (installed ==> keep == log.history().len())
                         && entries@.len() <= supplied.len()
                         && entries@ == supplied.skip(overlap)
-                        && suffix_rules(log.history(), b, keep, entries@, requested_floor,
-                            |before: Seq<Entry<Record<P>>>, link: Link| log.valid_link(state.genesis, before, link))
+                        && suffix_rules(state.genesis, log.history(), b, keep, entries@, requested_floor)
                         && floor.0 == (if state.floor.0 >= requested_floor.0 { state.floor.0 } else { requested_floor.0 })
                         && 0 < requested_floor.0 && 0 < floor.0
                         && (installed && b.tenure == Tenure::Custody ==> floor.0 == state.floor.0)
-                        && (checked matches Ok(suffix) && floor.0 as int <= suffix.cut_head.0 as int + 1
-                            && (suffix.sealed ==> synced == Some(b))
-                            && (!suffix.sealed ==> synced.is_none() && state.synced.is_none())
-                            && (suffix.adds_record ==> !below_reserve && !suffix.oversized &&
-                                suffix.retained_bytes <= state.genesis.params.quota_bytes))
+                        && floor.0 as int <= spec_prefix(state.genesis, history.take(cut as int)).head + 1
+                        && (sealed ==> synced == Some(b))
+                        && (!sealed ==> synced.is_none() && state.synced.is_none())
+                        && ((exists|i: int| 0 <= i < entries@.len() && (#[trigger] entries@[i]) is Record) ==>
+                            !below_reserve && retained_in(state.genesis, history, floor, log.payload_measure())
+                                <= state.genesis.params.quota_bytes
+                            && suffix_sizes_ok(state.genesis, log.history().take(keep as int), entries@, floor,
+                                log.payload_measure()))
                         && (out.1 matches KReply::Accepted { len } && len == next_len)
                         && out.2 == (entries@.len() != 0)
                 },
@@ -836,11 +891,27 @@ mod rules {
             }
         }
 
+        spec fn unguarded_promise<P>(state: Sigma, b: Ballot, ctx: Ctx, len: u64) -> Step<P> {
+            if !spec_authorized(ctx, b) { spec_unchanged(KReply::Unauthorized) }
+            else if !spec_fence_admits(state.promised, b) { spec_unchanged(KReply::Fenced { promised: state.promised }) }
+            else {
+                (Delta::Promise(b), KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
+            }
+        }
+
+        // KK13. Removing the guard changes only a refusal that leaves the copy untouched.
+        spec fn guard_erases<P>(state: Sigma, b: Ballot, ctx: Ctx, len: u64, out: Step<P>) -> bool {
+            out == unguarded_promise(state, b, ctx, len)
+                || (if b.tenure == Tenure::Writer { out == spec_unchanged(KReply::Busy) }
+                    else { out == spec_unchanged(KReply::Active { quiet_ms: state.genesis.params.quiet_ms }) })
+        }
+
         spec fn spec_live_step<P, L: StepLog<P>>(state: Sigma, log: &L, req: KRequest<P>, ctx: Ctx, out: Step<P>) -> bool {
             match req {
                 KRequest::Join { genesis, role } => out == spec_join(Life::Live(state), log, genesis, role, ctx),
                 KRequest::Promise { b, guard } => {
                     out == spec_promise(state, b, guard, ctx, log.history().len() as u64)
+                        && guard_erases(state, b, ctx, log.history().len() as u64, out)
                         && (out.0 is Promise && state.promised.is_some() ==> state.promised.unwrap().epoch <= b.epoch)
                         && (out.0 is Promise && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
                             ==> spec_same_ballot(state.promised.unwrap(), b))
@@ -872,14 +943,14 @@ mod rules {
                     else {
                         match log.prefix_at(state, state.cut, state.floor) {
                             None => out == spec_unchanged(KReply::InvalidLink),
-                            Some(view) => {
-                                if !spec_promised_matches(state.synced, b) || through.0 > view.head.0 || through.0 == u64::MAX {
+                            Some((prefix, _)) => {
+                                if !spec_promised_matches(state.synced, b) || through.0 > prefix.head || through.0 == u64::MAX {
                                     out == spec_unchanged(KReply::Conflict { cut: state.cut })
                                 } else {
                                     match out.0 {
                                         Delta::Trim { floor } => out.1 == (KReply::Trimmed { floor }) && !out.2
                                             && floor.0 as int == (if through.0 >= state.floor.0 { through.0 as int + 1 } else { state.floor.0 as int })
-                                            && (state.floor.0 as int <= view.head.0 as int + 1 ==> floor.0 as int <= view.head.0 as int + 1),
+                                            && (state.floor.0 as int <= prefix.head + 1 ==> floor.0 as int <= prefix.head + 1),
                                         _ => false,
                                     }
                                 }
@@ -889,11 +960,16 @@ mod rules {
                 },
                 KRequest::Observe { b, after_link } => {
                     match (log.prefix_at(state, state.cut, state.floor), log.links_after(state.cut, after_link)) {
-                        (Some(view), Some(chain)) => out == (Delta::None, KReply::Observed {
-                            len: log.history().len() as u64, cut: state.cut, floor: state.floor,
-                            promised: state.promised, synced: state.synced, ended: view.ended,
-                            retained_bytes: view.retained_bytes, idle_ms: ctx.idle_ms, links: chain.links,
-                        }, spec_observe_confirmation(ctx, state.promised, b)),
+                        (Some((prefix, bytes)), Some((links, _))) => out.0 is None
+                            && out.2 == spec_observe_confirmation(ctx, state.promised, b)
+                            && match out.1 {
+                                KReply::Observed { len, cut, floor, promised, synced, ended, retained_bytes, idle_ms, links: observed } =>
+                                    len == log.history().len() && cut == state.cut && floor == state.floor
+                                    && promised == state.promised && synced == state.synced && ended == prefix.ended.is_some()
+                                    && retained_bytes as int == (if bytes <= u64::MAX { bytes } else { u64::MAX as int })
+                                    && idle_ms == ctx.idle_ms && observed@ == links,
+                                _ => false,
+                            },
                         _ => out == spec_unchanged(KReply::InvalidLink),
                     }
                 },
@@ -903,8 +979,12 @@ mod rules {
                         out == spec_ballot_refusal(state, b, ctx)
                     } else {
                         match (log.prefix_at(state, log.history().len() as u64, state.floor), log.links_after(state.cut, LinkIndex(0))) {
-                            (Some(view), Some(chain)) if !spec_member(ctx, view.ensemble@) =>
-                                out == (Delta::Depart { promised: b, chain }, KReply::Departed, false),
+                            (Some((prefix, _)), Some((links, committed))) if !spec_member(ctx, prefix.ensemble) =>
+                                out.1 is Departed && !out.2 && match out.0 {
+                                    Delta::Depart { promised, chain } => promised == b && chain.links@ == links
+                                        && chain.committed_links.0 == committed,
+                                    _ => false,
+                                },
                             _ => out == spec_unchanged(KReply::InvalidLink),
                         }
                     }
@@ -999,7 +1079,7 @@ mod rules {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures
-            out == spec_promise(*state, b, guard, ctx, len),
+            out == spec_promise(*state, b, guard, ctx, len) && guard_erases(*state, b, ctx, len, out),
             out.2 == spec_promise_admits(state.promised, b, spec_guard_duration(guard), ctx, state.genesis.params.quiet_ms),
             out.2 ==> out.0 == Delta::<P>::Promise(b) && out.1 == (KReply::<P>::Promised {
                 synced: state.synced, len, cut: state.cut, floor: state.floor,
@@ -1027,7 +1107,10 @@ mod rules {
         )
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures spec_keeper_step(*life, log, req, ctx, out)))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        spec_keeper_step(*life, log, req, ctx, out),
+        *life is Gone && !(req is Join) ==> out == (Delta::None, KReply::Gone, false),
+    ))]
     pub(super) fn step<P>(
         life: &Life,
         log: &impl StepLog<P>,
@@ -1266,11 +1349,17 @@ mod rules {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
 mod transition {
     use super::rules::{PrefixView, StepLog, SuffixView};
+    #[cfg(verus_keep_ghost)]
+    use super::rules::{
+        admits_record_size, retained_after, retained_in, suffix_entry_ok, suffix_rules,
+        suffix_sizes_ok,
+    };
     use super::*;
-    use journal_history::kernel::authority::{Prefix, genesis_ok};
+    use journal_history::kernel::authority::{Prefix, genesis_ok, genesis_prefix};
+    #[cfg(verus_keep_ghost)]
+    use journal_history::kernel::authority::{prefix_after, spec_extend_prefix};
 
     pub enum LogEntry<'a, P> {
         Record(&'a Record<P>),
@@ -1280,6 +1369,7 @@ mod transition {
     /// Entries are contiguous at zero-based indices. Records at or above the
     /// keeper's floor have a body and can be compared byte by byte. Records
     /// below the keeper's floor are exposed as leaves.
+    #[cfg(not(verus_keep_ghost))]
     pub trait LogView {
         type Payload: AsRef<[u8]> + Clone;
 
@@ -1295,122 +1385,496 @@ mod transition {
         }
     }
 
-    impl<P: AsRef<[u8]> + Clone> LogView for [Entry<Record<P>>] {
-        type Payload = P;
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        // Payload materialization is supplied by the storage representation.
+        pub trait ViewPayload: Sized {
+            spec fn bytes(&self) -> Seq<u8>;
 
-        fn len(&self) -> u64 {
-            <[Entry<Record<P>>]>::len(self) as u64
+            fn byte_slice(&self) -> (out: &[u8])
+                ensures out@ == self.bytes();
+            fn copy_value(&self) -> (out: Self)
+                ensures out == *self;
         }
 
-        fn entry_at(&self, index: u64) -> Option<LogEntry<'_, P>> {
-            match self.get(usize::try_from(index).ok()?)? {
-                Entry::Record(record) => Some(LogEntry::Record(record)),
-                Entry::Link(link) => Some(LogEntry::Link(link)),
-            }
+        impl ViewPayload for &[u8] {
+            open spec fn bytes(&self) -> Seq<u8> { (*self)@ }
+            fn byte_slice(&self) -> &[u8] { *self }
+            fn copy_value(&self) -> Self { *self }
+        }
+
+        pub trait LogView {
+            type Payload: ViewPayload;
+
+            spec fn history(&self) -> Seq<Entry<Record<Self::Payload>>>;
+            spec fn payload_matches(&self, index: u64, bytes: Seq<u8>) -> bool;
+
+            fn len(&self) -> (out: u64)
+                ensures out == self.history().len();
+            fn entry_at(&self, index: u64) -> (out: Option<LogEntry<'_, Self::Payload>>)
+                ensures match out {
+                    Some(LogEntry::Record(record)) => index < self.history().len()
+                        && self.history()[index as int] == Entry::Record(*record),
+                    Some(LogEntry::Link(link)) => index < self.history().len()
+                        && self.history()[index as int] == Entry::Link(*link),
+                    None => index >= self.history().len(),
+                };
+            fn same_payload(&self, index: u64, bytes: &[u8]) -> (out: bool)
+                ensures out == self.payload_matches(index, bytes@);
         }
     }
 
-    struct View<'a, L: ?Sized>(&'a L);
-
-    impl<L: LogView + ?Sized> StepLog<L::Payload> for View<'_, L> {
-        fn len(&self) -> u64 {
-            self.0.len()
+    #[cfg(not(verus_keep_ghost))]
+    trait ViewPayload: AsRef<[u8]> + Clone {
+        fn byte_slice(&self) -> &[u8] {
+            self.as_ref()
         }
 
-        fn genesis_valid(&self, genesis: &Genesis) -> bool {
-            genesis_ok(genesis)
+        fn copy_value(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl<P: AsRef<[u8]> + Clone> ViewPayload for P {}
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        spec fn minimum(a: int, b: int) -> int {
+            if a <= b { a } else { b }
         }
 
-        fn committed_end(&self, cut: u64) -> Option<Lsn> {
-            committed_end(self.0, cut)
+        spec fn clipped(n: u64, len: nat) -> int {
+            minimum(n as int, len as int)
         }
 
-        fn prefix(&self, state: &Sigma, end: u64, floor: Lsn) -> Option<PrefixView> {
-            let read = scan(state, self.0, end, floor)?;
-            Some(PrefixView {
-                head: read.prefix.head,
-                ended: read.prefix.ended.is_some(),
-                retained_bytes: u64::try_from(read.bytes).unwrap_or(u64::MAX),
-                ensemble: read.prefix.ensemble,
-            })
-        }
-
-        fn entries(&self, from: u64, end: u64) -> Option<Vec<Entry<Record<L::Payload>>>> {
-            let mut entries = Vec::new();
-            for i in from..end {
-                entries.push(match self.0.entry_at(i)? {
-                    LogEntry::Record(record) => Entry::Record(record.clone()),
-                    LogEntry::Link(link) => Entry::Link(link.clone()),
-                });
+        spec fn record_size<P: ViewPayload>(entry: Entry<Record<P>>) -> int {
+            match entry {
+                Entry::Record(Record::Payload(p)) => p.bytes().len() as int,
+                _ => 0,
             }
-            Some(entries)
         }
 
-        fn links(&self, cut: u64, after_link: LinkIndex) -> Option<DepartedChain> {
-            let mut chain = departing_chain(self.0, cut)?;
-            if after_link.0 != 0 {
-                let skip = usize::try_from(after_link.0).unwrap_or(usize::MAX);
-                chain.links = chain.links.into_iter().skip(skip).collect();
+        spec fn prefix_model<P: ViewPayload>(genesis: Genesis, prior: Seq<Entry<Record<P>>>, floor: Lsn)
+            -> Option<(PrefixState, int)>
+            decreases prior.len(),
+        {
+            if prior.len() == 0 { Some((spec_prefix(genesis, prior), 0)) }
+            else {
+                match prefix_model(genesis, prior.drop_last(), floor) {
+                    None => None,
+                    Some((before, bytes)) => {
+                        let entry = prior.last();
+                        let next = spec_extend_prefix(before, entry);
+                        match entry {
+                            Entry::Link(link) => if spec_valid_next(before, link) { Some((next, bytes)) } else { None },
+                            Entry::Record(record) => {
+                                if before.ended.is_some() || before.head >= u64::MAX || (next.head >= floor.0 && record is Leaf) {
+                                    None
+                                } else { Some((next, bytes + if next.head >= floor.0 { record_size(entry) } else { 0 })) }
+                            },
+                        }
+                    },
+                }
             }
-            Some(chain)
         }
 
-        fn check_suffix(
-            &self,
-            state: &Sigma,
-            b: Ballot,
-            start: u64,
-            stable: u64,
-            overlap: u64,
-            entries: &[Entry<Record<L::Payload>>],
-            cut: u64,
-            requested_floor: Lsn,
-            floor: Lsn,
-        ) -> Result<SuffixView, KReply<L::Payload>> {
-            check_suffix(
-                state,
-                self.0,
-                b,
-                start,
-                stable,
-                overlap,
-                entries,
-                cut,
-                requested_floor,
-                floor,
-            )
+        proof fn extend_take<T>(log: Seq<T>, i: int)
+            requires 0 <= i < log.len(),
+            ensures
+                log.take(i + 1).drop_last() == log.take(i), log.take(i + 1).last() == log[i],
+                log.take(i + 1) == log.take(i).push(log[i]),
+        {
+            assert(log.take(i + 1).drop_last() =~= log.take(i));
+            assert(log.take(i + 1) =~= log.take(i).push(log[i]));
         }
+
+        proof fn prefix_head_fits<P>(genesis: Genesis, prior: Seq<Entry<P>>)
+            ensures 0 <= spec_prefix(genesis, prior).head <= prior.len(),
+            decreases prior.len(),
+        {
+            reveal_with_fuel(spec_prefix, 2);
+            if prior.len() > 0 { prefix_head_fits(genesis, prior.drop_last()); }
+        }
+
+        proof fn no_valid_extension<P: ViewPayload>(genesis: Genesis, log: Seq<Entry<Record<P>>>, floor: Lsn, i: int, end: int)
+            requires 0 <= i <= end <= log.len(), prefix_model(genesis, log.take(i), floor).is_none(),
+            ensures prefix_model(genesis, log.take(end), floor).is_none(),
+            decreases end - i,
+        {
+            if i < end {
+                no_valid_extension(genesis, log, floor, i, end - 1);
+                extend_take(log, end - 1);
+                reveal_with_fuel(prefix_model, 2);
+            }
+        }
+
+        spec fn end_of<P>(log: Seq<Entry<Record<P>>>) -> Option<Lsn>
+            decreases log.len(),
+        {
+            if log.len() == 0 { None }
+            else {
+                match end_of(log.drop_last()) {
+                    Some(size) => Some(size),
+                    None => match log.last() {
+                        Entry::Link(link) if link.kind is End => Some(link.at),
+                        _ => None,
+                    },
+                }
+            }
+        }
+
+        proof fn first_end_persists<P>(log: Seq<Entry<Record<P>>>, i: int, end: int)
+            requires 0 <= i <= end <= log.len(), end_of(log.take(i)).is_some(),
+            ensures end_of(log.take(end)) == end_of(log.take(i)),
+            decreases end - i,
+        {
+            if i < end {
+                first_end_persists(log, i, end - 1);
+                extend_take(log, end - 1);
+                reveal_with_fuel(end_of, 2);
+            }
+        }
+
+        spec fn link_entries<P>(log: Seq<Entry<Record<P>>>) -> Seq<Link>
+            decreases log.len(),
+        {
+            if log.len() == 0 { Seq::empty() }
+            else {
+                let links = link_entries(log.drop_last());
+                match log.last() { Entry::Link(link) => links.push(link), _ => links }
+            }
+        }
+
+        spec fn bounded_u64(value: int) -> u64 {
+            if value <= u64::MAX { value as u64 } else { u64::MAX }
+        }
+    }
+
+    struct KeeperView<'a, L: ?Sized>(&'a L);
+
+    #[cfg(not(verus_keep_ghost))]
+    macro_rules! rust_items {
+        ($($item:item)*) => { $($item)* };
+    }
+
+    // Keep the executable methods shared while Verus erases the trait specs.
+    macro_rules! impl_views {
+        ($items:ident, {$($slice_spec:tt)*}, {$($adapter_spec:tt)*}) => {
+            $items! {
+                impl<P: ViewPayload> LogView for [Entry<Record<P>>] {
+                    type Payload = P;
+
+                    $($slice_spec)*
+
+                    fn len(&self) -> u64 {
+                        <[Entry<Record<P>>]>::len(self) as u64
+                    }
+
+                    fn entry_at(&self, index: u64) -> Option<LogEntry<'_, P>> {
+                        if index >= <Self as LogView>::len(self) {
+                            return None;
+                        }
+                        match &self[index as usize] {
+                            Entry::Record(record) => Some(LogEntry::Record(record)),
+                            Entry::Link(link) => Some(LogEntry::Link(link)),
+                        }
+                    }
+
+                    fn same_payload(&self, index: u64, bytes: &[u8]) -> bool {
+                        matches!(self.entry_at(index), Some(LogEntry::Record(Record::Payload(p))) if same_bytes(p.byte_slice(), bytes))
+                    }
+                }
+
+                impl<L: LogView + ?Sized> StepLog<L::Payload> for KeeperView<'_, L> {
+                    $($adapter_spec)*
+
+                    fn len(&self) -> u64 {
+                        self.0.len()
+                    }
+
+                    fn genesis_valid(&self, genesis: &Genesis) -> bool {
+                        genesis_ok(genesis)
+                    }
+
+                    fn committed_end(&self, cut: u64) -> Option<Lsn> {
+                        committed_end(self.0, cut)
+                    }
+
+                    fn prefix(&self, state: &Sigma, end: u64, floor: Lsn) -> Option<PrefixView> {
+                        let read = scan(state, self.0, end, floor)?;
+                        Some(PrefixView {
+                            head: read.prefix.head,
+                            ended: read.prefix.ended.is_some(),
+                            retained_bytes: cap_bytes(read.bytes),
+                            ensemble: read.prefix.ensemble,
+                        })
+                    }
+
+                    fn entries(&self, from: u64, end: u64) -> Option<Vec<Entry<Record<L::Payload>>>> {
+                        read_entries(self.0, from, end)
+                    }
+
+                    fn links(&self, cut: u64, after_link: LinkIndex) -> Option<DepartedChain> {
+                        departing_chain(self.0, cut, after_link)
+                    }
+
+                    fn check_suffix(
+                        &self,
+                        state: &Sigma,
+                        b: Ballot,
+                        start: u64,
+                        stable: u64,
+                        overlap: u64,
+                        entries: &[Entry<Record<L::Payload>>],
+                        cut: u64,
+                        requested_floor: Lsn,
+                        floor: Lsn,
+                    ) -> Result<SuffixView, KReply<L::Payload>> {
+                        check_suffix(
+                            state,
+                            self.0,
+                            b,
+                            start,
+                            stable,
+                            overlap,
+                            entries,
+                            cut,
+                            requested_floor,
+                            floor,
+                        )
+                    }
+                }
+            }
+        };
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl_views!(rust_items, {}, {});
+
+    #[cfg(verus_keep_ghost)]
+    impl_views!(verus, {
+            open spec fn history(&self) -> Seq<Entry<Record<P>>> { self@ }
+            open spec fn payload_matches(&self, index: u64, bytes: Seq<u8>) -> bool {
+                index < self@.len() && match self@[index as int] {
+                    Entry::Record(Record::Payload(p)) => p.bytes() == bytes,
+                    _ => false,
+                }
+            }
+    }, {
+            closed spec fn history(&self) -> Seq<Entry<Record<L::Payload>>> { self.0.history() }
+            closed spec fn payload_measure(&self) -> spec_fn(L::Payload) -> nat { |p: L::Payload| p.bytes().len() }
+            closed spec fn end_at(&self, cut: u64) -> Option<Lsn> { end_of(self.0.history().take(clipped(cut, self.0.history().len()))) }
+            closed spec fn prefix_at(&self, state: Sigma, end: u64, floor: Lsn) -> Option<(PrefixState, int)> {
+                if end > self.0.history().len() { None }
+                else { prefix_model(state.genesis, self.0.history().take(end as int), floor) }
+            }
+            closed spec fn links_after(&self, cut: u64, after_link: LinkIndex) -> Option<(Seq<Link>, int)> {
+                let links = link_entries(self.0.history());
+                Some((links.skip(if after_link.0 <= links.len() { after_link.0 as int } else { links.len() as int }),
+                    link_entries(self.0.history().take(clipped(cut, self.0.history().len()))).len() as int))
+            }
+    });
+
+    fn links_equal(left: &Link, right: &Link) -> bool {
+        left.epoch == right.epoch
+            && left.at.0 == right.at.0
+            && match (&left.kind, &right.kind) {
+                (
+                    LinkKind::Seal {
+                        proposal: a,
+                        tenure: a_tenure,
+                    },
+                    LinkKind::Seal {
+                        proposal: b,
+                        tenure: b_tenure,
+                    },
+                ) => a == b && same_tenure(*a_tenure, *b_tenure),
+                (
+                    LinkKind::Reconfigure {
+                        slot: a,
+                        member: a_member,
+                        zone: a_zone,
+                        roster_at: a_roster,
+                    },
+                    LinkKind::Reconfigure {
+                        slot: b,
+                        member: b_member,
+                        zone: b_zone,
+                        roster_at: b_roster,
+                    },
+                ) => {
+                    a == b
+                        && a_member.keeper.0 == b_member.keeper.0
+                        && same_identity(&a_member.key, &b_member.key)
+                        && a_zone == b_zone
+                        && a_roster.0 == b_roster.0
+                }
+                (LinkKind::End, LinkKind::End) => true,
+                _ => false,
+            }
+    }
+
+    fn same_tenure(left: Tenure, right: Tenure) -> bool {
+        matches!(
+            (left, right),
+            (Tenure::Writer, Tenure::Writer) | (Tenure::Custody, Tenure::Custody)
+        )
     }
 
     fn own_seal(link: &Link, b: Ballot) -> bool {
         link.epoch == b.epoch
-            && matches!(link.kind, LinkKind::Seal { proposal, tenure } if proposal == b.proposal && tenure == b.tenure)
+            && matches!(link.kind, LinkKind::Seal { proposal, tenure } if proposal == b.proposal && same_tenure(tenure, b.tenure))
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        *life is Gone && !(req is Join) ==> out == (Delta::None, KReply::Gone, false),
+    ))]
     pub fn step_from_view<L: LogView + ?Sized>(
         life: &Life,
         log: &L,
         req: KRequest<L::Payload>,
         ctx: Ctx,
     ) -> Step<L::Payload> {
-        rules::step(life, &View(log), req, ctx)
+        rules::step(life, &KeeperView(log), req, ctx)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == end_of(log.history().take(clipped(cut, log.history().len())))))]
     fn committed_end(log: &(impl LogView + ?Sized), cut: u64) -> Option<Lsn> {
-        (0..cut.min(log.len())).find_map(|i| match log.entry_at(i) {
-            Some(LogEntry::Link(link)) if matches!(link.kind, LinkKind::End) => Some(link.at),
-            _ => None,
-        })
+        let len = log.len();
+        let end = cut.min(len);
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= end <= log.history().len(), end == clipped(cut, log.history().len()),
+                end_of(log.history().take(i as int)).is_none(),
+            decreases end - i,
+        ))]
+        while i < end {
+            #[cfg(verus_keep_ghost)]
+            proof! { extend_take(log.history(), i as int); }
+            if let Some(LogEntry::Link(link)) = log.entry_at(i) {
+                if matches!(link.kind, LinkKind::End) {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { first_end_persists(log.history(), i as int + 1, end as int); }
+                    return Some(link.at);
+                }
+            }
+            i += 1;
+        }
+        None
     }
 
-    fn departing_chain(log: &(impl LogView + ?Sized), cut: u64) -> Option<DepartedChain> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == *link))]
+    fn copy_link(link: &Link) -> Link {
+        let kind = match &link.kind {
+            LinkKind::Seal { proposal, tenure } => LinkKind::Seal {
+                proposal: *proposal,
+                tenure: *tenure,
+            },
+            LinkKind::Reconfigure {
+                slot,
+                member,
+                zone,
+                roster_at,
+            } => LinkKind::Reconfigure {
+                slot: *slot,
+                member: *member,
+                zone: zone.clone(),
+                roster_at: *roster_at,
+            },
+            LinkKind::End => LinkKind::End,
+        };
+        Link {
+            epoch: link.epoch,
+            at: link.at,
+            kind,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == *record))]
+    fn copy_record<P: ViewPayload>(record: &Record<P>) -> Record<P> {
+        match record {
+            Record::Payload(payload) => Record::Payload(payload.copy_value()),
+            Record::Leaf(leaf) => Record::Leaf(*leaf),
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires end <= log.history().len(),
+        ensures out is Some, out.unwrap()@ ==
+            if from >= end { Seq::empty() } else { log.history().subrange(from as int, end as int) },
+    ))]
+    fn read_entries<L: LogView + ?Sized>(
+        log: &L,
+        from: u64,
+        end: u64,
+    ) -> Option<Vec<Entry<Record<L::Payload>>>> {
+        let mut entries = Vec::new();
+        let mut i = from;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant end <= log.history().len(), from <= i <= (if from <= end { end } else { from }),
+                entries@ == if from >= i { Seq::empty() } else { log.history().subrange(from as int, i as int) },
+            decreases end as int - i as int,
+        ))]
+        while i < end {
+            entries.push(match log.entry_at(i)? {
+                LogEntry::Record(record) => Entry::Record(copy_record(record)),
+                LogEntry::Link(link) => Entry::Link(copy_link(link)),
+            });
+            i += 1;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(entries@ =~= log.history().subrange(from as int, i as int)); }
+        }
+        Some(entries)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        out is Some,
+        out.unwrap().links@ == link_entries(log.history()).skip(clipped(after_link.0, link_entries(log.history()).len())),
+        out.unwrap().committed_links.0 == link_entries(log.history().take(clipped(cut, log.history().len()))).len(),
+    ))]
+    fn departing_chain(
+        log: &(impl LogView + ?Sized),
+        cut: u64,
+        after_link: LinkIndex,
+    ) -> Option<DepartedChain> {
+        let len = log.len();
+        let committed_cut = cut.min(len);
         let mut links = Vec::new();
+        let mut link_count = 0;
         let mut committed_links = 0;
-        for i in 0..log.len() {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant len == log.history().len(), i <= len, committed_cut == minimum(cut as int, len as int),
+                link_count == link_entries(log.history().take(i as int)).len(), link_count <= i,
+                committed_links == link_entries(log.history().take(minimum(i as int, committed_cut as int))).len(),
+                committed_links <= i,
+                links@ == link_entries(log.history().take(i as int)).skip(minimum(after_link.0 as int, link_count as int)),
+            decreases len - i,
+        ))]
+        while i < len {
+            #[cfg(verus_keep_ghost)]
+            proof! { extend_take(log.history(), i as int); }
             if let LogEntry::Link(link) = log.entry_at(i)? {
-                links.push(link.clone());
-                committed_links += u64::from(i < cut);
+                if link_count >= after_link.0 {
+                    links.push(copy_link(link));
+                }
+                link_count += 1;
+                if i < committed_cut {
+                    committed_links += 1;
+                }
             }
+            i += 1;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let all = link_entries(log.history().take(i as int));
+                assert(links@ =~= all.skip(minimum(after_link.0 as int, link_count as int)));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(log.history().take(i as int) =~= log.history());
+            assert(log.history().take(committed_cut as int) =~= log.history().take(clipped(cut, log.history().len())));
         }
         Some(DepartedChain {
             links,
@@ -1418,42 +1882,190 @@ mod transition {
         })
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == bounded_u64(bytes as int)))]
+    fn cap_bytes(bytes: u128) -> u64 {
+        if bytes <= u64::MAX as u128 {
+            bytes as u64
+        } else {
+            u64::MAX
+        }
+    }
+
     struct Scan {
         prefix: Prefix,
         bytes: u128,
     }
 
-    fn scan(state: &Sigma, log: &(impl LogView + ?Sized), end: u64, floor: Lsn) -> Option<Scan> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        match out {
+            Some(read) => end <= log.history().len() && read.prefix@ == spec_prefix(state.genesis, log.history().take(end as int))
+                && prefix_model(state.genesis, log.history().take(end as int), floor) == Some((read.prefix@, read.bytes as int))
+                && read.bytes as int == retained_in(state.genesis, log.history().take(end as int), floor,
+                    |p: L::Payload| p.bytes().len())
+                && read.prefix.head.0 <= end && read.bytes as int <= end as int * 0x1_0000_0000_0000_0000int,
+            None => end > log.history().len() || prefix_model(state.genesis, log.history().take(end as int), floor).is_none(),
+        },
+    ))]
+    fn scan<L: LogView + ?Sized>(state: &Sigma, log: &L, end: u64, floor: Lsn) -> Option<Scan> {
         if end > log.len() {
             return None;
         }
         let mut scan = Scan {
-            prefix: Prefix::from_genesis(&state.genesis),
+            prefix: genesis_prefix(&state.genesis),
             bytes: 0,
         };
-        for i in 0..end {
-            match log.entry_at(i)? {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal_with_fuel(retained_in, 2);
+            reveal_with_fuel(spec_prefix, 2);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= end <= log.history().len(),
+                scan.prefix@ == spec_prefix(state.genesis, log.history().take(i as int)),
+                prefix_model(state.genesis, log.history().take(i as int), floor) == Some((scan.prefix@, scan.bytes as int)),
+                scan.bytes as int == retained_in(state.genesis, log.history().take(i as int), floor, |p: L::Payload| p.bytes().len()),
+                scan.bytes as int <= i as int * 0x1_0000_0000_0000_0000int,
+            decreases end - i,
+        ))]
+        while i < end {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                extend_take(log.history(), i as int);
+                prefix_after(state.genesis, log.history().take(i as int), log.history()[i as int]);
+                retained_after(state.genesis, log.history().take(i as int), log.history()[i as int],
+                    floor, |p: L::Payload| p.bytes().len());
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost prior = log.history().take(i as int + 1); }
+            let good = match log.entry_at(i)? {
                 LogEntry::Record(record) => {
                     if !scan.prefix.push_record() {
-                        return None;
-                    }
-                    if scan.prefix.head >= floor {
+                        false
+                    } else if scan.prefix.head.0 >= floor.0 {
                         match record {
-                            Record::Payload(bytes) => scan.bytes += bytes.as_ref().len() as u128,
-                            Record::Leaf(_) => return None,
+                            Record::Payload(bytes) => {
+                                scan.bytes += bytes.byte_slice().len() as u128;
+                                true
+                            }
+                            Record::Leaf(_) => false,
                         }
+                    } else {
+                        true
                     }
                 }
-                LogEntry::Link(link) => {
-                    if !scan.prefix.push_link(link) {
-                        return None;
-                    }
+                LogEntry::Link(link) => scan.prefix.push_link(link),
+            };
+            if !good {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(prefix_model(state.genesis, prior, floor).is_none());
+                    no_valid_extension(state.genesis, log.history(), floor, i as int + 1, end as int);
                 }
+                return None;
             }
+            i += 1;
         }
+        #[cfg(verus_keep_ghost)]
+        proof! { prefix_head_fits(state.genesis, log.history().take(end as int)); }
         Some(scan)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires old(history).bytes as int + u64::MAX <= u128::MAX,
+        ensures match out {
+            Ok((record, oversized)) => suffix_entry_ok(old(history).prefix@, b, *entry, requested_floor)
+                && final(history).prefix@ == spec_extend_prefix(old(history).prefix@, *entry)
+                && record == (entry is Record)
+                && oversized == !admits_record_size(old(history).prefix@, *entry, floor,
+                    state.genesis.params.max_record_bytes, |p: L::Payload| p.bytes().len())
+                && final(history).bytes as int == old(history).bytes as int
+                    + (if final(history).prefix.head.0 >= floor.0 { record_size(*entry) } else { 0 })
+                && final(history).bytes as int <= old(history).bytes as int + u64::MAX,
+            Err(reply) => reply is InvalidLink || reply is Ended,
+        },
+    ))]
+    fn append_entry<L: LogView + ?Sized>(
+        history: &mut Scan,
+        log: &L,
+        state: &Sigma,
+        b: Ballot,
+        entry: &Entry<Record<L::Payload>>,
+        requested_floor: Lsn,
+        floor: Lsn,
+    ) -> Result<(bool, bool), KReply<L::Payload>> {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(suffix_entry_ok); }
+        if !tenure_admits(
+            matches!(b.tenure, Tenure::Custody),
+            history.prefix.epoch == Some(b.epoch),
+            matches!(
+                entry,
+                Entry::Link(Link {
+                    kind: LinkKind::Reconfigure { .. },
+                    ..
+                })
+            ),
+        ) {
+            return Err(KReply::InvalidLink);
+        }
+        match entry {
+            Entry::Record(record) => {
+                if !history.prefix.push_record() {
+                    return Err(match committed_end(log, state.cut) {
+                        Some(size) => KReply::Ended { size },
+                        None => KReply::InvalidLink,
+                    });
+                }
+                match record {
+                    Record::Leaf(_) if history.prefix.head.0 < requested_floor.0 => {
+                        Ok((true, false))
+                    }
+                    Record::Payload(payload) if history.prefix.head.0 >= requested_floor.0 => {
+                        if history.prefix.head.0 >= floor.0 {
+                            let bytes = payload.byte_slice().len() as u64;
+                            history.bytes += u128::from(bytes);
+                            Ok((
+                                true,
+                                bytes > u64::from(state.genesis.params.max_record_bytes),
+                            ))
+                        } else {
+                            Ok((true, false))
+                        }
+                    }
+                    _ => Err(KReply::InvalidLink),
+                }
+            }
+            Entry::Link(link) => {
+                let wrong_seal = link.epoch == b.epoch
+                    && matches!(link.kind, LinkKind::Seal { .. })
+                    && !own_seal(link, b);
+                if link.epoch > b.epoch || wrong_seal || !history.prefix.push_link(link) {
+                    return Err(KReply::InvalidLink);
+                }
+                Ok((false, false))
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires overlap_len <= entries@.len(), start <= stable <= log.history().len(),
+            start as int + overlap_len <= stable, stable as int + entries@.len() - overlap_len <= u64::MAX,
+            cut <= stable as int + entries@.len() - overlap_len,
+        ensures
+            out matches Ok(suffix) ==> suffix.cut_head.0 == spec_prefix(state.genesis,
+                (log.history().take(stable as int) + entries@.skip(overlap_len as int)).take(cut as int)).head,
+            out matches Ok(suffix) ==> suffix.sealed == (spec_prefix(state.genesis,
+                log.history().take(stable as int) + entries@.skip(overlap_len as int)).epoch == Some(b.epoch)),
+            out matches Ok(suffix) ==> suffix.adds_record ==
+                (exists|i: int| overlap_len <= i < entries@.len() && (#[trigger] entries@[i]) is Record),
+            out is Ok ==> suffix_rules(state.genesis, log.history(), b, stable, entries@.skip(overlap_len as int), requested_floor),
+            out matches Ok(suffix) ==> suffix.retained_bytes == retained_in(state.genesis,
+                log.history().take(stable as int) + entries@.skip(overlap_len as int), floor, |p: L::Payload| p.bytes().len()),
+            out matches Ok(suffix) && !suffix.oversized ==> suffix_sizes_ok(state.genesis,
+                log.history().take(stable as int), entries@.skip(overlap_len as int), floor, |p: L::Payload| p.bytes().len()),
+            out matches Err(reply) ==> reply is Conflict || reply is InvalidLink || reply is Ended || reply is Trimmed,
+    ))]
     fn check_suffix<L: LogView + ?Sized>(
         state: &Sigma,
         log: &L,
@@ -1469,29 +2081,38 @@ mod transition {
         let Some(mut history) = scan(state, log, stable, floor) else {
             return Err(KReply::InvalidLink);
         };
-        let Some(mut overlap) = scan(state, log, start, floor).map(|scan| scan.prefix.head) else {
+        let Some(overlap_prefix) = scan(state, log, start, floor) else {
             return Err(KReply::InvalidLink);
         };
+        let mut overlap = overlap_prefix.prefix.head;
+        let entry_count = entries.len();
         let overlap_len = overlap_len as usize;
-        for (offset, entry) in entries[..overlap_len].iter().enumerate() {
+        let mut offset = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant offset <= overlap_len <= entries@.len(), start as int + overlap_len <= stable,
+                overlap.0 as int <= start as int + offset,
+            decreases overlap_len - offset,
+        ))]
+        while offset < overlap_len {
+            let entry = &entries[offset];
             let i = start + offset as u64;
             match (entry, log.entry_at(i)) {
-                (Entry::Link(next), Some(LogEntry::Link(old))) if next == old => {}
+                (Entry::Link(next), Some(LogEntry::Link(old))) if links_equal(next, old) => {}
                 (Entry::Record(record), Some(LogEntry::Record(old))) => {
                     overlap.0 += 1;
                     match record {
-                        Record::Leaf(next) if overlap < requested_floor => {
+                        Record::Leaf(next) if overlap.0 < requested_floor.0 => {
                             if let Record::Leaf(old) = old {
-                                if next != old {
+                                if !same_identity(next, old) {
                                     return Err(KReply::Conflict { cut: state.cut });
                                 }
                             }
                         }
-                        Record::Payload(next) if overlap >= requested_floor => {
-                            if overlap < state.floor {
+                        Record::Payload(next) if overlap.0 >= requested_floor.0 => {
+                            if overlap.0 < state.floor.0 {
                                 return Err(KReply::Trimmed { floor: state.floor });
                             }
-                            if !log.same_payload(i, next.as_ref()) {
+                            if !log.same_payload(i, next.byte_slice()) {
                                 return Err(KReply::Conflict { cut: state.cut });
                             }
                         }
@@ -1500,6 +2121,7 @@ mod transition {
                 }
                 _ => return Err(KReply::Conflict { cut: state.cut }),
             }
+            offset += 1;
         }
 
         let mut cut_head = if cut < stable {
@@ -1512,51 +2134,77 @@ mod transition {
         };
         let mut adds_record = false;
         let mut oversized = false;
-        for (offset, entry) in entries[overlap_len..].iter().enumerate() {
-            if !tenure_admits(
-                b.tenure == Tenure::Custody,
-                history.prefix.epoch == Some(b.epoch),
-                matches!(
-                    entry,
-                    Entry::Link(Link {
-                        kind: LinkKind::Reconfigure { .. },
-                        ..
-                    })
-                ),
-            ) {
-                return Err(KReply::InvalidLink);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost kept = log.history().take(stable as int);
+            let ghost supplied = entries@.skip(overlap_len as int);
+            let ghost next_log = kept + supplied;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(supplied.len() == entries@.len() - overlap_len);
+            assert(next_log.take(stable as int) =~= kept);
+            if cut < stable {
+                assert(next_log.take(cut as int) =~= log.history().take(cut as int));
             }
-            match entry {
-                Entry::Record(record) => {
-                    if !history.prefix.push_record() {
-                        return Err(committed_end(log, state.cut)
-                            .map_or(KReply::InvalidLink, |size| KReply::Ended { size }));
-                    }
-                    adds_record = true;
-                    match record {
-                        Record::Leaf(_) if history.prefix.head < requested_floor => {}
-                        Record::Payload(payload) if history.prefix.head >= requested_floor => {
-                            let bytes = payload.as_ref().len() as u64;
-                            if history.prefix.head >= floor {
-                                oversized |=
-                                    bytes > u64::from(state.genesis.params.max_record_bytes);
-                                history.bytes += u128::from(bytes);
-                            }
-                        }
-                        _ => return Err(KReply::InvalidLink),
-                    }
-                }
-                Entry::Link(link) => {
-                    let wrong_seal = link.epoch == b.epoch
-                        && matches!(link.kind, LinkKind::Seal { .. })
-                        && !own_seal(link, b);
-                    if link.epoch > b.epoch || wrong_seal || !history.prefix.push_link(link) {
-                        return Err(KReply::InvalidLink);
-                    }
-                }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant overlap_len <= offset <= entry_count, entry_count == entries@.len(),
+                supplied == entries@.skip(overlap_len as int), next_log == kept + supplied,
+                supplied.len() == entries@.len() - overlap_len, kept.len() == stable,
+                next_log.len() == stable as int + supplied.len(), next_log.len() <= u64::MAX,
+                cut <= next_log.len(),
+                history.prefix@ == spec_prefix(state.genesis, next_log.take(stable as int + offset - overlap_len)),
+                history.bytes as int <= (stable as int + offset - overlap_len) * 0x1_0000_0000_0000_0000int,
+                history.bytes as int == retained_in(state.genesis, next_log.take(stable as int + offset - overlap_len),
+                    floor, |p: L::Payload| p.bytes().len()),
+                !oversized ==> forall|i: int| 0 <= i < offset - overlap_len ==>
+                    admits_record_size(spec_prefix(state.genesis, next_log.take(stable as int + i)),
+                        #[trigger] supplied[i], floor, state.genesis.params.max_record_bytes, |p: L::Payload| p.bytes().len()),
+                cut_head.0 == spec_prefix(state.genesis, next_log.take(minimum(stable as int + offset - overlap_len, cut as int))).head,
+                adds_record == (exists|i: int| overlap_len <= i < offset && (#[trigger] entries@[i]) is Record),
+                forall|i: int| 0 <= i < offset - overlap_len ==>
+                    suffix_entry_ok(spec_prefix(state.genesis, next_log.take(stable as int + i)), b, #[trigger] supplied[i], requested_floor),
+            decreases entries@.len() - offset,
+        ))]
+        while offset < entry_count {
+            let entry = &entries[offset];
+            let index = stable + (offset - overlap_len) as u64;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let i = offset as int - overlap_len as int;
+                assert(0 <= i < supplied.len());
+                assert(index as int == stable as int + i);
+                assert(supplied[i] == *entry);
+                assert(next_log[index as int] == *entry);
+                extend_take(next_log, index as int);
+                prefix_after(state.genesis, next_log.take(index as int), *entry);
+                retained_after(state.genesis, next_log.take(index as int), *entry,
+                    floor, |p: L::Payload| p.bytes().len());
             }
-            if stable + offset as u64 + 1 <= cut {
+            let (record, too_large) =
+                append_entry(&mut history, log, state, b, entry, requested_floor, floor)?;
+            adds_record |= record;
+            oversized |= too_large;
+            if index < cut {
                 cut_head = history.prefix.head;
+            }
+            offset += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(next_log.take(next_log.len() as int) =~= next_log);
+            assert forall|i: int| 0 <= i < supplied.len() implies
+                suffix_entry_ok(spec_prefix(state.genesis, kept + supplied.take(i)), b, #[trigger] supplied[i], requested_floor) by {
+                assert(next_log.take(stable as int + i) =~= kept + supplied.take(i));
+            }
+            if !oversized {
+                reveal(suffix_sizes_ok);
+                assert forall|i: int| 0 <= i < supplied.len() implies
+                    admits_record_size(spec_prefix(state.genesis, kept + supplied.take(i)), #[trigger] supplied[i],
+                        floor, state.genesis.params.max_record_bytes, |p: L::Payload| p.bytes().len()) by {
+                    assert(next_log.take(stable as int + i) =~= kept + supplied.take(i));
+                }
             }
         }
 
@@ -1569,7 +2217,7 @@ mod transition {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(verus_keep_ghost)))]
     mod tests {
         use super::{step_from_view as step, *};
         use journal_history::{
@@ -1844,6 +2492,42 @@ mod transition {
                     KReply::Accepted { len: 3 },
                     false
                 )
+            );
+        }
+
+        #[test]
+        fn accept_checks_new_links_against_the_retained_prefix() {
+            let b = ballot(1, Tenure::Writer);
+            let writer = ctx(IdentityClass::Writer);
+            let open = [seal(b, 0), record(b"log")];
+            let current = state(Some(b), Some(b), 2);
+            let end = |at| {
+                Entry::Link(Link {
+                    epoch: b.epoch,
+                    at: Lsn(at),
+                    kind: LinkKind::End,
+                })
+            };
+
+            assert_eq!(
+                step(
+                    &current,
+                    open.as_slice(),
+                    input(&[end(0)], b, 2, 3, 1),
+                    writer
+                ),
+                (Delta::None, KReply::InvalidLink, false),
+            );
+            let ended = [seal(b, 0), record(b"log"), end(1)];
+            let current = state(Some(b), Some(b), 3);
+            assert_eq!(
+                step(
+                    &current,
+                    ended.as_slice(),
+                    input(&[record(b"late")], b, 3, 4, 1),
+                    writer
+                ),
+                (Delta::None, KReply::Ended { size: Lsn(1) }, false),
             );
         }
 

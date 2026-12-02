@@ -25,7 +25,15 @@ pub struct LinkIndex(pub u64);
 pub struct Lsn(pub u64);
 
 #[path = "../../../history/src/kernel/types.rs"]
-pub mod kernel;
+mod types;
+use types::Entry;
+
+#[path = "../../../history/src/kernel/authority.rs"]
+pub mod authority;
+
+pub mod kernel {
+    pub use crate::{authority, types::*};
+}
 #[path = "../../../src/stream/keeper/kernel.rs"]
 mod production;
 
