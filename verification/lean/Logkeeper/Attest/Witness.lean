@@ -55,4 +55,33 @@ example :
   unfold Certificate.AKeys
   decide +kernel
 
+-- Logical eligibility alone does not establish physical erasure, and physical
+-- erasure after a key was already stolen does not restore honesty.
+private def preErasureTheftModel : PhysicalKeyDestruction HistoryKey where
+  erasedAt k := if k = 11 then some 4 else none
+  stolenAt k := if k = 11 then some 2 else none
+  noPostErasureTheft k tE tS hE hS := by
+    by_cases hk : k = 11
+    · simp [hk] at hE hS
+      omega
+    · simp [hk] at hE
+
+private def unErasedModel : PhysicalKeyDestruction HistoryKey where
+  erasedAt _ := none
+  stolenAt k := if k = 11 then some 5 else none
+  noPostErasureTheft _ _ _ hE _ := by cases hE
+
+example :
+    let ring : Keyring := ⟨[11, 22], 22, []⟩
+    let streams : List (Option (StreamKeyState Nat)) :=
+      [some ⟨[22], fun _ => [1], fun _ => true⟩]
+    eligibleForDestruction ring streams 11 = true ∧
+    preErasureTheftModel.erasedAt 11 = some 4 ∧
+    ¬ Honest preErasureTheftModel.everStolen 11 ∧
+    unErasedModel.erasedAt 11 = none ∧
+    ¬ Honest unErasedModel.everStolen 11 := by
+  refine ⟨by decide +kernel, rfl,
+    pre_erasure_theft_not_revoked preErasureTheftModel (by rfl), rfl,
+    pre_erasure_theft_not_revoked unErasedModel (by rfl)⟩
+
 end Logkeeper.Attest
