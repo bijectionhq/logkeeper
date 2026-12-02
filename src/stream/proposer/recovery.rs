@@ -158,6 +158,10 @@ pub(in crate::stream) struct Recovery {
     ensemble: [KeeperId; 3],
 }
 
+pub(in crate::stream) struct CloseIntent {
+    pub destination: Option<Digest>,
+}
+
 impl Recovery {
     /// Rank every promised view by `(synced, tail, chain_tail)`.
     pub(in crate::stream) fn choose(
@@ -253,7 +257,7 @@ impl Recovery {
 
     /// Adopt the chosen history's links and append this seal's `Seal` link
     /// after them. `tip` is the digest of the chain tail's link.
-    pub(in crate::stream) fn adopt(&mut self, links: Vec<Link>, tip: Digest, close: bool) -> Result<()> {
+    pub(in crate::stream) fn adopt(&mut self, links: Vec<Link>, tip: Digest, close: Option<CloseIntent>) -> Result<()> {
         let contiguous = links
             .iter()
             .enumerate()
@@ -294,12 +298,12 @@ impl Recovery {
         }
         let proposal = self.election.proposal;
         let identity = self.election.identity.clone();
-        let kind = if close && closed.is_none() {
-            LinkKind::Close { proposal, identity, floor: self.retained.floor }
-        } else {
-            LinkKind::Seal { proposal, identity }
+        let is_closed = close.is_some() || closed.is_some();
+        let kind = match (close, closed) {
+            (Some(close), None) => LinkKind::Close { proposal, identity, floor: self.retained.floor, destination: close.destination },
+            _ => LinkKind::Seal { proposal, identity },
         };
-        self.closed = close || closed.is_some();
+        self.closed = is_closed;
         self.seal = Some(Link {
             stream: self.election.stream,
             index: LinkIndex(self.history.chain_tail.0 + 1),
@@ -314,6 +318,13 @@ impl Recovery {
 
     pub(in crate::stream) fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub(in crate::stream) fn close_destination(&self) -> Option<Digest> {
+        self.seal.iter().chain(&self.links).find_map(|link| match link.kind {
+            LinkKind::Close { destination, .. } => destination,
+            _ => None,
+        })
     }
 
     /// The chosen history's links, from link 1 through its chain tail.
@@ -914,7 +925,7 @@ mod tests {
         let views = vec![(ENSEMBLE[0], view(0, 2)), (ENSEMBLE[2], view(0, 1))];
         let mut recovery = Recovery::choose(election(), views).unwrap();
         assert_eq!(recovery.source(), ENSEMBLE[0]);
-        recovery.adopt(links(), links()[1].digest(), false).unwrap();
+        recovery.adopt(links(), links()[1].digest(), None).unwrap();
         let named = recovery.named(ENSEMBLE);
         let incoming = [ENSEMBLE[0], ENSEMBLE[1], JOINER];
         assert_eq!(named, [ENSEMBLE, incoming]);
@@ -925,7 +936,7 @@ mod tests {
         let mut views = recovery.views().to_vec();
         views.push((JOINER, view(0, 2)));
         let mut recovery = Recovery::choose(election(), views).unwrap();
-        recovery.adopt(links(), links()[1].digest(), false).unwrap();
+        recovery.adopt(links(), links()[1].digest(), None).unwrap();
         assert!(recovery.quorate(&named));
         assert_eq!(
             recovery.ensemble(),

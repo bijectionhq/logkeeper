@@ -4,7 +4,7 @@ use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 
 use crate::stream::proposer::{
     driver,
-    recovery::{Election, SyncLane, floor_reply, floor_request, recover_request},
+    recovery::{CloseIntent, Election, SyncLane, floor_reply, floor_request, recover_request},
 };
 use crate::stream::wire::Transport;
 
@@ -38,7 +38,8 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option
     let mut asked: Vec<KeeperId> = stream.ensemble().to_vec();
     loop {
         let (links, tip) = adopted(io, &recovery, stream).await?;
-        let close_now = close.is_some_and(|selection| selection.matches(recovery.tail(), recovery.retained.floor));
+        let close_now = close.filter(|selection| selection.matches(recovery.tail(), recovery.retained.floor))
+            .map(|selection| CloseIntent { destination: selection.destination });
         recovery.adopt(links, tip, close_now)?;
         let named = recovery.named(stream.ensemble());
         if recovery.quorate(&named) {

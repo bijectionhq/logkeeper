@@ -155,6 +155,37 @@ async fn conditional_close_rejects_an_advanced_floor_or_a_racing_append() {
 }
 
 #[tokio::test]
+async fn a_closed_stream_certifies_one_destination_across_writers() {
+    use journal_contract::JournalError;
+
+    use crate::stream::testing::{Cluster, Options};
+
+    const SOURCE: &str = "urn:logkeeper:client:source";
+    const CLOSER: &str = "urn:logkeeper:client:closer";
+    let cluster = Cluster::in_memory(Options::new([SOURCE, CLOSER])).await.unwrap();
+    let source = cluster.journal(SOURCE).unwrap();
+    let closer = cluster.journal(CLOSER).unwrap();
+    let stream = source.create(cluster.genesis(713)).await.unwrap();
+    source.seal(stream, E1).await.unwrap();
+    source.append(stream, E1, Lsn(1), vec![record("one")]).await.unwrap();
+
+    let destination = [7; 32];
+    let head = closer.close_for(stream, Some((Lsn(1), Lsn(1))), destination).await.unwrap();
+    let restarted = cluster.journal(CLOSER).unwrap();
+    assert_eq!(restarted.close_for(stream, None, destination).await.unwrap(), head);
+    assert_eq!(restarted.close_for(stream, None, [8; 32]).await, Err(JournalError::Conflict { head }));
+    assert_eq!(restarted.close_for(stream, Some((head, Lsn(2))), destination).await, Err(JournalError::Conflict { head }));
+    let (authority, _) = source.verified_authority(stream).await.unwrap();
+    let checkpoint = authority.verify(source.anchor(), stream).unwrap().checkpoint();
+    assert_eq!((checkpoint.at, checkpoint.closed_floor, checkpoint.close_destination), (head, Some(Lsn(1)), Some(destination)));
+    let mut tampered = authority;
+    let close = tampered.links.iter_mut().find(|link| matches!(link.link.kind, LinkKind::Close { .. })).unwrap();
+    let LinkKind::Close { destination, .. } = &mut close.link.kind else { unreachable!() };
+    *destination = Some([8; 32]);
+    assert!(tampered.verify(source.anchor(), stream).is_err());
+}
+
+#[tokio::test]
 async fn closing_a_stream_pins_its_readable_cut_across_restart_and_new_epochs() {
     use journal_contract::{Epoch, JournalError};
     use journal_history::History;

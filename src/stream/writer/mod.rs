@@ -83,21 +83,22 @@ pub struct Writer {
 }
 
 #[derive(Clone, Copy)]
-enum CloseSelection {
-    Any,
-    Exact { head: Lsn, floor: Lsn },
+struct CloseSelection {
+    at: Option<(Lsn, Lsn)>,
+    destination: Option<journal_history::Digest>,
 }
 
 impl CloseSelection {
     fn matches(self, head: Lsn, floor: Lsn) -> bool {
-        match self {
-            Self::Exact { head: expected_head, floor: expected_floor } => head == expected_head && floor == expected_floor,
-            Self::Any => true,
-        }
+        self.at.is_none_or(|at| at == (head, floor))
     }
 
-    fn check(self, head: Lsn, floor: Lsn, closed: bool) -> Result<()> {
-        if closed && self.matches(head, floor) { Ok(()) } else { Err(JournalError::Conflict { head }) }
+    fn check(self, head: Lsn, floor: Lsn, closed: bool, destination: Option<journal_history::Digest>) -> Result<()> {
+        if closed && self.matches(head, floor) && self.destination.is_none_or(|expected| destination == Some(expected)) {
+            Ok(())
+        } else {
+            Err(JournalError::Conflict { head })
+        }
     }
 }
 
@@ -302,7 +303,7 @@ impl Writer {
             Some(active) if active.epoch == epoch => {
                 if let Some(close) = close {
                     if !active.recovery.is_closed() { return Err(JournalError::Fenced { current: epoch }); }
-                    close.check(active.recovery.tail(), active.recovery.retained.floor, true)?;
+                    close.check(active.recovery.tail(), active.recovery.retained.floor, true, active.recovery.close_destination())?;
                 }
                 active.retry_lanes();
                 return head::check(&self.io, stream, Some(active.clone())).await;
@@ -370,7 +371,7 @@ impl Writer {
             previous.close_resealed(epoch, selected);
         }
         if let Some(close) = close {
-            close.check(head, selected.retained.floor, selected.is_closed())?;
+            close.check(head, selected.retained.floor, selected.is_closed(), selected.close_destination())?;
         }
         Ok(head)
     }
@@ -389,13 +390,19 @@ impl Writer {
     /// Publish the final record head of a data stream and pin its retained floor.
     /// Retries return the same head, including after a new writer takes over.
     pub async fn close(&self, stream: StreamId) -> Result<Lsn> {
-        self.close_selected(stream, CloseSelection::Any).await
+        self.close_selected(stream, CloseSelection { at: None, destination: None }).await
     }
 
     /// Close only if recovery chooses this exact record head and retained floor.
     /// A mismatched election publishes an open seal so the adopted prefix stays readable for the next writer.
     pub async fn close_at(&self, stream: StreamId, head: Lsn, floor: Lsn) -> Result<Lsn> {
-        self.close_selected(stream, CloseSelection::Exact { head, floor }).await
+        self.close_selected(stream, CloseSelection { at: Some((head, floor)), destination: None }).await
+    }
+
+    /// Certifies an opaque destination digest in the permanent close.
+    /// A retry must name the same destination and satisfy any supplied bounds.
+    pub async fn close_for(&self, stream: StreamId, at: Option<(Lsn, Lsn)>, destination: journal_history::Digest) -> Result<Lsn> {
+        self.close_selected(stream, CloseSelection { at, destination: Some(destination) }).await
     }
 
     async fn close_selected(&self, stream: StreamId, close: CloseSelection) -> Result<Lsn> {
@@ -413,7 +420,7 @@ impl Writer {
                 return Err(JournalError::Conflict { head: tip.at });
             }
             if let Some(floor) = tip.closed_floor {
-                close.check(tip.at, floor, true)?;
+                close.check(tip.at, floor, true, tip.close_destination)?;
                 return Ok(tip.at);
             }
             if attempt == CLOSE_ATTEMPTS {
