@@ -10,6 +10,99 @@ open _root_.Logkeeper.Kernel.System
 
 variable {Payload : Type}
 
+private def recordOffsets (issued : List (Entry Payload)) : List Nat :=
+  (List.range issued.length).filter fun index => (issued[index]?.bind Entry.record?).isSome
+
+private theorem record_offsets_cons (entry : Entry Payload) (rest : List (Entry Payload)) :
+    recordOffsets (entry :: rest) =
+      (if entry.record?.isSome then [0] else []) ++ (recordOffsets rest).map Nat.succ := by
+  simp only [recordOffsets, List.length_cons, List.range_succ_eq_map, List.filter_cons, List.filter_map,
+    Function.comp_def, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.bind_some]
+  split <;> rfl
+
+private theorem record_offsets_length (issued : List (Entry Payload)) :
+    (recordOffsets issued).length = (records issued).length := by
+  induction issued with
+  | nil => rfl
+  | cons entry rest prior =>
+      rw [record_offsets_cons]
+      cases entry <;> simp [Entry.record?, records, List.filterMap_cons, prior]
+
+private theorem record_offset_cut {issued : List (Entry Payload)} {lsnOffset position : Nat}
+    (found : (recordOffsets issued)[lsnOffset]? = some position) :
+    position < issued.length ∧ records (issued.take (position + 1)) = (records issued).take (lsnOffset + 1) := by
+  induction issued generalizing lsnOffset position with
+  | nil => contradiction
+  | cons entry rest prior =>
+      rw [record_offsets_cons] at found
+      cases entry with
+      | record bytes =>
+          simp only [Entry.record?, Option.isSome_some, ite_true, List.singleton_append] at found
+          cases lsnOffset with
+          | zero =>
+              simp at found
+              subst position
+              exact ⟨Nat.zero_lt_succ _, rfl⟩
+          | succ lsn =>
+              simp only [List.getElem?_cons_succ, List.getElem?_map, Option.map_eq_some_iff] at found
+              obtain ⟨earlier, stored, rfl⟩ := found
+              obtain ⟨within, cut⟩ := prior stored
+              refine ⟨Nat.succ_lt_succ within, ?_⟩
+              simp [records, Entry.record?, List.take_succ_cons] at cut ⊢
+              exact cut
+      | link marker =>
+          simp only [Entry.record?, Option.isSome_none, Bool.false_eq_true, ite_false, List.nil_append,
+            List.getElem?_map, Option.map_eq_some_iff] at found
+          obtain ⟨earlier, stored, rfl⟩ := found
+          obtain ⟨within, cut⟩ := prior stored
+          refine ⟨Nat.succ_lt_succ within, ?_⟩
+          simpa [records, Entry.record?, List.take_succ_cons, List.filterMap_cons] using cut
+
+/-- A record position turns the wire entry count into the exact LSN cut. -/
+theorem holder_record_index_cut (issued : List (Entry Payload)) (lsn : Lsn)
+    (positive : 0 < lsn) (available : lsn ≤ (records issued).length) :
+    let stop := Holder.recordIndex issued lsn + 1
+    stop ≤ issued.length ∧ records (issued.take stop) = (records issued).take lsn := by
+  have offset : lsn - 1 < (recordOffsets issued).length := by
+    rw [record_offsets_length]
+    exact Nat.lt_of_lt_of_le (Nat.sub_lt positive (by decide)) available
+  let position := (recordOffsets issued)[lsn - 1]
+  have found : (recordOffsets issued)[lsn - 1]? = some position := List.getElem?_eq_getElem offset
+  have exactIndex : Holder.recordIndex issued lsn = position := by
+    change (recordOffsets issued)[lsn - 1]?.getD issued.length = position
+    rw [found]
+    rfl
+  obtain ⟨within, exactPrefix⟩ := record_offset_cut found
+  have count : lsn - 1 + 1 = lsn := Nat.sub_add_cancel positive
+  simpa only [exactIndex, count] using And.intro (Nat.succ_le_of_lt within) exactPrefix
+
+theorem holder_floor_cut_covers_records (holder : Holder.State Payload) (cut : Nat)
+    (inside : cut ≤ holder.issued.length) (pastFloor : Holder.floorCut holder ≤ cut) :
+    holder.floor ≤ (records (holder.issued.take cut)).length + 1 := by
+  by_cases initial : holder.floor ≤ 1
+  · exact Nat.le_trans initial (Nat.succ_le_succ (Nat.zero_le _))
+  · rw [Holder.floorCut, ite_eq_right initial] at pastFloor
+    let trimmed := holder.floor - 1
+    have positive : 0 < trimmed := Nat.sub_pos_of_lt (Nat.lt_of_not_ge initial)
+    have enough : trimmed ≤ (records holder.issued).length := by
+      apply Nat.le_of_not_gt
+      intro missing
+      have noIndex : (recordOffsets holder.issued)[trimmed - 1]? = none := by
+        apply List.getElem?_eq_none_iff.mpr
+        rw [record_offsets_length]
+        exact Nat.le_pred_of_lt missing
+      have empty : Holder.recordIndex holder.issued trimmed = holder.issued.length := by
+        change (recordOffsets holder.issued)[trimmed - 1]?.getD holder.issued.length = _
+        simp [noIndex]
+      change Holder.recordIndex holder.issued trimmed + 1 ≤ cut at pastFloor
+      rw [empty] at pastFloor
+      exact Nat.not_succ_le_self _ (Nat.le_trans pastFloor inside)
+    have exactPrefix := (holder_record_index_cut holder.issued trimmed positive enough).2
+    have stored := (records_prefix (List.take_prefix_take_left (l := holder.issued) pastFloor)).length_le
+    rw [exactPrefix, List.length_take, Nat.min_eq_left enough] at stored
+    rw [← Nat.sub_add_cancel (Nat.le_of_lt (Nat.lt_of_not_ge initial))]
+    exact Nat.succ_le_succ stored
+
 /-- What the driver knows from matching durable responses to this holder's
 tickets. An accepted storage fragment can serve as an anchor. Only a
 response covering the holder's own Seal supplies a vote. -/
@@ -146,6 +239,18 @@ theorem holder_drive_peer_waited_for_learner {g : Genesis} {s : System Payload}
     acceptedRequest, answer, alive, copied⟩ := evidence.anchors incoming (Nat.lt_of_le_of_lt (Nat.zero_le _) learner)
   exact ⟨d, recorded, actual, fromIdx, incomingEntries, outgoingCut, outgoingFloor, len, image,
     acceptedRequest, answer, alive, (List.take_prefix_take_left (Nat.succ_le_of_lt learner)).trans copied⟩
+
+theorem holder_drive_publishes_floor {g : Genesis} {s : System Payload}
+    {holder : Holder.State Payload} (evidence : HolderEvidence g s holder)
+    {keeper limit rpc start cut : Nat} {entries : List (Entry Payload)}
+    (sent : Holder.Effect.send rpc keeper (.accept holder.ballot start entries cut holder.floor) ∈
+      (Holder.drive holder keeper limit).2) (ctx : Ctx) (route : ctx.keeper = keeper) :
+    holder.floor ≤ (records (holder.issued.take cut)).length + 1 := by
+  have admission := holder_drive_can_send evidence sent ctx route
+  have fits : cut ≤ holder.issued.length := evidence.issued ▸ admission.2.2.2.1
+  have published := (Holder.drive_respects_transfer_bounds holder keeper limit rpc start cut
+    holder.floor entries sent).1
+  exact holder_floor_cut_covers_records holder cut fits published
 
 theorem holder_move_can_issue {g : Genesis} {s : System Payload}
     {holder : Holder.State Payload} (evidence : HolderEvidence g s holder)
@@ -565,6 +670,49 @@ private theorem refusal_none_writer (h : Holder.State Payload) (first : Lsn) (ba
   · rename_i notOther
     exact Decidable.byContradiction notOther
 
+private theorem accepted_append_arguments (holder : Holder.State Payload) (first : Lsn) (batch : List Payload)
+    (accepted : Holder.refusal holder first batch = none) :
+    let overlap := min batch.length (Holder.head holder + 1 - first)
+    0 < first ∧ batch ≠ [] ∧ first ≤ Holder.head holder + 1 ∧
+      (((records holder.issued).drop (first - 1)).take overlap) = batch.take overlap := by
+  have writer := refusal_none_writer holder first batch accepted
+  have nonzero : first ≠ 0 := by
+    intro zero
+    simp [Holder.refusal, writer, zero] at accepted
+  have nonempty : batch ≠ [] := by
+    intro empty
+    simp [Holder.refusal, writer, empty] at accepted
+  have touches : first ≤ Holder.head holder + 1 := by
+    apply Nat.le_of_not_gt
+    intro gap
+    unfold Holder.refusal at accepted
+    simp only [writer, ne_eq, not_true_eq_false, ite_false, decide_eq_true gap, Bool.true_or] at accepted
+    repeat' first | contradiction | split at accepted
+  refine ⟨Nat.zero_lt_of_ne_zero nonzero, nonempty, touches, ?_⟩
+  generalize length : min batch.length (Holder.head holder + 1 - first) = overlap
+  by_cases zero : overlap = 0
+  · simp [zero]
+  · apply Decidable.byContradiction
+    intro different
+    unfold Holder.refusal at accepted
+    simp only [length, decide_eq_true (Nat.zero_lt_of_ne_zero zero), decide_eq_true different,
+      Bool.true_and, Bool.or_true] at accepted
+    repeat' first | contradiction | split at accepted
+
+theorem holder_submit_enqueues_span (holder : Holder.State Payload) (ticket : Nat) (first : Lsn)
+    (batch : List Payload) (openHolder : holder.closed = false)
+    (accepted : Holder.refusal holder first batch = none) (holding : Holder.holding holder.moving = false)
+    (unused : holder.waiting.lookup ticket = none) :
+    let issued := holder.issued ++ (batch.drop (Holder.head holder + 1 - first)).map Entry.record
+    let last := first + batch.length - 1
+    let updated := (Holder.advance holder (.submit ticket first batch)).1
+    updated.issued = issued ∧ updated.waiting.lookup ticket = some
+      (.submit ⟨Holder.recordIndex issued first, Holder.recordIndex issued last + 1, last⟩) := by
+  simp only [Holder.advance, Holder.submit, openHolder, Bool.false_eq_true, ite_false, accepted, holding]
+  refine ⟨rfl, ?_⟩
+  change (holder.waiting ++ [_]).lookup ticket = _
+  simp [List.lookup_append, unused]
+
 private theorem refusal_none_open (h : Holder.State Payload) (first : Lsn) (batch : List Payload)
     (accepted : Holder.refusal h first batch = none)
     (added : batch.drop (Holder.head h + 1 - first) ≠ []) :
@@ -595,6 +743,89 @@ private theorem records_of_issued (payloads : List Payload) : records (payloads.
   | cons first rest ih =>
       change first :: records (rest.map Entry.record) = first :: rest
       rw [ih]
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem append_suffix_slice (prior batch : List Payload) (offset : Nat)
+    (within : offset ≤ prior.length)
+    (agrees : (prior.drop offset).take (min batch.length (prior.length - offset)) =
+      batch.take (min batch.length (prior.length - offset))) :
+    (((prior ++ batch.drop (prior.length - offset)).drop offset).take batch.length) = batch := by
+  rw [List.drop_append, Nat.sub_eq_zero_of_le within, List.drop_zero, List.take_append, List.length_drop]
+  have overlap : (prior.drop offset).take batch.length =
+      (prior.drop offset).take (min batch.length (prior.length - offset)) := by
+    simpa only [List.length_drop] using (List.take_eq_take_min (l := prior.drop offset) (i := batch.length))
+  have length : (batch.drop (prior.length - offset)).length = batch.length - (prior.length - offset) :=
+    List.length_drop
+  have newRecords : (batch.drop (prior.length - offset)).take (batch.length - (prior.length - offset)) =
+      batch.drop (prior.length - offset) := by
+    rw [← length, List.take_length]
+  rw [overlap, agrees, newRecords, List.drop_eq_drop_min (l := batch), Nat.min_comm (prior.length - offset),
+    List.take_append_drop]
+
+/-- Admission preserves the exact retry overlap and adds just the new suffix.
+The recorded batch lies entirely inside the holder's issue queue. -/
+theorem holder_submit_records (holder : Holder.State Payload) (ticket : Nat) (first : Lsn)
+    (batch : List Payload) (openHolder : holder.closed = false)
+    (accepted : Holder.refusal holder first batch = none) (holding : Holder.holding holder.moving = false)
+    (unused : holder.waiting.lookup ticket = none) :
+    let updated := (Holder.advance holder (.submit ticket first batch)).1
+    0 < first ∧ 0 < first + batch.length - 1 ∧
+      first + batch.length - 1 ≤ (records updated.issued).length ∧
+      (((records updated.issued).drop (first - 1)).take batch.length) = batch := by
+  obtain ⟨positive, nonempty, noGap, overlap⟩ := accepted_append_arguments holder first batch accepted
+  obtain ⟨issued, _⟩ := holder_submit_enqueues_span holder ticket first batch openHolder accepted holding unused
+  let prior := records holder.issued
+  let offset := first - 1
+  have within : offset ≤ prior.length := Nat.sub_le_iff_le_add.mpr noGap
+  have start : offset + 1 = first := Nat.sub_add_cancel positive
+  have remaining : prior.length - offset = Holder.head holder + 1 - first := by
+    rw [← start]
+    change prior.length - offset = (prior.length + 1) - (offset + 1)
+    exact (Nat.add_sub_add_right _ _ _).symm
+  have validSlice := append_suffix_slice prior batch offset within (remaining ▸ overlap)
+  have updatedRecords : records (Holder.advance holder (.submit ticket first batch)).1.issued =
+      prior ++ batch.drop (prior.length - offset) := by
+    rw [issued, records_append, records_of_issued, remaining]
+  have count : batch.length ≤ (prior ++ batch.drop (prior.length - offset)).length - offset := by
+    calc
+      batch.length = (((prior ++ batch.drop (prior.length - offset)).drop offset).take batch.length).length :=
+        (congrArg List.length validSlice).symm
+      _ ≤ ((prior ++ batch.drop (prior.length - offset)).drop offset).length := List.length_take_le' _ _
+      _ = _ := List.length_drop
+  have exactLast : first + batch.length - 1 = offset + batch.length := by
+    exact Nat.sub_add_comm positive
+  have batchNonempty := List.length_pos_iff.mpr nonempty
+  simp only [updatedRecords, exactLast]
+  refine ⟨positive, Nat.lt_of_lt_of_le batchNonempty (Nat.le_add_left _ _), ?_, validSlice⟩
+  exact Nat.add_le_of_le_sub' (Nat.le_trans within (List.prefix_append prior _).length_le) count
+
+/-- The pending ticket identifies the exact committed cut needed to
+acknowledge the submitted bytes, including any identical retry overlap. -/
+theorem holder_submit_span_records (holder : Holder.State Payload) (ticket : Nat) (first : Lsn)
+    (batch : List Payload) (openHolder : holder.closed = false)
+    (accepted : Holder.refusal holder first batch = none) (holding : Holder.holding holder.moving = false)
+    (unused : holder.waiting.lookup ticket = none) :
+    let updated := (Holder.advance holder (.submit ticket first batch)).1
+    let last := first + batch.length - 1
+    let span : Holder.Span := ⟨Holder.recordIndex updated.issued first,
+      Holder.recordIndex updated.issued last + 1, last⟩
+    let cut := records (updated.issued.take span.stop)
+    updated.waiting.lookup ticket = some (.submit span) ∧ span.stop ≤ updated.issued.length ∧
+      cut.length = last ∧ ((cut.drop (first - 1)).take batch.length) = batch := by
+  let updated := (Holder.advance holder (.submit ticket first batch)).1
+  let last := first + batch.length - 1
+  obtain ⟨issued, pending⟩ := holder_submit_enqueues_span holder ticket first batch openHolder accepted holding unused
+  obtain ⟨positive, lastPositive, lastInRange, batchSlice⟩ :=
+    holder_submit_records holder ticket first batch openHolder accepted holding unused
+  rw [← issued] at pending
+  obtain ⟨within, recordsAtCut⟩ := holder_record_index_cut updated.issued last lastPositive lastInRange
+  refine ⟨pending, within, ?_, ?_⟩
+  · rw [recordsAtCut, List.length_take_of_le lastInRange]
+  · have length : last - (first - 1) = batch.length := by
+      dsimp only [last]
+      rw [Nat.sub_add_comm positive, Nat.add_sub_cancel_left]
+    rw [recordsAtCut, List.drop_take, length, List.take_take, Nat.min_self]
+    exact batchSlice
 
 /-- An admitted submission issues just its new records. Every element of the
 batch is represented by its own atomic issue step before an Accept can send it. -/
@@ -2648,6 +2879,51 @@ def HolderLocalEvent.enabled (state : ImplState Payload) (holder : Holder.State 
         reply.message.request = .trim holder.ballot through ∧ reply.answer = .trimmed floor
   | .superseded successor => state.holders successor.ballot = some successor
   | _ => True
+
+/-- Advancing the holder's floor requires a majority of durable replies from
+the governing ensemble at its published cut. -/
+theorem holder_trim_durable_quorum {g : Genesis} {state : ImplState Payload}
+    (reached : Reachable g (abs state)) (holder : Holder.State Payload) (through : Lsn)
+    (replies : List (KeeperId × Lsn)) (matched : (HolderLocalEvent.trimmed through replies).enabled state holder)
+    (advanced : holder.floor < (Holder.applyTrim holder through replies).floor) :
+    (Holder.applyTrim holder through replies).floor = max holder.floor (through + 1) ∧
+    Quorum (members (gov holder.genesis holder.issued (Holder.published holder))) (fun member =>
+      ∃ (d : Delivery Payload) (image : Sigma Payload),
+        d ∈ state.kernel.delivered ∧ d.message.context.keeper = member.keeper ∧
+        d.message.request = .trim holder.ballot through ∧ d.answer = .trimmed image.floor ∧
+        d.after = .live image ∧ image.promised = some holder.ballot ∧ image.synced = some holder.ballot ∧
+        max holder.floor (through + 1) ≤ image.floor) := by
+  unfold Holder.applyTrim at advanced ⊢
+  dsimp only at advanced ⊢
+  split at advanced
+  · rename_i guard
+    simp only [guard, ite_true]
+    refine ⟨True.intro, ?_⟩
+    have accepted := (Bool.and_eq_true_iff.mp guard).2
+    apply (quorum_from_lanes _ _ accepted).mono
+    intro member _ available
+    cases response : replies.lookup member.keeper with
+    | none => simp [response] at available
+    | some floor =>
+        have enough : max holder.floor (through + 1) ≤ floor := by simpa [response] using available
+        obtain ⟨before, after, ordered, _⟩ := List.lookup_eq_some_iff.mp response
+        have received : (member.keeper, floor) ∈ replies := by rw [ordered]; simp
+        obtain ⟨d, recorded, routed, requested, answer⟩ := matched _ _ received
+        obtain ⟨priorState, _, _, delivered, _⟩ := delivery_origin reached recorded
+        let life := priorState.images d.message.context.keeper
+        have heard : (Keeper.step life (.trim holder.ballot through) d.message.context).2.1 = .trimmed floor := by
+          rw [← requested]
+          change (Delivery.step d.message life).answer = _
+          rw [← delivered]
+          exact answer
+        obtain ⟨prior, _, _, _, promised, synced, _, _, stored⟩ :=
+          Keeper.trim_reply_exact life holder.ballot through floor d.message.context heard
+        have durable : d.after = .live {prior with floor} := by
+          rw [delivered]
+          change (Keeper.step life d.message.request d.message.context).1 = _
+          rwa [requested]
+        exact ⟨d, {prior with floor}, recorded, routed, requested, answer, durable, promised, synced, enough⟩
+  · exact False.elim (Nat.lt_irrefl _ advanced)
 
 private structure HolderLocalFrame (holder next : Holder.State Payload) : Prop where
   genesis : next.genesis = holder.genesis

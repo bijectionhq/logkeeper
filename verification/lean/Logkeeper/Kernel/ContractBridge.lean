@@ -313,6 +313,32 @@ theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
   refine ⟨?_, by simp [outsideAdoption]⟩
   simp [Logkeeper.Contract.ordinary, whole, op, covers, permits, Logkeeper.Contract.guarded, inert]
 
+/-- A published trim advances just the projected floor under the same
+confirmed writer, even after the history has reached its terminal size. -/
+theorem projected_trim_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (live : Logkeeper.Contract.Live) (ballot : Ballot) (through : Lsn)
+    (projection : frame.before.state.stream = .live live)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true) (within : through ≤ live.head)
+    (op : frame.work.call.op = .mut (.trim ballot.epoch through))
+    (returned : frame.work.call.result = .ok .unit) (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live {live with floor := max live.floor (through + 1)}})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have canWrite : frame.work.call.session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed frame.work.call.session ballot.epoch = true := by
+    simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
+  have position : Logkeeper.Contract.Spec.Scalar.trimPastHead through live.head = false := by
+    exact Bool.eq_false_iff.mpr fun tooFar => Nat.not_lt_of_ge within (Nat.blt_eq.mp tooFar)
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, Logkeeper.Contract.Spec.decide,
+    Logkeeper.Contract.Spec.writerRefusals, canWrite, holds, Logkeeper.Contract.Spec.forbid,
+    Logkeeper.Contract.Spec.rejectWhen, position, Logkeeper.Contract.Spec.decideWith,
+    Logkeeper.Contract.Spec.Scalar.floorAfterTrim, Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck,
+    Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
+
 /-- The public driver may report a definite Seal fence after a confirmed
 publication supplies the excluding ballot. -/
 structure PublishedSealFence {Payload : Type} (g : Genesis) (s : System Payload) (request : Ballot) where

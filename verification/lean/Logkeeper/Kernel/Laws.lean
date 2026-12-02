@@ -312,6 +312,35 @@ theorem trim_never_busy (s : Sigma Payload) (b : Ballot) (through : Nat) (ctx : 
   unfold trim
   repeat' first | (simp [reply]; done) | split
 
+theorem trim_reply_exact (life : Life Payload) (b : Ballot) (through floor : Lsn) (ctx : Ctx)
+    (answered : (step life (.trim b through) ctx).2.1 = .trimmed floor) :
+    ∃ before, life = .live before ∧ Authorized ctx b ∧ b.tenure = .writer ∧
+      before.promised = some b ∧ before.synced = some b ∧ through ≤ head before ∧
+      floor = max before.floor (through + 1) ∧
+      (step life (.trim b through) ctx).1 = .live {before with floor} := by
+  cases life with
+  | absent | gone | departed => contradiction
+  | live before =>
+      change (trim before b through ctx).2.1 = .trimmed floor at answered
+      unfold trim at answered
+      split at answered
+      · simp [reply] at answered
+      · rename_i permitted
+        split at answered
+        · simp [reply] at answered
+        · rename_i promised
+          split at answered
+          · simp [reply] at answered
+          · rename_i admitted
+            have auth := Decidable.not_not.mp (not_or.mp permitted).1
+            have writer := Decidable.not_not.mp (not_or.mp permitted).2
+            have current := Decidable.not_not.mp promised
+            have synced := Decidable.not_not.mp (not_or.mp admitted).1
+            have within := Nat.le_of_not_gt (not_or.mp admitted).2
+            have exactFloor : floor = max before.floor (through + 1) := (KReply.trimmed.inj answered).symm
+            refine ⟨before, rfl, auth, writer, current, synced, within, exactFloor, ?_⟩
+            simp [step, stepWithGuard, trim, permitted, promised, admitted, exactFloor, reply]
+
 /-- KK11. Confirmation needs the matching identity even though observing is public. -/
 theorem activity_exact (s : Sigma Payload) (b : Option Ballot) (afterLink : Nat) (ctx : Ctx) :
     (step (.live s) (.observe b afterLink) ctx).2.2 = true ↔
