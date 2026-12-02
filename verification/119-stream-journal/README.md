@@ -220,6 +220,39 @@ checkout. The runner writes logs, generated TLC configurations and mutation
 sources to the ignored `.results/` directory. A control must fail at its
 designated theorem or invariant.
 
+## Unified kernel scenarios
+
+The [kernel design](../kernel/README.md) has its own `KernelSpec` in
+[StreamJournal.tla](StreamJournal.tla). The default Study 119 run includes it.
+Use `python3 verification/119-stream-journal/run.py --kernel-only` for the
+kernel baselines, witnesses, and controls, or pass `--scenario` with a name
+from the table.
+
+| Scenario | Bounded execution |
+| --- | --- |
+| `stale-proposer` | An epoch-2 writer starts from genesis after two slot moves. One starting state has only a bridge keeper and two departed keepers on the original ensemble. A second starts with an old promise majority and a chosen record on the final ensemble whose publication is still pending. TLC varies the order of the promise replies, locate, and election. |
+| `departed-promises` | The old ensemble has one live, one departed, and one gone keeper. The retired copies refuse promises, and the departed chain supplies a verified locate route. Granting empty promises to the retired copies restores an empty old majority and forks the history. |
+| `end-then-repair` | A writer tries to end a one-record stream at its head or at a wrong size. A custody seal and move repair the ended stream, a later Writer seal preserves the terminal size, and trim removes the body. The probe tries a new record and a second `End`. A separate append with a gap on the ended stream exercises both legal refusals. |
+| `five-keeper-2-2-1` | A learner can replace one slot in a five-voter ensemble. TLC tests a valid 2-2-1 assignment, a 1-3-1 proposal, every single-zone outage, and every set of up to two individual voter losses. The valid assignment can commit a further record after any of these outages. |
+| `ballot-promises` | Three keepers hold different promises. The model varies same-epoch changes to proposal, tenure, and identity, followed by accept probes and a fencing quorum. It also checks the custody quiet threshold, a retry, a fresh learner's promise, and a custody record attempt. |
+| `leaves-below-floor` | A Writer trims one record to a leaf and sends floor and history to a learner. TLC explores complete material and a missing leaf. Only the complete transfer can release an admission acknowledgement and permit the move. |
+| `stale-reader-after-move` | Linearizable and Acknowledged reads start on the original ensemble after two moves. Any observed accepted link can name another majority. Views use publication cuts, and the Acknowledged view can be verified by a current quorum using its retained leaves. |
+| `stale-discard` | A removed member has accepted its re-admission, with its published cut still showing the earlier removal. The delayed discard is refused. A discard of the member actually removed by the accepted log succeeds. |
+| `wipe-then-recreate` | One or two named keeper slots lose their durable state and receive new keys. Recreating the original genesis can reuse the surviving quorum after one loss. After two losses, it cannot choose a new history. |
+| `weak-fairness` | With a responsive majority and an uncontended seal, a writer seals, encounters a silent learner, aborts the move, and appends under the same ballot. Weak fairness covers promise delivery, seal completion, the move, abort, and the resumed append. |
+
+These are finite kernel probes. Each post-move snapshot fixes a witnessed
+prefix and per-keeper publication cuts. The subsequent quorum rounds explore
+response order where it affects the outcome. The smaller keeper probes batch
+durable deliveries to a declared recipient set and check choice per entry,
+using both majorities for a reconfiguration. A chosen prefix remains
+available as historical vote evidence after a keeper leaves. The model
+represents a leaf by its LSN and payload token, and verifies a cut by finding a
+quorum with the matching published prefix and leaves. The fairness model starts
+after GST and abstracts the learner timeout as a continuously enabled expiry
+action. Each temporal control removes fairness from one action and checks one
+temporal property.
+
 
 ## Shared checkpoint boundary and append latency
 

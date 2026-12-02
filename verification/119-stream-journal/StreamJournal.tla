@@ -1030,4 +1030,595 @@ NoAdoptionWitness == ~\E i \in 1..ChosenLen(2) :
     IsLink(Chosen(2)[i]) /\ Chosen(2)[i].lk = "seal" /\ Chosen(2)[i].ens = Joined
 NoPiggybackWitness == ~(ks[Spare].cert.link >= 1 /\ ks[Spare].cert.size >= 1)
 NoFencedWitness == fenced = {}
+
+\* ---------------------------------------------------------------------------
+\* Unified kernel scenarios. KernelSpec is independent of the legacy Spec.
+\* A keeper's cut indexes entries; its floor indexes records. Logs contain
+\* ghost payloads to compare histories, while leaves and bodies describe what
+\* the durable image can actually serve. Each successful Accept is durable.
+\* ---------------------------------------------------------------------------
+\* Reuse the endgame state variable so the legacy Spec needs no changes.
+kernel == ks
+
+KThree == <<1,2,3>>
+KFive == <<1,2,3,4,5>>
+KGen == IF Scenario = "five-keeper-2-2-1" THEN KFive ELSE KThree
+KIds == 1..(Len(KGen) + IF Len(KGen) = 5 THEN 1 ELSE 2)
+KFirst == <<1,2,4>>
+KLast == <<1,5,4>>
+KReturn == KThree
+KQuorum(S,ens) == 2 * Cardinality(S \cap Members(ens)) > Len(ens)
+Maximum(S) == CHOOSE m \in S : \A i \in S : i <= m
+Min(a,b) == IF a <= b THEN a ELSE b
+
+KBallot(e,id,p,t) == [epoch |-> e, identity |-> id, proposal |-> p, tenure |-> t]
+KNone == KBallot(0,"","", "")
+KW1 == KBallot(1,"writer","one","Writer")
+KW2 == KBallot(2,"writer","two","Writer")
+KW3 == KBallot(3,"writer","three","Writer")
+KC2 == KBallot(2,"repair","two","Custody")
+KC3 == KBallot(3,"repair","three","Custody")
+KW4 == KBallot(4,"writer","four","Writer")
+KOtherProposal == [KW2 EXCEPT !.proposal = "restart"]
+KOtherTenure == [KW2 EXCEPT !.tenure = "Custody"]
+KOtherIdentity == [KW2 EXCEPT !.identity = "other"]
+
+KEntry(kind,e,proposal,tenure,value,ens) ==
+    [kind |-> kind, epoch |-> e, proposal |-> proposal, tenure |-> tenure,
+     value |-> value, ensemble |-> ens]
+KSeal(b) == KEntry("seal",b.epoch,b.proposal,b.tenure,0,<<>>)
+KRecord(value) == KEntry("record",0,"","",value,<<>>)
+KMove(ens) == KEntry("move",0,"","",0,ens)
+KEnd(size) == KEntry("end",0,"","",size,<<>>)
+KPrefix(h,i) == SubSeq(h,1,i)
+KRecords(h) == SelectSeq(h,LAMBDA x : x.kind = "record")
+KHead(h) == Len(KRecords(h))
+KEnded(h) == \E i \in 1..Len(h) : h[i].kind = "end"
+KLastIndex(h,kind) == Maximum({0} \cup {i \in 1..Len(h) : h[i].kind = kind})
+KGov(h) == LET i == KLastIndex(h,"move")
+           IN IF i = 0 THEN KGen ELSE h[i].ensemble
+KEpoch(h) == LET i == KLastIndex(h,"seal") IN IF i = 0 THEN 0 ELSE h[i].epoch
+
+KZone(k) ==
+    IF Len(KGen) = 3 THEN
+        CASE k = 1 -> "a" [] k \in {2,5} -> "b" [] OTHER -> "c"
+    ELSE
+        CASE k \in {1,2} -> "a" [] k \in {3,4,6} -> "b" [] OTHER -> "c"
+KZones == {"a","b","c"}
+KInZone(ens,z) == {k \in Members(ens) : KZone(k) = z}
+KDomains(ens) == \A z \in KZones : 2 * Cardinality(KInZone(ens,z)) < Len(ens)
+KValid(h,i) ==
+    LET x == h[i] p == KPrefix(h,i-1) e == KGov(p)
+    IN CASE x.kind = "seal" -> x.epoch > KEpoch(p)
+         [] x.kind = "record" -> ~KEnded(p) \/ Fault = "record-after-end"
+         [] x.kind = "end" ->
+              /\ ~KEnded(p) \/ Fault = "second-end"
+              /\ x.value = KHead(p) \/ Fault = "end-ignores-size"
+         [] x.kind = "move" ->
+              /\ Len(x.ensemble) = Len(e)
+              /\ Cardinality(Members(x.ensemble)) = Len(e)
+              /\ Cardinality({j \in 1..Len(e) : e[j] # x.ensemble[j]}) = 1
+              /\ KDomains(x.ensemble) \/ Fault = "domain-blind"
+
+KOld == <<KSeal(KW1),KRecord(1)>>
+KMovedOnce == Append(KOld,KMove(KFirst))
+KMovedTwice == Append(KMovedOnce,KMove(KLast))
+KCurrent == Append(KMovedTwice,KRecord(2))
+KTerminal == Append(KOld,KEnd(KHead(KOld)))
+KLeafSet(h,from,through) ==
+    {<<i,KRecords(h)[i].value>> : i \in from..Min(KHead(h),through)}
+KLeaves(h) == KLeafSet(h,1,KHead(h))
+KImage(life,key,b,h,cut) ==
+    [life |-> life, key |-> key, promised |-> b, synced |-> b, log |-> h, cut |-> cut,
+     floor |-> 1, leaves |-> KLeaves(h), bodies |-> KLeaves(h), idle |-> 0]
+KEmpty(life,key) == KImage(life,key,KNone,<<>>,0)
+KLive(h,cut) == KImage("Live",1,KW1,h,cut)
+KCut(p) == KPrefix(p.log,p.cut)
+KQuiet == 2
+KRole(b) == IF b.tenure = "Writer" THEN "writer" ELSE "repairer"
+KAuthorized(b,identity,role) == b.identity = identity /\ KRole(b) = role
+KFenceAllows(p,b) == p.promised.epoch < b.epoch \/ p.promised = b
+KPReply(p,b,identity,role) ==
+    CASE p.life # "Live" ->
+            IF Fault = "departed-promises" /\ p.life \in {"Departed","Gone"}
+            THEN "Promised" ELSE p.life
+      [] ~KAuthorized(b,identity,role) -> "Unauthorized"
+      [] ~(KFenceAllows(p,b) \/
+           (Fault = "promise-ignores-proposal" /\ [b EXCEPT !.proposal = p.promised.proposal] = p.promised) \/
+           (Fault = "promise-ignores-tenure" /\ [b EXCEPT !.tenure = p.promised.tenure] = p.promised) \/
+           (Fault = "promise-ignores-identity" /\ [b EXCEPT !.identity = p.promised.identity] = p.promised)) -> "Fenced"
+      [] ~(p.promised = KNone \/ p.promised = b \/ b.tenure = "Writer" \/
+           p.idle >= KQuiet \/ Fault = "no-quiet-guard") -> "Active"
+      [] OTHER -> "Promised"
+KPromise(p,b,identity,role) ==
+    IF KPReply(p,b,identity,role) # "Promised" THEN p
+    \* Incorrectly granting an empty promise also installs an empty voting lane.
+    ELSE IF p.life # "Live" THEN [KEmpty("Live",p.key) EXCEPT !.promised = b]
+    ELSE [p EXCEPT !.promised = b, !.idle = 0]
+KPromiseFor(p,b) == KPromise(p,b,b.identity,KRole(b))
+
+KJoinReply(k,p,create) ==
+    CASE p.life = "Gone" -> "Gone"
+      [] p.life = "Departed" -> IF KEnded(KCut(p)) THEN "Ended" ELSE "Departed"
+      [] p.life = "Live" -> IF create /\ KEnded(KCut(p)) THEN "Ended" ELSE "Joined"
+      [] create /\ (k \notin Members(KGen) \/ p.key # 1) /\ Fault # "create-ignores-key" -> "NotMember"
+      [] OTHER -> "Joined"
+KJoin(k,p,create) ==
+    IF p.life = "Absent" /\ KJoinReply(k,p,create) = "Joined"
+    THEN KEmpty("Live",p.key) ELSE p
+
+KDiscard(p,k,b) ==
+    IF p.life = "Live" /\ KFenceAllows(p,b) /\
+       k \notin Members(KGov(IF Fault = "discard-by-cut" THEN KCut(p) ELSE p.log))
+    THEN [p EXCEPT !.life = "Departed", !.promised = b]
+    ELSE p
+
+KTrim(p,b,through) ==
+    IF p.life = "Live" /\ p.promised = b /\ p.synced = b /\
+       b.tenure = "Writer" /\ through <= KHead(KCut(p))
+    THEN LET f == Max(p.floor,through+1)
+         IN [p EXCEPT !.floor = f, !.bodies = @ \cap KLeafSet(p.log,f,KHead(p.log))]
+    ELSE p
+
+KAccepts(p,b,identity,role,h) ==
+    /\ p.life = "Live"
+    /\ KAuthorized(b,identity,role) \/ (Fault = "accept-ignores-transport" /\ KRole(b) = role)
+    /\ p.promised = b \/ (Fault = "accept-epoch-identity-only" /\
+                          p.promised.epoch = b.epoch /\ p.promised.identity = b.identity)
+    /\ Prefix(IF p.synced = b THEN p.log ELSE KCut(p),h)
+    /\ \A i \in 1..Len(h) : KValid(h,i)
+    /\ b.tenure = "Custody" =>
+          \E i \in 1..Len(h) :
+              /\ h[i] = KSeal(b)
+              /\ \A j \in (i+1)..Len(h) : h[j].kind = "move" \/ Fault = "custody-appends"
+KInstall(p,b,h,cut,floor,material) ==
+    LET f == Max(p.floor,floor)
+    IN [p EXCEPT !.synced = b, !.log = h, !.cut = Max(p.cut,Min(cut,Len(h))),
+                 !.floor = f, !.leaves = KLeaves(h) \cap material,
+                 !.bodies = KLeafSet(h,f,KHead(h)) \cap material, !.idle = 0]
+KComplete(p) ==
+    /\ KLeafSet(p.log,1,p.floor-1) \subseteq p.leaves
+    /\ KLeafSet(p.log,p.floor,KHead(p.log)) \subseteq p.bodies
+KAccept(p,b,h,cut,floor,material) ==
+    IF KAccepts(p,b,b.identity,KRole(b),h)
+    THEN KInstall(p,b,h,cut,floor,material) ELSE p
+KAcked(p,h) == p.life = "Live" /\ p.log = h /\
+                 (KComplete(p) \/ Fault = "early-admission")
+
+KEntryVotes(h,i,S) ==
+    /\ KQuorum(S,KGov(KPrefix(h,i-1)))
+    /\ h[i].kind = "move" => KQuorum(S,h[i].ensemble)
+KCommitted(w,h) == \E c \in w.committed : Prefix(h,c)
+\* The immutable chosen-prefix set stands for prior durable votes. A new
+\* entry requires votes in this batch even when its prefix was already chosen.
+KBatch(w,b,h,targets,cut,floor) ==
+    LET accepted == {k \in targets : KAccepts(w.nodes[k],b,b.identity,KRole(b),h)}
+        nodes == [k \in KIds |-> IF k \in accepted
+                    THEN KInstall(w.nodes[k],b,h,cut,floor,KLeaves(h)) ELSE w.nodes[k]]
+        chosen == {KPrefix(h,i) : i \in {j \in 1..Len(h) :
+                       \A n \in 1..j : KCommitted(w,KPrefix(h,n)) \/ KEntryVotes(h,n,accepted)}}
+    IN [w EXCEPT !.nodes = nodes, !.committed = @ \cup chosen]
+KPublish(w,b,h,targets,floor) ==
+    IF KCommitted(w,h) THEN KBatch(w,b,h,targets,Len(h),floor) ELSE w
+KPublished(w,h,targets) ==
+    KQuorum({k \in targets : KCut(w.nodes[k]) = h},KGov(h))
+
+KState(nodes,committed,route) ==
+    [nodes |-> nodes, committed |-> committed, route |-> route, pc |-> 0,
+     known |-> KOld, seen |-> {}, promises |-> {}, issued |-> <<>>, result |-> <<>>,
+     located |-> FALSE, reply |-> "", promise |-> KNone, verified |-> FALSE,
+     before |-> KEmpty("Absent",1), after |-> KEmpty("Absent",1)]
+KStart(h) ==
+    KState([k \in KIds |-> IF k \in Members(KGen) THEN KLive(h,Len(h))
+                           ELSE KEmpty("Absent",1)], {h}, "")
+KGo(w,nextPc) == ks' = [w EXCEPT !.pc = nextPc]
+
+\* Reachable post-move snapshots. The bridge has accepted links but might
+\* not have received their publication cut. The final quorum accepted the
+\* last record; only the reader scenario needs a published acknowledgement.
+KRecoveryStart(route) ==
+    LET published == Scenario = "stale-reader-after-move" \/ route = "locate"
+        retired == route = "locate"
+    IN [KState([k \in KIds |->
+          CASE k = 1 -> KLive(KMovedTwice,IF retired THEN Len(KMovedTwice) ELSE Len(KOld))
+            [] k = 2 -> IF retired THEN [KLive(KMovedTwice,Len(KMovedTwice)) EXCEPT !.life = "Departed"]
+                        ELSE KLive(KMovedOnce,Len(KOld))
+            [] k = 3 -> IF ~retired THEN KLive(KOld,Len(KOld))
+                        ELSE IF Scenario = "departed-promises" THEN KEmpty("Gone",1)
+                        ELSE [KLive(KMovedOnce,Len(KMovedOnce)) EXCEPT !.life = "Departed"]
+            [] OTHER -> KLive(IF Scenario = "stale-reader-after-move" /\ k = 4
+                               THEN Append(KCurrent,KRecord(3)) ELSE KCurrent,
+                              IF published THEN Len(KCurrent) ELSE Len(KMovedTwice))],
+        {KCurrent},route) EXCEPT !.known = IF route \in {"locate","expand"} THEN <<>> ELSE @]
+
+KernelInit ==
+    CASE Scenario = "stale-proposer" -> \E route \in {"locate","expand"} : ks = KRecoveryStart(route)
+      [] Scenario = "departed-promises" -> ks = KRecoveryStart("locate")
+      [] Scenario = "stale-reader-after-move" ->
+           \E mode \in {"Acknowledged","Linearizable"} : ks = KRecoveryStart(mode)
+      [] Scenario = "stale-discard" ->
+           ks = KState([k \in KIds |-> IF k = 5 THEN KEmpty("Absent",1)
+                     ELSE KLive(Append(KMovedOnce,KMove(KReturn)),Len(KMovedOnce))],
+                     {KMovedOnce,Append(KMovedOnce,KMove(KReturn))},"")
+      [] OTHER -> ks = KStart(KOld)
+
+KNamed(w,reports) ==
+    {KGov(w.known)} \cup
+    UNION {{h[i].ensemble : i \in {j \in (Len(w.known)+1)..Len(h) : h[j].kind = "move"}} :
+           h \in {w.nodes[k].log : k \in reports}}
+KTargets(w,reports) ==
+    IF KQuorum(reports,KGov(w.known)) THEN UNION {Members(e) : e \in KNamed(w,reports)}
+    ELSE Members(KGov(w.known))
+KMajorities(w,reports) == \A e \in KNamed(w,reports) : KQuorum(reports,e)
+KRankLE(a,b) ==
+    a.synced.epoch < b.synced.epoch \/
+    (a.synced.epoch = b.synced.epoch /\ Len(a.log) <= Len(b.log))
+
+KCollectSeal ==
+    /\ kernel.pc \in {0,1}
+    /\ kernel.pc = 1 => Fault = "seal-skips-named"
+    /\ \E k \in KTargets(kernel,kernel.promises) \ kernel.seen :
+          LET p == kernel.nodes[k] q == KPromiseFor(p,KW2)
+          IN ks' = [kernel EXCEPT !.seen = @ \cup {k}, !.nodes[k] = q,
+               !.promises = IF KPReply(p,KW2,KW2.identity,KRole(KW2)) = "Promised"
+                            THEN @ \cup {k} ELSE @]
+KLocateSeal ==
+    /\ kernel.pc = 0 /\ ~kernel.located
+    /\ KQuorum({k \in kernel.seen : kernel.nodes[k].life \in {"Departed","Gone"}},KGov(kernel.known))
+    /\ \E k \in kernel.seen :
+          LET p == kernel.nodes[k] h == KCut(p)
+          IN /\ p.life = "Departed" /\ Len(h) > Len(kernel.known)
+             /\ \E c \in kernel.committed : Prefix(h,c)
+             /\ ks' = [kernel EXCEPT !.known = h, !.located = TRUE, !.seen = {}, !.promises = {}]
+KElectSeal ==
+    /\ kernel.pc = 0
+    /\ IF Fault = "seal-skips-named" THEN KQuorum(kernel.promises,KGov(kernel.known))
+       ELSE KMajorities(kernel,kernel.promises)
+    /\ \E k \in kernel.promises :
+          LET p == kernel.nodes[k]
+          IN /\ \A j \in kernel.promises : KRankLE(kernel.nodes[j],p)
+             /\ KGo([kernel EXCEPT !.issued = Append(p.log,KSeal(KW2))],1)
+KFinishSeal ==
+    /\ kernel.pc = 1
+    /\ LET h == kernel.issued
+           w == KBatch(kernel,KW2,h,kernel.promises,Len(kernel.known),1)
+           pub == KPublish(w,KW2,h,kernel.promises,1)
+       IN /\ h \in w.committed
+          /\ KPublished(pub,h,kernel.promises)
+          /\ KGo([pub EXCEPT !.result = h],2)
+KRecoveryNext == KCollectSeal \/ KLocateSeal \/ KElectSeal \/ KFinishSeal
+
+\* Observe obtains links even from beyond each local publication cut. The
+\* returned view only uses published cuts. A separate proof round obtains a
+\* quorum for that cut with durable leaves, after the writer has gone away.
+KObserveNext ==
+    \/ /\ kernel.pc = 0
+       /\ \E k \in KTargets(kernel,kernel.seen) \ kernel.seen :
+             /\ kernel.nodes[k].life = "Live"
+             /\ ks' = [kernel EXCEPT !.seen = @ \cup {k}]
+    \/ /\ kernel.pc = 0
+       /\ IF Fault = "reader-skips-named" THEN KQuorum(kernel.seen,KGov(kernel.known))
+          ELSE KMajorities(kernel,kernel.seen)
+       /\ LET View(k) == IF Fault = "read-accepted-tail" THEN kernel.nodes[k].log ELSE KCut(kernel.nodes[k])
+          IN \E k \in kernel.seen :
+                /\ \A j \in kernel.seen : Len(View(j)) <= Len(View(k))
+                /\ KGo([kernel EXCEPT !.result = View(k)],1)
+    \/ /\ kernel.pc = 1
+       /\ LET h == kernel.result
+              shares == {k \in KIds : kernel.nodes[k].life = "Live" /\ KCut(kernel.nodes[k]) = h /\
+                          KLeaves(h) \subseteq kernel.nodes[k].leaves}
+          IN /\ KQuorum(shares,KGov(h))
+             /\ KGo([kernel EXCEPT !.verified = TRUE],2)
+
+KDiscardNext ==
+    /\ kernel.pc = 0
+    /\ LET before == kernel.nodes[3]
+           after == KDiscard(before,3,KW1)
+           removed == KDiscard(kernel.nodes[4],4,KW1)
+       IN KGo([kernel EXCEPT !.before = before, !.after = after,
+                    !.nodes[3] = after, !.nodes[4] = removed],1)
+
+\* These bounded programs batch independent Accept deliveries to the listed
+\* targets. The quorum check still charges each entry to its old and, for
+\* a move, incoming ensemble. No batch can publish its own unchosen entry.
+KLateAppendAt == KHead(KTerminal) + 2
+KAppendRefusals(h,at) ==
+    (IF KEnded(h) /\ at > KHead(h) THEN {"Ended"} ELSE {}) \cup
+    (IF at > KHead(h)+1 THEN {"Conflict"} ELSE {})
+KEndNext ==
+    CASE kernel.pc = 0 ->
+        \E size \in {KHead(KOld),KHead(KOld)+1} :
+            LET h == Append(KOld,KEnd(size))
+                targets == Members(KGen)
+                w == KBatch(kernel,KW1,h,targets,Len(KOld),1)
+                pub == KPublish(w,KW1,h,targets,1)
+            IN KGo([pub EXCEPT !.reply = IF KPublished(pub,h,targets) THEN "Ok" ELSE "Conflict"],1)
+      [] kernel.pc = 1 ->
+        /\ KTerminal \in kernel.committed
+        /\ KGo([kernel EXCEPT !.reply = KJoinReply(1,kernel.nodes[1],TRUE)],2)
+      [] kernel.pc = 2 ->
+        LET n == [k \in KIds |-> KPromiseFor([kernel.nodes[k] EXCEPT !.idle = KQuiet],KC2)]
+            h == Append(KTerminal,KSeal(KC2))
+            targets == Members(KGen)
+            w == KBatch([kernel EXCEPT !.nodes = n],KC2,h,targets,Len(KTerminal),1)
+            pub == KPublish(w,KC2,h,targets,1)
+        IN /\ KPublished(pub,h,targets)
+           /\ KGo(pub,3)
+      [] kernel.pc = 3 ->
+        LET h == Append(KTerminal,KSeal(KC2))
+            p == KJoin(4,kernel.nodes[4],FALSE)
+            q == KAccept(KPromiseFor(p,KC2),KC2,h,Len(h),1,KLeaves(h))
+        IN /\ h \in kernel.committed /\ KAcked(q,h)
+           /\ KGo([kernel EXCEPT !.nodes[4] = q],4)
+      [] kernel.pc = 4 ->
+        LET base == Append(KTerminal,KSeal(KC2))
+        IN KGo(KBatch(kernel,KC2,Append(base,KMove(KFirst)),{1,2,4},Len(base),1),5)
+      [] kernel.pc = 5 ->
+        LET moved == Append(Append(KTerminal,KSeal(KC2)),KMove(KFirst))
+            n == [k \in KIds |-> KPromiseFor(kernel.nodes[k],KW3)]
+            h == Append(moved,KSeal(KW3))
+            targets == {1,2,4}
+            w == KBatch([kernel EXCEPT !.nodes = n],KW3,h,targets,Len(moved),1)
+            pub == KPublish(w,KW3,h,targets,1)
+        IN /\ moved \in kernel.committed
+           /\ KPublished(pub,h,targets)
+           /\ KGo([pub EXCEPT !.issued = h, !.result = h],6)
+      [] kernel.pc = 6 ->
+        /\ kernel.issued \in kernel.committed
+        /\ \E x \in {KRecord(2),KEnd(KHead(KTerminal))} :
+              KGo(KBatch(kernel,KW3,Append(kernel.issued,x),{1,2,4},Len(kernel.issued),1),7)
+      [] kernel.pc = 7 ->
+        KGo([kernel EXCEPT !.nodes[1] = KTrim(@,KW3,KHead(KTerminal))],8)
+      [] kernel.pc = 8 ->
+        \E refusal \in KAppendRefusals(kernel.issued,KLateAppendAt) \cup
+                      (IF Fault = "end-spurious-refusal" THEN {"Full"} ELSE {}) :
+            KGo([kernel EXCEPT !.reply = refusal],9)
+      [] OTHER -> FALSE
+
+KAnyMove(ens) ==
+    IF Len(ens) = 5 THEN {<<6,2,3,4,5>>,<<1,2,6,4,5>>} ELSE {KFirst}
+KLosses(ens) ==
+    {KInZone(ens,z) : z \in KZones} \cup
+    {S \in SUBSET Members(ens) : 2 * Cardinality(S) < Len(ens)}
+KZoneNext ==
+    CASE kernel.pc = 0 ->
+        LET k == 6 p == KPromiseFor(KJoin(k,kernel.nodes[k],FALSE),KW1)
+        IN KGo([kernel EXCEPT !.nodes[k] = KAccept(p,KW1,KOld,Len(KOld),1,KLeaves(KOld))],1)
+      [] kernel.pc = 1 ->
+        /\ KAcked(kernel.nodes[6],KOld)
+        /\ \E ens \in KAnyMove(KGen) :
+              LET h == Append(KOld,KMove(ens))
+              IN KGo(KBatch([kernel EXCEPT !.issued = h],KW1,h,KIds,Len(KOld),1),2)
+      [] kernel.pc = 2 ->
+        /\ kernel.issued \in kernel.committed
+        /\ \E lost \in KLosses(KGov(kernel.issued)) :
+              LET nodes == [k \in KIds |-> IF k \in lost THEN KEmpty("Gone",kernel.nodes[k].key)
+                                           ELSE kernel.nodes[k]]
+                  h == Append(kernel.issued,KRecord(2))
+              IN KGo(KBatch([kernel EXCEPT !.nodes = nodes, !.result = h],KW1,h,
+                              KIds \ lost,Len(kernel.issued),1),3)
+      [] OTHER -> FALSE
+
+KLeafNext ==
+    CASE kernel.pc = 0 ->
+        KGo([kernel EXCEPT !.nodes[1] = KTrim(@,KW1,1),
+                            !.nodes[2] = KTrim(@,KW1,1)],1)
+      [] kernel.pc = 1 ->
+        KGo([kernel EXCEPT !.nodes[4] = KPromiseFor(KJoin(4,@,FALSE),KW1)],2)
+      [] kernel.pc = 2 ->
+        LET source == kernel.nodes[1]
+        IN \E material \in {source.leaves, {}} :
+               LET learner == KAccept(kernel.nodes[4],KW1,KOld,Len(KOld),source.floor,material)
+               IN KGo([kernel EXCEPT !.nodes[4] = learner,
+                       !.reply = IF KAcked(learner,KOld) THEN "Accepted" ELSE "Unavailable"],3)
+      [] kernel.pc = 3 ->
+        /\ kernel.reply = "Accepted"
+        /\ LET h == Append(KOld,KMove(KFirst))
+                  targets == {1,2,4}
+           IN KGo(KBatch([kernel EXCEPT !.issued = h],KW1,h,targets,Len(KOld),2),4)
+      [] OTHER -> FALSE
+
+KBallotNext ==
+    CASE kernel.pc = 0 ->
+        LET n == [kernel.nodes EXCEPT ![1] = KPromiseFor(@,KW2),
+                                      ![2] = KPromiseFor([@ EXCEPT !.idle = KQuiet],KC3),
+                                      ![3] = KPromiseFor(@,KW4)]
+        IN KGo([kernel EXCEPT !.nodes = n],1)
+      [] kernel.pc = 1 ->
+        \E b \in {KOtherProposal,KOtherTenure,KOtherIdentity} :
+           LET p == [kernel.nodes[1] EXCEPT !.idle = KQuiet] q == KPromiseFor(p,b)
+           IN KGo([kernel EXCEPT !.nodes[1] = q, !.before = p, !.after = q,
+                    !.reply = KPReply(p,b,b.identity,KRole(b))],2)
+      [] kernel.pc = 2 ->
+        \E b \in {KW2,KOtherProposal,KOtherTenure} :
+           LET identity == IF b = KW2 THEN "other" ELSE b.identity
+               p == kernel.nodes[1] h == Append(KOld,KSeal(b))
+           IN KGo([kernel EXCEPT !.reply =
+                   IF KAccepts(p,b,identity,KRole(b),h) THEN "Accepted" ELSE "Refused"],3)
+      [] kernel.pc = 3 ->
+        LET p == kernel.nodes[1] q == kernel.nodes[2]
+        IN /\ KQuorum({1,2},KGen)
+           /\ KPReply(p,KW1,KW1.identity,KRole(KW1)) = "Fenced"
+           /\ KPReply(q,KW1,KW1.identity,KRole(KW1)) = "Fenced"
+           /\ KGo([kernel EXCEPT !.promise = IF Fault = "fence-echoes-request" THEN KW1
+                         ELSE IF p.promised.epoch > q.promised.epoch THEN p.promised ELSE q.promised],4)
+      [] kernel.pc = 4 ->
+        LET p == [kernel.nodes[1] EXCEPT !.idle = KQuiet-1] q == KPromiseFor(p,KC3)
+        IN KGo([kernel EXCEPT !.before = p, !.after = q, !.nodes[1] = q,
+                  !.reply = KPReply(p,KC3,KC3.identity,KRole(KC3))],5)
+      [] kernel.pc = 5 ->
+        LET p == [kernel.nodes[1] EXCEPT !.idle = KQuiet] q == KPromiseFor(p,KC3)
+        IN KGo([kernel EXCEPT !.nodes[1] = q],6)
+      [] kernel.pc = 6 ->
+        LET p == kernel.nodes[1] learner == KJoin(4,kernel.nodes[4],FALSE)
+        IN /\ KPReply(p,KC3,KC3.identity,KRole(KC3)) = "Promised"
+           /\ KPReply(learner,KC3,KC3.identity,KRole(KC3)) = "Promised"
+           /\ KGo([kernel EXCEPT !.nodes[4] = KPromiseFor(learner,KC3)],7)
+      [] kernel.pc = 7 ->
+        LET h == Append(Append(KOld,KSeal(KC3)),KRecord(2))
+        IN KGo([kernel EXCEPT !.reply =
+                  IF KAccepts(kernel.nodes[1],KC3,KC3.identity,KRole(KC3),h)
+                  THEN "Accepted" ELSE "Refused"],8)
+      [] OTHER -> FALSE
+
+KWipeNext ==
+    CASE kernel.pc = 0 ->
+        \E lost \in {{1},{1,2}} :
+           KGo([kernel EXCEPT !.seen = lost, !.nodes =
+                 [k \in KIds |-> IF k \notin lost THEN kernel.nodes[k]
+                  ELSE KEmpty("Absent",IF Fault = "wipe-keeps-key" THEN 1 ELSE 2)]],1)
+      [] kernel.pc = 1 ->
+        KGo([kernel EXCEPT !.nodes = [k \in KIds |-> IF k \in Members(KGen)
+                  THEN KJoin(k,kernel.nodes[k],TRUE) ELSE kernel.nodes[k]]],2)
+      [] kernel.pc = 2 ->
+        \* Genesis requests address its keeper slots. Successful Create
+        \* enrollment is the boundary that binds each slot to its key.
+        LET fresh == {k \in kernel.seen : kernel.nodes[k].life = "Live"}
+            retained == Members(KGen) \ kernel.seen
+            targets == IF KQuorum(fresh,KGen) THEN fresh ELSE retained
+            h == IF KQuorum(fresh,KGen) THEN <<KSeal(KW2),KRecord(2)>>
+                 ELSE Append(KOld,KSeal(KW2))
+            n == [k \in KIds |-> IF k \in targets THEN KPromiseFor(kernel.nodes[k],KW2) ELSE kernel.nodes[k]]
+            w == KBatch([kernel EXCEPT !.nodes = n, !.result = h],KW2,h,targets,0,1)
+            pub == KPublish(w,KW2,h,targets,1)
+        IN KGo([pub EXCEPT !.reply = IF KPublished(pub,h,targets) THEN "Ok" ELSE "Unavailable"],3)
+      [] OTHER -> FALSE
+
+\* After GST two keepers remain responsive, and there is no competing seal.
+\* The spare becomes silent during a subsequent move. Expiry aborts that
+\* move, and the same holder can then append without any new promise.
+KFairPromises ==
+    /\ kernel.pc = 0
+    /\ \E k \in {1,2} \ kernel.promises :
+          KGo([kernel EXCEPT !.promises = @ \cup {k},
+                              !.nodes[k] = KPromiseFor(@,KW2)],0)
+KFairSeal ==
+    /\ kernel.pc = 0 /\ KQuorum(kernel.promises,KGen)
+    /\ LET h == Append(KOld,KSeal(KW2))
+           w == KBatch(kernel,KW2,h,kernel.promises,Len(KOld),1)
+           pub == KPublish(w,KW2,h,kernel.promises,1)
+       IN /\ h \in w.committed
+          /\ KPublished(pub,h,kernel.promises)
+          /\ KGo([pub EXCEPT !.issued = h],1)
+KFairMove ==
+    /\ kernel.pc = 1
+    /\ KGo([kernel EXCEPT !.reply = "WaitingForLearner"],2)
+KFairAbort ==
+    /\ kernel.pc = 2 /\ kernel.reply = "WaitingForLearner"
+    /\ KGo([kernel EXCEPT !.reply = "Aborted"],3)
+KFairAppend ==
+    /\ kernel.pc = 3
+    /\ LET h == Append(kernel.issued,KRecord(2))
+       IN KGo(KBatch(kernel,KW2,h,kernel.promises,Len(kernel.issued),1),4)
+
+KernelNext ==
+    CASE Scenario \in {"stale-proposer","departed-promises"} -> KRecoveryNext
+      [] Scenario = "end-then-repair" -> KEndNext
+      [] Scenario = "five-keeper-2-2-1" -> KZoneNext
+      [] Scenario = "ballot-promises" -> KBallotNext
+      [] Scenario = "leaves-below-floor" -> KLeafNext
+      [] Scenario = "stale-reader-after-move" -> KObserveNext
+      [] Scenario = "stale-discard" -> KDiscardNext
+      [] Scenario = "wipe-then-recreate" -> KWipeNext
+      [] Scenario = "weak-fairness" -> KFairPromises \/ KFairSeal \/ KFairMove \/ KFairAbort \/ KFairAppend
+
+KernelVars == <<ks,legacy,ps,votes,signed,fenced>>
+KernelSpec ==
+    /\ KernelInit /\ LegacyInit /\ ps = 0 /\ votes = 0 /\ signed = {} /\ fenced = {}
+    /\ [][KernelNext /\ UNCHANGED <<legacy,ps,votes,signed,fenced>>]_KernelVars
+KernelFairSpec ==
+    /\ KernelSpec
+    /\ WF_ks(KFairPromises)
+    /\ Fault # "unfair-seal" => WF_ks(KFairSeal)
+    /\ WF_ks(KFairMove)
+    /\ Fault # "unfair-abort" => WF_ks(KFairAbort)
+    /\ WF_ks(KFairAppend)
+
+KernelSealCompletes == <>(kernel.pc >= 1)
+KernelMoveAborts == <>(kernel.pc >= 3 /\ kernel.reply = "Aborted")
+KernelAppendResumes == <>(kernel.pc = 4 /\ Append(kernel.issued,KRecord(2)) \in kernel.committed)
+
+KernelNoFork ==
+    \A a,b \in kernel.committed : Prefix(a,b) \/ Prefix(b,a)
+KernelKeeperCuts ==
+    \A k \in KIds : KCommitted(kernel,KCut(kernel.nodes[k]))
+KernelSealCovers ==
+    kernel.pc = 2 => Prefix(KCurrent,kernel.result)
+KernelEndIsTerminal ==
+    \A h \in kernel.committed : \A i \in 1..Len(h) :
+        h[i].kind = "end" =>
+            /\ h[i].value = KHead(h)
+            /\ \A j \in (i+1)..Len(h) : h[j].kind \in {"seal","move"}
+KernelEndRefusalLegal ==
+    kernel.pc = 9 => kernel.reply \in KAppendRefusals(kernel.issued,KLateAppendAt)
+KernelZoneSurvives ==
+    \A h \in kernel.committed :
+        \A lost \in KLosses(KGov(h)) : KQuorum(Members(KGov(h)) \ lost,KGov(h))
+KernelZoneCanWrite ==
+    kernel.pc = 3 => kernel.result \in kernel.committed
+KernelPromiseStable ==
+    kernel.pc = 2 => kernel.reply = "Fenced" /\ kernel.before = kernel.after
+KernelAcceptBound == kernel.pc = 3 => kernel.reply = "Refused"
+KernelFenceWitnessed ==
+    kernel.pc = 4 => kernel.promise = KC3 /\ kernel.promise.epoch >= KW1.epoch
+KernelCustodyQuiet ==
+    kernel.pc = 5 => kernel.reply = "Active" /\ kernel.before = kernel.after
+KernelCustodyConfined == kernel.pc = 8 => kernel.reply = "Refused"
+KernelJoinerHoldsHistory ==
+    (kernel.pc = 3 /\ kernel.reply = "Accepted") \/ kernel.pc = 4 =>
+        /\ Prefix(KOld,kernel.nodes[4].log)
+        /\ KComplete(kernel.nodes[4])
+        /\ kernel.nodes[4].floor = 2
+        /\ KLeafSet(KOld,1,1) \subseteq kernel.nodes[4].leaves
+        /\ kernel.nodes[4].bodies \cap KLeafSet(KOld,1,1) = {}
+KernelReadCommitted ==
+    kernel.pc >= 1 => \E h \in kernel.committed : Prefix(kernel.result,h)
+KernelReadCoversAck == kernel.pc >= 1 => KHead(kernel.result) >= KHead(KCurrent)
+KernelLinearizableCut ==
+    (kernel.pc >= 1 /\ kernel.route = "Linearizable") => kernel.result = KCurrent
+KernelDiscardOnlyRemoved ==
+    (kernel.pc = 1 /\ kernel.after.life = "Departed") =>
+        3 \notin Members(KGov(kernel.before.log))
+KernelWipeIsUnavailable ==
+    (kernel.pc = 3 /\ Cardinality(kernel.seen) = 2) =>
+        kernel.reply = "Unavailable" /\ kernel.result \notin kernel.committed
+
+NoKernelStaleSeal ==
+    ~(kernel.pc = 2 /\ kernel.located /\ Prefix(KCurrent,kernel.result))
+NoKernelSealExpansion ==
+    ~(kernel.pc = 2 /\ ~kernel.located /\ {4,5} \cap kernel.promises # {} /\
+      Prefix(KCurrent,kernel.result))
+NoKernelDepartedRefusal ==
+    ~(kernel.pc = 0 /\ {2,3} \subseteq kernel.seen /\ kernel.promises = {} /\
+      kernel.nodes[2].life = "Departed" /\ kernel.nodes[3].life = "Gone")
+NoKernelEndRepair ==
+    ~(kernel.pc = 8 /\ kernel.reply = "Ended" /\ KHead(kernel.result) = 1 /\
+      KEnded(kernel.result) /\ KGov(kernel.result) = KFirst /\ kernel.nodes[1].floor = 2)
+NoKernelEndConflict ==
+    ~(kernel.pc = 9 /\ kernel.reply = "Conflict" /\ KEnded(kernel.issued))
+NoKernelWrongEndRefused ==
+    ~(kernel.pc = 1 /\ kernel.reply = "Conflict" /\
+      \A h \in kernel.committed : Prefix(h,KOld))
+NoKernelZoneMove ==
+    ~(kernel.pc = 3 /\ kernel.result \in kernel.committed /\
+      kernel.nodes[1].life = "Gone" /\ kernel.nodes[2].life = "Gone")
+NoKernelFullBallot ==
+    ~(kernel.pc = 8 /\ kernel.promise = KC3 /\ kernel.nodes[3].promised.epoch = KC3.epoch+1 /\
+      kernel.nodes[1].promised = KC3 /\ kernel.nodes[4].promised = KC3)
+NoKernelLeafMove ==
+    ~(kernel.pc = 4 /\ kernel.issued \in kernel.committed /\
+      kernel.nodes[4].floor = 2 /\ KLeafSet(KOld,1,1) \subseteq kernel.nodes[4].leaves)
+NoKernelLeafRefusal ==
+    ~(kernel.pc = 3 /\ kernel.reply = "Unavailable" /\ kernel.nodes[4].leaves = {})
+NoKernelVerifiedRead ==
+    ~(kernel.pc = 2 /\ kernel.route = "Acknowledged" /\ kernel.verified /\ kernel.result = KCurrent)
+NoKernelFreshHead ==
+    ~(kernel.pc = 1 /\ kernel.route = "Linearizable" /\ kernel.result = KCurrent)
+NoKernelStaleDiscard ==
+    ~(kernel.pc = 1 /\ kernel.before.cut < Len(kernel.before.log) /\
+      kernel.after = kernel.before /\ kernel.nodes[4].life = "Departed")
+NoKernelWipeRecreate ==
+    ~(kernel.pc = 3 /\ kernel.seen = {1} /\ KPublished(kernel,kernel.result,{2,3}) /\
+      kernel.nodes[1].life = "Absent" /\ kernel.nodes[1].key = 2)
+NoKernelFairProgress == ~(kernel.pc = 4 /\ Append(kernel.issued,KRecord(2)) \in kernel.committed)
 =============================================================================

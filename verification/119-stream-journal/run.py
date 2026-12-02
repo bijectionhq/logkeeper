@@ -124,6 +124,66 @@ GAPS = (
     ("takeover", "seal-chain-head-only", "NoFork"),
 )
 
+KERNEL_BASELINES = {
+    "stale-proposer": ("KernelSealCovers",),
+    "departed-promises": ("KernelSealCovers",),
+    "end-then-repair": ("KernelEndIsTerminal", "KernelEndRefusalLegal"),
+    "five-keeper-2-2-1": ("KernelZoneSurvives", "KernelZoneCanWrite"),
+    "ballot-promises": ("KernelPromiseStable", "KernelAcceptBound", "KernelFenceWitnessed",
+                        "KernelCustodyQuiet", "KernelCustodyConfined"),
+    "leaves-below-floor": ("KernelJoinerHoldsHistory",),
+    "stale-reader-after-move": ("KernelReadCommitted", "KernelReadCoversAck", "KernelLinearizableCut"),
+    "stale-discard": ("KernelDiscardOnlyRemoved",),
+    "wipe-then-recreate": ("KernelWipeIsUnavailable",),
+    "weak-fairness": (),
+}
+KERNEL_WITNESSES = (
+    ("stale-proposer", "NoKernelStaleSeal"),
+    ("stale-proposer", "NoKernelSealExpansion"),
+    ("departed-promises", "NoKernelDepartedRefusal"),
+    ("departed-promises", "NoKernelStaleSeal"),
+    ("end-then-repair", "NoKernelEndRepair"),
+    ("end-then-repair", "NoKernelEndConflict"),
+    ("end-then-repair", "NoKernelWrongEndRefused"),
+    ("five-keeper-2-2-1", "NoKernelZoneMove"),
+    ("ballot-promises", "NoKernelFullBallot"),
+    ("leaves-below-floor", "NoKernelLeafMove"),
+    ("leaves-below-floor", "NoKernelLeafRefusal"),
+    ("stale-reader-after-move", "NoKernelVerifiedRead"),
+    ("stale-reader-after-move", "NoKernelFreshHead"),
+    ("stale-discard", "NoKernelStaleDiscard"),
+    ("wipe-then-recreate", "NoKernelWipeRecreate"),
+    ("weak-fairness", "NoKernelFairProgress"),
+)
+KERNEL_CONTROLS = (
+    ("stale-proposer", "seal-skips-named", "KernelNoFork"),
+    ("stale-proposer", "departed-promises", "KernelNoFork"),
+    ("departed-promises", "departed-promises", "KernelNoFork"),
+    ("end-then-repair", "record-after-end", "KernelEndIsTerminal"),
+    ("end-then-repair", "second-end", "KernelEndIsTerminal"),
+    ("end-then-repair", "end-ignores-size", "KernelEndIsTerminal"),
+    ("end-then-repair", "end-spurious-refusal", "KernelEndRefusalLegal"),
+    ("five-keeper-2-2-1", "domain-blind", "KernelZoneSurvives"),
+    ("ballot-promises", "promise-ignores-proposal", "KernelPromiseStable"),
+    ("ballot-promises", "promise-ignores-tenure", "KernelPromiseStable"),
+    ("ballot-promises", "promise-ignores-identity", "KernelPromiseStable"),
+    ("ballot-promises", "accept-epoch-identity-only", "KernelAcceptBound"),
+    ("ballot-promises", "accept-ignores-transport", "KernelAcceptBound"),
+    ("ballot-promises", "fence-echoes-request", "KernelFenceWitnessed"),
+    ("ballot-promises", "no-quiet-guard", "KernelCustodyQuiet"),
+    ("ballot-promises", "custody-appends", "KernelCustodyConfined"),
+    ("leaves-below-floor", "early-admission", "KernelJoinerHoldsHistory"),
+    ("stale-reader-after-move", "reader-skips-named", "KernelReadCoversAck"),
+    ("stale-reader-after-move", "read-accepted-tail", "KernelReadCommitted"),
+    ("stale-discard", "discard-by-cut", "KernelDiscardOnlyRemoved"),
+    ("wipe-then-recreate", "create-ignores-key", "KernelNoFork"),
+    ("wipe-then-recreate", "wipe-keeps-key", "KernelNoFork"),
+)
+KERNEL_TEMPORAL_CONTROLS = (
+    ("unfair-seal", "KernelSealCompletes"),
+    ("unfair-abort", "KernelMoveAborts"),
+)
+
 
 def tla(scenario, name, laws, fault="none", expected=None):
     check_tla(ROOT, "StreamJournal", name, "Spec",
@@ -132,7 +192,35 @@ def tla(scenario, name, laws, fault="none", expected=None):
               timeout=ENDGAME_TIMEOUT if scenario in ENDGAME else 60)
 
 
-def verify_tla(selected):
+def kernel_tla(scenario, name, invariants, *, properties=(), fault="none", expected=None):
+    spec = "KernelFairSpec" if properties else "KernelSpec"
+    checks = [("INVARIANT", law) for law in invariants]
+    checks.extend(("PROPERTY", law) for law in properties)
+    check_tla(ROOT, "StreamJournal", f"kernel-{scenario}-{name}", spec,
+              {"Scenario": f'"{scenario}"', "Fault": f'"{fault}"'},
+              checks, expected=expected)
+
+
+def verify_kernel_tla(selected):
+    for scenario, laws in KERNEL_BASELINES.items():
+        if selected in (None, scenario):
+            kernel_tla(scenario, "baseline", ("KernelNoFork", "KernelKeeperCuts", *laws))
+    for scenario, law in KERNEL_WITNESSES:
+        if selected in (None, scenario):
+            kernel_tla(scenario, f"witness-{law}", (law,), expected=law)
+    for scenario, fault, law in KERNEL_CONTROLS:
+        if selected in (None, scenario):
+            kernel_tla(scenario, f"control-{fault}", (law,), fault=fault, expected=law)
+    if selected in (None, "weak-fairness"):
+        kernel_tla("weak-fairness", "temporal", ("KernelNoFork",),
+                   properties=("KernelSealCompletes", "KernelMoveAborts", "KernelAppendResumes"))
+        for fault, law in KERNEL_TEMPORAL_CONTROLS:
+            # One property per control makes TLC's temporal verdict unambiguous.
+            kernel_tla("weak-fairness", f"control-{fault}", (), properties=(law,),
+                       fault=fault, expected="liveness")
+
+
+def verify_tla(selected, *, kernel_only=False):
     if JAVA.is_file():
         os.environ.setdefault("JAVA_BIN", str(JAVA))
     local_jar = ROOT / ".tools" / "tla2tools.jar"
@@ -140,6 +228,9 @@ def verify_tla(selected):
         local_jar.parent.mkdir(exist_ok=True)
         local_jar.symlink_to(TLC)
 
+    if kernel_only:
+        verify_kernel_tla(None)
+        return
     for scenario, laws in BASELINES.items():
         if selected in (None, scenario):
             tla(scenario, scenario, laws)
@@ -150,6 +241,7 @@ def verify_tla(selected):
         for scenario, fault, law in experiments:
             if selected in (None, scenario):
                 tla(scenario, f"{prefix}-{fault}-{law}", (law,), fault, law)
+    verify_kernel_tla(selected)
 
 
 def verify_lean(shared_wal):
@@ -271,11 +363,18 @@ def verify_ordered_grants():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=BASELINES, help="only check one TLC scenario")
+    parser.add_argument("--scenario", choices=(*BASELINES, *KERNEL_BASELINES),
+                        help="only check one TLC scenario")
+    parser.add_argument("--kernel-only", action="store_true", help="only check the kernel TLC scenarios")
     parser.add_argument("--lean-only", action="store_true", help="only build and check Lean")
     parser.add_argument("--recovery-ballot", action="store_true", help="only check the recovery and ordered-grant prototypes")
     parser.add_argument("--shared-wal", type=Path, default=STUDY_117, help="Study 117 source directory")
     args = parser.parse_args()
+    if args.kernel_only:
+        if args.scenario or args.lean_only or args.recovery_ballot:
+            parser.error("--kernel-only runs independently")
+        verify_tla(None, kernel_only=True)
+        return
     if args.recovery_ballot:
         if args.scenario or args.lean_only:
             parser.error("--recovery-ballot runs independently")
