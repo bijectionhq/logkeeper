@@ -145,6 +145,9 @@ CONTROLS = (
     Control("BALLOT", "KK6", "Keeper",
             "decide (epoch ≠ b.epoch) || link.isSeal b",
             "decide (epoch ≠ b.epoch) || true", "accepted_link_admits_ballot"),
+    Control("WRITER_GUARD", "U3", "Keeper",
+            "| .writer, .quiet ms => ms ≤ idleMs",
+            "| .writer, .quiet ms => min ms quietMs ≤ idleMs", "writer_guard_uses_requested_duration"),
 )
 
 DECLARATION = re.compile(r"^(?:(?:private|protected) )?(?:theorem|def|abbrev|structure|inductive)\s+(\S+)")
