@@ -176,6 +176,9 @@ noncomputable def projectLive (s : System Logkeeper.Contract.Bytes)
     (history : List (Entry Logkeeper.Contract.Bytes)) (floor : Lsn) : Logkeeper.Contract.Live :=
   ⟨projectRecords 0 history, floor, projectSeal s history, endSize (links history)⟩
 
+def projectView (view : Observe.View) : Logkeeper.Contract.View :=
+  ⟨view.head, view.floor, view.epoch, view.tenure.map tenure, view.mine, view.ended, some view.retainedBytes⟩
+
 /-- Exact, stable projection for the latest Seal in a committed cut. -/
 theorem projectSeal_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
@@ -202,6 +205,50 @@ theorem committed_seal_projection {g : Genesis} {s : System Logkeeper.Contract.B
   have included := List.mem_reverse.mp (List.mem_of_find?_eq_some last)
   obtain ⟨owner, seed, issued, binds⟩ := committed_seal_owner reached committed epoch size proposal tenure included
   exact ⟨owner, seed, issued, binds, projectSeal_exact reached epoch size proposal tenure last issued binds⟩
+
+private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) :
+    (projectSeal s history).map Prod.fst = (latestSeal history).map Link.epoch ∧
+      (projectSeal s history).map (fun (_, owner) => owner.tenure) =
+        (latestSeal history).bind fun link => match link with
+          | .seal _ _ _ owner => some (tenure owner)
+          | _ => none := by
+  cases last : latestSeal history with
+  | none =>
+      have unsealed : projectSeal s history = none := by simp [projectSeal, last]
+      rw [unsealed]
+      exact ⟨rfl, rfl⟩
+  | some link =>
+      obtain ⟨epoch, size, proposal, owner, rfl⟩ := latest_seal_shape last
+      obtain ⟨ballot, _, _, binds, projected⟩ := committed_seal_projection reached committed epoch size proposal owner last
+      have fields : epoch = ballot.epoch ∧ proposal = ballot.proposal ∧ owner = ballot.tenure := of_decide_eq_true binds
+      rw [projected]
+      exact ⟨rfl, congrArg (some ∘ tenure) fields.2.2.symm⟩
+
+/-- The selected keeper view and contract view agree at the same committed
+cut once the driver relates the observed caller ballot to its session. -/
+theorem project_linearizable_view {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (session : Logkeeper.Contract.Session)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (view : Observe.View) (floor : Lsn) (size : view.head = (records history).length)
+    (retainedFloor : view.floor = floor) (metadata : ViewMetadata view history floor)
+    (authority : view.mine = ((projectSeal s history).any
+      (fun (_, owner) => decide (owner = session.holder)) && session.authorized)) :
+    projectView view = Logkeeper.Contract.Spec.view (projectLive s history floor) session := by
+  obtain ⟨epoch, chosenTenure⟩ := projected_seal_metadata reached committed
+  obtain ⟨viewEpoch, viewTenure, ended, bytes⟩ := metadata
+  have room := retained_bytes_project sizeAgrees history 0 floor
+  have reportedTenure : view.tenure.map tenure = (projectSeal s history).map (fun (_, owner) => owner.tenure) := by
+    rw [viewTenure, chosenTenure]
+    cases latestSeal history with
+    | none => rfl
+    | some link => cases link <;> rfl
+  simp only [projectView, Logkeeper.Contract.Spec.view, projectLive, Logkeeper.Contract.Live.head,
+    records_projection_length, Logkeeper.Contract.View.mk.injEq]
+  exact ⟨size, retainedFloor, viewEpoch.trans epoch.symm, reportedTenure, authority, ended,
+    congrArg some (bytes.trans room.symm)⟩
 
 end SealProjection
 

@@ -3335,6 +3335,69 @@ theorem impl_laws {g : Genesis} {state : ImplState Payload}
     (execution : ImplReachable g state) : Reachable g (abs state) :=
   execution.inv.reachable
 
+/-- Event positions are driver sequence numbers. They order invocation,
+delivery, and return even when wall-clock readings coincide. -/
+structure DriverTimeline (g : Genesis) (Payload : Type) [DecidableEq Payload] [PayloadSize Payload] where
+  stop : Nat
+  state : Nat → ImplState Payload
+  formed : g.WellFormed
+  initial : state 0 = ImplState.initial
+  advance : ∀ position < stop, ImplNext g (state position) (state (position + 1))
+
+theorem DriverTimeline.reached {g : Genesis} (timeline : DriverTimeline g Payload)
+    {position : Nat} (inside : position ≤ timeline.stop) : ImplReachable g (timeline.state position) := by
+  induction position with
+  | zero =>
+      rw [timeline.initial]
+      exact .initial timeline.formed
+  | succ previous earlier =>
+      exact .next (earlier (by omega)) (timeline.advance previous (by omega))
+
+theorem DriverTimeline.between {g : Genesis} (timeline : DriverTimeline g Payload)
+    {first last : Nat} (ordered : first ≤ last) (bounded : last ≤ timeline.stop) :
+    Steps g (abs (timeline.state first)) (abs (timeline.state last)) := by
+  induction last with
+  | zero =>
+      have start : first = 0 := by omega
+      subst first
+      exact .refl _
+  | succ point prior =>
+      by_cases same : first = point + 1
+      · subst first
+        exact .refl _
+      · have reached := (timeline.reached (position := point) (by omega)).inv
+        exact (prior (by omega) (by omega)).append ((impl_refines reached (timeline.advance point (by omega))).2)
+
+/-- Each selected Observe sample retains the driver's matching delivered wire
+reply and its delivery position, within the call's invocation and return. -/
+def DriverTimeline.ReadMatches {g : Genesis} (timeline : DriverTimeline g Payload)
+    (invocation response : Nat) (reader : Observe.State) : Prop :=
+  ∀ keeper sample, Observe.samples reader keeper = some sample →
+    keeper ∈ reader.contacted ∧ ∃ (position : Nat) (d : Delivery Payload),
+      invocation ≤ position ∧ position < response ∧ d.message.context.keeper = keeper ∧
+      (∃ caller, d.message.request = .observe caller reader.known.length) ∧
+      d = Delivery.step d.message ((abs (timeline.state position)).images keeper) ∧
+      abs (timeline.state (position + 1)) = (abs (timeline.state position)).deliver d.message ∧
+      d.answer = sample.onWire d.message.context.idleMs
+
+theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    (matched : timeline.ReadMatches invocation response reader) :
+    ObservationWindow g (abs (timeline.state invocation)) (abs (timeline.state response)) reader := by
+  intro keeper sample recorded
+  obtain ⟨contacted, position, d, invoked, responded, _, ⟨caller, sent⟩, delivered, _, answer⟩ :=
+    matched keeper sample recorded
+  have received : (Keeper.step ((abs (timeline.state position)).images keeper)
+      d.message.request d.message.context).2.1 = sample.onWire d.message.context.idleMs := by
+    change (Delivery.step d.message ((abs (timeline.state position)).images keeper)).answer = _
+    rw [← delivered]
+    exact answer
+  rw [sent] at received
+  obtain ⟨image, live, snapshot⟩ := atomic_observe_sample _ caller reader.known.length _ sample received
+  refine ⟨contacted, abs (timeline.state position), image, ?_, ?_, live, snapshot⟩
+  · exact timeline.between invoked (Nat.le_trans (Nat.le_of_lt responded) bounded)
+  · exact timeline.between (Nat.le_of_lt responded) bounded
+
 /-- Create enters the machine execution using a real Join receipt. The same
 keeper image can then vote in an election. -/
 theorem impl_create_reaches_live {g : Genesis} (formed : g.WellFormed)

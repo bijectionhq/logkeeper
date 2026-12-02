@@ -2529,6 +2529,22 @@ def Observe.Sample.onWire (sample : Observe.Sample) (idleMs : Nat) : KReply Payl
   .observed sample.len sample.cut sample.floor sample.promised sample.synced sample.ended
     sample.retainedBytes idleMs sample.links
 
+theorem atomic_observe_sample (life : Life Payload) (caller : Option Ballot) (afterLink : Nat)
+    (ctx : Ctx) (sample : Observe.Sample)
+    (answer : (Keeper.step life (.observe caller afterLink) ctx).2.1 = sample.onWire ctx.idleMs) :
+    ∃ image, life = .live image ∧ sample = observeSnapshot image afterLink := by
+  cases life with
+  | live image =>
+      refine ⟨image, rfl, ?_⟩
+      cases sample
+      simp only [Keeper.step, Keeper.stepWithGuard, Keeper.observe, Observe.Sample.onWire,
+        KReply.observed.injEq, true_and] at answer
+      rcases answer with ⟨len, cut, floor, promised, synced, ended, retained, exactLinks⟩
+      simp only [observeSnapshot, Observe.Sample.mk.injEq]
+      exact ⟨len.symm, cut.symm, floor.symm, promised.symm, synced.symm, ended.symm,
+        retained.symm, exactLinks.symm⟩
+  | absent | gone | departed => cases sample <;> contradiction
+
 /-- The scan uses fields from one actual Observe delivery. Keepers can lose
 the returned image while the response is in transit. -/
 theorem observed_receipt {g : Genesis} {s : System Payload} {d : Delivery Payload} {afterLink : Nat}
@@ -2545,19 +2561,9 @@ theorem observed_receipt {g : Genesis} {s : System Payload} {d : Delivery Payloa
     change (Delivery.step d.message (before.images d.message.context.keeper)).answer = _
     rw [← actual]
     exact answer
-  cases live : before.images d.message.context.keeper with
-  | live image =>
-      refine ⟨before, image, atDelivery, live, ?_, later⟩
-      cases sample
-      simp only [live, sent, Keeper.step, Keeper.stepWithGuard, Keeper.observe, Observe.Sample.onWire,
-        KReply.observed.injEq, true_and] at observed
-      rcases observed with ⟨len, cut, floor, promised, synced, ended, retained, exactLinks⟩
-      simp only [observeSnapshot, Observe.Sample.mk.injEq]
-      exact ⟨len.symm, cut.symm, floor.symm, promised.symm, synced.symm, ended.symm,
-        retained.symm, exactLinks.symm⟩
-  | absent | gone | departed =>
-      rw [live, sent] at observed
-      cases sample <;> contradiction
+  rw [sent] at observed
+  obtain ⟨image, live, snapshot⟩ := atomic_observe_sample _ caller afterLink _ sample observed
+  exact ⟨before, image, atDelivery, live, snapshot, later⟩
 
 omit [DecidableEq Payload] in
 private theorem reconstruct_cut_chain {g : Genesis} {image : Sigma Payload} {known : List (Entry Payload)}
