@@ -276,7 +276,7 @@ Items in parentheses refer to the inventory above.
 
 | Blocker | Why it caps scale | What would remove it |
 | --- | --- | --- |
-| One holder and one stream per database (31) | A database's write throughput is bounded by one node and one quorum append. Adding workers does not help a hot database. | Partitioned ordering across holders, which exists only as a parked TLA model (E38), or an accepted per-database limit with application-level sharding. |
+| One holder and one stream per database (31) | A database's write throughput is bounded by one node and one quorum append. Adding workers does not help a hot database. | Separate ordering, durability and execution while keeping one order per database (see Scaling one database). Until then, accept a per-database limit with application-level sharding. Independent partitioned orders (E38) are not recommended. |
 | A quorum log on local disks (12, 16, 32) | Low-latency quorum durability needs self-run stateful storage. It can be made elastic, but it remains a fleet with a cost floor. | An elastic keeper tier, or a log on a managed store such as S3 Express One Zone or DynamoDB conditional writes, trading latency. |
 
 ### Keeper fleet
@@ -350,7 +350,7 @@ Workers are stateless, but adding or removing them has little effect today.
 4. Secure the control plane and isolate tenants (23–24).
 5. Choose the keeper strategy: elastic keepers or a managed log. This choice decides whether the cell is serverless.
 6. Qualify multi-cell operation (19–22).
-7. Build partitioned ordering only if one tenant must exceed one node.
+7. Scale one database by separating execution and durability from ordering, only if one tenant must exceed one node (see Scaling one database).
 
 ## Endgame design
 
@@ -415,8 +415,67 @@ Each component has one job, and only two concepts carry authority: the log epoch
 | Security | mTLS everywhere. Capabilities are signed asymmetrically and bound to the channel. Storage credentials are scoped per tenant and per epoch, so a stale writer cannot write to storage or to the log. Log permissions are per stream. No shared cell secret. |
 | Idle cost | A parked database is a root plus an empty, trimmed tail, and costs only its object bytes. Waking reads the root, claims an epoch and serves. |
 | Cells | A cell bounds failures, not scale. A database's durable state is its root plus a small tail, so a move between cells is a park followed by a wake elsewhere. |
-| Hot databases | First a larger holder doing less work, with reads scaled out by stateless readers. Partitioned ordering comes last, only for tenants that need it. |
+| Hot databases | Keep one order per database and scale around it: parallel execution in the holder, then executors split by key range, then a striped log. See Scaling one database. Independent orders with two-phase commit are off the roadmap. |
 | Verification | Prove a small kernel: the log contract, epoch fencing, root publication and the replay function. Everything else follows from the log and is tested. |
+
+### Scaling one database
+
+The endgame has two goals with different priorities.
+1. **Primary:** an unbounded number of databases at near-zero idle cost.
+2. **Secondary:** one database's write throughput scales close to linearly with hardware for workloads that split by key.
+
+The second goal does not require partitioning the order.
+Independent orders per partition force a cross-partition commit protocol:
+- two-phase commit, which blocks on coordinator failure and adds latency;
+- or a timestamp oracle or bounded clocks, which add clock premises the kernel removes.
+
+Either breaks "a basis is one LSN". That would mean redesigning cuts, signed history, checkpoints, holds, forks, erasure and idempotency, and redoing their proofs.
+
+A database's write path has three jobs, which one holder and one ensemble perform together today:
+
+| Job | Cost | Rough ceiling on one machine |
+| --- | --- | --- |
+| Ordering: assign each batch a position | A counter increment | Millions per second with batching |
+| Durability: place bytes on a quorum | Network and disk bandwidth | One ensemble's NICs and NVMe |
+| Execution: validate read sets, resolve bitemporal versions, apply | CPU and memory | One serial path on one node |
+
+These are orders of magnitude, not measurements.
+Execution binds first, then durability. Ordering rarely binds.
+Each step below keeps one total order and a basis of one position.
+
+1. **Parallel execution in the holder.**
+   - Execute a group-commit batch in parallel against its starting snapshot, then resolve conflicts in a fixed, reproducible order, as in Aria and Bohm.
+   - Bijection batches declare read and write sets through `ASSERT`s, so conflict detection is mostly set intersection.
+   - Output equals serial execution, so the log, replay and proofs are unchanged.
+   - The ceiling moves from one core path to one machine.
+2. **Execution separate from ordering.**
+   - The holder becomes a thin sequencer that fences, assigns positions and appends.
+   - Executors each own a key range of the state, read the same ordered log, and apply the parts touching their keys in log order.
+   - Deterministic execution (Calvin) means a batch never aborts because a node failed, so no two-phase commit is needed. Only logic aborts it, such as a failed `ASSERT`.
+   - A batch whose assertions span ranges costs one exchange of verdicts among executors. That exchange does not block on failure.
+   - A read at LSN *n* asks each executor for its state at *n*, or reads files plus the log.
+3. **A striped log.**
+   - Separate position assignment from byte storage, as in CORFU and Scalog.
+     - A sequencer hands out position ranges.
+     - Batches go to many ensembles.
+     - Periodic cuts across the stripes are signed.
+   - Durability scales with the number of ensembles while positions stay global.
+   - Signed history becomes one Merkle chain of cuts, each committing to the stripes' batch roots, so the no-fork argument carries over at the cut level.
+   - The sequencer handles positions, not data, and fails over by epoch like the holder today.
+
+**Remaining limits.**
+- Writes to one hot key serialize under any design.
+- Deterministic execution needs read and write sets up front. Interactive transactions finish on the Bijection side and arrive as batches, which is the current model. A transaction whose writes depend on values it reads needs a check step and a retry.
+- Each cross-range batch costs one exchange round. A mostly cross-range workload pays the latency without the throughput gain.
+
+**Decision for now.** Keep the interfaces separable while one holder does all three jobs:
+- a log position that can become global;
+- execution that reads the log;
+- state split by key prefix;
+- batches with declared read and write sets.
+
+Each step can then be added when a tenant needs it, without redesigning cuts, history or proofs.
+Independent partitioned orders with two-phase commit come off the roadmap.
 
 ### Endgame against the code today
 
@@ -440,6 +499,6 @@ Each component has one job, and only two concepts carry authority: the log epoch
 4. Reads: stateless readers.
 5. Keepers: turn the fleet into a self-managing pool, and add a managed-log backend for cold tenants.
 6. Security throughout.
-7. Partitioned ordering, only if a tenant requires it.
+7. Scaling one database in three steps, each added only when a tenant requires it. Keep the interfaces separable now.
 
 The main open trade-off is choosing the log backend per database. Latency and cost on S3 conditional writes and DynamoDB need measurement before cold tenants are moved off keepers.
