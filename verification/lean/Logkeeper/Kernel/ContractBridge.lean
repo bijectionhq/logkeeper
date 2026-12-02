@@ -472,6 +472,69 @@ theorem projected_empty_append_ordinary (x : Logkeeper.Contract.Observed)
     whole inert outsideAdoption
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- A confirmed floor justifies Trimmed for a nonempty append starting
+below it. The exact floor in the reply is the projected current floor. -/
+theorem projected_trimmed_append_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (epoch first : Nat)
+    (batch : List Logkeeper.Contract.Bytes) (projection : frame.before.state.stream = .live live)
+    (nonempty : batch ≠ []) (below : first < live.floor)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err (.trimmed live.floor))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have stopped : (Logkeeper.Contract.Spec.scan x.limits frame.work.call.session epoch first (.live live) batch).2 ≠ [] := by
+    cases batch with
+    | nil => exact False.elim (nonempty rfl)
+    | cons bytes rest =>
+      intro scanned
+      obtain ⟨_, _, firstPut⟩ := Logkeeper.Contract.scan_first scanned
+      exact (Nat.not_le_of_lt below) (Logkeeper.Contract.put_facts firstPut).bounds.1
+  have reason : .exact (.trimmed live.floor) ∈ (Logkeeper.Contract.Spec.decide x.limits
+      frame.before.state.stream frame.work.call.session (.append epoch first batch)).refusals := by
+    simp [projection, Logkeeper.Contract.Spec.decide, Logkeeper.Contract.Spec.decideAppend,
+      Logkeeper.Contract.Spec.decideWith, List.isEmpty_eq_false_iff.mpr stopped,
+      Logkeeper.Contract.Spec.appendRefusals, Logkeeper.Contract.Spec.Scalar.belowFloor, Nat.blt_eq.mpr below,
+      Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid]
+  exact projected_append_refusal_ordinary x frame epoch first batch (.trimmed live.floor) (.exact (.trimmed live.floor))
+    reason (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
+    (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- An exact overlap disagreement in the confirmed cut justifies Conflict
+with the head of that cut. The comparison includes each record's issuing epoch. -/
+theorem projected_divergent_append_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (epoch first : Nat)
+    (batch : List Logkeeper.Contract.Bytes) (index : Nat) (inside : index < batch.length)
+    (overlap : first - 1 + index < frame.before.state.stream.head)
+    (different : frame.before.state.stream.log[first - 1 + index]? ≠ some (epoch, batch[index]))
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err (.conflict frame.before.state.stream.head))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  exact projected_append_refusal_ordinary x frame epoch first batch
+    (.conflict frame.before.state.stream.head) (.exact (.conflict frame.before.state.stream.head))
+    (Logkeeper.Contract.divergence_conflicts inside overlap different)
+    (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
+    (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
+
+/-- Confirming a completely published Holder's entry cut and floor selects
+the same records, authority and retention state used in its preflight. -/
+theorem confirmed_holder_projection_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {ballot : Ballot} {active : Holder.State Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) (held : HolderAt g s ballot active)
+    (completelyPublished : active.issued.length ≤ Holder.published active)
+    {history : List (Entry Logkeeper.Contract.Bytes)} (confirmed : Committed g s history)
+    (sameCut : history.length = Holder.published active) {floor : Lsn} (sameFloor : floor = active.floor) :
+    projectLive s history floor = projectLive s active.issued active.floor := by
+  obtain ⟨width, publication⟩ := held.complete_publication completelyPublished
+  have size := sameCut.trans width
+  have sameHistory : history = active.issued := by
+    rcases one_history reached confirmed publication with forward | backward
+    · exact forward.eq_of_length size
+    · exact (backward.eq_of_length size.symm).symm
+  rw [sameHistory, sameFloor]
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem append_past_end_refusal (contractLimits : Logkeeper.Contract.Limits)
     (live : Logkeeper.Contract.Live) (session : Logkeeper.Contract.Session) (epoch first size : Nat)
     (batch : List Logkeeper.Contract.Bytes) (ended : live.ended = some size)

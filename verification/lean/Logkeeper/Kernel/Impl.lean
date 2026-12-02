@@ -1986,6 +1986,19 @@ structure HolderAt (g : Genesis) (kernel : System Payload) (b : Ballot) (holder 
   inheritedFits : holder.inheritedCut ≤ holder.issued.length
   publishedFits : ∀ keeper, (holder.lanes keeper).published ≤ holder.issued.length
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+/-- When a Holder has finished publishing its issue queue, the published
+index identifies that entire committed history. -/
+theorem HolderAt.complete_publication {g : Genesis} {kernel : System Payload} {b : Ballot}
+    {holder : Holder.State Payload} (evidence : HolderAt g kernel b holder)
+    (ready : holder.issued.length ≤ Holder.published holder) :
+    Holder.published holder = holder.issued.length ∧ Committed g kernel holder.issued := by
+  have fits := Nat.le_trans (Holder.published_le_chosen holder) (chosen_within_issued holder evidence.inheritedFits)
+  have chosen := Nat.le_trans ready (Holder.published_le_chosen holder)
+  obtain ⟨winner, _, published⟩ := holder_chosen_committed evidence.publication.toHolderEvidence
+    (Nat.le_refl holder.issued.length) chosen
+  exact ⟨Nat.le_antisymm fits ready, ⟨winner, by simpa using published⟩⟩
+
 /-- Admission rejects overlap with the inherited epochs. A new append at the
 end of the issue queue also begins at or after the first own LSN. -/
 theorem holder_admitted_first_owned {g : Genesis} {kernel : System Payload} {b : Ballot}
@@ -2791,9 +2804,7 @@ theorem holder_ended_append_committed {g : Genesis} {kernel : System Payload} {b
           exact ⟨known, of_decide_eq_true permitted⟩
         · cases returned
       · split at returned <;> cases returned
-  have published := Nat.le_trans reasons.2 (Holder.published_le_chosen holder)
-  obtain ⟨winner, _, chosen⟩ := holder_chosen_committed evidence.publication.toHolderEvidence
-    (Nat.le_refl holder.issued.length) published
+  have committed := (evidence.complete_publication reasons.2).2
   have author : holder.ballot.tenure = .writer := by
     by_cases writer : holder.ballot.tenure = .writer
     · exact writer
@@ -2826,7 +2837,7 @@ theorem holder_ended_append_committed {g : Genesis} {kernel : System Payload} {b
     by_cases starts : first ≤ Holder.head holder + 1
     · exact (Nat.sub_lt_iff_lt_add' starts).mp beyond
     · exact Nat.lt_of_lt_of_le (Nat.lt_of_not_ge starts) (Nat.le_add_right _ _)
-  exact ⟨⟨winner, by simpa using chosen⟩, terminal.1,
+  exact ⟨committed, terminal.1,
     Nat.zero_lt_of_ne_zero (of_decide_eq_false position), List.isEmpty_eq_false_iff.mp nonempty,
     Nat.lt_sub_iff_add_lt.mpr reaches⟩
 
