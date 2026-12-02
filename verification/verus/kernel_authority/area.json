@@ -87,12 +87,12 @@
       "min_verified_functions": 0
     },
     "exactly-one-slot": {
-      "defect": "Write the same replacement to a second slot when one exists.",
+      "defect": "Drop another slot as a side effect of a move.",
       "mutate": [
         {
           "file": "history/src/kernel/authority.rs",
           "find": "    ensemble[slot] = member;",
-          "replace": "    ensemble[slot] = member;\n    if slot > 0 { ensemble[slot - 1] = member; }"
+          "replace": "    ensemble[slot] = member;\n    if slot > 0 { ensemble.remove(slot - 1); }"
         }
       ],
       "expect": [

@@ -10,7 +10,7 @@ bound, the epoch and terminal rules, cut bounds, and the rank key.
 | NA2 | Permit an additional member in a zone. |
 | NA3 | Permit another `End` and records after `End`. |
 | `majorities-intersect` | Treat a tie as a quorum, allowing disjoint quorums. |
-| `exactly-one-slot` | Write the replacement to another slot. |
+| `exactly-one-slot` | Drop another slot during replacement. |
 | `seal-epoch-increases` | Admit a Seal at the current epoch. |
 | `reconfigure-keeps-epoch` | Admit a Reconfigure that advances the epoch. |
 | `end-keeps-epoch` | Admit an End that advances the epoch. |
