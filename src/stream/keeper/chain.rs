@@ -330,6 +330,7 @@ mod implementation {
                         expires: None,
                         release: None,
                         roster: None,
+                        pause: None,
                     })))
                 }
                 LinkKind::Grant(transition) if self.close.is_none() && link.epoch == ballot && !self.links.iter().any(|held| {
