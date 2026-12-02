@@ -1,6 +1,5 @@
 import Logkeeper.Kernel.System
-import Logkeeper.Kernel.Durable.Atomic
-import Logkeeper.Kernel.Durable.Keeper
+import Logkeeper.Kernel.Durable.Activity
 
 namespace Logkeeper.Kernel.Durable
 
@@ -10,9 +9,7 @@ variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
 /-- W1's System is for one stream. At that boundary the WAL projection is
     indexed by the member whose copy of this stream is being interpreted. -/
-abbrev KeeperEngine (Payload : Type) := Engine.State Member (Life Payload) (Invocation Payload) (KReply Payload)
 abbrev KeeperAction (Payload : Type) := Atomic.Action Member (Invocation Payload) (KReply Payload)
-abbrev KeeperEffect (Payload : Type) := Engine.Effect Member (Invocation Payload) (KReply Payload)
 
 def Invocation.message (invocation : Invocation Payload) : Message Payload :=
   ⟨invocation.request, invocation.context⟩
@@ -31,21 +28,56 @@ def Inputs (net : List (Message Payload)) : List (KeeperAction Payload) → Prop
     invocation.context.member = member ∧ invocation.message ∈ net ∧ Inputs (net.erase invocation.message) rest
   | .lose _ :: rest | .restart :: rest => Inputs net rest
 
+/-- The abstract volatile table accompanies W1's clock-independent System. -/
+structure TimedSystem (Payload : Type) where
+  system : System Payload
+  touched : Member → Nat
+
+/-- The paired simulation relates the published life image and the exact local
+    activity table. The speculative image is used only while planning a group. -/
+def KeeperRefines (abstract : TimedSystem Payload) (concrete : KeeperState Payload) : Prop :=
+  (abstract.system.keepers, abstract.touched) =
+    (Atomic.absorb keeperInterpreter concrete.engine, concrete.touched)
+
+def TimedSystem.prepare (s : TimedSystem Payload) (event : KeeperEvent Payload) : TimedSystem Payload :=
+  match event with
+  | .plan work => {s with touched := (planKeeperRound ⟨s.system.keepers, s.touched⟩ work).1.touched}
+  | _ => s
+
+def TimedSystem.finish (s : TimedSystem Payload) (event : KeeperEvent Payload) : TimedSystem Payload :=
+  match event with
+  | .recover _ _ now => {s with touched := now}
+  | _ => s
+
+@[simp] theorem TimedSystem.prepare_system (s : TimedSystem Payload) (event : KeeperEvent Payload) :
+    (s.prepare event).system = s.system := by cases event <;> rfl
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+@[simp] theorem TimedSystem.finish_system (s : TimedSystem Payload) (event : KeeperEvent Payload) :
+    (s.finish event).system = s.system := by cases event <;> rfl
+
 /-- Instrument W1's actual deliver steps with the reply values they produce.
-    `delivered` in W1 is durable protocol evidence. Only the selection below
-    is sent to the public network. -/
-inductive SystemRun (genesis : Genesis) : System Payload → List (KeeperAction Payload) →
-    List (Option (Delivery Payload)) → System Payload → Prop
+    Activity was sampled at planning time. The core steps use those samples,
+    and each preserves the volatile table, including the restart stutter. -/
+inductive SystemRun (genesis : Genesis) : TimedSystem Payload → List (KeeperAction Payload) →
+    List (Option (Delivery Payload)) → TimedSystem Payload → Prop
   | refl (s) : SystemRun genesis s [] [] s
-  | deliver {s t actions packets} (message : Message Payload) (pending : message ∈ s.net)
-      (rest : SystemRun genesis (s.deliver message) actions packets t) :
-      SystemRun genesis s (packetAction (Delivery.step message (s.keepers message.context.member)) :: actions)
-        (some (Delivery.step message (s.keepers message.context.member)) :: packets) t
+  | deliver {s t actions packets} (message : Message Payload) (pending : message ∈ s.system.net)
+      (rest : SystemRun genesis {s with system := s.system.deliver message} actions packets t) :
+      SystemRun genesis s (packetAction (Delivery.step message (s.system.keepers message.context.member)) :: actions)
+        (some (Delivery.step message (s.system.keepers message.context.member)) :: packets) t
   | lose {s t actions packets} (member : Member)
-      (rest : SystemRun genesis (s.lose member) actions packets t) :
+      (rest : SystemRun genesis {s with system := s.system.lose member} actions packets t) :
       SystemRun genesis s (.lose member :: actions) (none :: packets) t
   | restart {s t actions packets} (rest : SystemRun genesis s actions packets t) :
       SystemRun genesis s (.restart :: actions) (none :: packets) t
+
+/-- Planning updates activity before the core schedule. A boot finishes with
+    the shell's clock reset after the core restart and any recorded losses. -/
+def TimedSystemRun (genesis : Genesis) (event : KeeperEvent Payload) (s : TimedSystem Payload)
+    (actions : List (KeeperAction Payload)) (packets : List (Option (Delivery Payload)))
+    (t : TimedSystem Payload) : Prop :=
+  ∃ core, SystemRun genesis (s.prepare event) actions packets core ∧ core.finish event = t
 
 private theorem steps_prepend {genesis : Genesis} {s t u : System Payload}
     (first : System.Next genesis s t) (rest : System.Steps genesis t u) :
@@ -54,15 +86,73 @@ private theorem steps_prepend {genesis : Genesis} {s t u : System Payload}
   | refl => exact .next (.refl _) first
   | next _ next ih => exact .next ih next
 
-theorem SystemRun.steps {genesis : Genesis} {s t : System Payload} {actions packets}
-    (path : SystemRun genesis s actions packets t) : System.Steps genesis s t := by
+theorem SystemRun.steps {genesis : Genesis} {s t : TimedSystem Payload} {actions packets}
+    (path : SystemRun genesis s actions packets t) : System.Steps genesis s.system t.system := by
   induction path with
   | refl => exact .refl _
   | deliver message pending _ ih => exact steps_prepend (.deliver message pending) ih
   | lose member _ ih => exact steps_prepend (.lose member) ih
   | restart _ ih => exact steps_prepend (.restart _) ih
 
-theorem SystemRun.deliver_packet {genesis : Genesis} {s t : System Payload} {actions packets}
+theorem SystemRun.touched_eq {genesis : Genesis} {s t : TimedSystem Payload} {actions packets}
+    (path : SystemRun genesis s actions packets t) : t.touched = s.touched := by
+  induction path with
+  | refl => rfl
+  | deliver _ _ _ ih => exact ih
+  | lose _ _ ih => exact ih
+  | restart _ ih => exact ih
+
+/-- Any restart in the abstract schedule can be isolated as a stutter on
+    the entire paired state, including both the system and `touched`. -/
+theorem SystemRun.restart_stutters {genesis : Genesis} {s t : TimedSystem Payload}
+    {before after : List (KeeperAction Payload)} {packets}
+    (path : SystemRun genesis s (before ++ .restart :: after) packets t) :
+    ∃ middle first last, packets = first ++ none :: last ∧
+      SystemRun genesis s before first middle ∧
+      SystemRun genesis middle [.restart] [none] middle ∧
+      SystemRun genesis middle after last t := by
+  induction before generalizing s packets with
+  | nil =>
+    cases path with
+    | restart rest => exact ⟨s, [], _, rfl, .refl _, .restart (.refl _), rest⟩
+  | cons action tail ih =>
+    simp only [List.cons_append] at path
+    cases path with
+    | deliver message pending rest =>
+      obtain ⟨middle, first, last, pieces, prefixRun, reboot, suffixRun⟩ := ih rest
+      exact ⟨middle, _ :: first, last, congrArg (List.cons _) pieces,
+        .deliver message pending prefixRun, reboot, suffixRun⟩
+    | lose member rest =>
+      obtain ⟨middle, first, last, pieces, prefixRun, reboot, suffixRun⟩ := ih rest
+      exact ⟨middle, none :: first, last, congrArg (List.cons none) pieces,
+        .lose member prefixRun, reboot, suffixRun⟩
+    | restart rest =>
+      obtain ⟨middle, first, last, pieces, prefixRun, reboot, suffixRun⟩ := ih rest
+      exact ⟨middle, none :: first, last, congrArg (List.cons none) pieces,
+        .restart prefixRun, reboot, suffixRun⟩
+
+/-- The restart in a recovery schedule leaves both components unchanged.
+    The chosen suffix precedes it, and loss and the shell reset follow it. -/
+theorem TimedSystemRun.recovery_restart_stutters (genesis : Genesis)
+    (before after : KeeperEngine Payload) (ending : Nat) (lost : List Member) (now : Member → Nat)
+    {s t : TimedSystem Payload} {packets}
+    (run : TimedSystemRun genesis (.recover ending lost now) s
+      (Atomic.schedule keeperInterpreter before after (.restart ending lost)) packets t) :
+    let rows := (before.disk.log.take ending).drop before.gate.published
+    let image := Atomic.absorb keeperInterpreter before
+    ∃ middle core first last, packets = first ++ none :: last ∧
+      SystemRun genesis s (Atomic.commands keeperInterpreter image rows) first middle ∧
+      SystemRun genesis middle [.restart] [none] middle ∧
+      SystemRun genesis middle
+        (Atomic.commands keeperInterpreter (Atomic.replayImages keeperInterpreter image rows)
+          (lost.map fun member => (member, .lose))) last core ∧
+      t.system = core.system ∧ t.touched = now := by
+  obtain ⟨core, path, rfl⟩ := run
+  simp only [TimedSystem.prepare, Atomic.schedule, List.append_assoc, List.singleton_append] at path
+  obtain ⟨middle, first, last, pieces, prefixRun, reboot, suffixRun⟩ := path.restart_stutters
+  exact ⟨middle, core, first, last, pieces, prefixRun, reboot, suffixRun, rfl, rfl⟩
+
+theorem SystemRun.deliver_packet {genesis : Genesis} {s t : TimedSystem Payload} {actions packets}
     (path : SystemRun genesis s actions packets t) {member : Member} {invocation : Invocation Payload}
     {answer : KReply Payload} {index : Nat}
     (delivered : actions[index]? = some (Atomic.Action.deliver member invocation answer)) :
@@ -107,20 +197,20 @@ private theorem lose_agrees (s : System Payload) (member : Member) :
   · simp [System.lose, System.replace, Atomic.applyImages, Disk.applyRow, same, Ne.symm same]
 
 private theorem realize (genesis : Genesis) {first last : Member → Life Payload} {actions : List (KeeperAction Payload)}
-    (path : Atomic.Path keeperInterpreter first actions last) (s : System Payload)
-    (sameImages : s.keepers = first) (inputs : Inputs s.net actions) :
-    ∃ after packets, SystemRun genesis s actions packets after ∧ after.keepers = last := by
+    (path : Atomic.Path keeperInterpreter first actions last) (s : TimedSystem Payload)
+    (sameImages : s.system.keepers = first) (inputs : Inputs s.system.net actions) :
+    ∃ after packets, SystemRun genesis s actions packets after ∧ after.system.keepers = last := by
   induction path generalizing s with
   | refl => exact ⟨s, [], .refl _, sameImages⟩
   | @cons before middle ending action later step tail ih =>
     cases step with
     | deliver member invocation =>
       obtain ⟨owner, pending, more⟩ := inputs
-      have nextImage := deliver_agrees s member invocation owner
+      have nextImage := deliver_agrees s.system member invocation owner
       rw [sameImages] at nextImage
-      obtain ⟨after, packets, run, endImage⟩ := ih (s.deliver invocation.message) nextImage more
-      refine ⟨after, some (Delivery.step invocation.message (s.keepers invocation.context.member)) :: packets, ?_, endImage⟩
-      have recorded : packetAction (Delivery.step invocation.message (s.keepers invocation.context.member)) =
+      obtain ⟨after, packets, run, endImage⟩ := ih {s with system := s.system.deliver invocation.message} nextImage more
+      refine ⟨after, some (Delivery.step invocation.message (s.system.keepers invocation.context.member)) :: packets, ?_, endImage⟩
+      have recorded : packetAction (Delivery.step invocation.message (s.system.keepers invocation.context.member)) =
           .deliver member invocation (keeperInterpreter.decide (before member) invocation).2 := by
         obtain ⟨r, ctx⟩ := invocation
         simp only [packetAction, Invocation.message, Delivery.step, keeper_interprets, invocationStep,
@@ -128,9 +218,9 @@ private theorem realize (genesis : Genesis) {first last : Member → Life Payloa
       rw [← recorded]
       exact .deliver invocation.message pending run
     | lose member =>
-      have nextImage := lose_agrees s member
+      have nextImage := lose_agrees s.system member
       rw [sameImages] at nextImage
-      obtain ⟨after, packets, run, endImage⟩ := ih (s.lose member) nextImage inputs
+      obtain ⟨after, packets, run, endImage⟩ := ih {s with system := s.system.lose member} nextImage inputs
       exact ⟨after, none :: packets, .lose member run, endImage⟩
     | restart =>
       obtain ⟨after, packets, run, endImage⟩ := ih s sameImages inputs
@@ -157,30 +247,68 @@ private theorem publicPackets_exact (published : Nat) (packets : List (Option (D
     have after := ih (fun held member => available held (List.mem_cons_of_mem _ member))
     simp [publicPackets, atIndex, firstEq, ← after]
 
-/-- DUR. Every gate-and-disk step lifts to W1's System from the published
-    keeper images. Its visible reply sequence is exactly the gate's sequence,
-    projected from the real abstract delivers of the selected prefix. At a
-    restart, newly durable operations are delivered silently, followed by a
-    restart and the authenticated per-copy losses. Unpublished rows issue no
-    abstract deliver. -/
+/-- The two planners agree on the sampled rows as well as on the resulting
+    image and activity. Planning begins with an entirely published journal. -/
+theorem keeper_round_matches {before after : KeeperState Payload} {work : List (RoundWork Payload)} {effects}
+    {abstract : TimedSystem Payload} (next : KeeperNext before (.plan work) after effects)
+    (related : KeeperRefines abstract before) :
+    planKeeperRound ⟨abstract.system.keepers, abstract.touched⟩ work = before.plan work := by
+  have atPublished := next.plan_starts_at_published
+  have images : abstract.system.keepers =
+      Disk.image keeperInterpreter before.engine.disk before.engine.disk.log.length := by
+    simpa only [Atomic.absorb, atPublished] using congrArg Prod.fst related
+  have touched : abstract.touched = before.touched := congrArg Prod.snd related
+  simp only [KeeperState.plan, images, touched]
+
+private theorem touched_agrees {before after : KeeperState Payload} {event : KeeperEvent Payload} {effects}
+    {abstract core : TimedSystem Payload} (next : KeeperNext before event after effects)
+    (related : KeeperRefines abstract before)
+    (fixed : core.touched = (abstract.prepare event).touched) :
+    (core.finish event).touched = after.touched := by
+  have touched : abstract.touched = before.touched := congrArg Prod.snd related
+  rw [next.touch]
+  cases event with
+  | plan work =>
+    simpa only [TimedSystem.finish, TimedSystem.prepare, KeeperEvent.touchedAfter,
+      keeper_round_matches next related] using fixed
+  | recover => rfl
+  | complete | checkpoint => exact fixed.trans touched
+
+/-- DUR. Each concrete step refines W1 on the pair of published keeper images
+    and volatile activity. The abstract planner samples each guard against the
+    table left by the preceding work. The core restart stutters on both
+    components. Recovery may first select a newer prefix, then record losses
+    and reset activity to the monotone local clock before service resumes. -/
 theorem keeper_refines_atomic_durable_keeper (genesis : Genesis)
-    {before after : KeeperEngine Payload} {event : Engine.Event Member (Invocation Payload)}
-    {effects : List (KeeperEffect Payload)} {abstract : System Payload}
-    (reachable : Engine.Reachable keeperInterpreter before)
-    (transition : Engine.Next keeperInterpreter before event after effects)
-    (same : abstract.keepers = Atomic.absorb keeperInterpreter before)
-    (inputs : Inputs abstract.net (Atomic.schedule keeperInterpreter before after event)) :
+    {before after : KeeperState Payload} {event : KeeperEvent Payload}
+    {effects : List (KeeperEffect Payload)} {abstract : TimedSystem Payload}
+    (reachable : Engine.Reachable keeperInterpreter before.engine)
+    (transition : KeeperNext before event after effects)
+    (same : KeeperRefines abstract before)
+    (inputs : Inputs abstract.system.net (Atomic.schedule keeperInterpreter before.engine after.engine
+      (event.storage before))) :
     ∃ result packets,
-      System.Steps genesis abstract result ∧
-      SystemRun genesis abstract (Atomic.schedule keeperInterpreter before after event) packets result ∧
-      result.keepers = Atomic.absorb keeperInterpreter after ∧
-      (publicPackets before.gate.published packets (Atomic.outputs effects)).map packetAction =
+      System.Steps genesis abstract.system result.system ∧
+      TimedSystemRun genesis event abstract
+        (Atomic.schedule keeperInterpreter before.engine after.engine (event.storage before)) packets result ∧
+      KeeperRefines result after ∧ (∀ member, abstract.touched member ≤ result.touched member) ∧
+      (publicPackets before.engine.gate.published packets (Atomic.outputs effects)).map packetAction =
         (Atomic.outputs effects).map receiptAction := by
-  have simulated := Atomic.step_simulates keeperInterpreter reachable transition
-  obtain ⟨result, packets, run, sameAfter⟩ := realize genesis simulated.steps abstract same inputs
-  refine ⟨result, packets, run.steps, run, sameAfter, publicPackets_exact _ _ _ ?_⟩
-  intro held released
-  exact run.deliver_packet (simulated.emitted held released)
+  have simulated := Atomic.step_simulates keeperInterpreter reachable transition.storage
+  have images := congrArg Prod.fst same
+  have oldTouched := congrArg Prod.snd same
+  obtain ⟨core, packets, run, endImages⟩ := realize genesis simulated.steps (abstract.prepare event)
+    (by simpa only [TimedSystem.prepare_system] using images)
+    (by simpa only [TimedSystem.prepare_system] using inputs)
+  have endTouched := touched_agrees transition same run.touched_eq
+  refine ⟨core.finish event, packets, ?_, ⟨core, run, rfl⟩, ?_, ?_, publicPackets_exact _ _ _ ?_⟩
+  · simpa only [TimedSystem.prepare_system, TimedSystem.finish_system] using run.steps
+  · exact Prod.ext (by simpa only [TimedSystem.finish_system] using endImages) endTouched
+  · intro member
+    rw [show abstract.touched = before.touched from oldTouched, endTouched]
+    exact transition.touched_mono member
+  · intro held released
+    exact run.deliver_packet (simulated.emitted held released)
 
 /-- A stable, read-only decision refines the same `deliver` without appending
     a row or asking the executor to sync an empty WAL group. -/

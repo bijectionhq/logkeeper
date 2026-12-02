@@ -1,5 +1,9 @@
 import Std
 
+/-! Historical study of a voter-shared WAL. The current kernel discharges the
+open keeper refinement obligation in
+`Logkeeper.Kernel.Durable.keeper_refines_atomic_durable_keeper`. -/
+
 namespace SharedWAL
 
 structure Frame (Group Image : Type) where

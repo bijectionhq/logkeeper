@@ -5,6 +5,15 @@ namespace Logkeeper.Kernel.Durable.Replay
 
 set_option warningAsError true
 
+/-- DU10. An intact route header localizes a bad body checksum. The classifier
+    otherwise returns an intact frame or marker, or refuses the published range. -/
+theorem classify_lost_iff_header_ok_body_bad {S I : Type} (inBounds atStart : Bool)
+    (header : StreamWAL.CheckedHeader S) (body : StreamWAL.BodyCheck I) (stream : S) :
+    StreamWAL.classifyPublished inBounds atStart header body = .lost stream ↔
+    inBounds = true ∧ header = .entry stream ∧ body = .badCrc :=
+  StreamWAL.classify_lost_iff_header_ok_body_bad inBounds atStart header body stream
+
+
 open StreamWAL (Frame frameStream isLost lostIn keeps quarantine scan update PublishEvent PublicationReached)
 
 variable {S I : Type} [DecidableEq S]
