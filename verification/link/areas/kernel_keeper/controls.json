@@ -137,8 +137,8 @@
     "name": "verus-kernel_keeper-guard_admits",
     "theorem": "link_guard_admits",
     "file": "src/stream/keeper/kernel.rs",
-    "find": "Tenure::Custody => idle_ms >= quiet_ms,\n            }",
-    "replace": "Tenure::Custody => idle_ms > quiet_ms,\n            }"
+    "find": "            || idle_ms >= quiet_ms\n    }",
+    "replace": "            || idle_ms > quiet_ms\n    }"
   },
   {
     "name": "lean-kernel_keeper-guard_admits",

@@ -304,10 +304,8 @@ verus! {
 
     pub open spec fn spec_guard_admits(promised: Option<Ballot>, b: Ballot, guard: Option<u64>, idle_ms: u64, quiet_ms: u64) -> bool {
         promised.is_none() || spec_promised_matches(promised, b)
-            || match b.tenure {
-                Tenure::Writer => spec_writer_guard(guard, idle_ms),
-                Tenure::Custody => idle_ms >= quiet_ms,
-            }
+            || (b.tenure == Tenure::Writer && spec_writer_guard(guard, idle_ms))
+            || idle_ms >= quiet_ms
     }
 
     pub open spec fn spec_promise_admits(promised: Option<Ballot>, b: Ballot, guard: Option<u64>, ctx: Ctx, quiet_ms: u64) -> bool {
@@ -376,10 +374,8 @@ pub fn guard_admits(
 ) -> bool {
     matches!(promised, None)
         || promised_matches(promised, b)
-        || match b.tenure {
-            Tenure::Writer => writer_guard_admits(guard, idle_ms),
-            Tenure::Custody => idle_ms >= quiet_ms,
-        }
+        || (matches!(b.tenure, Tenure::Writer) && writer_guard_admits(guard, idle_ms))
+        || idle_ms >= quiet_ms
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (!custody || !sealed || reconfigure)))]
@@ -1262,17 +1258,26 @@ mod transition {
                 Delta::Promise(old)
             );
             assert_eq!(invoke(next, Guard::None, 0).0, Delta::Promise(next));
-            assert_eq!(
-                invoke(
-                    next,
-                    Guard::Quiet {
-                        ms: QUIET_MIN_MS + 1
-                    },
-                    QUIET_MIN_MS
+        }
+
+        #[test]
+        fn genesis_quiet_period_caps_a_guarded_writer_wait() {
+            let old = ballot(1, Tenure::Writer);
+            let next = ballot(2, Tenure::Writer);
+            let current = state(Some(old), None, 0);
+            let log: &[TestEntry] = &[];
+            let writer = ctx(IdentityClass::Writer);
+            let guard = Guard::Quiet { ms: u64::MAX };
+            let invoke = |idle_ms| {
+                step(
+                    &current,
+                    log,
+                    KRequest::Promise { b: next, guard },
+                    Ctx { idle_ms, ..writer },
                 )
-                .1,
-                KReply::Busy
-            );
+            };
+            assert_eq!(invoke(QUIET_MIN_MS - 1), (Delta::None, KReply::Busy, false));
+            assert_eq!(invoke(QUIET_MIN_MS).0, Delta::Promise(next));
         }
 
         #[test]

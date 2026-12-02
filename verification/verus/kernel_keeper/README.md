@@ -7,6 +7,11 @@ span, cut, floor and vote installation checks, exact byte equality, and the mono
 Trim result. Cargo tests exercise those rules with `LogView` and the retained-prefix
 and leaf/body deltas.
 
+The joint U3 Promise contract admits any tenure at the genesis quiet ceiling.
+Before that ceiling, Custody waits and a Writer may proceed if its guard admits.
+The controls cover early admission and a Writer request that waits beyond the
+ceiling.
+
 The production controls are NK1–NK17 from the unified design. Each changes the
 executable source and must violate the affected function's contract under the
 Verus runner. The caller supplies the authenticated identity class, idle duration,

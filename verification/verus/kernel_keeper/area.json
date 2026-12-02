@@ -86,7 +86,7 @@
       "mutate": [
         {
           "file": "src/stream/keeper/kernel.rs",
-          "find": "    matches!(promised, None)\n        || promised_matches(promised, b)\n        || match b.tenure {\n            Tenure::Writer => writer_guard_admits(guard, idle_ms),\n            Tenure::Custody => idle_ms >= quiet_ms,\n        }\n}",
+          "find": "    matches!(promised, None)\n        || promised_matches(promised, b)\n        || (matches!(b.tenure, Tenure::Writer) && writer_guard_admits(guard, idle_ms))\n        || idle_ms >= quiet_ms\n}",
           "replace": "    let _ = (promised, b, guard, idle_ms, quiet_ms);\n    true\n}"
         }
       ],
@@ -320,8 +320,8 @@
       "mutate": [
         {
           "file": "src/stream/keeper/kernel.rs",
-          "find": "Tenure::Writer => writer_guard_admits(guard, idle_ms),",
-          "replace": "Tenure::Writer => true,"
+          "find": "(matches!(b.tenure, Tenure::Writer) && writer_guard_admits(guard, idle_ms))",
+          "replace": "matches!(b.tenure, Tenure::Writer)"
         }
       ],
       "expect": [
@@ -346,6 +346,24 @@
         {
           "file": "src/stream/keeper/kernel.rs",
           "function": "accepted_vote",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "writer-quiet-ceiling": {
+      "defect": "A Writer Quiet guard can continue to refuse promises after the genesis deadline.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "    matches!(promised, None)\n        || promised_matches(promised, b)\n        || (matches!(b.tenure, Tenure::Writer) && writer_guard_admits(guard, idle_ms))\n        || idle_ms >= quiet_ms\n}",
+          "replace": "    matches!(promised, None)\n        || promised_matches(promised, b)\n        || (matches!(b.tenure, Tenure::Writer) && writer_guard_admits(guard, idle_ms))\n        || (matches!(b.tenure, Tenure::Custody) && idle_ms >= quiet_ms)\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "guard_admits",
           "category": "postcondition not satisfied"
         }
       ],

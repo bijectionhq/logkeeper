@@ -22,3 +22,4 @@
 | `verification/verus/kernel_keeper/laws.rs` | `discard_needs_exclusion` | Checks that the governing member cannot discard. | Verus proof |
 | `verification/verus/kernel_keeper/laws.rs` | `accept_preserves_the_committed_extent` | Checks the retained entry range for both accept modes. | Verus proof |
 | `verification/verus/kernel_keeper/laws.rs` | `accept_never_rewinds_cut_or_floor` | Checks the installed watermarks. | Verus proof |
+| `verification/verus/kernel_keeper/laws.rs` | `the_genesis_quiet_period_caps_every_promise_guard` | A promise guard always admits at the genesis quiet ceiling | Verus proof |

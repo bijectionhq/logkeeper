@@ -16,6 +16,15 @@ fn fresh_keepers_and_identical_retries_pass_the_guard(b: Ballot, guard: Guard, i
     assert(fresh && retry);
 }
 
+fn the_genesis_quiet_period_caps_every_promise_guard(
+    promised: Option<Ballot>, b: Ballot, guard: Guard, idle: u64, quiet: u64,
+)
+    requires idle >= quiet,
+{
+    let admitted = guard_admits(promised, b, guard, idle, quiet);
+    assert(admitted);
+}
+
 fn discard_needs_exclusion(b: Ballot, promised: Option<Ballot>, still_named: bool, ctx: Ctx) {
     let allowed = discard_admits(b, promised, still_named, ctx);
     assert(allowed ==> !still_named && spec_authorized(ctx, b) && spec_fence_admits(promised, b));
