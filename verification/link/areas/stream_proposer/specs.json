@@ -1,0 +1,6 @@
+{
+  "src/stream/proposer/ticket.rs": {
+    "matches_ticket": "Logkeeper.Legacy.StreamProposer.MatchesTicket",
+    "next_ticket": "Logkeeper.Legacy.StreamProposer.NextTicket"
+  }
+}

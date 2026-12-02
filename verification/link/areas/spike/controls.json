@@ -1,0 +1,30 @@
+[
+  {
+    "name": "verus-spike-requires-strictly-newer-epoch",
+    "theorem": "link_step",
+    "file": "verification/link/areas/spike/step.rs",
+    "find": "Request::Keep { batch } => if epoch >= batch.floor",
+    "replace": "Request::Keep { batch } => if epoch > batch.floor"
+  },
+  {
+    "name": "lean-spike-keeps-below-floor",
+    "theorem": "link_step",
+    "file": "verification/link/areas/spike/Reference.lean",
+    "find": "if minimumEpoch ≤ epoch then digests else []",
+    "replace": "if minimumEpoch ≤ epoch then [] else digests"
+  },
+  {
+    "name": "verus-spike-marks-default-tag",
+    "theorem": "link_scored_requests",
+    "file": "verification/link/areas/spike/step.rs",
+    "find": "mark_tag(Tag(tag))",
+    "replace": "mark_tag(Tag(0))"
+  },
+  {
+    "name": "lean-spike-marks-default-tag",
+    "theorem": "link_scored_requests",
+    "file": "verification/link/areas/spike/Reference.lean",
+    "find": "(overrides tag).getD (mark tag)",
+    "replace": "(overrides tag).getD (mark 0)"
+  }
+]

@@ -1,0 +1,22 @@
+{
+  "src/stream/keeper/wal_layout.rs": {
+    "frame_body_fits": "Logkeeper.Legacy.StreamWAL.FrameBodyFits",
+    "checksum_matches": "Logkeeper.Legacy.StreamWAL.ChecksumMatches",
+    "extent_fits": "Logkeeper.Legacy.StreamWAL.ExtentFits",
+    "place_extent": "Logkeeper.Legacy.StreamWAL.PlaceExtent",
+    "replayable_prefix": "Logkeeper.Legacy.StreamWAL.durablePrefix"
+  },
+  "src/stream/keeper/wal_replay.rs": {
+    "replay_routes": "Logkeeper.Legacy.StreamWAL.ReplayRoute",
+    "next_record_at": "Logkeeper.Legacy.StreamWAL.NextRecord"
+  },
+  "src/stream/keeper/wal_bytes.rs": {
+    "frame_wire": "Logkeeper.Legacy.StreamWAL.FrameWire",
+    "fragment_wire": "Logkeeper.Legacy.StreamWAL.FragmentWire",
+    "frame_decode_wire": "Logkeeper.Legacy.StreamWAL.FrameDecodeWire"
+  },
+  "src/stream/keeper/checkpoint_bytes.rs": {
+    "extent_wire": "Logkeeper.Legacy.StreamWAL.ExtentWire",
+    "stream_index_wire": "Logkeeper.Legacy.StreamWAL.StreamIndexWire"
+  }
+}

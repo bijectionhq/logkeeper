@@ -1,149 +1,6 @@
 [
   {
-    "name": "stream-proposer-reuse-issued-ticket",
-    "file": "src/stream/proposer/ticket.rs",
-    "area": "stream_proposer",
-    "theorem": "link_next_ticket",
-    "edits": [{"find": "Some((previous + 1) as u64)", "replace": "Some(previous)"}]
-  },
-  {
-    "name": "stream-proposer-match-other-ticket",
-    "file": "src/stream/proposer/ticket.rs",
-    "area": "stream_proposer",
-    "theorem": "link_matches_ticket",
-    "edits": [{"find": "ensures out == (issued == received)", "replace": "ensures out == (issued <= received)"}]
-  },
-  {
-    "name": "verus-stream-clears-tombstone",
-    "area": "stream_keeper",
-    "theorem": "link_tombstone",
-    "file": "src/stream/keeper/rules.rs",
-    "find": "ensures out == (deleted || deleting)",
-    "replace": "ensures out == deleting"
-  },
-  {
-    "name": "lean-stream-clears-tombstone",
-    "area": "stream_keeper",
-    "theorem": "link_tombstone",
-    "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
-    "find": "if deleting then { k with deleted := true } else k",
-    "replace": "if deleting then { k with deleted := true } else { k with deleted := false }"
-  },
-  {
-    "name": "verus-stream-seals-at-equal-epoch",
-    "area": "stream_keeper",
-    "theorem": "link_may_seal",
-    "file": "src/stream/keeper/rules.rs",
-    "find": "ensures out == (!has_promise || current < epoch || (current == epoch && same_identity))",
-    "replace": "ensures out == (!has_promise || current <= epoch)"
-  },
-  {
-    "name": "verus-stream-covers-short-prefix",
-    "area": "stream_writer",
-    "theorem": "link_covers",
-    "file": "src/stream/writer/decision.rs",
-    "find": "Some((accepted_epoch, tail)) => accepted_epoch == epoch && tail >= at,\n        None => false,\n    }\n))",
-    "replace": "Some((accepted_epoch, _)) => accepted_epoch == epoch,\n        None => false,\n    }\n))"
-  },
-  {
-    "name": "lean-stream-covers-only-exact-vote",
-    "area": "stream_writer",
-    "theorem": "link_covers",
-    "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
-    "find": "vote.ballot = epoch \u2227 history <+: vote.history",
-    "replace": "vote.ballot = epoch \u2227 history = vote.history"
-  },
-  {
-    "name": "verus-stream-ranks-by-length",
-    "area": "stream_writer",
-    "theorem": "link_outranks",
-    "file": "src/stream/writer/decision.rs",
-    "find": "(Some(a), Some(b)) => b > a || (b == a && (right_tail > left_tail\n            || (right_tail == left_tail && right_chain > left_chain))),",
-    "replace": "(Some(a), Some(b)) => right_tail > left_tail || (right_tail == left_tail && b > a),"
-  },
-  {
-    "name": "verus-stream-one-acknowledgement",
-    "area": "stream_writer",
-    "theorem": "link_acknowledged",
-    "file": "src/stream/writer/decision.rs",
-    "find": "ensures out == (\n        ((a matches Some((ae, an)) && ae == epoch && an >= at)\n            && (b matches Some((be, bn)) && be == epoch && bn >= at))\n        || ((a matches Some((ae, an)) && ae == epoch && an >= at)\n            && (c matches Some((ce, cn)) && ce == epoch && cn >= at))\n        || ((b matches Some((be, bn)) && be == epoch && bn >= at)\n            && (c matches Some((ce, cn)) && ce == epoch && cn >= at))\n    )",
-    "replace": "ensures out == (a matches Some((ae, an)) && ae == epoch && an >= at)"
-  },
-  {
-    "name": "stream-sync-start",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_can_sync_from",
-    "find": "ensures out == (floor <= start && head < start && (floor == start || matched))",
-    "replace": "ensures out == (floor <= start && head <= start && (floor == start || matched))"
-  },
-  {
-    "name": "stream-append-head",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_append_head",
-    "find": "if head < last { head } else { last }",
-    "replace": "if head < last { last } else { head }"
-  },
-  {
-    "name": "stream-append-tail",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_accepted_tail",
-    "find": "else if tail < issued { tail }\n        else { issued }",
-    "replace": "else if tail < issued { issued }\n        else { tail }"
-  },
-  {
-    "name": "stream-head-fresh",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_fresh_sample",
-    "find": "ensures out == (opened < sent)",
-    "replace": "ensures out == (opened <= sent)"
-  },
-  {
-    "name": "stream-head-index",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_sample_index",
-    "find": "if a < b { b } else { a }",
-    "replace": "if a < b { a } else { b }"
-  },
-  {
-    "name": "stream-sync-prefix",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_can_sync_from",
-    "find": "ensures out == (floor <= start && head < start && (floor == start || matched))",
-    "replace": "ensures out == (floor <= start && head < start)"
-  },
-  {
-    "name": "stream-head-eligibility",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_eligible_sample",
-    "find": "ensures out == (same_proposal && promised == highest && synced == highest)",
-    "replace": "ensures out == (promised == highest && synced == highest)"
-  },
-  {
-    "name": "stream-head-quorum",
-    "file": "src/stream/writer/decision.rs",
-    "area": "stream_writer",
-    "theorem": "link_head_quorum",
-    "find": "ensures out == (count >= 2)",
-    "replace": "ensures out == (count >= 1)"
-  },
-  {
-    "name": "verus-sync-head-past-tail",
-    "area": "stream_keeper",
-    "theorem": "link_sync_head_valid",
-    "file": "src/stream/keeper/rules.rs",
-    "find": "current <= next && next <= tail && 0 < floor",
-    "replace": "current <= next && 0 < floor"
-  },
-  {
     "name": "stream-wal-frame-body-fits",
-    "area": "stream_wal",
     "theorem": "link_frame_body_fits",
     "file": "src/stream/keeper/wal_layout.rs",
     "find": "&& 8 + len as int <= remaining as int",
@@ -151,7 +8,6 @@
   },
   {
     "name": "stream-wal-checksum-matches",
-    "area": "stream_wal",
     "theorem": "link_checksum_matches",
     "file": "src/stream/keeper/wal_layout.rs",
     "find": "ensures out == (expected == actual)",
@@ -159,7 +15,6 @@
   },
   {
     "name": "stream-wal-extent-fits",
-    "area": "stream_wal",
     "theorem": "link_extent_fits",
     "file": "src/stream/keeper/wal_layout.rs",
     "find": "offset as int + len as int <= size as int)",
@@ -167,32 +22,14 @@
   },
   {
     "name": "stream-wal-place-extent",
-    "area": "stream_wal",
     "theorem": "link_place_extent",
     "file": "src/stream/keeper/wal_layout.rs",
     "find": "Some((len as u32, (offset as int + len as int) as u64))",
     "replace": "Some((len as u32, offset))"
   },
   {
-    "name": "stream-keeper-seal-matches",
-    "file": "src/stream/keeper/rules.rs",
-    "area": "stream_keeper",
-    "theorem": "link_seal_matches",
-    "find": "ensures out == (same_owner && stored == requested)",
-    "replace": "ensures out == same_owner"
-  },
-  {
-    "name": "stream-keeper-record-charge",
-    "file": "src/stream/keeper/rules.rs",
-    "area": "stream_keeper",
-    "theorem": "link_record_charge",
-    "find": "if len == 0 { 1 } else { len as u64 }",
-    "replace": "if len == 0 { 0 } else { len as u64 }"
-  },
-  {
     "name": "stream-wal-name-segment-before-sync",
     "file": "src/stream/keeper/wal.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -204,7 +41,6 @@
   {
     "name": "stream-wal-name-pack-before-sync",
     "file": "src/stream/keeper/checkpoint.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -216,7 +52,6 @@
   {
     "name": "stream-wal-publish-index-before-naming-pack",
     "file": "src/stream/keeper/checkpoint.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -232,7 +67,6 @@
   {
     "name": "stream-wal-rename-index-before-sync",
     "file": "src/stream/keeper/wal.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -244,7 +78,6 @@
   {
     "name": "stream-wal-sync-index-name-before-rename",
     "file": "src/stream/keeper/wal.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -256,7 +89,6 @@
   {
     "name": "stream-wal-retire-pack-before-index",
     "file": "src/stream/keeper/checkpoint.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -272,7 +104,6 @@
   {
     "name": "stream-wal-retire-wal-before-index",
     "file": "src/stream/keeper/wal.rs",
-    "area": "stream_wal",
     "theorem": "link_publication",
     "edits": [
       {
@@ -287,7 +118,6 @@
   },
   {
     "name": "stream-wal-frame-checksums-length",
-    "area": "stream_wal",
     "theorem": "link_frame_wire",
     "file": "src/stream/keeper/wal_bytes.rs",
     "find": "word(crc(body)) + body",
@@ -295,7 +125,6 @@
   },
   {
     "name": "stream-wal-fragment-loses-stream",
-    "area": "stream_wal",
     "theorem": "link_fragment_wire",
     "file": "src/stream/keeper/wal_bytes.rs",
     "find": "stream + seq![flags]",
@@ -303,7 +132,6 @@
   },
   {
     "name": "stream-wal-extent-swaps-offset-length",
-    "area": "stream_wal",
     "theorem": "link_extent_wire",
     "file": "src/stream/keeper/checkpoint_bytes.rs",
     "find": "epoch + sequence + offset + length + crc",
@@ -311,7 +139,6 @@
   },
   {
     "name": "stream-wal-stream-index-swaps-view-and-retained",
-    "area": "stream_wal",
     "theorem": "link_stream_index_wire",
     "file": "src/stream/keeper/checkpoint_bytes.rs",
     "find": "stream + seq![deleted] + view_length + view + retained + staged",
@@ -319,7 +146,6 @@
   },
   {
     "name": "stream-wal-frame-decode-inverts-checksum",
-    "area": "stream_wal",
     "theorem": "link_frame_decode_wire",
     "file": "src/stream/keeper/wal_bytes.rs",
     "find": "body == bytes.skip(8) && stored == actual",
@@ -327,7 +153,6 @@
   },
   {
     "name": "stream-wal-encode-word32-swaps-first-byte",
-    "area": "stream_wal",
     "theorem": "link_encode_word32",
     "file": "src/stream/keeper/wal_bytes.rs",
     "find": "        ((value >> 24) & 0xff) as u8,\n        ((value >> 16) & 0xff) as u8,\n        ((value >> 8) & 0xff) as u8,\n        (value & 0xff) as u8,\n    ]\n}",
@@ -335,7 +160,6 @@
   },
   {
     "name": "stream-wal-decode-word32-reads-first-as-second",
-    "area": "stream_wal",
     "theorem": "link_decode_word32",
     "file": "src/stream/keeper/wal_bytes.rs",
     "find": "pub(super) open spec fn read_be32(bytes: Seq<u8>) -> u32 {\n    ((bytes[0] as u32) << 24)",
@@ -344,7 +168,6 @@
   {
     "name": "stream-wal-publish-end-before-syncing-segment",
     "file": "src/stream/keeper/wal.rs",
-    "area": "stream_wal",
     "theorem": "link_round_publication",
     "edits": [
       {
@@ -360,7 +183,6 @@
   {
     "name": "stream-wal-release-reply-before-covering-sync",
     "file": "src/stream/keeper/mod.rs",
-    "area": "stream_wal",
     "theorem": "link_round_publication",
     "edits": [
       {
@@ -376,7 +198,6 @@
   {
     "name": "stream-wal-relax-closed-durable-prefix",
     "file": "src/stream/keeper/wal_layout.rs",
-    "area": "stream_wal",
     "theorem": "link_replayable_prefix",
     "find": "ensures out == (end <= length && (newest || end == length)),",
     "replace": "ensures out == (end <= length),"
@@ -384,7 +205,6 @@
   {
     "name": "stream-wal-route-a-foreign-append",
     "file": "src/stream/keeper/wal_replay.rs",
-    "area": "stream_wal",
     "theorem": "link_replay_routes",
     "find": "ensures out == (frame_stream == request_stream && has_identity == is_seal),",
     "replace": "ensures out == (has_identity == is_seal),"
@@ -392,7 +212,6 @@
   {
     "name": "stream-wal-apply-gapped-replay-position",
     "file": "src/stream/keeper/wal_replay.rs",
-    "area": "stream_wal",
     "theorem": "link_next_record_at",
     "find": "ensures out == (tail as int + 1 == at as int && at < 18446744073709551615),",
     "replace": "ensures out == (tail as int + 1 <= at as int && at < 18446744073709551615),"
@@ -400,7 +219,6 @@
   {
     "name": "stream-append-reader-substitutes-epoch-key",
     "file": "src/stream/codec/append_replay.rs",
-    "area": "stream_wal",
     "theorem": "link_append_reader",
     "find": "let epoch = Epoch(scalar(&mut body, EPOCH)?);",
     "replace": "let epoch = Epoch(scalar(&mut body, HEAD)?);"
@@ -408,7 +226,6 @@
   {
     "name": "stream-append-reader-substitutes-record-key",
     "file": "src/stream/codec/append_replay.rs",
-    "area": "stream_wal",
     "theorem": "link_append_reader",
     "find": "while take_key(&mut body, RECORD) {",
     "replace": "while take_key(&mut body, ENTRY) {"
@@ -416,7 +233,6 @@
   {
     "name": "stream-append-writer-substitutes-chain-head-key",
     "file": "src/stream/codec.rs",
-    "area": "stream_wal",
     "theorem": "link_append_writer",
     "find": "head: u64 => position,\n        #[prost(fixed64, tag = \"5\")]\n        chain_head: u64 => link_index,",
     "replace": "head: u64 => position,\n        #[prost(fixed64, tag = \"7\")]\n        chain_head: u64 => link_index,"
@@ -424,7 +240,6 @@
   {
     "name": "stream-append-wal-writer-substitutes-epoch-value",
     "file": "src/stream/codec/append_write.rs",
-    "area": "stream_wal",
     "theorem": "link_append_wal_writer",
     "find": "write_scalar(&mut out, EPOCH, epoch.0);",
     "replace": "write_scalar(&mut out, EPOCH, head.0);"
@@ -432,7 +247,6 @@
   {
     "name": "stream-append-wal-writer-substitutes-record-key",
     "file": "src/stream/codec/append_write.rs",
-    "area": "stream_wal",
     "theorem": "link_append_wal_writer",
     "find": "checked_bytes(out, RECORD, record)?;",
     "replace": "checked_bytes(out, ENTRY, record)?;"
@@ -440,7 +254,6 @@
   {
     "name": "stream-append-wal-writer-discards-domain-records",
     "file": "src/stream/codec/append_write.rs",
-    "area": "stream_wal",
     "theorem": "link_append_wal_writer",
     "find": "Ok((EntryBody::Records(records), size))",
     "replace": "Ok((EntryBody::Records(&[]), size))"

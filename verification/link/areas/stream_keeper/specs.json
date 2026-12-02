@@ -1,0 +1,17 @@
+{
+  "src/stream/keeper/rules.rs": {
+    "live": "Logkeeper.Legacy.StreamJournal.Keeper.live",
+    "may_seal": "Logkeeper.Legacy.StreamJournal.SealAllowed",
+    "preserves_head": "Logkeeper.Legacy.StreamJournal.SameCommitted",
+    "may_append": "Logkeeper.Legacy.StreamJournal.MayAppend",
+    "may_trim": "Logkeeper.Legacy.StreamJournal.MayTrim",
+    "checked_tail": "Logkeeper.Legacy.StreamJournal.check",
+    "read_head": "Logkeeper.Legacy.StreamJournal.readPage",
+    "tombstone": "Logkeeper.Legacy.StreamJournal.deleteKeeper",
+    "sync_head_valid": "Logkeeper.Legacy.StreamIO.SyncHeadAdmitted",
+    "append_retry": "Logkeeper.Legacy.StreamJournal.appendAt",
+    "may_read": "Logkeeper.Legacy.StreamJournal.readPage",
+    "seal_matches": "Logkeeper.Legacy.StreamIO.SealMatches",
+    "record_charge": "Logkeeper.Legacy.StreamIO.RecordCharge"
+  }
+}

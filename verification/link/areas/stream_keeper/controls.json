@@ -1,0 +1,44 @@
+[
+  {
+    "name": "verus-stream-clears-tombstone",
+    "theorem": "link_tombstone",
+    "file": "src/stream/keeper/rules.rs",
+    "find": "ensures out == (deleted || deleting)",
+    "replace": "ensures out == deleting"
+  },
+  {
+    "name": "lean-stream-clears-tombstone",
+    "theorem": "link_tombstone",
+    "file": "verification/lean/Logkeeper/Legacy/StreamJournal.lean",
+    "find": "if deleting then { k with deleted := true } else k",
+    "replace": "if deleting then { k with deleted := true } else { k with deleted := false }"
+  },
+  {
+    "name": "verus-stream-seals-at-equal-epoch",
+    "theorem": "link_may_seal",
+    "file": "src/stream/keeper/rules.rs",
+    "find": "ensures out == (!has_promise || current < epoch || (current == epoch && same_identity))",
+    "replace": "ensures out == (!has_promise || current <= epoch)"
+  },
+  {
+    "name": "verus-sync-head-past-tail",
+    "theorem": "link_sync_head_valid",
+    "file": "src/stream/keeper/rules.rs",
+    "find": "current <= next && next <= tail && 0 < floor",
+    "replace": "current <= next && 0 < floor"
+  },
+  {
+    "name": "stream-keeper-seal-matches",
+    "file": "src/stream/keeper/rules.rs",
+    "theorem": "link_seal_matches",
+    "find": "ensures out == (same_owner && stored == requested)",
+    "replace": "ensures out == same_owner"
+  },
+  {
+    "name": "stream-keeper-record-charge",
+    "file": "src/stream/keeper/rules.rs",
+    "theorem": "link_record_charge",
+    "find": "if len == 0 { 1 } else { len as u64 }",
+    "replace": "if len == 0 { 0 } else { len as u64 }"
+  }
+]

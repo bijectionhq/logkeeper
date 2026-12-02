@@ -3,8 +3,7 @@
 From the Logkeeper checkout root, run both verifiers.
 
 ```sh
-tools=/Users/sachaichbiah/code/codesign-agents/tools
-python3 verification/verus/run.py --verus "$tools/verus"
+python3 verification/verus/run.py --verus "$LK_TOOLS/verus"
 python3 verification/link/run.py
 ```
 
@@ -16,40 +15,58 @@ definitions.
 
 ## Coverage and maintenance
 
-The [inventory](inventory.md) lists each harness declaration, its named Lean
-counterpart where applicable, and which part of the correspondence is
-mechanical. [specs.json](specs.json) names the Rust source definitions used to
-generate `Logkeeper.Generated.Verus`. It also lists the helper definitions
-that those specs call. The runner builds
-[Equivalences.lean](Equivalences.lean) against the generated module in a
-temporary copy of the Lean package.
+The runner discovers link registries under [areas](areas). An area owns its
+manifest, proofs, mutations, and new inventory rows. The
+[legacy inventory](inventory.md) records the existing harness coverage.
+
+1. In `areas/<area>/specs.json`, map each repository-relative Rust path to
+   the declarations to translate. Each function name maps to a fully qualified
+   Lean reference or to `null` for a translation helper. The optional
+   `types` object maps Rust paths to lists of source structs, enums, and type
+   aliases required by those functions.
+2. In `areas/<area>/Equivalences.lean`, import `Logkeeper.Generated.Verus` and
+   prove `Logkeeper.Generated.<area>.link_<rust name>`. A manifest entry may
+   use `{"reference": "…", "theorem": "link_…"}` when D.4 specifies a
+   different theorem name. Additional Lean source files beside the proof are
+   imported as `Logkeeper.Generated.Areas.<area>.<file stem>`.
+3. Add a Rust-side and a Lean-side mutation per D.4 link to the area's
+   `controls.json`. Add new declarations and their coverage to the area's
+   `inventory.md` using the same four-column table as the legacy inventory.
 
 Each linked spec requires an equivalence theorem whose statement mentions
 the actual generated definition and the named reference definition. The
 Lean kernel checks the theorem and the runner audits its transitive axioms
-against `propext`, `Classical.choice`, and `Quot.sound`. When adding or renaming
-a declaration, update the inventory. To add an equivalence, also add the
-source spec and Lean name to the manifest and prove `link_<spec name>` in the
-area's namespace. Unsupported syntax inside a selected spec fails generation
-with its source path and line. The inventory records unsupported syntax and
-projection gaps for the remaining claims.
+against `propext`, `Classical.choice`, and `Quot.sound`. It builds the
+generated definitions and proofs in a temporary copy of the Lean package.
+Unsupported syntax in a selected spec fails generation with its source
+location. Record remaining projection gaps in the inventory.
 
 ## Representations
 
 - Mathematical `int` and `nat` map to `Int` and `Nat`. An unsigned value
-  carried as `Nat` comes from the interval `[0, 2^bits)`. The `usize` width for
-  this harness is 64 bits. Finite unsigned casts retain truncation.
+  carried as `Nat` comes from the interval `[0, 2^bits)`, including `u128`.
+  The `usize` width for this harness is 64 bits. Finite unsigned casts retain
+  truncation.
   [Verus cast semantics](https://verus-lang.github.io/verus/guide/reference-as.html)
-- Bytes use `UInt8`, including when carried by a list. Array width and slice
-  extent come from the applicable Rust type or proof domain. Predicates use
-  `Prop`, with `Bool` for stored flags and theorems equating Boolean references
-  to `true` where necessary.
-- `Seq` is a list, `Map` is an option-valued function, and `Set` and `ISet`
-  are predicates. Linked index operations at an unspecified value remain
-  opaque. The indexed membership and pairwise lemmas prove that the explicit
-  bounds suffice.
-- [mappings.py](mappings.py) and [Bridge.lean](Bridge.lean) give the concrete
-  field and variant projections. The stream specs use none beyond `Ordering`.
+- Signed `i64` values use `Int` and range from `-2^63` through `2^63 - 1`.
+  The representation supports signed comparisons and promotion to
+  mathematical `int`.
+- Bytes use `UInt8`. A Rust array `[T; N]` is a Lean `Vector T N`. Its
+  shallow `@` view takes the list of elements. Both `Seq<T>` and the shallow
+  `Vec<T>` view use `List T`, including sequences of products from Rust
+  tuples. `Map` is an option-valued function and `Set` and `ISet` are
+  predicates. Indexing outside its specified domain has an opaque value.
+- Structs emit as Lean structures and enum variants as inductive constructors.
+  Match arms may destructure fields or tuple payloads. Translate each selected
+  Rust spec in its area and prove any projection to the model's types in that
+  area's equivalence. Predicates use `Prop` and stored flags use `Bool`.
+- Select a bodyless `uninterp spec fn` as a helper to emit a Lean section
+  variable. Each generated definition that uses it takes the operation as an
+  explicit argument, including uses through translated helpers. This lets a
+  link quantify over all leaf and parent operations.
+- Additional representations and operations are defined in
+  [mappings.py](mappings.py) and [Bridge.lean](Bridge.lean). Match guards and
+  custom view implementations require explicit translation support.
 
 The translator and its representation mappings are part of the trusted
 bridge. The Lean audit covers the emitted definitions and the stated
@@ -57,12 +74,36 @@ equivalences.
 
 ## Mutation controls
 
-[controls.json](controls.json) contains one comparison flip and one omitted
-conjunct on the Verus side, plus a changed definition on the Lean side. Each
-mutation must still build the generated module and its dependencies. The
-runner then requires a Lean proof error inside the named equivalence and
-rejects unrelated failures. It applies each mutation in memory or in the
-temporary Lean package and leaves the checkout unchanged.
+Each area records mutations in `controls.json`. A control names its source
+`file`, unique replacement text in `find` and `replace`, and the target
+`theorem`. Use `edits` for multiple replacements in one file. The runner
+builds the mutated definitions and prerequisites, then requires all Lean
+proof errors to occur inside the designated equivalence. The mutations run
+in the temporary package or in memory.
+
+## W8.0 whole-step spike
+
+The Verus-checked `step` takes a two-variant `Request`. Its `Keep` arm
+carries a `Batch` with a `Vec<[u8; 32]>` and a `u128` epoch floor. The
+Verus postcondition gives the entire returned sequence, which is retained
+when the epoch meets the floor and empty on reset or below the floor.
+`link_step` proves equality to an independently defined Lean transition.
+A second link checks `Seq<(u128, Digest)>` and `Map<u128, u128>` with a
+marking operation passed through a helper as a Lean section variable.
+The fixture has two controls per link. See the [spike area](areas/spike).
+
+```sh
+"$LK_TOOLS/verus" --no-external-by-default verification/link/areas/spike/step.rs
+python3 verification/link/run.py
+```
+
+The Phase 0 Verus run reported 2 verified checks and 0 errors. The split
+registry passed 46 equivalences and rejected all 53 mutations, including
+the fixture's 2 equivalences and 4 mutations.
+
+The spike succeeded, so the D.4 area owners will attempt the whole-function
+stretch links. The D.4 Gate column defines the required acceptance links.
+See the [kernel design, section D.4](../kernel/README.md).
 
 ## Stream journal
 

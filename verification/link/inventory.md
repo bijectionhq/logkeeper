@@ -2,9 +2,10 @@
 
 The harness rows cover every function in `verification/verus/*/laws.rs` and
 `proof.rs` except each entry point `main`. The additional rows name imported
-predicates and selected dependency helpers. `specs.json` resolves qualified Lean
-names for the mechanically linked definitions. Short Lean names below refer to
-the module named in each Verus area's README.
+predicates and selected dependency helpers. The `areas/<area>/specs.json`
+manifests resolve qualified Lean names for the mechanically linked definitions.
+Short Lean names below refer to the module named in each Verus area's README.
+New coverage rows can live in `areas/<area>/inventory.md`.
 
 - **Equivalence** is checked by Lean against a definition generated from the named Rust source.
 - **Predicate link** identifies the checked predicate or projection used by the

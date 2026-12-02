@@ -1,10 +1,10 @@
 """Representation mappings used by the translator.
 
-Types and fields refer to Lean carriers. Equivalences.lean proves how those
+Types and fields refer to Lean carriers. Area equivalences prove how those
 carriers relate to the independently stated reference.
 """
 
-# The stream-journal specs use no struct projections.
+# Explicit overrides for carriers that are already available in Lean.
 SHAPES = {}
 
 

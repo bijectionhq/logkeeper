@@ -1,0 +1,14 @@
+{
+  "src/stream/writer/decision.rs": {
+    "covers": "Logkeeper.Legacy.StreamJournal.Covers",
+    "acknowledged": "Logkeeper.Legacy.StreamJournal.QuorumAccepted",
+    "outranks": "Logkeeper.Legacy.StreamReconfiguration.SealRankBelow",
+    "can_sync_from": "Logkeeper.Legacy.StreamWriter.SyncStart",
+    "append_head": "Logkeeper.Legacy.StreamWriter.AppendHead",
+    "accepted_tail": "Logkeeper.Legacy.StreamWriter.AcceptedTail",
+    "fresh_sample": "Logkeeper.Legacy.StreamHead.FreshSample",
+    "sample_index": "Logkeeper.Legacy.StreamHead.SampleIndex",
+    "eligible_sample": "Logkeeper.Legacy.StreamHead.EligibleSample",
+    "head_quorum": "Logkeeper.Legacy.StreamHead.HeadQuorum"
+  }
+}
