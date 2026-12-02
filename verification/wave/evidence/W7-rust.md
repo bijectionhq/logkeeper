@@ -3,6 +3,7 @@
 - Commit: `142b918907eac526453744d410f9819b0212abd1`
 - Host: `sachas-mini-2`
 - Result: **passed**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W7/142b918907eac526453744d410f9819b0212abd1/W7-rust-nvy96pue/`
 
 | Command | Exit | Duration | Outcome | Log |
