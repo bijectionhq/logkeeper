@@ -47,6 +47,27 @@ theorem holder_eq_at_epoch {a b : Ballot} (epoch : a.epoch = b.epoch) (same : ho
   cases b
   simp_all
 
+/-- A-fresh keeps the projected session identifier unambiguous over all
+registered Writer events. -/
+theorem projected_session_unique {Session HolderInstance : Type}
+    {events : List (WriterEvent Session HolderInstance)} (discipline : WriterDiscipline events)
+    {first second : WriterEvent Session HolderInstance} (before : first ∈ events) (after : second ∈ events)
+    (same : sessionId first.sessionBallot.2 = sessionId second.sessionBallot.2) :
+    first.sessionBallot.1 = second.sessionBallot.1 := by
+  obtain ⟨identity, proposal⟩ := sessionId_projections same
+  exact discipline.fresh first before second after identity proposal
+
+/-- A-issue identifies a single issuing holder instance for each epoch and
+holder pair recorded in the contract. -/
+theorem projected_issuer_unique {Session HolderInstance : Type}
+    {events : List (WriterEvent Session HolderInstance)} (discipline : WriterDiscipline events)
+    {first second : Session} {firstHolder secondHolder : HolderInstance} {a b : Ballot}
+    (before : .issue first firstHolder a ∈ events) (after : .issue second secondHolder b ∈ events)
+    (epoch : a.epoch = b.epoch) (same : holder a = holder b) :
+    first = second ∧ firstHolder = secondHolder := by
+  cases holder_eq_at_epoch epoch same
+  exact discipline.oneIssuer before after
+
 def guard : Guard → Logkeeper.Contract.Guard
   | .none => .none
   | .quiet ms => .quiet ms
