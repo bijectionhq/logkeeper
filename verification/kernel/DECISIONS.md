@@ -59,3 +59,25 @@ was applied. It supersedes the "Owner decisions" and "launch checkpoint" wording
 - **Stretch link `link_gate_advance`.** If it is not attempted, deleting `RoundPublicationOrder` (C.4, E39) rests on `link_gate_release` and `link_gate_halt`.
 
 The completion checklist lives in the coordinator's wave directory. A lane reporting DONE ticks nothing by itself: the coordinator ticks items only against evidence on `origin/main`.
+
+## Joint decisions with RTDB (2026-12-02, RTDB kernel design B.9, applied as recommended)
+
+- **U3 (joint, RTDB) reopens LK U14: Writer seals carry a keeper quiet guard.** `seal` and the
+  `Promise` request gain `guard: Guard` with `enum Guard { None, Quiet { ms: u64 } }`. The keeper
+  rule becomes: accept a promise for ballot `b` iff `promised = none ∨ promised = b ∨
+  (b.tenure = Writer ∧ (guard = None ∨ idle_ms ≥ guard.ms)) ∨ idle_ms ≥ quiet_ms`. The Custody
+  rule of U14(d) is unchanged. A Writer seal with `Quiet{ms}` is refused as `Busy`/`Fenced` while
+  the stream committed within the last `ms`. That lets RTDB state its Multi takeover bound
+  (G14.2) as a theorem instead of a measurement. Safety (G2) is unaffected. This must be in
+  the Phase 2 kernel types: w2-types-keeper (`types.rs`, `kernel.rs` rule), w2-kwire (the
+  `Promise` field), w1-kernel (KK rules over the guard), w1-tlc (a guarded-seal scenario),
+  w6-machines-lean and w6-machines-rust (the `Seal` machine takes the guard), w7-takeover-lean
+  and w7-repair (liveness with the guard; the repairer always uses Custody), and
+  w5-contract-lean and w5-contract-rust (the `seal` signature).
+- **U15 (joint, RTDB) contract alignment.** (1) README G.5's line "Managed grants → `Lease`/`WriterRelease`
+  records" becomes "**`Release` records; no `Lease`**": RTDB keeps one `Release{to?, retire}`
+  record kind, and retirement is LK `End`. (2) RTDB adopts `replay_from` in its record envelope
+  (agrees with U7(c)). (3) Timed originals are ordinary RTDB batches authored by Bijection's
+  adapter, not an engine record kind. (4) **LK W9 owns only RTDB `rust/crates/journal-logkeeper/**`**
+  and exposes the adapter API. RTDB's W8 (the Codex Multi lane) owns every RTDB call site
+  listed in G.5.
