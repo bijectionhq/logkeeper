@@ -64,6 +64,33 @@ impl Pki {
         )
     }
 
+    /// Loopback kernel endpoint with a DNS name bound to the named keeper.
+    pub(super) fn kernel_keeper(&self, keeper: KeeperId, dir: &Path) -> io::Result<Credentials> {
+        let credentials = Credentials::from_directory(dir);
+        if credentials.certificate.exists() && credentials.private_key.exists() {
+            if !credentials.ca.is_file() {
+                std::fs::copy(self.ca(), &credentials.ca)?;
+            }
+            return Ok(credentials);
+        }
+        std::fs::create_dir_all(dir)?;
+        let key = KeyPair::generate().map_err(io::Error::other)?;
+        let uri = format!("urn:logkeeper:keeper:{}", uuid::Uuid::from_u128(keeper.0));
+        let mut params =
+            CertificateParams::new(vec![kernel_keeper_name(keeper)]).map_err(io::Error::other)?;
+        params
+            .subject_alt_names
+            .push(SanType::URI(uri.try_into().map_err(io::Error::other)?));
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let certificate = params
+            .signed_by(&key, &self.issuer)
+            .map_err(io::Error::other)?;
+        write_private(&credentials.private_key, key.serialize_pem().as_bytes())?;
+        std::fs::write(&credentials.certificate, certificate.pem())?;
+        std::fs::copy(self.ca(), &credentials.ca)?;
+        Ok(credentials)
+    }
+
     /// A client identity for `principal`, a `urn:logkeeper:client:NAME` URI,
     /// in `dir` as `certificate.pem`, `private-key.pem` and `ca.pem`.
     pub(super) fn client(&self, principal: &str, dir: &Path) -> io::Result<Credentials> {
@@ -93,6 +120,10 @@ impl Pki {
         std::fs::copy(self.ca(), &credentials.ca)?;
         Ok(credentials)
     }
+}
+
+pub(super) fn kernel_keeper_name(keeper: KeeperId) -> String {
+    format!("{}.logkeeper.test", uuid::Uuid::from_u128(keeper.0))
 }
 
 /// An Ed25519 private key as PKCS#8 v1 DER, from its 32-byte seed.

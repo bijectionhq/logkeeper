@@ -3,6 +3,8 @@
 mod authority;
 mod certification;
 mod holder;
+#[cfg(all(test, feature = "testing"))]
+mod tests;
 mod watch;
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
