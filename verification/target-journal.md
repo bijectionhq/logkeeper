@@ -1338,11 +1338,14 @@ non-equivocating authenticated proposers, as does writer-driven recovery.
 
 A commissioned roster binds two exact proposers, a funding commitment and an authenticated funding authority.
 Only a proposer in the current roster can acquire the writer grant or consume a named release.
-The incumbent can replace its standby while remaining in the roster and preserving the funding authority.
+The incumbent can establish the first funded roster or repeat it.
 The funding authority can replace both proposers after the incumbent's lease expires.
 A replacement settles the accepted cut before clearing the expired holder and preserves the logical generation until acquisition.
 The funding authority may pause writes at a settled cut while retaining the current grant and funding.
 The pause disables acquisition, renewal and appends until the funding authority resumes the exact pause or the stream closes permanently.
+The funding authority may replace an expired roster during its exact pause and advance its admission order while the replacement remains paused.
+Install support for replacement on every keeper, proposer, and proof reader before the first replacement.
+An exact replacement retry keeps its original elapsed sample and nonce.
 Only the designated funding authority can permanently close a funded stream.
 An administrative retry identifies its original command by the authenticated funding principal and operation ID across proposer restarts.
 A pause or resume advances the admission order recorded by the stream.

@@ -87,6 +87,7 @@ pub enum GrantChange {
     Recommission { roster: WriterRoster, elapsed: i64 },
     Pause { order: u64 },
     Resume { order: u64, pause: u128 },
+    ReplacePausedRoster { roster: WriterRoster, pause: u128, expected_order: u64, order: u64, elapsed: i64 },
 }
 
 /// The link's position and predecessor digest identify the ordered cut.
@@ -226,6 +227,12 @@ impl WriterGrant {
             {
                 Self { roster: Some(roster), ..self.close() }
             }
+            GrantChange::ReplacePausedRoster { roster, pause, expected_order, order, elapsed }
+                if is_funding_authority && self.pause == Some(pause) && self.admission_order == expected_order && order > expected_order
+                    && roster.authority == authority && self.expires.is_none_or(|expiry| elapsed > expiry) =>
+            {
+                Self { roster: Some(roster), pause: Some(pause), admission_order: order, ..self.close() }
+            }
             GrantChange::Pause { order }
                 if is_funding_authority && self.admission_order < order && self.pause.is_none() =>
             {
@@ -312,6 +319,14 @@ impl GrantTransition {
                 put_u64(out, order);
                 put_u128(out, pause);
             }
+            GrantChange::ReplacePausedRoster { roster, pause, expected_order, order, elapsed } => {
+                put_u8(out, 8);
+                roster.put(out);
+                put_u128(out, pause);
+                put_u64(out, expected_order);
+                put_u64(out, order);
+                put_u64(out, elapsed as u64);
+            }
         }
     }
 
@@ -343,6 +358,9 @@ impl GrantTransition {
             5 => GrantChange::Recommission { roster: WriterRoster::take(input)?, elapsed: input.u64()? as i64 },
             6 => GrantChange::Pause { order: input.u64()? },
             7 => GrantChange::Resume { order: input.u64()?, pause: input.u128()? },
+            8 => GrantChange::ReplacePausedRoster {
+                roster: WriterRoster::take(input)?, pause: input.u128()?, expected_order: input.u64()?, order: input.u64()?, elapsed: input.u64()? as i64,
+            },
             _ => return Err(ProofError::Encoding),
         };
         Ok(Self {

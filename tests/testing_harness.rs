@@ -1247,6 +1247,62 @@ async fn only_the_registered_funding_authority_can_replace_all_expired_candidate
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_pause_allows_the_administrator_to_replace_an_expired_roster_without_opening_it() {
+    use journal_history::{GrantChange, WriterRoster, funding_identity};
+    use logkeeper::stream::writer::GrantOutcome;
+
+    const ADMIN: &str = "urn:logkeeper:client:funding";
+    let cluster = Cluster::start(Options::new([APP, OTHER, ADMIN])).await.unwrap();
+    let primary = cluster.journal(APP).unwrap();
+    let standby = cluster.journal(OTHER).unwrap();
+    let replacement = cluster.journal(APP).unwrap();
+    let new_standby = cluster.journal(OTHER).unwrap();
+    let administrator = cluster.journal(ADMIN).unwrap();
+    let stream = stream_with(&primary, 1).await;
+    let cut = primary.stabilize(stream).await.unwrap();
+    let renew = GrantChange::Renew { expires: 100 };
+    assert!(matches!(primary.change_grant(&cut, 1, renew).await, Ok(GrantOutcome::Applied(_))));
+    let cut = primary.grant_cut(stream).await.unwrap();
+    let authority = funding_identity(&Identity::from_static(ADMIN));
+    let original = WriterRoster::new(primary.grant_actor(), standby.grant_actor(), [7; 32], authority).unwrap();
+    assert!(matches!(primary.change_grant(&cut, 2, GrantChange::SetRoster(original)).await, Ok(GrantOutcome::Applied(_))));
+    let cut = administrator.stabilize(stream).await.unwrap();
+    assert!(matches!(administrator.change_grant(&cut, 11, GrantChange::Pause { order: 20 }).await, Ok(GrantOutcome::Applied(_))));
+
+    let roster = WriterRoster::new(replacement.grant_actor(), new_standby.grant_actor(), [8; 32], authority).unwrap();
+    let replace = |pause, expected_order, elapsed| GrantChange::ReplacePausedRoster { roster, pause, expected_order, order: 21, elapsed };
+    let cut = standby.stabilize(stream).await.unwrap();
+    assert_eq!(standby.change_grant(&cut, 12, replace(11, 20, 101)).await, Ok(GrantOutcome::Changed));
+    let cut = administrator.stabilize(stream).await.unwrap();
+    for (operation, change) in [(13, replace(10, 20, 101)), (14, replace(11, 19, 101)), (15, replace(11, 20, 100))] {
+        assert_eq!(administrator.change_grant(&cut, operation, change).await, Ok(GrantOutcome::Changed));
+    }
+    let change = replace(11, 20, 101);
+    let GrantOutcome::Applied(prepared) = administrator.change_grant(&cut, 16, change).await.unwrap() else {
+        panic!("expected a closed replacement roster");
+    };
+    assert_eq!(prepared.roster, Some(roster));
+    assert_eq!(prepared.pause, Some(11));
+    assert_eq!(prepared.holder, None);
+    assert_eq!(prepared.admission_order, 21);
+
+    let acquire = GrantChange::Acquire { elapsed: 102, expires: 200, handoff: None };
+    let cut = replacement.stabilize(stream).await.unwrap();
+    assert_eq!(replacement.change_grant(&cut, 17, acquire).await, Ok(GrantOutcome::Changed));
+    let restarted = cluster.journal(ADMIN).unwrap();
+    let cut = restarted.stabilize(stream).await.unwrap();
+    assert_eq!(restarted.change_grant(&cut, 16, change).await, Ok(GrantOutcome::Applied(prepared)));
+    let delayed = GrantChange::ReplacePausedRoster { roster: original, pause: 11, expected_order: 20, order: 22, elapsed: 103 };
+    assert_eq!(restarted.change_grant(&cut, 18, delayed).await, Ok(GrantOutcome::Changed));
+    assert!(matches!(restarted.change_grant(&cut, 21, GrantChange::Resume { order: 22, pause: 11 }).await, Ok(GrantOutcome::Applied(_))));
+    let cut = primary.stabilize(stream).await.unwrap();
+    assert_eq!(primary.change_grant(&cut, 19, acquire).await, Ok(GrantOutcome::Changed));
+    let cut = replacement.stabilize(stream).await.unwrap();
+    assert!(matches!(replacement.change_grant(&cut, 20, acquire).await, Ok(GrantOutcome::Applied(_))));
+    assert_eq!(replacement.append(stream, Epoch(2), Lsn(2), vec![record("new roster")]).await, Ok(Lsn(2)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordered_pause_excludes_each_funded_writer_until_the_exact_pause_is_resumed() {
     use journal_history::{GrantChange, WriterRoster, funding_identity};
     use logkeeper::stream::writer::GrantOutcome;

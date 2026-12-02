@@ -174,7 +174,8 @@ impl Writer {
             let LinkKind::Grant(prior_command) = prior.kind else {
                 unreachable!()
             };
-            let same_authority = matches!(change, GrantChange::Recommission { .. } | GrantChange::Pause { .. } | GrantChange::Resume { .. })
+            let same_authority = matches!(change, GrantChange::Recommission { .. } | GrantChange::Pause { .. }
+                | GrantChange::Resume { .. } | GrantChange::ReplacePausedRoster { .. })
                 && links[..index].iter().rev().find_map(|link| match &link.kind {
                     LinkKind::Stabilize { identity, .. } => Some(identity),
                     _ => None,
