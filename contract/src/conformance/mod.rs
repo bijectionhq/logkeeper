@@ -9,6 +9,7 @@
 //! by seal before it serves requests.
 
 pub mod history;
+pub mod next;
 
 use crate::{
     Epoch, Genesis, Identity, Journal, JournalError::*, Lsn, Page, StreamId, reference::Limits,

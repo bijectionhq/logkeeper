@@ -1,0 +1,690 @@
+//! Conformance fixtures and histories for the next journal contract.
+
+pub mod history;
+
+use super::{Schedule, expect, one, within};
+use crate::{
+    next::{Epoch, Genesis, Journal, JournalError::*, Limits, Lsn, Mode, Result, StreamId, Tenure},
+    spec::{Mut, Obs, Session, Value},
+    timer::Sleep,
+};
+use bytes::Bytes;
+use history::{Op, Recorder};
+use std::{
+    future::{Future, poll_fn, ready},
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
+
+/// Use these limits in each fixture's genesis so all size and quota probes are small.
+pub const LIMITS: Limits = Limits {
+    max_record_bytes: 8,
+    max_append_bytes: 6,
+    quota_bytes: 16,
+};
+
+/// Three writers, a fresh handle from writer 0's identity, and a read-only credential
+/// exposed through a Journal handle to probe authorization.
+pub struct Clients {
+    pub writers: [Arc<dyn Journal>; 3],
+    pub restart: Arc<dyn Journal>,
+    pub unauthorized: Arc<dyn Journal>,
+}
+
+impl Clients {
+    fn writer(&self, index: usize) -> &dyn Journal {
+        &*self.writers[index]
+    }
+
+    async fn create(&self, genesis: &impl Fn(u128) -> Genesis, nonce: u128) -> StreamId {
+        let genesis = genesis(nonce);
+        let id = genesis.stream_id();
+        expect(
+            "genesis address",
+            self.writer(0).create(genesis).await,
+            Ok(id),
+        );
+        id
+    }
+}
+
+/// Runs C1–C7 and the directed and seeded checks using the reference clock.
+pub async fn run(clients: Clients, genesis: impl Fn(u128) -> Genesis) {
+    run_with_clock(clients, genesis, Sleep::new, |_| ready(Ok(()))).await;
+}
+
+/// Runs conformance with the fixture's clock and a ballot-preserving move hook.
+/// In-memory and file reference fixtures can supply a no-op move.
+pub async fn run_with_clock<Timer, Move>(
+    clients: Clients,
+    genesis: impl Fn(u128) -> Genesis,
+    sleep: impl Fn(Duration) -> Timer,
+    move_stream: impl Fn(StreamId) -> Move,
+) where
+    Timer: Future<Output = ()>,
+    Move: Future<Output = Result<()>>,
+{
+    within(
+        "next suite deadline",
+        Duration::from_secs(90),
+        &sleep,
+        async {
+            c1_activation_race(&clients, &genesis).await;
+            c2_commissioning_race(&clients, &genesis).await;
+            c3_competing_seal(&clients, &genesis).await;
+            c4_reseal_after_unavailable(&clients, &genesis).await;
+            c5_handoff_exactness(&clients, &genesis).await;
+            c6_lossless_cut(&clients, &genesis, &sleep).await;
+            c7_move_during_append(&clients, &genesis, &move_stream).await;
+            access(&clients, &genesis).await;
+            size_and_quota(&clients, &genesis).await;
+            for seed in 0..24 {
+                seeded(&clients, &genesis, seed).await;
+            }
+        },
+    )
+    .await;
+}
+
+async fn together<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (pin!(a), pin!(b));
+    let (mut a_out, mut b_out) = (None, None);
+    poll_fn(|cx| {
+        if a_out.is_none()
+            && let Poll::Ready(value) = a.as_mut().poll(cx)
+        {
+            a_out = Some(value);
+        }
+        if b_out.is_none()
+            && let Poll::Ready(value) = b.as_mut().poll(cx)
+        {
+            b_out = Some(value);
+        }
+        if a_out.is_some() && b_out.is_some() {
+            Poll::Ready((a_out.take().unwrap(), b_out.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn c1_activation_race(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let stream = clients.create(genesis, 1).await;
+    let attempt = |index, epoch, record| async move {
+        let writer = clients.writer(index);
+        writer.seal(stream, epoch).await?;
+        writer.append(stream, epoch, Lsn(1), one(record)).await
+    };
+    let (a, b) = together(attempt(0, Epoch(1), b"a"), attempt(1, Epoch(2), b"b")).await;
+    let expected = match (a, b) {
+        (Ok(Lsn(1)), Err(Fenced { .. } | Conflict { .. })) => b"a",
+        (Err(Fenced { .. } | Conflict { .. }), Ok(Lsn(1))) => b"b",
+        outcomes => panic!("C1 activation race: {outcomes:?}"),
+    };
+    let page = clients
+        .writer(2)
+        .read(stream, Lsn(1), 2, Duration::ZERO)
+        .await
+        .unwrap();
+    expect(
+        "C1 activation race",
+        page.records,
+        vec![(Lsn(1), Bytes::from_static(expected))],
+    );
+}
+
+async fn c2_commissioning_race(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let stream = clients.create(genesis, 2).await;
+    let ((a, b), c) = together(
+        together(
+            clients.writer(0).seal(stream, Epoch(1)),
+            clients.writer(1).seal(stream, Epoch(1)),
+        ),
+        clients.writer(2).seal(stream, Epoch(1)),
+    )
+    .await;
+    let winners: Vec<_> = [a, b, c]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, outcome)| match outcome {
+            Ok(Lsn(0)) => Some(index),
+            Err(Fenced { .. } | Unavailable) => None,
+            result => panic!("C2 commissioning race: {result:?}"),
+        })
+        .collect();
+    assert!(winners.len() <= 1, "C2 commissioning race: {winners:?}");
+    // If the equal epoch promises split across voters, a higher epoch recovers.
+    let (index, epoch) = if let Some(index) = winners.first() {
+        (*index, Epoch(1))
+    } else {
+        expect(
+            "C2 recovery",
+            clients.writer(0).seal(stream, Epoch(2)).await,
+            Ok(Lsn(0)),
+        );
+        (0, Epoch(2))
+    };
+    expect(
+        "C2 commissioned writer",
+        clients
+            .writer(index)
+            .append(stream, epoch, Lsn(1), one(b"c"))
+            .await,
+        Ok(Lsn(1)),
+    );
+}
+
+async fn c3_competing_seal(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let stream = clients.create(genesis, 3).await;
+    let (writer, competitor) = (clients.writer(0), clients.writer(1));
+    expect(
+        "C3 initial seal",
+        writer.seal(stream, Epoch(1)).await,
+        Ok(Lsn(0)),
+    );
+    expect(
+        "C3 competing seal",
+        competitor.seal(stream, Epoch(4)).await,
+        Ok(Lsn(0)),
+    );
+    let Err(Fenced { current, tenure }) = writer.seal(stream, Epoch(2)).await else {
+        panic!("C3 competing seal did not fence the older request");
+    };
+    expect(
+        "C3 witnessed fencing epoch",
+        (current, tenure),
+        (Epoch(4), Tenure::Writer),
+    );
+    expect(
+        "C3 next epoch",
+        writer.seal(stream, Epoch(current.0 + 1)).await,
+        Ok(Lsn(0)),
+    );
+}
+
+async fn c4_reseal_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let genesis = genesis(4);
+    let stream = genesis.stream_id();
+    let writer = clients.writer(0);
+    let recorder = Recorder::default();
+    let call = |op: Op| {
+        recorder.call(
+            stream,
+            session(0),
+            Tenure::Writer,
+            op.clone(),
+            op.call(writer, stream),
+        )
+    };
+    expect(
+        "recorded creation",
+        recorder.create(writer, session(0), genesis).await,
+        Ok(Value::Stream(stream)),
+    );
+    for (op, expected) in [
+        (Mut::Seal(Epoch(1)), Value::Position(Lsn(0))),
+        (
+            Mut::Append(Epoch(1), Lsn(1), one(b"c")),
+            Value::Position(Lsn(1)),
+        ),
+    ] {
+        expect("C4 setup", call(op.into()).await, Ok(expected));
+    }
+    let lost = Mut::Seal(Epoch(1)).into();
+    recorder
+        .call(stream, session(0), Tenure::Writer, lost, async {
+            let _ = writer.seal(stream, Epoch(1)).await;
+            Err(Unavailable)
+        })
+        .await
+        .unwrap_err();
+    expect(
+        "C4 re-seal after Unavailable",
+        call(Mut::Seal(Epoch(1)).into()).await,
+        Ok(Value::Position(Lsn(1))),
+    );
+    let view = writer.head(stream, Mode::Linearizable).await.unwrap();
+    assert!(view.mine, "C4 re-seal fenced its own session");
+    recorder.check("C4 lost reply", LIMITS);
+}
+
+async fn c5_handoff_exactness(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let stream = clients.create(genesis, 5).await;
+    let (writer, next) = (clients.writer(0), clients.writer(1));
+    expect(
+        "C5 initial seal",
+        writer.seal(stream, Epoch(1)).await,
+        Ok(Lsn(0)),
+    );
+    expect(
+        "C5 staged write",
+        writer.append(stream, Epoch(1), Lsn(1), one(b"c")).await,
+        Ok(Lsn(1)),
+    );
+    expect(
+        "C5 handoff exactness",
+        next.seal(stream, Epoch(2)).await,
+        Ok(Lsn(1)),
+    );
+    expect(
+        "C5 staged restore",
+        next.read(stream, Lsn(1), 2, Duration::ZERO)
+            .await
+            .unwrap()
+            .records,
+        vec![(Lsn(1), Bytes::from_static(b"c"))],
+    );
+    expect(
+        "same bytes at a different epoch conflict",
+        next.append(stream, Epoch(2), Lsn(1), one(b"c")).await,
+        Err(Conflict { head: Lsn(1) }),
+    );
+}
+
+async fn c6_lossless_cut<Timer: Future<Output = ()>>(
+    clients: &Clients,
+    genesis: &impl Fn(u128) -> Genesis,
+    sleep: &impl Fn(Duration) -> Timer,
+) {
+    let stream = clients.create(genesis, 6).await;
+    let (writer, next) = (clients.writer(0), clients.writer(1));
+    expect(
+        "C6 initial seal",
+        writer.seal(stream, Epoch(1)).await,
+        Ok(Lsn(0)),
+    );
+    expect(
+        "lossless end",
+        writer.end(stream, Epoch(1), Lsn(1)).await,
+        Err(Conflict { head: Lsn(0) }),
+    );
+    expect(
+        "C6 write after refused cut",
+        writer.append(stream, Epoch(1), Lsn(1), one(b"c")).await,
+        Ok(Lsn(1)),
+    );
+    expect(
+        "trim stays below the head",
+        writer.trim(stream, Epoch(1), Lsn(2)).await,
+        Err(Conflict { head: Lsn(1) }),
+    );
+    expect("C6 end", writer.end(stream, Epoch(1), Lsn(1)).await, Ok(()));
+    expect(
+        "C6 idempotent end",
+        writer.end(stream, Epoch(1), Lsn(1)).await,
+        Ok(()),
+    );
+    expect(
+        "lossless end",
+        writer.append(stream, Epoch(1), Lsn(2), one(b"c")).await,
+        Err(Ended { size: Lsn(1) }),
+    );
+    expect(
+        "abandon",
+        next.create(genesis(6)).await,
+        Err(Ended { size: Lsn(1) }),
+    );
+    expect(
+        "C6 seal after end",
+        next.seal(stream, Epoch(2)).await,
+        Ok(Lsn(1)),
+    );
+    let observed = next.head(stream, Mode::Linearizable).await.unwrap();
+    assert!(observed.ended, "C6 ended view");
+    expect(
+        "C6 trim after end",
+        next.trim(stream, Epoch(2), Lsn(1)).await,
+        Ok(()),
+    );
+    let page = within(
+        "ended read does not wait",
+        Duration::from_secs(2),
+        sleep,
+        next.read(stream, Lsn(2), 1, Duration::from_secs(30)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        page.ended && page.records.is_empty(),
+        "C6 terminal page: {page:?}"
+    );
+}
+
+async fn c7_move_during_append<Move: Future<Output = Result<()>>>(
+    clients: &Clients,
+    genesis: &impl Fn(u128) -> Genesis,
+    move_stream: &impl Fn(StreamId) -> Move,
+) {
+    let (plain, moving) = (
+        clients.create(genesis, 7).await,
+        clients.create(genesis, 8).await,
+    );
+    let writer = clients.writer(0);
+    for stream in [plain, moving] {
+        expect(
+            "C7 initial seal",
+            writer.seal(stream, Epoch(1)).await,
+            Ok(Lsn(0)),
+        );
+        expect(
+            "C7 seed",
+            writer.append(stream, Epoch(1), Lsn(1), one(b"a")).await,
+            Ok(Lsn(1)),
+        );
+    }
+    let append = |stream| {
+        writer.append(
+            stream,
+            Epoch(1),
+            Lsn(2),
+            vec![Bytes::from_static(b"b"), Bytes::from_static(b"c")],
+        )
+    };
+    let expected = append(plain).await;
+    let (observed, movement) = together(append(moving), move_stream(moving)).await;
+    expect("C7 move", movement, Ok(()));
+    expect("C7 move preserves the append result", observed, expected);
+    expect(
+        "C7 move preserves the committed page",
+        writer.read(moving, Lsn(1), 3, Duration::ZERO).await,
+        writer.read(plain, Lsn(1), 3, Duration::ZERO).await,
+    );
+}
+
+async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let stream = clients.create(genesis, 9).await;
+    let (writer, restart, reader) = (clients.writer(0), &*clients.restart, &*clients.unauthorized);
+    expect(
+        "same session seal",
+        writer.seal(stream, Epoch(1)).await,
+        Ok(Lsn(0)),
+    );
+    expect(
+        "restarted session is fenced",
+        restart.seal(stream, Epoch(1)).await,
+        Err(Fenced {
+            current: Epoch(1),
+            tenure: Tenure::Writer,
+        }),
+    );
+    expect(
+        "reader cannot mutate",
+        reader.create(genesis(9)).await,
+        Err(Unauthorized),
+    );
+    expect(
+        "reader cannot mutate",
+        reader.seal(stream, Epoch(2)).await,
+        Err(Unauthorized),
+    );
+    expect(
+        "reader cannot mutate",
+        reader.append(stream, Epoch(1), Lsn(1), one(b"r")).await,
+        Err(Unauthorized),
+    );
+    expect(
+        "reader cannot mutate",
+        reader.trim(stream, Epoch(1), Lsn(0)).await,
+        Err(Unauthorized),
+    );
+    expect(
+        "reader cannot mutate",
+        reader.end(stream, Epoch(1), Lsn(0)).await,
+        Err(Unauthorized),
+    );
+    let v = writer.head(stream, Mode::Linearizable).await.unwrap();
+    assert!(v.mine, "writer confirmation: {v:?}");
+    expect("handoff", restart.seal(stream, Epoch(2)).await, Ok(Lsn(0)));
+    let v = writer.head(stream, Mode::Linearizable).await.unwrap();
+    assert!(!v.mine, "writer confirmation: {v:?}");
+}
+
+async fn size_and_quota(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+    let stream = clients.create(genesis, 10).await;
+    let writer = clients.writer(0);
+    let epoch = Epoch(1);
+    writer.seal(stream, epoch).await.unwrap();
+    expect(
+        "lone record",
+        writer.append(stream, epoch, Lsn(1), one(b"12345678")).await,
+        Ok(Lsn(1)),
+    );
+    expect(
+        "retained view",
+        writer
+            .head(stream, Mode::Linearizable)
+            .await
+            .unwrap()
+            .retained_bytes,
+        Some(8),
+    );
+    let batch = vec![Bytes::from_static(b"1234"), Bytes::from_static(b"5678")];
+    expect(
+        "batch byte limit",
+        writer.append(stream, epoch, Lsn(2), batch).await,
+        Err(TooLarge {
+            max: LIMITS.max_append_bytes,
+        }),
+    );
+    expect(
+        "full quota setup",
+        writer.append(stream, epoch, Lsn(2), one(b"abcdefgh")).await,
+        Ok(Lsn(2)),
+    );
+    expect(
+        "full quota",
+        writer.append(stream, epoch, Lsn(3), one(b"x")).await,
+        Err(Full),
+    );
+    expect(
+        "Full cannot commit a record",
+        writer.head(stream, Mode::Linearizable).await.unwrap().head,
+        Lsn(2),
+    );
+    expect(
+        "trim frees quota",
+        writer.trim(stream, epoch, Lsn(1)).await,
+        Ok(()),
+    );
+    expect(
+        "retained view",
+        writer
+            .head(stream, Mode::Linearizable)
+            .await
+            .unwrap()
+            .retained_bytes,
+        Some(8),
+    );
+    expect(
+        "trim frees quota",
+        writer.append(stream, epoch, Lsn(3), one(b"y")).await,
+        Ok(Lsn(3)),
+    );
+    let ack = clients
+        .writer(1)
+        .head(stream, Mode::Acknowledged)
+        .await
+        .unwrap();
+    assert!(
+        ack.head >= Lsn(3) && !ack.mine,
+        "cold head after writer loss: {ack:?}"
+    );
+}
+
+fn session(index: usize) -> Session {
+    Session {
+        proposal: index as u128 + 1,
+        may_write: true,
+    }
+}
+
+async fn round(
+    clients: &Clients,
+    recorder: &Recorder,
+    stream: StreamId,
+    operations: impl IntoIterator<Item = (usize, Op)>,
+    schedule: &mut Schedule,
+) -> Vec<Result<Value>> {
+    let mut pending = Vec::new();
+    for (client, op) in operations {
+        let event = recorder.begin();
+        let future = op.call(clients.writer(client), stream);
+        pending.push((event, session(client), op, future, None));
+    }
+    let mut order: Vec<_> = (0..pending.len()).collect();
+    poll_fn(|cx| {
+        schedule.shuffle(&mut order);
+        for &index in &order {
+            let (event, session, op, call, result) = &mut pending[index];
+            if result.is_none()
+                && let Poll::Ready(value) = call.as_mut().poll(cx)
+            {
+                recorder.finish(
+                    stream,
+                    *event,
+                    *session,
+                    Tenure::Writer,
+                    op.clone(),
+                    value.clone(),
+                );
+                *result = Some(value);
+            }
+        }
+        if pending.iter().all(|(_, _, _, _, result)| result.is_some()) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    pending
+        .into_iter()
+        .map(|(.., result)| result.unwrap())
+        .collect()
+}
+
+async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64) {
+    let genesis = genesis(100 + u128::from(seed));
+    let stream = genesis.stream_id();
+    let recorder = Recorder::default();
+    let mut schedule = Schedule(seed);
+    let mut owner = 0;
+    let mut head = Lsn(1);
+    expect(
+        "seeded creation",
+        recorder
+            .create(clients.writer(owner), session(owner), genesis)
+            .await,
+        Ok(Value::Stream(stream)),
+    );
+    for (op, expected) in [
+        (Mut::Seal(Epoch(1)), Value::Position(Lsn(0))),
+        (
+            Mut::Append(Epoch(1), head, one(b"s")),
+            Value::Position(head),
+        ),
+    ] {
+        let op = Op::from(op);
+        let result = recorder
+            .call(
+                stream,
+                session(owner),
+                Tenure::Writer,
+                op.clone(),
+                op.call(clients.writer(owner), stream),
+            )
+            .await;
+        expect("seed setup", result, Ok(expected));
+    }
+
+    for phase in 1..=3 {
+        let epoch = Epoch(phase + 1);
+        let mut challengers = [(owner + 1) % 3, (owner + 2) % 3];
+        schedule.shuffle(&mut challengers);
+        let [first, second] = challengers;
+        let old_owner = owner;
+        let results = round(
+            clients,
+            &recorder,
+            stream,
+            [
+                (first, Mut::Seal(epoch).into()),
+                (second, Mut::Seal(epoch).into()),
+                (
+                    owner,
+                    Mut::Append(Epoch(phase), Lsn(head.0 + 1), one(b"old")).into(),
+                ),
+                (first, Obs::Head(Mode::Linearizable).into()),
+                (second, Obs::Read(head, 2).into()),
+            ],
+            &mut schedule,
+        )
+        .await;
+        if let Some((index, size)) = results[..2].iter().enumerate().find_map(|(i, r)| {
+            if let Ok(Value::Position(size)) = r {
+                Some((i, *size))
+            } else {
+                None
+            }
+        }) {
+            owner = challengers[index];
+            head = head.max(size);
+            if let Ok(Value::Position(ack)) = results[2] {
+                head = head.max(ack);
+            }
+        } else {
+            // A split equal-epoch promise race leaves no winner. The checker
+            // still records it, and the next phase tries a higher epoch.
+            owner = old_owner;
+            continue;
+        }
+        let next = Lsn(head.0 + 1);
+        let count = (schedule.next() % 4 + 1) as usize;
+        let batch: Vec<_> = (0..count)
+            .map(|record| Bytes::from(vec![seed as u8, phase as u8 + record as u8]))
+            .collect();
+        let retry = if schedule.next() % 2 == 0 {
+            batch.clone()
+        } else {
+            one(b"d")
+        };
+        let observed = Lsn(1 + schedule.next() % head.0);
+        let results = round(
+            clients,
+            &recorder,
+            stream,
+            [
+                (owner, Mut::Append(epoch, next, batch).into()),
+                (owner, Mut::Append(epoch, next, retry).into()),
+                (owner, Mut::Trim(epoch, head).into()),
+                ((owner + 1) % 3, Obs::Read(observed, 3).into()),
+                ((owner + 2) % 3, Obs::Head(Mode::Acknowledged).into()),
+            ],
+            &mut schedule,
+        )
+        .await;
+        for result in &results[..2] {
+            if let Ok(Value::Position(ack)) = result {
+                head = head.max(*ack);
+            }
+        }
+    }
+    round(
+        clients,
+        &recorder,
+        stream,
+        [
+            (1, Obs::Head(Mode::Acknowledged).into()),
+            (2, Obs::Read(head, 2).into()),
+        ],
+        &mut schedule,
+    )
+    .await;
+    recorder.check(&format!("seeded next conformance ({seed})"), LIMITS);
+}
+
+#[cfg(test)]
+mod tests;

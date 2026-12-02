@@ -94,7 +94,7 @@ pub fn decide_seal(sealed: Option<(u64, u128)>, epoch: u64, proposal: u128) -> S
         empty: count == 0,
         count: count > 4096,
         record: any_record_too_large,
-        batch: count > 1 && total > max_append_bytes,
+        batch: count > 1 && total as int > max_append_bytes as int,
     }
 ))]
 pub fn arg_ok(
@@ -139,11 +139,11 @@ pub fn decide_put(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires head < u64::MAX,
     ensures out == if !held { TrimDecision::Fenced }
         else if through > head { TrimDecision::Conflict }
         else if floor > through { TrimDecision::Advance(floor) }
-        else { TrimDecision::Advance((through + 1) as u64) }
+        else if through < 18446744073709551615 { TrimDecision::Advance((through + 1) as u64) }
+        else { TrimDecision::Conflict }
 ))]
 pub fn decide_trim(held: bool, through: u64, floor: u64, head: u64) -> TrimDecision {
     if !held {

@@ -1,0 +1,729 @@
+//! History checking for the next contract. Dead ends are memoized by placed
+//! steps, model state and the obligations created by failed batches and adoption.
+
+use crate::{
+    next::{BoxFuture, Epoch, Genesis, Journal, JournalError, Lsn, Mode, Result, StreamId, Tenure},
+    spec::{self, Decision, Holder, Limits, Mut, Obs, Session, Stream, Value},
+};
+use std::{collections::HashSet, future::Future, time::Duration};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Mutation(Mut),
+    Observation(Obs),
+}
+
+impl From<Mut> for Op {
+    fn from(mutation: Mut) -> Self {
+        Self::Mutation(mutation)
+    }
+}
+
+impl From<Obs> for Op {
+    fn from(observation: Obs) -> Self {
+        Self::Observation(observation)
+    }
+}
+
+impl Op {
+    pub fn call<'a>(
+        &self,
+        journal: &'a dyn Journal,
+        stream: StreamId,
+    ) -> BoxFuture<'a, Result<Value>> {
+        match self {
+            Self::Mutation(Mut::Create(_)) => {
+                panic!("record creation with Recorder::create and the genesis")
+            }
+            Self::Mutation(Mut::Seal(epoch)) => {
+                let call = journal.seal(stream, *epoch);
+                Box::pin(async move { call.await.map(Value::Position) })
+            }
+            Self::Mutation(Mut::Append(epoch, at, records)) => {
+                let call = journal.append(stream, *epoch, *at, records.clone());
+                Box::pin(async move { call.await.map(Value::Position) })
+            }
+            Self::Mutation(Mut::Trim(epoch, through)) => {
+                let call = journal.trim(stream, *epoch, *through);
+                Box::pin(async move { call.await.map(|()| Value::Unit) })
+            }
+            Self::Mutation(Mut::End(epoch, size)) => {
+                let call = journal.end(stream, *epoch, *size);
+                Box::pin(async move { call.await.map(|()| Value::Unit) })
+            }
+            Self::Observation(Obs::Head(mode)) => {
+                let call = journal.head(stream, *mode);
+                Box::pin(async move { call.await.map(Value::View) })
+            }
+            Self::Observation(Obs::Read(from, max)) => {
+                let call = journal.read(stream, *from, *max, Duration::ZERO);
+                Box::pin(async move { call.await.map(Value::Page) })
+            }
+        }
+    }
+}
+
+/// One operation. Sessions are stable labels for handles, including across
+/// overlapping calls. Invocation and response share one event order.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub session: Session,
+    pub tenure: Tenure,
+    pub op: Op,
+    pub invocation: usize,
+    pub response: usize,
+    pub result: Result<Value>,
+}
+
+impl Call {
+    fn holder(&self) -> Holder {
+        match self.tenure {
+            Tenure::Writer => self.session.holder(),
+            Tenure::Custody => Holder::Custody(self.session.proposal),
+        }
+    }
+
+    fn unknown(&self) -> bool {
+        self.result.as_ref().is_err_and(spec::unknown)
+    }
+
+    fn seal(&self) -> Option<Epoch> {
+        match self.op {
+            Op::Mutation(Mut::Seal(epoch)) => Some(epoch),
+            _ => None,
+        }
+    }
+
+    fn acknowledges(&self) -> Option<Lsn> {
+        match (&self.op, &self.result) {
+            (Op::Mutation(Mut::Append(..)), Ok(Value::Position(position))) => Some(*position),
+            _ => None,
+        }
+    }
+}
+
+/// Checks a single stream's history from creation. Unknown mutations can
+/// complete after returning. An unknown batch may place only a prefix.
+pub fn linearizable(calls: &[Call], limits: Limits) -> bool {
+    check(calls, limits, Rules::default())
+}
+
+#[derive(Clone, Copy)]
+struct Rules {
+    realtime: bool,
+    effects: bool,
+    adoption: bool,
+    returned_seals: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            realtime: true,
+            effects: true,
+            adoption: true,
+            returned_seals: true,
+        }
+    }
+}
+
+struct Step {
+    call: Call,
+    source: usize,
+    previous: Option<usize>,
+    predecessors: Mask,
+    fence_hint: bool,
+}
+
+fn split(calls: &[Call], limits: &Limits, rules: Rules) -> Option<Vec<Step>> {
+    let mut steps = Vec::new();
+    for (source, call) in calls.iter().enumerate() {
+        if call.invocation > call.response {
+            return None;
+        }
+        if call.tenure == Tenure::Custody && (call.seal().is_none() || !call.unknown()) {
+            return None;
+        }
+        if let (Op::Observation(Obs::Head(Mode::Acknowledged)), Ok(Value::View(v))) =
+            (&call.op, &call.result)
+            && calls.iter().any(|other| {
+                other.response < call.invocation && other.acknowledges().is_some_and(|p| p > v.head)
+            })
+        {
+            return None;
+        }
+
+        let start = steps.len();
+        if let Op::Mutation(Mut::Append(epoch, at, records)) = &call.op {
+            let last = spec::valid_batch(limits, *at, records);
+            if let Ok(value) = &call.result
+                && last.is_none_or(|last| *value != Value::Position(last))
+            {
+                return None;
+            }
+            if records.len() > 1 && last.is_some() && (call.result.is_ok() || call.unknown()) {
+                for (offset, record) in records.iter().enumerate() {
+                    let position = Lsn(at.0 + offset as u64);
+                    let part = Call {
+                        session: call.session,
+                        tenure: call.tenure,
+                        op: Mut::Append(*epoch, position, vec![record.clone()]).into(),
+                        invocation: call.invocation,
+                        response: call.response,
+                        result: if call.result.is_ok() {
+                            Ok(Value::Position(position))
+                        } else {
+                            call.result.clone()
+                        },
+                    };
+                    steps.push(Step {
+                        call: part,
+                        source,
+                        previous: (offset > 0).then(|| start + offset - 1),
+                        predecessors: Mask::default(),
+                        fence_hint: false,
+                    });
+                }
+                continue;
+            }
+        }
+        let fence_hint = match (&call.op, &call.result) {
+            (Op::Mutation(mutation), Err(JournalError::Fenced { current, tenure })) => {
+                mutation.epoch().is_some_and(|epoch| *current >= epoch)
+                    && calls.iter().any(|other| {
+                        other.invocation < call.response
+                            && other.tenure == *tenure
+                            && other.seal() == Some(*current)
+                    })
+            }
+            _ => false,
+        };
+        steps.push(Step {
+            call: call.clone(),
+            source,
+            previous: None,
+            predecessors: Mask::default(),
+            fence_hint,
+        });
+    }
+
+    let intervals: Vec<_> = steps
+        .iter()
+        .map(|step| (step.call.response, step.call.unknown()))
+        .collect();
+    for step in &mut steps {
+        let mut predecessors = Mask::empty(intervals.len());
+        if let Some(previous) = step.previous {
+            predecessors.insert(previous);
+        }
+        if rules.realtime {
+            for (index, (response, unknown)) in intervals.iter().enumerate() {
+                if !unknown && *response < step.call.invocation {
+                    predecessors.insert(index);
+                }
+            }
+        }
+        step.predecessors = predecessors;
+    }
+    Some(steps)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Mask(Vec<u64>);
+
+impl Mask {
+    fn empty(bits: usize) -> Self {
+        Self(vec![0; bits.div_ceil(64)])
+    }
+
+    fn insert(&mut self, bit: usize) {
+        self.0[bit / 64] |= 1 << (bit % 64);
+    }
+
+    fn contains(&self, bit: usize) -> bool {
+        self.0[bit / 64] & (1 << (bit % 64)) != 0
+    }
+
+    fn includes(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a & b == *b)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct State {
+    stream: Stream,
+    /// Once an unknown append omits a record, it must omit every later record.
+    stopped: Mask,
+    /// The next placed operation must be another adoption or a higher seal.
+    adopted: Option<Epoch>,
+    returned_seal: Option<Epoch>,
+}
+
+impl State {
+    fn changed(&self, delta: Option<spec::Delta>) -> Option<Self> {
+        let mut next = self.clone();
+        if let Some(delta) = delta
+            && !spec::apply(&mut next.stream, delta)
+        {
+            return None;
+        }
+        Some(next)
+    }
+}
+
+struct Search {
+    limits: Limits,
+    steps: Vec<Step>,
+    rules: Rules,
+    dead: HashSet<(Mask, State)>,
+}
+
+fn check(calls: &[Call], limits: Limits, rules: Rules) -> bool {
+    let Some(steps) = split(calls, &limits, rules) else {
+        return false;
+    };
+    let placed = Mask::empty(steps.len());
+    let state = State {
+        stream: Stream::Absent,
+        stopped: Mask::empty(calls.len()),
+        adopted: None,
+        returned_seal: None,
+    };
+    Search {
+        limits,
+        steps,
+        rules,
+        dead: HashSet::new(),
+    }
+    .visit(placed, state)
+}
+
+type Key = (Mask, State);
+
+struct Frame {
+    key: Key,
+    next_step: usize,
+    choices: Vec<Key>,
+}
+
+impl Frame {
+    fn new(key: Key) -> Self {
+        Self {
+            key,
+            next_step: 0,
+            choices: Vec::new(),
+        }
+    }
+}
+
+impl Search {
+    fn visit(&mut self, placed: Mask, state: State) -> bool {
+        let mut path = vec![Frame::new((placed, state))];
+        while !path.is_empty() {
+            if path.len() > self.steps.len() && path.last().unwrap().key.1.adopted.is_none() {
+                return true;
+            }
+            let frame = path.last_mut().unwrap();
+            if let Some(key) = self.next_choice(frame) {
+                if !self.dead.contains(&key) {
+                    path.push(Frame::new(key));
+                }
+            } else {
+                self.dead.insert(path.pop().unwrap().key);
+            }
+        }
+        false
+    }
+
+    fn next_choice(&self, frame: &mut Frame) -> Option<Key> {
+        loop {
+            if let Some(choice) = frame.choices.pop() {
+                return Some(choice);
+            }
+            let index = frame.next_step;
+            let step = self.steps.get(index)?;
+            frame.next_step += 1;
+            let (placed, state) = &frame.key;
+            if placed.contains(index) || !placed.includes(&step.predecessors) {
+                continue;
+            }
+            let candidates = self.place(step, state);
+            if !candidates.is_empty() {
+                let mut next = placed.clone();
+                next.insert(index);
+                frame.choices = candidates
+                    .into_iter()
+                    .rev()
+                    .map(|state| (next.clone(), state))
+                    .collect();
+            }
+        }
+    }
+
+    fn place(&self, step: &Step, state: &State) -> Vec<State> {
+        let call = &step.call;
+        let Op::Mutation(mutation) = &call.op else {
+            let Op::Observation(obs) = &call.op else {
+                unreachable!()
+            };
+            return (state.adopted.is_none()
+                && spec::permits(&state.stream, &call.session, obs, &call.result))
+            .then(|| state.clone())
+            .into_iter()
+            .collect();
+        };
+
+        let may_place = state
+            .adopted
+            .is_none_or(|adopted| call.seal().is_some_and(|epoch| epoch > adopted));
+        let unknown = call.unknown();
+        let skipped = unknown && state.stopped.contains(step.source);
+        let mut candidates = Vec::with_capacity(3);
+        if may_place && !skipped && (!unknown || self.rules.effects) {
+            let decision = spec::decide_as(
+                &self.limits,
+                &state.stream,
+                call.session,
+                call.holder(),
+                mutation,
+                None,
+            );
+            match &call.result {
+                Ok(value) => {
+                    if let Some((actual, delta)) = decision.success
+                        && actual == *value
+                        && let Some(mut next) = state.changed(delta)
+                    {
+                        next.adopted = None;
+                        next.returned_seal = next.returned_seal.max(call.seal());
+                        candidates.push(next);
+                    }
+                }
+                Err(_) if unknown => {
+                    if let Some((_, delta)) = decision.success
+                        && let Some(mut next) = state.changed(delta)
+                    {
+                        next.adopted = None;
+                        candidates.push(next);
+                    }
+                }
+                Err(error) if state.adopted.is_none() && permits_refusal(step, decision, error) => {
+                    candidates.push(state.clone());
+                }
+                Err(_) => {}
+            }
+        }
+
+        if unknown {
+            if self.rules.effects
+                && self.rules.adoption
+                && !skipped
+                && call.seal().is_none()
+                && let Some(epoch) = mutation.epoch()
+                && (!self.rules.returned_seals || state.returned_seal.is_none_or(|e| e <= epoch))
+                && state
+                    .stream
+                    .live()
+                    .is_some_and(|live| live.seals.contains(&(epoch, call.session.holder())))
+            {
+                let decision = spec::decide_as(
+                    &self.limits,
+                    &state.stream,
+                    call.session,
+                    call.holder(),
+                    mutation,
+                    Some(epoch),
+                );
+                if let Some((_, delta)) = decision.success
+                    && let Some(mut next) = state.changed(delta)
+                {
+                    next.adopted = next.adopted.max(Some(epoch));
+                    candidates.push(next);
+                }
+            }
+
+            // Omitting an unknown step does not interrupt an adoption block.
+            let mut next = state.clone();
+            if matches!(mutation, Mut::Append(..)) {
+                next.stopped.insert(step.source);
+            }
+            candidates.push(next);
+        }
+        candidates
+    }
+}
+
+fn permits_refusal(step: &Step, decision: Decision, error: &JournalError) -> bool {
+    match error {
+        JournalError::Fenced { .. } => {
+            step.fence_hint
+                && decision
+                    .refusals
+                    .iter()
+                    .any(|reason| matches!(reason, JournalError::Fenced { .. }))
+        }
+        JournalError::Conflict { .. } if matches!(&step.call.op, Op::Mutation(Mut::Append(_, _, records)) if records.is_empty()) => {
+            true
+        }
+        _ => decision.refusals.contains(error),
+    }
+}
+
+/// Records operations that may overlap on one or several streams. The checker
+/// runs each stream from its own creation.
+#[derive(Default)]
+pub struct Recorder {
+    clock: std::sync::atomic::AtomicUsize,
+    calls: std::sync::Mutex<std::collections::BTreeMap<StreamId, Vec<Call>>>,
+}
+
+impl Recorder {
+    pub fn begin(&self) -> usize {
+        self.clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn finish(
+        &self,
+        stream: StreamId,
+        invocation: usize,
+        session: Session,
+        tenure: Tenure,
+        op: Op,
+        result: Result<Value>,
+    ) {
+        let response = self.begin();
+        self.calls
+            .lock()
+            .unwrap()
+            .entry(stream)
+            .or_default()
+            .push(Call {
+                session,
+                tenure,
+                op,
+                invocation,
+                response,
+                result,
+            });
+    }
+
+    pub async fn call(
+        &self,
+        stream: StreamId,
+        session: Session,
+        tenure: Tenure,
+        op: Op,
+        future: impl Future<Output = Result<Value>>,
+    ) -> Result<Value> {
+        let invocation = self.begin();
+        let result = future.await;
+        self.finish(stream, invocation, session, tenure, op, result.clone());
+        result
+    }
+
+    pub async fn create(
+        &self,
+        journal: &dyn Journal,
+        session: Session,
+        genesis: Genesis,
+    ) -> Result<Value> {
+        let stream = genesis.stream_id();
+        self.call(
+            stream,
+            session,
+            Tenure::Writer,
+            Mut::Create(stream).into(),
+            async { journal.create(genesis).await.map(Value::Stream) },
+        )
+        .await
+    }
+
+    pub fn check(&self, name: &str, limits: Limits) {
+        self.check_impl(name, limits, true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_linearizable(&self, name: &str, limits: Limits) {
+        self.check_impl(name, limits, false);
+    }
+
+    fn check_impl(&self, name: &str, limits: Limits, export: bool) {
+        let _ = export;
+        for (stream, calls) in &*self.calls.lock().unwrap() {
+            let good = linearizable(calls, limits);
+            assert!(
+                good,
+                "{name}: stream {stream:?} has no legal order for {calls:#?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        next::{Page, View},
+        spec::Value,
+    };
+    use bytes::Bytes;
+
+    const LIMITS: Limits = crate::conformance::next::LIMITS;
+    const STREAM: StreamId = StreamId(30);
+    const FIRST: Session = Session {
+        proposal: 1,
+        may_write: true,
+    };
+    const SECOND: Session = Session {
+        proposal: 2,
+        may_write: true,
+    };
+    const THIRD: Session = Session {
+        proposal: 3,
+        may_write: true,
+    };
+
+    fn call(session: Session, invocation: usize, op: impl Into<Op>, result: Result<Value>) -> Call {
+        Call {
+            session,
+            tenure: Tenure::Writer,
+            op: op.into(),
+            invocation,
+            response: invocation + 1,
+            result,
+        }
+    }
+
+    fn setup() -> Vec<Call> {
+        vec![
+            call(FIRST, 0, Mut::Create(STREAM), Ok(Value::Stream(STREAM))),
+            call(FIRST, 2, Mut::Seal(Epoch(1)), Ok(Value::Position(Lsn(0)))),
+        ]
+    }
+
+    fn view(epoch: u64) -> Result<Value> {
+        Ok(Value::View(View {
+            head: Lsn(0),
+            floor: Lsn(1),
+            epoch: Some(Epoch(epoch)),
+            tenure: Some(Tenure::Writer),
+            mine: true,
+            ended: false,
+            retained_bytes: Some(0),
+        }))
+    }
+
+    #[test]
+    fn control_nc_k1() {
+        let mut history = setup();
+        history.extend([
+            call(
+                FIRST,
+                4,
+                Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
+                Ok(Value::Position(Lsn(1))),
+            ),
+            call(FIRST, 6, Obs::Head(Mode::Linearizable), view(1)),
+        ]);
+        assert!(!linearizable(&history, LIMITS));
+        assert!(check(
+            &history,
+            LIMITS,
+            Rules {
+                realtime: false,
+                ..Rules::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn control_nc_k2() {
+        let mut history = setup();
+        history.extend([
+            call(
+                FIRST,
+                4,
+                Mut::Append(
+                    Epoch(1),
+                    Lsn(1),
+                    vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+                ),
+                Err(JournalError::Unavailable),
+            ),
+            call(
+                FIRST,
+                6,
+                Obs::Read(Lsn(1), 2),
+                Ok(Value::Page(Page {
+                    floor: Lsn(1),
+                    head: Lsn(1),
+                    ended: false,
+                    records: vec![(Lsn(1), Bytes::from_static(b"a"))],
+                })),
+            ),
+        ]);
+        assert!(linearizable(&history, LIMITS));
+        assert!(!check(
+            &history,
+            LIMITS,
+            Rules {
+                effects: false,
+                ..Rules::default()
+            }
+        ));
+    }
+
+    fn adoption(earlier_higher_seal: Result<Value>) -> Vec<Call> {
+        let mut history = setup();
+        history.extend([
+            call(
+                FIRST,
+                4,
+                Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
+                Err(JournalError::Unavailable),
+            ),
+            call(SECOND, 6, Mut::Seal(Epoch(2)), earlier_higher_seal),
+            call(SECOND, 8, Obs::Head(Mode::Linearizable), view(2)),
+            call(THIRD, 10, Mut::Seal(Epoch(3)), Ok(Value::Position(Lsn(1)))),
+        ]);
+        history
+    }
+
+    #[test]
+    fn control_nc_k3() {
+        let history = adoption(Err(JournalError::Unavailable));
+        assert!(linearizable(&history, LIMITS));
+        assert!(!check(
+            &history,
+            LIMITS,
+            Rules {
+                adoption: false,
+                ..Rules::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn control_nc_k4() {
+        let history = adoption(Ok(Value::Position(Lsn(0))));
+        assert!(!linearizable(&history, LIMITS));
+        assert!(check(
+            &history,
+            LIMITS,
+            Rules {
+                returned_seals: false,
+                ..Rules::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn masks_span_multiple_words() {
+        let mut history = setup();
+        history.extend(
+            (2..140).map(|event| call(FIRST, 2 * event, Obs::Head(Mode::Linearizable), view(1))),
+        );
+        assert!(linearizable(&history, LIMITS));
+    }
+}
