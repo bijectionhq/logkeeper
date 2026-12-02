@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use super::dst::{Effect, Io, Owner};
 use crate::stream::{
     keeper::Keeper,
-    wire::{KeeperId, Lsn, Reply, Request, StreamId, Transport, TransportError},
+    wire::{KeeperId, LinkIndex, Lsn, Reply, Request, StreamId, Transport, TransportError},
 };
 
 /// The cluster's injected faults, shared by every journal it opened.
@@ -26,6 +26,7 @@ pub(super) struct Faults {
     /// Delay added to every call to a keeper.
     pub slow: Mutex<HashMap<KeeperId, Duration>>,
     pub held_publication: Mutex<HashMap<(String, KeeperId, StreamId), Lsn>>,
+    pub held_authority: Mutex<HashMap<(String, KeeperId, StreamId), LinkIndex>>,
     /// Streams whose certified heads no request piggybacks.
     pub uncertified: Mutex<HashSet<StreamId>>,
 }
@@ -44,6 +45,7 @@ impl Faults {
         self.slow.lock().clear();
         self.uncertified.lock().clear();
         self.held_publication.lock().clear();
+        self.held_authority.lock().clear();
     }
 
     fn packet_endpoint(&self, principal: &Identity, keeper: KeeperId, request: &Request) -> String {
@@ -110,8 +112,18 @@ impl Transport for Faulty {
                 return Err(TransportError::Unreachable);
             }
             if let Request::Append { stream, head, .. } = &request
-                && self.faults.held_publication.lock().get(&(principal, keeper, *stream))
+                && self.faults.held_publication.lock().get(&(principal.clone(), keeper, *stream))
                     .is_some_and(|through| head > through)
+            {
+                return std::future::pending().await;
+            }
+            let authority = match &request {
+                Request::Append { stream, chain_head, .. } => Some((*stream, *chain_head)),
+                Request::FinishPublication { stream, published, .. } => published.statement.head().map(|head| (*stream, head.link)),
+                _ => None,
+            };
+            if let Some((stream, link)) = authority
+                && self.faults.held_authority.lock().get(&(principal, keeper, stream)).is_some_and(|through| link > *through)
             {
                 return std::future::pending().await;
             }

@@ -145,8 +145,8 @@ impl Writer {
                 || tree.stream != stream
                 || tree.size != view.head.0
                 || tree.link != view.chain_head
-                || (observation != PrefixObservation::Published && tree.link != known.head)
-                || (observation == PrefixObservation::Settled && (view.head != view.tail || view.chain_head != view.chain_tail))
+                || (observation != PrefixObservation::Published && (tree.link != known.head || view.chain_head != view.chain_tail))
+                || (observation == PrefixObservation::Settled && view.head != view.tail)
             {
                 continue;
             }

@@ -206,6 +206,36 @@ async fn historical_reads_keep_the_published_prefix_below_an_accepted_tail() {
     assert!(terminal.checkpoint().closed_floor.is_some());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grant_admission_refuses_a_reachable_quorum_with_an_unpublished_authority_link() {
+    let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let governing = writer.ensemble(stream).await.unwrap();
+    let initial = writer.grant_admission_cut(stream).await.unwrap();
+    let link = initial.proof.head.statement.head().unwrap().link;
+    for keeper in governing { cluster.hold_authority_publication(OTHER, keeper, stream, link); }
+    let closer = cluster.journal(OTHER).unwrap();
+    let close = tokio::spawn(async move { closer.close_for(stream, None, [7; 32]).await });
+    let transport = cluster.transport(APP).unwrap();
+    within(async {
+        loop {
+            let mut pending = 0;
+            for keeper in governing {
+                if matches!(transport.call(keeper, Request::Check { stream, epoch: Epoch(0) }).await,
+                    Ok(Reply::Checked(view)) if view.chain_head == link && view.chain_tail > link)
+                { pending += 1; }
+            }
+            if pending >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    let reader = cluster.journal(APP).unwrap();
+    assert_eq!(reader.grant_admission_cut(stream).await.err(), Some(JournalError::Unavailable));
+    assert_eq!(reader.historical_read_cut(stream).await.unwrap().prefix.through, Lsn(1));
+    close.abort();
+}
+
 // H1
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h1_tls_cluster_serves_a_named_url_an_anchor_and_journals() {
