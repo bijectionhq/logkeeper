@@ -7,6 +7,10 @@ use crate::{
 };
 use std::{collections::HashSet, future::Future, time::Duration};
 
+#[cfg(feature = "serde")]
+pub use super::wire::export_jsonl;
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Mutation(Mut),
@@ -65,6 +69,7 @@ impl Op {
 
 /// One operation. Sessions are stable labels for handles, including across
 /// overlapping calls. Invocation and response share one event order.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug)]
 pub struct Call {
     pub session: Session,
@@ -540,22 +545,31 @@ impl Recorder {
     }
 
     pub fn check(&self, name: &str, limits: Limits) {
-        self.check_impl(name, limits, true);
+        self.check_impl(name, limits, true, true);
+    }
+
+    /// Requires a counterexample and exports its negative verdict for differential replay.
+    pub fn check_rejected(&self, name: &str, limits: Limits) {
+        self.check_impl(name, limits, true, false);
     }
 
     #[cfg(test)]
     pub(super) fn assert_linearizable(&self, name: &str, limits: Limits) {
-        self.check_impl(name, limits, false);
+        self.check_impl(name, limits, false, true);
     }
 
-    fn check_impl(&self, name: &str, limits: Limits, export: bool) {
+    fn check_impl(&self, name: &str, limits: Limits, export: bool, expected: bool) {
+        #[cfg(not(feature = "serde"))]
         let _ = export;
-        for (stream, calls) in &*self.calls.lock().unwrap() {
+        let histories = self.calls.lock().unwrap();
+        assert!(!histories.is_empty(), "{name}: no journal calls recorded");
+        for (stream, calls) in &*histories {
             let good = linearizable(calls, limits);
-            assert!(
-                good,
-                "{name}: stream {stream:?} has no legal order for {calls:#?}"
-            );
+            #[cfg(feature = "serde")]
+            if export {
+                super::wire::export(name, *stream, calls, limits, good);
+            }
+            assert_eq!(good, expected, "{name}: stream {stream:?}: {calls:#?}");
         }
     }
 }

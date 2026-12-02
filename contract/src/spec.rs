@@ -9,14 +9,14 @@ mod model;
 #[cfg(not(verus_keep_ghost))]
 pub use model::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub enum SealDecision {
     Install,
     Same,
     Fenced,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct ArgDecision {
     pub empty: bool,
     pub count: bool,
@@ -24,7 +24,7 @@ pub struct ArgDecision {
     pub batch: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct PutRefusals {
     pub fenced: bool,
     pub ended: bool,
@@ -33,14 +33,14 @@ pub struct PutRefusals {
     pub full: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub enum TrimDecision {
     Fenced,
     Conflict,
     Advance(u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub enum EndDecision {
     Fenced,
     Ended(u64),
@@ -49,7 +49,7 @@ pub enum EndDecision {
     Same,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub enum CreateDecision {
     Unauthorized,
     Ended(u64),
@@ -90,12 +90,12 @@ pub fn decide_seal(sealed: Option<(u64, u128)>, epoch: u64, proposal: u128) -> S
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == ArgDecision {
+    ensures out == (ArgDecision {
         empty: count == 0,
         count: count > 4096,
         record: any_record_too_large,
         batch: count > 1 && total as int > max_append_bytes as int,
-    }
+    })
 ))]
 pub fn arg_ok(
     count: usize,
@@ -112,13 +112,13 @@ pub fn arg_ok(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == PutRefusals {
+    ensures out == (PutRefusals {
         fenced: !held,
-        ended: ended && at > head,
+        ended: ended && at as int == head as int + 1,
         trimmed: at < floor,
         conflict: at == 0 || at as int > head as int + 1 || (at <= head && !identical),
-        full: at > head && !room,
-    }
+        full: at as int == head as int + 1 && !room,
+    })
 ))]
 pub fn decide_put(
     held: bool,
@@ -129,12 +129,13 @@ pub fn decide_put(
     identical: bool,
     room: bool,
 ) -> PutRefusals {
+    let extending = at > head && at - head == 1;
     PutRefusals {
         fenced: !held,
-        ended: ended && at > head,
+        ended: ended && extending,
         trimmed: at < floor,
         conflict: at == 0 || at > head && at - head > 1 || at <= head && !identical,
-        full: at > head && !room,
+        full: extending && !room,
     }
 }
 

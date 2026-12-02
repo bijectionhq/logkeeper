@@ -1,0 +1,15 @@
+[package]
+name = "contract-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+publish = false
+
+# The replay tool has its own lockfile. The journal runtime does not need a JSON parser.
+[workspace]
+
+[dependencies]
+bytes = "1"
+journal-contract = { path = "..", features = ["conformance", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }

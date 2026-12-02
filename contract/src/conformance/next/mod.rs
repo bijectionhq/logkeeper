@@ -1,6 +1,8 @@
 //! Conformance fixtures and histories for the next journal contract.
 
 pub mod history;
+#[cfg(feature = "serde")]
+mod wire;
 
 use super::{Schedule, expect, one, within};
 use crate::{

@@ -84,3 +84,44 @@ appends include two-record batches, plus directed scenarios for creation,
 batches, errors, retries, fencing, trim races, and long polls. The history
 checker places each record of a batch at its own point within the call, in
 order, so an unavailable batch may commit any prefix of its records.
+
+## Kernel contract
+
+`journal_contract::next` exposes the reader and writer traits for the minimal
+kernel. Each writer handle owns its proposal, including when two handles use
+the same authenticated identity. To end a stream, seal it and call
+`end(stream, epoch, size)` with the exact returned head. Reads expose the
+terminal state, so a reader at the end returns without waiting. A new
+session may seal the ended stream and trim its final prefix.
+
+The next memory and file references share `journal_contract::spec`.
+Use `next::FileJournal::open` with a fresh file for the next reference
+format. Each state change stores a versioned delta, and each reopen reserves a
+fresh proposal namespace.
+
+`conformance::next::run` covers the consumer races C1–C7 and 24 seeded
+histories. Supply three writer sessions, a new handle from the first writer's
+identity, a read-only credential and a fresh genesis factory configured with
+`conformance::next::LIMITS`. Keeper fixtures use `run_with_clock` and
+supply a ballot-preserving member move for C7.
+
+With the `serde` feature, set `LOGKEEPER_CONTRACT_HISTORIES` to append
+each checked history and its verdict as a version 1 JSONL row. Replay those
+rows through the same Rust checker with
+`cargo run --locked --quiet --manifest-path contract/replay/Cargo.toml`,
+passing the histories on standard input.
+
+| Fault | Detected by |
+| --- | --- |
+| ResealByIdentity | Restarted session is fenced (G2.4) |
+| BothSealersWin | C2 commissioning race (G2) |
+| ReaderMutates or UnauthorizedAsUnavailable | Reader mutation refusal (G9) |
+| StaleWriterConfirmed | Writer confirmation (G5) |
+| AckHeadBelowAck | Acknowledged head covers successful appends (G5) |
+| EndIgnoresHead or AppendAfterEnd | C6 lossless cut (G8) |
+| RecreateEnded | C6 abandonment (G7) |
+| WrongRetainedBytes | Holding session retained bytes (G5) |
+| PollPastEnd | Terminal read deadline (G8) |
+| LoneRecordByteLimit | Lone record above the batch-byte limit (G3) |
+| FencedAfterCommit or FullAfterSend | Definite refusal commits no record (G3) |
+| NonPrefixUnavailable | Unavailable can leave only an admissible prefix (G3) |

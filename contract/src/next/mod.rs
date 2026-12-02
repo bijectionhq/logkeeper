@@ -59,7 +59,7 @@ pub struct View {
     /// True exactly when the caller's writer session holds this linearizable view.
     pub mine: bool,
     pub ended: bool,
-    /// Exact when `mine` is true. Other callers may receive an estimate or no count.
+    /// Exact for the current holding session. Other callers may receive an estimate or no count.
     pub retained_bytes: Option<u64>,
 }
 
