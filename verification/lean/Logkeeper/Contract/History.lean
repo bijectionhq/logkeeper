@@ -373,6 +373,15 @@ theorem Trace.schedule {limits history node moves final}
   | nil => exact .done complete
   | cons placement _ ih => exact .step placement.successor (ih complete)
 
+theorem linearizable_iff_trace {limits history} :
+    Linearizable limits history ↔ wellFormed history = true ∧
+      ∃ moves final, Trace limits history (initial limits history) moves final ∧ final.finished = true := by
+  constructor
+  · intro h
+    exact ⟨h.1, h.2.trace⟩
+  · rintro ⟨h, _, _, trace, finished⟩
+    exact ⟨h, trace.schedule finished⟩
+
 theorem Trace.clock {limits history node moves final}
     (trace : Trace limits history node moves final) (inTrace : move ∈ moves) :
     node.time ≤ move.time ∧ move.time ≤ final.time ∧

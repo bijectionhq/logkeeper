@@ -690,6 +690,12 @@ theorem seal_after_end {limits live session epoch guard size}
   have h := seal_admitted (limits := limits) (guard := guard) admitted
   simpa [final, ended] using h
 
+theorem trim_after_end {limits live session epoch through size}
+    (ended : live.ended = some size) (admitted : Spec.decideTrim live session epoch through = true) :
+    Success limits (.live live) session (.trim epoch through) .unit
+      (.live { live with floor := max live.floor (through + 1), ended := some size }) := by
+  simpa [ended] using trim_admitted (limits := limits) admitted
+
 theorem shadow_bounds_sound {live head floor ended}
     (h : Spec.shadowBounds live head floor ended = true) :
     head ≤ live.head ∧ 1 ≤ floor ∧ floor ≤ live.floor ∧ floor ≤ head + 1 ∧

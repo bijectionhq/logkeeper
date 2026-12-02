@@ -159,12 +159,15 @@ theorem check_sound {limits history} : check limits history = true → Lineariza
 theorem check_complete {limits history} : Linearizable limits history → check limits history = true :=
   (check_iff limits history).mpr
 
+/-- The failed subproblems retained during exhaustive search from the given node. -/
+def cachedRejections (limits : Limits) (history : History) (node : Node) : List Node :=
+  (search limits history node.pending [] node).2
+
 /-- CK3. Every rejected key is dead for every prefix reaching that same node.
     The key includes time, remaining atoms, and the installed and returned seal evidence. -/
-theorem memo_sound {limits history fuel node rejected}
-    (bound : node.pending ≤ fuel)
-    (cached : rejected ∈ (search limits history fuel [] node).2) :
+theorem memo_sound {limits history node rejected}
+    (cached : rejected ∈ cachedRejections limits history node) :
     ¬ Schedule limits history rejected :=
-  (search_correct bound (by simp [Memo.Sound])).2 rejected cached
+  (search_correct (Nat.le_refl _) (by simp [Memo.Sound])).2 rejected cached
 
 end Logkeeper.Contract
