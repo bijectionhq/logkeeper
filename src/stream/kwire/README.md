@@ -23,7 +23,8 @@ Kernel requests put the stream ID immediately after the tag. Promise carries
 the ballot and a guard byte, 0 for None or 1 followed by Quiet milliseconds
 (u64). Kernel replies
 end with the shell's sequence of one-share certificates from the durable
-round. The history layer verifies those certificates.
+round. The wire uses length-prefixed history encodings for certificates
+and certified links. The history layer verifies their contents.
 
 ## Continuations
 

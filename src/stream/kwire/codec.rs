@@ -5,8 +5,8 @@ use std::io;
 
 use bytes::Bytes;
 use journal_history::{
-    KeeperId, LinkIndex, Lsn, Share, StreamId,
-    attest::{Certificate, Committed, Leaf, Link as HistoryLink, RosterEntry, stamp::Stamp},
+    KeeperId, LinkIndex, Lsn, StreamId,
+    attest::{Certificate, Leaf, RosterEntry, stamp::Stamp},
     kernel::{Ballot, Entry, Genesis, Guard},
 };
 
@@ -438,7 +438,7 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
     let reply = match input.u8()? {
         tag @ 0x80..=0x8f => Reply::Kernel {
             kernel: read_kernel_reply(tag, &mut input)?,
-            shares: input.sequence(CERTIFICATE_MIN_BYTES, read_certificate)?,
+            shares: input.sequence(4, read_certificate)?,
         },
         0xa0 => {
             Reply::Stamp(Stamp::decode(&input.blob()?).map_err(|_| invalid("invalid kwire stamp"))?)
@@ -460,7 +460,7 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
         },
         0xa4 => Reply::Chain {
             genesis: read_genesis(&mut input)?,
-            links: input.sequence(CERTIFIED_LINK_MIN_BYTES, read_certified_link)?,
+            links: input.sequence(4, read_certified_link)?,
             certified: input.option(read_certificate)?,
         },
         0xa5 => Reply::Leaves {
@@ -622,61 +622,26 @@ fn read_leaf(input: &mut Decoder) -> io::Result<Leaf> {
     })
 }
 
-const SHARE_MIN_BYTES: usize = 16 + 4 + 4 + 4 + 64;
-
-fn write_share(out: &mut Encoder, share: &Share) -> io::Result<()> {
-    out.u128(share.keeper.0)?;
-    out.u32(share.round_size)?;
-    out.u32(share.index)?;
-    out.sequence(&share.path, write_digest)?;
-    out.put(&share.signature)
-}
-
-fn read_share(input: &mut Decoder) -> io::Result<Share> {
-    Ok(Share {
-        keeper: KeeperId(input.u128()?),
-        round_size: input.u32()?,
-        index: input.u32()?,
-        path: input.sequence(32, Decoder::fixed)?,
-        signature: input.fixed()?,
-    })
-}
-
-const CERTIFICATE_MIN_BYTES: usize = 8; // Blob length and share count.
-const CERTIFIED_LINK_MIN_BYTES: usize = 4 + 32 + 4;
-
 fn write_certificate(out: &mut Encoder, certificate: &Certificate) -> io::Result<()> {
-    out.blob(&certificate.statement.bytes())?;
-    out.sequence(&certificate.shares, write_share)
+    let bytes = certificate
+        .bytes()
+        .map_err(|_| invalid("invalid kwire certificate"))?;
+    out.blob(&bytes)
 }
 
 fn read_certificate(input: &mut Decoder) -> io::Result<Certificate> {
-    let statement = Committed::decode(&input.blob()?)
-        .map_err(|_| invalid("invalid kwire committed statement"))?;
-    Ok(Certificate {
-        statement,
-        shares: input.sequence(SHARE_MIN_BYTES, read_share)?,
-    })
+    Certificate::decode(&input.blob()?).map_err(|_| invalid("invalid kwire certificate"))
 }
 
-fn write_certified_link(out: &mut Encoder, certified: &CertifiedLink) -> io::Result<()> {
-    out.blob(
-        &certified
-            .link
-            .bytes()
-            .map_err(|_| invalid("invalid kwire history link"))?,
-    )?;
-    write_digest(out, &certified.root)?;
-    out.sequence(&certified.shares, write_share)
+fn write_certified_link(out: &mut Encoder, link: &CertifiedLink) -> io::Result<()> {
+    let bytes = link
+        .bytes()
+        .map_err(|_| invalid("invalid kwire certified link"))?;
+    out.blob(&bytes)
 }
 
 fn read_certified_link(input: &mut Decoder) -> io::Result<CertifiedLink> {
-    Ok(CertifiedLink {
-        link: HistoryLink::decode(&input.blob()?)
-            .map_err(|_| invalid("invalid kwire history link"))?,
-        root: input.fixed()?,
-        shares: input.sequence(SHARE_MIN_BYTES, read_share)?,
-    })
+    CertifiedLink::decode(&input.blob()?).map_err(|_| invalid("invalid kwire certified link"))
 }
 
 fn write_certified(out: &mut Encoder, certified: &Certified) -> io::Result<()> {
@@ -687,7 +652,7 @@ fn write_certified(out: &mut Encoder, certified: &Certified) -> io::Result<()> {
 fn read_certified(input: &mut Decoder) -> io::Result<Certified> {
     Ok(Certified {
         head: read_certificate(input)?,
-        links: input.sequence(CERTIFIED_LINK_MIN_BYTES, read_certified_link)?,
+        links: input.sequence(4, read_certified_link)?,
     })
 }
 
