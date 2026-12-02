@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::next::{JournalError, Lsn, Result};
+use journal_contract::next::{Lsn, Result};
 use journal_history::{
     KeeperId,
     kernel::{Ballot, Ensemble, Entry, Member, Zone},
@@ -17,22 +17,36 @@ use tokio::{
 use crate::stream::{
     keeper::kernel::Record,
     proposer::{
+        access::PublishedCut,
         driver::next::{KernelCalls, contract_error},
         holder::{Holder, HolderEvent, Success},
+        outcome::Failure,
         seal::{Effects, RoundEvent},
         watch,
     },
 };
 
 type Prefix = Vec<Entry<Record<Bytes>>>;
-type Reply = oneshot::Sender<Result<Success>>;
+type Resolution = std::result::Result<Success, ProposedRefusal>;
+type Reply = oneshot::Sender<Resolution>;
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Waiter {
     reply: Reply,
     deadline: Instant,
+    published: Option<PublishedCut>,
 }
+
+pub(super) struct ProposedRefusal {
+    pub failure: Failure,
+    pub published: Option<PublishedCut>,
+}
+
+const UNAVAILABLE: ProposedRefusal = ProposedRefusal {
+    failure: Failure::Unavailable,
+    published: None,
+};
 
 pub(super) enum Command {
     Append {
@@ -121,11 +135,17 @@ impl HolderHandle {
     }
 
     pub(super) async fn call(&self, command: Command) -> Result<Success> {
+        self.invoke(command)
+            .await
+            .map_err(|proposal| contract_error(proposal.failure))
+    }
+
+    pub(super) async fn invoke(&self, command: Command) -> Resolution {
         let (waiter, result) = oneshot::channel();
         self.requests
             .send(Request::Invoke(command, waiter))
-            .map_err(|_| JournalError::Unavailable)?;
-        result.await.unwrap_or(Err(JournalError::Unavailable))
+            .map_err(|_| UNAVAILABLE)?;
+        result.await.unwrap_or(Err(UNAVAILABLE))
     }
 
     pub(super) fn retire(&self, committed: Prefix, by: Ballot) {
@@ -168,15 +188,23 @@ async fn run(
                         if let Command::Move { slot, expected: Some(expected), .. } = &command
                             && holder.ensemble().get(usize::from(*slot)).is_none_or(|(member, _)| member != expected)
                         {
-                            let _ = reply.send(Err(JournalError::Unavailable));
+                            let _ = reply.send(Err(UNAVAILABLE));
                             continue;
                         }
                         let Some(ticket) = tickets.checked_add(1) else {
-                            let _ = reply.send(Err(JournalError::Unavailable));
+                            let _ = reply.send(Err(UNAVAILABLE));
                             continue;
                         };
                         tickets = ticket;
-                        waiters.insert(ticket, Waiter { reply, deadline: Instant::now() + OPERATION_TIMEOUT });
+                        let published = holder.installed().then(|| PublishedCut {
+                            cut: holder.published_entries().len() as u64,
+                            floor: holder.floor(),
+                        });
+                        waiters.insert(ticket, Waiter {
+                            reply,
+                            published,
+                            deadline: Instant::now() + OPERATION_TIMEOUT,
+                        });
                         command.event(ticket)
                     }
                     Some(Request::Retire { committed, by }) => {
@@ -205,7 +233,12 @@ async fn run(
                 }
                 Effects::Resolve(resolution) => {
                     if let Some(waiter) = waiters.remove(&resolution.ticket) {
-                        let _ = waiter.reply.send(resolution.result.map_err(contract_error));
+                        let _ = waiter.reply.send(resolution.result.map_err(|failure| {
+                            ProposedRefusal {
+                                failure,
+                                published: waiter.published,
+                            }
+                        }));
                     }
                 }
                 Effects::Send(_) | Effects::Locate | Effects::Retry => {}
@@ -214,7 +247,7 @@ async fn run(
         if let Some(ticket) = expired
             && let Some(waiter) = waiters.remove(&ticket)
         {
-            let _ = waiter.reply.send(Err(JournalError::Unavailable));
+            let _ = waiter.reply.send(Err(UNAVAILABLE));
         }
         if tick && calls.is_empty() {
             // A timer that issues no RPC has exhausted the current attempt.

@@ -2,16 +2,99 @@ use std::{future, time::Duration};
 
 use bytes::Bytes;
 use journal_contract::next::{Epoch, Guard, Journal, JournalError, Lsn, Mode, Reader, Tenure};
+use journal_history::kernel::Ballot;
 use tokio::sync::oneshot;
 
 use crate::stream::{
+    keeper::kernel::{KReply, KRequest},
+    kwire::{Reply, Request},
     proposer::driver::RPC_TIMEOUT,
-    testing::next::{Cluster, Options},
+    testing::next::{Cluster, HARNESS_REPAIRER, Options},
 };
 
 const PRINCIPAL: &str = "urn:logkeeper:client:kernel-session";
 const FIRST: Epoch = Epoch(1);
 const SECOND: Epoch = Epoch(2);
+
+#[tokio::test]
+async fn a_mutation_refusal_confirms_the_latest_published_seal() {
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(123))
+        .await
+        .unwrap();
+    let stale = cluster.journal(PRINCIPAL).unwrap();
+    let active = cluster.journal(PRINCIPAL).unwrap();
+    let stream = stale.create(cluster.genesis(123)).await.unwrap();
+    let next = Bytes::from_static(b"next");
+    assert_eq!(stale.seal(stream, FIRST, Guard::None).await, Ok(Lsn(0)));
+    assert_eq!(
+        stale
+            .append(stream, FIRST, Lsn(2), vec![next.clone()])
+            .await,
+        Err(JournalError::Conflict { head: Lsn(0) })
+    );
+    assert_eq!(active.seal(stream, SECOND, Guard::None).await, Ok(Lsn(0)));
+    assert_eq!(
+        active
+            .append(stream, SECOND, Lsn(1), vec![Bytes::from_static(b"first")])
+            .await,
+        Ok(Lsn(1))
+    );
+    assert_eq!(
+        stale.append(stream, FIRST, Lsn(2), vec![next]).await,
+        Err(JournalError::Fenced {
+            current: SECOND,
+            tenure: Tenure::Writer
+        })
+    );
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unpublished_promise_cannot_supply_a_mutation_fence() {
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(124))
+        .await
+        .unwrap();
+    let active = cluster.journal(PRINCIPAL).unwrap();
+    let fresh = cluster.journal(PRINCIPAL).unwrap();
+    let stream = active.create(cluster.genesis(124)).await.unwrap();
+    assert_eq!(active.seal(stream, FIRST, Guard::None).await, Ok(Lsn(0)));
+
+    let transport = cluster.transport(PRINCIPAL).unwrap();
+    let promised = Ballot {
+        epoch: SECOND.0 + 1,
+        identity: transport.identity_id(),
+        proposal: 124,
+        tenure: Tenure::Writer,
+    };
+    for keeper in cluster.keepers() {
+        let request = Request::kernel(
+            stream,
+            KRequest::Promise {
+                b: promised,
+                guard: Guard::None,
+            },
+        );
+        assert!(matches!(
+            transport.call(keeper, request).await,
+            Ok(Reply::Kernel {
+                kernel: KReply::Promised { .. },
+                ..
+            })
+        ));
+    }
+    assert_eq!(
+        fresh
+            .append(
+                stream,
+                SECOND,
+                Lsn(1),
+                vec![Bytes::from_static(b"unsealed")]
+            )
+            .await,
+        Err(JournalError::Unavailable)
+    );
+    cluster.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn dropping_the_last_clone_stops_pending_background_work() {
@@ -73,6 +156,44 @@ async fn a_clone_republishes_its_seal_and_a_fresh_handle_is_fenced() {
             .unwrap()
             .mine
     );
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn head_attributes_a_published_seal_without_a_local_holder() {
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(125))
+        .await
+        .unwrap();
+    let writer = cluster.journal(PRINCIPAL).unwrap();
+    let stream = writer.create(cluster.genesis(125)).await.unwrap();
+    assert_eq!(writer.seal(stream, FIRST, Guard::None).await, Ok(Lsn(0)));
+
+    // The local holder can be missing while its seal is already published.
+    let state = writer.stream(stream);
+    drop(state.holder.write().take().unwrap());
+    let view = writer.head(stream, Mode::Linearizable).await.unwrap();
+    assert_eq!(view.epoch, Some(FIRST));
+    assert!(view.mine);
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn head_reports_custody_without_attributing_a_writer_session() {
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(126))
+        .await
+        .unwrap();
+    let writer = cluster.journal(PRINCIPAL).unwrap();
+    let custodian = cluster.journal(HARNESS_REPAIRER).unwrap();
+    let stream = writer.create(cluster.genesis(126)).await.unwrap();
+    assert_eq!(
+        custodian
+            .seal_with_tenure(stream, FIRST, Tenure::Custody, Guard::None)
+            .await,
+        Ok(Lsn(0))
+    );
+    let view = custodian.head(stream, Mode::Linearizable).await.unwrap();
+    assert_eq!(view.tenure, Some(Tenure::Custody));
+    assert!(!view.mine);
     cluster.shutdown().await.unwrap();
 }
 

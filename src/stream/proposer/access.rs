@@ -1,9 +1,9 @@
-//! Read-only refusal evidence for a request without a local holder.
+//! Read-only evidence for mutation refusals.
 
 use std::collections::BTreeMap;
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use journal_contract::next::{JournalError, StreamId};
+use journal_contract::next::{Epoch, JournalError, Lsn, StreamId};
 use journal_history::kernel::{Ballot, Ensemble};
 
 use crate::stream::{
@@ -11,16 +11,59 @@ use crate::stream::{
     kwire::{Refusal, Reply, Request, Transport},
     proposer::{
         driver::{RPC_TIMEOUT, next::contract_error},
-        outcome::{Vote, blocked},
+        observe::ObservedView,
+        outcome::{Failure, Vote, blocked},
     },
 };
+
+#[derive(Clone, Copy)]
+pub(in crate::stream) struct PublishedCut {
+    pub cut: u64,
+    pub floor: Lsn,
+}
+
+pub(in crate::stream) fn requires_confirmation(failure: Failure) -> bool {
+    matches!(
+        failure,
+        Failure::Fenced(_)
+            | Failure::Conflict { .. }
+            | Failure::Trimmed { .. }
+            | Failure::Ended { .. }
+            | Failure::Full
+    )
+}
+
+pub(in crate::stream) fn confirm_refusal(
+    requested: Ballot,
+    proposed: Failure,
+    published: Option<PublishedCut>,
+    observed: &ObservedView,
+) -> JournalError {
+    // Observe confirmed the published seal with the requested caller ballot.
+    if let Some((epoch, tenure)) = observed.epoch.zip(observed.tenure)
+        && (epoch > requested.epoch || (epoch == requested.epoch && !observed.mine))
+    {
+        return JournalError::Fenced {
+            current: Epoch(epoch),
+            tenure,
+        };
+    }
+    // A holder's state-dependent refusal applies at its installed cut and floor.
+    if observed.mine
+        && !matches!(proposed, Failure::Fenced(_))
+        && published.is_some_and(|cut| cut.cut == observed.cut && cut.floor == observed.floor)
+    {
+        return contract_error(proposed);
+    }
+    JournalError::Unavailable
+}
 
 pub(in crate::stream) async fn refusal(
     transport: &dyn Transport,
     stream: StreamId,
     requested: Ballot,
     ensemble: &Ensemble,
-) -> JournalError {
+) -> Failure {
     let mut pending = FuturesUnordered::new();
     for (member, _) in ensemble {
         let keeper = member.keeper;
@@ -49,12 +92,12 @@ pub(in crate::stream) async fn refusal(
         };
         votes.insert(keeper, vote);
     }
-    contract_error(blocked(
+    blocked(
         ensemble,
         requested,
         |keeper| votes.get(&keeper).copied(),
         false,
         false,
         false,
-    ))
+    )
 }

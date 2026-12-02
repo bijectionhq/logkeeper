@@ -28,9 +28,12 @@ use super::super::{
     placement::{MemberStatus, due, kernel::destination},
     proposer::{
         access, create,
-        driver::next::{KernelCalls, RoundStop, contract_error, drive_round, run_round},
+        driver::{
+            RPC_TIMEOUT,
+            next::{KernelCalls, RoundStop, contract_error, drive_round, run_round},
+        },
         holder::Success,
-        observe::{Observe, ObserveMode, ObserveOutcome},
+        observe::{Observe, ObserveMode, ObserveOutcome, ObservedView},
         outcome::Failure,
         read,
         seal::{Known, RetiredBallots, Seal, SealOutcome, SealRoute},
@@ -38,7 +41,7 @@ use super::super::{
 };
 pub(crate) use authority::NetworkAuthority;
 use authority::{Basis, Cache, Proofs};
-use holder::{Command, HolderHandle};
+use holder::{Command, HolderHandle, ProposedRefusal};
 
 /// Supplies proof material from the deployment's named keeper endpoints.
 /// The session authenticates every returned proof against its own anchor.
@@ -224,7 +227,7 @@ impl Writer {
         state: &Stream,
         mode: Mode,
         ballot: Option<Ballot>,
-    ) -> Result<View> {
+    ) -> Result<ObservedView> {
         let mut basis = self.basis(stream, state).await?;
         let mode = match mode {
             Mode::Linearizable => ObserveMode::Linearizable(ballot),
@@ -238,15 +241,7 @@ impl Writer {
             .await
             {
                 RoundStop::Resolved(ObserveOutcome::Observed { view, .. }) => {
-                    return Ok(View {
-                        head: view.head,
-                        floor: view.floor,
-                        epoch: view.epoch.map(Epoch),
-                        tenure: view.tenure,
-                        mine: view.mine,
-                        ended: view.ended,
-                        retained_bytes: Some(view.retained_bytes),
-                    });
+                    return Ok(view);
                 }
                 RoundStop::Resolved(ObserveOutcome::Refused(Failure::Unavailable))
                 | RoundStop::Locate
@@ -388,11 +383,20 @@ impl Writer {
         if let Some(holder) = holder
             && holder.ballot() == ballot
         {
-            let result = holder.call(command).await;
-            if result.is_ok() {
-                holder.certify();
-            }
-            return result;
+            return match holder.invoke(command).await {
+                Ok(success) => {
+                    holder.certify();
+                    Ok(success)
+                }
+                Err(ProposedRefusal { failure, published })
+                    if access::requires_confirmation(failure) =>
+                {
+                    Err(self
+                        .confirm_refusal(stream, &state, ballot, failure, published)
+                        .await)
+                }
+                Err(proposal) => Err(contract_error(proposal.failure)),
+            };
         }
         {
             let elections = state.elections.lock().await;
@@ -401,21 +405,36 @@ impl Writer {
             }
         }
         let basis = self.basis(stream, &state).await?;
-        let error =
+        let mut failure =
             access::refusal(&*self.0.transport, stream, ballot, basis.chain().ensemble()).await;
-        if matches!(error, JournalError::Unavailable)
+        if matches!(failure, Failure::Unavailable)
             && let Ok(next) = self.locate(stream, &state).await
             && !Arc::ptr_eq(&basis, &next)
         {
-            return Err(access::refusal(
-                &*self.0.transport,
-                stream,
-                ballot,
-                next.chain().ensemble(),
-            )
-            .await);
+            failure =
+                access::refusal(&*self.0.transport, stream, ballot, next.chain().ensemble()).await;
         }
-        Err(error)
+        if failure == Failure::Unauthorized {
+            return Err(contract_error(failure));
+        }
+        Err(self
+            .confirm_refusal(stream, &state, ballot, failure, None)
+            .await)
+    }
+
+    async fn confirm_refusal(
+        &self,
+        stream: StreamId,
+        state: &Stream,
+        ballot: Ballot,
+        failure: Failure,
+        published: Option<access::PublishedCut>,
+    ) -> JournalError {
+        let confirmation = self.observe(stream, state, Mode::Linearizable, Some(ballot));
+        match tokio::time::timeout(RPC_TIMEOUT, confirmation).await {
+            Ok(Ok(observed)) => access::confirm_refusal(ballot, failure, published, &observed),
+            _ => JournalError::Unavailable,
+        }
     }
 
     pub(crate) async fn move_slot(
@@ -496,29 +515,42 @@ impl Reader for Writer {
         Box::pin(async move {
             let state = self.stream(stream);
             if mode == Mode::Acknowledged {
-                return self.observe(stream, &state, mode, None).await;
+                return self
+                    .observe(stream, &state, mode, None)
+                    .await
+                    .map(contract_view);
             }
 
             // Read the caller's ballot and observe under the same local
             // election lock. A concurrent seal can publish before replacing
             // the holder, so its epoch might otherwise be observed as foreign.
-            let elections = state.elections.lock().await;
-            let open = state.holder.read().as_ref().map(HolderHandle::ballot);
-            let view = self.observe(stream, &state, mode, open).await?;
-            if !view.mine
-                && let Some((epoch, tenure)) = view.epoch.zip(view.tenure)
-            {
-                let ballot = self.ballot(epoch, tenure);
-                if elections
-                    .retries
-                    .get(&ballot)
-                    .is_some_and(|attempt| attempt.calls.sent_accept())
+            let _elections = state.elections.lock().await;
+            let mut caller = state
+                .holder
+                .read()
+                .as_ref()
+                .map(HolderHandle::ballot)
+                .filter(|ballot| ballot.tenure == Tenure::Writer);
+            let mut view = self.observe(stream, &state, mode, caller).await?;
+            let attribute = async {
+                while !view.mine
+                    && view.tenure == Some(Tenure::Writer)
+                    && let Some(epoch) = view.epoch
                 {
-                    // A seal whose reply was lost may already be installed.
-                    return self.observe(stream, &state, mode, Some(ballot)).await;
+                    let ballot = self.ballot(Epoch(epoch), Tenure::Writer);
+                    if caller == Some(ballot) {
+                        break;
+                    }
+                    // Attribute the published seal even before this session
+                    // has installed its local holder.
+                    caller = Some(ballot);
+                    view = self.observe(stream, &state, mode, caller).await?;
                 }
-            }
-            Ok(view)
+                Ok(contract_view(view))
+            };
+            tokio::time::timeout(RPC_TIMEOUT, attribute)
+                .await
+                .map_err(|_| JournalError::Unavailable)?
         })
     }
 
@@ -607,6 +639,18 @@ impl Journal for Writer {
                 _ => Err(JournalError::Unavailable),
             }
         })
+    }
+}
+
+fn contract_view(view: ObservedView) -> View {
+    View {
+        head: view.head,
+        floor: view.floor,
+        epoch: view.epoch.map(Epoch),
+        tenure: view.tenure,
+        mine: view.mine,
+        ended: view.ended,
+        retained_bytes: Some(view.retained_bytes),
     }
 }
 
