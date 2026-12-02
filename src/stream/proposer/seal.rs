@@ -240,6 +240,7 @@ mod machine {
         vote: Option<Vote>,
         offer: Option<Promise>,
         log: Vec<KernelEntry<P>>,
+        link_count: usize,
         suffix: Vec<Link>,
         complete: bool,
     }
@@ -251,6 +252,7 @@ mod machine {
                 vote: None,
                 offer: None,
                 log: Vec::new(),
+                link_count: 0,
                 suffix: Vec::new(),
                 complete: false,
             }
@@ -308,23 +310,17 @@ mod machine {
                         entries,
                     }),
                 ) if from == start && !entries.is_empty() && entries.len() as u64 <= max => {
-                    self.log.extend(entries);
-                    let links: Vec<_> = self
-                        .log
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            Entry::Link(link) => Some(link.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    if !links
-                        .iter()
-                        .zip(&known.links)
-                        .all(|(left, right)| left == right)
-                    {
-                        return None;
+                    for entry in &entries {
+                        if let Entry::Link(link) = entry {
+                            match known.links.get(self.link_count) {
+                                Some(expected) if expected != link => return None,
+                                Some(_) => {}
+                                None => self.suffix.push(link.clone()),
+                            }
+                            self.link_count += 1;
+                        }
                     }
-                    self.suffix = links.into_iter().skip(known.links.len()).collect();
+                    self.log.extend(entries);
                     self.fetch(ballot)
                 }
                 _ => None,
@@ -340,6 +336,7 @@ mod machine {
         guard: Guard,
         leaf_of: LeafOf<P>,
         lanes: BTreeMap<KeeperId, Lane<P>>,
+        discoveries: Vec<Vec<Link>>,
         holder: Option<Holder<P>>,
         active: bool,
         accept_sent: bool,
@@ -354,6 +351,7 @@ mod machine {
                 guard,
                 leaf_of,
                 lanes: BTreeMap::new(),
+                discoveries: Vec::new(),
                 holder: None,
                 active: false,
                 accept_sent: false,
@@ -382,16 +380,27 @@ mod machine {
             let mut sends = Vec::new();
             match event {
                 RoundEvent::Start => {
-                    self.lanes
-                        .retain(|_, lane| lane.complete || lane.flight.is_some());
+                    self.lanes.retain(|_, lane| {
+                        let keep = lane.complete || lane.flight.is_some();
+                        if !keep
+                            && !lane.suffix.is_empty()
+                            && !self.discoveries.contains(&lane.suffix)
+                        {
+                            self.discoveries.push(std::mem::take(&mut lane.suffix));
+                        }
+                        keep
+                    });
                 }
                 RoundEvent::Reply(keeper, reply) => self.receive(keeper, Some(reply), &mut sends),
                 RoundEvent::Expired(keeper) => self.receive(keeper, None, &mut sends),
                 RoundEvent::Timer => {}
             }
-            let required = self
-                .known
-                .ensembles(self.lanes.values().map(|lane| lane.suffix.as_slice()));
+            let required = self.known.ensembles(
+                self.discoveries
+                    .iter()
+                    .map(Vec::as_slice)
+                    .chain(self.lanes.values().map(|lane| lane.suffix.as_slice())),
+            );
             for (member, _) in required.iter().flatten() {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     self.lanes.entry(member.keeper)
@@ -608,8 +617,13 @@ pub(crate) mod machine_tests {
     };
 
     use crate::stream::{
-        keeper::kernel::{Ctx, Delta, IdentityClass, JoinRole, KReply, KRequest, Life, step},
-        proposer::holder::{Holder, HolderEvent, HolderOutcome, KernelEntry, Success},
+        keeper::kernel::{
+            Ctx, Delta, IdentityClass, JoinRole, KReply, KRequest, Life, Record, step,
+        },
+        proposer::{
+            holder::{Holder, HolderEvent, HolderOutcome, KernelEntry, Success},
+            outcome::Failure,
+        },
     };
 
     use super::{Effects, Known, RetiredBallots, RoundEvent, Seal, SealOutcome, SealRoute};
@@ -792,11 +806,11 @@ pub(crate) mod machine_tests {
     #[test]
     fn installs_the_seal_and_reseals_by_publishing_under_the_open_ballot() {
         let (mut keepers, mut holder) = opened();
-        let ballot = holder.ballot();
+        let active = holder.ballot();
         let mut outbound = VecDeque::new();
-        let retired = RetiredBallots::default();
+        let mut retired = RetiredBallots::default();
         assert_eq!(
-            retired.route(ballot, Some(holder.ballot())),
+            retired.route(active, Some(holder.ballot())),
             SealRoute::Publish
         );
         for effect in holder.advance(HolderEvent::Publish { ticket: 8 }) {
@@ -808,7 +822,7 @@ pub(crate) mod machine_tests {
         let mut completed = false;
         while let Some((keeper, request)) = outbound.pop_front() {
             assert!(
-                matches!(request, KRequest::Accept { b, ref entries, .. } if b == ballot && entries.is_empty())
+                matches!(request, KRequest::Accept { b, ref entries, .. } if b == active && entries.is_empty())
             );
             for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
                 keeper,
@@ -828,6 +842,10 @@ pub(crate) mod machine_tests {
             }
         }
         assert!(completed);
+        let successor = ballot(2);
+        retired.retire(active, Some(successor));
+        assert_eq!(retired.route(active, None), SealRoute::Retired);
+        assert_eq!(retired.retired_outcome(active), Failure::Fenced(successor));
     }
 
     #[test]
@@ -840,8 +858,10 @@ pub(crate) mod machine_tests {
         });
         let mut pending = VecDeque::new();
         let mut appended = false;
+        let mut trimmed = false;
         let mut moved = false;
         let mut learner_ready = false;
+        let mut learner_received_floor = false;
         for _ in 0..50 {
             for effect in effects.drain(..) {
                 match effect {
@@ -854,11 +874,23 @@ pub(crate) mod machine_tests {
                         ticket: 2,
                         result: Ok(Success::Moved(_)),
                     }) => moved = true,
+                    Effects::Resolve(HolderOutcome {
+                        ticket: 3,
+                        result: Ok(Success::Trimmed),
+                    }) => trimmed = true,
                     _ => panic!("expected a committed change"),
                 }
             }
             let Some((keeper, request)) = pending.pop_front() else {
-                if appended && !moved {
+                if appended && !trimmed {
+                    effects = holder.advance(HolderEvent::Trim {
+                        ticket: 3,
+                        through: Lsn(1),
+                    });
+                    assert!(!effects.is_empty());
+                    continue;
+                }
+                if trimmed && !moved {
                     effects = holder.advance(HolderEvent::StartMove {
                         ticket: 2,
                         slot: 2,
@@ -877,15 +909,130 @@ pub(crate) mod machine_tests {
                 matches!(entry, Entry::Link(Link { kind: LinkKind::Reconfigure { .. }, .. }))
             }));
             assert!(!links || learner_ready);
+            if keeper == KeeperId(4)
+                && matches!(&request, KRequest::Accept { entries, floor: Lsn(2), .. } if
+                entries.iter().any(|entry| matches!(entry, Entry::Record(Record::Leaf(_)))))
+            {
+                learner_received_floor = true;
+            }
             let reply = keepers.reply(keeper, request);
             if keeper == KeeperId(4) && matches!(reply, KReply::Accepted { len: 3.. }) {
                 learner_ready = true;
             }
             effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)));
         }
-        assert!(appended && learner_ready && moved);
+        assert!(appended && trimmed && learner_ready && learner_received_floor && moved);
         assert_eq!(holder.published_head(), Lsn(2));
         assert_eq!(holder.ensemble()[2], member(4));
+    }
+
+    #[test]
+    fn seal_with_a_named_minority_waits_and_can_retry_the_same_ballot() {
+        let old = ballot(1);
+        let link = Link {
+            epoch: old.epoch,
+            at: Lsn(0),
+            kind: LinkKind::Seal {
+                proposal: old.proposal,
+                tenure: old.tenure,
+            },
+        };
+        let (replacement, zone) = member(4);
+        let change = Link {
+            epoch: old.epoch,
+            at: Lsn(0),
+            kind: LinkKind::Reconfigure {
+                slot: 2,
+                member: replacement,
+                zone,
+                roster_at: Lsn(1),
+            },
+        };
+        let known = Known {
+            genesis: genesis(),
+            links: vec![link.clone()],
+        };
+        let mut seal = Seal::new(known, ballot(2), Guard::None, |_: &Payload| [0; 32]);
+        let promise = |len| KReply::Promised {
+            synced: Some(old),
+            len,
+            cut: 1,
+            floor: Lsn(1),
+        };
+        seal.advance(RoundEvent::Start);
+        seal.advance(RoundEvent::Reply(KeeperId(1), promise(2)));
+        let first = seal.advance(RoundEvent::Reply(
+            KeeperId(1),
+            KReply::Entries {
+                from: 0,
+                entries: vec![Entry::Link(link.clone()), Entry::Link(change.clone())],
+            },
+        ));
+        assert!(
+            matches!(first.as_slice(), [Effects::Send(batch)] if matches!(batch.as_slice(), [(KeeperId(4), KRequest::Promise { .. })]))
+        );
+        seal.advance(RoundEvent::Expired(KeeperId(2)));
+        seal.advance(RoundEvent::Expired(KeeperId(4)));
+        seal.advance(RoundEvent::Reply(KeeperId(3), promise(1)));
+        let refusal = seal.advance(RoundEvent::Reply(
+            KeeperId(3),
+            KReply::Entries {
+                from: 0,
+                entries: vec![Entry::Link(link.clone())],
+            },
+        ));
+        assert!(matches!(
+            refusal.as_slice(),
+            [Effects::Resolve(SealOutcome::Refused(Failure::Unavailable))]
+        ));
+        seal.advance(RoundEvent::Start);
+        seal.advance(RoundEvent::Expired(KeeperId(2)));
+        seal.advance(RoundEvent::Reply(KeeperId(4), promise(2)));
+        let install = seal.advance(RoundEvent::Reply(
+            KeeperId(4),
+            KReply::Entries {
+                from: 0,
+                entries: vec![Entry::Link(link), Entry::Link(change)],
+            },
+        ));
+        assert!(
+            matches!(install.as_slice(), [Effects::Send(batch)] if !batch.is_empty() && batch.iter().all(|(_, req)| matches!(req, KRequest::Accept { .. })))
+        );
+    }
+
+    #[test]
+    fn expired_accept_stays_uncertain_after_a_majority_fences() {
+        let (_, mut holder) = opened();
+        let sends = holder.advance(HolderEvent::Submit {
+            ticket: 19,
+            at: Lsn(1),
+            records: vec![vec![37]],
+        });
+        assert!(matches!(sends.as_slice(), [Effects::Send(batch)] if batch.len() == 3));
+        let fenced = KReply::Fenced {
+            promised: Some(ballot(2)),
+        };
+        for (keeper, reply) in [(KeeperId(2), fenced.clone()), (KeeperId(3), fenced)] {
+            assert!(
+                holder
+                    .advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)))
+                    .is_empty()
+            );
+        }
+        assert!(
+            holder
+                .advance(HolderEvent::Round(RoundEvent::Expired(KeeperId(1))))
+                .is_empty()
+        );
+        assert!(matches!(
+            holder
+                .advance(HolderEvent::Cancel { ticket: 19 })
+                .as_slice(),
+            [Effects::Resolve(HolderOutcome {
+                ticket: 19,
+                result: Err(Failure::Unavailable)
+            })]
+        ));
     }
 
     #[test]
