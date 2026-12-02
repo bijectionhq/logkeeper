@@ -45,6 +45,24 @@
         }
       ],
       "min_verified_functions": 0
+    },
+    "snapshot-encodes-wrong-floor": {
+      "defect": "serialize the committed cut in place of the floor",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/checkpoint_bytes.rs",
+          "find": "    bytes.extend_from_slice(&encode_u64(row.floor));",
+          "replace": "    bytes.extend_from_slice(&encode_u64(row.cut));"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/checkpoint_bytes.rs",
+          "function": "encode_snapshot_metadata",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
     }
   }
 }

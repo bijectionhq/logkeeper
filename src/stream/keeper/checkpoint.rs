@@ -919,7 +919,7 @@ mod keeper_kernel_rows {
         sync::Arc,
     };
 
-    use bytes::{Buf, BufMut, Bytes, BytesMut};
+    use bytes::Bytes;
     use journal_history::{
         LinkIndex, Lsn, StreamId,
         kernel::{Ballot, Entry, Guard, Tenure},
@@ -929,7 +929,9 @@ mod keeper_kernel_rows {
     use crate::stream::{
         codec::invalid,
         keeper::{
-            checkpoint_bytes::life_row_tag,
+            checkpoint_bytes::{
+                SnapshotMetadata, decode_snapshot_metadata, encode_snapshot_metadata,
+            },
             kernel::{DepartedChain, JoinRole, KRequest, Life, Record, Sigma},
             life::Image,
             sigma::{Images, StoredEntry},
@@ -941,7 +943,6 @@ mod keeper_kernel_rows {
     const LIVE: u8 = 0;
     const DEPARTED: u8 = 1;
     const GONE: u8 = 2;
-    const METADATA: usize = 1 + 16 + 8 + 8 + 8;
     const EXTENT: usize = 8;
     const PAYLOAD_ROW: &[u8] = &[0];
     #[derive(Clone)]
@@ -1023,12 +1024,13 @@ mod keeper_kernel_rows {
                 ),
                 Life::Gone => (GONE, 0, 0, 0, None, None),
             };
-            let mut row = BytesMut::with_capacity(METADATA);
-            row.put_u8(tag);
-            row.put_u128(stream.0);
-            row.put_u64(count);
-            row.put_u64(cut);
-            row.put_u64(floor);
+            let row = encode_snapshot_metadata(SnapshotMetadata {
+                tag,
+                stream: stream.0,
+                count,
+                cut,
+                floor,
+            });
             write_frame(writer, &row)?;
             if tag == GONE {
                 continue;
@@ -1166,16 +1168,16 @@ mod keeper_kernel_rows {
         let mut images = Images::new();
         let mut gone = HashSet::new();
         while left > 0 {
-            let mut metadata = read_frame(&mut rows, &mut left)?;
-            if metadata.len() != METADATA {
-                return Err(invalid("LKKEEP06 invalid snapshot metadata"));
-            }
-            let tag = life_row_tag(metadata.get_u8())
-                .ok_or_else(|| invalid("LKKEEP06 invalid life flag"))?;
-            let stream = StreamId(metadata.get_u128());
-            let count = metadata.get_u64();
-            let cut = metadata.get_u64();
-            let floor = metadata.get_u64();
+            let metadata = read_frame(&mut rows, &mut left)?;
+            let SnapshotMetadata {
+                tag,
+                stream,
+                count,
+                cut,
+                floor,
+            } = decode_snapshot_metadata(&metadata)
+                .ok_or_else(|| invalid("LKKEEP06 invalid snapshot metadata"))?;
+            let stream = StreamId(stream);
             if count > left / EXTENT as u64 || cut > count || images.contains_key(&stream) {
                 return Err(invalid("LKKEEP06 invalid snapshot stream"));
             }

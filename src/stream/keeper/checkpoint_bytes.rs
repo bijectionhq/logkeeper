@@ -572,6 +572,67 @@ pub(super) fn life_row_tag(tag: u8) -> Option<u8> {
     if tag <= 2 { Some(tag) } else { None }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const SNAPSHOT_METADATA_BYTES: usize = 1 + 16 + 8 + 8 + 8;
+
+pub(super) struct SnapshotMetadata {
+    pub tag: u8,
+    pub stream: u128,
+    pub count: u64,
+    pub cut: u64,
+    pub floor: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(super) open spec fn snapshot_metadata(row: SnapshotMetadata) -> Seq<u8> {
+        seq![row.tag] + be128(row.stream) + be64(row.count) + be64(row.cut) + be64(row.floor)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == snapshot_metadata(row)))]
+pub(super) fn encode_snapshot_metadata(row: SnapshotMetadata) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(SNAPSHOT_METADATA_BYTES);
+    bytes.push(row.tag);
+    bytes.extend_from_slice(&encode_u128(row.stream));
+    bytes.extend_from_slice(&encode_u64(row.count));
+    bytes.extend_from_slice(&encode_u64(row.cut));
+    bytes.extend_from_slice(&encode_u64(row.floor));
+    bytes
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_some() == (bytes@.len() == SNAPSHOT_METADATA_BYTES && bytes@[0] <= 2),
+    out matches Some(row) ==> bytes@ == snapshot_metadata(row),
+))]
+pub(super) fn decode_snapshot_metadata(bytes: &[u8]) -> Option<SnapshotMetadata> {
+    if bytes.len() != SNAPSHOT_METADATA_BYTES {
+        return None;
+    }
+    let (tag, rest) = take::<1>(bytes)?;
+    let tag = life_row_tag(tag[0])?;
+    let (stream, rest) = take::<16>(rest)?;
+    let (count, rest) = take::<8>(rest)?;
+    let (cut, rest) = take::<8>(rest)?;
+    let (floor, _) = take::<8>(rest)?;
+    let row = SnapshotMetadata {
+        tag,
+        stream: decode_u128(stream),
+        count: decode_u64(count),
+        cut: decode_u64(cut),
+        floor: decode_u64(floor),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        be128_inverse(row.stream, bytes@.subrange(1, 17));
+        be64_inverse(row.count, bytes@.subrange(17, 25));
+        be64_inverse(row.cut, bytes@.subrange(25, 33));
+        be64_inverse(row.floor, bytes@.subrange(33, 41));
+        assert(bytes@ =~= snapshot_metadata(row));
+    }
+    Some(row)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == if stage != event { None }
         else if stage == 0 { Some(1u8) }
