@@ -634,14 +634,20 @@ pub async fn repair_stream(
     lost: KeeperId,
     stream: StreamId,
 ) -> Outcome {
+    let managed = writer.verified_grant(stream).await.is_ok_and(|grant| grant.is_some());
     let mut floor = promised(transport, keepers, stream).await;
     let mut last = String::new();
     for _ in 0..ATTEMPTS {
         let Some(epoch) = floor.0.checked_add(1).map(Epoch) else {
             return Outcome::Failed("epoch space exhausted".into());
         };
-        match writer.seal(stream, epoch).await {
-            Ok(_) => {}
+        let settled = if managed {
+            writer.stabilize(stream).await.map(|cut| cut.ballot())
+        } else {
+            writer.seal(stream, epoch).await.map(|_| epoch)
+        };
+        let epoch = match settled {
+            Ok(ballot) => ballot,
             Err(JournalError::Fenced { current }) if current >= epoch => {
                 // Another proposer holds a higher promise. Seal above it.
                 last = format!("fenced by epoch {}", current.0);
@@ -657,7 +663,7 @@ pub async fn repair_stream(
                 continue;
             }
             Err(error) => return Outcome::Failed(format!("seal: {error}")),
-        }
+        };
         return match writer.reconfigure_lost(stream, lost).await {
             Ok(Reconfiguration::Reconfigured) => Outcome::Reconfigured { epoch },
             Ok(Reconfiguration::Degraded) => Outcome::Degraded,

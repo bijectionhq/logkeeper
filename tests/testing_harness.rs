@@ -1002,3 +1002,36 @@ async fn ordered_grants_keep_the_timed_original_epoch_and_evidence_after_recover
     let recovered = within(next.prove_timed_original(original)).await.unwrap();
     assert_eq!(accepted.verify(cluster.anchor()).unwrap(), recovered.verify(cluster.anchor()).unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_grants_survive_repair_of_a_lost_voter() {
+    let mut cluster = Cluster::start(Options::new([APP]).spares(3)).await.unwrap();
+    let incumbent = cluster.journal(APP).unwrap();
+    let stream = stream_with(&incumbent, 1).await;
+    let cut = incumbent.stabilize(stream).await.unwrap();
+    let [lost, _, _] = incumbent.ensemble(stream).await.unwrap();
+    cluster.wipe(lost).await.unwrap();
+    within(cluster.repair_now(lost)).await.unwrap();
+    let current = cluster.journal(APP).unwrap();
+    assert!(!current.ensemble(stream).await.unwrap().contains(&lost));
+    assert_eq!(current.verified_grant(stream).await.unwrap(), Some(cut.grant()));
+    assert_eq!(incumbent.resume_grant(stream, E1).await.unwrap(), Lsn(1));
+    assert_eq!(incumbent.append(stream, E1, Lsn(2), vec![record("same logical grant")]).await, Ok(Lsn(2)));
+}
+
+#[tokio::test]
+async fn ordered_grants_reject_a_cut_when_another_append_orders_first() {
+    use journal_history::GrantChange;
+    use logkeeper::stream::writer::GrantOutcome;
+
+    let cluster = Cluster::in_memory(Options::new([APP])).await.unwrap();
+    let incumbent = cluster.journal(APP).unwrap();
+    let stream = stream_with(&incumbent, 1).await;
+    let stale = incumbent.stabilize(stream).await.unwrap();
+    assert_eq!(incumbent.append(stream, E1, Lsn(2), vec![record("newer cut")]).await, Ok(Lsn(2)));
+    let command = GrantChange::Renew { expires: 100 };
+    assert_eq!(incumbent.change_grant(&stale, 19, command).await, Ok(GrantOutcome::Changed));
+    let current = incumbent.grant_cut(stream).await.unwrap();
+    assert_eq!(current.grant(), stale.grant());
+    assert!(matches!(incumbent.change_grant(&current, 19, command).await, Ok(GrantOutcome::Applied(_))));
+}

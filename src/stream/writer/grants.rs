@@ -25,6 +25,11 @@ impl GrantCut {
     pub fn prefix(&self) -> ObservedHead {
         self.prefix
     }
+    /// The physical ballot that certified this coordinator's cut.
+    pub fn ballot(&self) -> Epoch {
+        self.ballot
+    }
+
     pub fn grant(&self) -> WriterGrant {
         self.grant
     }

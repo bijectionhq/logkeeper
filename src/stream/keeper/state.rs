@@ -1344,6 +1344,9 @@ impl Stream {
                             }
                             None
                         }
+                        // Placement maintenance follows the physical ballot and
+                        // still needs the incoming member's exact admission.
+                        LinkKind::Reconfigure { .. } => None,
                         _ => {
                             if chain.grant().is_some_and(|grant| !actor.is_some_and(|actor| grant.holds(actor))) {
                                 return Ok(Err(Refusal::Unauthorized));
