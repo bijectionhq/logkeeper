@@ -216,6 +216,8 @@ DECIDE_TRACE = "$GATE_LOGS/repair-decisions.jsonl"
 DECIDE_REPLAY = f"{LEAN}/run_decide_replay.py"
 W7 = stages(
     lean=Gate((lake("build", "Logkeeper.Takeover", "Logkeeper.Liveness", "Logkeeper.Time"),
+               python(f"{LEAN}/run_w7_lean_controls.py", "--lake", LAKE, heavy=True, output=r"rejected at"),
+               python(DECIDE_REPLAY, heavy=True, output=r"rejected incorrect replay"),
                python(STUDY, "--scenario", "custody", heavy=True))),
     rust=Gate((
         *root_tests("stream::repair", "stream::placement", "stream::stamp"),
