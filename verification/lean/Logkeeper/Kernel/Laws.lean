@@ -2742,3 +2742,336 @@ theorem ValidHistory.new_seal_has_no_reused_link {g : Genesis} {history : List (
       omega
 
 end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Activity is exactly a granted promise, storage of new entries, or an
+observation from the matching holder. -/
+def Activity (life : Life Payload) (request : KRequest Payload) (ctx : Ctx) : Prop :=
+  ∃ image, life = .live image ∧
+    match request with
+    | .promise b guard =>
+        Authorized ctx b ∧ FenceAdmits image.promised b ∧
+          GuardAdmits image.promised b guard ctx.idleMs image.params.quietMs
+    | .accept b start entries _ floor =>
+        Authorized ctx b ∧ image.promised = some b ∧
+          ∃ plan, planAccept image b start entries = some plan ∧
+            ¬ (image.synced.isSome = true ∧ installsSeal plan b = false) ∧
+            (validSuffix image.genesis plan.kept plan.added = true ∧ TenureAdmits b plan) ∧
+            recordLimits image.params plan (max image.floor floor) = true ∧ plan.added ≠ []
+    | .observe b _ =>
+        ∃ ballot, b = some ballot ∧ b = image.promised ∧ ballot.identity = ctx.identity ∧
+          ctx.class ≠ .client
+    | _ => False
+
+theorem step_activity_exact (life : Life Payload) (request : KRequest Payload) (ctx : Ctx) :
+    (step life request ctx).2.2 = true ↔ Activity life request ctx := by
+  cases life with
+  | absent | gone | departed =>
+    cases request <;> first
+      | rw [join_inactive]; simp [Activity]
+      | simp [Activity, step, stepWithGuard, reply]
+  | live state =>
+    cases request with
+    | join g role => simp [Activity, join_inactive]
+    | promise ballot guard =>
+        by_cases auth : Authorized ctx ballot <;>
+          by_cases order : FenceAdmits state.promised ballot <;>
+          by_cases quiet : GuardAdmits state.promised ballot guard ctx.idleMs state.params.quietMs <;>
+          simp [Activity, step, stepWithGuard, promise, reply, auth, order, quiet]
+    | accept ballot start entries cut floor =>
+        by_cases auth : Authorized ctx ballot
+        · by_cases order : state.promised = some ballot
+          · cases planned : planAccept state ballot start entries with
+            | none => simp [Activity, step, stepWithGuard, accept, reply, auth, order, planned]
+            | some plan =>
+                by_cases installed : state.synced.isSome = true ∧ installsSeal plan ballot = false
+                · simp [Activity, step, stepWithGuard, accept, reply, auth, order, planned, installed]
+                · by_cases valid : validSuffix state.genesis plan.kept plan.added = true ∧
+                    TenureAdmits ballot plan
+                  · cases space : recordLimits state.params plan (max state.floor floor) <;>
+                      cases added : plan.added <;>
+                      rw [added] at valid <;>
+                      simp [Activity, step, stepWithGuard, accept, reply, auth, order, planned,
+                        installed, valid.1, valid.2, space, added]
+                    intro prior
+                    cases sealed : installsSeal plan ballot with
+                    | false => exact False.elim (installed ⟨prior, sealed⟩)
+                    | true => rfl
+                  · simp [Activity, step, stepWithGuard, accept, reply, auth, order, planned,
+                      installed, valid]
+          · simp [Activity, step, stepWithGuard, accept, reply, auth, order]
+        · simp [Activity, step, stepWithGuard, accept, reply, auth]
+    | observe ballot afterLink =>
+        simpa [Activity] using activity_exact state ballot afterLink ctx
+    | fetch ballot fromIdx maxEntries =>
+        simp only [Activity, Life.live.injEq, step, stepWithGuard, fetch]
+        repeat' split
+        all_goals simp [reply]
+    | trim ballot through =>
+        simp only [Activity, Life.live.injEq, step, stepWithGuard, trim]
+        repeat' split
+        all_goals simp [reply]
+    | discard ballot =>
+        simp only [Activity, Life.live.injEq, step, stepWithGuard, discard]
+        repeat' split
+        all_goals simp [reply]
+
+end Logkeeper.Kernel.Keeper
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Every deletion reduces availability while the same reachable-execution
+proof continues to govern votes, committed contents, domains, and replies. -/
+theorem lose_preserves_laws {g : Genesis} {s t : System Payload}
+    (reached : Reachable g s)
+    (change : (∃ member, t = s.lose member) ∨ (∃ keeper, t = s.wipe keeper) ∨
+      ∃ (message : Message Payload) (ballot : Ballot), message ∈ s.net ∧
+        message.request = .discard ballot ∧ t = s.deliver message) :
+    Reachable g t ∧
+      (∀ a b, Committed g t a → Committed g t b → a <+: b ∨ b <+: a) ∧
+      (∀ member image, t.keepers member = .live image → Committed g t (Keeper.committedLog image)) ∧
+      (∀ history, Committed g t history → DomainOK (gov g history history.length) g.params.f) := by
+  have removable : Next g s t := by
+    rcases change with ⟨member, rfl⟩ | ⟨keeper, rfl⟩ | ⟨message, _, pending, _, rfl⟩
+    · exact .lose member
+    · exact .wipe keeper
+    · exact .deliver message pending
+  have after : Reachable g t := ⟨reached.1, .next reached.2 removable⟩
+  exact ⟨after,
+    fun _ _ first second => one_history after first second,
+    fun _ _ alive => keeper_cut_committed after alive,
+    fun history committed => domains_hold after committed history.length⟩
+
+end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- An Accept receipt covering the ballot's seed is a vote for that ballot.
+An earlier receipt is only a storage acknowledgement. -/
+theorem accepted_receipt_votes {g : Genesis} {s : System Payload} {d : Delivery Payload}
+    {b : Ballot} {start cut floor len : Nat} {entries seed : List (Entry Payload)}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered)
+    (request : d.message.request = .accept b start entries cut floor) (receipt : d.answer = .accepted len)
+    (installed : s.seed b = some seed) (covers : seed.length ≤ len) :
+    ∃ log, DeliveryVoteAt d d.message.context.keeper b log ∧
+      log <+: s.issued b ∧ len = log.length := by
+  obtain ⟨image, stored, queue, length, _⟩ := accepted_delivery_receipt reached recorded request receipt
+  obtain ⟨adopted, suffix, seedShape, _, issued⟩ := seed_shape reached b seed installed
+  have seedPrefix : seed <+: s.issued b := by
+    rw [issued]
+    exact List.prefix_append seed suffix
+  have seeded := List.prefix_of_prefix_length_le seedPrefix queue (length ▸ covers)
+  have hasStamp : ownSeal b adopted ∈ links image.log := by
+    apply (links_prefix seeded).subset
+    rw [seedShape, links_append]
+    exact List.mem_append_right _ List.mem_cons_self
+  have ranked : (links image.log).any (Link.isSeal b) = true :=
+    List.any_eq_true.mpr ⟨_, hasStamp, by simp [Link.isSeal, ownSeal]⟩
+  obtain ⟨before, _, _, computed, _⟩ := delivery_origin reached recorded
+  have heard : (Keeper.step (before.images d.message.context.keeper) d.message.request d.message.context).2.1 =
+      .accepted len := by
+    change (Delivery.step d.message (before.images d.message.context.keeper)).answer = _
+    rw [← computed]
+    exact receipt
+  have durable : (Keeper.step (before.images d.message.context.keeper) d.message.request d.message.context).1 =
+      .live image := by
+    change (Delivery.step d.message (before.images d.message.context.keeper)).after = _
+    rw [← computed]
+    exact stored
+  have synced : image.synced = some b := by
+    rw [request] at heard durable
+    cases live : before.images d.message.context.keeper with
+    | absent | gone | departed =>
+        simp [live, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at heard
+    | live prior =>
+        rw [live] at heard durable
+        obtain ⟨plan, _, _, _, _, _, _, result⟩ :=
+          Keeper.accepted_plan prior b start entries cut floor len d.message.context heard
+        rw [result] at durable
+        have exactImage : Keeper.install prior b plan cut floor = image := Life.live.inj durable
+        subst image
+        have closes : Keeper.installsSeal plan b = true := ranked
+        simp [Keeper.install, closes]
+  exact ⟨image.log, ⟨rfl, start, entries, cut, floor, len, image, request, receipt, stored, synced, rfl⟩,
+    queue, length⟩
+
+end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+private def usableSample (state : Observe.State) (sample : Observe.Sample) : Bool :=
+  let head := (Observe.view state.known none sample).head
+  0 < sample.floor && sample.floor ≤ head + 1 && sample.cut ≤ sample.len
+
+private def observedCandidates (state : Observe.State) (eligible : Observe.Sample → Bool) :
+    List (KeeperId × Observe.Sample) :=
+  state.contacted.filterMap fun keeper => do
+    let sample ← Observe.samples state keeper
+    if eligible sample then some (keeper, sample) else none
+
+private theorem candidate_sample {state : Observe.State} {eligible : Observe.Sample → Bool}
+    {keeper : KeeperId} {sample : Observe.Sample}
+    (present : (keeper, sample) ∈ observedCandidates state eligible) :
+    Observe.samples state keeper = some sample ∧ eligible sample = true := by
+  obtain ⟨copy, _, reported⟩ := List.mem_filterMap.mp present
+  cases value : Observe.samples state copy with
+  | none => simp [value] at reported
+  | some seen =>
+      cases admitted : eligible seen <;> simp [value, admitted] at reported
+      obtain ⟨rfl, rfl⟩ := reported
+      exact ⟨value, admitted⟩
+
+theorem acknowledged_selects_maximum_cut (state : Observe.State) (source : KeeperId)
+    (view : Observe.View) (responded : Observe.acknowledged state = some (source, view))
+    (other : KeeperId) (sample : Observe.Sample)
+    (contacted : other ∈ state.contacted) (matched : Observe.samples state other = some sample)
+    (usable : usableSample state sample = true) :
+    sample.cut ≤ view.cut := by
+  unfold Observe.acknowledged at responded
+  split at responded
+  · contradiction
+  · let ranked := fun (a b : KeeperId × Observe.Sample) => decide (a.2.cut < b.2.cut)
+    let candidates := observedCandidates state (usableSample state)
+    change (Outcome.bestBy ranked candidates).bind (fun (keeper, s) =>
+      some (keeper, Observe.view state.known none s)) = some (source, view) at responded
+    obtain ⟨⟨keeper, chosen⟩, selected, report⟩ := Option.bind_eq_some_iff.mp responded
+    have exactView : Observe.view state.known none chosen = view :=
+      congrArg Prod.snd (Option.some.inj report)
+    have result : view.cut = chosen.cut := congrArg Observe.View.cut exactView.symm
+    have compared : (other, sample) ∈ candidates := by
+      exact List.mem_filterMap.mpr ⟨other, contacted, by simp [matched, usable]⟩
+    have maximal := Outcome.bestBy_maximal (less := ranked)
+      (by simp [ranked]) (by simp [ranked]; omega) (by simp [ranked]; omega) selected compared
+    rw [result]
+    exact Nat.le_of_not_gt (of_decide_eq_false maximal)
+
+private theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
+    {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (confirmed : Observe.confirmed state caller target = some (keeper, view)) :
+    ∃ sample, Observe.samples state keeper = some sample ∧ view = Observe.view state.known caller sample ∧
+      Observe.confirmable state target sample = true ∧
+      Observe.publicationMajority state target.ballot sample = true := by
+  unfold Observe.confirmed at confirmed
+  split at confirmed
+  · contradiction
+  · let eligible := fun s => Observe.confirmable state target s && Observe.publicationMajority state target.ballot s
+    let candidates := observedCandidates state eligible
+    let ranked := fun (a b : KeeperId × Observe.Sample) =>
+      a.2.floor < b.2.floor || (a.2.floor == b.2.floor && a.2.cut < b.2.cut)
+    change (Outcome.bestBy ranked candidates).bind (fun (source, sample) =>
+      some (source, Observe.view state.known caller sample)) = some (keeper, view) at confirmed
+    obtain ⟨⟨source, sample⟩, selected, returned⟩ := Option.bind_eq_some_iff.mp confirmed
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
+    have picked := Outcome.bestBy_mem selected
+    obtain ⟨fromSample, admitted⟩ := candidate_sample picked
+    have confirms := Bool.and_eq_true_iff.mp admitted
+    exact ⟨sample, fromSample, rfl, confirms.1, confirms.2⟩
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+private theorem acknowledged_quorum {state : Observe.State} {source : KeeperId} {view : Observe.View}
+    (answered : Observe.acknowledged state = some (source, view)) {ensemble : Ensemble}
+    (named : ensemble ∈ Observe.required state) :
+    Quorum (members ensemble) (fun member =>
+      ∃ sample, Observe.samples state member.keeper = some sample ∧ usableSample state sample = true) := by
+  let responds := fun k => (Observe.samples state k).any (usableSample state)
+  have covers := Observe.acknowledged_needs_majorities state source view answered
+  change Outcome.quorate (Observe.required state) responds = true at covers
+  simp only [Outcome.quorate, Bool.and_eq_true, List.all_eq_true] at covers
+  have quorum := of_decide_eq_true (covers.2 ensemble named)
+  refine ⟨responds ∘ Member.keeper, ?_, ?_⟩
+  · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
+      Function.comp_def] using quorum
+  · intro member _ counted
+    change (Observe.samples state member.keeper).any (usableSample state) = true at counted
+    cases observed : Observe.samples state member.keeper with
+    | none => simp [observed] at counted
+    | some sample => exact ⟨sample, rfl, by simpa [observed] using counted⟩
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Every prior publication on a named ensemble overlaps the read quorum.
+The overlapped live image retains the old cut, and the reducer chooses a
+sample at least as large as that witness. -/
+theorem acknowledged_covers_prior_cut {g : Genesis} {invoked : System Payload}
+    {state : Observe.State} {source : KeeperId} {view : Observe.View}
+    (answered : Observe.acknowledged state = some (source, view))
+    {ensemble : Ensemble} (named : ensemble ∈ Observe.required state)
+    {history : List (Entry Payload)}
+    (published : Quorum (members ensemble) (fun member =>
+      ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
+        before.keepers member = .live image ∧ history <+: Keeper.committedLog image ∧
+        Steps g before invoked))
+    (replies : ∀ k sample, Observe.samples state k = some sample →
+      k ∈ state.contacted ∧ ∃ (read : System Payload) (image : Sigma Payload),
+        Steps g invoked read ∧ read.images k = .live image ∧
+          sample = observeSnapshot image state.known.length) :
+    history.length ≤ view.cut := by
+  obtain ⟨member, _, publishedCopy, observation⟩ :=
+    quorum_overlap published (acknowledged_quorum answered named)
+  obtain ⟨before, earlier, atPublication, stored, prefixCut, invokedAfter⟩ := publishedCopy
+  obtain ⟨sample, received, valid⟩ := observation
+  obtain ⟨contacted, sampled, image, started, alive, measured⟩ :=
+    replies member.keeper sample received
+  have current := live_cut_persists atPublication (invokedAfter.append started) stored alive
+  have headBound := (prefixCut.trans current).length_le
+  have observedLength : (Keeper.committedLog image).length ≤ image.cut := List.length_take_le _ _
+  have smaller := Nat.le_trans headBound observedLength
+  have sampleCut : sample.cut = image.cut := congrArg Observe.Sample.cut measured
+  rw [← sampleCut] at smaller
+  exact Nat.le_trans smaller (acknowledged_selects_maximum_cut state source view answered
+    member.keeper sample contacted received valid)
+
+/-- A confirming read returns the cut of its selected publication sample.
+The promise and accepted ballot witnessing mine come from that same image. -/
+theorem confirmed_committed_cut {g : Genesis} {s : System Payload} {known : List (Entry Payload)}
+    (reached : Reachable g s) (knownCommitted : Committed g s known)
+    {state : Observe.State} (knows : state.known = links known)
+    (caller : Option Ballot) (target : Observe.Target) (keeper : KeeperId) (view : Observe.View)
+    (answered : Observe.confirmed state caller target = some (keeper, view))
+    (receipts : ∀ keeper sample, Observe.samples state keeper = some sample →
+      ObservedFrom s state.known keeper sample) :
+    ∃ (before : System Payload) (image : Sigma Payload) (history : List (Entry Payload)),
+      Reachable g before ∧ before.images keeper = .live image ∧
+      history = Keeper.committedLog image ∧ Committed g s history ∧
+      view.cut = history.length ∧ view.head = (records history).length ∧
+      target.cut ≤ view.cut ∧ target.floor ≤ view.floor ∧
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+  obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
+  have receipt := receipts keeper sample matched
+  rw [knows] at receipt computed
+  obtain ⟨before, image, history, reached, alive, published, committed, cut, head, _, mine⟩ :=
+    observed_view_at_cut reached knownCommitted caller keeper sample receipt
+  have allowed := Bool.and_eq_true_iff.mp ready
+  have targetCut : target.cut ≤ sample.cut :=
+    of_decide_eq_true (Bool.and_eq_true_iff.mp allowed.1).2
+  have targetFloor : target.floor ≤ sample.floor := of_decide_eq_true allowed.2
+  refine ⟨before, image, history, reached, alive, published, committed, computed ▸ cut, computed ▸ head,
+    ?_, ?_, computed ▸ mine⟩
+  · exact computed ▸ targetCut
+  · exact computed ▸ targetFloor
+
+end Logkeeper.Kernel
