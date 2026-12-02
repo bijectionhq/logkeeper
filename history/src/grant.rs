@@ -217,7 +217,7 @@ impl WriterGrant {
             },
             GrantChange::SetRoster(roster) if incumbent && self.expires.is_some() && roster.contains(transition.actor)
                 && roster.authority != authority
-                && self.roster.is_none_or(|previous| previous.authority == roster.authority) => {
+                && self.roster.is_none_or(|previous| previous == roster) => {
                 Self { roster: Some(roster), ..self }
             }
             GrantChange::Recommission { roster, elapsed }
