@@ -10,7 +10,7 @@ use crate::stream::wire::Transport;
 
 pub(super) use crate::stream::proposer::recovery::{Chosen, Recovery};
 
-use super::{CloseSelection, Io, KeeperId, LinkIndex, Reply, Stream};
+use super::{Io, KeeperId, LinkIndex, Reply, SealIntent, Stream};
 use crate::stream::{
     timed::Entry,
     wire::{self, Retained},
@@ -18,7 +18,7 @@ use crate::stream::{
 
 /// Elect the history to adopt at `epoch`, learn its links, and promise every
 /// ensemble those links name (section 5.5), re-ranking as promises arrive.
-pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option<CloseSelection>, stabilize: bool) -> Result<Chosen> {
+pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, intent: SealIntent) -> Result<Chosen> {
     let chain_head = stream.chain_head();
     let election = Election::new(
         stream.id,
@@ -27,7 +27,7 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option
         io.transport.identity().clone(),
         io.proposal,
         chain_head,
-    ).managed(stabilize || close.is_some());
+    ).managed(!matches!(intent, SealIntent::Legacy));
     let mut recovery =
         match driver::run(&*io.transport, election.clone(), Some(driver::RPC_TIMEOUT)).await? {
             Chosen::History(recovery) => recovery,
@@ -38,11 +38,12 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option
     let mut asked: Vec<KeeperId> = stream.ensemble().to_vec();
     loop {
         let (links, tip) = adopted(io, &recovery, stream).await?;
-        let adoption = match close {
-            Some(selection) => Adoption::Close(selection.matches(recovery.tail(), recovery.retained.floor)
+        let adoption = match intent {
+            SealIntent::Close(selection) => Adoption::PreserveMode(selection.matches(recovery.tail(), recovery.retained.floor)
                 .then_some(CloseIntent { destination: selection.destination })),
-            None if stabilize => Adoption::Stabilize,
-            None => Adoption::LegacySeal,
+            SealIntent::Settle => Adoption::PreserveMode(None),
+            SealIntent::Managed => Adoption::Stabilize,
+            SealIntent::Legacy => Adoption::LegacySeal,
         };
         recovery.adopt(links, tip, adoption)?;
         let named = recovery.named(stream.ensemble());

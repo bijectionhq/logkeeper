@@ -182,7 +182,7 @@ pub(in crate::stream) struct CloseIntent {
 pub(in crate::stream) enum Adoption {
     LegacySeal,
     Stabilize,
-    Close(Option<CloseIntent>),
+    PreserveMode(Option<CloseIntent>),
 }
 
 impl Recovery {
@@ -323,7 +323,7 @@ impl Recovery {
         let (stabilize, close) = match adoption {
             Adoption::LegacySeal if !managed => (false, None),
             Adoption::Stabilize if managed || closed.is_none() => (true, None),
-            Adoption::Close(close) => (managed, close),
+            Adoption::PreserveMode(close) => (managed, close),
             _ => return Err(JournalError::Unavailable),
         };
         let proposal = self.election.proposal;

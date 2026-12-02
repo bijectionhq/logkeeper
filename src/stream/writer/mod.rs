@@ -95,6 +95,14 @@ pub struct Writer {
 }
 
 #[derive(Clone, Copy)]
+enum SealIntent {
+    Legacy,
+    Managed,
+    Settle,
+    Close(CloseSelection),
+}
+
+#[derive(Clone, Copy)]
 struct CloseSelection {
     at: Option<(Lsn, Lsn)>,
     destination: Option<journal_history::Digest>,
@@ -329,22 +337,26 @@ impl Writer {
     }
 
     async fn seal_stream(&self, stream: &Arc<Stream>, epoch: Epoch) -> Result<Lsn> {
-        self.seal_stream_as(stream, epoch, None, false).await
+        self.seal_stream_as(stream, epoch, SealIntent::Legacy).await
     }
 
-    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: Option<CloseSelection>, stabilize: bool) -> Result<Lsn> {
+    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, intent: SealIntent) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
-        if close.is_none() && !stabilize && stream.known_links().iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. })) {
+        if matches!(intent, SealIntent::Legacy)
+            && stream.known_links().iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. }))
+        {
             return Err(JournalError::Unavailable);
         }
         let active = stream.active.lock().clone();
         let newer = match &active {
             Some(active) if active.epoch > epoch => Some(active.epoch),
             Some(active) if active.epoch == epoch => {
-                if close.is_none() && stabilize != active.grant.lock().is_some() {
+                if matches!(intent, SealIntent::Legacy) && active.grant.lock().is_some()
+                    || matches!(intent, SealIntent::Managed) && active.grant.lock().is_none()
+                {
                     return Err(JournalError::Unavailable);
                 }
-                if let Some(close) = close {
+                if let SealIntent::Close(close) = intent {
                     if !active.recovery.is_closed() { return Err(JournalError::Fenced { current: epoch }); }
                     close.check(active.recovery.tail(), active.recovery.retained.floor, true, active.recovery.close_destination())?;
                 }
@@ -364,12 +376,12 @@ impl Writer {
                 .await);
         }
         if let Some(selected) = recovery.as_ref()
-            && selected.epoch == epoch && close.is_some() && !selected.is_closed()
+            && selected.epoch == epoch && matches!(intent, SealIntent::Close(_)) && !selected.is_closed()
         {
             return Err(JournalError::Fenced { current: epoch });
         }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
-            match recovery::choose(&self.io, stream, epoch, close, stabilize).await? {
+            match recovery::choose(&self.io, stream, epoch, intent).await? {
                 Chosen::History(history) => *recovery = Some(history),
                 Chosen::Stale(reports) => {
                     // Members hold a newer committed chain. Follow it as far as
@@ -413,7 +425,7 @@ impl Writer {
             // appends. Those committed, so they must not report a fence.
             previous.close_resealed(epoch, selected);
         }
-        if let Some(close) = close {
+        if let SealIntent::Close(close) = intent {
             close.check(head, selected.retained.floor, selected.is_closed(), selected.close_destination())?;
         }
         Ok(head)
@@ -451,6 +463,29 @@ impl Writer {
         self.close_selected(stream, CloseSelection { at, destination: Some(destination) }).await
     }
 
+    /// Settle the accepted head under a new ballot while preserving the stream's grant mode.
+    pub async fn settle(&self, stream: StreamId) -> Result<Lsn> {
+        let mut last = JournalError::Unavailable;
+        for _ in 0..MOVES {
+            match self.following(stream, |stream| async move {
+                self.recover_for(&stream, SealIntent::Settle).await
+            }).await {
+                Err(error @ (JournalError::Fenced { .. } | JournalError::Unavailable)) => last = error,
+                result => return result,
+            }
+        }
+        Err(last)
+    }
+
+    async fn recover_for(&self, stream: &Arc<Stream>, intent: SealIntent) -> Result<Lsn> {
+        let current = self.promised(stream).await?;
+        let epoch = Epoch(current.0.checked_add(1).ok_or(JournalError::Unavailable)?);
+        if let Some(policy) = &self.seal_policy {
+            policy.authorize(stream.id, epoch, self.io.transport.identity())?;
+        }
+        self.seal_stream_as(stream, epoch, intent).await
+    }
+
     async fn close_selected(&self, stream: StreamId, close: CloseSelection) -> Result<Lsn> {
         if stream == self.anchor.stream() {
             return Err(JournalError::Conflict { head: Lsn(0) });
@@ -473,14 +508,7 @@ impl Writer {
                 break;
             }
             let sealed = self
-                .following(stream, |stream| async move {
-                    let current = self.promised(&stream).await?;
-                    let epoch = Epoch(current.0.checked_add(1).ok_or(JournalError::Unavailable)?);
-                    if let Some(policy) = &self.seal_policy {
-                        policy.authorize(stream.id, epoch, self.io.transport.identity())?;
-                    }
-                    self.seal_stream_as(&stream, epoch, Some(close), false).await
-                })
+                .following(stream, |stream| async move { self.recover_for(&stream, SealIntent::Close(close)).await })
                 .await;
             if !matches!(
                 sealed,
@@ -1005,7 +1033,8 @@ impl Writer {
                 if managed && tip.closed_floor.is_none() {
                     return Err(JournalError::Unavailable);
                 }
-                self.seal_stream_as(stream, epoch, None, managed).await?;
+                let intent = if managed { SealIntent::Managed } else { SealIntent::Legacy };
+                self.seal_stream_as(stream, epoch, intent).await?;
                 stream
                     .active
                     .lock()
