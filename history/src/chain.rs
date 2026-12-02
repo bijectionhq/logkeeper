@@ -392,6 +392,7 @@ impl Chain {
                     release: None,
                     roster: None,
                     pause: None,
+                    admission_order: 0,
                 }));
             }
             (LinkKind::Grant(transition), None)

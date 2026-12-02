@@ -1194,11 +1194,12 @@ async fn ordered_pause_excludes_each_funded_writer_until_the_exact_pause_is_resu
     let cut = primary.grant_cut(stream).await.unwrap();
     assert!(matches!(primary.change_grant(&cut, 2, GrantChange::SetRoster(roster)).await, Ok(GrantOutcome::Applied(_))));
     let cut = primary.grant_cut(stream).await.unwrap();
-    assert_eq!(primary.change_grant(&cut, 3, GrantChange::Pause).await, Ok(GrantOutcome::Changed));
+    let pause = GrantChange::Pause { order: 1 };
+    assert_eq!(primary.change_grant(&cut, 3, pause).await, Ok(GrantOutcome::Changed));
     assert_eq!(primary.close_for(stream, None, [9; 32]).await, Err(JournalError::Unavailable));
 
     let cut = administrator.stabilize(stream).await.unwrap();
-    let GrantOutcome::Applied(paused) = administrator.change_grant(&cut, 4, GrantChange::Pause).await.unwrap() else {
+    let GrantOutcome::Applied(paused) = administrator.change_grant(&cut, 4, pause).await.unwrap() else {
         panic!("the funding authority did not pause the stream");
     };
     assert_eq!(paused.pause, Some(4));
@@ -1210,14 +1211,20 @@ async fn ordered_pause_excludes_each_funded_writer_until_the_exact_pause_is_resu
     assert_eq!(cut.grant(), paused);
     let acquire = GrantChange::Acquire { elapsed: 101, expires: 200, handoff: None };
     assert_eq!(standby.change_grant(&cut, 5, acquire).await, Ok(GrantOutcome::Changed));
-    assert_eq!(standby.change_grant(&cut, 4, GrantChange::Pause).await, Ok(GrantOutcome::Changed));
+    assert_eq!(standby.change_grant(&cut, 4, pause).await, Ok(GrantOutcome::Changed));
 
     let restarted = cluster.journal(ADMIN).unwrap();
     let cut = restarted.stabilize(stream).await.unwrap();
     assert_eq!(cut.grant(), paused);
-    assert_eq!(restarted.change_grant(&cut, 4, GrantChange::Pause).await, Ok(GrantOutcome::Applied(paused)));
-    assert_eq!(restarted.change_grant(&cut, 6, GrantChange::Resume { pause: 3 }).await, Ok(GrantOutcome::Changed));
-    assert!(matches!(restarted.change_grant(&cut, 7, GrantChange::Resume { pause: 4 }).await, Ok(GrantOutcome::Applied(_))));
+    assert_eq!(restarted.change_grant(&cut, 4, pause).await, Ok(GrantOutcome::Applied(paused)));
+    assert_eq!(restarted.change_grant(&cut, 6, GrantChange::Resume { order: 2, pause: 3 }).await, Ok(GrantOutcome::Changed));
+    assert!(matches!(restarted.change_grant(&cut, 7, GrantChange::Resume { order: 2, pause: 4 }).await, Ok(GrantOutcome::Applied(_))));
+    let cut = restarted.grant_cut(stream).await.unwrap();
+    assert!(matches!(restarted.change_grant(&cut, 9, GrantChange::Resume { order: 4, pause: 10 }).await, Ok(GrantOutcome::Applied(_))));
+    let cut = restarted.grant_cut(stream).await.unwrap();
+    assert_eq!(restarted.change_grant(&cut, 10, GrantChange::Pause { order: 3 }).await, Ok(GrantOutcome::Changed));
+    assert_eq!(cut.grant().admission_order, 4);
+    assert_eq!(cut.grant().pause, None);
     let cut = standby.stabilize(stream).await.unwrap();
     assert!(matches!(standby.change_grant(&cut, 8, acquire).await, Ok(GrantOutcome::Applied(_))));
     assert_eq!(standby.append(stream, Epoch(2), Lsn(2), vec![record("resumed")]).await, Ok(Lsn(2)));

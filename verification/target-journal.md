@@ -1345,6 +1345,8 @@ The funding authority may pause writes at a settled cut while retaining the curr
 The pause disables acquisition, renewal and appends until the funding authority resumes the exact pause or the stream closes permanently.
 Only the designated funding authority can permanently close a funded stream.
 An administrative retry identifies its original command by the authenticated funding principal and operation ID across proposer restarts.
+A pause or resume advances the admission order recorded by the stream.
+A resume can advance that order before a pause arrives, so a delayed older pause cannot close admission again.
 
 A timed original records its logical generation and retains the original
 payload and signed evidence during recovery. The keeper persists the physical
