@@ -1341,6 +1341,8 @@ Only a proposer in the current roster can acquire the writer grant or consume a 
 The incumbent can replace its standby while remaining in the roster and preserving the funding authority.
 The funding authority can replace both proposers after the incumbent's lease expires.
 A replacement settles the accepted cut before clearing the expired holder and preserves the logical generation until acquisition.
+The funding authority may pause writes at a settled cut while retaining the current grant and funding.
+The pause disables acquisition, renewal and appends until the funding authority resumes the exact pause or the stream closes permanently.
 
 A timed original records its logical generation and retains the original
 payload and signed evidence during recovery. The keeper persists the physical

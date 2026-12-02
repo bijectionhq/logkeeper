@@ -14,6 +14,7 @@ pub struct WriterGrant {
     pub expires: Option<i64>,
     pub release: Option<ReleasedGrant>,
     pub roster: Option<WriterRoster>,
+    pub pause: Option<u128>,
 }
 
 /// The two authenticated proposers admitted to acquire a protected writer grant.
@@ -83,6 +84,8 @@ pub enum GrantChange {
     },
     SetRoster(WriterRoster),
     Recommission { roster: WriterRoster, elapsed: i64 },
+    Pause,
+    Resume { pause: u128 },
 }
 
 /// The link's position and predecessor digest identify the ordered cut.
@@ -120,7 +123,8 @@ impl WriterGrant {
             u8::from(self.holder.is_some())
                 | (u8::from(self.expires.is_some()) << 1)
                 | (u8::from(self.release.is_some()) << 2)
-                | (u8::from(self.roster.is_some()) << 3),
+                | (u8::from(self.roster.is_some()) << 3)
+                | (u8::from(self.pause.is_some()) << 4),
         );
         if let Some(holder) = self.holder {
             out.extend_from_slice(&holder);
@@ -134,6 +138,9 @@ impl WriterGrant {
         }
         if let Some(roster) = self.roster {
             roster.put(out);
+        }
+        if let Some(pause) = self.pause {
+            put_u128(out, pause);
         }
     }
 
@@ -155,6 +162,7 @@ impl WriterGrant {
                         expires: None,
                         release: None,
                         roster: None,
+                        pause: None,
                     }));
                 }
                 crate::LinkKind::Grant(transition) => {
@@ -168,11 +176,11 @@ impl WriterGrant {
     }
 
     pub fn close(self) -> Self {
-        Self { holder: None, expires: None, release: None, ..self }
+        Self { holder: None, expires: None, release: None, pause: None, ..self }
     }
 
     pub fn holds(self, actor: Digest) -> bool {
-        self.release.is_none() && self.holder == Some(actor)
+        self.pause.is_none() && self.release.is_none() && self.holder == Some(actor)
     }
 
     pub fn apply(self, transition: GrantTransition, through: Lsn, authority: Digest) -> Option<Self> {
@@ -186,6 +194,7 @@ impl WriterGrant {
             return None;
         }
         let incumbent = self.holds(transition.actor);
+        let is_funding_authority = self.roster.is_some_and(|roster| roster.authority == authority);
         Some(match transition.change {
             GrantChange::Renew { expires }
                 if incumbent && self.expires.is_none_or(|old| expires > old) =>
@@ -205,16 +214,23 @@ impl WriterGrant {
                 Self { roster: Some(roster), ..self }
             }
             GrantChange::Recommission { roster, elapsed }
-                if self.roster.is_some_and(|previous| previous.authority == authority && roster.authority == authority)
+                if is_funding_authority && self.pause.is_none() && roster.authority == authority
                     && self.expires.is_none_or(|expiry| elapsed > expiry) =>
             {
                 Self { roster: Some(roster), ..self.close() }
+            }
+            GrantChange::Pause if is_funding_authority && self.pause.is_none() => {
+                Self { pause: Some(transition.operation), ..self }
+            }
+            GrantChange::Resume { pause } if is_funding_authority && self.pause == Some(pause) => {
+                Self { pause: None, ..self }
             }
             GrantChange::Acquire {
                 elapsed,
                 expires,
                 handoff,
             } if self.holder != Some(transition.actor)
+                && self.pause.is_none()
                 && self.roster.is_none_or(|roster| roster.contains(transition.actor))
                 && expires > elapsed
                 && match self.release {
@@ -230,6 +246,7 @@ impl WriterGrant {
                     expires: Some(expires),
                     release: None,
                     roster: self.roster,
+                    pause: None,
                 }
             }
             _ => return None,
@@ -273,6 +290,11 @@ impl GrantTransition {
                 roster.put(out);
                 put_u64(out, elapsed as u64);
             }
+            GrantChange::Pause => put_u8(out, 6),
+            GrantChange::Resume { pause } => {
+                put_u8(out, 7);
+                put_u128(out, pause);
+            }
         }
     }
 
@@ -302,6 +324,8 @@ impl GrantTransition {
             }
             4 => GrantChange::SetRoster(WriterRoster::take(input)?),
             5 => GrantChange::Recommission { roster: WriterRoster::take(input)?, elapsed: input.u64()? as i64 },
+            6 => GrantChange::Pause,
+            7 => GrantChange::Resume { pause: input.u128()? },
             _ => return Err(ProofError::Encoding),
         };
         Ok(Self {

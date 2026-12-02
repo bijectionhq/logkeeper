@@ -388,6 +388,7 @@ impl Chain {
                     expires: None,
                     release: None,
                     roster: None,
+                    pause: None,
                 }));
             }
             (LinkKind::Grant(transition), None)
