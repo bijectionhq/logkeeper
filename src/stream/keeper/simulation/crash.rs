@@ -330,3 +330,412 @@ fn power_cut_images_preserve_only_published_names_and_synced_bytes() {
     );
     assert_eq!(found, BTreeSet::from([false, true]));
 }
+
+#[cfg(feature = "testing")]
+mod kernel {
+    use std::{
+        io::{Read, Write},
+        time::Duration,
+    };
+
+    use bytes::{BufMut, BytesMut};
+    use sha2::{Digest, Sha256};
+    use tokio::sync::oneshot;
+
+    use crate::stream::{
+        keeper::{
+            checkpoint::open_checkpoint06,
+            engine::Engine,
+            plan::RoundPlan,
+            store_id::StoreMount,
+            wal::{Output, ScheduledIo, WalIo},
+            wal_replay::Entry06,
+        },
+        testing::dst::{Outcome, Quiescence, Scheduler},
+        wire::{KeeperId, StreamId},
+    };
+
+    use super::*;
+
+    const KEEPER: KeeperId = KeeperId(1);
+    const STREAMS: [StreamId; 2] = [StreamId(11), StreamId(12)];
+    const SEGMENTS: &str = "data/segments";
+    const SEGMENT: &str = "data/segments/00000000000000000000.seg";
+    const MARKER: &str = "data/segments/00000000000000000000.end";
+    const TEMP_MARKER: &str = "data/segments/00000000000000000000.tmp";
+
+    const PAYLOAD_BYTES: usize = 48;
+    const ROW_BYTES: usize = 16 + PAYLOAD_BYTES;
+    type FixtureRecord = (StreamId, [u8; PAYLOAD_BYTES]);
+    type EntryDigest = (StreamId, [u8; 32]);
+
+    fn records(seed: u64, round: u64) -> [FixtureRecord; 2] {
+        let mut entropy = seed ^ round;
+        STREAMS.map(|stream| {
+            let mut payload = [0; PAYLOAD_BYTES];
+            let mut buffer = payload.as_mut_slice();
+            buffer.put_u64(stream.0 as u64);
+            buffer.put_u64(round);
+            for _ in 0..4 {
+                buffer.put_u64(random(&mut entropy));
+            }
+            (stream, payload)
+        })
+    }
+
+    /// Hash the admitted bytes before encoding any WAL frames.
+    fn admitted(
+        records: &[FixtureRecord],
+    ) -> (
+        RoundPlan<EntryDigest>,
+        Vec<EntryDigest>,
+        Vec<oneshot::Receiver<EntryDigest>>,
+    ) {
+        let mut plan = RoundPlan::default();
+        let mut expected = Vec::new();
+        let mut replies = Vec::new();
+        for (stream, payload) in records {
+            let digest = (*stream, Sha256::digest(payload).into());
+            let mut stored = BytesMut::with_capacity(1 + PAYLOAD_BYTES);
+            stored.put_u8(1);
+            stored.extend_from_slice(payload);
+            plan.entries.push_back((*stream, stored.freeze()));
+            let (send, receive) = oneshot::channel();
+            plan.hold(send, Output::Reply(digest));
+            expected.push(digest);
+            replies.push(receive);
+        }
+        (plan, expected, replies)
+    }
+
+    fn reopen(image: &Path) -> Vec<EntryDigest> {
+        let root = image.join("data");
+        let mut wal =
+            WalIo::open(&image.join("identity"), &root, KEEPER, StoreMount::Reopen).unwrap();
+        let (first, mut recovered) = match open_checkpoint06(&root).unwrap() {
+            Some((first, mut file)) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                assert_eq!(
+                    bytes.len() % ROW_BYTES,
+                    0,
+                    "checkpoint contains a partial row"
+                );
+                let rows = bytes
+                    .chunks_exact(ROW_BYTES)
+                    .map(|row| {
+                        let stream = StreamId(u128::from_be_bytes(row[..16].try_into().unwrap()));
+                        (stream, Sha256::digest(&row[16..]).into())
+                    })
+                    .collect();
+                (first, rows)
+            }
+            None => (0, Vec::new()),
+        };
+        let lost = wal
+            .recover(first, Default::default(), |stream, entry| {
+                let Entry06::Operation(payload) = entry else {
+                    panic!("a power cut lost stream {stream:?}");
+                };
+                recovered.push((stream, Sha256::digest(payload).into()));
+                Ok(())
+            })
+            .unwrap();
+        assert!(lost.is_empty(), "a power cut lost streams {lost:?}");
+        recovered
+    }
+
+    async fn fresh_engine(root: &Path) -> Engine {
+        Engine::open(
+            &root.join("identity"),
+            &root.join("data"),
+            KEEPER,
+            StoreMount::Enroll,
+            |rows| {
+                assert!(rows.is_none());
+                Ok(((), Default::default()))
+            },
+            |_, _, _| panic!("a fresh store has no replay entries"),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    async fn committed_round(engine: &mut Engine, records: &[FixtureRecord]) -> Vec<EntryDigest> {
+        let (plan, expected, replies) = admitted(records);
+        engine.run_round(plan, |_| Ok(())).await.unwrap();
+        for (reply, expected) in replies.into_iter().zip(&expected) {
+            assert_eq!(&reply.await.unwrap(), expected);
+        }
+        expected
+    }
+
+    fn runtime(quiescence: &Quiescence) -> tokio::runtime::Runtime {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        quiescence.install(&mut builder);
+        builder.enable_time().start_paused(true).build().unwrap()
+    }
+
+    fn snapshot(root: &Path, directory: &Path, disk: &mut CrashDisk) -> io::Result<()> {
+        for entry in fs::read_dir(root.join(directory))? {
+            let entry = entry?;
+            let name = directory.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                disk.create_directory(&name);
+                snapshot(root, &name, disk)?;
+            } else {
+                assert!(
+                    entry.file_type()?.is_file(),
+                    "unexpected storage object {name:?}"
+                );
+                disk.write_file(&name, fs::read(entry.path())?);
+                disk.sync_file(&name);
+            }
+        }
+        disk.sync_directory(directory);
+        Ok(())
+    }
+
+    fn observe_durable_effect(root: &Path, disk: &mut CrashDisk, operation: &str) {
+        let segment = Path::new(SEGMENT);
+        let marker = Path::new(MARKER);
+        let staged = Path::new(TEMP_MARKER);
+        match operation {
+            "wal.torn_tail" => disk.write_file(segment, fs::read(root.join(segment)).unwrap()),
+            "wal.segment_synced" => disk.sync_file(segment),
+            "wal.marker_written" => disk.write_file(staged, fs::read(root.join(staged)).unwrap()),
+            "wal.marker_synced" => disk.sync_file(staged),
+            "wal.marker_renamed" => disk.rename_file(staged, marker),
+            "wal.durable" => disk.sync_directory(Path::new(SEGMENTS)),
+            _ => (),
+        }
+    }
+
+    fn sampled_power_cuts(seed: u64, fail_sync: bool) {
+        let quiescence = Quiescence::default();
+        runtime(&quiescence).block_on(async {
+            let store = tempfile::tempdir().unwrap();
+            let root = store.path();
+            let mut engine = fresh_engine(root).await;
+            let original = committed_round(&mut engine, &records(seed, 1)).await;
+            let baseline_marker = fs::read(root.join(MARKER)).unwrap();
+            let (second, appended, mut replies) = admitted(&records(seed, 2));
+            let mut both = original.clone();
+            both.extend(appended.iter().copied());
+            let mut disk = CrashDisk::default();
+            snapshot(root, Path::new(""), &mut disk).unwrap();
+            let (mut scheduler, io) = Scheduler::new(seed, quiescence);
+            engine.wal.schedule(ScheduledIo::new(KEEPER, io));
+            let mut phases = Vec::new();
+            let mut choices = 0;
+            let mut published = false;
+            let mut check = |disk: &CrashDisk, step: &str, required: &[EntryDigest]| {
+                choices += disk
+                    .visit_crashes(seed, |image| {
+                        let marker = fs::read(image.join(MARKER)).unwrap();
+                        let prefix = if marker == baseline_marker {
+                            &original
+                        } else {
+                            &both
+                        };
+                        let recovered = reopen(image);
+                        assert_eq!(&recovered, prefix, "seed {seed}, effect {step}");
+                        assert!(
+                            recovered.starts_with(required),
+                            "released entries disappeared: seed {seed}, effect {step}"
+                        );
+                    })
+                    .unwrap();
+            };
+            let result = scheduler
+                .drive_with(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        engine.run_round(second, |_| Ok(())),
+                    ),
+                    None,
+                    |ready, chosen| {
+                        let failed = fail_sync && ready[chosen].operation == "wal.sync";
+                        (
+                            chosen,
+                            if failed {
+                                Outcome::Lose
+                            } else {
+                                Outcome::Complete
+                            },
+                        )
+                    },
+                    |effect, _outcome| {
+                        let step = effect.operation.as_str();
+                        phases.push(effect.operation.clone());
+                        observe_durable_effect(root, &mut disk, step);
+                        published |= step == "wal.durable";
+                        use oneshot::error::TryRecvError::{Closed, Empty};
+                        let waiting = if step == "wal.stop" { Closed } else { Empty };
+                        for reply in &mut replies {
+                            assert!(
+                                matches!(reply.try_recv(), Err(error) if error == waiting),
+                                "reply released or dropped at unexpected effect {step}"
+                            );
+                        }
+                        check(&disk, step, if published { &both } else { &original });
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("scheduled runtime must finish");
+            if fail_sync {
+                assert!(result.is_err());
+                assert!(!published);
+                assert!(phases.iter().any(|phase| phase == "wal.stop"));
+                assert_eq!(
+                    phases.iter().filter(|phase| *phase == "wal.sync").count(),
+                    1
+                );
+                let live = fs::read(root.join(SEGMENT)).unwrap();
+                assert!(
+                    live.len()
+                        > disk.files[match disk.visible[Path::new(SEGMENT)] {
+                            Node::File(inode) => inode,
+                            Node::Directory => panic!("expected a segment file"),
+                        }]
+                        .synced
+                        .len(),
+                    "the failed sync must leave the page-cache write readable"
+                );
+            } else {
+                result.unwrap();
+                for (reply, expected) in replies.into_iter().zip(appended) {
+                    assert_eq!(reply.await.unwrap(), expected);
+                }
+                assert!(published);
+                assert!(phases.iter().any(|phase| phase == "wal.marker_renamed"));
+                check(&disk, "after release", &both);
+            }
+            assert!(choices > phases.len(), "no unsynced bytes were explored");
+        });
+    }
+
+    #[test]
+    fn kernel_recovery_preserves_replies_at_every_wal_effect() {
+        for seed in [11, 23, 71] {
+            sampled_power_cuts(seed, false);
+            sampled_power_cuts(seed, true);
+        }
+    }
+
+    fn write_rows(mut output: impl Write, rows: &[FixtureRecord]) -> io::Result<()> {
+        for (stream, payload) in rows {
+            output.write_all(&stream.0.to_be_bytes())?;
+            output.write_all(payload)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_rename_and_retirement_preserve_the_same_stream_images() {
+        const ROOT: &str = "data";
+        const INDEX: &str = "data/INDEX";
+        const PENDING: &str = "data/INDEX.tmp";
+        const ROWS: &str = "data/rows-0000000000000002.v6";
+        const NEW_SEGMENT: &str = "data/segments/00000000000000000002.seg";
+        const NEW_MARKER: &str = "data/segments/00000000000000000002.end";
+        const RETIRED: [&str; 3] = [
+            "data/rows-0000000000000001.v6",
+            "data/segments/00000000000000000001.seg",
+            "data/segments/00000000000000000001.end",
+        ];
+
+        let seed = 49;
+        let quiescence = Quiescence::default();
+        runtime(&quiescence).block_on(async {
+            let store = tempfile::tempdir().unwrap();
+            let root = store.path();
+            let mut engine = fresh_engine(root).await;
+            let mut records_at_cut = records(seed, 1).to_vec();
+            let mut expected = committed_round(&mut engine, &records_at_cut).await;
+            engine
+                .checkpoint(|rows| write_rows(rows, &records_at_cut))
+                .await
+                .unwrap();
+            let second = records(seed, 2);
+            expected.extend(committed_round(&mut engine, &second).await);
+            records_at_cut.extend(second);
+            let old_index = fs::read(root.join(INDEX)).unwrap();
+            let mut disk = CrashDisk::default();
+            snapshot(root, Path::new(""), &mut disk).unwrap();
+            let (mut scheduler, io) = Scheduler::new(seed, quiescence);
+            engine.wal.schedule(ScheduledIo::new(KEEPER, io));
+
+            let record_file = |disk: &mut CrashDisk, name: &str| {
+                disk.write_file(Path::new(name), fs::read(root.join(name)).unwrap());
+            };
+            let mut index_window = BTreeSet::new();
+            let mut stages = Vec::new();
+            scheduler
+                .drive_with(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        engine.checkpoint(|rows| write_rows(rows, &records_at_cut)),
+                    ),
+                    None,
+                    |_, chosen| (chosen, Outcome::Complete),
+                    |effect, _| {
+                        let stage = effect.operation.as_str();
+                        stages.push(effect.operation.clone());
+                        let retired = stage == "checkpoint.retired";
+                        for path in RETIRED {
+                            assert_eq!(
+                                root.join(path).exists(),
+                                !retired,
+                                "checkpoint retirement timing at {stage}: {path}"
+                            );
+                        }
+                        match stage {
+                            "checkpoint.rows_written" => {
+                                // The WAL rotates to an empty published segment before writing rows.
+                                for path in [NEW_MARKER, NEW_SEGMENT] {
+                                    record_file(&mut disk, path);
+                                    disk.sync_file(Path::new(path));
+                                }
+                                disk.sync_directory(Path::new(SEGMENTS));
+                                record_file(&mut disk, ROWS);
+                            }
+                            "checkpoint.rows_synced" => disk.sync_file(Path::new(ROWS)),
+                            "checkpoint.rows_published" | "checkpoint.index_published" => {
+                                disk.sync_directory(Path::new(ROOT));
+                            }
+                            "checkpoint.index_written" => record_file(&mut disk, PENDING),
+                            "checkpoint.index_synced" => disk.sync_file(Path::new(PENDING)),
+                            "checkpoint.index_renamed" => {
+                                disk.rename_file(Path::new(PENDING), Path::new(INDEX))
+                            }
+                            "checkpoint.retired" => {
+                                for path in RETIRED {
+                                    disk.remove_file(Path::new(path));
+                                }
+                                disk.sync_directory(Path::new(SEGMENTS));
+                                disk.sync_directory(Path::new(ROOT));
+                            }
+                            _ => (),
+                        }
+                        disk.visit_crashes(seed, |image| {
+                            if stage == "checkpoint.index_renamed" {
+                                index_window
+                                    .insert(fs::read(image.join(INDEX)).unwrap() == old_index);
+                            }
+                            assert_eq!(reopen(image), expected, "checkpoint crash at {stage}");
+                        })
+                        .unwrap();
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("scheduled runtime must finish")
+                .unwrap();
+            assert_eq!(index_window, BTreeSet::from([false, true]));
+            assert!(stages.iter().any(|stage| stage == "checkpoint.retired"));
+        });
+    }
+}

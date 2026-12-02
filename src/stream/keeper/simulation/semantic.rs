@@ -508,3 +508,101 @@ fn a_recovery_window_starts_only_after_the_core_is_independently_witnessed() {
         artifact(directory, "recoverable-stall.json", &stalled);
     }
 }
+
+#[cfg(feature = "testing")]
+mod kernel_loss {
+    use std::{
+        collections::{HashMap, HashSet},
+        fs::{self, File},
+        io,
+        path::Path,
+    };
+
+    use bytes::Bytes;
+    use tokio::sync::oneshot;
+
+    use crate::stream::{
+        keeper::{
+            engine::Engine,
+            life::FixtureLife as Life,
+            plan::RoundPlan,
+            store_id::StoreMount,
+            wal::{FRAME_OVERHEAD, Output},
+            wal_replay::Entry06,
+        },
+        wire::{KeeperId, StreamId},
+    };
+
+    type Images = HashMap<StreamId, Life<Vec<Bytes>>>;
+    const DAMAGED: StreamId = StreamId(1);
+    const INTACT: StreamId = StreamId(2);
+    const NEIGHBOUR: &[u8] = b"neighbour record in the same round";
+
+    async fn open(root: &Path, mount: StoreMount) -> io::Result<(Engine, Images)> {
+        Engine::open(
+            &root.join("identity"),
+            &root.join("data"),
+            KeeperId(1),
+            mount,
+            |rows: Option<File>| {
+                assert!(rows.is_none());
+                Ok((Images::new(), HashSet::new()))
+            },
+            |images, stream, entry| {
+                let life = images.entry(stream).or_default();
+                match (life, entry) {
+                    (life, Entry06::Lose) => life.lose(),
+                    (Life::Live(records), Entry06::Operation(record)) => records.push(record),
+                    (life, Entry06::Operation(record)) => life.apply(Life::Live(vec![record])),
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_damaged_middle_fragment_loses_its_stream_and_preserves_its_neighbour()
+    -> io::Result<()> {
+        let store = tempfile::tempdir()?;
+        let (mut engine, _) = open(store.path(), StoreMount::Enroll).await?;
+        engine.wal.limit_segment_for_test(128);
+        let mut spanning = vec![0xa7; 400];
+        spanning.insert(0, 1);
+        let mut neighbour = vec![1];
+        neighbour.extend_from_slice(NEIGHBOUR);
+        let mut round = RoundPlan::default();
+        round.entries.push_back((DAMAGED, Bytes::from(spanning)));
+        round.entries.push_back((INTACT, Bytes::from(neighbour)));
+        let (send, receive) = oneshot::channel();
+        round.hold(send, Output::Reply(()));
+        engine.run_round(round, |_| Ok(())).await?;
+        receive.await.unwrap();
+        assert!(
+            engine.wal.cover().sequence > 1,
+            "the large entry must span several segments"
+        );
+        drop(engine);
+
+        let middle = store.path().join("data/segments/00000000000000000001.seg");
+        let mut bytes = fs::read(&middle)?;
+        let continuation = 8 + u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let payload = continuation + FRAME_OVERHEAD;
+        assert_eq!(
+            bytes[payload], 0xa7,
+            "damage must land after the continuation's frame header"
+        );
+        bytes[payload] ^= 0x40;
+        fs::write(middle, bytes)?;
+
+        for _ in 0..2 {
+            let (reopened, images) = open(store.path(), StoreMount::Reopen).await?;
+            assert!(matches!(images[&DAMAGED], Life::Gone));
+            assert!(
+                matches!(&images[&INTACT], Life::Live(records) if records == &[Bytes::from_static(NEIGHBOUR)])
+            );
+            drop(reopened);
+        }
+        Ok(())
+    }
+}
