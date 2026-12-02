@@ -746,6 +746,39 @@ private theorem records_of_issued (payloads : List Payload) : records (payloads.
       change first :: records (rest.map Entry.record) = first :: rest
       rw [ih]
 
+/-- Admission charges the retained issued prefix and all newly appended bytes.
+A retry with no new records does not consume any additional budget. -/
+theorem holder_admits_append_budget (holder : Holder.State Payload) (first : Lsn) (batch : List Payload)
+    (admitted : Holder.refusal holder first batch = none)
+    (addsRecords : (batch.drop (min batch.length (Holder.head holder + 1 - first))).isEmpty = false) :
+    let added := batch.drop (min batch.length (Holder.head holder + 1 - first))
+    Keeper.retainedBytes (holder.issued ++ added.map Entry.record) holder.floor ≤ holder.genesis.params.quotaBytes := by
+  let added := batch.drop (min batch.length (Holder.head holder + 1 - first))
+  have fits : Holder.retainedBytes holder + (added.map PayloadSize.byteSize).sum ≤ holder.genesis.params.quotaBytes := by
+    apply Nat.le_of_not_gt
+    intro overflow
+    have full : (!added.isEmpty && decide (holder.genesis.params.quotaBytes <
+        Holder.retainedBytes holder + (added.map PayloadSize.byteSize).sum)) = true := by
+      simp [show added.isEmpty = false from addsRecords, overflow]
+    unfold Holder.refusal at admitted
+    dsimp only at admitted
+    repeat' first | contradiction | split at admitted
+  have floor : holder.floor ≤ first := by
+    apply Nat.le_of_not_gt
+    intro trims
+    unfold Holder.refusal at admitted
+    dsimp only at admitted
+    repeat' first | contradiction | split at admitted
+  have endOfIssued := (accepted_append_arguments holder first batch admitted).2.2.1
+  have within : holder.floor - 1 ≤ (records holder.issued).length := by
+    change first ≤ (records holder.issued).length + 1 at endOfIssued
+    exact Nat.sub_le_iff_le_add.mpr (Nat.le_trans floor endOfIssued)
+  change Keeper.retainedBytes (holder.issued ++ added.map Entry.record) holder.floor ≤ _
+  unfold Keeper.retainedBytes
+  rw [records_append, records_of_issued, List.drop_append_of_le_length within, ← List.foldl_map,
+    ← List.sum_eq_foldl_nat, List.map_append, List.sum_append_nat]
+  exact fits
+
 omit [DecidableEq Payload] [PayloadSize Payload] in
 private theorem append_suffix_slice (prior batch : List Payload) (offset : Nat)
     (within : offset ≤ prior.length)

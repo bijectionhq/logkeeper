@@ -229,6 +229,23 @@ noncomputable def projectLive (s : System Logkeeper.Contract.Bytes)
 def projectView (view : Observe.View) : Logkeeper.Contract.View :=
   ⟨view.head, view.floor, view.epoch, view.tenure.map tenure, view.mine, view.ended, some view.retainedBytes⟩
 
+/-- Every committed prefix of a newly admitted append stays within quota
+at the admission floor or a later floor. -/
+theorem projected_admitted_cut_budget (s : System Logkeeper.Contract.Bytes)
+    (active : Holder.State Logkeeper.Contract.Bytes) (first : Lsn) (batch : List Logkeeper.Contract.Bytes)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (admitted : Holder.refusal active first batch = none)
+    (addsRecords : (batch.drop (min batch.length (Holder.head active + 1 - first))).isEmpty = false)
+    (cut : List (Entry Logkeeper.Contract.Bytes)) (floor : Lsn) (floorOrder : active.floor ≤ floor)
+    (included : cut <+: active.issued ++ (batch.drop (min batch.length (Holder.head active + 1 - first))).map Entry.record) :
+    let projected := projectLive s cut floor
+    Logkeeper.Contract.Spec.retained projected.log floor projected.head ≤ (limits active.genesis.params).quota := by
+  have fits := holder_admits_append_budget active first batch admitted addsRecords
+  have within := Nat.le_trans (Keeper.retained_bytes_bound included floorOrder) fits
+  change Logkeeper.Contract.Spec.retained (projectRecords 0 cut) floor (projectRecords 0 cut).length ≤ _
+  rw [records_projection_length, retained_bytes_project sizeAgrees]
+  exact within
+
 /-- The records acknowledged at an owned issue cut have both the submitted
 bytes and the epoch required by the contract. -/
 theorem projected_append_acknowledgement {g : Genesis} {s : System Logkeeper.Contract.Bytes}

@@ -384,6 +384,36 @@ theorem record_free_limits (p : Params) (plan : AcceptPlan Payload) (floor : Lsn
     (recordFree : records plan.added = []) : recordLimits p plan floor = true := by
   simp [recordLimits, recordFree]
 
+omit [DecidableEq Payload] in
+/-- A shorter cut at a later floor uses at most the bytes of its extension
+at the earlier floor. -/
+theorem retained_bytes_bound {shorter longer : List (Entry Payload)} {earlierFloor laterFloor : Lsn}
+    (ordered : shorter <+: longer) (floorOrder : earlierFloor ≤ laterFloor) :
+    retainedBytes shorter laterFloor ≤ retainedBytes longer earlierFloor := by
+  obtain ⟨suffix, exactRecords⟩ := records_prefix ordered
+  let bytes := fun (log : List (Entry Payload)) => (records log).map PayloadSize.byteSize
+  have byCut : (bytes shorter).drop (laterFloor - 1) <+: (bytes longer).drop (laterFloor - 1) := by
+    dsimp only [bytes]
+    rw [← exactRecords, List.map_append, List.drop_append]
+    exact List.prefix_append _ _
+  have floorOffsets : earlierFloor - 1 ≤ laterFloor - 1 := Nat.sub_le_sub_right floorOrder 1
+  let removed := (laterFloor - 1) - (earlierFloor - 1)
+  have starts : earlierFloor - 1 + removed = laterFloor - 1 := Nat.add_sub_of_le floorOffsets
+  have byFloor : (bytes longer).drop (laterFloor - 1) <:+ (bytes longer).drop (earlierFloor - 1) := by
+    refine ⟨((bytes longer).drop (earlierFloor - 1)).take removed, ?_⟩
+    rw [← starts, ← List.drop_drop]
+    exact List.take_append_drop _ _
+  obtain ⟨extra, retained⟩ := byCut
+  obtain ⟨removedBytes, atFloor⟩ := byFloor
+  have countCut : ((bytes shorter).drop (laterFloor - 1)).sum ≤ ((bytes longer).drop (laterFloor - 1)).sum := by
+    rw [← retained, List.sum_append_nat]
+    exact Nat.le_add_right _ _
+  have countFloor : ((bytes longer).drop (laterFloor - 1)).sum ≤ ((bytes longer).drop (earlierFloor - 1)).sum := by
+    rw [← atFloor, List.sum_append_nat]
+    exact Nat.le_add_left _ _
+  simpa only [retainedBytes, bytes, ← List.map_drop, List.sum_eq_foldl_nat, List.foldl_map] using
+    Nat.le_trans countCut countFloor
+
 /-- KK15. A record-only backstop refusal leaves the keeper untouched. -/
 theorem backstop_refusals (s : Sigma Payload) (ctx : Ctx) (b : Ballot)
     (start cut floor : Nat) (entries : List (Entry Payload))
