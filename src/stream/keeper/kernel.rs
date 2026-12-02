@@ -616,6 +616,21 @@ fn accept_floor_admits(
         && (!installed || trim_tenure_allows(tenure) || floor.0 <= old.0)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_some() == (sealed || old.is_none()),
+        out.is_some() ==> out.unwrap() == if sealed { Some(b) } else { None },
+))]
+fn accepted_vote(old: Option<Ballot>, b: Ballot, sealed: bool) -> Option<Option<Ballot>> {
+    if sealed {
+        Some(Some(b))
+    } else if old.is_some() {
+        None
+    } else {
+        Some(None)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod transition {
     use super::*;
@@ -1027,10 +1042,10 @@ mod transition {
         ) {
             return unchanged(KReply::InvalidLink);
         }
-        let synced = (history.prefix.epoch == Some(b.epoch)).then_some(b);
-        if state.synced.is_some() && synced.is_none() {
+        let Some(synced) = accepted_vote(state.synced, b, history.prefix.epoch == Some(b.epoch))
+        else {
             return conflict();
-        }
+        };
         if !reserve_admits(adds_record, below_reserve)
             || (adds_record
                 && (oversized || history.bytes > u128::from(state.genesis.params.quota_bytes)))

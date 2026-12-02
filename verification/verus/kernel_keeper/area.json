@@ -332,6 +332,24 @@
         }
       ],
       "min_verified_functions": 39
+    },
+    "partial-vote-replacement": {
+      "defect": "A partial higher-ballot seed can replace a ranked vote before its own Seal.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "    } else if old.is_some() {\n        None\n    } else {\n        Some(None)\n",
+          "replace": "    } else {\n        Some(None)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "accepted_vote",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 39
     }
   }
 }
