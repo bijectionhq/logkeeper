@@ -37,3 +37,19 @@ The runner deferred the link run and both focused Cargo commands when available 
 | `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::keeper::kernel` | 0 | `07.retry.log` |
 
 Lean checked 5,570 theorems across 78 modules. The link runner passed 83 equivalences and rejected 177 controls at their target theorems.
+
+
+## W4 authority audit handoff
+
+The handoff proofs landed at `9a5f3cd090e698503eb674331b6230e36904d73a`. The focused post-land `cargo test --locked -p journal-history kernel::` run passed. The post-land `python3 verification/verus/run.py --verus "$LK_TOOLS/verus" kernel_authority` run verified the authority baseline and rejected every declared control at its expected diagnostic. The proof inputs match the landed source tree and the logs are archived under `~/code/lk-kernel-wave/reports/w2-types-keeper-w4-audit-logs/`.
+
+| Authority law | Rejected control |
+| --- | --- |
+| `a_seal_raises_the_epoch` | NV6 |
+| `reconfigure_and_end_keep_the_epoch` | `reconfigure-keeps-epoch` and `end-keeps-epoch` |
+| `no_zone_holds_more_than_f` | NV9 |
+| `after_end_only_seal_or_reconfigure_at_its_size` | `after-end-accepts-a-second-end` |
+| `the_epoch_of_a_record_is_the_last_link_strictly_before_it` | NV11 |
+| `a_reconfigure_changes_exactly_one_slot` | NV7 |
+
+W4’s authenticated slot/enrollment law and history-boundary NA2 landed at `bcfbfc95`. Its history-side NV7 landed at `cfd49f67`.
