@@ -226,7 +226,9 @@ The [kernel design](../kernel/README.md) has its own `KernelSpec` in
 [StreamJournal.tla](StreamJournal.tla). The default Study 119 run includes it.
 Use `python3 verification/119-stream-journal/run.py --kernel-only` for the
 kernel baselines, witnesses, and controls, or pass `--scenario` with a name
-from the table.
+from the table. The default run also discovers `Theft.tla` and `Custody.tla`
+when their lanes add them. Invoke them directly with `--scenario theft` or
+`--scenario custody`.
 
 | Scenario | Bounded execution |
 | --- | --- |

@@ -228,6 +228,54 @@ def verify_kernel_tla(selected):
                        fault=fault, expected="liveness")
 
 
+def verify_theft():
+    laws = ("NoFork", "CertifiedCommitted")
+    cases = (
+        ("theft", "none", laws, None),
+        ("theft-rotation", "none", (*laws, "NoRotationWitness"), "NoRotationWitness"),
+        *((f"theft-{fault}", fault, ("NoFork",), "NoFork") for fault in (
+            "sign-accepted-tail", "link-outgoing-only", "steal-majority", "roster-signers", "one-signer",
+        )),
+    )
+    for name, fault, invariants, expected in cases:
+        check_tla(ROOT, "Theft", name, "Spec", {"Fault": f'"{fault}"'},
+                  [("INVARIANT", law) for law in invariants], expected=expected)
+
+
+def verify_custody():
+    laws = tuple(("INVARIANT", law) for law in (
+        "CustodyFencesOnlyQuiet", "CustodyConfined", "NoFencedCommitted", "NoRepairDuel", "ChainBound",
+    ))
+    restored = (("PROPERTY", "Restored"),)
+    baselines = (
+        ("writer", "restore", "TRUE", laws, 120),
+        ("idle", "restore", "FALSE", (*laws, *restored), 120),
+        ("degraded", "no-spare", "FALSE", laws, 120),
+        ("fair-writer", "fair-writer", "TRUE", (*laws, *restored), 420),
+    )
+    for name, scenario, writer, checks, timeout in baselines:
+        check_tla(ROOT, "Custody", f"custody-{name}", "Spec",
+                  {"Scenario": f'"{scenario}"', "Fault": '"none"', "Writer": writer},
+                  checks, timeout=timeout)
+    controls = (
+        ("no-guard", "restore", "TRUE", ("INVARIANT", "CustodyFencesOnlyQuiet"), "CustodyFencesOnlyQuiet"),
+        ("custody-append", "restore", "FALSE", ("INVARIANT", "CustodyConfined"), "CustodyConfined"),
+        ("repair-escalates", "restore", "TRUE", ("INVARIANT", "NoRepairDuel"), "NoRepairDuel"),
+        ("seal-before-spare", "no-spare", "FALSE", ("INVARIANT", "ChainBound"), "ChainBound"),
+        ("no-fairness", "restore", "FALSE", restored[0], "liveness"),
+    )
+    for fault, scenario, writer, check, expected in controls:
+        check_tla(ROOT, "Custody", f"custody-{fault}", "Spec",
+                  {"Scenario": f'"{scenario}"', "Fault": f'"{fault}"', "Writer": writer},
+                  (check,), expected=expected, timeout=120)
+
+
+STANDALONE_TLA = {
+    "theft": ("Theft", verify_theft),
+    "custody": ("Custody", verify_custody),
+}
+
+
 def verify_tla(selected, *, kernel_only=False):
     if JAVA.is_file():
         os.environ.setdefault("JAVA_BIN", str(JAVA))
@@ -250,6 +298,12 @@ def verify_tla(selected, *, kernel_only=False):
             if selected in (None, scenario):
                 tla(scenario, f"{prefix}-{fault}-{law}", (law,), fault, law)
     verify_kernel_tla(selected)
+    for scenario, (module, run) in STANDALONE_TLA.items():
+        source = ROOT / f"{module}.tla"
+        if selected == scenario and not source.is_file():
+            raise SystemExit(f"TLC scenario {scenario} needs {source}")
+        if selected in (None, scenario) and source.is_file():
+            run()
 
 
 def verify_lean(shared_wal):
@@ -371,7 +425,7 @@ def verify_ordered_grants():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=(*BASELINES, *KERNEL_BASELINES),
+    parser.add_argument("--scenario", choices=(*BASELINES, *KERNEL_BASELINES, *STANDALONE_TLA),
                         help="only check one TLC scenario")
     parser.add_argument("--kernel-only", action="store_true", help="only check the kernel TLC scenarios")
     parser.add_argument("--lean-only", action="store_true", help="only build and check Lean")
