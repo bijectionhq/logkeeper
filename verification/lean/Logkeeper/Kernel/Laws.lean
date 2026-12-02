@@ -2295,6 +2295,31 @@ theorem accepted_length {s : Sigma Payload} {b : Ballot} {start cut floor len : 
   | split at accepted
   | simp only [Option.elim] at accepted
 
+omit [PayloadSize Payload] in
+/-- An Accept planning success covers the end of the transmitted interval.
+An idempotent retry may retain an even longer accepted log. -/
+theorem plan_covers_range {image : Sigma Payload} {b : Ballot} {start : Nat}
+    {entries : List (Entry Payload)} {plan : AcceptPlan Payload}
+    (cutFits : image.cut ≤ image.log.length) (planned : planAccept image b start entries = some plan) :
+    start + entries.length ≤ plan.log.length := by
+  unfold planAccept at planned
+  split at planned
+  · dsimp only at planned
+    split at planned
+    · rename_i fits
+      cases Option.some.inj planned
+      simp only [AcceptPlan.log, List.length_append, List.length_drop]
+      have begins := fits.1
+      omega
+    · contradiction
+  · dsimp only at planned
+    split at planned
+    · rename_i fits
+      have before := Nat.le_trans fits.1 cutFits
+      cases Option.some.inj planned
+      simp [AcceptPlan.log, Nat.min_eq_left before]
+    · contradiction
+
 end Logkeeper.Kernel.Keeper
 
 namespace Logkeeper.Kernel.System
@@ -2320,7 +2345,7 @@ theorem accepted_delivery_receipt {g : Genesis} {s : System Payload} {d : Delive
     (sent : d.message.request = .accept b start entries cut floor)
     (received : d.answer = .accepted len) :
     ∃ image, d.after = .live image ∧ image.log <+: s.issued b ∧
-      len = image.log.length ∧ min cut len ≤ image.cut := by
+      len = image.log.length ∧ min cut len ≤ image.cut ∧ start + entries.length ≤ len := by
   obtain ⟨before, atDelivery, pending, computation, later⟩ := delivery_origin reached recorded
   have admitted := pending_admitted atDelivery d.message pending
   have response : (Delivery.step d.message (before.images d.message.context.keeper)).answer =
@@ -2338,7 +2363,8 @@ theorem accepted_delivery_receipt {g : Genesis} {s : System Payload} {d : Delive
       have amount : len = image.log.length := Keeper.accepted_length installed answered
       have fullRun := (Steps.next (.refl before) (Next.deliver d.message pending)).append later
       exact ⟨image, computation.symm ▸ after, fromIssue.trans (fullRun.issued_extends atDelivery b),
-        amount, by rw [amount]; exact Nat.le_max_right _ _⟩
+        amount, by rw [amount]; exact Nat.le_max_right _ _,
+        amount.symm ▸ Keeper.plan_covers_range evidence.cutFits installed⟩
   | absent | gone | departed =>
       simp [Delivery.step, live, sent, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at response
 
@@ -3002,7 +3028,7 @@ theorem accepted_receipt_votes {g : Genesis} {s : System Payload} {d : Delivery 
     (installed : s.seed b = some seed) (covers : seed.length ≤ len) :
     ∃ log, DeliveryVoteAt d d.message.context.keeper b log ∧
       log <+: s.issued b ∧ len = log.length := by
-  obtain ⟨image, stored, queue, length, _⟩ := accepted_delivery_receipt reached recorded request receipt
+  obtain ⟨image, stored, queue, length, _, _⟩ := accepted_delivery_receipt reached recorded request receipt
   obtain ⟨adopted, suffix, seedShape, _, issued⟩ := seed_shape reached b seed installed
   have seedPrefix : seed <+: s.issued b := by
     rw [issued]

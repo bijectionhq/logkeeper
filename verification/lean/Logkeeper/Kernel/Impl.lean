@@ -727,7 +727,7 @@ theorem holder_matched_accept_copy {g : Genesis} {s : System Payload}
       AcceptedCopy s ⟨keeper, key⟩ holder.ballot
         (holder.issued.take (start + entries.length)) ∧
       PublishedCopy s holder.ballot ⟨keeper, key⟩ (holder.issued.take cut) := by
-  obtain ⟨image, after, accepted, count, published⟩ :=
+  obtain ⟨image, after, accepted, count, published, _⟩ :=
     accepted_delivery_receipt reached recorded sent receipt
   rw [evidence.issued] at accepted
   have slice : holder.issued.take (start + entries.length) <+: image.log := by
@@ -1500,7 +1500,7 @@ theorem holder_accept_preserves_publication {g : Genesis} {s : System Payload}
   rw [actual]
   change HolderPublication g s after
   have copies := holder_matched_accept_copy reached prior.toHolderEvidence recorded route request received stored within
-  obtain ⟨image, _, issued, length, _⟩ := accepted_delivery_receipt reached recorded request received
+  obtain ⟨image, _, issued, length, _, _⟩ := accepted_delivery_receipt reached recorded request received
   have fits : stop ≤ holder.issued.length := by
     rw [← prior.issued]
     exact Nat.le_trans (length ▸ stored) issued.length_le
@@ -2187,7 +2187,7 @@ theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
     (notRenewal : (holder.lanes reply.delivery.message.context.keeper).promiseFlight ≠ some reply.tag.ticket)
     (pending : (holder.lanes reply.delivery.message.context.keeper).flight =
         some (reply.tag.ticket, ⟨start, start + entries.length, cut, floor⟩))
-    (stored : start + entries.length ≤ len) (through : cut ≤ start + entries.length) :
+    (through : cut ≤ start + entries.length) :
     let after := state.receiveAccepted b holder reply
     Inv g after ∧ Steps g (abs state) (abs after) := by
   let after := state.receiveAccepted b holder reply
@@ -2198,6 +2198,7 @@ theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
   have prior := safe.holders b holder present
   obtain ⟨seed, installed, exactLength⟩ := prior.seed
   have d := safe.transport.recorded reply inFlight
+  obtain ⟨accepted, _, full, amount, _, stored⟩ := accepted_delivery_receipt safe.reachable d request received
   have publication : HolderPublication g state.kernel next := by
     have accepted := holder_accept_preserves_publication
       (s := state.kernel) (keeper := keeper) (rpc := rpc) safe.reachable prior.publication installed exactLength
@@ -2213,7 +2214,6 @@ theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
     rw [received]
     have simplified := holder_accept_updates_lane holder keeper rpc len flight routed notRenewal pending stored
     simp [Holder.advance, active, simplified, updated]
-  obtain ⟨accepted, _, full, amount, _⟩ := accepted_delivery_receipt safe.reachable d request received
   have withinQueue : cut ≤ holder.issued.length := by
     rw [← prior.publication.issued]
     exact Nat.le_trans through (Nat.le_trans (amount ▸ stored) full.length_le)
@@ -3097,7 +3097,7 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       (notRenewal : (holder.lanes reply.delivery.message.context.keeper).promiseFlight ≠ some reply.tag.ticket)
       (pending : (holder.lanes reply.delivery.message.context.keeper).flight =
         some (reply.tag.ticket, ⟨start, start + entries.length, cut, floor⟩))
-      (stored : start + entries.length ≤ len) (through : cut ≤ start + entries.length) :
+      (through : cut ≤ start + entries.length) :
       ImplNext g state (state.receiveAccepted b holder reply)
   | submit {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
       (present : state.holders b = some holder) (sealed : holder.sealCut ≤ Holder.published holder)
@@ -3175,9 +3175,9 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | drive actor ballot holder present ctx maxEntries =>
       exact impl_holder_drive_refines safe actor ballot holder present ctx maxEntries
-  | accepted b holder present reply inFlight _ _ _ _ _ request received active routed notRenewal pending stored through =>
+  | accepted b holder present reply inFlight _ _ _ _ _ request received active routed notRenewal pending through =>
       exact impl_accept_refines safe b holder present reply inFlight request received active routed notRenewal
-        pending stored through
+        pending through
   | submit session actor b holder present _ ticket first batch discipline =>
       exact impl_submit_refines safe session actor b holder present ticket first batch discipline
   | issueMove session actor b holder present destination holding changed discipline =>
