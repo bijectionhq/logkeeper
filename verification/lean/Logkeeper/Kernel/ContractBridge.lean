@@ -408,6 +408,24 @@ theorem committed_seal_projection {g : Genesis} {s : System Logkeeper.Contract.B
   obtain ⟨owner, seed, issued, binds⟩ := committed_seal_owner reached committed epoch size proposal tenure included
   exact ⟨owner, seed, issued, binds, projectSeal_exact reached epoch size proposal tenure last issued binds⟩
 
+/-- Replaying an earlier committed cut at a later point preserves its
+authority, even after a higher seal, crash or wipe. -/
+theorem project_committed_cut_stable {g : Genesis} {s t : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (later : Steps g s t) (floor : Lsn) :
+    projectLive t history floor = projectLive s history floor := by
+  cases last : latestSeal history with
+  | none => simp [projectLive, projectSeal, last]
+  | some link =>
+    cases link with
+    | reconfigure | end_ => simp [projectLive, projectSeal, last]
+    | «seal» epoch size proposal tenure =>
+      obtain ⟨ballot, _, installed, matching, before⟩ :=
+        committed_seal_projection reached committed epoch size proposal tenure last
+      have after := projectSeal_exact ⟨reached.1, reached.2.append later⟩ epoch size proposal tenure
+        last (later.seed_stable installed) matching
+      simp [projectLive, before, after]
+
 /-- Installing the ballot adds authority at the inherited cut. The records,
 floor, and terminal size remain those of that cut. -/
 theorem project_own_seal_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
@@ -428,6 +446,42 @@ theorem project_own_seal_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     simp [Link.isSeal]
   have authority := projectSeal_exact reached b.epoch (records history).length b.proposal b.tenure last installed ballot
   simp only [projectLive, sameRecords, ended, authority]
+
+/-- The tape's Seal atom changes the authority at the exact committed cut,
+including when a later recovery was the first to commit that Seal. -/
+theorem project_committed_seal_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) (history : List (Entry Logkeeper.Contract.Bytes))
+    (epoch size proposal floor : Nat) (tenure : Tenure)
+    (committed : Committed g s (history ++ [.link (.seal epoch size proposal tenure)])) :
+    ∃ owner, Link.seal epoch size proposal tenure = ownSeal owner history ∧
+      projectLive s (history ++ [.link (.seal epoch size proposal tenure)]) floor =
+        {projectLive s history floor with sealed := some (epoch, holder owner)} := by
+  obtain ⟨owner, installed, own⟩ := committed_seal_cut_is_seed reached history epoch size proposal tenure committed
+  have epochOf : epoch = owner.epoch := congrArg Link.epoch own
+  refine ⟨owner, own, ?_⟩
+  rw [own] at installed ⊢
+  rw [epochOf]
+  exact project_own_seal_cut reached history floor installed
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- Publishing a reconfiguration changes only the communication route. It
+adds no public operation to the contract tape. -/
+theorem project_reconfigure_cut (s : System Logkeeper.Contract.Bytes)
+    (history : List (Entry Logkeeper.Contract.Bytes)) (destination : Holder.Destination)
+    (epoch size floor : Nat) :
+    projectLive s (history ++ [.link (destination.link epoch size)]) floor = projectLive s history floor := by
+  have sameRecords : projectRecords 0 (history ++ [.link (destination.link epoch size)]) =
+      projectRecords 0 history := by
+    rw [projectRecords_append]
+    exact List.append_nil _
+  have sameSeal : latestSeal (history ++ [.link (destination.link epoch size)]) = latestSeal history := by
+    rw [latestSeal, links_append, List.reverse_append]
+    rfl
+  have sameEnd : endSize (links (history ++ [.link (destination.link epoch size)])) =
+      endSize (links history) := by
+    rw [links_append, endSize_append]
+    exact Option.or_none
+  simp only [projectLive, projectSeal, sameRecords, sameSeal, sameEnd]
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 /-- Committing End changes only the terminal field at its existing LSN. -/

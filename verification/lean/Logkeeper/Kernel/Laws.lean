@@ -4555,48 +4555,74 @@ set_option warningAsError true
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
-private theorem issued_seals_in_seed {g : Genesis} {s : System Payload} (reached : Reachable g s)
-    (b : Ballot) (epoch size proposal : Nat) (tenure : Tenure)
-    (present : Link.seal epoch size proposal tenure ∈ links (s.issued b)) :
-    ∃ seed, s.seed b = some seed ∧ Link.seal epoch size proposal tenure ∈ links seed := by
-  cases installed : s.seed b with
-  | none =>
-      rw [issued_only_after_seal reached b installed] at present
-      exact False.elim (List.not_mem_nil present)
-  | some seed =>
-      obtain ⟨tail, queue, clean⟩ := issued_seed_tail reached installed
-      rw [queue, links_append] at present
-      exact ⟨seed, rfl, (List.mem_append.mp present).resolve_right (no_seal_in_links clean epoch size proposal tenure)⟩
-
-private theorem issued_seal_owner {g : Genesis} {s : System Payload} (reached : Reachable g s)
-    (ballot : Ballot) (epoch size proposal : Nat) (tenure : Tenure)
-    (present : Link.seal epoch size proposal tenure ∈ links (s.issued ballot)) :
-    ∃ owner seed, s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true := by
+private theorem issued_seal_cut_is_seed {g : Genesis} {s : System Payload} (reached : Reachable g s)
+    (basis : List (Entry Payload)) (epoch size proposal : Nat) (tenure : Tenure) (ballot : Ballot)
+    (issued : basis ++ [.link (.seal epoch size proposal tenure)] <+: s.issued ballot) :
+    ∃ owner, s.seed owner = some (basis ++ [.link (.seal epoch size proposal tenure)]) ∧
+      Link.seal epoch size proposal tenure = ownSeal owner basis := by
   let marker := Link.seal epoch size proposal tenure
-  have origin : ∀ bound (b : Ballot), b.epoch = bound → marker ∈ links (s.issued b) →
-      ∃ owner seed, s.seed owner = some seed ∧ marker.isSeal owner = true := by
+  let cut := basis ++ [.link marker]
+  have origin : ∀ bound (b : Ballot), b.epoch = bound → cut <+: s.issued b →
+      ∃ owner, s.seed owner = some cut ∧ marker = ownSeal owner basis := by
     intro bound
     induction bound using Nat.strongRecOn with
     | ind bound previous =>
-        intro b epochOf found
-        obtain ⟨seed, installed, included⟩ := issued_seals_in_seed reached b epoch size proposal tenure found
-        obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
-        have inSeed : marker ∈ links round.adopted ++ [ownSeal b round.adopted] := by
-          rw [← show links round.history = links round.adopted ++ [ownSeal b round.adopted] from
-            links_append _ _]
-          exact shape ▸ included
-        rcases List.mem_append.mp inSeed with inherited | current
-        · have adopted : seed.dropLast = round.adopted := by rw [shape]; simp [SealRound.history]
+      intro b epochOf found
+      cases installed : s.seed b with
+      | none =>
+        have length := found.length_le
+        rw [issued_only_after_seal reached b installed] at length
+        simp [cut] at length
+      | some seed =>
+        obtain ⟨tail, queue, clean⟩ := issued_seed_tail reached installed
+        have lastCut : cut[basis.length]? = some (.link marker) := by
+          change (basis ++ [.link marker])[basis.length]? = _
+          rw [List.getElem?_append_right (Nat.le_refl _)]
+          simp
+        have lastQueue := prefix_item found lastCut
+        have within : basis.length < seed.length := by
+          apply Nat.lt_of_not_ge
+          intro beyond
+          rw [queue, List.getElem?_append_right beyond] at lastQueue
+          exact clean epoch size proposal tenure (List.mem_of_getElem? lastQueue)
+        have cutFits : cut.length ≤ seed.length := by simpa [cut] using Nat.succ_le_of_lt within
+        have seedPrefix : seed <+: s.issued b := queue ▸ List.prefix_append _ _
+        have inSeed := List.prefix_of_prefix_length_le found seedPrefix cutFits
+        by_cases inherited : cut.length < seed.length
+        · have adoptedFits : cut.length ≤ seed.dropLast.length := by
+            rw [List.length_dropLast]
+            omega
+          have inAdopted := List.prefix_of_prefix_length_le inSeed (List.dropLast_prefix _) adoptedFits
           rcases seed_issued reached installed with empty | ⟨older, lower, explains⟩
-          · rw [← adopted, empty] at inherited
-            exact False.elim (List.not_mem_nil inherited)
-          · rw [adopted] at explains
-            exact previous older.epoch (epochOf ▸ lower) older rfl ((links_prefix explains).subset inherited)
-        · have own := List.mem_singleton.mp current
-          refine ⟨b, seed, installed, ?_⟩
-          rw [own]
-          simp [ownSeal, Link.isSeal]
-  exact origin ballot.epoch ballot rfl present
+          · have length := inAdopted.length_le
+            rw [empty] at length
+            simp [cut] at length
+          · exact previous older.epoch (epochOf ▸ lower) older rfl (inAdopted.trans explains)
+        · have same := inSeed.eq_of_length (Nat.le_antisymm cutFits (Nat.le_of_not_gt inherited))
+          obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
+          have exactCut : basis ++ [.link marker] = round.adopted ++ [.link (ownSeal b round.adopted)] :=
+            same.trans shape
+          have sameBasis : basis = round.adopted := by
+            simpa using congrArg List.dropLast exactCut
+          have own : marker = ownSeal b basis := by
+            rw [sameBasis]
+            simpa only [sameBasis, List.append_cancel_left_eq, List.cons.injEq, Entry.link.injEq, and_true]
+              using exactCut
+          exact ⟨b, same.symm ▸ installed, own⟩
+  exact origin ballot.epoch ballot rfl issued
+
+/-- The committed cut ending at a Seal is exactly the seed of its issuing
+ballot, even when another ballot first chose that cut during recovery. -/
+theorem committed_seal_cut_is_seed {g : Genesis} {s : System Payload} (reached : Reachable g s)
+    (basis : List (Entry Payload)) (epoch size proposal : Nat) (tenure : Tenure)
+    (committed : Committed g s (basis ++ [.link (.seal epoch size proposal tenure)])) :
+    ∃ owner, s.seed owner = some (basis ++ [.link (.seal epoch size proposal tenure)]) ∧
+      Link.seal epoch size proposal tenure = ownSeal owner basis := by
+  obtain ⟨ballot, choice⟩ := committed
+  have quorum := PrefixAgreement.final_quorum choice (by simp)
+  obtain ⟨member, _, ⟨log, held, includes⟩, _⟩ := quorum_overlap quorum quorum
+  obtain ⟨_, _, _, queue⟩ := votes_follow_issuer reached held
+  exact issued_seal_cut_is_seed reached basis epoch size proposal tenure ballot (includes.trans queue)
 
 /-- A committed Seal link identifies its unique ballot through the installed
 seed, including when a later ballot copied that link during recovery. -/
@@ -4604,14 +4630,19 @@ theorem committed_seal_owner {g : Genesis} {s : System Payload} {history : List 
     (reached : Reachable g s) (committed : Committed g s history) (epoch size proposal : Nat)
     (tenure : Tenure) (present : Link.seal epoch size proposal tenure ∈ links history) :
     ∃ owner seed, s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true := by
-  obtain ⟨ballot, choice⟩ := committed
-  have nonempty : history ≠ [] := by
-    intro empty
-    exact List.not_mem_nil (empty ▸ present)
-  have quorum := PrefixAgreement.final_quorum choice nonempty
-  obtain ⟨member, _, ⟨log, held, includes⟩, _⟩ := quorum_overlap quorum quorum
-  obtain ⟨_, _, _, queue⟩ := votes_follow_issuer reached held
-  exact issued_seal_owner reached ballot epoch size proposal tenure ((links_prefix (includes.trans queue)).subset present)
+  obtain ⟨entry, present, picked⟩ := List.mem_filterMap.mp present
+  have contains : Entry.link (.seal epoch size proposal tenure) ∈ history := by
+    cases entry with
+    | record => contradiction
+    | link link => exact Option.some.inj picked ▸ present
+  obtain ⟨basis, tail, whole⟩ := List.append_of_mem contains
+  have part : basis ++ [.link (.seal epoch size proposal tenure)] <+: history := by
+    refine ⟨tail, ?_⟩
+    rw [whole, List.append_assoc]
+    rfl
+  obtain ⟨owner, installed, own⟩ :=
+    committed_seal_cut_is_seed reached basis epoch size proposal tenure (committed.prefix part)
+  exact ⟨owner, _, installed, by rw [own]; simp [ownSeal, Link.isSeal]⟩
 
 theorem seal_link_has_one_owner {g : Genesis} {s : System Payload} {a b : Ballot}
     {seedA seedB : List (Entry Payload)} (reached : Reachable g s)
