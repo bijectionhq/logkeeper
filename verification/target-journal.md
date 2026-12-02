@@ -1336,6 +1336,12 @@ application checks placement, custody and the conservative clock bound
 before it submits an acquisition or renewal. This protocol assumes
 non-equivocating authenticated proposers, as does writer-driven recovery.
 
+A commissioned roster binds two exact proposers, a funding commitment and an authenticated funding authority.
+Only a proposer in the current roster can acquire the writer grant or consume a named release.
+The incumbent can replace its standby while remaining in the roster and preserving the funding authority.
+The funding authority can replace both proposers after the incumbent's lease expires.
+A replacement settles the accepted cut before clearing the expired holder and preserves the logical generation until acquisition.
+
 A timed original records its logical generation and retains the original
 payload and signed evidence during recovery. The keeper persists the physical
 ballot of an outstanding staging reservation separately from that original.

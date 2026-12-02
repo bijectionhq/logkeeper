@@ -186,7 +186,8 @@ impl Writer {
         if active.recovery.is_closed() {
             return Err(JournalError::Conflict { head: active.head() });
         }
-        let Some(next) = cut.grant.apply(command, cut.prefix.through) else {
+        let authority = journal_history::funding_identity(self.io.transport.identity());
+        let Some(next) = cut.grant.apply(command, cut.prefix.through, authority) else {
             return Ok(GrantOutcome::Changed);
         };
         let tree = cut

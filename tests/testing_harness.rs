@@ -1077,7 +1077,7 @@ async fn ordered_grants_consume_a_named_handoff_once_and_bind_new_records() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordered_roster_allows_only_the_two_enrolled_proposers_to_take_over() {
-    use journal_history::{GrantChange, ReleasedGrant, WriterRoster};
+    use journal_history::{GrantChange, ReleasedGrant, WriterRoster, funding_identity};
     use logkeeper::stream::writer::GrantOutcome;
 
     let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
@@ -1086,7 +1086,8 @@ async fn ordered_roster_allows_only_the_two_enrolled_proposers_to_take_over() {
     let outsider = cluster.journal(OTHER).unwrap();
     let stream = stream_with(&primary, 1).await;
     let cut = primary.stabilize(stream).await.unwrap();
-    let roster = WriterRoster::new(primary.grant_actor(), standby.grant_actor(), [7; 32]).unwrap();
+    let authority = funding_identity(&Identity::from_static("urn:logkeeper:client:funding"));
+    let roster = WriterRoster::new(primary.grant_actor(), standby.grant_actor(), [7; 32], authority).unwrap();
     let install = GrantChange::SetRoster(roster);
     assert_eq!(primary.change_grant(&cut, 1, install).await, Ok(GrantOutcome::Changed));
     let renew = GrantChange::Renew { expires: 100 };
@@ -1107,7 +1108,7 @@ async fn ordered_roster_allows_only_the_two_enrolled_proposers_to_take_over() {
     assert_eq!(cut.grant(), grant);
     let acquire = GrantChange::Acquire { elapsed: 101, expires: 200, handoff: None };
     assert_eq!(outsider.change_grant(&cut, 5, acquire).await, Ok(GrantOutcome::Changed));
-    let replacement = WriterRoster::new(standby.grant_actor(), outsider.grant_actor(), [8; 32]).unwrap();
+    let replacement = WriterRoster::new(standby.grant_actor(), outsider.grant_actor(), [8; 32], authority).unwrap();
     assert_eq!(outsider.change_grant(&cut, 6, GrantChange::SetRoster(replacement)).await, Ok(GrantOutcome::Changed));
 
     let cut = standby.stabilize(stream).await.unwrap();
@@ -1122,6 +1123,52 @@ async fn ordered_roster_allows_only_the_two_enrolled_proposers_to_take_over() {
     assert_eq!(grant.roster, Some(roster));
     assert_eq!(standby.append(stream, Epoch(2), Lsn(2), vec![record("standby")]).await, Ok(Lsn(2)));
     assert_eq!(primary.resume_grant(stream, E1).await, Err(JournalError::Fenced { current: Epoch(2) }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_registered_funding_authority_can_replace_all_expired_candidates() {
+    use journal_history::{GrantChange, WriterRoster, funding_identity};
+    use logkeeper::stream::writer::GrantOutcome;
+
+    const ADMIN: &str = "urn:logkeeper:client:funding";
+    let cluster = Cluster::start(Options::new([APP, OTHER, ADMIN])).await.unwrap();
+    let primary = cluster.journal(APP).unwrap();
+    let standby = cluster.journal(OTHER).unwrap();
+    let replacement = cluster.journal(APP).unwrap();
+    let next_standby = cluster.journal(OTHER).unwrap();
+    let administrator = cluster.journal(ADMIN).unwrap();
+    let stream = stream_with(&primary, 1).await;
+    let cut = primary.stabilize(stream).await.unwrap();
+    let renew = GrantChange::Renew { expires: 100 };
+    assert!(matches!(primary.change_grant(&cut, 1, renew).await, Ok(GrantOutcome::Applied(_))));
+    let cut = primary.grant_cut(stream).await.unwrap();
+    let authority = funding_identity(&Identity::from_static(ADMIN));
+    let original = WriterRoster::new(primary.grant_actor(), standby.grant_actor(), [7; 32], authority).unwrap();
+    assert!(matches!(primary.change_grant(&cut, 2, GrantChange::SetRoster(original)).await, Ok(GrantOutcome::Applied(_))));
+
+    let roster = WriterRoster::new(replacement.grant_actor(), next_standby.grant_actor(), [8; 32], authority).unwrap();
+    let change = GrantChange::Recommission { roster, elapsed: 101 };
+    let cut = standby.stabilize(stream).await.unwrap();
+    assert_eq!(standby.change_grant(&cut, 3, change).await, Ok(GrantOutcome::Changed));
+    let cut = administrator.stabilize(stream).await.unwrap();
+    let early = GrantChange::Recommission { roster, elapsed: 100 };
+    assert_eq!(administrator.change_grant(&cut, 4, early).await, Ok(GrantOutcome::Changed));
+    let GrantOutcome::Applied(grant) = administrator.change_grant(&cut, 5, change).await.unwrap() else {
+        panic!("registered authority did not replace the expired roster");
+    };
+    assert_eq!(grant.generation, E1);
+    assert_eq!(grant.holder, None);
+    assert_eq!(grant.roster, Some(roster));
+
+    let cut = primary.stabilize(stream).await.unwrap();
+    let acquire = GrantChange::Acquire { elapsed: 102, expires: 200, handoff: None };
+    assert_eq!(primary.change_grant(&cut, 6, acquire).await, Ok(GrantOutcome::Changed));
+    let cut = replacement.stabilize(stream).await.unwrap();
+    let GrantOutcome::Applied(grant) = replacement.change_grant(&cut, 7, acquire).await.unwrap() else {
+        panic!("the replacement did not acquire the grant");
+    };
+    assert_eq!(grant.generation, Epoch(2));
+    assert_eq!(replacement.append(stream, Epoch(2), Lsn(2), vec![record("new roster")]).await, Ok(Lsn(2)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

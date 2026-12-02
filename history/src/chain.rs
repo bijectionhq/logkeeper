@@ -3,7 +3,7 @@
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    Anchor, Digest, Ensemble, Epoch, Genesis, GrantTransition, Identity, JournalId, KeeperId, Lsn, Member, WriterGrant, grant_identity,
+    Anchor, Digest, Ensemble, Epoch, Genesis, GrantTransition, Identity, JournalId, KeeperId, Lsn, Member, WriterGrant, funding_identity, grant_identity,
     ProofError, Roster, StreamGenesis, StreamId,
     encoding::{Take, put_short, put_u8, put_u64, put_u128},
     genesis::{put_zone, take_zone, valid_ensemble},
@@ -225,6 +225,7 @@ pub struct Checkpoint {
     pub grant: Option<WriterGrant>,
     legacy_holder: Option<Digest>,
     coordinator: Option<Digest>,
+    coordinator_authority: Option<Digest>,
     pub at: Lsn,
     pub deleted: bool,
     pub closed_floor: Option<Lsn>,
@@ -254,6 +255,9 @@ impl Checkpoint {
             put_u64(&mut out, self.ballot.0);
             grant.put(&mut out);
             if let Some(coordinator) = self.coordinator { out.extend_from_slice(&coordinator); }
+            if grant.roster.is_some() && let Some(authority) = self.coordinator_authority {
+                out.extend_from_slice(&authority);
+            }
         }
         Sha256::digest(out).into()
     }
@@ -286,6 +290,7 @@ impl Chain {
             grant: None,
             legacy_holder: None,
             coordinator: None,
+            coordinator_authority: None,
             at: Lsn(0),
             deleted: false,
             closed_floor: None,
@@ -361,6 +366,7 @@ impl Chain {
                 next.close_destination = *destination;
                 next.grant = state.grant.map(WriterGrant::close);
                 next.coordinator = None;
+                next.coordinator_authority = None;
             }
             (LinkKind::Close { .. }, _) => return Err(ProofError::Link),
             (LinkKind::Seal { identity, proposal }, _) => {
@@ -375,6 +381,7 @@ impl Chain {
                 if (state.closed_floor.is_none() || state.grant.is_some()) && link.epoch > state.ballot => {
                 next.ballot = link.epoch;
                 next.coordinator = Some(grant_identity(identity, *proposal));
+                next.coordinator_authority = Some(funding_identity(identity));
                 next.grant = Some(state.grant.unwrap_or(WriterGrant {
                     generation: state.epoch,
                     holder: state.legacy_holder,
@@ -386,7 +393,8 @@ impl Chain {
             (LinkKind::Grant(transition), None)
                 if state.closed_floor.is_none() && same_epoch && state.coordinator == Some(transition.actor) =>
             {
-                let grant = state.grant.and_then(|grant| grant.apply(*transition, link.at)).ok_or(ProofError::Link)?;
+                let authority = state.coordinator_authority.ok_or(ProofError::Link)?;
+                let grant = state.grant.and_then(|grant| grant.apply(*transition, link.at, authority)).ok_or(ProofError::Link)?;
                 next.grant = Some(grant);
                 next.epoch = grant.generation;
             }

@@ -21,14 +21,15 @@ pub struct WriterGrant {
 pub struct WriterRoster {
     actors: [Digest; 2],
     funding: Digest,
+    authority: Digest,
 }
 
 impl WriterRoster {
-    pub fn new(first: Digest, second: Digest, funding: Digest) -> Option<Self> {
+    pub fn new(first: Digest, second: Digest, funding: Digest, authority: Digest) -> Option<Self> {
         let mut actors = [first, second];
         actors.sort_unstable();
-        (actors[0] != [0; 32] && actors[0] < actors[1] && funding != [0; 32])
-            .then_some(Self { actors, funding })
+        (actors[0] != [0; 32] && actors[0] < actors[1] && funding != [0; 32] && authority != [0; 32])
+            .then_some(Self { actors, funding, authority })
     }
 
     pub fn contains(self, actor: Digest) -> bool {
@@ -39,18 +40,24 @@ impl WriterRoster {
         self.funding
     }
 
+    pub fn authority(self) -> Digest {
+        self.authority
+    }
+
     fn put(self, out: &mut Vec<u8>) {
         for actor in self.actors {
             out.extend_from_slice(&actor);
         }
         out.extend_from_slice(&self.funding);
+        out.extend_from_slice(&self.authority);
     }
 
     fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
         let first = input.array()?;
         let second = input.array()?;
         let funding = input.array()?;
-        Self::new(first, second, funding)
+        let authority = input.array()?;
+        Self::new(first, second, funding, authority)
             .filter(|roster| roster.actors == [first, second])
             .ok_or(ProofError::Encoding)
     }
@@ -75,6 +82,7 @@ pub enum GrantChange {
         handoff: Option<u128>,
     },
     SetRoster(WriterRoster),
+    Recommission { roster: WriterRoster, elapsed: i64 },
 }
 
 /// The link's position and predecessor digest identify the ordered cut.
@@ -93,6 +101,13 @@ pub fn grant_identity(identity: &Identity, proposal: u128) -> Digest {
     let mut digest = Sha256::new();
     digest.update(b"logkeeper/grant-holder\0");
     digest.update(proposal.to_be_bytes());
+    digest.update(identity.as_str().as_bytes());
+    digest.finalize().into()
+}
+
+pub fn funding_identity(identity: &Identity) -> Digest {
+    let mut digest = Sha256::new();
+    digest.update(b"logkeeper/funding-authority\0");
     digest.update(identity.as_str().as_bytes());
     digest.finalize().into()
 }
@@ -126,22 +141,24 @@ impl WriterGrant {
     pub fn from_links<'a>(links: impl IntoIterator<Item = &'a crate::Link>) -> Option<Self> {
         let mut grant = None;
         let mut legacy = None;
+        let mut authority = None;
         for link in links {
             match &link.kind {
                 crate::LinkKind::Seal { identity, proposal } => {
                     legacy = Some((link.epoch, grant_identity(identity, *proposal)))
                 }
-                crate::LinkKind::Stabilize { .. } if grant.is_none() => {
-                    grant = Some(Self {
+                crate::LinkKind::Stabilize { identity, .. } => {
+                    authority = Some(funding_identity(identity));
+                    grant = Some(grant.unwrap_or(Self {
                         generation: legacy.map_or(Epoch(0), |(epoch, _)| epoch),
                         holder: legacy.map(|(_, holder)| holder),
                         expires: None,
                         release: None,
                         roster: None,
-                    });
+                    }));
                 }
                 crate::LinkKind::Grant(transition) => {
-                    grant = Some(grant?.apply(*transition, link.at)?)
+                    grant = Some(grant?.apply(*transition, link.at, authority?)?)
                 }
                 crate::LinkKind::Close { .. } => grant = grant.map(Self::close),
                 _ => {}
@@ -158,7 +175,7 @@ impl WriterGrant {
         self.release.is_none() && self.holder == Some(actor)
     }
 
-    pub fn apply(self, transition: GrantTransition, through: Lsn) -> Option<Self> {
+    pub fn apply(self, transition: GrantTransition, through: Lsn, authority: Digest) -> Option<Self> {
         if transition.operation == 0
             || transition.expected != self.generation
             || transition.floor.0.checked_sub(1)? > through.0
@@ -183,8 +200,15 @@ impl WriterGrant {
                 release: Some(release),
                 ..self
             },
-            GrantChange::SetRoster(roster) if incumbent && self.expires.is_some() && roster.contains(transition.actor) => {
+            GrantChange::SetRoster(roster) if incumbent && self.expires.is_some() && roster.contains(transition.actor)
+                && self.roster.is_none_or(|previous| previous.authority == roster.authority) => {
                 Self { roster: Some(roster), ..self }
+            }
+            GrantChange::Recommission { roster, elapsed }
+                if self.roster.is_some_and(|previous| previous.authority == authority && roster.authority == authority)
+                    && self.expires.is_none_or(|expiry| elapsed > expiry) =>
+            {
+                Self { roster: Some(roster), ..self.close() }
             }
             GrantChange::Acquire {
                 elapsed,
@@ -244,6 +268,11 @@ impl GrantTransition {
                 put_u8(out, 4);
                 roster.put(out);
             }
+            GrantChange::Recommission { roster, elapsed } => {
+                put_u8(out, 5);
+                roster.put(out);
+                put_u64(out, elapsed as u64);
+            }
         }
     }
 
@@ -272,6 +301,7 @@ impl GrantTransition {
                 }
             }
             4 => GrantChange::SetRoster(WriterRoster::take(input)?),
+            5 => GrantChange::Recommission { roster: WriterRoster::take(input)?, elapsed: input.u64()? as i64 },
             _ => return Err(ProofError::Encoding),
         };
         Ok(Self {

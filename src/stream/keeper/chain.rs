@@ -335,14 +335,16 @@ mod implementation {
                 LinkKind::Grant(transition) if self.close.is_none() && link.epoch == ballot && !self.links.iter().any(|held| {
                     matches!(held.link.kind, LinkKind::Grant(prior) if prior.operation == transition.operation)
                 }) => {
-                    let actor = self.links.iter().rev().find_map(|held| match &held.link.kind {
-                        LinkKind::Stabilize { identity, proposal } => Some(grant_identity(identity, *proposal)),
+                    let coordinator = self.links.iter().rev().find_map(|held| match &held.link.kind {
+                        LinkKind::Stabilize { identity, proposal } => Some((identity, *proposal)),
                         _ => None,
                     });
-                    if actor != Some(transition.actor) {
+                    let (identity, proposal) = coordinator.ok_or_else(refused)?;
+                    if grant_identity(identity, proposal) != transition.actor {
                         return Err(refused());
                     }
-                    current.and_then(|grant| grant.apply(*transition, link.at)).map(Some).ok_or_else(refused)
+                    current.and_then(|grant| grant.apply(*transition, link.at, journal_history::funding_identity(identity)))
+                        .map(Some).ok_or_else(refused)
                 }
                 LinkKind::Close { .. } if !self.journal && self.close.is_none() && link.epoch > ballot => {
                     Ok(current.map(WriterGrant::close))
