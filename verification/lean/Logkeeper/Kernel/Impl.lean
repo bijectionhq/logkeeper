@@ -1040,7 +1040,7 @@ theorem holder_matched_accept_copy {g : Genesis} {s : System Payload}
       AcceptedCopy s ⟨keeper, key⟩ holder.ballot
         (holder.issued.take (start + entries.length)) ∧
       PublishedCopy s holder.ballot ⟨keeper, key⟩ (holder.issued.take cut) := by
-  obtain ⟨image, after, accepted, count, published, _⟩ :=
+  obtain ⟨image, after, accepted, count, published, _, _⟩ :=
     accepted_delivery_receipt reached recorded sent receipt
   rw [evidence.issued] at accepted
   have slice : holder.issued.take (start + entries.length) <+: image.log := by
@@ -1818,7 +1818,7 @@ theorem holder_accept_preserves_publication {g : Genesis} {s : System Payload}
   rw [actual]
   change HolderPublication g s after
   have copies := holder_matched_accept_copy reached prior.toHolderEvidence recorded route request received stored within
-  obtain ⟨image, _, issued, length, _, _⟩ := accepted_delivery_receipt reached recorded request received
+  obtain ⟨image, _, issued, length, _, _, _⟩ := accepted_delivery_receipt reached recorded request received
   have fits : stop ≤ holder.issued.length := by
     rw [← prior.issued]
     exact Nat.le_trans (length ▸ stored) issued.length_le
@@ -2602,7 +2602,7 @@ theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
   have prior := safe.holders b holder present
   obtain ⟨seed, installed, exactLength, ownLsn⟩ := prior.seed
   have d := safe.transport.recorded reply inFlight
-  obtain ⟨accepted, _, full, amount, _, stored⟩ := accepted_delivery_receipt safe.reachable d request received
+  obtain ⟨accepted, _, full, amount, _, stored, _⟩ := accepted_delivery_receipt safe.reachable d request received
   have publication : HolderPublication g state.kernel next := by
     have accepted := holder_accept_preserves_publication
       (s := state.kernel) (keeper := keeper) (rpc := rpc) safe.reachable prior.publication installed exactLength
@@ -3978,6 +3978,28 @@ theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g
   refine ⟨contacted, abs (timeline.state position), image, ?_, ?_, live, snapshot⟩
   · exact timeline.between invoked (Nat.le_trans (Nat.le_of_lt responded) bounded)
   · exact timeline.between (Nat.le_of_lt responded) bounded
+
+/-- A later Head covers an earlier publication even across a move, when its
+quorum is named in discovery and the Accept receipts carried both bounds. -/
+theorem DriverTimeline.confirmed_after_carried_publication {g : Genesis}
+    (timeline : DriverTimeline g Payload) {invocation response : Nat}
+    (bounded : response ≤ timeline.stop) (ordered : invocation ≤ response)
+    {reader : Observe.State} (matched : timeline.ReadMatches invocation response reader)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed reader caller target = some (keeper, view))
+    (covers : coversConfirmationFrontier reader view = true)
+    {ensemble : Ensemble} (named : ensemble ∈ Observe.required reader) (ballot : Ballot) (cut floor : Nat)
+    (carried : Quorum (members ensemble) (fun member =>
+      ∃ d ∈ (abs (timeline.state invocation)).delivered,
+        DeliveryPublishesAt d member.keeper ballot cut floor)) :
+    cut ≤ view.cut ∧ floor ≤ view.floor := by
+  have reached := impl_laws (timeline.reached (Nat.le_trans ordered bounded))
+  apply confirmed_covers_prior_publication answered covers named cut floor
+    (accept_publication_quorum reached ensemble ballot cut floor carried)
+  intro source sample recorded
+  obtain ⟨contacted, read, image, started, _, live, measured⟩ :=
+    timeline.observe_window bounded matched source sample recorded
+  exact ⟨contacted, read, image, started, live, measured⟩
 
 /-- The source selected during confirmation identifies an actual position
 in the attributed driver execution. -/

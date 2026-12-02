@@ -2434,7 +2434,8 @@ theorem accepted_delivery_receipt {g : Genesis} {s : System Payload} {d : Delive
     (sent : d.message.request = .accept b start entries cut floor)
     (received : d.answer = .accepted len) :
     ∃ image, d.after = .live image ∧ image.log <+: s.issued b ∧
-      len = image.log.length ∧ min cut len ≤ image.cut ∧ start + entries.length ≤ len := by
+      len = image.log.length ∧ min cut len ≤ image.cut ∧ start + entries.length ≤ len ∧
+      floor ≤ image.floor := by
   obtain ⟨before, atDelivery, pending, computation, later⟩ := delivery_origin reached recorded
   have admitted := pending_admitted atDelivery d.message pending
   have response : (Delivery.step d.message (before.images d.message.context.keeper)).answer =
@@ -2453,9 +2454,55 @@ theorem accepted_delivery_receipt {g : Genesis} {s : System Payload} {d : Delive
       have fullRun := (Steps.next (.refl before) (Next.deliver d.message pending)).append later
       exact ⟨image, computation.symm ▸ after, fromIssue.trans (fullRun.issued_extends atDelivery b),
         amount, by rw [amount]; exact Nat.le_max_right _ _,
-        amount.symm ▸ Keeper.plan_covers_range evidence.cutFits installed⟩
+        amount.symm ▸ Keeper.plan_covers_range evidence.cutFits installed, Nat.le_max_right _ _⟩
   | absent | gone | departed =>
       simp [Delivery.step, live, sent, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at response
+
+/-- A successful Accept supplies both bounds at the same durable delivery.
+The receipt stays valid when the reply is processed after a later delivery or loss. -/
+theorem accepted_delivery_publication {g : Genesis} {s : System Payload} {d : Delivery Payload}
+    {b : Ballot} {start cut floor len : Nat} {entries : List (Entry Payload)}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered)
+    (sent : d.message.request = .accept b start entries cut floor)
+    (received : d.answer = .accepted len) :
+    ∃ (published : System Payload) (image : Sigma Payload), Reachable g published ∧
+      published.images d.message.context.keeper = .live image ∧
+      min cut len ≤ image.cut ∧ floor ≤ image.floor ∧ Steps g published s := by
+  obtain ⟨image, stored, _, _, cutBound, _, floorBound⟩ :=
+    accepted_delivery_receipt reached recorded sent received
+  obtain ⟨before, atDelivery, pending, computation, later⟩ := delivery_origin reached recorded
+  refine ⟨before.deliver d.message, image,
+    ⟨atDelivery.1, .next atDelivery.2 (.deliver d.message pending)⟩, ?_, cutBound, floorBound, later⟩
+  have exactAfter := (congrArg Delivery.after computation.symm).trans stored
+  simpa [System.deliver, System.replace] using exactAfter
+
+/-- The accepted wire range covers both bounds claimed by the publication. -/
+def DeliveryPublishesAt (d : Delivery Payload) (keeper : KeeperId) (ballot : Ballot)
+    (cut floor : Nat) : Prop :=
+  d.message.context.keeper = keeper ∧
+    ∃ start entries offeredCut offeredFloor len,
+      d.message.request = .accept ballot start entries offeredCut offeredFloor ∧
+      d.answer = .accepted len ∧ cut ≤ min offeredCut len ∧ floor ≤ offeredFloor
+
+/-- The same majority certifies the cut and floor from its Accept receipts.
+Use this after publishing a move to carry a previously observed floor. -/
+theorem accept_publication_quorum {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (ensemble : Ensemble) (ballot : Ballot) (cut floor : Nat)
+    (confirmed : Quorum (members ensemble) (fun member =>
+      ∃ d ∈ s.delivered, DeliveryPublishesAt d member.keeper ballot cut floor)) :
+    Quorum (members ensemble) (fun member =>
+      ∃ (published : System Payload) (image : Sigma Payload), Reachable g published ∧
+        published.keepers member = .live image ∧
+        cut ≤ image.cut ∧ floor ≤ image.floor ∧ Steps g published s) := by
+  apply confirmed.mono
+  intro member _ response
+  obtain ⟨d, recorded, route, start, entries, offeredCut, offeredFloor, len, sent, received, covers, carries⟩ :=
+    response
+  obtain ⟨published, image, earlier, alive, cutBound, floorBound, later⟩ :=
+    accepted_delivery_publication reached recorded sent received
+  change published.images d.message.context.keeper = .live image at alive
+  rw [route] at alive
+  exact ⟨published, image, earlier, alive, Nat.le_trans covers cutBound, Nat.le_trans carries floorBound, later⟩
 
 end Logkeeper.Kernel.System
 
@@ -3214,7 +3261,7 @@ theorem accepted_receipt_votes {g : Genesis} {s : System Payload} {d : Delivery 
     (installed : s.seed b = some seed) (covers : seed.length ≤ len) :
     ∃ log, DeliveryVoteAt d d.message.context.keeper b log ∧
       log <+: s.issued b ∧ len = log.length := by
-  obtain ⟨image, stored, queue, length, _, _⟩ := accepted_delivery_receipt reached recorded request receipt
+  obtain ⟨image, stored, queue, length, _, _, _⟩ := accepted_delivery_receipt reached recorded request receipt
   obtain ⟨adopted, suffix, seedShape, _, issued⟩ := seed_shape reached b seed installed
   have seedPrefix : seed <+: s.issued b := by
     rw [issued]
@@ -3713,32 +3760,35 @@ theorem confirmed_covers_prior_cut {g : Genesis} {invoked : System Payload}
     (sample_target_covers_reply_cut pinned member.keeper sample contacted matched fits)
     (confirmed_target_lower answered))
 
-/-- A read that covers both bounds of its confirming replies also covers
-every floor carried to a majority of an ensemble it names. -/
-theorem confirmed_covers_prior_floor {g : Genesis} {invoked : System Payload}
+/-- A read that covers both bounds of its confirming replies also covers the
+cut and floor carried to the same majority of an ensemble it names. -/
+theorem confirmed_covers_prior_publication {g : Genesis} {invoked : System Payload}
     {state : Observe.State} {target : Observe.Target} {caller : Option Ballot}
     {source : KeeperId} {view : Observe.View}
     (answered : Observe.confirmed state caller target = some (source, view))
     (covers : coversConfirmationFrontier state view = true)
-    {ensemble : Ensemble} (named : ensemble ∈ Observe.required state) (floor : Lsn)
+    {ensemble : Ensemble} (named : ensemble ∈ Observe.required state) (cut floor : Nat)
     (published : Quorum (members ensemble) (fun member =>
       ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
-        before.keepers member = .live image ∧ floor ≤ image.floor ∧ Steps g before invoked))
+        before.keepers member = .live image ∧
+        cut ≤ image.cut ∧ floor ≤ image.floor ∧ Steps g before invoked))
     (replies : ∀ k sample, Observe.samples state k = some sample →
       k ∈ state.contacted ∧ ∃ (read : System Payload) (image : Sigma Payload),
         Steps g invoked read ∧ read.images k = .live image ∧
-          sample = observeSnapshot image state.known.length) : floor ≤ view.floor := by
+          sample = observeSnapshot image state.known.length) : cut ≤ view.cut ∧ floor ≤ view.floor := by
   have sampled := (Observe.confirmation_needs_publication state caller target source view answered).1
   obtain ⟨member, _, publishedCopy, observation⟩ :=
     quorum_overlap published (samples_cover_known_ensemble named sampled)
-  obtain ⟨before, earlier, atPublication, stored, carried, invokedAfter⟩ := publishedCopy
+  obtain ⟨before, earlier, atPublication, stored, cutCarried, floorCarried, invokedAfter⟩ := publishedCopy
   obtain ⟨sample, matched⟩ := observation
   obtain ⟨contacted, sampledState, image, started, alive, measured⟩ := replies member.keeper sample matched
-  have retained := (live_cut_floor_persists atPublication (invokedAfter.append started) stored alive).2
-  have lower : floor ≤ sample.floor := by
+  have retained := observe_snapshots_monotone atPublication (invokedAfter.append started)
+    stored alive state.known.length state.known.length
+  have lower : cut ≤ sample.cut ∧ floor ≤ sample.floor := by
     rw [measured]
-    exact Nat.le_trans carried retained
-  exact Nat.le_trans lower (confirmation_covers_sample covers contacted matched).2
+    exact ⟨Nat.le_trans cutCarried retained.1, Nat.le_trans floorCarried retained.2⟩
+  have within := confirmation_covers_sample covers contacted matched
+  exact ⟨Nat.le_trans lower.1 within.1, Nat.le_trans lower.2 within.2⟩
 
 end Logkeeper.Kernel
 
