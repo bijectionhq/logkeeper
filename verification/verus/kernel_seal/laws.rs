@@ -16,6 +16,14 @@ pub fn a_seal_does_not_install_without_a_fetched_history(quorate: bool) {
     assert(!(phase is Install));
 }
 
+pub fn seal_selects_a_maximal_rank<T>(copies: &[((Option<u64>, u64), T)], contender: usize)
+    requires contender < copies@.len(),
+{
+    let selected = winner_index(copies);
+    assert(selected matches Some(winner)
+        && rank_le(copies@[contender as int].0, copies@[winner as int].0));
+}
+
 pub fn no_definitive_seal_refusal_after_accept(accept_sent: bool) {
     let may_report = may_report_refusal(accept_sent);
     assert(may_report ==> !accept_sent);

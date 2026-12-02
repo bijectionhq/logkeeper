@@ -53,6 +53,76 @@ pub(crate) fn phase_next(quorate: bool, fetched: bool) -> ElectionPhase {
     }
 }
 
+type HistoryRank = (Option<u64>, u64);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn rank_le(left: HistoryRank, right: HistoryRank) -> bool {
+    match (left.0, right.0) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => left.1 <= right.1,
+        (Some(l), Some(r)) => l < r || l == r && left.1 <= right.1,
+    }
+}
+
+proof fn rank_transitive(left: HistoryRank, middle: HistoryRank, right: HistoryRank)
+    requires rank_le(left, middle), rank_le(middle, right),
+    ensures rank_le(left, right),
+{}
+
+proof fn rank_total(left: HistoryRank, right: HistoryRank)
+    ensures rank_le(left, right) || rank_le(right, left),
+{}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == rank_le(left, right)))]
+fn rank_at_most(left: HistoryRank, right: HistoryRank) -> bool {
+    match (left.0, right.0) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => left.1 <= right.1,
+        (Some(l), Some(r)) => l < r || l == r && left.1 <= right.1,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_none() <==> copies@.len() == 0,
+    out matches Some(winner) ==> winner < copies@.len() && forall|i: int|
+        0 <= i < copies@.len() ==> rank_le(copies@[i].0, copies@[winner as int].0),
+))]
+pub(crate) fn winner_index<T>(copies: &[(HistoryRank, T)]) -> Option<usize> {
+    if copies.is_empty() {
+        return None;
+    }
+    let mut winner = 0;
+    let mut index = 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant winner < index <= copies@.len(),
+            forall|i: int| 0 <= i < index ==> rank_le(copies@[i].0, copies@[winner as int].0),
+        decreases copies@.len() - index,
+    ))]
+    while index < copies.len() {
+        if rank_at_most(copies[winner].0, copies[index].0) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|i: int| 0 <= i < index implies
+                    rank_le(copies@[i].0, copies@[index as int].0) by {
+                    rank_transitive(copies@[i].0, copies@[winner as int].0, copies@[index as int].0);
+                }
+            }
+            winner = index;
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                rank_total(copies@[index as int].0, copies@[winner as int].0);
+            }
+        }
+        index += 1;
+    }
+    Some(winner)
+}
+
 /// Definitive election refusals are safe only before any `Accept` is sent.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !accept_sent))]
 pub(crate) fn may_report_refusal(accept_sent: bool) -> bool {
@@ -135,13 +205,14 @@ mod machine {
     use crate::stream::{
         keeper::kernel::{KReply, KRequest, Record},
         proposer::{
-            holder::{Holder, HolderEvent, KernelEntry, LeafOf, Promise},
+            holder::{Holder, HolderEvent, KernelEntry, LeafOf, Promise, same_entry},
             outcome::{Failure, Vote, blocked, has_majority, missing_majority},
         },
     };
 
     use super::{
         ElectionPhase, SealRoute, may_report_refusal, phase_next, promises_cover, seal_route,
+        winner_index,
     };
 
     /// Projection of the verified authority that the shell starts from.
@@ -328,6 +399,25 @@ mod machine {
         }
     }
 
+    fn witnessed_cut<P: AsRef<[u8]>>(
+        adopted: &[KernelEntry<P>],
+        copy: &[KernelEntry<P>],
+        cut: u64,
+        leaf_of: LeafOf<P>,
+    ) -> u64 {
+        let Ok(end) = usize::try_from(cut) else {
+            return 0;
+        };
+        let (Some(adopted), Some(copy)) = (adopted.get(..end), copy.get(..end)) else {
+            return 0;
+        };
+        let agrees = adopted
+            .iter()
+            .zip(copy)
+            .all(|(entry, other)| same_entry(entry, other, leaf_of));
+        if agrees { cut } else { 0 }
+    }
+
     type Output<P> = Effects<P, SealOutcome<P>>;
 
     pub(crate) struct Seal<P> {
@@ -441,7 +531,7 @@ mod machine {
                 self.done = true;
                 return vec![Effects::Locate];
             }
-            let winner = self
+            let candidates: Vec<_> = self
                 .lanes
                 .values()
                 .filter(|lane| lane.complete)
@@ -451,8 +541,8 @@ mod machine {
                         (rank(offer.synced, len), lane)
                     })
                 })
-                .max_by_key(|(rank, _)| *rank)
-                .map(|(_, lane)| lane);
+                .collect();
+            let winner = winner_index(&candidates).map(|index| candidates[index].1);
             if phase_next(promises_cover(&votes), winner.is_some()) == ElectionPhase::Install {
                 let winner = winner.unwrap();
                 self.holder = self.adopt(winner);
@@ -499,19 +589,22 @@ mod machine {
             } else {
                 Vec::new()
             };
-            let promises = self
+            let copies = self
                 .lanes
                 .iter()
-                .filter_map(|(&keeper, lane)| lane.complete.then_some((keeper, lane.offer?)));
-            let inherited = promises
+                .filter_map(|(&keeper, lane)| lane.complete.then_some((keeper, lane, lane.offer?)));
+            let inherited = copies
                 .clone()
-                .map(|(_, promise)| promise.cut)
-                .max()
-                .unwrap_or(0)
-                .max(self.known.cut());
-            let floor = promises
+                .fold(self.known.cut(), |cut, (_, lane, promise)| {
+                    if promise.cut <= cut {
+                        cut
+                    } else {
+                        cut.max(witnessed_cut(&seed, &lane.log, promise.cut, self.leaf_of))
+                    }
+                });
+            let floor = copies
                 .clone()
-                .map(|(_, promise)| promise.floor)
+                .map(|(_, _, promise)| promise.floor)
                 .max()
                 .unwrap_or(Lsn(1));
             if inherited > seed.len() as u64 {
@@ -559,7 +652,7 @@ mod machine {
                 seed,
                 inherited,
                 floor,
-                promises,
+                copies.map(|(keeper, _, promise)| (keeper, promise)),
                 self.leaf_of,
             )
         }
@@ -574,7 +667,10 @@ mod machine {
                     _ => None,
                 })
                 .collect();
-            self.accept_sent |= !output.is_empty();
+            self.accept_sent |= output.iter().any(|effect| {
+                matches!(effect, Effects::Send(sends) if sends.iter().any(|(_, request)|
+                    matches!(request, KRequest::Accept { .. })))
+            });
             if holder.installed() {
                 let holder = self.holder.take().unwrap();
                 let head = holder.published_head();
@@ -605,6 +701,27 @@ mod machine {
             self.active = false;
             self.done = failure != Failure::Unavailable;
             vec![Effects::Resolve(SealOutcome::Refused(failure))]
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_promise_only_witnesses_a_cut_on_the_adopted_prefix() {
+            let adopted = [
+                Entry::Record(Record::Payload([7u8])),
+                Entry::Record(Record::Payload([8u8])),
+            ];
+            let copy = [
+                Entry::Record(Record::Leaf([7; 32])),
+                Entry::Record(Record::Payload([9])),
+            ];
+            let leaf_of = |payload: &[u8; 1]| [payload[0]; 32];
+            assert_eq!(witnessed_cut(&adopted, &copy, 1, leaf_of), 1);
+            assert_eq!(witnessed_cut(&adopted, &copy, 2, leaf_of), 0);
+            assert_eq!(witnessed_cut(&adopted, &copy, 3, leaf_of), 0);
         }
     }
 }
@@ -1059,31 +1176,18 @@ pub(crate) mod machine_tests {
         let returning = KeeperId(3);
         let (mut keepers, mut holder) = open_with_missing(Some(returning));
         let active = holder.ballot();
-        let retry = holder.advance(HolderEvent::Round(RoundEvent::Timer));
-        let [Effects::Send(batch)] = retry.as_slice() else {
-            panic!("expected a returning lane")
-        };
         assert!(
-            matches!(batch.as_slice(), [(keeper, KRequest::Promise { b, guard: Guard::None })]
-            if *keeper == returning && *b == active)
+            holder
+                .advance(HolderEvent::Round(RoundEvent::Timer))
+                .is_empty()
         );
-        let mut pending = VecDeque::from(batch.clone());
-        while let Some((keeper, request)) = pending.pop_front() {
-            for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                keeper,
-                keepers.reply(keeper, request),
-            ))) {
-                let Effects::Send(batch) = effect else {
-                    panic!("maintenance has no waiter")
-                };
-                pending.extend(batch);
-            }
-        }
+        let mut pending = VecDeque::new();
         let mut effects = holder.advance(HolderEvent::Submit {
             ticket: 21,
             at: Lsn(1),
             records: vec![vec![37]],
         });
+        let mut renewed = false;
         for _ in 0..50 {
             for effect in effects.drain(..) {
                 match effect {
@@ -1091,11 +1195,21 @@ pub(crate) mod machine_tests {
                     Effects::Resolve(HolderOutcome {
                         ticket: 21,
                         result: Ok(Success::Appended(Lsn(1))),
-                    }) => return,
+                    }) => {
+                        assert!(renewed);
+                        return;
+                    }
                     _ => panic!("the recovered majority should publish"),
                 }
             }
-            let (keeper, request) = pending.pop_front().unwrap();
+            let Some((keeper, request)) = pending.pop_front() else {
+                effects = holder.advance(HolderEvent::Round(RoundEvent::Timer));
+                continue;
+            };
+            if let KRequest::Promise { b, guard } = request {
+                assert_eq!((keeper, b, guard), (returning, active, Guard::None));
+                renewed = true;
+            }
             let event = if keeper == KeeperId(1) {
                 RoundEvent::Expired(keeper)
             } else {
@@ -1104,6 +1218,74 @@ pub(crate) mod machine_tests {
             effects = holder.advance(HolderEvent::Round(event));
         }
         panic!("the recovered majority did not publish");
+    }
+
+    #[test]
+    fn a_returning_voter_finishes_the_same_interrupted_installation() {
+        resume_installation(0);
+        resume_installation(1);
+    }
+
+    fn resume_installation(fail_at_cut: u64) {
+        let genesis = genesis();
+        let mut keepers = Keepers::create(&genesis);
+        let active = ballot(1);
+        let guard = Guard::Quiet { ms: 1_000 };
+        let mut seal = Seal::new(
+            Known {
+                genesis,
+                links: Vec::new(),
+            },
+            active,
+            guard,
+            |_: &Payload| [0; 32],
+        );
+        let mut effects = seal.advance(RoundEvent::Start);
+        let mut pending = VecDeque::new();
+        let mut unavailable = false;
+        let mut renewed = false;
+        for _ in 0..50 {
+            for effect in effects.drain(..) {
+                match effect {
+                    Effects::Send(batch) => pending.extend(batch),
+                    Effects::Resolve(SealOutcome::Refused(Failure::Unavailable)) => {
+                        assert!(!unavailable);
+                        unavailable = true;
+                    }
+                    Effects::Resolve(SealOutcome::Sealed { holder, .. }) => {
+                        assert!(unavailable && renewed);
+                        assert_eq!(holder.ballot(), active);
+                        return;
+                    }
+                    _ => panic!("the installed seed should now get published"),
+                }
+            }
+            let Some((keeper, request)) = pending.pop_front() else {
+                assert!(unavailable);
+                effects = seal.advance(RoundEvent::Start);
+                continue;
+            };
+            if unavailable {
+                match &request {
+                    KRequest::Promise { b, guard: seen } => {
+                        assert_eq!((keeper, *b, *seen), (KeeperId(3), active, guard));
+                        renewed = true;
+                    }
+                    KRequest::Accept { b, .. } => assert_eq!(*b, active),
+                    _ => panic!("an installation retry keeps its elected history"),
+                }
+            }
+            let expired = keeper == KeeperId(3) && !unavailable
+                || keeper == KeeperId(2)
+                    && matches!(request, KRequest::Accept { cut, .. } if cut >= fail_at_cut);
+            let event = if expired {
+                RoundEvent::Expired(keeper)
+            } else {
+                RoundEvent::Reply(keeper, keepers.reply(keeper, request))
+            };
+            effects = seal.advance(event);
+        }
+        panic!("the remaining installation majority did not publish");
     }
 
     #[test]

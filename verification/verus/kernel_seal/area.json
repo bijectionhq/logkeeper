@@ -1,5 +1,5 @@
 {
-  "summary": "Require all named promise majorities and a fetched history before installing, and refuse only before Accept.",
+  "summary": "Require all named promise majorities, install a fetched history of maximal rank, and refuse only before Accept.",
   "flags": [
     "--no-external-by-default",
     "--verify-module",
@@ -55,6 +55,23 @@
         {
           "file": "src/stream/proposer/seal.rs",
           "function": "seal_route",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "seal-ranks-by-length": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "find": "fn rank_at_most(left: HistoryRank, right: HistoryRank) -> bool {\n    match",
+          "replace": "fn rank_at_most(left: HistoryRank, right: HistoryRank) -> bool {\n    if left.0.is_some() && right.0.is_some() {\n        return left.1 <= right.1;\n    }\n    match"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "function": "rank_at_most",
           "category": "postcondition not satisfied"
         }
       ],

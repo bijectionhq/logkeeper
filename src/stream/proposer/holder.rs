@@ -201,6 +201,28 @@ mod machine {
     const COPY_ENTRIES: usize = 128;
     const MAX_RECORDS: usize = 4096;
 
+    /// Compare logical entries even when one copy has trimmed its payload.
+    pub(crate) fn same_entry<P: AsRef<[u8]>>(
+        left: &KernelEntry<P>,
+        right: &KernelEntry<P>,
+        leaf_of: LeafOf<P>,
+    ) -> bool {
+        match (left, right) {
+            (Entry::Link(left), Entry::Link(right)) => left == right,
+            (Entry::Record(Record::Payload(left)), Entry::Record(Record::Payload(right))) => {
+                left.as_ref() == right.as_ref()
+            }
+            (Entry::Record(Record::Leaf(left)), Entry::Record(Record::Leaf(right))) => {
+                left == right
+            }
+            (Entry::Record(Record::Payload(payload)), Entry::Record(Record::Leaf(leaf)))
+            | (Entry::Record(Record::Leaf(leaf)), Entry::Record(Record::Payload(payload))) => {
+                leaf_of(payload) == *leaf
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) enum HolderEvent<P> {
         Round(RoundEvent<P>),
         Submit {
@@ -829,7 +851,7 @@ mod machine {
         /// A live member can return after missing the seal's promise round.
         /// Maintenance retries the open ballot outside the move protocol.
         fn refresh_promises(&mut self, sends: &mut Vec<(KeeperId, KRequest<P>)>) {
-            if self.published < self.seal_cut || self.moving.is_some() {
+            if self.moving.is_some() || (self.waiting.is_empty() && self.published == self.len()) {
                 return;
             }
             for (member, _) in &self.prefix.ensemble {
@@ -1083,6 +1105,12 @@ mod machine {
                     {
                         lane.uncertain_until = lane.uncertain_until.max(accept.entries.end);
                     }
+                    if matches!(reply, Some(KReply::Fenced { promised })
+                        if promised.is_none_or(|b| b.epoch < self.ballot.epoch))
+                    {
+                        lane.promised = false;
+                        lane.vote = Some(Vote::Unavailable);
+                    }
                     lane.retry = true;
                     abort = true;
                 }
@@ -1221,16 +1249,7 @@ mod machine {
                 .issued
                 .iter()
                 .zip(committed)
-                .take_while(|(old, new)| match (old, new) {
-                    (Entry::Record(Record::Payload(old)), Entry::Record(Record::Payload(new))) => {
-                        old.as_ref() == new.as_ref()
-                    }
-                    (Entry::Link(old), Entry::Link(new)) => old == new,
-                    (Entry::Record(Record::Leaf(old)), Entry::Record(Record::Leaf(new))) => {
-                        old == new
-                    }
-                    _ => false,
-                })
+                .take_while(|(old, new)| same_entry(old, new, self.leaf_of))
                 .count() as u64;
             for (ticket, operation) in std::mem::take(&mut self.waiting) {
                 let result = match operation {
