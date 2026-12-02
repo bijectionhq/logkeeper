@@ -3,8 +3,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)
+)]
 pub(super) struct Cover {
     pub sequence: u64,
     pub end: u64,
@@ -29,12 +32,11 @@ pub(super) fn gate_halt(halted: bool, failed: bool) -> bool {
 }
 
 /// The shell gives each work item a token for its output slot.
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub(super) struct Token(pub usize);
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub(super) enum Event {
     Planned {
         end: Cover,
@@ -47,33 +49,30 @@ pub(super) enum Event {
     Failed,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub(super) enum Effect {
     Write(Cover),
     Sync(Cover),
     Rename(Cover),
     SyncDirectory(Cover),
-    Release(Vec<Released>),
+    Release(Released),
     Stop,
 }
 
 /// The gate is the only constructor of permission to send a reply.
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug)]
-pub(super) struct Released(Token);
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+pub(super) struct Released(Vec<(Token, Cover)>);
 
 #[cfg(not(verus_keep_ghost))]
 impl Released {
-    pub fn token(self) -> Token {
-        self.0
+    pub fn tokens(self) -> impl Iterator<Item = Token> {
+        self.0.into_iter().map(|(token, _)| token)
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+pub(super) enum Stage {
     Ready,
     Writing,
     Syncing,
@@ -101,7 +100,6 @@ pub(super) fn completion_step(stage: u8, event: u8, target_matches: bool) -> Opt
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub(super) struct Gate {
     stage: Stage,
     target: Cover,
@@ -109,51 +107,305 @@ pub(super) struct Gate {
     held: Vec<(Token, Cover)>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl Gate {
-    pub fn recovered(published: Cover) -> Self {
-        Self {
-            stage: Stage::Ready,
-            target: published,
-            published,
-            held: Vec::new(),
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(super) struct GateState {
+        pub stage: Stage,
+        pub target: Cover,
+        pub published: Cover,
+        pub held: Seq<(Token, Cover)>,
+    }
+
+    pub(super) enum GateInput {
+        Planned(Cover, Seq<(Token, Cover)>),
+        Written(Cover),
+        Synced(Cover),
+        Renamed(Cover),
+        Published(Cover),
+        Failed,
+    }
+
+    pub(super) enum GateOutput {
+        Write(Cover),
+        Sync(Cover),
+        Rename(Cover),
+        SyncDirectory(Cover),
+        Release(Seq<(Token, Cover)>),
+        Stop,
+    }
+
+    impl Gate {
+        pub(super) closed spec fn model(self) -> GateState {
+            GateState {
+                stage: self.stage,
+                target: self.target,
+                published: self.published,
+                held: self.held@,
+            }
         }
     }
 
+    impl Event {
+        pub(super) closed spec fn model(self) -> GateInput {
+            match self {
+                Event::Planned { end, held } => GateInput::Planned(end, held@),
+                Event::Written(end) => GateInput::Written(end),
+                Event::Synced(end) => GateInput::Synced(end),
+                Event::Renamed(end) => GateInput::Renamed(end),
+                Event::Published(end) => GateInput::Published(end),
+                Event::Failed => GateInput::Failed,
+            }
+        }
+    }
+
+    pub(super) closed spec fn output_model(effect: Option<Effect>) -> Option<GateOutput> {
+        match effect {
+            None => None,
+            Some(effect) => Some(match effect {
+                Effect::Write(end) => GateOutput::Write(end),
+                Effect::Sync(end) => GateOutput::Sync(end),
+                Effect::Rename(end) => GateOutput::Rename(end),
+                Effect::SyncDirectory(end) => GateOutput::SyncDirectory(end),
+                Effect::Release(released) => GateOutput::Release(released.0@),
+                Effect::Stop => GateOutput::Stop,
+            }),
+        }
+    }
+
+    pub(super) open spec fn stage_code(stage: Stage) -> u8 {
+        match stage {
+            Stage::Ready => 0,
+            Stage::Writing => 1,
+            Stage::Syncing => 2,
+            Stage::Renaming => 3,
+            Stage::Publishing => 4,
+            Stage::Halted => 5,
+        }
+    }
+
+    pub(super) open spec fn cover_le(left: Cover, right: Cover) -> bool {
+        left.sequence < right.sequence
+            || left.sequence == right.sequence && left.end <= right.end
+    }
+
+    pub(super) open spec fn all_covered(held: Seq<(Token, Cover)>, end: Cover) -> bool
+        decreases held.len(),
+    {
+        if held.len() == 0 { true }
+        else { cover_le(held[0].1, end) && all_covered(held.drop_first(), end) }
+    }
+
+    pub(super) open spec fn ready_spec(published: Cover) -> GateState {
+        GateState { stage: Stage::Ready, target: published, published, held: Seq::empty() }
+    }
+
+    pub(super) open spec fn with_stage(s: GateState, stage: Stage) -> GateState {
+        GateState { stage, target: s.target, published: s.published, held: s.held }
+    }
+
+    pub(super) open spec fn clear_held(s: GateState) -> GateState {
+        GateState { stage: s.stage, target: s.target, published: s.published, held: Seq::empty() }
+    }
+
+    pub(super) open spec fn stop_spec(s: GateState) -> (GateState, Option<GateOutput>) {
+        (with_stage(clear_held(s), Stage::Halted), Some(GateOutput::Stop))
+    }
+
+    pub(super) open spec fn release_spec(s: GateState) -> (GateState, Option<GateOutput>) {
+        if all_covered(s.held, s.published) {
+            let effect = if s.held.len() == 0 { None } else { Some(GateOutput::Release(s.held)) };
+            (clear_held(s), effect)
+        } else {
+            stop_spec(s)
+        }
+    }
+
+    pub(super) open spec fn planned_spec(
+        s: GateState, end: Cover, held: Seq<(Token, Cover)>,
+    ) -> (GateState, Option<GateOutput>) {
+        if s.stage != Stage::Ready || !cover_le(s.published, end) || !all_covered(held, end) {
+            stop_spec(s)
+        } else {
+            let next = GateState { stage: s.stage, target: end, published: s.published, held };
+            if end == s.published {
+                release_spec(next)
+            } else {
+                (with_stage(next, Stage::Writing), Some(GateOutput::Write(end)))
+            }
+        }
+    }
+
+    pub(super) open spec fn completion_spec(
+        s: GateState, completed: Stage, end: Cover,
+    ) -> (GateState, Option<GateOutput>) {
+        if end != s.target || s.stage != completed {
+            stop_spec(s)
+        } else {
+            match completed {
+                Stage::Writing =>
+                    (with_stage(s, Stage::Syncing), Some(GateOutput::Sync(end))),
+                Stage::Syncing =>
+                    (with_stage(s, Stage::Renaming), Some(GateOutput::Rename(end))),
+                Stage::Renaming =>
+                    (with_stage(s, Stage::Publishing), Some(GateOutput::SyncDirectory(end))),
+                Stage::Publishing =>
+                    release_spec(GateState { stage: Stage::Ready, target: s.target, published: end, held: s.held }),
+                Stage::Ready => stop_spec(s),
+                Stage::Halted => stop_spec(s),
+            }
+        }
+    }
+
+    pub(super) open spec fn advance_spec(s: GateState, event: GateInput) -> (GateState, Option<GateOutput>) {
+        if s.stage == Stage::Halted {
+            (s, None)
+        } else {
+            match event {
+                GateInput::Planned(end, held) => planned_spec(s, end, held),
+                GateInput::Written(end) => completion_spec(s, Stage::Writing, end),
+                GateInput::Synced(end) => completion_spec(s, Stage::Syncing, end),
+                GateInput::Renamed(end) => completion_spec(s, Stage::Renaming, end),
+                GateInput::Published(end) => completion_spec(s, Stage::Publishing, end),
+                GateInput::Failed => stop_spec(s),
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == stage_code(stage)))]
+fn stage_number(stage: Stage) -> u8 {
+    match stage {
+        Stage::Ready => 0,
+        Stage::Writing => 1,
+        Stage::Syncing => 2,
+        Stage::Renaming => 3,
+        Stage::Publishing => 4,
+        Stage::Halted => 5,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (left == right)))]
+fn same_cover(left: Cover, right: Cover) -> bool {
+    left.sequence == right.sequence && left.end == right.end
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == all_covered(held@, end)))]
+fn covers(held: &Vec<(Token, Cover)>, end: Cover) -> bool {
+    let mut index = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(held@.skip(0) =~= held@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= held@.len(),
+            all_covered(held@, end) == all_covered(held@.skip(index as int), end),
+        decreases held@.len() - index,
+    ))]
+    while index < held.len() {
+        let cover = held[index].1;
+        let fits = cover_published(cover.sequence, cover.end, end.sequence, end.end);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let suffix = held@.skip(index as int);
+            assert(suffix[0] == held@[index as int]);
+            assert(suffix.drop_first() =~= held@.skip(index as int + 1));
+            reveal_with_fuel(all_covered, 2);
+            assert(all_covered(suffix, end)
+                == (fits && all_covered(held@.skip(index as int + 1), end)));
+        }
+        if !fits {
+            return false;
+        }
+        index += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(held@.skip(index as int).len() == 0);
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out.model() == ready_spec(published)))]
+fn recovered_gate(published: Cover) -> Gate {
+    Gate {
+        stage: Stage::Ready,
+        target: published,
+        published,
+        held: Vec::new(),
+    }
+}
+
+impl Gate {
+    #[cfg(not(verus_keep_ghost))]
+    pub fn recovered(published: Cover) -> Self {
+        recovered_gate(published)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     pub fn published(&self) -> Cover {
         self.published
     }
 
+    #[cfg(not(verus_keep_ghost))]
+    pub fn advance_in_place(&mut self, event: Event) -> Option<Effect> {
+        let prior = std::mem::replace(self, Self::recovered(self.published));
+        let (next, effect) = prior.advance(event);
+        *self = next;
+        effect
+    }
+
     /// One physical sync group may be in flight. A completion must match
     /// both its expected phase and target, including the segment sequence.
-    pub fn advance(&mut self, event: Event) -> Option<Effect> {
-        let halted = self.stage == Stage::Halted;
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        (out.0.model(), output_model(out.1)) == advance_spec(self.model(), event.model()),
+    ))]
+    pub(super) fn advance(self, event: Event) -> (Self, Option<Effect>) {
+        let halted = matches!(self.stage, Stage::Halted);
         if gate_halt(halted, matches!(event, Event::Failed)) {
-            return (!halted).then(|| self.stop());
+            return if halted { (self, None) } else { self.stop() };
         }
-        if let Event::Planned { end, held } = event {
-            if self.stage != Stage::Ready
-                || end < self.published
-                || held.iter().any(|(_, cover)| *cover > end)
-            {
-                return Some(self.stop());
-            }
-            self.held = held;
-            self.target = end;
-            if end == self.published {
-                return self.release();
-            }
-            self.stage = Stage::Writing;
-            return Some(Effect::Write(end));
+        match event {
+            Event::Planned { end, held } => self.plan(end, held),
+            Event::Written(end) => self.complete(Stage::Writing, end),
+            Event::Synced(end) => self.complete(Stage::Syncing, end),
+            Event::Renamed(end) => self.complete(Stage::Renaming, end),
+            Event::Published(end) => self.complete(Stage::Publishing, end),
+            Event::Failed => self.stop(),
         }
-        let (completed, end) = match event {
-            Event::Written(end) => (Stage::Writing, end),
-            Event::Synced(end) => (Stage::Syncing, end),
-            Event::Renamed(end) => (Stage::Renaming, end),
-            Event::Published(end) => (Stage::Publishing, end),
-            Event::Planned { .. } | Event::Failed => unreachable!("handled above"),
-        };
-        let effect = match completion_step(self.stage as u8, completed as u8, end == self.target) {
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        (out.0.model(), output_model(out.1)) == planned_spec(self.model(), end, held@),
+    ))]
+    fn plan(mut self, end: Cover, held: Vec<(Token, Cover)>) -> (Self, Option<Effect>) {
+        if !matches!(self.stage, Stage::Ready)
+            || !cover_published(
+                self.published.sequence,
+                self.published.end,
+                end.sequence,
+                end.end,
+            )
+            || !covers(&held, end)
+        {
+            return self.stop();
+        }
+        self.held = held;
+        self.target = end;
+        if same_cover(end, self.published) {
+            return self.release();
+        }
+        self.stage = Stage::Writing;
+        (self, Some(Effect::Write(end)))
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        (out.0.model(), output_model(out.1)) == completion_spec(self.model(), completed, end),
+    ))]
+    fn complete(mut self, completed: Stage, end: Cover) -> (Self, Option<Effect>) {
+        let actual = stage_number(self.stage);
+        let expected = stage_number(completed);
+        let effect = match completion_step(actual, expected, same_cover(end, self.target)) {
             Some(2) => {
                 self.stage = Stage::Syncing;
                 Effect::Sync(end)
@@ -171,33 +423,35 @@ impl Gate {
                 self.published = end;
                 return self.release();
             }
-            _ => self.stop(),
+            _ => return self.stop(),
         };
-        Some(effect)
+        (self, Some(effect))
     }
 
-    fn release(&mut self) -> Option<Effect> {
-        if self.held.iter().any(|(_, cover)| {
-            !cover_published(
-                cover.sequence,
-                cover.end,
-                self.published.sequence,
-                self.published.end,
-            )
-        }) {
-            return Some(self.stop());
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        (out.0.model(), output_model(out.1)) == release_spec(self.model()),
+    ))]
+    fn release(mut self) -> (Self, Option<Effect>) {
+        if !covers(&self.held, self.published) {
+            return self.stop();
         }
-        let released = std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|(token, _)| Released(token))
-            .collect::<Vec<_>>();
-        (!released.is_empty()).then_some(Effect::Release(released))
+        let held = self.held;
+        self.held = Vec::new();
+        let effect = if held.len() == 0 {
+            None
+        } else {
+            Some(Effect::Release(Released(held)))
+        };
+        (self, effect)
     }
 
-    fn stop(&mut self) -> Effect {
-        self.held.clear();
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        (out.0.model(), output_model(out.1)) == stop_spec(self.model()),
+    ))]
+    fn stop(mut self) -> (Self, Option<Effect>) {
+        self.held = Vec::new();
         self.stage = Stage::Halted;
-        Effect::Stop
+        (self, Some(Effect::Stop))
     }
 }
 
@@ -224,47 +478,47 @@ mod tests {
     #[test]
     fn releases_in_order_after_the_directory_sync() {
         let mut gate = Gate::recovered(OLD);
-        assert!(matches!(gate.advance(planned()), Some(Effect::Write(END))));
         assert!(matches!(
-            gate.advance(Event::Written(END)),
+            gate.advance_in_place(planned()),
+            Some(Effect::Write(END))
+        ));
+        assert!(matches!(
+            gate.advance_in_place(Event::Written(END)),
             Some(Effect::Sync(END))
         ));
         assert!(matches!(
-            gate.advance(Event::Synced(END)),
+            gate.advance_in_place(Event::Synced(END)),
             Some(Effect::Rename(END))
         ));
         assert!(matches!(
-            gate.advance(Event::Renamed(END)),
+            gate.advance_in_place(Event::Renamed(END)),
             Some(Effect::SyncDirectory(END))
         ));
         assert_eq!(gate.published(), OLD);
-        let Some(Effect::Release(released)) = gate.advance(Event::Published(END)) else {
+        let Some(Effect::Release(released)) = gate.advance_in_place(Event::Published(END)) else {
             panic!("the published round did not release its replies");
         };
-        assert_eq!(
-            released
-                .into_iter()
-                .map(Released::token)
-                .collect::<Vec<_>>(),
-            [Token(0), Token(1)]
-        );
+        assert_eq!(released.tokens().collect::<Vec<_>>(), [Token(0), Token(1)]);
         assert_eq!(gate.published(), END);
     }
 
     #[test]
     fn read_only_round_uses_the_recovered_frontier() {
         let mut gate = Gate::recovered(OLD);
-        let release = gate.advance(Event::Planned {
+        let release = gate.advance_in_place(Event::Planned {
             end: OLD,
             held: vec![(Token(0), OLD)],
         });
-        assert!(matches!(release, Some(Effect::Release(tokens)) if tokens.len() == 1));
+        assert!(matches!(release, Some(Effect::Release(tokens)) if tokens.0.len() == 1));
     }
 
     #[test]
     fn control_nd1() {
         let mut gate = Gate::recovered(OLD);
-        assert!(matches!(gate.advance(planned()), Some(Effect::Write(END))));
+        assert!(matches!(
+            gate.advance_in_place(planned()),
+            Some(Effect::Write(END))
+        ));
         assert!(!cover_published(
             END.sequence,
             END.end,
@@ -276,10 +530,10 @@ mod tests {
     #[test]
     fn control_nd2() {
         let mut gate = Gate::recovered(OLD);
-        gate.advance(planned());
-        gate.advance(Event::Written(END));
+        gate.advance_in_place(planned());
+        gate.advance_in_place(Event::Written(END));
         assert!(matches!(
-            gate.advance(Event::Published(END)),
+            gate.advance_in_place(Event::Published(END)),
             Some(Effect::Stop)
         ));
         assert_eq!(gate.published(), OLD);
@@ -288,30 +542,33 @@ mod tests {
     #[test]
     fn control_nd4() {
         let mut gate = Gate::recovered(OLD);
-        gate.advance(planned());
-        gate.advance(Event::Written(END));
-        assert!(matches!(gate.advance(Event::Failed), Some(Effect::Stop)));
-        assert!(gate.advance(Event::Synced(END)).is_none());
-        assert!(gate.advance(Event::Published(END)).is_none());
-        assert!(gate.advance(planned()).is_none());
+        gate.advance_in_place(planned());
+        gate.advance_in_place(Event::Written(END));
+        assert!(matches!(
+            gate.advance_in_place(Event::Failed),
+            Some(Effect::Stop)
+        ));
+        assert!(gate.advance_in_place(Event::Synced(END)).is_none());
+        assert!(gate.advance_in_place(Event::Published(END)).is_none());
+        assert!(gate.advance_in_place(planned()).is_none());
     }
 
     #[test]
     fn control_nd13() {
         let mut gate = Gate::recovered(OLD);
-        gate.advance(planned());
-        gate.advance(Event::Written(END));
-        gate.advance(Event::Synced(END));
-        gate.advance(Event::Renamed(END));
+        gate.advance_in_place(planned());
+        gate.advance_in_place(Event::Written(END));
+        gate.advance_in_place(Event::Synced(END));
+        gate.advance_in_place(Event::Renamed(END));
         let later = Cover {
             end: END.end + 1,
             ..END
         };
         assert!(matches!(
-            gate.advance(Event::Published(later)),
+            gate.advance_in_place(Event::Published(later)),
             Some(Effect::Stop)
         ));
-        assert!(gate.advance(Event::Published(END)).is_none());
+        assert!(gate.advance_in_place(Event::Published(END)).is_none());
         assert_eq!(gate.published(), OLD);
     }
 }
@@ -326,7 +583,7 @@ mod compile_controls {
         let source = scratch.path().join("bypass.rs");
         let gate = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file!());
         let text = format!(
-            "#[path = {gate:?}] mod gate;\nfn main() {{ let _ = gate::Released(gate::Token(0)); }}\n"
+            "#[path = {gate:?}] mod gate;\nfn main() {{ let _ = gate::Released(vec![(gate::Token(0), gate::Cover::default())]); }}\n"
         );
         fs::write(&source, text)?;
         let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());

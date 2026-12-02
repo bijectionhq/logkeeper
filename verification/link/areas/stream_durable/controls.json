@@ -54,5 +54,20 @@
     "file": "verification/link/areas/stream_durable/Reference.lean",
     "find": "Kernel.Durable.Plan.reserveAdmits addsRecord free reserve walBytes",
     "replace": "Kernel.Durable.Plan.reserveAdmits addsRecord free reserve (walBytes + 1)"
+  },
+  {
+    "name": "verus-gate-advance-skips-marker-rename",
+    "theorem": "link_gate_advance",
+    "file": "src/stream/keeper/gate.rs",
+    "find": "GateInput::Published(end) => completion_spec(s, Stage::Publishing, end),",
+    "replace": "GateInput::Published(end) => completion_spec(s, Stage::Renaming, end),"
+  },
+  {
+    "name": "lean-gate-advance-stops-twice",
+    "theorem": "link_gate_advance",
+    "file": "verification/lean/Logkeeper/Kernel/Durable/Gate.lean",
+    "isolate": "advance",
+    "find": "if s.halted then (s, []) else advanceRunning s event",
+    "replace": "if s.halted then (s, [.stop]) else advanceRunning s event"
   }
 ]

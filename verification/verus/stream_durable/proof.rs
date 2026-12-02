@@ -1,3 +1,5 @@
+#![feature(proc_macro_hygiene)]
+
 #[path = "../../../src/stream/keeper/gate.rs"]
 mod gate;
 #[path = "../../../src/stream/keeper/plan.rs"]

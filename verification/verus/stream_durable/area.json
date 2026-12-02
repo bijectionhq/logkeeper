@@ -177,6 +177,24 @@
         }
       ],
       "min_verified_functions": 0
+    },
+    "gate-stops-twice": {
+      "defect": "emit another stop from an already halted runtime gate",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/gate.rs",
+          "find": "return if halted { (self, None) } else { self.stop() };",
+          "replace": "return self.stop();"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/gate.rs",
+          "function": "advance",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
     }
   }
 }

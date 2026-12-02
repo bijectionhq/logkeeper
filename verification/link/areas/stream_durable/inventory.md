@@ -4,6 +4,16 @@
 | --- | --- | --- | --- |
 | `src/stream/keeper/gate.rs` | `cover_published` | `Logkeeper.DurabilityLink.gateRelease` | Equivalence |
 | `src/stream/keeper/gate.rs` | `gate_halt` | `Logkeeper.DurabilityLink.gateHalt` | Equivalence |
+| `src/stream/keeper/gate.rs` | `advance_spec` | `Logkeeper.Kernel.Durable.Gate.advance` | Equivalence |
+| `src/stream/keeper/gate.rs` | `cover_le` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `all_covered` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `ready_spec` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `with_stage` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `clear_held` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `stop_spec` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `release_spec` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `planned_spec` | — | Whole-step helper |
+| `src/stream/keeper/gate.rs` | `completion_spec` | — | Whole-step helper |
 | `src/stream/keeper/plan.rs` | `leaves_cover` | `Logkeeper.DurabilityLink.mayDiscard` | Equivalence |
 | `src/stream/keeper/plan.rs` | `reserve_admits` | `Logkeeper.DurabilityLink.reserveAdmits` | Equivalence |
 | `verification/verus/stream_durable/laws.rs` | `release_requires_published_cover` | — | Verus proof |

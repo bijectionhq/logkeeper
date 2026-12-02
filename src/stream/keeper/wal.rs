@@ -1470,8 +1470,8 @@ mod keeper06 {
         ) -> Option<Event> {
             if let Effect::Release(tokens) = effect {
                 let batch: Option<Vec<_>> = tokens
-                    .into_iter()
-                    .map(|token| deliveries.get_mut(token.token().0)?.take())
+                    .tokens()
+                    .map(|token| deliveries.get_mut(token.0)?.take())
                     .collect();
                 let Some(batch) = batch else {
                     return Some(

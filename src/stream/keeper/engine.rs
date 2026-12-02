@@ -112,7 +112,7 @@ impl Engine {
                     return self.fail(error).await;
                 }
             }
-            let mut effect = self.gate.advance(Event::Planned { end, held });
+            let mut effect = self.gate.advance_in_place(Event::Planned { end, held });
             while let Some(next) = effect {
                 let stopped = matches!(next, Effect::Stop);
                 let Some(event) = self.wal.execute(next, &round, &mut deliveries).await else {
@@ -126,7 +126,7 @@ impl Engine {
                         return self.fail(error).await;
                     }
                 }
-                effect = self.gate.advance(event);
+                effect = self.gate.advance_in_place(event);
             }
             if last {
                 self.in_flight = false;
@@ -169,7 +169,7 @@ impl Engine {
 
     pub async fn fail(&mut self, error: io::Error) -> io::Result<()> {
         self.in_flight = true;
-        if let Some(effect) = self.gate.advance(self.wal.failed(error)) {
+        if let Some(effect) = self.gate.advance_in_place(self.wal.failed(error)) {
             self.wal
                 .execute::<()>(effect, &Round::default(), &mut [])
                 .await;
@@ -335,13 +335,13 @@ mod crash_tests {
         let mut gate = Gate::recovered(wal.cover());
         let (end, round) = wal.next_group(&mut groups)?;
         assert!(!groups.is_empty());
-        let mut effect = gate.advance(Event::Planned {
+        let mut effect = gate.advance_in_place(Event::Planned {
             end,
             held: Vec::new(),
         });
         while let Some(next) = effect {
             let event = wal.execute::<()>(next, &round, &mut []).await.unwrap();
-            effect = gate.advance(event);
+            effect = gate.advance_in_place(event);
         }
         assert_eq!(wal.cover().end, 128);
         drop(wal);
