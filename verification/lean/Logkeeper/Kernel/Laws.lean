@@ -1,0 +1,1625 @@
+import Logkeeper.Kernel.Prefix
+
+import Logkeeper.Kernel.Keeper
+import Logkeeper.Kernel.Quorum
+
+namespace Logkeeper.Kernel.Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- KK1. The checks are evaluated in the order shown here. -/
+theorem promise_admits (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : Ctx) :
+    (step (.live s) (.promise b guard) ctx).2.2 = true ↔
+      Authorized ctx b ∧ FenceAdmits s.promised b ∧
+        GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs := by
+  by_cases auth : Authorized ctx b <;> by_cases fence : FenceAdmits s.promised b <;>
+    by_cases quiet : GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs <;>
+    simp [step, stepWithGuard, promise, reply, auth, fence, quiet]
+
+theorem promise_refusal_order (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : Ctx) :
+    (¬Authorized ctx b → step (.live s) (.promise b guard) ctx = reply (.live s) .unauthorized) ∧
+    (Authorized ctx b → ¬FenceAdmits s.promised b →
+      step (.live s) (.promise b guard) ctx = reply (.live s) (.fenced s.promised)) ∧
+    (Authorized ctx b → FenceAdmits s.promised b →
+      ¬GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs →
+      step (.live s) (.promise b guard) ctx = reply (.live s) (guardRefusal b s.params.quietMs)) := by
+  constructor
+  · intro auth
+    simp [step, stepWithGuard, promise, auth]
+  constructor
+  · intro auth fence
+    simp [step, stepWithGuard, promise, auth, fence]
+  · intro auth fence quiet
+    simp [step, stepWithGuard, promise, auth, fence, quiet]
+
+theorem promise_eq_grant (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : Ctx)
+    (auth : Authorized ctx b) (fence : FenceAdmits s.promised b)
+    (quiet : GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs) :
+    step (.live s) (.promise b guard) ctx =
+      (.live {s with promised := some b}, .promised s.synced s.log.length s.cut s.floor, true) := by
+  simp [step, stepWithGuard, promise, auth, fence, quiet]
+
+theorem fence_epoch {old b : Ballot} (grant : FenceAdmits (some old) b) :
+    old.epoch ≤ b.epoch ∧ (old.epoch = b.epoch → old = b) := by
+  simp [FenceAdmits] at grant
+  rcases grant with higher | rfl
+  · exact ⟨Nat.le_of_lt higher, fun equal => False.elim (Nat.ne_of_lt higher equal)⟩
+  · exact ⟨Nat.le_refl _, fun _ => rfl⟩
+
+/-- State changes of a live keeper, with the premises established by the actual step. -/
+inductive Change (s : Sigma Payload) (ctx : Ctx) : KRequest Payload → Life Payload → Prop
+  | unchanged (request) : Change s ctx request (.live s)
+  | promise (b : Ballot) (guard : Guard) (auth : Authorized ctx b) (fence : FenceAdmits s.promised b) :
+      Change s ctx (.promise b guard) (.live {s with promised := some b})
+  | accept (b : Ballot) (start : Nat) (entries : List (Entry Payload)) (cut floor : Nat)
+      (plan : AcceptPlan Payload) (auth : Authorized ctx b) (promised : s.promised = some b)
+      (planned : planAccept s b start entries = some plan)
+      (installed : s.synced.isSome → installsSeal plan b = true)
+      (valid : validSuffix s.genesis plan.kept plan.added = true)
+      (tenure : TenureAdmits b plan) (limits : recordLimits s.params plan (max s.floor floor) = true) :
+      Change s ctx (.accept b start entries cut floor) (.live (install s b plan cut floor))
+  | trim (b : Ballot) (through : Nat)
+      (auth : Authorized ctx b) (writer : b.tenure = .writer)
+      (promised : s.promised = some b) (synced : s.synced = some b) (within : through ≤ head s) :
+      Change s ctx (.trim b through) (.live {s with floor := max s.floor (through + 1)})
+  | discard (b : Ballot) (auth : Authorized ctx b) (fence : FenceAdmits s.promised b)
+      (removed : ctx.member ∉ members (gov s.genesis s.log s.log.length)) :
+      Change s ctx (.discard b)
+        (.departed ⟨links s.log, (links (committedLog s)).length⟩)
+
+theorem step_changes (s : Sigma Payload) (request : KRequest Payload) (ctx : Ctx) :
+    Change s ctx request (step (.live s) request ctx).1 := by
+  cases request with
+  | join g role =>
+      by_cases admitted : joinAdmits ctx.class
+      · simp only [step, stepWithGuard, join, admitted, not_true_eq_false, ite_false, reply]
+        exact .unchanged _
+      · simp [step, stepWithGuard, join, admitted, reply, Change.unchanged]
+  | promise b guard =>
+      by_cases auth : Authorized ctx b <;> by_cases fence : FenceAdmits s.promised b <;>
+        by_cases quiet : GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs <;>
+        simp [step, stepWithGuard, promise, reply, auth, fence, quiet, Change.unchanged,
+          Change.promise]
+  | accept b start entries cut floor =>
+      change Change s ctx (.accept b start entries cut floor) (accept s b start entries cut floor ctx).1
+      unfold accept
+      split
+      · exact .unchanged _
+      · rename_i auth
+        split
+        · exact .unchanged _
+        · rename_i promised
+          split
+          · exact .unchanged _
+          · rename_i plan planned
+            split
+            · exact .unchanged _
+            · rename_i installed
+              split
+              · exact .unchanged _
+              · rename_i valid
+                split
+                · exact .unchanged _
+                · rename_i limits
+                  have hasSeal (someVote : s.synced.isSome) : installsSeal plan b = true := by
+                    cases value : installsSeal plan b
+                    · exact False.elim (installed ⟨someVote, value⟩)
+                    · rfl
+                  have inLimits : recordLimits s.params plan (max s.floor floor) = true := by
+                    cases value : recordLimits s.params plan (max s.floor floor)
+                    · exact False.elim (limits value)
+                    · rfl
+                  have admissible := Decidable.not_not.mp valid
+                  exact .accept b start entries cut floor plan (Decidable.not_not.mp auth)
+                    (Decidable.not_not.mp promised) planned hasSeal admissible.1 admissible.2 inLimits
+  | fetch b fromIdx maxEntries =>
+      by_cases auth : Authorized ctx b <;> by_cases promised : s.promised = some b <;>
+        simp [step, stepWithGuard, fetch, reply, auth, promised, Change.unchanged]
+  | trim b through =>
+      change Change s ctx (.trim b through) (trim s b through ctx).1
+      unfold trim
+      split
+      · exact .unchanged _
+      · rename_i authorized
+        split
+        · exact .unchanged _
+        · rename_i promised
+          split
+          · exact .unchanged _
+          · rename_i within
+            exact .trim b through (Decidable.not_not.mp (fun h => authorized (Or.inl h)))
+              (Decidable.not_not.mp (fun h => authorized (Or.inr h)))
+              (Decidable.not_not.mp promised)
+              (Decidable.not_not.mp (fun h => within (Or.inl h)))
+              (Nat.le_of_not_gt (fun h => within (Or.inr h)))
+  | observe b afterLink => exact .unchanged _
+  | discard b =>
+      by_cases auth : Authorized ctx b <;> by_cases fence : FenceAdmits s.promised b <;>
+        by_cases member : ctx.member ∈ members (gov s.genesis s.log s.log.length) <;>
+        simp [step, stepWithGuard, discard, reply, auth, fence, member, Change.unchanged,
+          Change.discard]
+
+omit [PayloadSize Payload] in
+theorem plan_preserves_cut {s : Sigma Payload} {b : Ballot} {start : Nat}
+    {entries : List (Entry Payload)} {plan : AcceptPlan Payload}
+    (cutFits : s.cut ≤ s.log.length) (planned : planAccept s b start entries = some plan) :
+    plan.log.take s.cut = committedLog s ∧ s.cut ≤ plan.log.length := by
+  have kept : plan.log.take s.cut = committedLog s := by
+    unfold planAccept at planned
+    split at planned
+    · dsimp only at planned
+      split at planned
+      · cases Option.some.inj planned
+        simp [AcceptPlan.log, committedLog, List.take_append_of_le_length cutFits]
+      · contradiction
+    · dsimp only at planned
+      split at planned
+      · rename_i h
+        cases Option.some.inj planned
+        exact h.2
+      · contradiction
+  have lengths := congrArg List.length kept
+  simp [committedLog, List.length_take, Nat.min_eq_left cutFits] at lengths
+  exact ⟨kept, by omega⟩
+
+omit [PayloadSize Payload] in
+theorem plan_extends_synced {s : Sigma Payload} {b : Ballot} {start : Nat}
+    {entries : List (Entry Payload)} {plan : AcceptPlan Payload}
+    (synced : s.synced = some b) (planned : planAccept s b start entries = some plan) :
+    s.log <+: plan.log := by
+  simp only [planAccept, synced, ite_true] at planned
+  split at planned
+  · cases Option.some.inj planned
+    exact List.prefix_append _ _
+  · contradiction
+
+/-- A synced vote never names a ballot higher than the installed promise. -/
+def SyncedBound (s : Sigma Payload) : Prop :=
+  ∀ b, s.synced = some b → ∃ p, s.promised = some p ∧ b.epoch ≤ p.epoch ∧
+    (b.epoch = p.epoch → b = p)
+
+/-- KK2. Full-ballot promises are monotone and keep the installed vote bounded. -/
+theorem promise_stable {s t : Sigma Payload} {request : KRequest Payload} {ctx : Ctx}
+    (bound : SyncedBound s) (next : Change s ctx request (.live t)) :
+    SyncedBound t ∧ ∀ old, s.promised = some old →
+      ∃ new, t.promised = some new ∧ old.epoch ≤ new.epoch ∧
+        (old.epoch = new.epoch → old = new) := by
+  cases next with
+  | unchanged => exact ⟨bound, fun old specified => ⟨old, specified, Nat.le_refl _, fun _ => rfl⟩⟩
+  | promise b guard auth fence =>
+      have advances : ∀ old, s.promised = some old →
+          old.epoch ≤ b.epoch ∧ (old.epoch = b.epoch → old = b) := by
+        intro old oldPromise
+        exact fence_epoch (oldPromise ▸ fence)
+      refine ⟨?_, fun old prior => ⟨b, rfl, advances old prior⟩⟩
+      intro q selected
+      obtain ⟨old, prior, voteBound, voteTie⟩ := bound q selected
+      obtain ⟨oldBound, oldTie⟩ := advances old prior
+      refine ⟨b, rfl, Nat.le_trans voteBound oldBound, fun eq => ?_⟩
+      exact (voteTie (by omega)).trans (oldTie (by omega))
+  | accept b start entries cut floor plan auth promised planned installed valid tenure limits =>
+      constructor
+      · intro q selected
+        simp only [install] at selected
+        split at selected
+        · cases Option.some.inj selected
+          exact ⟨b, promised, Nat.le_refl _, fun _ => rfl⟩
+        · contradiction
+      · exact fun old specified => ⟨old, specified, Nat.le_refl _, fun _ => rfl⟩
+  | trim => exact ⟨bound, fun old specified => ⟨old, specified, Nat.le_refl _, fun _ => rfl⟩⟩
+
+/-- KK3. Changes to replicated data require the keeper's complete promise. -/
+theorem mutation_bound {s t : Sigma Payload} {request : KRequest Payload} {ctx : Ctx}
+    (next : Change s ctx request (.live t))
+    (changed : s.log ≠ t.log ∨ s.synced ≠ t.synced ∨ s.cut ≠ t.cut ∨ s.floor ≠ t.floor) :
+    ∃ b, s.promised = some b ∧
+      ((∃ start entries cut floor, request = .accept b start entries cut floor) ∨
+       (∃ through, request = .trim b through)) := by
+  cases next with
+  | unchanged | promise => simp at changed
+  | accept b start entries cut floor plan auth promised =>
+      exact ⟨b, promised, Or.inl ⟨start, entries, cut, floor, rfl⟩⟩
+  | trim b through auth writer promised =>
+      exact ⟨b, promised, Or.inr ⟨through, rfl⟩⟩
+
+/-- KK4. Publication never rewrites its prefix or moves past the log. -/
+theorem committed_stable {s t : Sigma Payload} {request : KRequest Payload} {ctx : Ctx}
+    (next : Change s ctx request (.live t)) (cutFits : s.cut ≤ s.log.length) :
+    t.log.take s.cut = committedLog s ∧ s.cut ≤ t.cut ∧ t.cut ≤ t.log.length := by
+  cases next with
+  | unchanged | promise | trim => exact ⟨rfl, Nat.le_refl _, cutFits⟩
+  | accept b start entries cut floor plan auth promised planned =>
+      obtain ⟨kept, fits⟩ := plan_preserves_cut cutFits planned
+      refine ⟨kept, ?_, ?_⟩ <;> simp only [install] <;> omega
+
+/-- KK5. All coexisting votes at the same ballot are append-only. -/
+theorem extend_within_ballot {s t : Sigma Payload} {ctx : Ctx}
+    {b : Ballot} {start cut floor : Nat} {entries : List (Entry Payload)}
+    (next : Change s ctx (.accept b start entries cut floor) (.live t))
+    (synced : s.synced = some b) : s.log <+: t.log := by
+  cases next with
+  | unchanged => exact List.prefix_rfl
+  | accept b start entries cut floor plan auth promised planned =>
+      exact plan_extends_synced synced planned
+
+/-- KK6. Each newly installed suffix is checked against its preceding history. -/
+theorem valid_links {s : Sigma Payload} {ctx : Ctx} {b : Ballot} {start cut floor : Nat}
+    {entries : List (Entry Payload)} {t : Sigma Payload}
+    (next : Change s ctx (.accept b start entries cut floor) (.live t)) (changed : s.log ≠ t.log) :
+    ∃ plan : AcceptPlan Payload, t.log = plan.log ∧ validSuffix s.genesis plan.kept plan.added = true := by
+  cases next with
+  | unchanged => exact False.elim (changed rfl)
+  | accept b start entries cut floor plan auth promised planned installed valid =>
+      exact ⟨plan, rfl, valid⟩
+
+/-- KK7. Non-live keepers have no vote, including on a correctly authenticated promise. -/
+theorem no_vote_without_life (life : Life Payload) (request : KRequest Payload) (ctx : Ctx)
+    (nonLive : ∀ s, life ≠ .live s)
+    (nonJoin : ∀ g role, request ≠ .join g role) :
+    step life request ctx = reply life .gone ∨ step life request ctx = reply life .departed := by
+  cases life with
+  | live s => exact False.elim (nonLive s rfl)
+  | _ =>
+      cases request <;> first | exact False.elim (nonJoin _ _ rfl) | exact Or.inl rfl | exact Or.inr rfl
+
+/-- KK8. Replicating a Writer's floor can raise a learner's local floor. A
+Custody holder cannot advance the stream floor by issuing Trim. -/
+theorem custody_confined {s t : Sigma Payload} {ctx : Ctx} {b : Ballot}
+    {start cut floor : Nat} {entries : List (Entry Payload)} (custody : b.tenure = .custody)
+    (next : Change s ctx (.accept b start entries cut floor) (.live t)) :
+    t = s ∨ ∃ plan, t = install s b plan cut floor ∧
+      custodySuffix b ((links plan.kept).any (Link.isSeal b)) plan.added = true := by
+  cases next with
+  | unchanged => exact Or.inl rfl
+  | accept b start entries cut floor plan auth promised planned installed valid tenure =>
+      exact Or.inr ⟨plan, rfl, tenure.resolve_left (by simp [custody])⟩
+
+/-- KK9. An authorized fetch returns precisely its slice. -/
+theorem fetch_exact (s : Sigma Payload) (b : Ballot) (fromIdx maxEntries : Nat) (ctx : Ctx)
+    (auth : Authorized ctx b) (promised : s.promised = some b) :
+    step (.live s) (.fetch b fromIdx maxEntries) ctx =
+      reply (.live s) (.entries fromIdx ((s.log.drop fromIdx).take maxEntries)) := by
+  simp [step, stepWithGuard, fetch, auth, promised]
+
+/-- KK10. A trim can only change a Writer's floor below the committed head. -/
+theorem trim_rules {s t : Sigma Payload} {ctx : Ctx} {b : Ballot} {through : Nat}
+    (next : Change s ctx (.trim b through) (.live t)) (floorFits : s.floor ≤ head s + 1) :
+    s.floor ≤ t.floor ∧ t.floor ≤ head t + 1 ∧
+      (s.floor ≠ t.floor → b.tenure = .writer ∧ s.promised = some b ∧ s.synced = some b) := by
+  cases next with
+  | unchanged => exact ⟨Nat.le_refl _, floorFits, fun changed => False.elim (changed rfl)⟩
+  | trim b through auth writer promised synced within =>
+      refine ⟨?_, ?_, fun _ => ⟨writer, promised, synced⟩⟩
+      · exact Nat.le_max_left _ _
+      · change max s.floor (through + 1) ≤ head s + 1
+        exact Nat.max_le.mpr ⟨floorFits, Nat.succ_le_succ within⟩
+
+theorem trim_never_busy (s : Sigma Payload) (b : Ballot) (through : Nat) (ctx : Ctx) :
+    (step (.live s) (.trim b through) ctx).2.1 ≠ .busy := by
+  change (trim s b through ctx).2.1 ≠ .busy
+  unfold trim
+  repeat' first | (simp [reply]; done) | split
+
+/-- KK11. Confirmation needs the matching identity even though observing is public. -/
+theorem activity_exact (s : Sigma Payload) (b : Option Ballot) (afterLink : Nat) (ctx : Ctx) :
+    (step (.live s) (.observe b afterLink) ctx).2.2 = true ↔
+      ∃ ballot, b = some ballot ∧ b = s.promised ∧ ballot.identity = ctx.identity ∧
+        ctx.class ≠ .client := by
+  cases b <;> simp [step, stepWithGuard, observe, confirms, and_assoc, and_comm]
+
+theorem join_inactive (life : Life Payload) (g : Genesis) (role : JoinRole) (ctx : Ctx) :
+    (step life (.join g role) ctx).2.2 = false := by
+  by_cases auth : joinAdmits ctx.class
+  · cases life <;> simp [step, stepWithGuard, join, auth, reply]
+    split <;> rfl
+  · simp [step, stepWithGuard, join, auth, reply]
+
+/-- KK12. A retry or a keeper with no promise is exempt from the guard. -/
+theorem identical_retry_unguarded {promised : Option Ballot} {b : Ballot} {guard : Guard} {idle quiet : Nat}
+    (retry : promised = some b ∨ promised = none) : GuardAdmits promised b guard idle quiet := by
+  rcases retry with same | fresh
+  · exact Or.inr (Or.inl same)
+  · exact Or.inl fresh
+
+/-- KK13. The guard adds only a stuttering refusal. -/
+theorem guard_erasure (life : Life Payload) (request : KRequest Payload) (ctx : Ctx) :
+    step life request ctx = stepWithGuard false life request ctx ∨
+      ∃ b quiet, step life request ctx = reply life (guardRefusal b quiet) := by
+  cases life <;> cases request <;> try exact Or.inl rfl
+  rename_i state b guard
+  by_cases auth : Authorized ctx b <;> by_cases fence : FenceAdmits state.promised b <;>
+    by_cases quiet : GuardAdmits state.promised b guard ctx.idleMs state.params.quietMs <;>
+    simp [step, stepWithGuard, promise, auth, fence, quiet]
+  exact Or.inr ⟨b, state.params.quietMs, rfl⟩
+
+/-- KK14. The same local triple gives the same result. -/
+theorem step_deterministic_local {life : Life Payload} {request : KRequest Payload} {ctx : Ctx}
+    {first second : Result Payload} (a : step life request ctx = first)
+    (b : step life request ctx = second) : first = second :=
+  a.symm.trans b
+
+omit [DecidableEq Payload] in
+theorem record_free_limits (p : Params) (plan : AcceptPlan Payload) (floor : Lsn)
+    (recordFree : records plan.added = []) : recordLimits p plan floor = true := by
+  simp [recordLimits, recordFree]
+
+/-- KK15. A record-only backstop refusal leaves the keeper untouched. -/
+theorem backstop_refusals (s : Sigma Payload) (ctx : Ctx) (b : Ballot)
+    (start cut floor : Nat) (entries : List (Entry Payload))
+    (busy : (step (.live s) (.accept b start entries cut floor) ctx).2.1 = .busy) :
+    (step (.live s) (.accept b start entries cut floor) ctx).1 = .live s ∧
+      ∃ plan, planAccept s b start entries = some plan ∧ records plan.added ≠ [] := by
+  change (accept s b start entries cut floor ctx).2.1 = .busy at busy
+  change (accept s b start entries cut floor ctx).1 = .live s ∧ _
+  by_cases auth : Authorized ctx b
+  · by_cases promised : s.promised = some b
+    · cases planned : planAccept s b start entries with
+      | none => simp [accept, auth, promised, planned, reply] at busy
+      | some plan =>
+          by_cases installable : s.synced.isSome = true ∧ installsSeal plan b = false
+          · simp [accept, auth, promised, planned, installable, reply] at busy
+          · by_cases valid : validSuffix s.genesis plan.kept plan.added = true ∧ TenureAdmits b plan
+            · cases limits : recordLimits s.params plan (max s.floor floor)
+              · refine ⟨?_, plan, rfl, fun free => ?_⟩
+                · simp [accept, auth, promised, planned, installable, valid, limits, reply]
+                · rw [record_free_limits s.params plan _ free] at limits
+                  contradiction
+              · simp [accept, auth, promised, planned, installable, valid, limits] at busy
+            · simp [accept, auth, promised, planned, installable, valid, reply] at busy
+              split at busy
+              · contradiction
+              · cases saved : committedEnd s <;> simp [saved] at busy
+    · simp [accept, auth, promised, reply] at busy
+  · simp [accept, auth, reply] at busy
+
+/-- KK16. Creation binds the keeper and history key present in genesis. -/
+theorem join_rules (g : Genesis) (ctx : Ctx) (auth : joinAdmits ctx.class) :
+    step (.absent : Life Payload) (.join g .create) ctx =
+      if ctx.member ∈ members g.members then reply (.live {genesis := g}) .joined
+      else reply .absent .notMember := by
+  simp [step, stepWithGuard, join, auth]
+
+theorem join_learner (g : Genesis) (ctx : Ctx) (auth : joinAdmits ctx.class) :
+    step (.absent : Life Payload) (.join g .learn) ctx = reply (.live {genesis := g}) .joined := by
+  simp [step, stepWithGuard, join, auth]
+
+theorem join_client (life : Life Payload) (g : Genesis) (role : JoinRole) (ctx : Ctx)
+    (client : ctx.class = .client) :
+    step life (.join g role) ctx = reply life .unauthorized := by
+  simp [step, stepWithGuard, join, joinAdmits, client]
+
+/-- KK17. A live-state mutation is authorized by its transport identity and role. -/
+theorem mutation_authorized {s t : Sigma Payload} {ctx : Ctx} {request : KRequest Payload}
+    (next : Change s ctx request (.live t)) (changed : t ≠ s) :
+    ∃ b, Authorized ctx b := by
+  cases next with
+  | unchanged => exact False.elim (changed rfl)
+  | promise b _ auth | accept b _ _ _ _ _ auth | trim b _ auth => exact ⟨b, auth⟩
+
+/-- KK18. A departure fences the request and checks the whole accepted configuration. -/
+theorem discard_sound {s : Sigma Payload} {ctx : Ctx} {request : KRequest Payload}
+    {chain : DepartedChain} (next : Change s ctx request (.departed chain)) :
+    ∃ b, request = .discard b ∧ Authorized ctx b ∧ FenceAdmits s.promised b ∧
+      ctx.member ∉ members (gov s.genesis s.log s.log.length) := by
+  cases next with
+  | discard b auth fenced removed => exact ⟨b, rfl, auth, fenced, removed⟩
+
+/-- KK19. The reserve never changes the decision on a record-free plan. -/
+def reserveAdmits (belowReserve : Bool) (plan : AcceptPlan Payload) : Bool :=
+  !belowReserve || (records plan.added).isEmpty
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem reserve_admits_record_free (belowReserve : Bool) (plan : AcceptPlan Payload)
+    (recordFree : records plan.added = []) : reserveAdmits belowReserve plan = true := by
+  simp [reserveAdmits, recordFree]
+
+/-- KK20. The accept carries forward the larger floor. The durability
+projection preserves leaves for entries below that floor. -/
+theorem floor_on_accept {s t : Sigma Payload} {ctx : Ctx} {b : Ballot} {start cut floor : Nat}
+    {entries : List (Entry Payload)} (next : Change s ctx (.accept b start entries cut floor) (.live t))
+    (changed : t ≠ s) : t.floor = max s.floor floor := by
+  cases next with
+  | unchanged => exact False.elim (changed rfl)
+  | accept => rfl
+
+theorem accepted_plan (state : Sigma Payload) (b : Ballot) (start : Nat)
+    (entries : List (Entry Payload)) (cut floor length : Nat) (ctx : Ctx)
+    (answer : (step (.live state) (.accept b start entries cut floor) ctx).2.1 = .accepted length) :
+    ∃ plan, planAccept state b start entries = some plan ∧
+      Authorized ctx b ∧ state.promised = some b ∧
+      (state.synced.isSome → installsSeal plan b = true) ∧
+      validSuffix state.genesis plan.kept plan.added = true ∧ TenureAdmits b plan ∧
+      step (.live state) (.accept b start entries cut floor) ctx =
+        (.live (install state b plan cut floor), .accepted length, !plan.added.isEmpty) := by
+  change (accept state b start entries cut floor ctx).2.1 = .accepted length at answer
+  change ∃ plan, _ ∧ _ ∧ _ ∧ _ ∧ _ ∧ _ ∧
+    accept state b start entries cut floor ctx =
+      (.live (install state b plan cut floor), .accepted length, !plan.added.isEmpty)
+  by_cases auth : Authorized ctx b
+  · by_cases promised : state.promised = some b
+    · cases planned : planAccept state b start entries with
+      | none => simp [accept, auth, promised, planned, reply] at answer
+      | some plan =>
+          by_cases installable : state.synced.isSome = true ∧ installsSeal plan b = false
+          · simp [accept, auth, promised, planned, installable, reply] at answer
+          · by_cases valid : validSuffix state.genesis plan.kept plan.added = true ∧
+                TenureAdmits b plan
+            · cases limits : recordLimits state.params plan (max state.floor floor)
+              · simp [accept, auth, promised, planned, installable, valid, limits, reply] at answer
+              · have installed (someVote : state.synced.isSome) : installsSeal plan b = true := by
+                  cases actual : installsSeal plan b
+                  · exact False.elim (installable ⟨someVote, actual⟩)
+                  · rfl
+                refine ⟨plan, rfl, auth, promised, installed, valid.1, valid.2, ?_⟩
+                simp [accept, auth, promised, planned, installable, valid, limits] at answer ⊢
+                exact answer
+            · simp [accept, auth, promised, planned, installable, valid, reply] at answer
+              split at answer
+              · contradiction
+              · cases saved : committedEnd state <;> simp [saved] at answer
+    · simp [accept, auth, promised, reply] at answer
+  · simp [accept, auth, reply] at answer
+
+theorem promised_grant (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : Ctx)
+    {synced : Option Ballot} {len cut floor : Nat}
+    (answer : (step (.live s) (.promise b guard) ctx).2.1 = .promised synced len cut floor) :
+    FenceAdmits s.promised b ∧
+      step (.live s) (.promise b guard) ctx =
+        (.live {s with promised := some b}, .promised s.synced s.log.length s.cut s.floor, true) := by
+  by_cases auth : Authorized ctx b
+  · by_cases fence : FenceAdmits s.promised b
+    · by_cases quiet : GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs
+      · exact ⟨fence, promise_eq_grant s b guard ctx auth fence quiet⟩
+      · by_cases writer : b.tenure = .writer <;>
+          simp [(promise_refusal_order s b guard ctx).2.2 auth fence quiet, reply, guardRefusal,
+            writer] at answer
+    · simp [(promise_refusal_order s b guard ctx).2.1 auth fence, reply] at answer
+  · simp [(promise_refusal_order s b guard ctx).1 auth, reply] at answer
+
+theorem step_gone (request : KRequest Payload) (ctx : Ctx) :
+    (step .gone request ctx).1 = .gone := by
+  cases request <;> try rfl
+  by_cases auth : joinAdmits ctx.class <;> simp [step, stepWithGuard, join, auth, reply]
+
+theorem step_absent (request : KRequest Payload) (ctx : Ctx) :
+    (step .absent request ctx).1 = .absent ∨
+      ∃ genesis, (step .absent request ctx).1 = .live {genesis := genesis} ∧
+        ∃ role, request = .join genesis role := by
+  cases request with
+  | join g role =>
+      change (join .absent g role ctx).1 = .absent ∨ _
+      by_cases admitted : joinAdmits ctx.class
+      · by_cases member : role = .learn ∨ ctx.member ∈ members g.members
+        · refine Or.inr ⟨g, ?_, role, rfl⟩
+          change (join (.absent : Life Payload) g role ctx).1 = .live {genesis := g}
+          simp [join, admitted, member, reply]
+        · exact Or.inl (by simp [join, admitted, member, reply])
+      · exact Or.inl (by simp [join, admitted, reply])
+  | _ => exact Or.inl rfl
+
+theorem step_departed (chain : DepartedChain) (request : KRequest Payload) (ctx : Ctx) :
+    (step (.departed chain) request ctx).1 = .departed chain := by
+  cases request <;> try rfl
+  by_cases auth : joinAdmits ctx.class <;> simp [step, stepWithGuard, join, auth, reply]
+
+omit [PayloadSize Payload] in
+/-- Connect an accepted copy to the issuer's send range. -/
+theorem accepted_log_prefix {s : Sigma Payload} {b : Ballot} {start : Nat}
+    {entries issued : List (Entry Payload)} {plan : AcceptPlan Payload}
+    (cutFits : s.cut ≤ s.log.length) (planned : planAccept s b start entries = some plan)
+    (range : entries <+: issued.drop start)
+    (existing : start ≠ 0 ∨ s.synced = some b → s.log <+: issued) :
+    plan.log <+: issued := by
+  by_cases synced : s.synced = some b
+  · have old := existing (Or.inr synced)
+    simp only [planAccept, synced, ite_true] at planned
+    split at planned
+    · rename_i checks
+      obtain ⟨startFits, _⟩ := checks
+      cases Option.some.inj planned
+      simp only [AcceptPlan.log]
+      by_cases before : entries.length ≤ (s.log.drop start).length
+      · rw [Nat.min_eq_right before, List.drop_length, List.append_nil]
+        exact old
+      · have takeMore : (s.log.drop start).length ≤ entries.length := by omega
+        rw [Nat.min_eq_left takeMore]
+        have number : start + (s.log.drop start).length = s.log.length := by
+          simp
+          omega
+        obtain ⟨suffix, exactRange⟩ := range
+        have remaining : issued.drop s.log.length = entries.drop (s.log.drop start).length ++ suffix := by
+          rw [← number, ← List.drop_drop, ← exactRange, List.drop_append_of_le_length takeMore]
+        refine ⟨suffix, ?_⟩
+        rw [List.append_assoc, ← remaining]
+        exact List.prefix_iff_eq_append.mp old
+    · contradiction
+  · simp only [planAccept, synced, ite_false] at planned
+    split at planned
+    · rename_i checks
+      have startFits := Nat.le_trans checks.1 cutFits
+      cases Option.some.inj planned
+      have kept : s.log.take start = issued.take start := by
+        by_cases zero : start = 0
+        · simp [zero]
+        · obtain ⟨suffix, prior⟩ := existing (Or.inl zero)
+          rw [← prior, List.take_append_of_le_length startFits]
+      obtain ⟨suffix, exactRange⟩ := range
+      refine ⟨suffix, ?_⟩
+      simp only [AcceptPlan.log, kept, List.append_assoc]
+      rw [exactRange, List.take_append_drop]
+    · contradiction
+
+theorem refused_accept (s : Sigma Payload) (b : Ballot) (start : Nat)
+    (entries : List (Entry Payload)) (cut floor : Nat) (ctx : Ctx)
+    (refused : ∀ len, (step (.live s) (.accept b start entries cut floor) ctx).2.1 ≠ .accepted len) :
+    (step (.live s) (.accept b start entries cut floor) ctx).1 = .live s := by
+  change (accept s b start entries cut floor ctx).1 = .live s
+  change ∀ len, (accept s b start entries cut floor ctx).2.1 ≠ .accepted len at refused
+  unfold accept
+  split
+  · rfl
+  · rename_i auth
+    split
+    · rfl
+    · rename_i promised
+      split
+      · rfl
+      · rename_i plan planned
+        split
+        · rfl
+        · rename_i installable
+          split
+          · rfl
+          · rename_i valid
+            split
+            · rfl
+            · rename_i limits
+              exact (refused plan.log.length (by simp only [accept, ite_eq_right auth,
+                ite_eq_right promised, planned, ite_eq_right installable, ite_eq_right valid,
+                ite_eq_right limits])).elim
+
+theorem refused_promise (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : Ctx)
+    (refused : (step (.live s) (.promise b guard) ctx).2.1 ≠
+      .promised s.synced s.log.length s.cut s.floor) :
+    (step (.live s) (.promise b guard) ctx).1 = .live s := by
+  by_cases auth : Authorized ctx b
+  · by_cases fence : FenceAdmits s.promised b
+    · by_cases quiet : GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs
+      · exact (refused (congrArg (fun result : Result Payload => result.2.1)
+          (promise_eq_grant s b guard ctx auth fence quiet))).elim
+      · rw [(promise_refusal_order s b guard ctx).2.2 auth fence quiet]
+        rfl
+    · rw [(promise_refusal_order s b guard ctx).2.1 auth fence]
+      rfl
+  · rw [(promise_refusal_order s b guard ctx).1 auth]
+    rfl
+
+end Logkeeper.Kernel.Keeper
+
+namespace Logkeeper.Kernel.System
+
+open Keeper DurableAcceptor
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private abbrev WasAccepted (s : System Payload) (member : Member) (ballot : Ballot) : Prop :=
+  s.AcceptedCopy member ballot []
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem AcceptedCopy.any_accept {s : System Payload} {member : Member} {b : Ballot}
+    {history : List (Entry Payload)} (held : s.AcceptedCopy member b history) :
+    WasAccepted s member b := by
+  obtain ⟨d, recorded, destination, start, entries, cut, floor, len, state, sent,
+    accepted, copied, _⟩ := held
+  exact ⟨d, recorded, destination, start, entries, cut, floor, len, state, sent,
+    accepted, copied, List.nil_prefix⟩
+
+private structure LiveEvidence (g : Genesis) (s : System Payload) (k : Member)
+    (image : Sigma Payload) : Prop where
+  cutFits : image.cut ≤ image.log.length
+  cutCommitted : Committed g s (committedLog image)
+  promiseEvidence : ∀ b, WasAccepted s k b → ∃ current, image.promised = some current ∧
+    BallotLE b current
+  syncedEvidence : ∀ b, image.synced = some b → WasAccepted s k b
+  issuerAnchor : ∀ b, image.promised = some b → WasAccepted s k b → image.log <+: s.issued b
+
+private def CopiesAgree (g : Genesis) (s : System Payload) : Prop :=
+  ∀ k, match s.keepers k with
+  | .live image => LiveEvidence g s k image
+  | .absent => ∀ b, ¬WasAccepted s k b
+  | _ => True
+
+private theorem snapshot_before {s : System Payload} (m : Message Payload) :
+    (Delivery.step m (s.keepers m.context.member)).before = s.keepers m.context.member := rfl
+
+private theorem delivered_copy_cases {s : System Payload} {m : Message Payload}
+    {k : Member} {b : Ballot} {history : List (Entry Payload)}
+    (ack : (s.deliver m).AcceptedCopy k b history) :
+    s.AcceptedCopy k b history ∨
+      DeliveryAcceptance (Delivery.step m (s.keepers m.context.member)) k b history := by
+  obtain ⟨d, stored, copied⟩ := ack
+  rcases List.mem_cons.mp stored with rfl | earlier
+  · exact Or.inr copied
+  · exact Or.inl ⟨d, earlier, copied⟩
+
+private theorem existing_copy_after {s : System Payload} {m : Message Payload}
+    {k : Member} {b : Ballot} (seen : WasAccepted s k b) :
+    WasAccepted (s.deliver m) k b :=
+  accepted_copy_preserved seen (List.subset_cons_self _ _)
+
+private theorem delivery_payload_anchors {g : Genesis} {s : System Payload} {m : Message Payload}
+    {image : Sigma Payload} {b : Ballot} {start cut floor len : Nat} {entries : List (Entry Payload)}
+    (admission : CanSend g s m) (live : s.keepers m.context.member = .live image)
+    (request : m.request = .accept b start entries cut floor)
+    (answer : (Delivery.step m (s.keepers m.context.member)).answer = .accepted len)
+    (evidence : LiveEvidence g s m.context.member image) :
+    ∃ plan, Keeper.planAccept image b start entries = some plan ∧ image.promised = some b ∧
+      (Delivery.step m (s.keepers m.context.member)).after =
+        .live (Keeper.install image b plan cut floor) ∧
+      (Keeper.install image b plan cut floor).log <+: s.issued b := by
+  unfold CanSend at admission
+  rw [request] at admission
+  obtain ⟨_, _, range, _, _, anchor, _⟩ := admission
+  have replied : (Keeper.step (.live image) (.accept b start entries cut floor) m.context).2.1 =
+      .accepted len := by
+    simpa [Delivery.step, live, request] using answer
+  obtain ⟨plan, installed, _, promise, _, _, _, exactStep⟩ :=
+    Keeper.accepted_plan image b start entries cut floor len m.context replied
+  refine ⟨plan, installed, promise, ?_, ?_⟩
+  · simp [Delivery.step, live, request, exactStep]
+  · have prior (shared : start ≠ 0 ∨ image.synced = some b) : WasAccepted s m.context.member b := by
+      rcases shared with nonzero | already
+      · exact (anchor.resolve_left nonzero).any_accept
+      · exact evidence.syncedEvidence b already
+    exact Keeper.accepted_log_prefix evidence.cutFits installed range
+      (fun shared => evidence.issuerAnchor b promise (prior shared))
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem initial_cut {g : Genesis} {s : System Payload} {image : Sigma Payload}
+    (empty : image.log = []) : Committed g s (committedLog image) := by
+  simp only [committedLog, empty, List.take_nil]
+  exact ⟨⟨0, 0, 0, .writer⟩, .empty _⟩
+
+omit [PayloadSize Payload] in
+private theorem install_committed {g : Genesis} {s : System Payload} {m : Message Payload}
+    {image : Sigma Payload} {b : Ballot} {start cut floor : Nat} {entries : List (Entry Payload)}
+    {plan : AcceptPlan Payload} (request : m.request = .accept b start entries cut floor)
+    (installed : planAccept image b start entries = some plan)
+    (admitted : CanSend g s m) (evidence : LiveEvidence g s m.context.member image)
+    (fromIssue : plan.log <+: s.issued b) :
+    Committed g s (committedLog (install image b plan cut floor)) := by
+  have saved := Keeper.plan_preserves_cut evidence.cutFits installed
+  unfold CanSend at admitted
+  rw [request] at admitted
+  have localLand := admitted.2.2.2.2.1
+  change Committed g s (plan.log.take (max image.cut (min cut plan.log.length)))
+  by_cases retained : min cut plan.log.length ≤ image.cut
+  · rw [Nat.max_eq_left retained, saved.1]
+    exact evidence.cutCommitted
+  · rw [Nat.max_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge retained))]
+    have withinLog : min cut plan.log.length ≤ plan.log.length := Nat.min_le_right _ _
+    rw [take_of_prefix fromIssue withinLog]
+    exact localLand.prefix (List.take_prefix_take_left (Nat.min_le_left _ _))
+
+
+private theorem accept_evidence {g : Genesis} {s : System Payload} {m : Message Payload}
+    {image : Sigma Payload} {b : Ballot}
+    (admission : CanSend g s m) (live : s.keepers m.context.member = .live image)
+    (evidence : LiveEvidence g s m.context.member image)
+    (copied : DeliveryAcceptance (Delivery.step m (s.keepers m.context.member)) m.context.member b []) :
+    match (s.deliver m).keepers m.context.member with
+    | .live after => LiveEvidence g (s.deliver m) m.context.member after
+    | .absent => ∀ b, ¬WasAccepted (s.deliver m) m.context.member b
+    | _ => True := by
+  obtain ⟨_, start, entries, cut, floor, len, _, request, answer, _, _⟩ := copied
+  obtain ⟨plan, installed, promise, after, issued⟩ :=
+    delivery_payload_anchors admission live request answer evidence
+  have rewritten : (s.deliver m).keepers m.context.member =
+      .live (install image b plan cut floor) := by
+    simp [System.deliver, System.replace, after]
+  rw [rewritten]
+  have cutFits : (install image b plan cut floor).cut ≤ plan.log.length := by
+    have saved := Keeper.plan_preserves_cut evidence.cutFits installed
+    exact Nat.max_le.mpr ⟨saved.2, Nat.min_le_right _ _⟩
+  have fromSend := install_committed request installed admission evidence issued
+  refine ⟨cutFits, ?_, ?_, ?_, ?_⟩
+  · obtain ⟨author, chosen⟩ := fromSend
+    exact ⟨author, chosen_of_deliveries (List.subset_cons_self _ _) chosen⟩
+  · intro ballot seen
+    rcases delivered_copy_cases seen with earlier | atDelivery
+    · obtain ⟨current, recorded, bound⟩ := evidence.promiseEvidence ballot earlier
+      have same := Option.some.inj (recorded.symm.trans promise)
+      exact ⟨b, promise, same ▸ bound⟩
+    · obtain ⟨_, _, _, _, _, _, _, requestOther, _, _, _⟩ := atDelivery
+      have same := (KRequest.accept.inj (request.symm.trans requestOther)).1
+      subst ballot
+      exact ⟨b, promise, ballot_refl b⟩
+  · intro ballot synced
+    change (if installsSeal plan b then some b else none) = some ballot at synced
+    split at synced
+    · have same := Option.some.inj synced
+      subst ballot
+      exact ⟨Delivery.step m (s.keepers m.context.member), List.mem_cons_self, rfl,
+        start, entries, cut, floor, len, install image b plan cut floor, request, answer, after,
+        List.nil_prefix⟩
+    · contradiction
+  · intro ballot atPromise _
+    change image.promised = some ballot at atPromise
+    have same := Option.some.inj (atPromise.symm.trans promise)
+    exact same ▸ issued
+
+private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message Payload}
+    (admission : CanSend g s m) (prior : CopiesAgree g s) :
+    CopiesAgree g (s.deliver m) := by
+  intro member
+  let target := m.context.member
+  by_cases same : member = target
+  · subst member
+    have old := prior target
+    cases was : s.keepers target with
+    | absent =>
+        simp only [was] at old
+        have noNew (b : Ballot) (ack : WasAccepted (s.deliver m) target b) : False := by
+          rcases delivered_copy_cases ack with seen | copied
+          · exact old b seen
+          · obtain ⟨_, start, es, cut, floor, len, _, request, response, _, _⟩ := copied
+            change m.request = .accept b start es cut floor at request
+            simp [Delivery.step, show s.keepers m.context.member = .absent from was, request,
+              Keeper.step, Keeper.stepWithGuard, Keeper.reply] at response
+        rcases Keeper.step_absent m.request m.context with stayed | ⟨genesis, created, role, request⟩
+        · have after : (s.deliver m).keepers target = .absent := by
+            simp [System.deliver, System.replace, target, Delivery.step, was, stayed]
+          rw [after]
+          exact noNew
+        · have after : (s.deliver m).keepers target = .live {genesis := genesis} := by
+            simp [System.deliver, System.replace, target, Delivery.step, was, created]
+          rw [after]
+          exact ⟨Nat.le_refl _, initial_cut rfl, fun b seen => (noNew b seen).elim,
+            fun _ impossible => by contradiction, fun b _ seen => (noNew b seen).elim⟩
+    | gone =>
+        have after : (s.deliver m).keepers target = .gone := by
+          simp [System.deliver, System.replace, target, Delivery.step, was, Keeper.step_gone]
+        simp [after]
+    | departed chain =>
+        have after : (s.deliver m).keepers target = .departed chain := by
+          simp [System.deliver, System.replace, target, Delivery.step, was, Keeper.step_departed]
+        simp [after]
+    | live image =>
+        simp only [was] at old
+        by_cases arrived : ∃ b, DeliveryAcceptance
+            (Delivery.step m (s.keepers target)) target b []
+        · obtain ⟨b, receipt⟩ := arrived
+          exact accept_evidence admission was old receipt
+        · have noNew (b : Ballot) (accepted : WasAccepted (s.deliver m) target b) :
+              WasAccepted s target b :=
+            (delivered_copy_cases accepted).resolve_right (fun proof => arrived ⟨b, proof⟩)
+          have liftCut : Committed g (s.deliver m) (committedLog image) := by
+            obtain ⟨b, vote⟩ := old.cutCommitted
+            exact ⟨b, chosen_of_deliveries (List.subset_cons_self _ _) vote⟩
+          have changed := Keeper.step_changes image m.request m.context
+          have after : (s.deliver m).keepers target = (Keeper.step (.live image) m.request m.context).1 := by
+            simp [System.deliver, System.replace, target, Delivery.step, was]
+          rw [after]
+          generalize traced : (Keeper.step (.live image) m.request m.context).1 = result
+          rw [traced] at changed
+          generalize requestEq : m.request = request at changed traced
+          cases changed with
+          | unchanged request =>
+              exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
+                fun b synced => existing_copy_after (old.syncedEvidence b synced),
+                fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+          | promise b guard auth fence =>
+              refine ⟨old.cutFits, liftCut, ?_, ?_, ?_⟩
+              · intro ballot seen
+                obtain ⟨p, selected, aged⟩ := old.promiseEvidence ballot (noNew ballot seen)
+                exact ⟨b, rfl, ballot_trans aged (ballot_le_of_fence (selected ▸ fence))⟩
+              · exact fun b synced => existing_copy_after (old.syncedEvidence b synced)
+              · intro ballot exactPromise seen
+                have currentB := Option.some.inj exactPromise
+                subst ballot
+                obtain ⟨p, selected, aged⟩ := old.promiseEvidence b (noNew b seen)
+                have advances := ballot_le_of_fence (selected ▸ fence)
+                have tie : b.epoch = p.epoch := by
+                  have a := aged.1
+                  have d := advances.1
+                  omega
+                have same := aged.2 tie
+                exact old.issuerAnchor b (same ▸ selected) (noNew b seen)
+          | accept b start entries cut floor plan auth promised planned authorized valid tenure limits =>
+              have noReply len :
+                  (Keeper.step (.live image) (.accept b start entries cut floor) m.context).2.1 ≠
+                    .accepted len := by
+                intro answered
+                have response : (Delivery.step m (s.keepers target)).answer = .accepted len := by
+                  simp [Delivery.step, was, requestEq, answered]
+                have copied : (Delivery.step m (s.keepers target)).after =
+                    .live (install image b plan cut floor) := by
+                  simp [Delivery.step, was, requestEq, traced]
+                exact arrived ⟨b, rfl, start, entries, cut, floor, len, _,
+                  requestEq, response, copied, List.nil_prefix⟩
+              have impossible := Keeper.refused_accept image b start entries cut floor m.context noReply
+              have same := Life.live.inj (traced.symm.trans impossible)
+              rw [same]
+              exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
+                fun b synced => existing_copy_after (old.syncedEvidence b synced),
+                fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+          | trim =>
+              exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
+                fun b synced => existing_copy_after (old.syncedEvidence b synced),
+                fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+          | discard => trivial
+  · have old := prior member
+    have unaffected : (s.deliver m).keepers member = s.keepers member := by
+      simp [System.deliver, System.replace, target, same]
+    have noNew (b : Ballot) (ack : WasAccepted (s.deliver m) member b) : WasAccepted s member b :=
+      (delivered_copy_cases ack).resolve_right (fun copied => same copied.1.symm)
+    rw [unaffected]
+    cases was : s.keepers member with
+    | live image =>
+        simp only [was] at old
+        have liftCut : Committed g (s.deliver m) (committedLog image) := by
+          obtain ⟨b, vote⟩ := old.cutCommitted
+          exact ⟨b, chosen_of_deliveries (List.subset_cons_self _ _) vote⟩
+        exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
+          fun b synced => existing_copy_after (old.syncedEvidence b synced),
+          fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+    | absent =>
+        simp only [was] at old
+        exact fun b seen => old b (noNew b seen)
+    | gone | departed => trivial
+
+
+private theorem carry_image_evidence {g : Genesis} {s t : System Payload}
+    (prior : CopiesAgree g s) (edge : Next g s t) (ready : IssuedOnlyAfterSeal s)
+    (received : t.delivered = s.delivered)
+    (images : ∀ member, t.keepers member = s.keepers member ∨ t.keepers member = .gone) :
+    CopiesAgree g t := by
+  intro member
+  rcases images member with kept | gone
+  · have old := prior member
+    have same (b : Ballot) : WasAccepted t member b ↔ WasAccepted s member b := by
+      simp only [WasAccepted, AcceptedCopy, received]
+    rw [kept]
+    cases was : s.keepers member with
+    | absent => exact fun b seen => (was ▸ old) b ((same b).mp seen)
+    | gone | departed => trivial
+    | live image =>
+        rw [was] at old
+        refine ⟨old.cutFits, ?_, ?_, ?_, ?_⟩
+        · exact committed_stable old.cutCommitted (.next (.refl s) edge)
+        · exact fun b seen => old.promiseEvidence b ((same b).mp seen)
+        · exact fun b synced => (same b).mpr (old.syncedEvidence b synced)
+        · exact fun b promise seen => (old.issuerAnchor b promise ((same b).mp seen)).trans
+            (edge.issued_extends ready b)
+  · rw [gone]
+    trivial
+
+private theorem reach_copies_agree {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) : CopiesAgree g s := by
+  obtain ⟨formed, trail⟩ := reached
+  induction trail with
+  | refl => intro member ballot; simp [initial, WasAccepted, AcceptedCopy]
+  | next previous edge ih =>
+      have reached := And.intro formed previous
+      have ready := issued_only_after_seal reached
+      cases edge with
+      | deliver message pending => exact deliver_evidence (pending_admitted reached message pending) ih
+      | lose member =>
+          apply carry_image_evidence ih (.lose member) ready rfl
+          intro other
+          by_cases same : other = member
+          · exact Or.inr (by simp [lose, replace, same])
+          · exact Or.inl (by simp [lose, replace, same])
+      | wipe keeper =>
+          apply carry_image_evidence ih (.wipe keeper) ready rfl
+          intro other
+          by_cases same : other.keeper = keeper
+          · exact Or.inr (by simp [wipe, same])
+          · exact Or.inl (by simp [wipe, same])
+      | send m admitted => exact carry_image_evidence ih (.send m admitted) ready rfl (fun _ => Or.inl rfl)
+      | drop m pending => exact carry_image_evidence ih (.drop m pending) ready rfl (fun _ => Or.inl rfl)
+      | dup m pending => exact carry_image_evidence ih (.dup m pending) ready rfl (fun _ => Or.inl rfl)
+      | restart => exact ih
+      | sealDone b round fresh valid =>
+          exact carry_image_evidence ih (.sealDone b round fresh valid) ready rfl (fun _ => Or.inl rfl)
+      | issue b entry admitted =>
+          exact carry_image_evidence ih (.issue b entry admitted) ready rfl (fun _ => Or.inl rfl)
+
+/-- KL3. Every live keeper's cut has a durable quorum history. -/
+theorem keeper_cut_committed {g : Genesis} {s : System Payload} {member : Member}
+    {image : Sigma Payload} (reached : Reachable g s) (live : s.keepers member = .live image) :
+    Committed g s (committedLog image) := by
+  have invariant := reach_copies_agree reached member
+  rw [live] at invariant
+  exact invariant.cutCommitted
+
+/-- KL23, identity part. A whole-disk wipe can never rejoin under a retired keeper id. -/
+theorem retired_keeper_gone {g : Genesis} {s : System Payload} {member : Member}
+    (reached : Reachable g s) (retired : s.retired member.keeper) :
+    s.keepers member = .gone := by
+  have trail := reached.2
+  clear reached
+  induction trail with
+  | refl => exact False.elim retired
+  | next previous edge ih =>
+      cases edge with
+      | wipe keeper =>
+          by_cases wiped : member.keeper = keeper
+          · simp [wipe, wiped]
+          · simp only [wipe, wiped, ite_false, false_or] at retired ⊢
+            exact ih retired
+      | lose affected =>
+          by_cases same : member = affected
+          · simp [lose, replace, same]
+          · simpa [lose, replace, same] using ih retired
+      | deliver message pending =>
+          have old := ih retired
+          by_cases same : member = message.context.member
+          · subst member
+            simp [System.deliver, System.replace, Delivery.step, old, Keeper.step_gone]
+          · simpa [System.deliver, System.replace, same] using old
+      | _ => exact ih retired
+
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem seed_in_ranked_log {s : System Payload} {b : Ballot}
+    {seed log : List (Entry Payload)} (shape : SeedShape s) (selected : s.seed b = some seed)
+    (issued : log <+: s.issued b) (ranked : (links log).any (Link.isSeal b) = true) :
+    seed <+: log := by
+  obtain ⟨adopted, suffix, seedEq, clean, allIssued⟩ := shape b seed selected
+  have seedIssued : seed <+: s.issued b := by rw [allIssued]; exact List.prefix_append _ _
+  by_cases enough : seed.length ≤ log.length
+  · exact List.prefix_of_prefix_length_le seedIssued issued enough
+  · have length : log.length ≤ adopted.length := by
+      rw [seedEq, List.length_append, List.length_singleton] at enough
+      omega
+    have oldIssued : adopted <+: s.issued b := by
+      rw [seedEq] at seedIssued
+      exact (List.prefix_append adopted _).trans seedIssued
+    have oldPrefix := List.prefix_of_prefix_length_le issued oldIssued length
+    obtain ⟨marker, present, ownSeal⟩ := List.any_eq_true.mp ranked
+    have inOlder := (links_prefix oldPrefix).subset present
+    have impossible := List.any_eq_true.mpr ⟨marker, inOlder, ownSeal⟩
+    rw [clean] at impossible
+    contradiction
+
+private theorem recent_vote_follows_issuer {g : Genesis} {s : System Payload} {message : Message Payload}
+    {member : Member} {b : Ballot} {log : List (Entry Payload)} (reached : Reachable g s)
+    (admission : CanSend g s message)
+    (accepted : DeliveryVote (Delivery.step message (s.keepers message.context.member))
+      member b log) :
+    ∃ seed, s.seed b = some seed ∧ seed <+: log ∧ log <+: s.issued b := by
+  obtain ⟨destination, start, entries, cut, floor, length, nextImage, request, answer, after,
+    synced, rfl⟩ := accepted
+  change message.request = .accept b start entries cut floor at request
+  have planned := reach_copies_agree reached message.context.member
+  cases live : s.keepers message.context.member with
+  | live prior =>
+      rw [live] at planned
+      obtain ⟨plan, installed, _, saved, fromIssue⟩ :=
+        delivery_payload_anchors admission live request answer planned
+      have actualState := Life.live.inj (after.symm.trans saved)
+      subst nextImage
+      have hasOwnSeal : installsSeal plan b = true := by
+        change (if installsSeal plan b then some b else none) = some b at synced
+        split at synced
+        · assumption
+        · contradiction
+      have issuedSeed : (s.seed b).isSome := by
+        unfold CanSend at admission
+        rw [request] at admission
+        exact admission.1
+      obtain ⟨seed, selected⟩ := Option.isSome_iff_exists.mp issuedSeed
+      exact ⟨seed, selected, seed_in_ranked_log (seed_shape reached) selected fromIssue hasOwnSeal,
+        fromIssue⟩
+  | _ => simp [Delivery.step, live, request, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at answer
+
+/-- KL7. Every ranked vote contains the full elected seed and is a prefix of
+the issue queue for that ballot. -/
+theorem votes_follow_issuer {g : Genesis} {s : System Payload} {member : Member} {b : Ballot}
+    {log : List (Entry Payload)} (reached : Reachable g s) (voted : s.Votes member b log) :
+    ∃ seed, s.seed b = some seed ∧ seed <+: log ∧ log <+: s.issued b := by
+  obtain ⟨wellFormed, trail⟩ := reached
+  induction trail with
+  | refl =>
+      obtain ⟨d, recorded, _⟩ := voted
+      exact False.elim (List.not_mem_nil recorded)
+  | next previous edge ih =>
+      rename_i before after
+      have retained (earlier : ∃ seed, before.seed b = some seed ∧ seed <+: log ∧
+          log <+: before.issued b) :
+          ∃ seed, after.seed b = some seed ∧ seed <+: log ∧ log <+: after.issued b := by
+        obtain ⟨seed, selected, covers, included⟩ := earlier
+        exact ⟨seed, edge.seed_stable selected, covers,
+          included.trans (edge.issued_extends (issued_only_after_seal ⟨wellFormed, previous⟩) b)⟩
+      cases edge with
+      | deliver message pending =>
+          obtain ⟨d, recorded, vote⟩ := voted
+          rcases List.mem_cons.mp recorded with rfl | earlier
+          · have reached := And.intro wellFormed previous
+            exact retained (recent_vote_follows_issuer reached (pending_admitted reached message pending) vote)
+          · exact retained (ih ⟨d, earlier, vote⟩)
+      | _ => exact retained (ih voted)
+
+
+private def sigmaVote (s : Sigma Payload) : Option (Vote Payload) :=
+  s.synced.map fun b => ⟨b, s.log⟩
+
+private def MatchesImage (a : DurableAcceptor.State Payload) : Life Payload → Prop
+  | .absent => a.promised = none ∧ a.latest = none
+  | .live s => a.promised = s.promised ∧ a.latest = sigmaVote s
+  | _ => True
+
+private structure ProjectDelivery (a next : DurableAcceptor.State Payload)
+    (d : Delivery Payload) : Prop where
+  reached : DurableAcceptor.Reachable next
+  active : next.live = true
+  image : MatchesImage next d.after
+  votes : ∀ v, next.votes v ↔ a.votes v ∨ DeliveryVote d d.message.context.member v.ballot v.log
+  pastReplies : ∀ b snapshot, a.replies b snapshot → next.replies b snapshot
+  captured : ∀ b state, (∃ guard, d.message.request = .promise b guard) →
+    d.before = .live state → d.answer = .promised state.synced state.log.length state.cut state.floor →
+    next.replies b (sigmaVote state)
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem quiet_delivery {a : DurableAcceptor.State Payload} {d : Delivery Payload}
+    (reached : DurableAcceptor.Reachable a) (active : a.live = true)
+    (imageMatch : MatchesImage a d.after)
+    (noVotes : ∀ v : Vote Payload, ¬DeliveryVote d d.message.context.member v.ballot v.log)
+    (noGrant : ∀ b state, (∃ guard, d.message.request = .promise b guard) →
+      d.before = .live state →
+      d.answer ≠ .promised state.synced state.log.length state.cut state.floor) :
+    ProjectDelivery a a d := by
+  refine ⟨reached, active, imageMatch, ?_, ?_, ?_⟩
+  · intro v
+    exact ⟨Or.inl, fun earlier => earlier.resolve_right (noVotes v)⟩
+  · exact fun _ _ earlier => earlier
+  · intro b state request prior answer
+    exact (noGrant b state request prior answer).elim
+
+omit [PayloadSize Payload] in
+private theorem vote_project {a : DurableAcceptor.State Payload} {d : Delivery Payload}
+    {image : Sigma Payload} {b : Ballot} {start cut floor len : Nat} {entries : List (Entry Payload)}
+    {plan : AcceptPlan Payload} (reached : DurableAcceptor.Reachable a) (active : a.live = true)
+    (matching : MatchesImage a (.live image))
+    (planned : Keeper.planAccept image b start entries = some plan)
+    (promised : image.promised = some b)
+    (keepsOldVote : image.synced.isSome → Keeper.installsSeal plan b = true)
+    (request : d.message.request = .accept b start entries cut floor)
+    (accepted : d.answer = .accepted len) (after : d.after = .live (install image b plan cut floor)) :
+    ∃ next, ProjectDelivery a next d := by
+  have noGrant q state (sent : ∃ guard, d.message.request = .promise q guard) :
+      d.before = .live state →
+      d.answer ≠ .promised state.synced state.log.length state.cut state.floor := by
+    intro _ _
+    obtain ⟨guard, sent⟩ := sent
+    rw [request] at sent
+    contradiction
+  cases installed : Keeper.installsSeal plan b with
+  | false =>
+      have oldUnranked : image.synced = none := by
+        cases previously : image.synced with
+        | none => rfl
+        | some old =>
+            have hasVote : image.synced.isSome := by simp [previously]
+            have impossible := keepsOldVote hasVote
+            simp [installed] at impossible
+      have imageMatch : MatchesImage a d.after := by
+        rw [after]
+        exact ⟨matching.1, by simp [sigmaVote, install, installed, matching.2, oldUnranked]⟩
+      refine ⟨a, quiet_delivery reached active imageMatch ?_ noGrant⟩
+      intro vote fact
+      obtain ⟨_, _, _, _, _, _, state, _, _, afterVote, synced, _⟩ := fact
+      have equal := Life.live.inj (afterVote.symm.trans after)
+      subst state
+      simp [install, installed] at synced
+  | true =>
+      let v : Vote Payload := ⟨b, plan.log⟩
+      have installedPromise : a.promised = some b := matching.1.trans promised
+      have ranked (previous : Vote Payload) (previously : a.latest = some previous) :
+          Vote.RankLE previous v := by
+        obtain ⟨_, bound, inForce, monotone⟩ := (reachable_sound reached).latestRecorded previous previously
+        have eq := Option.some.inj (inForce.symm.trans installedPromise)
+        have upper : BallotLE previous.ballot b := eq ▸ monotone
+        refine ⟨upper.1, ?_⟩
+        intro tie
+        have same := upper.2 tie
+        have epochIsFull : image.synced = some previous.ballot ∧ previous.log = image.log := by
+          have seen := matching.2.symm.trans previously
+          cases saved : image.synced with
+          | none => simp [sigmaVote, saved] at seen
+          | some qb =>
+              have sameCopy : (⟨qb, image.log⟩ : Vote Payload) = previous := by
+                simpa [sigmaVote, saved] using seen
+              cases sameCopy
+              exact ⟨rfl, rfl⟩
+        have growth := Keeper.plan_extends_synced (same ▸ epochIsFull.1) planned
+        exact epochIsFull.2.symm ▸ growth.length_le
+      have recorded : DeliveryVote d d.message.context.member v.ballot v.log :=
+        ⟨rfl, start, entries, cut, floor, len, _, request, accepted, after, by simp [install, installed, v], rfl⟩
+      refine ⟨writeVote a v, .mk (.next reached (.vote v active installedPromise ranked)) active
+        ?_ ?_ (fun _ _ past => past) ?_⟩
+      · rw [after]
+        exact ⟨matching.1, by simp [writeVote, sigmaVote, install, installed, v]⟩
+      · intro original
+        change (a.votes original ∨ original = v) ↔ _
+        constructor
+        · intro evidence
+          rcases evidence with earlier | rfl
+          · exact Or.inl earlier
+          · exact Or.inr recorded
+        · intro evidence
+          rcases evidence with earlier | vote
+          · exact Or.inl earlier
+          · obtain ⟨_, _, _, _, _, _, state, sent, _, afterVote, synced, actualLog⟩ := vote
+            have ballotEq := (KRequest.accept.inj (sent.symm.trans request)).1
+            have stateEq := Life.live.inj (afterVote.symm.trans after)
+            subst state
+            have logEq : original.log = plan.log := actualLog.symm
+            exact Or.inr (by cases original; cases ballotEq; cases logEq; rfl)
+      · intro ballot state sent prior reply
+        exact (noGrant ballot state sent prior reply).elim
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem promise_project {a : DurableAcceptor.State Payload} {d : Delivery Payload}
+    {image : Sigma Payload} {b : Ballot} {guard : Guard}
+    (reached : DurableAcceptor.Reachable a) (active : a.live = true)
+    (matching : MatchesImage a (.live image)) (fence : FenceAdmits image.promised b)
+    (request : d.message.request = .promise b guard) (before : d.before = .live image)
+    (after : d.after = .live {image with promised := some b}) :
+    ∃ next, ProjectDelivery a next d := by
+  have allowed : FenceAdmits a.promised b := matching.1.symm ▸ fence
+  refine ⟨prepare a b, .mk (.next reached (.prepare b active allowed)) active ?_ ?_
+    (fun _ _ past => Or.inl past) ?_⟩
+  · rw [after]
+    exact ⟨rfl, matching.2⟩
+  · intro vote
+    apply Iff.intro Or.inl
+    intro stored
+    refine stored.resolve_right ?_
+    intro ⟨_, start, entries, cut, floor, len, state, sent, _⟩
+    rw [request] at sent
+    contradiction
+  · intro q state sent prior _
+    obtain ⟨guard, sent⟩ := sent
+    have exactBallot := (KRequest.promise.inj (sent.symm.trans request)).1
+    have exactState := Life.live.inj (prior.symm.trans before)
+    exact Or.inr ⟨exactBallot, exactState ▸ matching.2.symm⟩
+
+
+private theorem project_step (m : Message Payload) (life : Life Payload)
+    {a : DurableAcceptor.State Payload} (reached : DurableAcceptor.Reachable a)
+    (active : a.live = true) (matching : MatchesImage a life) :
+    ∃ next, ProjectDelivery a next (Delivery.step m life) := by
+  let d := Delivery.step m life
+  have raw (value : KReply Payload) : d.answer = value ↔
+      (Keeper.step life m.request m.context).2.1 = value := Iff.rfl
+  change ∃ next, ProjectDelivery a next d
+  cases life with
+  | gone | departed =>
+      refine ⟨a, quiet_delivery reached active ?_ ?_ ?_⟩
+      · change MatchesImage a (Keeper.step _ m.request m.context).1
+        first
+        | rw [Keeper.step_gone]; trivial
+        | rw [Keeper.step_departed]; trivial
+      · intro vote stored
+        obtain ⟨_, start, entries, cut, floor, len, _, sent, answer, _, _, _⟩ := stored
+        change m.request = .accept vote.ballot start entries cut floor at sent
+        rw [raw] at answer
+        simp [sent, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at answer
+      · intro b state sent before
+        contradiction
+  | absent =>
+      refine ⟨a, quiet_delivery reached active ?_ ?_ ?_⟩
+      · change MatchesImage a (Keeper.step .absent m.request m.context).1
+        rcases Keeper.step_absent m.request m.context with stayed | ⟨_, joined, _⟩
+        · rw [stayed]; exact matching
+        · rw [joined]; exact matching
+      · intro vote stored
+        obtain ⟨_, start, entries, cut, floor, len, _, sent, answer, _, _, _⟩ := stored
+        change m.request = .accept vote.ballot start entries cut floor at sent
+        rw [raw] at answer
+        simp [sent, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at answer
+      · intro b state sent before
+        contradiction
+  | live image =>
+      by_cases admitted : ∃ b start entries cut floor len,
+          m.request = .accept b start entries cut floor ∧ d.answer = .accepted len
+      · obtain ⟨b, start, entries, cut, floor, len, sent, accepted⟩ := admitted
+        have reply := (raw _).mp accepted
+        rw [sent] at reply
+        obtain ⟨plan, installed, _, promised, keepsVote, _, _, after⟩ :=
+          Keeper.accepted_plan image b start entries cut floor len m.context reply
+        exact vote_project reached active matching installed promised keepsVote sent accepted
+          (by simp [d, Delivery.step, sent, after])
+      by_cases granted : ∃ b guard, m.request = .promise b guard ∧
+          d.answer = .promised image.synced image.log.length image.cut image.floor
+      · obtain ⟨b, guard, sent, answer⟩ := granted
+        have granted := (raw _).mp answer
+        rw [sent] at granted
+        obtain ⟨fence, after⟩ := Keeper.promised_grant image b guard m.context granted
+        exact promise_project reached active matching fence sent rfl (by simp [d, Delivery.step, sent, after])
+      refine ⟨a, quiet_delivery reached active ?_ ?_ ?_⟩
+      · change MatchesImage a (Keeper.step (.live image) m.request m.context).1
+        have effect := Keeper.step_changes image m.request m.context
+        generalize afterEq : (Keeper.step (.live image) m.request m.context).1 = after at effect ⊢
+        generalize sentEq : m.request = request at effect afterEq
+        cases effect with
+        | unchanged => exact matching
+        | trim => exact matching
+        | discard => trivial
+        | promise b guard _ _ =>
+            have refused : (Keeper.step (.live image) (.promise b guard) m.context).2.1 ≠
+                .promised image.synced image.log.length image.cut image.floor := by
+              intro accepted
+              apply granted
+              refine ⟨b, guard, sentEq, (raw _).mpr ?_⟩
+              rwa [sentEq]
+            have noChange := Keeper.refused_promise image b guard m.context refused
+            rw [afterEq] at noChange
+            rw [noChange]
+            exact matching
+        | accept b start entries cut floor plan =>
+            have refused len :
+                (Keeper.step (.live image) (.accept b start entries cut floor) m.context).2.1 ≠
+                  .accepted len := by
+              intro accepted
+              apply admitted
+              refine ⟨b, start, entries, cut, floor, len, sentEq, (raw _).mpr ?_⟩
+              rwa [sentEq]
+            have noChange := Keeper.refused_accept image b start entries cut floor m.context refused
+            rw [afterEq] at noChange
+            rw [noChange]
+            exact matching
+      · intro vote ⟨_, start, entries, cut, floor, len, _, sent, answer, _, _, _⟩
+        exact admitted ⟨vote.ballot, start, entries, cut, floor, len, sent, answer⟩
+      · intro ballot state ⟨guard, sent⟩ before answer
+        have same : image = state := Life.live.inj before
+        subst state
+        exact granted ⟨ballot, guard, sent, answer⟩
+
+
+private structure RecordedAcceptors (s : System Payload) where
+  acceptor : Member → DurableAcceptor.State Payload
+  reachable : ∀ member, DurableAcceptor.Reachable (acceptor member)
+  active : ∀ member, (acceptor member).live = true
+  image : ∀ member, MatchesImage (acceptor member) (s.keepers member)
+  votes : ∀ member (vote : Vote Payload),
+    (acceptor member).votes vote ↔ s.Votes member vote.ballot vote.log
+  replies : ∀ b delivery state, s.PromisedCopy b delivery state →
+    (acceptor delivery.message.context.member).replies b (sigmaVote state)
+
+private def RecordedAcceptors.carry {s t : System Payload} (prior : RecordedAcceptors s)
+    (received : t.delivered = s.delivered)
+    (images : ∀ member, t.keepers member = s.keepers member ∨ t.keepers member = .gone) :
+    RecordedAcceptors t where
+  acceptor := prior.acceptor
+  reachable := prior.reachable
+  active := prior.active
+  image := by
+    intro member
+    rcases images member with kept | gone
+    · rw [kept]; exact prior.image member
+    · rw [gone]; trivial
+  votes := by
+    intro member vote
+    simpa [Votes, received] using prior.votes member vote
+  replies := by
+    intro b delivery state observed
+    exact prior.replies b delivery state (by simpa [PromisedCopy, received] using observed)
+
+private theorem projected_delivery {s : System Payload} (prior : RecordedAcceptors s)
+    (message : Message Payload) : Nonempty (RecordedAcceptors (s.deliver message)) := by
+  let member := message.context.member
+  let d := Delivery.step message (s.keepers member)
+  obtain ⟨next, proof⟩ := project_step message (s.keepers member) (prior.reachable member)
+    (prior.active member) (prior.image member)
+  have both {k : Member} {v : Vote Payload} :
+      (s.deliver message).Votes k v.ballot v.log ↔
+        s.Votes k v.ballot v.log ∨ DeliveryVote d k v.ballot v.log := by
+    constructor
+    · intro ⟨delivery, seen, vote⟩
+      rcases List.mem_cons.mp seen with rfl | earlier
+      · exact Or.inr vote
+      · exact Or.inl ⟨delivery, earlier, vote⟩
+    · intro seen
+      rcases seen with ⟨delivery, earlier, vote⟩ | present
+      · exact ⟨delivery, List.mem_cons_of_mem _ earlier, vote⟩
+      · exact ⟨d, List.mem_cons_self, present⟩
+  refine ⟨{
+    acceptor := replace prior.acceptor member next
+    reachable := ?_
+    active := ?_
+    image := ?_
+    votes := ?_
+    replies := ?_ }⟩
+  · intro k
+    by_cases same : k = member
+    · subst k; simpa [replace] using proof.reached
+    · simpa [replace, same] using prior.reachable k
+  · intro k
+    by_cases same : k = member
+    · subst k; simpa [replace] using proof.active
+    · simpa [replace, same] using prior.active k
+  · intro k
+    by_cases same : k = member
+    · subst k; simpa [System.deliver, replace, d, member] using proof.image
+    · simpa [System.deliver, replace, member, same] using prior.image k
+  · intro k vote
+    rw [both]
+    by_cases same : k = member
+    · subst k
+      rw [show replace prior.acceptor member next member = next by simp [replace],
+        proof.votes vote, prior.votes member vote]
+      rfl
+    · simp only [replace, ite_eq_right same]
+      rw [prior.votes k vote]
+      exact ⟨Or.inl, fun earlier => earlier.resolve_right (fun vote => same vote.1.symm)⟩
+  · intro b delivery state ⟨observed, sent, previous, answer⟩
+    rcases List.mem_cons.mp observed with rfl | stored
+    · change (replace prior.acceptor member next member).replies b (sigmaVote state)
+      simpa [replace] using proof.captured b state sent previous answer
+    · have older := prior.replies b delivery state ⟨stored, sent, previous, answer⟩
+      by_cases same : delivery.message.context.member = member
+      · rw [same] at older
+        simpa [replace, same] using proof.pastReplies b (sigmaVote state) older
+      · simpa [replace, same] using older
+
+private theorem reachable_acceptors {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) : Nonempty (RecordedAcceptors s) := by
+  have trail := reached.2
+  clear reached
+  induction trail with
+  | refl =>
+      refine ⟨{
+        acceptor := fun _ => DurableAcceptor.initial
+        reachable := fun _ => .initial
+        active := fun _ => rfl
+        image := fun _ => ⟨rfl, rfl⟩
+        votes := ?_
+        replies := ?_ }⟩
+      · intro member vote
+        simp [DurableAcceptor.initial, Votes, System.initial]
+      · intro b delivery state observed
+        exact False.elim (List.not_mem_nil observed.1)
+  | next _ edge ih =>
+      obtain ⟨prior⟩ := ih
+      cases edge with
+      | deliver message pending => exact projected_delivery prior message
+      | lose member =>
+          refine ⟨prior.carry rfl ?_⟩
+          intro other
+          by_cases same : other = member
+          · exact Or.inr (by simp [lose, replace, same])
+          · exact Or.inl (by simp [lose, replace, same])
+      | wipe keeper =>
+          refine ⟨prior.carry rfl ?_⟩
+          intro other
+          by_cases same : other.keeper = keeper
+          · exact Or.inr (by simp [wipe, same])
+          · exact Or.inl (by simp [wipe, same])
+      | _ => exact ⟨prior.carry rfl (fun _ => Or.inl rfl)⟩
+
+theorem prefix_rules {g : Genesis} {s : System Payload} (reached : Reachable g s) :
+    Nonempty (PrefixAgreement.Rules g s) := by
+  obtain ⟨recorded⟩ := reachable_acceptors reached
+  exact ⟨{
+    acceptor := recorded.acceptor
+    sound := fun member => DurableAcceptor.reachable_sound (recorded.reachable member)
+    votes := fun member vote => (recorded.votes member vote).mpr
+    replies := recorded.replies
+    issued := fun member vote h => votes_follow_issuer reached ((recorded.votes member vote).mp h)
+    rounds := seed_has_round reached }⟩
+
+/-- KL1. Every pair of committed histories is ordered by the prefix relation. -/
+theorem one_history {g : Genesis} {s : System Payload} {a b : List (Entry Payload)}
+    (reached : Reachable g s) (first : Committed g s a) (second : Committed g s b) :
+    a <+: b ∨ b <+: a := by
+  obtain ⟨rules⟩ := prefix_rules reached
+  exact PrefixAgreement.one_history rules first second
+
+/-- KL5. Every earlier chosen prefix is recovered by the new seal. -/
+theorem seal_covers {g : Genesis} {s : System Payload} {b q : Ballot}
+    {seed history : List (Entry Payload)} (reached : Reachable g s)
+    (installed : s.seed b = some seed) (chosen : Chosen g s q history)
+    (below : q.epoch < b.epoch) : history <+: seed.dropLast := by
+  obtain ⟨rules⟩ := prefix_rules reached
+  exact PrefixAgreement.seal_covers rules installed chosen below
+
+/-- KL8. A single ballot owns each epoch in a reachable execution. -/
+theorem one_owner_per_epoch {g : Genesis} {s : System Payload} {b c : Ballot}
+    {seed other : List (Entry Payload)} (reached : Reachable g s)
+    (first : s.seed b = some seed) (second : s.seed c = some other)
+    (tie : b.epoch = c.epoch) : b = c := by
+  obtain ⟨rules⟩ := prefix_rules reached
+  exact PrefixAgreement.one_owner_per_epoch rules first second tie
+
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem links_take_no_lsn (history : List (Entry Payload)) (i : Nat) (within : i < history.length) :
+    (records (history.take (i + 1))).length = (records (history.take i)).length ↔
+      history[i].link?.isSome := by
+  rw [List.take_succ_eq_append_getElem within, records_append, List.length_append]
+  cases history[i] <;> simp [records, List.filterMap_cons, Entry.record?, Entry.link?]
+
+private theorem prefix_item {α : Type} {a b : List α} {i : Nat} {item : α}
+    (ordered : a <+: b) (found : a[i]? = some item) : b[i]? = some item := by
+  have within := (List.getElem?_eq_some_iff.mp found).1
+  obtain ⟨suffix, rfl⟩ := ordered
+  simpa only [List.getElem?_append_left within] using found
+
+theorem one_record_per_lsn {g : Genesis} {s : System Payload} {a b : List (Entry Payload)}
+    (reached : Reachable g s) (first : Committed g s a) (second : Committed g s b)
+    {i : Nat} {x y : Payload} (left : (records a)[i]? = some x) (right : (records b)[i]? = some y) :
+    x = y := by
+  rcases one_history reached first second with earlier | later
+  · exact Option.some.inj ((prefix_item (records_prefix earlier) left).symm.trans right)
+  · exact Option.some.inj (left.symm.trans (prefix_item (records_prefix later) right))
+
+theorem one_link_per_index {g : Genesis} {s : System Payload} {a b : List (Entry Payload)}
+    (reached : Reachable g s) (first : Committed g s a) (second : Committed g s b)
+    {i : Nat} {x y : Link} (left : (links a)[i]? = some x) (right : (links b)[i]? = some y) :
+    x = y := by
+  rcases one_history reached first second with earlier | later
+  · exact Option.some.inj ((prefix_item (links_prefix earlier) left).symm.trans right)
+  · exact Option.some.inj (left.symm.trans (prefix_item (links_prefix later) right))
+
+theorem Steps.append {g : Genesis} {s t u : System Payload}
+    (into : Steps g s t) (after : Steps g t u) : Steps g s u := by
+  induction after with
+  | refl => exact into
+  | next _ next ih => exact .next ih next
+
+theorem Steps.seed_stable {g : Genesis} {s t : System Payload} (steps : Steps g s t)
+    {b : Ballot} {seed : List (Entry Payload)} (installed : s.seed b = some seed) :
+    t.seed b = some seed := by
+  induction steps with
+  | refl => exact installed
+  | next _ next ih => exact next.seed_stable ih
+
+theorem fenced_after_seal {g : Genesis} {s t : System Payload} {b q : Ballot}
+    {seed history : List (Entry Payload)} (reached : Reachable g s) (later : Steps g s t)
+    (installed : s.seed b = some seed) (chosen : Chosen g t q history)
+    (below : q.epoch < b.epoch ∨ (q.epoch = b.epoch ∧ q ≠ b)) : history <+: seed := by
+  have proof : Reachable g t := ⟨reached.1, reached.2.append later⟩
+  have stillInstalled := later.seed_stable installed
+  rcases below with earlier | ⟨tie, different⟩
+  · exact (seal_covers proof stillInstalled chosen earlier).trans (List.dropLast_prefix _)
+  · by_cases empty : history = []
+    · exact empty ▸ List.nil_prefix
+    have ballots := PrefixAgreement.final_quorum chosen empty
+    obtain ⟨member, _, ⟨log, persists, _⟩, _⟩ := quorum_overlap ballots ballots
+    obtain ⟨other, elected, _, _⟩ := votes_follow_issuer proof persists
+    exact (different (one_owner_per_epoch proof elected stillInstalled tie)).elim
+
+theorem seed_issued {g : Genesis} {s : System Payload} {b : Ballot} {seed : List (Entry Payload)}
+    (reached : Reachable g s) (installed : s.seed b = some seed) :
+    seed.dropLast = [] ∨ ∃ prior, prior.epoch < b.epoch ∧ seed.dropLast <+: s.issued prior := by
+  obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
+  have adopted : seed.dropLast = round.adopted := by rw [shape]; simp [SealRound.history]
+  rw [adopted]
+  cases selected : round.winner with
+  | none => exact Or.inl (by simp [SealRound.adopted, selected])
+  | some image =>
+      obtain ⟨d, enrolled, current, voted⟩ := round.winnerSource image selected
+      obtain ⟨q, synced⟩ := Option.isSome_iff_exists.mp voted
+      obtain ⟨saved, promised⟩ := round.granted d enrolled
+      have same := Life.live.inj (promised.2.2.1.symm.trans current)
+      subst saved
+      obtain ⟨rules⟩ := prefix_rules reached
+      have verified := rules.replies b d image promised
+      obtain ⟨persisted, _⟩ :=
+        (rules.sound d.message.context.member).replyFaithful b _ ⟨q, image.log⟩ verified
+          (by simp [synced])
+      obtain ⟨_, _, _, original⟩ := rules.issued d.message.context.member ⟨q, image.log⟩ persisted
+      exact Or.inr ⟨q, round.olderSnapshots d enrolled image q current synced,
+        by simpa [SealRound.adopted, selected] using original⟩
+
+theorem handoff_exact {g : Genesis} {s : System Payload} {b q : Ballot}
+    {seed committed : List (Entry Payload)} (reached : Reachable g s)
+    (installed : s.seed b = some seed) (chosen : Chosen g s q committed)
+    (prior : q.epoch < b.epoch)
+    (quiet : ∀ a, a.epoch < b.epoch → s.issued a <+: committed) :
+    seed.dropLast = committed := by
+  have covers := seal_covers reached installed chosen prior
+  have exactCut : seed.dropLast <+: committed := by
+    rcases seed_issued reached installed with empty | ⟨a, lower, copies⟩
+    · exact empty ▸ List.nil_prefix
+    · exact copies.trans (quiet a lower)
+  exact exactCut.eq_of_length_le covers.length_le
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+/-- KL14. An adopted position is committed once the new ballot chooses the seed. -/
+theorem adopted_is_committed {g : Genesis} {s : System Payload} {b : Ballot}
+    {seed : List (Entry Payload)} (chosen : Chosen g s b seed) (i : Nat) :
+    Committed g s (seed.take i) :=
+  Committed.prefix ⟨b, chosen⟩ (List.take_prefix _ _)
+
+/-- KL18 names the actual promise witnesses, which survive as evidence after
+a keeper leaves service. -/
+theorem seal_needs_majorities {g : Genesis} {s : System Payload} {b : Ballot}
+    {history : List (Entry Payload)} (reached : Reachable g s)
+    (installed : s.seed b = some history) :
+    ∃ round : SealRound g s b, history = round.history ∧
+      ∀ ensemble ∈ namedEnsembles g (links round.known)
+          (round.promises.map fun d => (replyLinks d).drop (links round.known).length),
+        Quorum (members ensemble) (fun member =>
+          ∃ d ∈ round.promises, d.message.context.member = member ∧
+            ∃ image, PromisedCopy s b d image) := by
+  obtain ⟨round, seed⟩ := seed_has_round reached b history installed
+  refine ⟨round, seed, fun ensemble named => (round.quorate ensemble named).mono ?_⟩
+  intro member _ ⟨d, enrolled, owner⟩
+  exact ⟨d, enrolled, owner, round.granted d enrolled⟩
+
+
+private theorem surviving_voter_holds {g : Genesis} {s : System Payload} {member : Member}
+    {image : Sigma Payload} {b : Ballot} {history : List (Entry Payload)}
+    (reached : Reachable g s) (chosen : Chosen g s b history)
+    (held : s.Holds b member history) (alive : s.keepers member = .live image) :
+    history <+: image.log := by
+  obtain ⟨recorded⟩ := reachable_acceptors reached
+  obtain ⟨old, hasVote, included⟩ := held
+  have knownVote := (recorded.votes member ⟨b, old⟩).mpr hasVote
+  have faithful := DurableAcceptor.reachable_sound (recorded.reachable member)
+  obtain ⟨v, latest, rank⟩ := faithful.dominates ⟨b, old⟩ knownVote
+  have imageState := recorded.image member
+  rw [alive] at imageState
+  have votingImage : sigmaVote image = some v := imageState.2.symm.trans latest
+  have logExact : v.log = image.log := by
+    cases saved : image.synced with
+    | none => simp [sigmaVote, saved] at votingImage
+    | some ballot =>
+        have exactVote : (⟨ballot, image.log⟩ : Vote Payload) = v := by
+          simpa [sigmaVote, saved] using votingImage
+        exact (congrArg Vote.log exactVote).symm
+  have nowVote := (faithful.latestRecorded v latest).1
+  obtain ⟨oldSeed, wasInstalled, _, oldIssue⟩ := votes_follow_issuer reached hasVote
+  obtain ⟨nowSeed, installed, seedLog, newIssue⟩ :=
+    votes_follow_issuer reached ((recorded.votes member v).mp nowVote)
+  rw [← logExact]
+  by_cases tie : b.epoch = v.ballot.epoch
+  · have fullBallot := one_owner_per_epoch reached wasInstalled installed tie
+    rw [fullBallot] at oldIssue
+    exact included.trans (List.prefix_of_prefix_length_le oldIssue newIssue (rank.2 tie))
+  · have later := Nat.lt_of_le_of_ne rank.1 tie
+    exact (seal_covers reached installed chosen later).trans ((List.dropLast_prefix _).trans seedLog)
+
+/-- KL15a. The governing ensemble at the committed tip supplied a quorum of
+full-prefix votes. Surviving members of those votes still hold the prefix. -/
+theorem majority_holds {g : Genesis} {s : System Payload} {tip history : List (Entry Payload)}
+    (reached : Reachable g s) (committedTip : Committed g s tip)
+    (through : history <+: tip) (nonempty : tip ≠ []) :
+    Quorum (members (gov g tip tip.length)) (fun member =>
+      (∃ b, s.Holds b member history) ∧
+        ∀ image, s.keepers member = .live image → history <+: image.log) := by
+  obtain ⟨b, chosen⟩ := committedTip
+  exact (PrefixAgreement.final_quorum chosen nonempty).mono (fun member _ held =>
+    ⟨⟨b, by
+      obtain ⟨log, received, vote⟩ := held
+      exact ⟨log, received, through.trans vote⟩⟩,
+      fun image alive => through.trans (surviving_voter_holds reached chosen held alive)⟩)
+
+theorem surviving_copy_holds {g : Genesis} {s : System Payload} {tip history : List (Entry Payload)}
+    (reached : Reachable g s) (committedTip : Committed g s tip) (through : history <+: tip)
+    (nonempty : tip ≠ []) {f : Nat} {lost : Member × Zone → Bool}
+    (size : (gov g tip tip.length).length = 2 * f + 1)
+    (domains : DomainOK (gov g tip tip.length) f)
+    (loss : (gov g tip tip.length).countP lost ≤ f ∨
+      ∃ zone, ∀ member ∈ gov g tip tip.length, lost member → member.2 = zone)
+    (available : ∀ member ∈ gov g tip tip.length, lost member = false →
+      ∃ image, s.keepers member.1 = .live image) :
+    ∃ member ∈ members (gov g tip tip.length), LiveHolds s member history := by
+  obtain ⟨votes, majority, evidence⟩ := majority_holds reached committedTip through nonempty
+  have quorum : Majority (gov g tip tip.length) (votes ∘ Prod.fst) := by
+    simpa [members, Majority, List.countP_map] using majority
+  obtain ⟨member, present, voted, alive⟩ := survives_f_or_one_domain size quorum domains loss
+  have enrolled : member.1 ∈ members (gov g tip tip.length) :=
+    List.mem_map.mpr ⟨member, present, rfl⟩
+  obtain ⟨image, attests⟩ := available member present alive
+  exact ⟨member.1, enrolled, image, attests, (evidence member.1 enrolled voted).2 image attests⟩
+
+end Logkeeper.Kernel.System
