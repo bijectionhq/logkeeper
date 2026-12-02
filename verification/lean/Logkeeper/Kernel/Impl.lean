@@ -101,23 +101,26 @@ theorem holder_drive_can_send {g : Genesis} {s : System Payload} {holder : Holde
     · simp at sent
     · simp only [List.mem_singleton, Holder.Effect.send.injEq] at sent
       rw [sent.2.2]
-      simp only [CanSend, evidence.issued]
-      have startsWithin := evidence.bounds keeper
       let start := (holder.lanes keeper).acked
-      let entries := (holder.issued.drop start).take (max maxEntries (holder.sealCut - start))
-      have added : entries.length ≤ holder.issued.length - start := by
-        simp only [entries, List.length_take, List.length_drop]
-        exact Nat.min_le_right _ _
-      have fits : min (start + entries.length) (Holder.chosen holder) ≤ holder.issued.length :=
-        Nat.le_trans (Nat.min_le_left _ _) (by
-          change start ≤ holder.issued.length at startsWithin
-          omega)
-      obtain ⟨b, age, covered⟩ := holder_chosen_committed evidence fits (Nat.min_le_right _ _)
-      refine ⟨evidence.seeded, startsWithin, List.take_prefix _ _, fits, ⟨b, covered, age⟩, ?_, evidence.floor⟩
-      · by_cases zero : (holder.lanes keeper).acked = 0
-        · exact Or.inl zero
-        · exact Or.inr (by simpa only [Ctx.member, route] using
-            evidence.anchors ctx.member (by simpa only [Ctx.member, route] using Nat.pos_of_ne_zero zero))
+      have sliceAdmitted (run : Nat) :
+          let entries := (holder.issued.drop start).take run
+          CanSend g s ⟨.accept holder.ballot start entries
+            (min (start + entries.length) (Holder.chosen holder)) holder.floor, ctx⟩ := by
+        let entries := (holder.issued.drop start).take run
+        simp only [CanSend, evidence.issued]
+        have startsWithin : start ≤ holder.issued.length := evidence.bounds keeper
+        have added : entries.length ≤ holder.issued.length - start := by
+          simp only [entries, List.length_take, List.length_drop]
+          exact Nat.min_le_right _ _
+        have fits : min (start + entries.length) (Holder.chosen holder) ≤ holder.issued.length :=
+          Nat.le_trans (Nat.min_le_left _ _) (by omega)
+        obtain ⟨b, age, covered⟩ := holder_chosen_committed evidence fits (Nat.min_le_right _ _)
+        refine ⟨evidence.seeded, startsWithin, List.take_prefix _ _, fits, ⟨b, covered, age⟩, ?_, evidence.floor⟩
+        · by_cases zero : start = 0
+          · exact Or.inl zero
+          · exact Or.inr (by simpa only [start, Ctx.member, route] using
+              evidence.anchors ctx.member (by simpa only [start, Ctx.member, route] using Nat.pos_of_ne_zero zero))
+      exact sliceAdmitted _
 
 
 theorem holder_move_can_issue {g : Genesis} {s : System Payload}
