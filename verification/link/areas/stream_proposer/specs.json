@@ -8,6 +8,10 @@
       "reference": "Logkeeper.Kernel.Observe.result",
       "theorem": "link_observe_result"
     },
+    "covers_frontier": {
+      "reference": "Logkeeper.Kernel.Observe.confirmable",
+      "theorem": "link_observe_frontier"
+    },
     "spend_retry": {
       "reference": "Logkeeper.Liveness.Machine.μ",
       "theorem": "link_ticket_measure"

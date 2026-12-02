@@ -36,6 +36,21 @@
     "replace": "  Observe.eligible target.ballot sample && Observe.publicationMajority state target.ballot sample"
   },
   {
+    "name": "verus-observe-frontier-ignores-floor",
+    "theorem": "link_observe_frontier",
+    "file": "src/stream/proposer/observe.rs",
+    "find": "ensures out == (cut >= target_cut && floor >= target_floor)",
+    "replace": "ensures out == (cut >= target_cut)"
+  },
+  {
+    "name": "lean-observe-frontier-ignores-floor",
+    "theorem": "link_observe_frontier",
+    "file": "verification/lean/Logkeeper/Kernel/Observe.lean",
+    "isolate": "confirmable",
+    "find": " && target.floor ≤ sample.floor",
+    "replace": ""
+  },
+  {
     "name": "verus-ticket-measure",
     "theorem": "link_ticket_measure",
     "file": "src/stream/proposer/observe.rs",

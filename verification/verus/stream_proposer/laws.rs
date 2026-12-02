@@ -1,5 +1,5 @@
 use crate::decision::*;
-use crate::observe::{covers_target, result, spend_retry};
+use crate::observe::{covers_frontier, result, spend_retry};
 use vstd::prelude::*;
 
 verus! {
@@ -58,10 +58,12 @@ pub fn observe_needs_all_ensembles(known: bool, named: bool, linearizable: bool)
     assert(reported ==> known && named);
 }
 
-pub fn linearizable_observe_needs_a_published_sample(target: u64, cut: u64, sampled: bool) {
-    let published = covers_target(target, cut);
+pub fn linearizable_observe_needs_a_published_sample(
+    target: u64, target_floor: u64, cut: u64, floor: u64, sampled: bool,
+) {
+    let published = covers_frontier(target, target_floor, cut, floor);
     let reported = result(true, true, true, sampled, published);
-    assert(reported ==> sampled && cut >= target);
+    assert(reported ==> sampled && cut >= target && floor >= target_floor);
 }
 
 pub fn observation_retry_decreases_the_budget(remaining: u32) {

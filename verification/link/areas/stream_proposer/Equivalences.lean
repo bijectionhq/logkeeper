@@ -39,6 +39,18 @@ open Logkeeper.Liveness
 
 set_option autoImplicit false
 
+theorem link_observe_frontier (state : Observe.State) (target : Observe.Target)
+    (sample : Observe.Sample) (eligible : Observe.eligible target.ballot sample = true)
+    (positive : 0 < sample.floor) (retained : sample.floor ≤ (Observe.view state.known none sample).head + 1)
+    (published : sample.cut ≤ sample.len) :
+    covers_frontier target.cut target.floor sample.cut sample.floor ↔
+      Observe.confirmable state target sample = true := by
+  change _ ↔ (Observe.eligible target.ballot sample &&
+    (decide (0 < sample.floor) && decide (sample.floor ≤ (Observe.view state.known none sample).head + 1) &&
+      decide (sample.cut ≤ sample.len)) && decide (target.cut ≤ sample.cut) &&
+    decide (target.floor ≤ sample.floor)) = true
+  simp [covers_frontier, eligible, positive, retained, published]
+
 private theorem best_present {Item : Type} (less : Item → Item → Bool)
     {items : List Item} (present : items ≠ []) : (Outcome.bestBy less items).isSome = true := by
   cases items with

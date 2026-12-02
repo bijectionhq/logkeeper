@@ -28,6 +28,13 @@ pub(crate) fn covers_target(target: u64, cut: u64) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (cut >= target_cut && floor >= target_floor),
+))]
+pub(crate) fn covers_frontier(target_cut: u64, target_floor: u64, cut: u64, floor: u64) -> bool {
+    covers_target(target_cut, cut) && covers_target(target_floor, floor)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (if remaining == 0 { None } else { Some((remaining - 1) as u32) }),
 ))]
 pub(crate) fn spend_retry(remaining: u32) -> Option<u32> {
@@ -72,7 +79,7 @@ mod machine {
         },
     };
 
-    use super::{covers_target, result, spend_retry};
+    use super::{covers_frontier, result, spend_retry};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum ObserveMode {
@@ -99,6 +106,12 @@ mod machine {
             view: ObservedView,
         },
         Refused(Failure),
+    }
+
+    #[derive(Clone, Copy)]
+    struct AcceptedTarget {
+        ballot: Option<Ballot>,
+        cut: u64,
     }
 
     #[derive(Clone, Copy)]
@@ -147,8 +160,7 @@ mod machine {
         fn confirmable(&self, known: &Known, target: Target) -> bool {
             self.eligible(target.ballot)
                 && self.view(known, None).is_some()
-                && covers_target(target.cut, self.cut)
-                && covers_target(target.floor.0, self.floor.0)
+                && covers_frontier(target.cut, target.floor.0, self.cut, self.floor.0)
         }
 
         fn view(&self, known: &Known, caller: Option<Ballot>) -> Option<ObservedView> {
@@ -198,7 +210,9 @@ mod machine {
         retries: u32,
         discovered: Vec<Vec<Link>>,
         slots: BTreeMap<KeeperId, Slot>,
-        target: Option<Target>,
+        target: Option<AcceptedTarget>,
+        observed_cut: u64,
+        observed_floor: Lsn,
         started: bool,
         retry: bool,
         done: bool,
@@ -207,6 +221,8 @@ mod machine {
     impl Observe {
         pub(crate) fn new(known: Known, mode: ObserveMode, retries: u32) -> Self {
             Self {
+                observed_cut: known.cut(),
+                observed_floor: Lsn(1),
                 known,
                 mode,
                 retries,
@@ -377,7 +393,7 @@ mod machine {
                     self.discovered.push(links.clone());
                     self.target = None;
                 }
-                Slot::Observed(Sample {
+                let sample = Sample {
                     len,
                     cut,
                     floor,
@@ -386,7 +402,14 @@ mod machine {
                     ended,
                     retained_bytes,
                     links,
-                })
+                };
+                if matches!(self.mode, ObserveMode::Linearizable(_))
+                    && sample.view(&self.known, None).is_some()
+                {
+                    self.observed_cut = self.observed_cut.max(cut);
+                    self.observed_floor = self.observed_floor.max(floor);
+                }
+                Slot::Observed(sample)
             } else {
                 Slot::Refused(reply.as_ref().map_or(Vote::Unavailable, Vote::refusal))
             };
@@ -421,7 +444,7 @@ mod machine {
             })
         }
 
-        fn sample_target(&self) -> Option<Target> {
+        fn sample_target(&self) -> Option<AcceptedTarget> {
             let (_, newest) = self
                 .samples()
                 .filter(|(_, sample)| {
@@ -432,23 +455,22 @@ mod machine {
                 })
                 .max_by_key(|(_, sample)| sample.promised.map(|ballot| ballot.epoch))?;
             let ballot = newest.promised;
-            let mut target = Target {
-                ballot,
-                cut: 0,
-                floor: Lsn(1),
-            };
-            for (_, sample) in self.samples() {
-                if sample.eligible(ballot) {
-                    target.cut = target.cut.max(sample.len);
-                    target.floor = target.floor.max(sample.floor);
-                } else {
-                    target.cut = target.cut.max(sample.cut);
-                }
-            }
-            Some(target)
+            let cut = self
+                .samples()
+                .filter(|(_, sample)| sample.eligible(ballot))
+                .map(|(_, sample)| sample.len)
+                .max()?;
+            Some(AcceptedTarget { ballot, cut })
         }
 
-        fn published_sample(&self, target: Target) -> Option<(KeeperId, &Sample)> {
+        fn published_sample(&self, sampled: AcceptedTarget) -> Option<(KeeperId, &Sample)> {
+            // A retry can repin the accepted tail, but it cannot forget either
+            // component of the committed frontier observed during this call.
+            let target = Target {
+                ballot: sampled.ballot,
+                cut: sampled.cut.max(self.observed_cut),
+                floor: self.observed_floor,
+            };
             self.samples()
                 .filter(|(_, sample)| {
                     sample.confirmable(&self.known, target)
@@ -619,6 +641,42 @@ mod machine_tests {
             matches!(observe.advance(RoundEvent::Reply(KeeperId(2), advanced())).as_slice(),
             [Effects::Resolve(ObserveOutcome::Observed { view, .. })] if view.floor == Lsn(2) && view.mine)
         );
+    }
+
+    #[test]
+    fn linearizable_observer_carries_the_split_frontier_across_retries() {
+        let mut observe = Observe::new(known(), ObserveMode::Linearizable(Some(ballot(1))), 3);
+        observe.advance::<Vec<u8>>(RoundEvent::Start);
+        for replies in [
+            [(2, 1, 1); 3],
+            [(3, 3, 1), (3, 2, 2), (3, 2, 2)],
+            [(3, 3, 1); 3],
+        ] {
+            for (index, (len, cut, floor)) in replies.into_iter().enumerate() {
+                let effects = observe.advance(RoundEvent::Reply(
+                    KeeperId(index as u128 + 1),
+                    sample(len, cut, Lsn(floor), ballot(1), Vec::new()),
+                ));
+                if index == 2 {
+                    assert!(matches!(effects.as_slice(), [Effects::Retry]));
+                } else {
+                    assert!(effects.is_empty());
+                }
+            }
+            observe.advance::<Vec<u8>>(RoundEvent::Timer);
+        }
+
+        let combined = || sample(3, 3, Lsn(2), ballot(1), Vec::new());
+        assert!(
+            observe
+                .advance(RoundEvent::Reply(KeeperId(1), combined()))
+                .is_empty()
+        );
+        assert!(matches!(
+            observe.advance(RoundEvent::Reply(KeeperId(2), combined())).as_slice(),
+            [Effects::Resolve(ObserveOutcome::Observed { view, .. })]
+                if view.head == Lsn(2) && view.floor == Lsn(2) && view.mine
+        ));
     }
 
     #[test]
