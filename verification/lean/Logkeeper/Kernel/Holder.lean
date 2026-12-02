@@ -206,6 +206,10 @@ def recordIndex (issued : List (Entry Payload)) (lsn : Lsn) : Nat :=
   ((List.range issued.length).filter fun index => (issued[index]?.bind Entry.record?).isSome)[lsn - 1]?.getD
     issued.length
 
+/-- The first cut retaining enough leaves to establish the holder's floor. -/
+def floorCut (state : State Payload) : Nat :=
+  if state.floor ≤ 1 then 0 else recordIndex state.issued (state.floor - 1) + 1
+
 private def admitSubmit (state : State Payload) (ticket : Ticket) (first : Lsn)
     (batch : List Payload) : State Payload :=
   let last := first + batch.length - 1
@@ -334,6 +338,18 @@ private def needsResealAck (state : State Payload) (lane : Lane) : Bool :=
     | .reseal cut firstRpc => !publicationAfter lane firstRpc cut
     | _ => false
 
+/-- Until the new member durably accepts its own reconfiguration, other lanes
+may publish the earlier prefix. This also covers rotation on the same keeper. -/
+def moveSendLimit (state : State Payload) (keeper : KeeperId) : Nat :=
+  match state.moving with
+  | .linked index =>
+    match state.issued[index]? with
+    | some (.link (.reconfigure _ _ _ member _ _)) =>
+      if keeper ≠ member.keeper ∧ (state.lanes member.keeper).acked ≤ index then index
+      else state.issued.length
+    | _ => state.issued.length
+  | _ => state.issued.length
+
 /-- One driver ticket carries one exact slice and publication cut. A short
 copy may advance entries and publication together, up to the copied prefix. -/
 def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Transition Payload :=
@@ -341,15 +357,16 @@ def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Trans
   if state.closed || lane.flight.isSome || lane.promiseFlight.isSome || lane.needsPromise ||
       !participating state keeper then (state, [])
   else
-    -- Installing the new ballot is one logical Accept through its own Seal.
-    -- Wire and WAL framing can split the transfer below this interface.
-    let run := max maxEntries (state.sealCut - lane.acked)
+    -- One logical install reaches both the Seal and the trimmed prefix. Wire
+    -- and WAL framing can split the transfer below this interface.
+    let needed := max state.sealCut (floorCut state)
+    let run := min (moveSendLimit state keeper - lane.acked) (max maxEntries (needed - lane.acked))
     let entries := (state.issued.drop lane.acked).take run
     let stop := lane.acked + entries.length
     let cut := min stop (chosen state)
     let needsBarrierAck := catchingUp state.moving keeper && lane.vote != some .ok
-    if entries.isEmpty && cut ≤ lane.published && state.floor ≤ lane.floor &&
-        !needsBarrierAck && !needsResealAck state lane then
+    if cut < floorCut state || (entries.isEmpty && cut ≤ lane.published && state.floor ≤ lane.floor &&
+        !needsBarrierAck && !needsResealAck state lane) then
       (state, [])
     else
       let rpc := state.nextRpc
@@ -363,7 +380,7 @@ def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Trans
 Renewal keeps the original ballot and guard and never runs as part of a move. -/
 def renew (state : State Payload) (keeper : KeeperId) : Transition Payload :=
   let lane := state.lanes keeper
-  let working := !state.waiting.isEmpty || chosen state < state.issued.length
+  let working := !state.waiting.isEmpty || published state < state.issued.length
   if state.closed || state.moving ≠ .idle || lane.flight.isSome || lane.promiseFlight.isSome ||
       !lane.needsPromise || !working || !(Outcome.keepers (governing state)).contains keeper then
     (state, [])
@@ -376,7 +393,7 @@ def renew (state : State Payload) (keeper : KeeperId) : Transition Payload :=
 private def abortMove (state : State Payload) : Transition Payload :=
   ({ state with moving := .idle }, [.moveDone .unavailable])
 
-private def receiveAccept (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
+def receiveAccept (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
     (reply : Option (KReply Payload)) : Transition Payload :=
   let lane := state.lanes keeper
   match lane.flight with
@@ -402,6 +419,20 @@ private def receiveAccept (state : State Payload) (rpc : Ticket) (keeper : Keepe
         floor := if confirmed then max lane.floor flight.floor else lane.floor }
       ({ state with lanes := Outcome.put state.lanes keeper lane }, [])
   | none => (state, [])
+
+theorem matched_accept_projection (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
+    (flight : AcceptFlight) (len : Nat)
+    (matched : (state.lanes keeper).flight = some (rpc, flight)) (covers : flight.stop ≤ len) :
+    receiveAccept state rpc keeper (some (.accepted len)) =
+      ({ state with lanes := Outcome.put state.lanes keeper { state.lanes keeper with
+          acked := max (state.lanes keeper).acked flight.stop
+          published := max (state.lanes keeper).published flight.cut
+          floor := max (state.lanes keeper).floor flight.floor
+          publication := some (rpc, flight.cut)
+          needsPromise := false
+          flight := none
+          vote := some .ok } }, []) := by
+  simp [receiveAccept, matched, covers]
 
 private def receiveLane (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
     (reply : Option (KReply Payload)) : Transition Payload :=
@@ -575,6 +606,14 @@ theorem barrier_has_accepted_prefix (state : State Payload) (destination : Desti
       (state.lanes destination.member.keeper).vote = some .ok := by
   simpa [barrierReady] using ready
 
+theorem move_waits_for_link_receipt (state : State Payload) (keeper : KeeperId)
+    (index epoch size slot rosterAt : Nat) (member : Member) (zone : Zone)
+    (linked : state.moving = .linked index)
+    (link : state.issued[index]? = some (.link (.reconfigure epoch size slot member zone rosterAt)))
+    (other : keeper ≠ member.keeper) (behind : (state.lanes member.keeper).acked ≤ index) :
+    moveSendLimit state keeper = index := by
+  simp [moveSendLimit, linked, link, other, behind]
+
 theorem drive_carries_floor (state : State Payload) (keeper : KeeperId) (limit rpc : Nat)
     (target : KeeperId) (request : KRequest Payload)
     (sent : Effect.send rpc target request ∈ (drive state keeper limit).2) :
@@ -587,18 +626,46 @@ theorem drive_carries_floor (state : State Payload) (keeper : KeeperId) (limit r
     · simp only [List.mem_singleton, Effect.send.injEq] at sent
       exact ⟨sent.2.1, _, _, _, sent.2.2⟩
 
+theorem drive_respects_transfer_bounds (state : State Payload) (keeper : KeeperId)
+    (limit rpc first cut floor : Nat) (entries : List (Entry Payload))
+    (sent : Effect.send rpc keeper (.accept state.ballot first entries cut floor) ∈ (drive state keeper limit).2) :
+    floorCut state ≤ cut ∧ (entries ≠ [] → first + entries.length ≤ moveSendLimit state keeper) := by
+  dsimp only [drive] at sent
+  split at sent
+  · simp at sent
+  · split at sent
+    · simp at sent
+    · rename_i permitted
+      simp only [List.mem_singleton, Effect.send.injEq, KRequest.accept.injEq] at sent
+      obtain ⟨_, _, _, firstEq, entriesEq, cutEq, _⟩ := sent
+      subst first
+      subst entries
+      subst cut
+      constructor
+      · apply Nat.le_of_not_gt
+        intro tooShort
+        apply permitted
+        simp only [Bool.or_eq_true]
+        exact Or.inl (decide_eq_true tooShort)
+      · intro nonempty
+        have positive := List.length_pos_iff.mpr nonempty
+        simp only [List.length_take] at positive ⊢
+        omega
+
 theorem floor_lag_sends_empty_accept (state : State Payload) (keeper : KeeperId) (limit : Nat)
     (openHolder : state.closed = false) (idle : (state.lanes keeper).flight = none)
     (noPromiseInFlight : (state.lanes keeper).promiseFlight = none)
     (alreadyPromised : (state.lanes keeper).needsPromise = false)
     (member : (Outcome.keepers (governing state)).contains keeper = true)
     (caughtUp : (state.lanes keeper).acked = state.issued.length)
+    (floorCovered : floorCut state ≤ min state.issued.length (chosen state))
     (lagging : (state.lanes keeper).floor < state.floor) :
     (drive state keeper limit).2 = [.send state.nextRpc keeper
       (.accept state.ballot state.issued.length [] (min state.issued.length (chosen state)) state.floor)] := by
   have canSend : participating state keeper = true := by
     simp only [participating, member, Bool.true_or]
-  simp [drive, openHolder, idle, noPromiseInFlight, alreadyPromised, canSend, caughtUp, Nat.not_le.mpr lagging]
+  simp [drive, openHolder, idle, noPromiseInFlight, alreadyPromised, canSend, caughtUp,
+    Nat.not_lt.mpr floorCovered, Nat.not_le.mpr lagging]
 
 theorem old_publication_cannot_confirm (lane : Lane) (rpc firstRpc : Ticket) (published cut : Nat)
     (old : rpc < firstRpc) (previous : lane.publication = some (rpc, published)) :
@@ -680,8 +747,11 @@ theorem append_ok_covers_span (state : State Payload) (span : Span) (last : Lsn)
 #print axioms custody_end
 #print axioms barrier_waits
 #print axioms barrier_has_accepted_prefix
+#print axioms move_waits_for_link_receipt
+#print axioms matched_accept_projection
 #print axioms rotation_starts_without_promise
 #print axioms drive_carries_floor
+#print axioms drive_respects_transfer_bounds
 #print axioms floor_lag_sends_empty_accept
 #print axioms trim_floor_monotone
 #print axioms custody_floor_unchanged

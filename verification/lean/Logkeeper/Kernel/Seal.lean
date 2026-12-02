@@ -67,6 +67,7 @@ inductive Event (Payload : Type) where
   | expired (rpc : Ticket) (keeper : KeeperId)
   | elect
   | drive (keeper : KeeperId) (maxEntries : Nat)
+  | renew (keeper : KeeperId)
   | finish
   | exhaust
 
@@ -206,13 +207,24 @@ def recover [DecidableEq Payload] (state : State Payload) : Option (Recovery Pay
           some ⟨keeper, grant, adopted, seed, min inheritedCut (seed.length - 1), floor⟩
         else none
 
+/-- Links commit the proposal and tenure. At an equal epoch those fields must
+distinguish the published ballot, since the link omits transport identity. -/
+def excludesBallot (requested : Ballot) : Link → Bool
+  | .seal epoch _ proposal tenure =>
+      decide (requested.epoch < epoch ∨ (requested.epoch = epoch ∧
+        (requested.proposal ≠ proposal ∨ requested.tenure ≠ tenure)))
+  | _ => false
+
+def knownFence (state : State Payload) : Bool :=
+  state.known.any (excludesBallot state.ballot)
+
 def report (state : State Payload) : Option (Result Payload) :=
   match state.phase with
   | .recovering =>
     if (required state).any (fun ensemble => Outcome.missingMajority ensemble (votes state)) then some .locate
     else
       match Outcome.classify state.ballot (required state) (votes state) false with
-      | .fenced promise => some (.fenced promise)
+      | .fenced promise => if knownFence state then some (.fenced promise) else some .locate
       | .active => some .active
       | .unauthorized => some .unauthorized
       | _ => if settled state then some .unavailable else none
@@ -244,6 +256,7 @@ def phaseNext [DecidableEq Payload] (state : State Payload) (event : Event Paylo
   | .recovering, .expired rpc keeper => receive state rpc keeper none
   | .recovering, .elect => elect state
   | .installing holder, .drive keeper limit => install state (Holder.drive holder keeper limit)
+  | .installing holder, .renew keeper => install state (Holder.renew holder keeper)
   | .installing holder, .reply rpc keeper reply => install state (Holder.receive holder rpc keeper (some reply))
   | .installing holder, .expired rpc keeper => install state (Holder.receive holder rpc keeper none)
   | .installing holder, .finish =>
@@ -285,9 +298,28 @@ theorem no_definite_report_during_install (state : State Payload) (holder : Hold
     (installing : state.phase = .installing holder) : report state = none := by
   simp [report, installing]
 
+theorem reported_fence_requires_known_seal (state : State Payload) (promise : Ballot)
+    (reported : report state = some (.fenced promise)) :
+    ∃ link ∈ state.known, excludesBallot state.ballot link = true := by
+  have witnessed : knownFence state = true := by
+    cases phase : state.phase <;> simp only [report, phase] at reported
+    · split at reported
+      · simp at reported
+      · split at reported
+        · split at reported
+          · assumption
+          · simp at reported
+        · simp at reported
+        · simp at reported
+        · split at reported <;> simp at reported
+    · simp at reported
+    · simp at reported
+  exact List.any_eq_true.mp witnessed
+
 #print axioms winner_rank_maximal
 #print axioms seal_needs_majorities
 #print axioms contact_carries_guard
 #print axioms no_definite_report_during_install
+#print axioms reported_fence_requires_known_seal
 
 end Logkeeper.Kernel.Seal
