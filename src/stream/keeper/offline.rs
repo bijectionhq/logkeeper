@@ -227,6 +227,8 @@ fn certified_head(certificate: Option<&Certificate>) -> Option<&journal_history:
 fn kind(kind: &LinkKind) -> String {
     match kind {
         LinkKind::Seal { identity, .. } => format!("seal by {}", identity.as_str()),
+        LinkKind::Stabilize { identity, .. } => format!("stabilize by {}", identity.as_str()),
+        LinkKind::Grant(transition) => format!("grant operation {:032x}", transition.operation),
         LinkKind::Reconfigure { slot, member, .. } => {
             format!("reconfigure slot {slot} to {}", keeper_name(member.keeper))
         }

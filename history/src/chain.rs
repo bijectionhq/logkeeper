@@ -3,7 +3,7 @@
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    Anchor, Digest, Ensemble, Epoch, Genesis, Identity, JournalId, KeeperId, Lsn, Member,
+    Anchor, Digest, Ensemble, Epoch, Genesis, GrantTransition, Identity, JournalId, KeeperId, Lsn, Member, WriterGrant, grant_identity,
     ProofError, Roster, StreamGenesis, StreamId,
     encoding::{Take, put_short, put_u8, put_u64, put_u128},
     genesis::{put_zone, take_zone, valid_ensemble},
@@ -34,6 +34,10 @@ pub enum LinkKind {
     /// A writer's tenure: binds the epoch to its identity and proposal. `at`
     /// is the adopted tail, so later records are this epoch's.
     Seal { proposal: u128, identity: Identity },
+    /// Advances the physical recovery ballot while preserving the writer grant.
+    Stabilize { proposal: u128, identity: Identity },
+    /// Changes the logical writer grant at this exact position and chain tip.
+    Grant(GrantTransition),
     /// Replaces the member in `slot` with `member`, who attests it holds the
     /// full history. A key rotation keeps the keeper and changes its key.
     Reconfigure {
@@ -64,6 +68,15 @@ impl Link {
                 put_u8(&mut out, 1);
                 put_u128(&mut out, *proposal);
                 put_short(&mut out, identity.as_str().as_bytes());
+            }
+            LinkKind::Stabilize { proposal, identity } => {
+                put_u8(&mut out, 7);
+                put_u128(&mut out, *proposal);
+                put_short(&mut out, identity.as_str().as_bytes());
+            }
+            LinkKind::Grant(transition) => {
+                put_u8(&mut out, 8);
+                transition.put(&mut out);
             }
             LinkKind::Reconfigure {
                 slot,
@@ -133,6 +146,11 @@ impl Link {
                 ),
                 floor: Lsn(input.u64()?),
             },
+            7 => LinkKind::Stabilize {
+                proposal: input.u128()?,
+                identity: Identity::from(std::str::from_utf8(input.short()?).map_err(|_| ProofError::Encoding)?),
+            },
+            8 => LinkKind::Grant(GrantTransition::take(&mut input)?),
             _ => return Err(ProofError::Encoding),
         };
         input.finish()?;
@@ -197,7 +215,13 @@ pub struct Checkpoint {
     pub index: LinkIndex,
     pub digest: Digest,
     pub ensemble: Ensemble,
+    /// Logical epoch recorded in public leaves.
     pub epoch: Epoch,
+    /// Physical ballot. Legacy chains use the same number as `epoch`.
+    pub ballot: Epoch,
+    pub grant: Option<WriterGrant>,
+    legacy_holder: Option<Digest>,
+    coordinator: Option<Digest>,
     pub at: Lsn,
     pub deleted: bool,
     pub closed_floor: Option<Lsn>,
@@ -218,6 +242,12 @@ impl Checkpoint {
         put_u8(&mut out, u8::from(self.deleted) | (u8::from(self.closed_floor.is_some()) << 1));
         if let Some(floor) = self.closed_floor {
             put_u64(&mut out, floor.0);
+        }
+        if let Some(grant) = self.grant {
+            out.extend_from_slice(b"logkeeper/managed-grant\0");
+            put_u64(&mut out, self.ballot.0);
+            grant.put(&mut out);
+            if let Some(coordinator) = self.coordinator { out.extend_from_slice(&coordinator); }
         }
         Sha256::digest(out).into()
     }
@@ -246,6 +276,10 @@ impl Chain {
             digest: genesis_digest(genesis),
             ensemble,
             epoch: Epoch(0),
+            ballot: Epoch(0),
+            grant: None,
+            legacy_holder: None,
+            coordinator: None,
             at: Lsn(0),
             deleted: false,
             closed_floor: None,
@@ -304,24 +338,44 @@ impl Chain {
             at: link.at,
             ..state
         };
-        let same_epoch = link.epoch == state.epoch;
+        let same_epoch = link.epoch == state.ballot;
         match (&link.kind, roster) {
             (LinkKind::Close { floor, .. }, None)
                 if state.closed_floor.is_none()
-                    && link.epoch > state.epoch
+                    && state.grant.is_none()
+                    && link.epoch > state.ballot
                     && floor.0 != 0
                     && floor.0 - 1 <= link.at.0 =>
             {
                 next.epoch = link.epoch;
+                next.ballot = link.epoch;
                 next.closed_floor = Some(*floor);
             }
             (LinkKind::Close { .. }, _) => return Err(ProofError::Link),
-            (LinkKind::Seal { .. }, _) => {
-                if link.epoch <= state.epoch {
+            (LinkKind::Seal { identity, proposal }, _) => {
+                if state.grant.is_some() || link.epoch <= state.ballot {
                     return Err(ProofError::Link);
                 }
                 next.epoch = link.epoch;
+                next.ballot = link.epoch;
+                next.legacy_holder = Some(grant_identity(identity, *proposal));
             }
+            (LinkKind::Stabilize { identity, proposal }, None) if state.closed_floor.is_none() && link.epoch > state.ballot => {
+                next.ballot = link.epoch;
+                next.coordinator = Some(grant_identity(identity, *proposal));
+                next.grant = Some(state.grant.unwrap_or(WriterGrant {
+                    generation: state.epoch,
+                    holder: state.legacy_holder,
+                    expires: None,
+                    release: None,
+                }));
+            }
+            (LinkKind::Grant(transition), None) if same_epoch && state.coordinator == Some(transition.actor) => {
+                let grant = state.grant.and_then(|grant| grant.apply(*transition, link.at)).ok_or(ProofError::Link)?;
+                next.grant = Some(grant);
+                next.epoch = grant.generation;
+            }
+            (LinkKind::Stabilize { .. } | LinkKind::Grant(_), _) => return Err(ProofError::Link),
             (
                 LinkKind::Reconfigure {
                     slot,
@@ -386,6 +440,12 @@ impl Chain {
         }
         certificate.verify(&state.ensemble)?;
         Ok(head)
+    }
+
+    /// The application grant governing record `at`, before any links at that position.
+    pub fn grant_before(&self, at: Lsn) -> Option<WriterGrant> {
+        let count = self.states.partition_point(|state| state.at < at);
+        self.states.get(count.checked_sub(1)?).and_then(|state| state.grant)
     }
 
     /// The writer epoch of the record at `at`: the epoch of the last link

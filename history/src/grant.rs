@@ -1,0 +1,223 @@
+//! Logical writer authority in the same order as journal records and links.
+
+use sha2::{Digest as _, Sha256};
+
+use crate::{
+    Digest, Epoch, Identity, Lsn, ProofError,
+    encoding::{Take, put_u8, put_u64, put_u128},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WriterGrant {
+    pub generation: Epoch,
+    pub holder: Option<Digest>,
+    pub expires: Option<i64>,
+    pub release: Option<ReleasedGrant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReleasedGrant {
+    pub token: u128,
+    pub recipient: Digest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GrantChange {
+    Renew {
+        expires: i64,
+    },
+    Release(ReleasedGrant),
+    /// `elapsed` is a conservative lower clock bound verified by the application.
+    Acquire {
+        elapsed: i64,
+        expires: i64,
+        handoff: Option<u128>,
+    },
+}
+
+/// The link's position and predecessor digest identify the ordered cut.
+/// `floor` and `bookmark` bind the retention observed with that cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GrantTransition {
+    pub operation: u128,
+    pub actor: Digest,
+    pub expected: Epoch,
+    pub floor: Lsn,
+    pub bookmark: Option<Lsn>,
+    pub change: GrantChange,
+}
+
+pub fn grant_identity(identity: &Identity, proposal: u128) -> Digest {
+    let mut digest = Sha256::new();
+    digest.update(b"logkeeper/grant-holder\0");
+    digest.update(proposal.to_be_bytes());
+    digest.update(identity.as_str().as_bytes());
+    digest.finalize().into()
+}
+
+impl WriterGrant {
+    pub(crate) fn put(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.generation.0);
+        put_u8(
+            out,
+            u8::from(self.holder.is_some())
+                | (u8::from(self.expires.is_some()) << 1)
+                | (u8::from(self.release.is_some()) << 2),
+        );
+        if let Some(holder) = self.holder {
+            out.extend_from_slice(&holder);
+        }
+        if let Some(expires) = self.expires {
+            put_u64(out, expires as u64);
+        }
+        if let Some(release) = self.release {
+            put_u128(out, release.token);
+            out.extend_from_slice(&release.recipient);
+        }
+    }
+
+    /// The authority after the last link in a keeper or writer's held history.
+    pub fn from_links<'a>(links: impl IntoIterator<Item = &'a crate::Link>) -> Option<Self> {
+        let mut grant = None;
+        let mut legacy = None;
+        for link in links {
+            match &link.kind {
+                crate::LinkKind::Seal { identity, proposal } => {
+                    legacy = Some((link.epoch, grant_identity(identity, *proposal)))
+                }
+                crate::LinkKind::Stabilize { .. } if grant.is_none() => {
+                    grant = Some(Self {
+                        generation: legacy.map_or(Epoch(0), |(epoch, _)| epoch),
+                        holder: legacy.map(|(_, holder)| holder),
+                        expires: None,
+                        release: None,
+                    });
+                }
+                crate::LinkKind::Grant(transition) => {
+                    grant = Some(grant?.apply(*transition, link.at)?)
+                }
+                _ => {}
+            }
+        }
+        grant
+    }
+
+    pub fn holds(self, actor: Digest) -> bool {
+        self.release.is_none() && self.holder == Some(actor)
+    }
+
+    pub fn apply(self, transition: GrantTransition, through: Lsn) -> Option<Self> {
+        if transition.operation == 0
+            || transition.expected != self.generation
+            || transition.floor.0.checked_sub(1)? > through.0
+            || transition
+                .bookmark
+                .is_some_and(|at| at < transition.floor || at > through)
+        {
+            return None;
+        }
+        let incumbent = self.holds(transition.actor);
+        Some(match transition.change {
+            GrantChange::Renew { expires }
+                if incumbent && self.expires.is_none_or(|old| expires > old) =>
+            {
+                Self {
+                    expires: Some(expires),
+                    ..self
+                }
+            }
+            GrantChange::Release(release) if incumbent && release.token != 0 => Self {
+                release: Some(release),
+                ..self
+            },
+            GrantChange::Acquire {
+                elapsed,
+                expires,
+                handoff,
+            } if self.holder != Some(transition.actor)
+                && expires > elapsed
+                && match self.release {
+                    Some(release) if release.recipient != [0; 32] => {
+                        handoff == Some(release.token) && release.recipient == transition.actor
+                    }
+                    _ => handoff.is_none() && self.expires.is_none_or(|expiry| elapsed > expiry),
+                } =>
+            {
+                Self {
+                    generation: Epoch(self.generation.0.checked_add(1)?),
+                    holder: Some(transition.actor),
+                    expires: Some(expires),
+                    release: None,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl GrantTransition {
+    pub(crate) fn put(&self, out: &mut Vec<u8>) {
+        put_u128(out, self.operation);
+        out.extend_from_slice(&self.actor);
+        put_u64(out, self.expected.0);
+        put_u64(out, self.floor.0);
+        put_u64(out, self.bookmark.map_or(0, |at| at.0));
+        match self.change {
+            GrantChange::Renew { expires } => {
+                put_u8(out, 1);
+                put_u64(out, expires as u64);
+            }
+            GrantChange::Release(release) => {
+                put_u8(out, 2);
+                put_u128(out, release.token);
+                out.extend_from_slice(&release.recipient);
+            }
+            GrantChange::Acquire {
+                elapsed,
+                expires,
+                handoff,
+            } => {
+                put_u8(out, 3);
+                put_u64(out, elapsed as u64);
+                put_u64(out, expires as u64);
+                put_u128(out, handoff.unwrap_or(0));
+            }
+        }
+    }
+
+    pub(crate) fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+        let operation = input.u128()?;
+        let actor = input.array()?;
+        let expected = Epoch(input.u64()?);
+        let floor = Lsn(input.u64()?);
+        let bookmark = input.u64()?;
+        let change = match input.u8()? {
+            1 => GrantChange::Renew {
+                expires: input.u64()? as i64,
+            },
+            2 => GrantChange::Release(ReleasedGrant {
+                token: input.u128()?,
+                recipient: input.array()?,
+            }),
+            3 => {
+                let elapsed = input.u64()? as i64;
+                let expires = input.u64()? as i64;
+                let token = input.u128()?;
+                GrantChange::Acquire {
+                    elapsed,
+                    expires,
+                    handoff: (token != 0).then_some(token),
+                }
+            }
+            _ => return Err(ProofError::Encoding),
+        };
+        Ok(Self {
+            operation,
+            actor,
+            expected,
+            floor,
+            bookmark: (bookmark != 0).then_some(Lsn(bookmark)),
+            change,
+        })
+    }
+}

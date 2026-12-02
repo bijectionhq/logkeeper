@@ -445,6 +445,9 @@ impl Writer {
                 let Some(current) = active.upgrade().filter(|active| !active.closed()) else {
                     return;
                 };
+                if current.grant.lock().is_some_and(|grant| !grant.holds(journal_history::grant_identity(current.io.transport.identity(), current.io.proposal))) {
+                    continue;
+                }
                 let Some(stream) = writer.streams.lock().get(&id).cloned() else {
                     return;
                 };
@@ -652,7 +655,7 @@ async fn change(
 
 /// Wait until `link` committed and a publication covering it reached a
 /// majority of the ensembles around it, then record it as committed.
-async fn settle(stream: &Stream, active: &Active, link: &Link) -> Result<()> {
+pub(super) async fn settle(stream: &Stream, active: &Active, link: &Link) -> Result<()> {
     let mut change = active.subscribe();
     loop {
         let settled = active.state.lock().proposer.link_settled(link.index);

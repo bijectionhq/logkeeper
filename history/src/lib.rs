@@ -9,6 +9,7 @@ mod archive;
 mod chain;
 mod encoding;
 mod genesis;
+mod grant;
 mod opening;
 pub mod merkle;
 mod proof;
@@ -26,6 +27,7 @@ pub use chain::{
 pub use genesis::{
     Anchor, Enrolled, Ensemble, Member, Roster, StreamGenesis, genesis, namespace_genesis, valid_ensemble,
 };
+pub use grant::{GrantChange, GrantTransition, ReleasedGrant, WriterGrant, grant_identity};
 pub use opening::{FrozenRoot, OpeningClaim, OpeningLookup, OpeningOwner, OpeningRange, OpeningRecord, OpeningSplit, OpeningWitness, child_namespace_genesis, keyed_genesis, verify_opening};
 pub use proof::{Archive, Authority, Consistency, Cut, Inclusion, Leaf, Timing};
 pub use share::{

@@ -7,6 +7,8 @@ mod certify;
 mod clock;
 pub(super) mod decision;
 mod head;
+mod grants;
+pub use grants::{GrantCut, GrantOutcome};
 mod history;
 mod opening;
 mod read;
@@ -30,7 +32,7 @@ use journal_contract::{
     BoxFuture, Epoch, Genesis, Identity, Journal, JournalError, Lsn, MAX_APPEND_RECORDS, Page,
     Result, StreamId,
 };
-use journal_history::{Anchor, Chain};
+use journal_history::{Anchor, Chain, LinkKind};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
@@ -273,7 +275,8 @@ impl Writer {
             chain
         };
         let io = self.io.clone();
-        tokio::spawn(async move { io.send_final_certificate(id, epoch, through, chain, ensemble).await });
+        let ballot = active.epoch;
+        tokio::spawn(async move { io.send_final_certificate(id, ballot, through, chain, ensemble).await });
         true
     }
 
@@ -300,15 +303,21 @@ impl Writer {
     }
 
     async fn seal_stream(&self, stream: &Arc<Stream>, epoch: Epoch) -> Result<Lsn> {
-        self.seal_stream_as(stream, epoch, None).await
+        self.seal_stream_as(stream, epoch, None, false).await
     }
 
-    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: Option<CloseSelection>) -> Result<Lsn> {
+    async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: Option<CloseSelection>, stabilize: bool) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
+        if !stabilize && stream.known_links().iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. })) {
+            return Err(JournalError::Unavailable);
+        }
         let active = stream.active.lock().clone();
         let newer = match &active {
             Some(active) if active.epoch > epoch => Some(active.epoch),
             Some(active) if active.epoch == epoch => {
+                if stabilize != active.grant.lock().is_some() {
+                    return Err(JournalError::Unavailable);
+                }
                 if let Some(close) = close {
                     if !active.recovery.is_closed() { return Err(JournalError::Fenced { current: epoch }); }
                     close.check(active.recovery.tail(), active.recovery.retained.floor, true)?;
@@ -334,7 +343,7 @@ impl Writer {
             return Err(JournalError::Fenced { current: epoch });
         }
         if recovery.as_ref().is_none_or(|r| r.epoch != epoch) {
-            match recovery::choose(&self.io, stream, epoch, close).await? {
+            match recovery::choose(&self.io, stream, epoch, close, stabilize).await? {
                 Chosen::History(history) => *recovery = Some(history),
                 Chosen::Stale(reports) => {
                     // Members hold a newer committed chain. Follow it as far as
@@ -386,12 +395,15 @@ impl Writer {
 
     fn active(&self, stream: &Stream, epoch: Epoch) -> Result<Arc<Active>> {
         let active = stream.active.lock();
-        match active.as_ref() {
-            Some(active) if active.epoch == epoch => Ok(active.clone()),
-            Some(active) if active.epoch > epoch => Err(JournalError::Fenced {
-                current: active.epoch,
-            }),
-            _ => Err(JournalError::Unavailable),
+        let Some(active) = active.as_ref() else { return Err(JournalError::Unavailable); };
+        let grant = *active.grant.lock();
+        let current = grant.map_or(active.epoch, |grant| grant.generation);
+        if current == epoch && grant.is_none_or(|grant| grant.holds(self.grant_actor())) {
+            Ok(active.clone())
+        } else if current > epoch {
+            Err(JournalError::Fenced { current })
+        } else {
+            Err(JournalError::Unavailable)
         }
     }
 
@@ -435,7 +447,7 @@ impl Writer {
                     if let Some(policy) = &self.seal_policy {
                         policy.authorize(stream.id, epoch, self.io.transport.identity())?;
                     }
-                    self.seal_stream_as(&stream, epoch, Some(close)).await
+                    self.seal_stream_as(&stream, epoch, Some(close), false).await
                 })
                 .await;
             if !matches!(
@@ -549,6 +561,11 @@ impl Writer {
         }
         let ensemble = stream.ensemble();
         let head = active.head();
+        let mut kind = kind;
+        match &mut kind {
+            Kind::Trim { epoch, .. } | Kind::MarkReplay { epoch, .. } => *epoch = active.epoch,
+            Kind::Create { .. } => unreachable!("creation establishes the stream"),
+        }
         let required = match &kind {
             Kind::Trim {
                 through, bookmark, ..
@@ -647,8 +664,18 @@ impl Writer {
         epoch: Epoch,
         fallback: JournalError,
     ) -> JournalError {
+        if matches!(fallback, JournalError::Deleted) {
+            return fallback;
+        }
+        let managed = stream.active.lock().as_ref().is_some_and(|active| active.grant.lock().is_some());
+        if managed || stream.known_links().iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. })) {
+            return match self.chain_of(stream.id).await {
+                Ok(known) if known.chain.checkpoint().epoch > epoch => JournalError::Fenced { current: known.chain.checkpoint().epoch },
+                Ok(_) if matches!(fallback, JournalError::Conflict { .. } | JournalError::Trimmed { .. }) => fallback,
+                _ => JournalError::Unavailable,
+            };
+        }
         match fallback {
-            JournalError::Deleted => return fallback,
             JournalError::Fenced { current } => {
                 return self
                     .io
@@ -876,7 +903,7 @@ impl Journal for Writer {
             }
             let entries = records.into_iter().map(Entry::Ordinary).collect();
             match active.append_batch(at, entries).await {
-                Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. })) => {
+                Err(error @ (JournalError::Conflict { .. } | JournalError::Trimmed { .. } | JournalError::Fenced { .. })) => {
                     Err(self.authority(&stream, epoch, error).await)
                 }
                 result => result,

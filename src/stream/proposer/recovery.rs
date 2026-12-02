@@ -253,7 +253,7 @@ impl Recovery {
 
     /// Adopt the chosen history's links and append this seal's `Seal` link
     /// after them. `tip` is the digest of the chain tail's link.
-    pub(in crate::stream) fn adopt(&mut self, links: Vec<Link>, tip: Digest, close: bool) -> Result<()> {
+    pub(in crate::stream) fn adopt(&mut self, links: Vec<Link>, tip: Digest, close: bool, stabilize: bool) -> Result<()> {
         let contiguous = links
             .iter()
             .enumerate()
@@ -292,9 +292,15 @@ impl Recovery {
                     .with_replay(self.retained.replay, self.history.head);
             }
         }
+        let managed = links.iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. }));
+        if (stabilize && (close || closed.is_some())) || (managed && !stabilize) {
+            return Err(JournalError::Unavailable);
+        }
         let proposal = self.election.proposal;
         let identity = self.election.identity.clone();
-        let kind = if close && closed.is_none() {
+        let kind = if stabilize {
+            LinkKind::Stabilize { proposal, identity }
+        } else if close && closed.is_none() {
             LinkKind::Close { proposal, identity, floor: self.retained.floor }
         } else {
             LinkKind::Seal { proposal, identity }
@@ -366,7 +372,7 @@ impl Recovery {
             .iter()
             .chain(self.seal.iter())
             .rev()
-            .find(|link| link.at < at && matches!(link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. }))
+            .find(|link| link.at < at && matches!(link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. } | LinkKind::Stabilize { .. }))
             .map(|link| link.epoch)
     }
 
@@ -915,7 +921,7 @@ mod tests {
         let views = vec![(ENSEMBLE[0], view(0, 2)), (ENSEMBLE[2], view(0, 1))];
         let mut recovery = Recovery::choose(election(), views).unwrap();
         assert_eq!(recovery.source(), ENSEMBLE[0]);
-        recovery.adopt(links(), links()[1].digest(), false).unwrap();
+        recovery.adopt(links(), links()[1].digest(), false, false).unwrap();
         let named = recovery.named(ENSEMBLE);
         let incoming = [ENSEMBLE[0], ENSEMBLE[1], JOINER];
         assert_eq!(named, [ENSEMBLE, incoming]);
@@ -926,7 +932,7 @@ mod tests {
         let mut views = recovery.views().to_vec();
         views.push((JOINER, view(0, 2)));
         let mut recovery = Recovery::choose(election(), views).unwrap();
-        recovery.adopt(links(), links()[1].digest(), false).unwrap();
+        recovery.adopt(links(), links()[1].digest(), false, false).unwrap();
         assert!(recovery.quorate(&named));
         assert_eq!(
             recovery.ensemble(),

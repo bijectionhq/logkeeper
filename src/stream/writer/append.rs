@@ -45,6 +45,7 @@ type Observation = watch::Receiver<Option<Result<Lsn>>>;
 
 pub(super) struct Active {
     pub(super) epoch: Epoch,
+    pub(super) grant: Mutex<Option<journal_history::WriterGrant>>,
     pub(super) io: Arc<Io>,
     pub(super) stream: StreamId,
     /// The ensemble the seal synced: its lanes take the chosen history.
@@ -92,6 +93,7 @@ impl Active {
         let now = Instant::now();
         let active = Arc::new(Self {
             epoch: recovery.epoch,
+            grant: Mutex::new(journal_history::WriterGrant::from_links(recovery.links().iter().chain([&tip]))),
             io,
             stream: stream.id,
             ensemble,

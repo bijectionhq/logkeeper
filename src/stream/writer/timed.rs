@@ -99,6 +99,10 @@ impl Writer {
             // A replaced writer's original may have committed.
             Err(error) => return self.prove_timed_original(original).await.map_err(|_| error),
         };
+        // The staging format currently binds its reservation to the physical epoch.
+        if active.grant.lock().is_some() {
+            return self.prove_timed_original(original).await;
+        }
         let entry = match active.timed_entry(original) {
             Some(entry) => entry,
             None => {

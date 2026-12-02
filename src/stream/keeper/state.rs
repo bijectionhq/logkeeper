@@ -594,6 +594,16 @@ pub(super) fn decide(
     if let Some(decision) = decide_chain(state, keeper, keys, request) {
         return Ok(decision);
     }
+    if let Some(state) = state
+        && let Some(grant) = state.chain.as_ref().and_then(Chain::grant)
+        && !state.view.promised.as_ref().is_some_and(|(_, principal, proposal)| {
+            principal == identity && grant.holds(journal_history::grant_identity(identity, *proposal))
+        })
+        && (matches!(request, Request::Trim { .. } | Request::MarkReplay { .. })
+            || rules::installs_floor(&state.view, request))
+    {
+        return Ok(Decision::Reply(Reply::Refused(Refusal::Unauthorized)));
+    }
     let (plan, retained_bytes) = match state {
         Some(state) => (
             state.plan(keeper, request, identity, reader)?,
@@ -1014,12 +1024,12 @@ impl Stream {
             for link in &links[first..limit.max(first)] {
                 let link = &link.link;
                 let extra = match &link.kind {
-                    LinkKind::Seal { identity, .. } | LinkKind::Close { identity, .. } => identity.as_str().len(),
+                    LinkKind::Seal { identity, .. } | LinkKind::Close { identity, .. } | LinkKind::Stabilize { identity, .. } => identity.as_str().len(),
                     LinkKind::Reconfigure { admission, .. } => {
                         size_of_val(admission.path.as_slice())
                     }
                     LinkKind::Enroll { zone, .. } => zone.len(),
-                    LinkKind::Delete | LinkKind::Retire { .. } => 0,
+                    LinkKind::Delete | LinkKind::Retire { .. } | LinkKind::Grant(_) => 0,
                 };
                 link_bytes += size_of::<Entry>() + extra;
                 if link_bytes > PAGE_BYTES {
@@ -1244,6 +1254,7 @@ impl Stream {
             return Ok(Err(Refusal::Unauthorized));
         };
         let promise = view.promised.as_ref().expect("promised append");
+        let actor = base.grant().is_some().then(|| journal_history::grant_identity(&promise.1, promise.2));
         let mut scratch: Option<Chain> = None;
         let mut tail = view.tail;
         let mut extends = false;
@@ -1256,8 +1267,13 @@ impl Stream {
             let chain = scratch.as_ref().unwrap_or(base);
             match item {
                 Item::Record { at, stored, evidence } => {
+                    let logical = match chain.grant() {
+                        Some(grant) if actor.is_some_and(|actor| grant.holds(actor)) => grant.generation,
+                        Some(_) => return Ok(Err(Refusal::Unauthorized)),
+                        None => epoch,
+                    };
                     if *at <= tail && !extends {
-                        let same = self.same_record(*at, epoch, evidence.is_some(), stored, reader)?;
+                        let same = self.same_record(*at, logical, evidence.is_some(), stored, reader)?;
                         held = Some((*at, held.is_none_or(|(_, identical)| identical) && same));
                         continue;
                     }
@@ -1280,7 +1296,7 @@ impl Stream {
                         && !timed_entry_valid(
                             chain.stream(),
                             *at,
-                            epoch,
+                            logical,
                             stored,
                             evidence,
                             &chain.ensemble(chain.tail()),
@@ -1307,10 +1323,23 @@ impl Stream {
                         return Ok(Err(conflict));
                     }
                     let seal = match &link.kind {
-                        LinkKind::Seal { proposal, identity } => {
+                        LinkKind::Seal { proposal, identity } | LinkKind::Stabilize { proposal, identity } => {
                             Some((*identity == promise.1, *proposal == promise.2))
                         }
-                        _ => None,
+                        LinkKind::Grant(transition) => {
+                            if Some(transition.actor) != actor
+                                || transition.floor != view.floor || transition.bookmark != view.bookmark
+                            {
+                                return Ok(Err(conflict));
+                            }
+                            None
+                        }
+                        _ => {
+                            if chain.grant().is_some_and(|grant| !actor.is_some_and(|actor| grant.holds(actor))) {
+                                return Ok(Err(Refusal::Unauthorized));
+                            }
+                            None
+                        }
                     };
                     if !chain::link_under_promise(
                         link.epoch.0,
@@ -1323,13 +1352,12 @@ impl Stream {
                         return Ok(Err(Refusal::Unauthorized));
                     }
                     extends = true;
-                    scratch
-                        .get_or_insert_with(|| base.clone())
-                        .push(CertifiedLink {
-                            link: link.clone(),
-                            shares: Vec::new(),
-                        })
-                        .expect("validated reconfiguration");
+                    if scratch.get_or_insert_with(|| base.clone()).push(CertifiedLink {
+                        link: link.clone(),
+                        shares: Vec::new(),
+                    }).is_err() {
+                        return Ok(Err(conflict));
+                    }
                 }
             }
         }
@@ -1374,7 +1402,7 @@ impl Stream {
             .collect();
         let opening_namespace = self.opening_namespace();
         if opening_namespace && (floor != Lsn(1)
-            || links.iter().any(|link| matches!(link.kind, LinkKind::Delete | LinkKind::Close { .. })))
+            || links.iter().any(|link| matches!(link.kind, LinkKind::Delete | LinkKind::Close { .. } | LinkKind::Stabilize { .. } | LinkKind::Grant(_))))
         {
             return Ok(Err(Refusal::Unauthorized));
         }
@@ -1392,7 +1420,7 @@ impl Stream {
         }
         let promise = view.promised.as_ref().expect("promised sync");
         if links.iter().any(|link| {
-            matches!(&link.kind, LinkKind::Close { identity, proposal, .. }
+            matches!(&link.kind, LinkKind::Close { identity, proposal, .. } | LinkKind::Stabilize { identity, proposal }
                 if link.epoch == epoch && (*identity != promise.1 || *proposal != promise.2))
         }) {
             return Ok(Err(Refusal::Unauthorized));
@@ -1817,9 +1845,11 @@ impl Stream {
                 for item in items {
                     match item {
                         Item::Record { at, stored, evidence } if at > self.view.tail => {
+                            let logical = self.chain.as_ref().and_then(Chain::grant)
+                                .map_or(epoch, |grant| grant.generation);
                             self.push(
                                 at,
-                                Record::new(epoch, Payload::Pending(stored))
+                                Record::new(logical, Payload::Pending(stored))
                                     .with_timed(evidence.is_some()),
                             )?;
                         }

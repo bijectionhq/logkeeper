@@ -1392,7 +1392,7 @@ impl Engine {
         ) else {
             return Ok(Err(conflict()));
         };
-        if head.stream != stream
+        if chain.grant().is_some() || head.stream != stream
             || head.link != view.chain_head
             || head.link != view.chain_tail
             || chain.digest(head.link) != Some(head.digest)

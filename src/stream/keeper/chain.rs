@@ -120,7 +120,7 @@ mod implementation {
     use sha2::{Digest as _, Sha256};
 
     use journal_history::{
-        Anchor, Ensemble, Epoch, Genesis, LinkKind, Lsn, Member, Statement, StreamGenesis,
+        Anchor, Ensemble, Epoch, Genesis, LinkKind, Lsn, Member, Statement, StreamGenesis, WriterGrant, grant_identity,
     };
 
     use crate::stream::{
@@ -140,6 +140,7 @@ mod implementation {
         links: Vec<CertifiedLink>,
         digests: Vec<Digest>,
         close: Option<LinkIndex>,
+        grants: Vec<(LinkIndex, WriterGrant)>,
         // Only Reconfigure links change the placement.
         placements: Vec<(LinkIndex, Ensemble)>,
     }
@@ -167,6 +168,7 @@ mod implementation {
                 links: Vec::new(),
                 digests: Vec::new(),
                 close: None,
+                grants: Vec::new(),
                 placements: Vec::new(),
             })
         }
@@ -295,15 +297,56 @@ mod implementation {
             Some((close.at, floor))
         }
 
-        /// The epoch of the record at `at`: that of the last `Seal` link through
-        /// `through` positioned before it.
+        pub(crate) fn grant(&self) -> Option<WriterGrant> {
+            self.grants.last().map(|(_, grant)| *grant)
+        }
+
+        /// The application epoch certified for a record, independent of the voting ballot.
         pub(crate) fn epoch_of(&self, at: Lsn, through: LinkIndex) -> Option<Epoch> {
-            self.links
-                .iter()
-                .take(through.0 as usize)
-                .rev()
-                .find(|link| link.link.at < at && matches!(link.link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. }))
+            let end = self.links.partition_point(|link| link.link.at < at).min(through.0 as usize);
+            let grants = self.grants.partition_point(|(index, _)| index.0 <= end as u64);
+            if grants != 0 {
+                return Some(self.grants[grants - 1].1.generation);
+            }
+            self.links[..end].iter().rev()
+                .find(|link| matches!(link.link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. }))
                 .map(|link| link.link.epoch)
+        }
+
+        /// Validate a managed link using the same grant reducer as public proof verification.
+        fn next_grant(&self, link: &Link) -> io::Result<Option<WriterGrant>> {
+            let refused = || invalid("invalid writer grant link");
+            let current = self.grant();
+            let ballot = self.links.last().map_or(Epoch(0), |held| held.link.epoch);
+            match &link.kind {
+                LinkKind::Stabilize { .. } if !self.journal && self.close.is_none() && link.epoch > ballot => {
+                    let legacy = self.links.iter().rev().find_map(|held| match &held.link.kind {
+                        LinkKind::Seal { identity, proposal } => Some((held.link.epoch, grant_identity(identity, *proposal))),
+                        _ => None,
+                    });
+                    Ok(Some(current.unwrap_or(WriterGrant {
+                        generation: legacy.map_or(Epoch(0), | (epoch, _) | epoch),
+                        holder: legacy.map(|(_, holder)| holder),
+                        expires: None,
+                        release: None,
+                    })))
+                }
+                LinkKind::Grant(transition) if link.epoch == ballot && !self.links.iter().any(|held| {
+                    matches!(held.link.kind, LinkKind::Grant(prior) if prior.operation == transition.operation)
+                }) => {
+                    let actor = self.links.iter().rev().find_map(|held| match &held.link.kind {
+                        LinkKind::Stabilize { identity, proposal } => Some(grant_identity(identity, *proposal)),
+                        _ => None,
+                    });
+                    if actor != Some(transition.actor) {
+                        return Err(refused());
+                    }
+                    current.and_then(|grant| grant.apply(*transition, link.at)).map(Some).ok_or_else(refused)
+                }
+                LinkKind::Stabilize { .. } | LinkKind::Grant(_) => Err(refused()),
+                LinkKind::Seal { .. } | LinkKind::Close { .. } if current.is_some() => Err(refused()),
+                _ => Ok(None),
+            }
         }
 
         /// The first link above `index` whose position is at or below `at`
@@ -314,6 +357,7 @@ mod implementation {
         }
 
         pub(crate) fn push(&mut self, link: CertifiedLink) -> io::Result<()> {
+            let grant = self.next_grant(&link.link)?;
             if let LinkKind::Reconfigure { slot, member, .. } = &link.link.kind {
                 let mut ensemble = self.ensemble(self.tail());
                 *ensemble
@@ -324,6 +368,9 @@ mod implementation {
             if matches!(link.link.kind, LinkKind::Close { .. }) {
                 self.close = Some(link.link.index);
             }
+            if let Some(grant) = grant {
+                self.grants.push((link.link.index, grant));
+            }
             self.digests.push(link.link.digest());
             self.links.push(link);
             Ok(())
@@ -333,6 +380,7 @@ mod implementation {
         pub(crate) fn truncate(&mut self, index: LinkIndex) {
             self.links.truncate(index.0 as usize);
             self.close = self.close.filter(|close| *close <= index);
+            self.grants.truncate(self.grants.partition_point(|(held, _)| *held <= index));
             self.digests.truncate(index.0 as usize);
             self.placements
                 .truncate(self.placements.partition_point(|(at, _)| *at <= index));

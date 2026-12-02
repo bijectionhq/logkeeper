@@ -894,3 +894,90 @@ async fn h9_a_lone_survivor_serves_its_certified_head_but_not_its_uncertified_ta
         "a forged stored head does not verify: {survivors:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_grants_preserve_the_incumbent_across_a_losing_recovery_ballot() {
+    use journal_history::GrantChange;
+    use logkeeper::stream::writer::GrantOutcome;
+
+    let mut cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
+    let incumbent = cluster.journal(APP).unwrap();
+    // Use the same commissioned TLS principal with a different process nonce.
+    let stream = stream_with(&incumbent, 1).await;
+    let initial = incumbent.stabilize(stream).await.unwrap();
+    let renewed = GrantChange::Renew { expires: 100 };
+    let GrantOutcome::Applied(grant) = incumbent.change_grant(&initial, 1, renewed).await.unwrap() else {
+        panic!("the incumbent did not renew");
+    };
+    assert_eq!(grant.generation, E1);
+    assert!(grant.holds(incumbent.grant_actor()));
+
+    let [a, b, offline] = incumbent.ensemble(stream).await.unwrap();
+    cluster.stop(offline).await.unwrap();
+    cluster.partition(OTHER, b);
+    let settled = incumbent.grant_cut(stream).await.unwrap();
+    let tree = settled.proof().head.statement.head().unwrap();
+    let orphan = cluster.transport(OTHER).unwrap();
+    let prepare = Request::Seal {
+        stream,
+        epoch: Epoch(3),
+        proposal: 300,
+        chain_head: tree.link,
+        certified: None,
+    };
+    assert!(matches!(orphan.call(a, prepare).await, Ok(Reply::Sealed { .. })));
+    cluster.stop(a).await.unwrap();
+    cluster.restart(a).await.unwrap();
+    within(async {
+        while cluster.keeper_frontiers(a, stream).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    let candidate = cluster.journal(APP).unwrap();
+    let cut = candidate.stabilize(stream).await.unwrap();
+    assert_eq!(cut.grant(), grant);
+    assert_eq!(cut.prefix().through, Lsn(1));
+    let early = GrantChange::Acquire { elapsed: 50, expires: 200, handoff: None };
+    assert_eq!(candidate.change_grant(&cut, 2, early).await, Ok(GrantOutcome::Changed));
+    assert!(candidate.append(stream, E1, Lsn(2), vec![record("wrong writer")]).await.is_err());
+
+    assert_eq!(incumbent.resume_grant(stream, E1).await.unwrap(), Lsn(1));
+    assert_eq!(incumbent.append(stream, E1, Lsn(2), vec![record("still the writer")]).await, Ok(Lsn(2)));
+    let cut = incumbent.grant_cut(stream).await.unwrap();
+    assert_eq!(incumbent.change_grant(&cut, 1, renewed).await, Ok(GrantOutcome::Applied(grant)));
+    let (_, leaf) = incumbent.read_historical_record(cut.proof(), Lsn(2)).await.unwrap();
+    assert_eq!(leaf.writer_epoch, E1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_grants_consume_a_named_handoff_once_and_bind_new_records() {
+    use journal_history::{GrantChange, ReleasedGrant};
+    use logkeeper::stream::writer::GrantOutcome;
+
+    let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
+    let incumbent = cluster.journal(APP).unwrap();
+    let successor = cluster.journal(OTHER).unwrap();
+    let outsider = cluster.journal(OTHER).unwrap();
+    let stream = stream_with(&incumbent, 1).await;
+    let cut = incumbent.stabilize(stream).await.unwrap();
+    let release = GrantChange::Release(ReleasedGrant { token: 9, recipient: successor.grant_actor() });
+    assert!(matches!(incumbent.change_grant(&cut, 10, release).await, Ok(GrantOutcome::Applied(_))));
+    let cut = outsider.stabilize(stream).await.unwrap();
+    let claim = GrantChange::Acquire { elapsed: 0, expires: 90, handoff: Some(9) };
+    assert_eq!(outsider.change_grant(&cut, 11, claim).await, Ok(GrantOutcome::Changed));
+    let cut = successor.stabilize(stream).await.unwrap();
+    let GrantOutcome::Applied(grant) = successor.change_grant(&cut, 12, claim).await.unwrap() else {
+        panic!("the named successor did not acquire the writer grant");
+    };
+    assert_eq!(grant.generation, Epoch(2));
+    assert!(grant.holds(successor.grant_actor()));
+    assert_eq!(grant.release, None);
+    let cut = successor.grant_cut(stream).await.unwrap();
+    assert_eq!(successor.change_grant(&cut, 12, claim).await, Ok(GrantOutcome::Applied(grant)));
+    assert_eq!(successor.change_grant(&cut, 13, claim).await, Ok(GrantOutcome::Changed));
+    assert_eq!(successor.append(stream, Epoch(2), Lsn(2), vec![record("successor")]).await, Ok(Lsn(2)));
+    let cut = successor.grant_cut(stream).await.unwrap();
+    let (_, leaf) = successor.read_historical_record(cut.proof(), Lsn(2)).await.unwrap();
+    assert_eq!(leaf.writer_epoch, Epoch(2));
+    assert_eq!(incumbent.resume_grant(stream, E1).await, Err(JournalError::Fenced { current: Epoch(2) }));
+}
