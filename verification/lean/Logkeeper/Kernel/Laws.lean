@@ -2397,3 +2397,348 @@ theorem read_committed {g : Genesis} {s : System Payload}
   exact ⟨Keeper.committedLog image, keeper_cut_committed (member := ⟨keeper, 0⟩) reached alive, exactPage⟩
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private def observeSnapshot (image : Sigma Payload) (afterLink : Nat) : Observe.Sample :=
+  ⟨image.log.length, image.cut, image.floor, image.promised, image.synced,
+    (Keeper.committedEnd image).isSome, Keeper.retainedBytes (Keeper.committedLog image) image.floor,
+    (links image.log).drop afterLink⟩
+
+private def Observe.Sample.onWire (sample : Observe.Sample) (idleMs : Nat) : KReply Payload :=
+  .observed sample.len sample.cut sample.floor sample.promised sample.synced sample.ended
+    sample.retainedBytes idleMs sample.links
+
+/-- The scan uses fields from one actual Observe delivery. Keepers can lose
+the returned image while the response is in transit. -/
+theorem observed_receipt {g : Genesis} {s : System Payload} {d : Delivery Payload} {afterLink : Nat}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered) (caller : Option Ballot)
+    (sent : d.message.request = .observe caller afterLink) (sample : Observe.Sample)
+    (answer : d.answer = sample.onWire d.message.context.idleMs) :
+    ∃ (before : System Payload) (image : Sigma Payload),
+      Reachable g before ∧ before.images d.message.context.keeper = .live image ∧
+        sample = observeSnapshot image afterLink ∧
+        Steps g (before.deliver d.message) s := by
+  obtain ⟨before, atDelivery, _, actual, later⟩ := delivery_origin reached recorded
+  have observed : (Keeper.step (before.images d.message.context.keeper) d.message.request
+      d.message.context).2.1 = sample.onWire d.message.context.idleMs := by
+    change (Delivery.step d.message (before.images d.message.context.keeper)).answer = _
+    rw [← actual]
+    exact answer
+  cases live : before.images d.message.context.keeper with
+  | live image =>
+      refine ⟨before, image, atDelivery, live, ?_, later⟩
+      cases sample
+      simp only [live, sent, Keeper.step, Keeper.stepWithGuard, Keeper.observe, Observe.Sample.onWire,
+        KReply.observed.injEq, true_and] at observed
+      rcases observed with ⟨len, cut, floor, promised, synced, ended, retained, exactLinks⟩
+      simp only [observeSnapshot, Observe.Sample.mk.injEq]
+      exact ⟨len.symm, cut.symm, floor.symm, promised.symm, synced.symm, ended.symm,
+        retained.symm, exactLinks.symm⟩
+  | absent | gone | departed =>
+      rw [live, sent] at observed
+      cases sample <;> contradiction
+
+omit [DecidableEq Payload] in
+private theorem reconstruct_cut_chain {g : Genesis} {image : Sigma Payload} {known : List (Entry Payload)}
+    (validImage : ValidHistory g image.log) (validKnown : ValidHistory g known)
+    (fits : image.cut ≤ image.log.length)
+    (comparable : known <+: Keeper.committedLog image ∨ Keeper.committedLog image <+: known) :
+    Observe.committedChain (links known) (observeSnapshot image (links known).length) =
+      links (Keeper.committedLog image) := by
+  let c := Keeper.committedLog image
+  let suffix := (links image.log).drop (links known).length
+  have cLength : c.length = image.cut := by simp [c, Keeper.committedLog, Nat.min_eq_left fits]
+  change (((links known ++ suffix).zipIdx.takeWhile (fun link => decide (link.1.at + link.2 < image.cut))).map
+    Prod.fst) = links c
+  by_cases within : (links known).length ≤ (links c).length
+  · have agreed : links known <+: links c := by
+      rcases comparable with first | second
+      · exact links_prefix first
+      · have shared := links_prefix second
+        exact (shared.eq_of_length (Nat.le_antisymm shared.length_le within)).symm ▸ List.prefix_rfl
+    have accepted := agreed.trans (links_prefix (List.take_prefix image.cut image.log))
+    change links known <+: links image.log at accepted
+    have exactLinks := List.prefix_iff_eq_take.mp accepted
+    have full : links known ++ suffix = links image.log :=
+      (congrArg (· ++ suffix) exactLinks).trans (List.take_append_drop _ _)
+    rw [full]
+    exact validImage.links_at_cut image.cut
+  · have shared : c <+: known := by
+      rcases comparable with tooShort | longEnough
+      · exact False.elim (within (links_prefix tooShort).length_le)
+      · exact longEnough
+    have readKnown := validKnown.links_at_cut image.cut
+    rw [← cLength, ← List.prefix_iff_eq_take.mp shared] at readKnown
+    have less : ((links known).zipIdx.takeWhile (fun link =>
+        decide (link.1.at + link.2 < image.cut))).length < (links known).length := by
+      have count := congrArg List.length readKnown
+      simp only [List.length_map, cLength] at count
+      change ((links known).zipIdx.takeWhile (System.linkInCut image.cut)).length < (links known).length
+      rw [count]
+      exact Nat.lt_of_not_ge within
+    rw [List.zipIdx_append, List.takeWhile_append]
+    rw [← cLength]
+    split
+    · rename_i all
+      have impossible : ((links known).zipIdx.takeWhile (fun link =>
+          decide (link.1.at + link.2 < image.cut))).length = (links known).length := by
+        simpa only [cLength, List.length_zipIdx] using all
+      exact False.elim (Nat.ne_of_lt less impossible)
+    · exact readKnown
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private def ObservedFrom (s : System Payload) (known : List Link) (keeper : KeeperId)
+    (sample : Observe.Sample) : Prop :=
+  ∃ d ∈ s.delivered, d.message.context.keeper = keeper ∧
+    (∃ caller, d.message.request = .observe caller known.length) ∧
+    d.answer = sample.onWire d.message.context.idleMs
+
+/-- A selected source has one committed cut from one real atomic sample,
+including on a reader starting with a committed but stale known chain. -/
+theorem observed_view_at_cut {g : Genesis} {s : System Payload} {known : List (Entry Payload)}
+    (reached : Reachable g s) (knownCommitted : Committed g s known)
+    (caller : Option Ballot) (keeper : KeeperId) (sample : Observe.Sample)
+    (source : ObservedFrom s (links known) keeper sample) :
+    let view := Observe.view (links known) caller sample
+    ∃ (before : System Payload) (image : Sigma Payload) (history : List (Entry Payload)),
+      Reachable g before ∧ before.images keeper = .live image ∧
+      history = Keeper.committedLog image ∧ Committed g s history ∧
+      view.cut = history.length ∧ view.head = (records history).length ∧
+      view.floor = image.floor ∧
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+  obtain ⟨d, recorded, route, ⟨requested, sent⟩, answered⟩ := source
+  obtain ⟨before, image, earlier, arrived, sampled, retained⟩ :=
+    observed_receipt reached recorded requested sent sample answered
+  have installed := (reach_copies_valid earlier).1 d.message.context.keeper image arrived
+  have fits := reach_copies_agree earlier d.message.context.keeper
+  rw [arrived] at fits
+  let history := Keeper.committedLog image
+  obtain ⟨b, chosen⟩ := keeper_cut_committed (member := d.message.context.member) earlier arrived
+  have copied : Chosen g (before.deliver d.message) b history :=
+    chosen_of_deliveries (List.subset_cons_self _ _) chosen
+  have original := committed_stable ⟨b, copied⟩ retained
+  have compared := one_history reached knownCommitted original
+  have exactChain := reconstruct_cut_chain installed.2 (committed_valid reached knownCommitted)
+    fits.cutFits compared
+  have cut : history.length = image.cut := by
+    simp [history, Keeper.committedLog, Nat.min_eq_left fits.cutFits]
+  have count := entry_count history
+  refine ⟨before, image, history, earlier, route ▸ arrived, rfl, original, ?_, ?_, ?_, ?_⟩
+  · rw [sampled]
+    exact cut.symm
+  · rw [sampled]
+    change image.cut - (Observe.committedChain (links known)
+      (observeSnapshot image (links known).length)).length = _
+    rw [exactChain, ← cut, ← count]
+    change (records history).length + (links history).length - (links history).length =
+      (records history).length
+    exact Nat.add_sub_cancel _ _
+  · rw [sampled]
+    rfl
+  · rw [sampled]
+    intro mine
+    cases caller with
+    | none => contradiction
+    | some b =>
+        refine ⟨b, rfl, ?_⟩
+        simp only [Observe.view, Option.any_some, Bool.and_eq_true, beq_iff_eq,
+          observeSnapshot] at mine
+        exact mine.1
+
+theorem acknowledged_committed_cut {g : Genesis} {s : System Payload} {known : List (Entry Payload)}
+    (reached : Reachable g s) (knownCommitted : Committed g s known)
+    {state : Observe.State} (knows : state.known = links known) (keeper : KeeperId) (view : Observe.View)
+    (answered : Observe.acknowledged state = some (keeper, view))
+    (receipts : ∀ keeper sample, Observe.samples state keeper = some sample →
+      ObservedFrom s state.known keeper sample) :
+    ∃ history, Committed g s history ∧ view.cut = history.length ∧
+      view.head = (records history).length ∧ view.mine = false := by
+  obtain ⟨sample, sampled, computed⟩ := Observe.acknowledged_origin state keeper view answered
+  have source := receipts keeper sample sampled
+  rw [knows] at source computed
+  obtain ⟨_, _, history, _, _, _, committed, cut, head, _, _⟩ :=
+    observed_view_at_cut reached knownCommitted none keeper sample source
+  exact ⟨history, committed, computed ▸ cut, computed ▸ head, computed ▸ rfl⟩
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem chosen_outgoing_quorum {g : Genesis} {s : System Payload}
+    {b : Ballot} {basis : List (Entry Payload)} {next : Entry Payload}
+    (chosen : Chosen g s b (basis ++ [next])) :
+    Quorum (members (gov g basis basis.length)) (fun member => s.Holds b member (basis ++ [next])) := by
+  generalize equation : basis ++ [next] = history at chosen
+  cases chosen with
+  | empty => simp at equation
+  | @extend previous current tail entry prior ordered evidence =>
+      have antecedent := congrArg List.dropLast equation
+      simp only [List.dropLast_concat] at antecedent
+      subst tail
+      exact evidence _ (equation ▸ outgoing_voters g basis next)
+
+/-- The reply set names every ensemble it finds by probing. Each usable lane
+identifies a live image sampled during this call. -/
+def DiscoverySamples (g : Genesis) (since : System Payload) (known : List (Entry Payload))
+    (replies : List (List Link)) : Prop :=
+  ∀ ensemble ∈ namedEnsembles g (links known) replies,
+    Quorum (members ensemble) (fun member =>
+      ∃ (found : System Payload) (image : Sigma Payload), Steps g since found ∧
+        found.keepers member = .live image ∧
+        (links image.log).drop (links known).length ∈ replies)
+
+private theorem follow_chosen_configurations {g : Genesis} {since : System Payload}
+    {known : List (Entry Payload)} {replies : List (List Link)}
+    (reached : Reachable g since) (scanned : DiscoverySamples g since known replies)
+    {basis : List (Entry Payload)} (bound : known <+: basis)
+    (basisNamed : gov g basis basis.length ∈ namedEnsembles g (links known) replies)
+    (tail : List (Entry Payload)) (committed : Committed g since (basis ++ tail)) :
+    gov g (basis ++ tail) (basis ++ tail).length ∈ namedEnsembles g (links known) replies := by
+  induction tail generalizing basis with
+  | nil => simpa using basisNamed
+  | cons entry rest ih =>
+      let extended := basis ++ [entry]
+      have extendedPrefix : extended <+: basis ++ entry :: rest := by
+        rw [← List.singleton_append, ← List.append_assoc]
+        exact List.prefix_append _ _
+      obtain ⟨ballot, choice⟩ := committed.prefix extendedPrefix
+      have quorum := chosen_outgoing_quorum choice
+      obtain ⟨member, _, held, found, image, steps, alive, named⟩ :=
+        quorum_overlap quorum (scanned _ basisNamed)
+      have sampled : Reachable g found := ⟨reached.1, reached.2.append steps⟩
+      have advanced := chosen_of_deliveries steps.deliveries_mono choice
+      have historic : found.Holds ballot member extended := by
+        obtain ⟨log, ⟨delivery, seen, vote⟩, included⟩ := held
+        exact ⟨log, ⟨delivery, steps.deliveries_mono seen, vote⟩, included⟩
+      have stored := surviving_voter_holds sampled advanced historic alive
+      have knownPart := bound.trans (List.prefix_append basis [entry])
+      have extendedNamed := gov_named (g := g) knownPart stored named
+      simpa only [extended, List.append_assoc, List.singleton_append] using
+        ih knownPart extendedNamed (by simpa only [extended, List.append_assoc, List.singleton_append] using committed)
+
+/-- A reader starting with a committed chain can discover any configuration
+already chosen at invocation. Intersect each surveyed quorum with the
+outgoing quorum for the next chosen entry, using accepted links for discovery. -/
+theorem observe_discovers_committed {g : Genesis} {since : System Payload}
+    {known history : List (Entry Payload)} {replies : List (List Link)}
+    (reached : Reachable g since) (committed : Committed g since history)
+    (knownBound : known <+: history) (scanned : DiscoverySamples g since known replies) :
+    gov g history history.length ∈ namedEnsembles g (links known) replies := by
+  obtain ⟨tail, rfl⟩ := knownBound
+  apply follow_chosen_configurations reached scanned List.prefix_rfl _ tail committed
+  simp [gov, namedEnsembles]
+
+end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.System
+
+open Keeper DurableAcceptor
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Every ranked snapshot in a first-round election is from a strictly
+earlier ballot. An identical resumed installation uses a different path. -/
+theorem fresh_promise_snapshot_older {g : Genesis} {s : System Payload}
+    {b vote : Ballot} {delivery : Delivery Payload} {image : Sigma Payload}
+    (reached : Reachable g s) (fresh : s.seed b = none)
+    (promise : s.PromisedCopy b delivery image) (synced : image.synced = some vote) :
+    vote.epoch < b.epoch := by
+  obtain ⟨recorded⟩ := reachable_acceptors reached
+  let keeper := delivery.message.context.keeper
+  have reply := recorded.replies b delivery image promise
+  have snapshot : sigmaVote image = some ⟨vote, image.log⟩ := by simp [sigmaVote, synced]
+  have sound := DurableAcceptor.reachable_sound (recorded.reachable keeper)
+  obtain ⟨witnessed, ordered⟩ := sound.replyFaithful b (sigmaVote image) ⟨vote, image.log⟩ reply snapshot
+  rcases Nat.lt_or_eq_of_le ordered.1 with before | same
+  · exact before
+  · have equalBallot := ordered.2 same
+    have voteAt : s.VotesAt keeper vote image.log :=
+      (recorded.votes keeper ⟨vote, image.log⟩).mp witnessed
+    obtain ⟨seed, installed, _, _⟩ :=
+      votes_follow_issuer (member := ⟨keeper, 0⟩) reached voteAt
+    change vote = b at equalBallot
+    rw [equalBallot, fresh] at installed
+    contradiction
+
+theorem promise_snapshot_valid {g : Genesis} {s : System Payload}
+    {b : Ballot} {delivery : Delivery Payload} {image : Sigma Payload}
+    (reached : Reachable g s) (promise : s.PromisedCopy b delivery image) : ValidHistory g image.log := by
+  obtain ⟨before, atDelivery, _, actual, _⟩ := delivery_origin reached promise.1
+  have live : before.images delivery.message.context.keeper = .live image := by
+    change (Delivery.step delivery.message (before.images delivery.message.context.keeper)).before = _
+    rw [← actual]
+    exact promise.2.2.1
+  exact ((reach_copies_valid atDelivery).1 _ _ live).2
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem final_epoch_bounds_links {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) :
+    ∀ link ∈ links history, ∃ last, chainEpoch (links history) = some last ∧ link.epoch ≤ last := by
+  induction valid with
+  | empty => intro link included; exact False.elim (List.not_mem_nil included)
+  | @append history entry earlier admitted prior =>
+      intro link included
+      cases entry with
+      | record payload =>
+          have same : links (history ++ [Entry.record payload]) = links history := by
+            rw [links_append]
+            exact List.append_nil _
+          rw [same] at included ⊢
+          exact prior link included
+      | link new =>
+          have joined : links (history ++ [Entry.link new]) = links history ++ [new] := links_append _ _
+          have newest : chainEpoch (links (history ++ [Entry.link new])) = some new.epoch := by
+            rw [joined]
+            simp [chainEpoch]
+          refine ⟨new.epoch, newest, ?_⟩
+          rw [joined] at included
+          rcases List.mem_append.mp included with old | latest
+          · obtain ⟨last, epoch, age⟩ := prior link old
+            apply Nat.le_trans age
+            have checked : ValidNext g history new := of_decide_eq_true admitted
+            cases new <;> simp [ValidNext, ValidLink, epoch, Link.epoch] at checked ⊢
+            · exact Nat.le_of_lt checked.2
+            · exact Nat.le_of_eq checked.2.1
+            · exact Nat.le_of_eq checked.2.1
+          · exact (List.mem_singleton.mp latest) ▸ Nat.le_refl new.epoch
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem ValidHistory.new_seal_has_no_reused_link {g : Genesis} {history : List (Entry Payload)}
+    {b : Ballot} (valid : ValidHistory g history) (fresh : ValidNext g history (ownSeal b history)) :
+    (links history).any (Link.isSeal b) = false := by
+  cases all : (links history).any (Link.isSeal b) with
+  | false => rfl
+  | true =>
+      obtain ⟨link, included, stamp⟩ := List.any_eq_true.mp all
+      have stampEpoch : link.epoch = b.epoch := by
+        cases link <;> simp [Link.isSeal, Link.epoch] at stamp ⊢
+        exact stamp.1
+      obtain ⟨last, epoch, age⟩ := final_epoch_bounds_links valid link included
+      have newer : last < b.epoch := by
+        simpa [ownSeal, epoch] using fresh.2
+      omega
+
+end Logkeeper.Kernel.System
