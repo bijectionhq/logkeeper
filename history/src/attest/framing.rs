@@ -90,6 +90,10 @@ pub(crate) const ANCHOR: &[u8] = b"logkeeper/journal\0";
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const ROSTER: &[u8] = b"logkeeper/roster\0";
 #[cfg(not(verus_keep_ghost))]
+pub(crate) const CERTIFICATE: &[u8] = b"logkeeper/certificate/v1\0";
+#[cfg(not(verus_keep_ghost))]
+pub(crate) const CERTIFIED_LINK: &[u8] = b"logkeeper/certified-link/v1\0";
+#[cfg(not(verus_keep_ghost))]
 pub(crate) const AUTHORITY: &[u8] = b"logkeeper/authority/v1\0";
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const CUT: &[u8] = b"logkeeper/cut/v1\0";

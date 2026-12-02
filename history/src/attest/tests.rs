@@ -552,7 +552,19 @@ fn control_nv16_domains_are_prefix_free() {
     use super::framing::*;
 
     let domains = [
-        COMMITTED, LEAF, LINK, GENESIS, ANCHOR, ROUND, ROSTER, AUTHORITY, CUT, INCLUSION, ARCHIVE,
+        COMMITTED,
+        LEAF,
+        LINK,
+        GENESIS,
+        ANCHOR,
+        ROUND,
+        ROSTER,
+        CERTIFICATE,
+        CERTIFIED_LINK,
+        AUTHORITY,
+        CUT,
+        INCLUSION,
+        ARCHIVE,
         STAMP,
     ];
     for (i, domain) in domains.iter().enumerate() {
@@ -562,6 +574,34 @@ fn control_nv16_domains_are_prefix_free() {
             assert!(!domain.starts_with(other) && !other.starts_with(domain));
         }
     }
+}
+
+#[test]
+fn standalone_certificates_round_trip_and_reject_misframing() {
+    let archive = Fixture::new(3).archived();
+    let certificate = archive.cut.proof.head;
+    let certified_link = archive.cut.authority.links.last().unwrap();
+    let mut certificate_bytes = certificate.bytes().unwrap();
+    let mut link_bytes = certified_link.bytes().unwrap();
+
+    assert_eq!(Certificate::decode(&certificate_bytes), Ok(certificate));
+    assert_eq!(&CertifiedLink::decode(&link_bytes).unwrap(), certified_link);
+    assert_eq!(Certificate::decode(&link_bytes), Err(ProofError::Encoding));
+    assert_eq!(
+        CertifiedLink::decode(&certificate_bytes),
+        Err(ProofError::Encoding)
+    );
+
+    certificate_bytes.push(0);
+    link_bytes.push(0);
+    assert_eq!(
+        Certificate::decode(&certificate_bytes),
+        Err(ProofError::Encoding)
+    );
+    assert_eq!(
+        CertifiedLink::decode(&link_bytes),
+        Err(ProofError::Encoding)
+    );
 }
 
 #[test]

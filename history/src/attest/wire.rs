@@ -1,6 +1,8 @@
 //! Transport framing for raw proof objects. Decode only checks the format.
 //! The verifier authenticates each decoded proof against a local anchor.
-use super::framing::{ARCHIVE, AUTHORITY, CUT, INCLUSION, finished, strip_tag};
+use super::framing::{
+    ARCHIVE, AUTHORITY, CERTIFICATE, CERTIFIED_LINK, CUT, INCLUSION, finished, strip_tag,
+};
 use crate::encoding::{Take, put_u8, put_u32, put_u64};
 use crate::kernel::Genesis;
 use crate::{Digest, Lsn, ProofError, Share};
@@ -47,20 +49,77 @@ fn take_shares(input: &mut Take<'_>) -> Result<Vec<Share>, ProofError> {
     (0..input.u8()?).map(|_| Share::take(input)).collect()
 }
 
+impl Certificate {
+    pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
+        let mut out = CERTIFICATE.to_vec();
+        self.put(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
+        let mut input = Take::new(strip_tag(bytes, CERTIFICATE).ok_or(ProofError::Encoding)?);
+        let certificate = Self::take(&mut input)?;
+        if !finished(input.remaining()) {
+            return Err(ProofError::Encoding);
+        }
+        Ok(certificate)
+    }
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
+        put_bytes(out, &self.statement.bytes())?;
+        put_shares(out, &self.shares)
+    }
+
+    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+        Ok(Self {
+            statement: Committed::decode(input.long()?)?,
+            shares: take_shares(input)?,
+        })
+    }
+}
+
+impl CertifiedLink {
+    pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
+        let mut out = CERTIFIED_LINK.to_vec();
+        self.put(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
+        let mut input = Take::new(strip_tag(bytes, CERTIFIED_LINK).ok_or(ProofError::Encoding)?);
+        let link = Self::take(&mut input)?;
+        if !finished(input.remaining()) {
+            return Err(ProofError::Encoding);
+        }
+        Ok(link)
+    }
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
+        put_bytes(out, &self.link.bytes()?)?;
+        out.extend_from_slice(&self.root);
+        put_shares(out, &self.shares)
+    }
+
+    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+        Ok(Self {
+            link: Link::decode(input.long()?)?,
+            root: input.array()?,
+            shares: take_shares(input)?,
+        })
+    }
+}
+
 impl CertifiedCut {
     fn put(&self, out: &mut Vec<u8>) -> Result<(), ProofError> {
-        put_bytes(out, &self.head.statement.bytes())?;
-        put_shares(out, &self.head.shares)?;
+        self.head.put(out)?;
         put_u64(out, self.end.0);
         out.extend_from_slice(&self.root);
         put_path(out, &self.path)
     }
 
     fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
-        let statement = Committed::decode(input.long()?)?;
-        let shares = take_shares(input)?;
         Ok(Self {
-            head: Certificate { statement, shares },
+            head: Certificate::take(input)?,
             end: Lsn(input.u64()?),
             root: input.array()?,
             path: input.path()?,
@@ -71,22 +130,14 @@ impl CertifiedCut {
 fn put_links(out: &mut Vec<u8>, links: &[CertifiedLink]) -> Result<(), ProofError> {
     put_count(out, links.len())?;
     for link in links {
-        put_bytes(out, &link.link.bytes()?)?;
-        out.extend_from_slice(&link.root);
-        put_shares(out, &link.shares)?;
+        link.put(out)?;
     }
     Ok(())
 }
 
 fn take_links(input: &mut Take<'_>) -> Result<Vec<CertifiedLink>, ProofError> {
     (0..input.u32()?)
-        .map(|_| {
-            Ok(CertifiedLink {
-                link: Link::decode(input.long()?)?,
-                root: input.array()?,
-                shares: take_shares(input)?,
-            })
-        })
+        .map(|_| CertifiedLink::take(input))
         .collect()
 }
 
