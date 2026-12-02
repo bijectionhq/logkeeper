@@ -474,6 +474,31 @@ theorem project_confirmed_view_exact {g : Genesis} {s : System Logkeeper.Contrac
     {view with mine := (projectSeal s history).any (fun (_, owner) => decide (owner = session.holder)) && session.authorized}
     floor size retainedFloor metadata rfl
 
+/-- The driver's selected reply identifies a committed view at a concrete
+position during Head, including the session ownership at that position. -/
+theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    (matched : timeline.ReadMatches invocation response reader)
+    {known : List (Entry Logkeeper.Contract.Bytes)} (knows : reader.known = links known)
+    (knownCommitted : Committed g (abs (timeline.state invocation)) known)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed reader caller target = some (keeper, view))
+    (session : Logkeeper.Contract.Session)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length) :
+    ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
+      let state := abs (timeline.state position)
+      let history := Keeper.committedLog image
+      invocation ≤ position ∧ position < response ∧ state.images keeper = .live image ∧
+      Committed g state history ∧ view.cut = history.length ∧
+      projectConfirmedView state history session view =
+        Logkeeper.Contract.Spec.view (projectLive state history image.floor) session := by
+  obtain ⟨position, image, started, returned, live, committed, cut, head, floor, metadata⟩ :=
+    timeline.confirmed_at bounded matched knows knownCommitted answered
+  have positionBound := Nat.le_trans (Nat.le_of_lt returned) bounded
+  have reached := impl_laws (timeline.reached positionBound)
+  exact ⟨position, image, started, returned, live, committed, cut,
+    project_confirmed_view_exact reached committed session sizeAgrees view image.floor head floor metadata⟩
+
 /-- A page of a committed cut admits the exact requested byte slice, including
 the terminal size when the cut contains End. -/
 theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
@@ -529,6 +554,45 @@ theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
     simp [Logkeeper.Contract.Spec.permits, projection, returned, exactView]
   refine ⟨?_, by simp [outsideAdoption]⟩
   simp [Logkeeper.Contract.ordinary, whole, op, covers, permits, Logkeeper.Contract.guarded, inert]
+
+/-- A published Seal installs its ballot at the inherited head. A higher
+Seal can also close the preceding block of adopted mutations. -/
+theorem projected_seal_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (live : Logkeeper.Contract.Live) (ballot : Ballot) (policy : Guard)
+    (projection : frame.before.state.stream = .live live)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (canSeal : ∀ current owner, live.sealed = some (current, owner) →
+      current < ballot.epoch ∨ (current = ballot.epoch ∧ owner = holder ballot))
+    (op : frame.work.call.op = .mut (.seal ballot.epoch (guard policy)))
+    (returned : frame.work.call.result = .ok (.position live.head))
+    (acknowledged : Logkeeper.Contract.ackLower x.calls frame.work.call ≤ live.head)
+    (whole : frame.atom = .whole)
+    (after : frame.after.state = frame.before.state.install
+      (.live {live with sealed := some (ballot.epoch, holder ballot)}) frame.work.call)
+    (closesAdoption : ∀ lower, frame.before.state.adoptingBefore = some lower → lower < ballot.epoch) :
+    frame.Ordinary x := by
+  have fence : (live.sealed.any fun authority =>
+      Logkeeper.Contract.Spec.Scalar.sealRefuses authority.1 ballot.epoch
+        (decide (authority.2 = holder ballot))) = false := by
+    cases sealed : live.sealed with
+    | none => rfl
+    | some authority =>
+      obtain ⟨current, owner⟩ := authority
+      rcases canSeal current owner sealed with newer | ⟨same, owned⟩
+      · simp [Logkeeper.Contract.Spec.Scalar.sealRefuses, Nat.not_lt_of_ge (Nat.le_of_lt newer),
+          Ne.symm (Nat.ne_of_lt newer)]
+      · simp [Logkeeper.Contract.Spec.Scalar.sealRefuses, same, owned]
+  have base : Logkeeper.Contract.ordinary x.limits x.calls frame.before.state frame.work.call frame.atom =
+      some frame.after.state := by
+    simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, Logkeeper.Contract.Spec.decide,
+      Logkeeper.Contract.Spec.sealRefusals, authorized, fence, Logkeeper.Contract.Spec.rejectWhen,
+      Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Spec.decideWith, requester,
+      Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck, Nat.ble_eq.mpr acknowledged, after]
+  refine ⟨base, fun lower pending => ⟨?_, ?_⟩⟩
+  · simp [Logkeeper.Contract.Call.sealEpoch, op, Nat.blt_eq.mpr (closesAdoption lower pending)]
+  · simp [after, Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch,
+      Logkeeper.Contract.Stream.sealed, op]
 
 /-- A published trim advances just the projected floor under the same
 confirmed writer, even after the history has reached its terminal size. -/
