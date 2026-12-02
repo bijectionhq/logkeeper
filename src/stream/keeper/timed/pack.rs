@@ -5,16 +5,16 @@ use std::{
     path::Path,
 };
 
-use super::{MAX_TIMED_PAYLOAD, ORIGIN_BYTES, SAMPLE_BYTES, Staging, TimedOrigin, TimedSample};
+use super::Staging;
+use crate::stream::timed::{MAX_TIMED_PAYLOAD, ORIGIN_BYTES, SAMPLE_BYTES, TimedOrigin, TimedSample};
 use crate::stream::keeper::{durability::sync_file, wal::atomic_file};
 use crate::stream::{codec::invalid, wire::StreamId};
 use journal_contract::Epoch;
 
-const LEGACY_MAGIC: &[u8; 8] = b"LKTMBAT1";
 const MAGIC: &[u8; 8] = b"LKTMBAT2";
 const HEADER_BYTES: u64 = 12;
 const SAMPLE_RECORD_BYTES: usize = 16 + SAMPLE_BYTES;
-const PAYLOAD_HEADER_BYTES: u64 = ORIGIN_BYTES as u64 + 4;
+const PAYLOAD_HEADER_BYTES: u64 = ORIGIN_BYTES as u64 + 8 + 4;
 pub(super) const STAGE_OVERHEAD: usize = PAYLOAD_HEADER_BYTES as usize + SAMPLE_RECORD_BYTES;
 
 pub(super) struct Slot {
@@ -30,14 +30,13 @@ impl Slot {
         self.origin
     }
 
-    fn charge(&self, packed_ballot: bool) -> u64 {
-        payload_header_bytes(packed_ballot) + u64::from(self.length) + SAMPLE_RECORD_BYTES as u64
+    fn charge(&self) -> u64 {
+        STAGE_OVERHEAD as u64 + u64::from(self.length)
     }
 }
 
 pub(super) struct Pack {
     slots: BTreeMap<StreamId, Slot>,
-    packed_ballot: bool,
     retained: u64,
     stale: u64,
     pub retired: Vec<StreamId>,
@@ -52,9 +51,8 @@ impl Pack {
         reader.read_exact(&mut header)?;
         let (magic, count) = header.split_at(MAGIC.len());
         let count = u32::from_be_bytes(count.try_into().unwrap());
-        let packed_ballot = magic == MAGIC;
-        if (magic != LEGACY_MAGIC && !packed_ballot) || count == 0
-            || u64::from(count) > file_length / payload_header_bytes(packed_ballot)
+        if magic != MAGIC || count == 0
+            || u64::from(count) > file_length / PAYLOAD_HEADER_BYTES
         {
             return Err(invalid("invalid timed stage pack header"));
         }
@@ -65,18 +63,16 @@ impl Pack {
             reader.read_exact(&mut raw)?;
             let origin =
                 TimedOrigin::decode(&raw).ok_or_else(|| invalid("invalid timed stage origin"))?;
-            let ballot = if packed_ballot {
-                let mut raw = [0; 8];
-                reader.read_exact(&mut raw)?;
-                Epoch(u64::from_be_bytes(raw))
-            } else {
-                origin.original.epoch
-            };
-            if ballot < origin.original.epoch { return Err(invalid("invalid timed stage ballot")); }
+            let mut ballot = [0; 8];
+            reader.read_exact(&mut ballot)?;
+            let ballot = Epoch(u64::from_be_bytes(ballot));
+            if ballot < origin.original.epoch {
+                return Err(invalid("invalid timed stage ballot"));
+            }
             let mut length = [0; 4];
             reader.read_exact(&mut length)?;
             let length = u32::from_be_bytes(length);
-            let offset = end + payload_header_bytes(packed_ballot);
+            let offset = end + PAYLOAD_HEADER_BYTES;
             end = offset + u64::from(length);
             if length as usize > MAX_TIMED_PAYLOAD || end > file_length {
                 return Err(invalid("invalid timed stage payload length"));
@@ -115,21 +111,20 @@ impl Pack {
             };
             slot.sample = TimedSample::decode(&raw[16..]);
         }
-        Ok(Self::new(slots, packed_ballot))
+        Ok(Self::new(slots))
     }
 
     pub fn stage(path: &Path, requests: &[Staging]) -> io::Result<Self> {
         let mut slots = BTreeMap::new();
         let mut offset = HEADER_BYTES;
-        let packed_ballot = requests.iter().any(|request| request.ballot != request.origin.original.epoch);
         atomic_file(path, |file| {
-            header(file, requests.len(), packed_ballot)?;
+            header(file, requests.len())?;
             for request in requests {
                 let origin = request.origin;
                 let length = request.payload.len() as u32;
-                payload_header(file, origin, packed_ballot.then_some(request.ballot), length)?;
+                payload_header(file, origin, request.ballot, length)?;
                 file.write_all(&request.payload)?;
-                offset += payload_header_bytes(packed_ballot);
+                offset += PAYLOAD_HEADER_BYTES;
                 if slots
                     .insert(
                         origin.original.stream,
@@ -149,13 +144,12 @@ impl Pack {
             }
             Ok(())
         })?;
-        Ok(Self::new(slots, packed_ballot))
+        Ok(Self::new(slots))
     }
 
-    fn new(slots: BTreeMap<StreamId, Slot>, packed_ballot: bool) -> Self {
+    fn new(slots: BTreeMap<StreamId, Slot>) -> Self {
         Self {
-            packed_ballot,
-            retained: slots.values().map(|slot| slot.charge(packed_ballot)).sum(),
+            retained: slots.values().map(Slot::charge).sum(),
             slots,
             stale: 0,
             retired: Vec::new(),
@@ -174,7 +168,7 @@ impl Pack {
 
     pub fn remove(&mut self, stream: StreamId) {
         let slot = self.slots.remove(&stream).expect("indexed timed stage");
-        let bytes = slot.charge(self.packed_ballot);
+        let bytes = slot.charge();
         self.retained -= bytes;
         self.stale += bytes;
         self.retired.push(stream);
@@ -188,15 +182,15 @@ impl Pack {
         let mut source = BufReader::new(File::open(path)?);
         let mut offset = HEADER_BYTES;
         atomic_file(path, |file| {
-            header(file, self.slots.len(), self.packed_ballot)?;
+            header(file, self.slots.len())?;
             for slot in self.slots.values_mut() {
                 source.seek(SeekFrom::Start(slot.offset))?;
-                payload_header(file, slot.origin, self.packed_ballot.then_some(slot.ballot), slot.length)?;
+                payload_header(file, slot.origin, slot.ballot, slot.length)?;
                 let length = u64::from(slot.length);
                 if io::copy(&mut (&mut source).take(length), file)? != length {
                     return Err(invalid("truncated staged payload"));
                 }
-                offset += payload_header_bytes(self.packed_ballot);
+                offset += PAYLOAD_HEADER_BYTES;
                 slot.offset = offset;
                 offset += length;
             }
@@ -236,18 +230,16 @@ impl Pack {
     }
 }
 
-fn payload_header_bytes(packed_ballot: bool) -> u64 {
-    PAYLOAD_HEADER_BYTES + u64::from(packed_ballot) * 8
-}
-
-fn header(file: &mut impl Write, len: usize, packed_ballot: bool) -> io::Result<()> {
+fn header(file: &mut impl Write, len: usize) -> io::Result<()> {
     let count = u32::try_from(len).map_err(|_| invalid("too many timed stages"))?;
-    file.write_all(if packed_ballot { MAGIC } else { LEGACY_MAGIC })?;
+    file.write_all(MAGIC)?;
     file.write_all(&count.to_be_bytes())
 }
 
-fn payload_header(file: &mut impl Write, origin: TimedOrigin, ballot: Option<Epoch>, length: u32) -> io::Result<()> {
+fn payload_header(
+    file: &mut impl Write, origin: TimedOrigin, ballot: Epoch, length: u32,
+) -> io::Result<()> {
     file.write_all(&origin.encode())?;
-    if let Some(ballot) = ballot { file.write_all(&ballot.0.to_be_bytes())?; }
+    file.write_all(&ballot.0.to_be_bytes())?;
     file.write_all(&length.to_be_bytes())
 }

@@ -239,7 +239,7 @@ impl Fixture {
 }
 
 #[test]
-fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
+fn stage_recovery_keeps_current_reservations_and_rejects_retired_formats() {
     let mut test = Harness::new(Limits::default());
     test.writer(*A);
     let path = test.dir.path();
@@ -283,12 +283,10 @@ fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
         );
     }
 
-    // The retired origin stored the full ensemble and the writer proposal.
-    let mut retired = original.encode().to_vec();
-    for member in MEMBERS {
-        retired.extend_from_slice(&member.0.to_be_bytes());
-    }
-    retired.extend_from_slice(&1_u128.to_be_bytes());
+    // The previous per-stream file could reserve this live original without a sample.
+    let mut retired = b"LKSTAGED".to_vec();
+    let origin = TimedOrigin { original, staging: [MEMBERS[0], MEMBERS[1]] };
+    retired.extend_from_slice(&origin.encode());
     retired.extend_from_slice(&payload);
     let stage_path = path
         .join("timed-original")
@@ -297,7 +295,24 @@ fn stage_recovery_keeps_current_reservations_and_rejects_the_retired_format() {
     fs::write(&stage_path, retired).unwrap();
     assert!(matches!(
         timed::Stages::open(path, streams, false),
-        Err(error) if error.to_string() == "invalid original stage file"
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+            && error.to_string() == "unexpected timed stage file"
+    ));
+
+    // The first pack format omitted the physical ballot even for a live original.
+    let retired_pack = tempdir().unwrap();
+    let stage_path = retired_pack.path().join("timed-original/0000000000000000.batch");
+    fs::create_dir(stage_path.parent().unwrap()).unwrap();
+    let mut obsolete_pack = b"LKTMBAT1".to_vec();
+    obsolete_pack.extend_from_slice(&1u32.to_be_bytes());
+    obsolete_pack.extend_from_slice(&origin.encode());
+    obsolete_pack.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    obsolete_pack.extend_from_slice(&payload);
+    fs::write(stage_path, obsolete_pack).unwrap();
+    assert!(matches!(
+        timed::Stages::open(retired_pack.path(), streams, false),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+            && error.to_string() == "invalid timed stage pack header"
     ));
 }
 

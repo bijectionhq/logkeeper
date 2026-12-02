@@ -4,8 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::{self, File},
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -22,28 +21,19 @@ use crate::stream::{
     clock::ClockSample,
     codec::invalid,
     timed::{
-        EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, ORIGIN_BYTES, SAMPLE_BYTES, TimedOrigin, TimedOriginal,
+        EVIDENCE_BYTES, MAX_TIMED_PAYLOAD, TimedOrigin, TimedOriginal,
         TimedOriginalClock, TimedSample,
     },
     wire::*,
 };
 
-const STAGE_MAGIC: &[u8; 8] = b"LKSTAGED";
-const STAGE_HEADER_BYTES: usize = STAGE_MAGIC.len() + ORIGIN_BYTES;
-
 mod pack;
-
-#[derive(Clone, Copy)]
-enum Location {
-    Legacy(Option<TimedSample>),
-    Pack(u64),
-}
 
 #[derive(Clone, Copy)]
 struct ActiveStage {
     origin: TimedOrigin,
     ballot: Epoch,
-    location: Location,
+    pack: u64,
 }
 
 pub(super) struct Staging {
@@ -59,7 +49,7 @@ impl Staging {
     }
 
     pub fn bytes(&self) -> usize {
-        self.payload.len() + pack::STAGE_OVERHEAD + usize::from(self.ballot != self.origin.original.epoch) * 8
+        self.payload.len() + pack::STAGE_OVERHEAD
     }
 
     fn sample(
@@ -90,7 +80,6 @@ pub(super) struct Stages {
     next_pack: u64,
     reclaim: BTreeSet<u64>,
     retired_packs: HashMap<StreamId, BTreeSet<u64>>,
-    retired_legacy: Vec<StreamId>,
 }
 
 impl Stages {
@@ -110,7 +99,6 @@ impl Stages {
             next_pack: 0,
             reclaim: BTreeSet::new(),
             retired_packs: HashMap::new(),
-            retired_legacy: Vec::new(),
         };
         let files = match fs::read_dir(&stages.root) {
             Ok(files) => files,
@@ -121,18 +109,6 @@ impl Stages {
             let path = file?.path();
             match path.extension().and_then(|ext| ext.to_str()) {
                 Some("tmp") => fs::remove_file(path)?,
-                Some("stage") => {
-                    let (origin, sample) = read_legacy(&path)?;
-                    let stream = origin.original.stream;
-                    if path != stages.legacy_path(stream) {
-                        return Err(invalid("invalid original stage file"));
-                    }
-                    if is_live(origin.original, origin.original.epoch, streams.get(&stream)) {
-                        stages.insert(origin, origin.original.epoch, Location::Legacy(sample))?;
-                    } else {
-                        stages.retired_legacy.push(stream);
-                    }
-                }
                 Some("batch") => {
                     let number = path
                         .file_stem()
@@ -145,7 +121,7 @@ impl Stages {
                         let slot = pack.slot(stream);
                         let origin = slot.origin();
                         if is_live(origin.original, slot.ballot, streams.get(&stream)) {
-                            stages.insert(origin, slot.ballot, Location::Pack(number))?;
+                            stages.insert(origin, slot.ballot, number)?;
                         } else {
                             pack.remove(stream);
                             stages.reclaim.insert(number);
@@ -166,19 +142,15 @@ impl Stages {
         Ok(stages)
     }
 
-    fn insert(&mut self, origin: TimedOrigin, ballot: Epoch, location: Location) -> io::Result<()> {
+    fn insert(&mut self, origin: TimedOrigin, ballot: Epoch, pack: u64) -> io::Result<()> {
         if self
             .originals
-            .insert(origin.original.stream, ActiveStage { origin, ballot, location })
+            .insert(origin.original.stream, ActiveStage { origin, ballot, pack })
             .is_some()
         {
             return Err(invalid("multiple live timed stages for one stream"));
         }
         Ok(())
-    }
-
-    fn legacy_path(&self, stream: StreamId) -> PathBuf {
-        self.root.join(format!("{:032x}.stage", stream.0))
     }
 
     fn pack_path(&self, number: u64) -> PathBuf {
@@ -193,16 +165,11 @@ impl Stages {
             .filter(|stage| !is_live(stage.origin.original, stage.ballot, Some(stream)))
         {
             self.originals.remove(&id);
-            match stage.location {
-                Location::Legacy(_) => self.retired_legacy.push(id),
-                Location::Pack(number) => {
-                    let pack = self.packs.get_mut(&number).expect("known timed stage pack");
-                    pack.remove(id);
-                    self.retired_packs.entry(id).or_default().insert(number);
-                    if pack.should_compact() {
-                        self.reclaim.insert(number);
-                    }
-                }
+            let pack = self.packs.get_mut(&stage.pack).expect("known timed stage pack");
+            pack.remove(id);
+            self.retired_packs.entry(id).or_default().insert(stage.pack);
+            if pack.should_compact() {
+                self.reclaim.insert(stage.pack);
             }
         }
         if stream.deleted
@@ -214,10 +181,6 @@ impl Stages {
 
     pub fn reap(&mut self) -> io::Result<()> {
         let mut removed = false;
-        for stream in std::mem::take(&mut self.retired_legacy) {
-            fs::remove_file(self.legacy_path(stream))?;
-            removed = true;
-        }
         for number in std::mem::take(&mut self.reclaim) {
             let path = self.pack_path(number);
             let pack = self.packs.get_mut(&number).expect("known timed stage pack");
@@ -306,10 +269,7 @@ impl Stages {
             if stage.origin != origin || stage.ballot != ballot {
                 return Err(Reply::Refused(Refusal::Unauthorized));
             }
-            let sample = match stage.location {
-                Location::Legacy(sample) => sample,
-                Location::Pack(number) => self.packs[&number].slot(original.stream).sample,
-            };
+            let sample = self.packs[&stage.pack].slot(original.stream).sample;
             return Err(sample
                 .filter(|&sample| origin.verifies(keeper, sample, &attestation))
                 .map_or(Reply::Refused(Refusal::Unauthorized), Reply::OriginalSample));
@@ -343,7 +303,7 @@ impl Stages {
         if let Some(pack) = pack {
             for stream in pack.streams() {
                 let slot = pack.slot(stream);
-                self.insert(slot.origin(), slot.ballot, Location::Pack(number))?;
+                self.insert(slot.origin(), slot.ballot, number)?;
             }
             self.packs.insert(number, pack);
         }
@@ -513,29 +473,6 @@ fn is_live(original: TimedOriginal, ballot: Epoch, stream: Option<&Stream>) -> b
                             && grant.holds(journal_history::grant_identity(identity, *proposal)))
                 })
     })
-}
-
-fn read_legacy(path: &Path) -> io::Result<(TimedOrigin, Option<TimedSample>)> {
-    let bad = || invalid("invalid original stage file");
-    let mut file = File::open(path)?;
-    let mut header = [0; STAGE_HEADER_BYTES];
-    file.read_exact(&mut header)?;
-    let origin = header
-        .strip_prefix(STAGE_MAGIC)
-        .and_then(TimedOrigin::decode)
-        .ok_or_else(bad)?;
-    let mut rest = Vec::new();
-    file.take((MAX_TIMED_PAYLOAD + SAMPLE_BYTES + 1) as u64)
-        .read_to_end(&mut rest)?;
-    if rest.len() <= MAX_TIMED_PAYLOAD && origin.original.matches(&rest) {
-        return Ok((origin, None));
-    }
-    let payload_length = rest.len().checked_sub(SAMPLE_BYTES).ok_or_else(bad)?;
-    let (payload, sample) = rest.split_at(payload_length);
-    if payload.len() > MAX_TIMED_PAYLOAD || !origin.original.matches(payload) {
-        return Err(bad());
-    }
-    Ok((origin, TimedSample::decode(sample)))
 }
 
 pub(super) fn prepare(
