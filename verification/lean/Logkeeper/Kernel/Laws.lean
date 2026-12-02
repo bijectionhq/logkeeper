@@ -3866,3 +3866,32 @@ theorem fresh_fetch_extends_snapshot {g : Genesis} {s t : System Payload}
   rw [prefixMatches, ← entries, same, List.take_add]
 
 end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type}
+
+/-- The learner-first send rule makes successful reconfiguration cover the
+link on the learner itself. A reconfiguration can still publish after that
+copy is lost under the stated loss bound. -/
+theorem reconfigure_chosen_through_learner {g : Genesis} {s : System Payload} {b : Ballot}
+    {basis : List (Entry Payload)} {epoch size slot : Nat} {incoming : Member} {zone : Zone} {rosterAt : Nat}
+    (chosen : Chosen g s b (basis ++ [.link (.reconfigure epoch size slot incoming zone rosterAt)]))
+    (peerWaited : ∀ (d : Delivery Payload), d ∈ s.delivered → d.message.context.keeper ≠ incoming.keeper →
+      DeliveryAcceptanceAt d d.message.context.keeper b
+        (basis ++ [.link (.reconfigure epoch size slot incoming zone rosterAt)]) →
+      AcceptedCopy s incoming b (basis ++ [.link (.reconfigure epoch size slot incoming zone rosterAt)])) :
+    AcceptedCopy s incoming b (basis ++ [.link (.reconfigure epoch size slot incoming zone rosterAt)]) := by
+  have quorum := PrefixAgreement.final_quorum chosen (by simp)
+  obtain ⟨member, _, ⟨_, ⟨d, recorded, vote⟩, included⟩, _⟩ := quorum_overlap quorum quorum
+  obtain ⟨route, start, entries, cut, floor, length, image, sent, stored, alive, _, exactLog⟩ := vote
+  let history : List (Entry Payload) := basis ++ [.link (.reconfigure epoch size slot incoming zone rosterAt)]
+  have exactCopy : DeliveryAcceptanceAt d d.message.context.keeper b history :=
+    ⟨rfl, start, entries, cut, floor, length, image, sent, stored, alive, exactLog ▸ included⟩
+  by_cases learner : d.message.context.keeper = incoming.keeper
+  · exact ⟨d, recorded, learner ▸ exactCopy⟩
+  · exact peerWaited d recorded learner exactCopy
+
+end Logkeeper.Kernel.System
