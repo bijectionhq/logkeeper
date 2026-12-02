@@ -7,7 +7,7 @@ import unittest
 
 from absent_names import RETIRED
 from gate import invocation, verdict
-from gates import Command, DECIDE_REPLAY, SHELL_POLICY, cargo, command_list
+from gates import Command, CONTRACT_REPLAY, DECIDE_REPLAY, SHELL_POLICY, cargo, command_list
 
 
 EMPTY = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
@@ -67,6 +67,20 @@ class GateTests(unittest.TestCase):
         replay = next(index for index, (argv, _, _) in enumerate(commands) if argv[-2:] == (DECIDE_REPLAY, trace))
         self.assertLess(max(recording), check)
         self.assertLess(check, replay)
+
+    def test_contract_history_gates_replay_their_rust_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory)
+            histories = str(logs / "contract-histories.jsonl")
+            for workstream, step in (("W5", "rust"), ("S", ""), ("R", "")):
+                commands = command_list(workstream, step)
+                invocations = [invocation(command, "sha", logs) for command in commands]
+                writers = [i for i, (_, _, env) in enumerate(invocations)
+                           if ("LOGKEEPER_CONTRACT_HISTORIES", histories) in env]
+                replay = next(i for i, (argv, _, _) in enumerate(invocations)
+                              if CONTRACT_REPLAY in argv and histories in argv)
+                self.assertLess(max(writers), replay)
+                self.assertFalse(commands[replay].heavy)
 
 
 if __name__ == "__main__":

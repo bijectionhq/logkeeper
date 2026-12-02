@@ -123,6 +123,8 @@ W1 = stages(
     )),
     tlc=Gate((python(STUDY, heavy=True),)),
 )
+W1["types"] = Gate((lake("build", "Logkeeper.Kernel.Entry", "Logkeeper.Kernel.Keeper",
+                        "Logkeeper.Kernel.Interface"),))
 W2 = stages(
     types=Gate((cargo("-p", "journal-history", "kernel::"),)),
     keeper=Gate((
@@ -163,16 +165,27 @@ CONFORMANCE_CONTROLS = tuple(f"control_nc_f_{fault}" for fault in (
     "wrong_retained_bytes", "poll_past_end", "lone_record_byte_limit", "fenced_after_commit",
     "non_prefix_unavailable",
 ))
+CONTRACT_REPLAY = f"{LEAN}/run_contract_histories.py"
+CONTRACT_HISTORIES = "$GATE_LOGS/contract-histories.jsonl"
+CONTRACT_EXPORT = ("LOGKEEPER_CONTRACT_HISTORIES", CONTRACT_HISTORIES)
+RUST_ORACLE = str(ROOT / (os.environ.get("CARGO_TARGET_DIR") or "contract/replay/target")
+                  / "debug/contract-check")
 W5 = stages(
     lean=Gate((lake("build", "Logkeeper.Contract"),
-               python(f"{LEAN}/run_contract_histories.py", "--golden", heavy=True),
+               python(CONTRACT_REPLAY, "--golden"),
                python(f"{LEAN}/Logkeeper/Contract/run_contract_controls.py", heavy=True))),
     rust=Gate((
         cargo("-p", "journal-contract", "--all-features", required_tests=(
             *CONFORMANCE_CONTROLS, *(f"control_nc_k{i}" for i in range(1, 5)),
         )),
-        python(f"{LEAN}/run_contract_histories.py", heavy=True),
-        python(f"{LEAN}/run_contract_histories.py", "--controls", heavy=True),
+        cargo("-p", "journal-contract", "--all-features", "reference_next_conforms",
+              env=(CONTRACT_EXPORT,), required_tests=("memory_reference_next_conforms", "file_reference_next_conforms")),
+        Command(("cargo", "build", "--locked", "--manifest-path", "contract/replay/Cargo.toml"), heavy=True),
+        # This runner takes its own semaphore for a Lake build if its artifact is stale.
+        python(CONTRACT_REPLAY, "--golden", "--rust-checker", RUST_ORACLE),
+        Command(("test", "-s", CONTRACT_HISTORIES)),
+        python(CONTRACT_REPLAY, CONTRACT_HISTORIES, "--rust-checker", RUST_ORACLE),
+        python(CONTRACT_REPLAY, "--controls", "--rust-checker", RUST_ORACLE),
         *root_tests("seeded_next_", simulator=True),
         cargo("--features", "testing", "--lib", "--", "control_nc_w", "--test-threads=1",
               required_tests=("control_nc_w1", "control_nc_w2")),
@@ -232,15 +245,16 @@ THIN_SHELLS = (
 )
 NO_FIXED_QUORUM = r"Fin 3|\[KeeperId; 3\]|QUORUM = 2|CERTIFICATE_SIGNERS"
 SWITCH = (
-    cargo("--workspace", "--all-features"),
+    cargo("--workspace", "--all-features", env=(CONTRACT_EXPORT,)),
     *(cargo("--features", "testing", "--release", "--lib", "seeded_", "--", "--test-threads=1",
             env=(("LOGKEEPER_SIM_SEEDS", "5000"), ("LOGKEEPER_SIM_COMBINED_SEEDS", "5000"),
-                 ("LOGKEEPER_SIM_FIRST_SEED", str(first))), timeout=3 * 3600)
+                 ("LOGKEEPER_SIM_FIRST_SEED", str(first)), CONTRACT_EXPORT), timeout=3 * 3600)
       for first in (0, 5000)),
     *root_tests("stream::keeper::simulation::crash", release=True, simulator=True),
     lake("build", "Logkeeper.Kernel", "Logkeeper.Attest", "Logkeeper.Contract", "Logkeeper.Takeover"),
     trace("--seeds", "2000"),
-    python(f"{LEAN}/run_contract_histories.py", heavy=True),
+    Command(("test", "-s", CONTRACT_HISTORIES)),
+    python(CONTRACT_REPLAY, CONTRACT_HISTORIES),
     python(STUDY, heavy=True),
     python("verification/check_journal_wire.py"),
     *THIN_SHELLS,

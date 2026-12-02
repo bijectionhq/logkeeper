@@ -19,7 +19,10 @@ for the W8.0 global checks alone. W8.0 runs Study 119's Lean theorem and mutatio
 launch and selects `audit_axioms.py` once it lands.
 
 Heavy commands, including runners that invoke Cargo, Lake, Verus or TLC internally, go through
-`$HOME/code/lk-kernel-wave/heavy.sh` when that semaphore exists. The runner checks Cargo's
+`$HOME/code/lk-kernel-wave/heavy.sh` when that semaphore exists. A runner that acquires its own
+slot, such as the contract history replay, runs directly. On the shared Mac, `RUST_TEST_THREADS=1`
+serializes the workspace harness and avoids overlapping durable-keeper tests within a run.
+The runner checks Cargo's
 actual test summaries and requires at least one executed test per invocation. Empty bins and
 doctest suites can accompany a suite that executed tests. Named Rust controls must pass their
 specific tests, which assert the expected rejection. Verus, Lean and TLC control runners
