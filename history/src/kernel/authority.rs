@@ -1,7 +1,8 @@
 //! Interpretation of an accepted entry prefix.
 #![allow(unexpected_cfgs)]
 
-use crate::Lsn;
+use super::Entry;
+use crate::{LinkIndex, Lsn};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -118,12 +119,22 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires slot < old(ensemble)@.len(),
-    ensures final(ensemble)@ == spec_govern_slot(old(ensemble)@, slot, member),
+    ensures
+        final(ensemble)@ == spec_govern_slot(old(ensemble)@, slot, member),
+        old(ensemble)@[slot as int] != member ==> exists|j: int| 0 <= j < final(ensemble)@.len()
+            && final(ensemble)@[j] != old(ensemble)@[j]
+            && (forall|k: int| 0 <= k < final(ensemble)@.len() && k != j
+                ==> #[trigger] final(ensemble)@[k] == old(ensemble)@[k]),
 ))]
-fn set_slot<E>(ensemble: &mut Vec<E>, slot: usize, member: E) {
+pub(super) fn set_slot<E>(ensemble: &mut Vec<E>, slot: usize, member: E) {
     ensemble[slot] = member;
     #[cfg(verus_keep_ghost)]
-    proof! { assert(ensemble@ =~= spec_govern_slot(old(ensemble)@, slot, member)); }
+    proof! {
+        assert(ensemble@ =~= spec_govern_slot(old(ensemble)@, slot, member));
+        if old(ensemble)@[slot as int] != member {
+            assert(ensemble@[slot as int] != old(ensemble)@[slot as int]);
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -135,6 +146,81 @@ fn note_named<E>(named: &mut Vec<E>, ensemble: E) {
     proof! { assert(named@ =~= spec_note_named(old(named)@, ensemble)); }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    type ReplyMove<E, L> = spec_fn(E, L) -> Option<E>;
+
+    pub open spec fn named_suffix<E, L>(current: E, reply: Seq<L>,
+        next: ReplyMove<E, L>) -> Seq<E>
+        decreases reply.len(),
+    {
+        if reply.len() == 0 { Seq::empty() }
+        else {
+            match next(current, reply[0]) {
+                Some(moved) => seq![moved] + named_suffix(moved, reply.drop_first(), next),
+                None => named_suffix(current, reply.drop_first(), next),
+            }
+        }
+    }
+}
+
+/// Start each reply at the same known ensemble and retain every move in order.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        old(named)@.len() > 0,
+        forall|state: &E, link: &L| #[trigger] call_requires(next, (state, link)),
+        forall|state: &E, link: &L, result: Option<E>| #[trigger] call_ensures(next, (state, link), result)
+            ==> result == model@(*state, *link),
+    ensures final(named)@ == old(named)@ + named_suffix(old(named)@[0], reply@, model@),
+))]
+pub(super) fn note_suffix<E, L>(
+    named: &mut Vec<E>,
+    reply: &[L],
+    next: impl Fn(&E, &L) -> Option<E>,
+    #[cfg(verus_keep_ghost)] model: Ghost<ReplyMove<E, L>>,
+) {
+    let mut i = 0;
+    let mut current = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(reply@.skip(0) =~= reply@);
+        assert(old(named)@ + Seq::<E>::empty() =~= old(named)@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= reply.len(), current < named.len(),
+            forall|state: &E, link: &L| #[trigger] call_requires(next, (state, link)),
+            forall|state: &E, link: &L, result: Option<E>| #[trigger] call_ensures(next, (state, link), result)
+                ==> result == model@(*state, *link),
+            named@ + named_suffix(named@[current as int], reply@.skip(i as int), model@)
+                == old(named)@ + named_suffix(old(named)@[0], reply@, model@),
+        decreases reply.len() - i,
+    ))]
+    while i < reply.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest = reply@.skip(i as int);
+            assert(rest[0] == reply@[i as int]);
+            assert(rest.drop_first() =~= reply@.skip(i as int + 1));
+        }
+        if let Some(moved) = next(&named[current], &reply[i]) {
+            current = named.len();
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost before = named@; }
+            note_named(named, moved);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(named@ =~= before + seq![moved]);
+                let suffix = named_suffix(moved, reply@.skip(i as int + 1), model@);
+                assert(named@ + suffix =~= before + (seq![moved] + suffix));
+            }
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(named@ + Seq::<E>::empty() =~= named@); }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (at_head && match kind {
         LinkClass::Seal => !has_epoch || previous < epoch,
@@ -142,7 +228,7 @@ fn note_named<E>(named: &mut Vec<E>, ensemble: E) {
         LinkClass::End => has_epoch && previous == epoch && !ended,
     })
 ))]
-fn link_rules(
+pub(super) fn link_rules(
     kind: LinkClass,
     at_head: bool,
     has_epoch: bool,
@@ -160,7 +246,7 @@ fn link_rules(
 }
 
 #[derive(Clone, Copy)]
-enum LinkClass {
+pub(super) enum LinkClass {
     Seal,
     Reconfigure,
     End,
@@ -179,7 +265,7 @@ fn cut_bounds(in_range: bool, lower_fits: bool, upper_fits: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (epoch, len)))]
-fn epoch_rank(epoch: Option<u64>, len: u64) -> (Option<u64>, u64) {
+pub(super) fn epoch_rank(epoch: Option<u64>, len: u64) -> (Option<u64>, u64) {
     (epoch, len)
 }
 
@@ -241,16 +327,99 @@ pub fn epoch_at(ats: &[Lsn], epochs: &[u64], at: Lsn) -> Option<u64> {
     previous
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn link_count<P>(log: Seq<Entry<P>>) -> nat
+        decreases log.len(),
+    {
+        if log.len() == 0 { 0 }
+        else { (if log[0] is Link { 1nat } else { 0nat }) + link_count(log.drop_first()) }
+    }
+
+    pub open spec fn spec_cut_ok(ats: Seq<Lsn>, size: int, link: int) -> bool {
+        0 <= link <= ats.len()
+            && (link == 0 || ats[link - 1].0 <= size)
+            && (link == ats.len() || size <= ats[link].0)
+    }
+
+    pub proof fn link_count_bounded<P>(log: Seq<Entry<P>>)
+        ensures link_count(log) <= log.len(),
+        decreases log.len(),
+    {
+        if log.len() > 0 { link_count_bounded(log.drop_first()); }
+    }
+}
+
+/// Convert an entry count into the history layer's record and link counts.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.1.0 == link_count(log@.take(if i <= log@.len() { i as int } else { log@.len() as int })),
+    out.0.0 as int + out.1.0 as int == if i <= log@.len() { i as int } else { log@.len() as int },
+))]
+pub fn cut_of<P>(log: &[Entry<P>], i: u64) -> (Lsn, LinkIndex) {
+    let end = index(i).min(log.len());
+    let mut links = 0;
+    let mut j = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(log@.take(end as int).skip(0) =~= log@.take(end as int)); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            j <= end <= log.len(), links <= j,
+            end as int == if i <= log@.len() { i as int } else { log@.len() as int },
+            links + link_count(log@.take(end as int).skip(j as int)) == link_count(log@.take(end as int)),
+        decreases end - j,
+    ))]
+    while j < end {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest = log@.take(end as int).skip(j as int);
+            assert(rest[0] == log@[j as int]);
+            assert(rest.drop_first() =~= log@.take(end as int).skip(j as int + 1));
+        }
+        if matches!(log[j], Entry::Link(_)) {
+            links += 1;
+        }
+        j += 1;
+    }
+    (Lsn((end - links) as u64), LinkIndex(links as u64))
+}
+
+/// Check a history cut relative to its chain. `ats` begins at link 1.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == spec_cut_ok(ats@, size.0 as int, link.0 as int),
+))]
+pub fn cut_ok(ats: &[Lsn], size: Lsn, link: LinkIndex) -> bool {
+    let i = index(link.0);
+    if i as u128 != link.0 as u128 || i > ats.len() {
+        return false;
+    }
+    cut_bounds(
+        true,
+        i == 0 || ats[i - 1].0 <= size.0,
+        i == ats.len() || size.0 <= ats[i].0,
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out as int == if i <= usize::MAX { i as int } else { usize::MAX as int }
+))]
+fn index(i: u64) -> usize {
+    if i as u128 <= usize::MAX as u128 {
+        i as usize
+    } else {
+        usize::MAX
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod chain {
     use super::super::{
         Ballot, Ensemble, Entry, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Zone,
     };
     use super::{
-        LinkClass, cut_bounds, domain_by, epoch_rank, link_rules, note_named, record_allowed,
-        set_slot, voter_ensembles,
+        LinkClass, domain_by, epoch_rank, index, link_rules, note_suffix, record_allowed, set_slot,
+        voter_ensembles,
     };
-    use crate::{LinkIndex, Lsn};
+    use crate::Lsn;
 
     pub fn params_ok(params: Params) -> bool {
         params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= QUIET_MIN_MS
@@ -396,28 +565,6 @@ mod chain {
         )
     }
 
-    /// Convert an entry count into the history layer's record and link counts.
-    pub fn cut_of<P>(log: &[Entry<P>], i: u64) -> (Lsn, LinkIndex) {
-        let prefix = &log[..index(i).min(log.len())];
-        let links = prefix
-            .iter()
-            .filter(|e| matches!(e, Entry::Link(_)))
-            .count() as u64;
-        (Lsn(prefix.len() as u64 - links), LinkIndex(links))
-    }
-
-    /// Check a history cut relative to its chain. `ats` begins at link 1.
-    pub fn cut_ok(ats: &[Lsn], size: Lsn, link: LinkIndex) -> bool {
-        let Ok(i) = usize::try_from(link.0) else {
-            return false;
-        };
-        cut_bounds(
-            i <= ats.len(),
-            i == 0 || ats.get(i - 1).is_some_and(|at| *at <= size),
-            ats.get(i).is_none_or(|next_at| size <= *next_at),
-        )
-    }
-
     pub fn rank(synced: Option<Ballot>, len: u64) -> (Option<u64>, u64) {
         epoch_rank(synced.map(|b| b.epoch), len)
     }
@@ -433,27 +580,26 @@ mod chain {
         for link in known {
             apply_move(&mut initial, link);
         }
-        let mut named = vec![initial.clone()];
+        let mut named = vec![initial];
         for reply in replies {
-            let mut current = initial.clone();
-            for link in reply {
+            note_suffix(&mut named, reply, |current, link| {
                 if matches!(link.kind, LinkKind::Reconfigure { .. }) {
-                    apply_move(&mut current, link);
-                    note_named(&mut named, current.clone());
+                    let mut moved = current.clone();
+                    apply_move(&mut moved, link);
+                    Some(moved)
+                } else {
+                    None
                 }
-            }
+            });
         }
         named
     }
 
-    fn index(i: u64) -> usize {
-        usize::try_from(i).unwrap_or(usize::MAX)
-    }
-
     #[cfg(test)]
     mod tests {
-        use super::super::epoch_at;
+        use super::super::{cut_of, cut_ok, epoch_at};
         use super::*;
+        use crate::LinkIndex;
         use crate::{JournalId, KeeperId, kernel::Tenure};
 
         fn member(id: u8) -> Member {
@@ -504,6 +650,21 @@ mod chain {
                     roster_at: Lsn(1),
                 },
             }
+        }
+
+        #[test]
+        fn params_ok_requires_at_least_three_odd_members_and_the_quiet_floor() {
+            let params = genesis().params;
+            for n in [0, 1, 2, 4, 6, 254] {
+                assert!(!params_ok(Params { n, ..params }), "accepted n={n}");
+            }
+            for n in [3, 5, 255] {
+                assert!(params_ok(Params { n, ..params }), "refused n={n}");
+            }
+            assert!(!params_ok(Params {
+                quiet_ms: QUIET_MIN_MS - 1,
+                ..params
+            }));
         }
 
         #[test]

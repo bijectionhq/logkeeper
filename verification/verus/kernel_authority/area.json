@@ -62,6 +62,160 @@
         }
       ],
       "min_verified_functions": 0
+    },
+    "majorities-intersect": {
+      "defect": "Permit ties to form a quorum, so two disjoint halves can each form a quorum.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    count > (n / 2) as usize\n",
+          "replace": "    count >= (n / 2) as usize\n"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "ensures out == (2 * count as int > n as int)",
+          "replace": "ensures out == (count >= (n / 2) as usize)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/kernel_authority/laws.rs",
+          "function": "production_majorities_intersect",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "exactly-one-slot": {
+      "defect": "Write the same replacement to a second slot when one exists.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    ensemble[slot] = member;",
+          "replace": "    ensemble[slot] = member;\n    if slot > 0 { ensemble[slot - 1] = member; }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "set_slot",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "seal-epoch-increases": {
+      "defect": "Allow a Seal at the already installed epoch.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "LinkClass::Seal => !has_epoch || previous < epoch,\n            LinkClass::Reconfigure",
+          "replace": "LinkClass::Seal => !has_epoch || previous <= epoch,\n            LinkClass::Reconfigure"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "link_rules",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "reconfigure-keeps-epoch": {
+      "defect": "Allow a Reconfigure to advance the current epoch.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "LinkClass::Reconfigure => has_epoch && previous == epoch && changed_ensemble,\n            LinkClass::End",
+          "replace": "LinkClass::Reconfigure => has_epoch && previous <= epoch && changed_ensemble,\n            LinkClass::End"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "link_rules",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "end-keeps-epoch": {
+      "defect": "Allow an End to advance the current epoch.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "LinkClass::End => has_epoch && previous == epoch && record_allowed(ended),",
+          "replace": "LinkClass::End => has_epoch && previous <= epoch && record_allowed(ended),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "link_rules",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "cut-of-valid": {
+      "defect": "Report link and record counts in the reverse order.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "(Lsn((end - links) as u64), LinkIndex(links as u64))",
+          "replace": "(Lsn(links as u64), LinkIndex((end - links) as u64))"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "cut_of",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "rank-prefix-order": {
+      "defect": "Give every history the same length rank.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    (epoch, len)\n}",
+          "replace": "    (epoch, 0)\n}"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "ensures out == (epoch, len)",
+          "replace": "ensures out == (epoch, 0)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/kernel_authority/laws.rs",
+          "function": "rank_orders_prefixes_of_one_ballot",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "named-ensembles-complete": {
+      "defect": "Ignore the first item of every reply, even if it is a move.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    let mut i = 0;\n    let mut current = 0;",
+          "replace": "    let mut i = if reply.len() > 0 { 1 } else { 0 };\n    let mut current = 0;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "note_suffix",
+          "category": "invariant not satisfied before loop"
+        }
+      ],
+      "min_verified_functions": 0
     }
   }
 }
