@@ -242,6 +242,14 @@ minority and never reuses its ID. Writers get `Unavailable`, `logkeeper_streams_
 and serves its records, leaves and chain through that head. RTDB salvages into a successor
 stream, then you reclaim the survivor copy with `keeper forget` below.
 
+### Closing for a destination
+
+A client moving custody can permanently close a stream for a destination identified by an application-supplied digest.
+The certified chain retains the digest alongside the final head and retained floor, so a client can verify the destination after the closing writer exits.
+A retry naming the same digest returns the original close, and a request naming a different digest conflicts.
+Upgrade keepers and proof readers before issuing destination-bound closes.
+Earlier versions continue to read ordinary close links and refuse the new link encoding.
+
 ## Metrics and alerts
 
 Keeper series at `/metrics`:

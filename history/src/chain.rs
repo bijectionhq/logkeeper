@@ -46,7 +46,7 @@ pub enum LinkKind {
         admission: Share,
     },
     /// Seals a new epoch at the permanent record head and pins the retained floor.
-    Close { proposal: u128, identity: Identity, floor: Lsn },
+    Close { proposal: u128, identity: Identity, floor: Lsn, destination: Option<Digest> },
     /// Terminal. `at` is the final size.
     Delete,
     /// Journal stream only: adds a keeper or rotates its keys.
@@ -88,11 +88,12 @@ impl Link {
                 member.put(&mut out);
                 admission.put(&mut out);
             }
-            LinkKind::Close { proposal, identity, floor } => {
-                put_u8(&mut out, 6);
+            LinkKind::Close { proposal, identity, floor, destination } => {
+                put_u8(&mut out, if destination.is_some() { 9 } else { 6 });
                 put_u128(&mut out, *proposal);
                 put_short(&mut out, identity.as_str().as_bytes());
                 put_u64(&mut out, floor.0);
+                if let Some(destination) = destination { out.extend_from_slice(destination); }
             }
             LinkKind::Delete => put_u8(&mut out, 3),
             LinkKind::Enroll { member, zone } => {
@@ -116,7 +117,8 @@ impl Link {
         let previous = input.array()?;
         let epoch = Epoch(input.u64()?);
         let at = Lsn(input.u64()?);
-        let kind = match input.u8()? {
+        let tag = input.u8()?;
+        let kind = match tag {
             1 => {
                 let proposal = input.u128()?;
                 let identity =
@@ -139,12 +141,13 @@ impl Link {
             5 => LinkKind::Retire {
                 keeper: KeeperId(input.u128()?),
             },
-            6 => LinkKind::Close {
+            6 | 9 => LinkKind::Close {
                 proposal: input.u128()?,
                 identity: Identity::from(
                     std::str::from_utf8(input.short()?).map_err(|_| ProofError::Encoding)?,
                 ),
                 floor: Lsn(input.u64()?),
+                destination: if tag == 9 { Some(input.array()?) } else { None },
             },
             7 => LinkKind::Stabilize {
                 proposal: input.u128()?,
@@ -225,6 +228,7 @@ pub struct Checkpoint {
     pub at: Lsn,
     pub deleted: bool,
     pub closed_floor: Option<Lsn>,
+    pub close_destination: Option<Digest>,
 }
 
 impl Checkpoint {
@@ -239,10 +243,12 @@ impl Checkpoint {
         }
         put_u64(&mut out, self.epoch.0);
         put_u64(&mut out, self.at.0);
-        put_u8(&mut out, u8::from(self.deleted) | (u8::from(self.closed_floor.is_some()) << 1));
+        put_u8(&mut out, u8::from(self.deleted) | (u8::from(self.closed_floor.is_some()) << 1)
+            | (u8::from(self.close_destination.is_some()) << 2));
         if let Some(floor) = self.closed_floor {
             put_u64(&mut out, floor.0);
         }
+        if let Some(destination) = self.close_destination { out.extend_from_slice(&destination); }
         if let Some(grant) = self.grant {
             out.extend_from_slice(b"logkeeper/managed-grant\0");
             put_u64(&mut out, self.ballot.0);
@@ -283,6 +289,7 @@ impl Chain {
             at: Lsn(0),
             deleted: false,
             closed_floor: None,
+            close_destination: None,
         })
     }
 
@@ -340,7 +347,7 @@ impl Chain {
         };
         let same_epoch = link.epoch == state.ballot;
         match (&link.kind, roster) {
-            (LinkKind::Close { floor, .. }, None)
+            (LinkKind::Close { floor, destination, .. }, None)
                 if state.closed_floor.is_none()
                     && state.grant.is_none()
                     && link.epoch > state.ballot
@@ -350,6 +357,7 @@ impl Chain {
                 next.epoch = link.epoch;
                 next.ballot = link.epoch;
                 next.closed_floor = Some(*floor);
+                next.close_destination = *destination;
             }
             (LinkKind::Close { .. }, _) => return Err(ProofError::Link),
             (LinkKind::Seal { identity, proposal }, _) => {
