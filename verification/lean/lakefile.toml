@@ -8,3 +8,7 @@ globs = ["Logkeeper", "Logkeeper.+"]
 [[lean_exe]]
 name = "contract-check"
 root = "contract_check"
+
+[[lean_exe]]
+name = "attest_exec"
+root = "Logkeeper.Attest.Exec"
