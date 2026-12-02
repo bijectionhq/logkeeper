@@ -6,6 +6,7 @@
 //! Logkeeper's `verification/writer-driven-endgame.md`, sections 4 and 10.2.
 
 mod archive;
+pub mod attest;
 mod chain;
 mod encoding;
 mod genesis;
@@ -15,12 +16,15 @@ mod opening;
 pub mod merkle;
 mod proof;
 mod share;
+pub mod stamp;
 
 use std::fmt;
 
 pub use journal_contract::{
     BoxFuture, Epoch, Genesis, Identity, JournalError, Lsn, Page, Result, StreamId, StreamKey, stream_id,
 };
+
+pub use attest::verify_authority;
 
 pub use chain::{
     CertifiedLink, Chain, Checkpoint, JournalChain, Link, LinkIndex, LinkKind, next_link,
