@@ -19,7 +19,9 @@ pub mod conformance;
 
 mod file;
 mod key;
+pub mod next;
 pub mod reference;
+pub mod spec;
 mod state;
 mod timer;
 
