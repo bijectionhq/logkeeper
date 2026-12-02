@@ -35,6 +35,17 @@ theorem sessionId_projections {a b : Ballot} (same : sessionId a = sessionId b) 
     Nat.div_eq_of_lt withinA, Nat.div_eq_of_lt withinB, Nat.add_zero, Nat.add_zero] at proposal
   exact ⟨Fin.ext key, proposal⟩
 
+theorem holder_eq_at_epoch {a b : Ballot} (epoch : a.epoch = b.epoch) (same : holder a = holder b) :
+    a = b := by
+  have pair := Logkeeper.Contract.Holder.mk.inj same
+  obtain ⟨identity, proposal⟩ := sessionId_projections pair.1
+  have recover (left right : Tenure) (same : tenure left = tenure right) : left = right := by
+    cases left <;> cases right <;> simp_all [tenure]
+  have sameTenure := recover a.tenure b.tenure pair.2
+  cases a
+  cases b
+  simp_all
+
 def guard : Guard → Logkeeper.Contract.Guard
   | .none => .none
   | .quiet ms => .quiet ms
@@ -155,6 +166,45 @@ theorem resolved_fence_has_publication {Payload : Type} {g : Genesis} {s : Syste
   | some fence =>
       have fields := Logkeeper.Contract.Error.fenced.inj (Logkeeper.Contract.Response.err.inj answered)
       exact ⟨fence, rfl, fields.1.symm, fields.2.symm⟩
+
+/-- A confirmed excluding Seal justifies the definite error at its projected
+cut. The attributed Seal invocation also supplies the public fence hint. -/
+theorem published_fence_ordinary {Payload : Type} {g : Genesis} {s : System Payload}
+    {request : Ballot} (proof : PublishedSealFence g s request)
+    (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (live : Logkeeper.Contract.Live) (policy : Logkeeper.Contract.Guard)
+    (projection : frame.before.state.stream = .live live)
+    (visible : live.sealed = some (proof.ballot.epoch, holder proof.ballot))
+    (operation : frame.work.call.op = .mut (.seal request.epoch policy))
+    (caller : frame.work.call.session.holder = holder request)
+    (reported : frame.work.call.result = resolveSealFence (some proof)) (whole : frame.atom = .whole)
+    (inert : frame.after.state = frame.before.state) (outsideAdoption : frame.before.state.adoptingBefore = none)
+    (attempt : ∃ call ∈ x.calls, call.sealEpoch = some proof.ballot.epoch ∧
+      call.session.holder = holder proof.ballot ∧ call.invocation < frame.work.call.response) :
+    frame.Ordinary x := by
+  have excludes : Logkeeper.Contract.Spec.Scalar.sealRefuses proof.ballot.epoch request.epoch
+      (decide (holder proof.ballot = frame.work.call.session.holder)) = true := by
+    rw [caller]
+    apply decide_eq_true
+    rcases proof.excludes with newer | ⟨sameEpoch, other⟩
+    · exact .inl newer
+    · refine .inr ⟨sameEpoch, decide_eq_false ?_⟩
+      intro same
+      exact other (holder_eq_at_epoch sameEpoch same.symm)
+  have before : request.epoch ≤ proof.ballot.epoch :=
+    proof.excludes.elim Nat.le_of_lt (fun equality => Nat.le_of_eq equality.1)
+  obtain ⟨called, member, sealed, owned, invoked⟩ := attempt
+  have hint : Logkeeper.Contract.fenceHint x.calls frame.work.call request.epoch = true := by
+    simp only [Logkeeper.Contract.fenceHint, reported, resolveSealFence, Option.map_some, sealFenceReport,
+      Bool.and_eq_true, Nat.ble_eq]
+    refine ⟨before, List.any_eq_true.mpr ⟨called, member, ?_⟩⟩
+    simp [sealed, owned, holder, Nat.blt_eq, invoked]
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, operation, reported, resolveSealFence, sealFenceReport,
+    projection, Logkeeper.Contract.Spec.decide, Logkeeper.Contract.Response.unknown,
+    Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.Spec.sealRefusals, visible, excludes,
+    Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Refusal.matches, Logkeeper.Contract.Mut.epoch,
+    hint, Logkeeper.Contract.guarded, inert]
 
 /-- A promised ballot can fence a call before its Seal commits. The
 committed Seal alone therefore cannot justify every definite fence frame. -/
