@@ -3741,3 +3741,128 @@ theorem confirmed_view_monotone {g : Genesis} {firstInvoked firstReturned nextIn
   exact ⟨contacted, sampled, image, started, stored, measured⟩
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+open Keeper DurableAcceptor
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private def PinnedLog (s : System Payload) (keeper : KeeperId) (b : Ballot)
+    (promisedLog : List (Entry Payload)) : Prop :=
+  match s.images keeper with
+  | .live image => ∃ current, image.promised = some current ∧ BallotLE b current ∧
+      (current = b → image.log = promisedLog)
+  | .gone | .departed _ => True
+  | .absent => False
+
+private theorem pinned_log_step {g : Genesis} {s t : System Payload}
+    (reached : Reachable g s) (edge : Next g s t) {keeper : KeeperId} {b : Ballot} {log : List (Entry Payload)}
+    (pinned : PinnedLog s keeper b log) (unseeded : s.seed b = none) : PinnedLog t keeper b log := by
+  cases edge with
+  | deliver message pending =>
+      by_cases route : keeper = message.context.keeper
+      · subst keeper
+        unfold PinnedLog at pinned ⊢
+        cases live : s.images message.context.keeper with
+        | absent => simp only [live] at pinned
+        | gone =>
+            simp [System.deliver, System.replace, Delivery.step, live, Keeper.step_gone]
+        | departed chain =>
+            simp [System.deliver, System.replace, Delivery.step, live, Keeper.step_departed]
+        | live image =>
+            simp only [live] at pinned
+            obtain ⟨prior, promised, bound, unchanged⟩ := pinned
+            have updates := Keeper.step_changes image message.request message.context
+            have result : (s.deliver message).images message.context.keeper =
+                (Keeper.step (.live image) message.request message.context).1 := by
+              simp [System.deliver, System.replace, Delivery.step, live]
+            rw [result]
+            generalize isAfter : (Keeper.step (.live image) message.request message.context).1 = after
+            rw [isAfter] at updates
+            generalize sent : message.request = request at updates
+            cases updates with
+            | unchanged request => exact ⟨prior, promised, bound, unchanged⟩
+            | promise next guard auth fence =>
+                have moves := ballot_le_of_fence (promised ▸ fence)
+                refine ⟨next, rfl, ballot_trans bound moves, ?_⟩
+                intro same
+                subst next
+                have tie := Nat.le_antisymm bound.1 moves.1
+                exact unchanged (bound.2 tie).symm
+            | accept current start entries cut floor plan auth accepted _ _ _ _ _ _ =>
+                refine ⟨current, accepted, ?_, ?_⟩
+                · have same := Option.some.inj (promised.symm.trans accepted)
+                  exact same ▸ bound
+                · intro equal
+                  subst current
+                  have allowed := pending_admitted reached message pending
+                  unfold CanSend at allowed
+                  rw [sent] at allowed
+                  have offered : (s.seed b).isSome = true := allowed.1
+                  simp [unseeded] at offered
+            | trim => exact ⟨prior, promised, bound, unchanged⟩
+            | discard => trivial
+      · have retained : (s.deliver message).images keeper = s.images keeper := by
+          simp [System.deliver, System.replace, route]
+        simpa only [PinnedLog, retained] using pinned
+  | lose member =>
+      by_cases same : keeper = member.keeper
+      · simp [PinnedLog, System.lose, System.replace, same]
+      · simpa only [PinnedLog, System.lose, System.replace, ite_eq_right same] using pinned
+  | wipe retired =>
+      by_cases same : keeper = retired
+      · simp [PinnedLog, System.wipe, same]
+      · simpa only [PinnedLog, System.wipe, ite_eq_right same] using pinned
+  | _ => exact pinned
+
+/-- During fresh recovery the promised ballot cannot yet accept. A later
+matching Fetch therefore reads the Promise's exact log, even across a
+reordered or delayed delivery. A keeper that disappears cannot rejoin. -/
+theorem fresh_promise_pins_fetch_log {g : Genesis} {s t : System Payload}
+    (reached : Reachable g s) (steps : Steps g s t) {keeper : KeeperId} {b : Ballot}
+    {snapshot fetched : Sigma Payload} (saved : s.images keeper = .live snapshot)
+    (granted : snapshot.promised = some b) (source : t.images keeper = .live fetched)
+    (stillPromised : fetched.promised = some b) (fresh : t.seed b = none) : fetched.log = snapshot.log := by
+  have atPromise : PinnedLog s keeper b snapshot.log := by
+    unfold PinnedLog
+    rw [saved]
+    exact ⟨b, granted, ballot_refl _, fun _ => rfl⟩
+  have after : PinnedLog t keeper b snapshot.log := by
+    clear source stillPromised
+    induction steps with
+    | refl => exact atPromise
+    | next earlier next ih =>
+        rename_i prior following
+        have unseeded : prior.seed b = none := by
+          cases seeded : prior.seed b with
+          | none => rfl
+          | some seed =>
+              have retained := next.seed_stable seeded
+              rw [fresh] at retained
+              contradiction
+        exact pinned_log_step ⟨reached.1, reached.2.append earlier⟩ next (ih unseeded) unseeded
+  unfold PinnedLog at after
+  rw [source] at after
+  obtain ⟨current, promised, _, agrees⟩ := after
+  exact agrees (Option.some.inj (promised.symm.trans stillPromised))
+
+/-- Matched Fetch pages extend precisely the promised prefix. Repeating
+this step through the grant's recorded length gives the full election copy. -/
+theorem fresh_fetch_extends_snapshot {g : Genesis} {s t : System Payload}
+    (reached : Reachable g s) (steps : Steps g s t) {keeper : KeeperId} {b : Ballot}
+    {snapshot fetched : Sigma Payload} (saved : s.images keeper = .live snapshot)
+    (granted : snapshot.promised = some b) (source : t.images keeper = .live fetched)
+    (stillPromised : fetched.promised = some b) (fresh : t.seed b = none)
+    (start limit : Nat) (ctx : Ctx) (auth : Authorized ctx b)
+    {collected page : List (Entry Payload)} (prefixMatches : collected = snapshot.log.take start)
+    (reply : (Keeper.step (.live fetched) (.fetch b start limit) ctx).2.1 = .entries start page) :
+    collected ++ page = snapshot.log.take (start + limit) := by
+  have same := fresh_promise_pins_fetch_log reached steps saved granted source stillPromised fresh
+  rw [Keeper.fetch_exact fetched b start limit ctx auth stillPromised] at reply
+  have entries := (KReply.entries.inj reply).2
+  rw [prefixMatches, ← entries, same, List.take_add]
+
+end Logkeeper.Kernel.System
