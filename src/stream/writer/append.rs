@@ -198,9 +198,21 @@ impl Active {
     }
 
     pub(super) async fn published(&self, tail: Lsn) -> Result<()> {
+        self.await_publication(|state| state.publication(tail)).await
+    }
+
+    pub(super) async fn published_for_timed_staging(
+        &self,
+        keepers: [KeeperId; 2],
+        tail: Lsn,
+    ) -> Result<()> {
+        self.await_publication(|state| state.timed_staging_ready(keepers, tail)).await
+    }
+
+    async fn await_publication(&self, check: impl Fn(&State) -> Option<Result<()>>) -> Result<()> {
         let mut change = self.change.subscribe();
         loop {
-            if let Some(result) = self.state.lock().proposer.publication(tail) {
+            if let Some(result) = check(&self.state.lock().proposer) {
                 return result;
             }
             change

@@ -954,6 +954,32 @@ impl State {
         self.failed(tail, |lane, _| !covered(lane)).map(Err)
     }
 
+    /// Both named staging members must have published the preceding cut.
+    pub(in crate::stream) fn timed_staging_ready(
+        &self,
+        keepers: [KeeperId; 2],
+        tail: Lsn,
+    ) -> Option<Result<()>> {
+        if let Some(error) = &self.closed {
+            return Some(Err(error.clone()));
+        }
+        let chain = self.cut_link(tail);
+        let mut ready = true;
+        for keeper in keepers {
+            let Some(lane) = self.lanes.get(&keeper).filter(|lane| !lane.retired) else {
+                return Some(Err(JournalError::Unavailable));
+            };
+            if lane.published.is_some_and(|head| head >= tail) && lane.published_chain >= chain {
+                continue;
+            }
+            if lane.failure.as_ref().is_some_and(|failure| failure.revision == self.revision) {
+                return Some(Err(JournalError::Unavailable));
+            }
+            ready = false;
+        }
+        ready.then_some(Ok(()))
+    }
+
     /// The refusal of a quorum of the ensemble governing `at` whose failures
     /// in this revision are `blocked`.
     fn failed(&self, at: Lsn, blocked: impl Fn(&Lane, &Failure) -> bool) -> Option<JournalError> {
@@ -1210,6 +1236,31 @@ mod tests {
         let mut state = State::new(head, Retained::unmarked(floor), ENSEMBLE, LinkIndex(1));
         state.lanes = ENSEMBLE.into_iter().zip(lanes).collect();
         state
+    }
+
+    #[test]
+    fn timed_staging_requires_the_named_pair_after_quorum_publication() {
+        let published = || Lane {
+            accepted: Some(Lsn(1)),
+            published: Some(Lsn(1)),
+            published_chain: LinkIndex(1),
+            ..Lane::default()
+        };
+        let mut state = state(Lsn(1), Lsn(1), [published(), Lane::default(), published()]);
+        let staging = [ENSEMBLE[0], ENSEMBLE[1]];
+        assert_eq!(state.publication(Lsn(1)), Some(Ok(())));
+        assert_eq!(state.timed_staging_ready(staging, Lsn(1)), None);
+
+        state.lanes.get_mut(&ENSEMBLE[1]).unwrap().failure = Some(Failure {
+            revision: state.revision,
+            at: Lsn(1),
+            sent_through: None,
+            error: JournalError::Unavailable,
+        });
+        assert_eq!(state.timed_staging_ready(staging, Lsn(1)), Some(Err(JournalError::Unavailable)));
+
+        state.lanes.insert(ENSEMBLE[1], published());
+        assert_eq!(state.timed_staging_ready(staging, Lsn(1)), Some(Ok(())));
     }
 
     #[test]
