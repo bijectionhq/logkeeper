@@ -1003,6 +1003,10 @@ impl Cluster {
         );
     }
 
+    pub fn hold_authority_publication(&self, principal: &str, keeper: KeeperId, stream: StreamId, through: LinkIndex) {
+        self.faults.held_authority.lock().insert((principal.to_owned(), keeper, stream), through);
+    }
+
     /// Stops every journal of this cluster from piggybacking `stream`'s
     /// certified heads, then commits `n` single-record appends as the
     /// harness identity: survivors then hold `n` acknowledged commits after
