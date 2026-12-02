@@ -13,8 +13,8 @@ import tempfile
 KERNEL = Path(__file__).resolve().parent
 LEAN = KERNEL.parents[1]
 MODULES = (
-    "Entry", "Quorum", "Keeper", "System", "Acceptor", "Prefix", "Laws", "Interface",
-    "TraceCheck", "Outcome", "Holder", "Observe", "Seal",
+    "Entry", "Quorum", "Keeper", "System", "Acceptor", "Prefix",
+    "Outcome", "Holder", "Observe", "Seal", "Laws", "Interface", "TraceCheck",
 )
 MACHINE_MODULES = frozenset(("Outcome", "Holder", "Observe", "Seal"))
 

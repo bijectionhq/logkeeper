@@ -1,3 +1,6 @@
+import Logkeeper.Kernel.Holder
+import Logkeeper.Kernel.Seal
+import Logkeeper.Kernel.Observe
 import Logkeeper.Kernel.Keeper
 import Logkeeper.Kernel.Quorum
 import Logkeeper.Kernel.System
@@ -248,7 +251,8 @@ private def publishedA : Model := play voted₁ (publish 0)
 private def published : Model := play publishedA (publish 1)
 private def row : Entry Nat := .record 17
 private def issued : Model := published.issue (b 1) row
-private def oneLane : Model := play issued (request 0 (.accept (b 1) 0 [seal₁, row] 1 1))
+private def putRequest : Message Nat := request 0 (.accept (b 1) 1 [row] 1 1)
+private def oneLane : Model := play issued putRequest
 private def checkShort (k : KeeperId) : Message Nat := request k (.observe none 0)
 private def observedA : Model := play oneLane (checkShort 0)
 private def observed : Model := play observedA (checkShort 1)
@@ -262,10 +266,15 @@ private theorem before_adoption : Reachable genesis observed := by
       ⟨b 1, play_keeps_choice (publish 0) first_is_chosen⟩)
   have appended : Reachable genesis issued :=
     ⟨didPublish.1, .next didPublish.2 (.issue (b 1) row ⟨rfl, rfl, Or.inl rfl, trivial⟩)⟩
+  have selected : Chosen genesis issued (b 1) [seal₁] :=
+    chosen_of_deliveries (s := published) (t := issued) (List.Subset.refl _)
+      (play_keeps_choice (publish 1) (play_keeps_choice (publish 0) first_is_chosen))
+  have start : AcceptedCopy issued (member 0) (b 1) [seal₁] :=
+    ⟨deliveredBy voted₁ (publish 0), List.mem_cons_of_mem _ List.mem_cons_self,
+      rfl, 0, [seal₁], 1, 1, 1, _, rfl, rfl, rfl, List.prefix_rfl⟩
   have oneAccepted : Reachable genesis oneLane :=
-    played appended _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
-      ⟨b 1, chosen_of_deliveries (s := published) (t := issued) (List.Subset.refl _)
-        (play_keeps_choice (publish 1) (play_keeps_choice (publish 0) first_is_chosen))⟩)
+    played appended putRequest ⟨rfl, by decide, List.prefix_rfl, by decide, ⟨b 1, selected⟩,
+      Or.inr start, by decide⟩
   exact played (played oneAccepted (checkShort 0) trivial) (checkShort 1) trivial
 
 private def promptA : Message Nat := request 0 (.promise (b 2) .none)
@@ -382,5 +391,188 @@ theorem adoption_witness :
       after.seed (b 2) = some secondRound.history ∧ Chosen genesis after (b 2) [seal₁, row] := by
   exact ⟨observed, recovered, before_adoption, after_adoption,
     List.mem_cons_of_mem _ List.mem_cons_self, List.mem_cons_self, rfl, rfl, rfl, recovered_record⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck
+
+set_option warningAsError true
+
+/-- Each row gives the event and the externally visible effects. The checker
+recomputes the state and uses it as input to the next row. -/
+def replay [DecidableEq Effect] (advance : State → Event → State × List Effect) :
+    State → List (Event × List Effect) → Option State
+  | state, [] => some state
+  | state, (event, expected) :: rest =>
+      let (next, emitted) := advance state event
+      if emitted = expected then replay advance next rest else none
+
+inductive Replayed (advance : State → Event → State × List Effect) :
+    State → List (Event × List Effect) → State → Prop
+  | finished (state) : Replayed advance state [] state
+  | advance {state next final event expected rest} :
+      advance state event = (next, expected) → Replayed advance next rest final →
+      Replayed advance state ((event, expected) :: rest) final
+
+theorem replay_sound [DecidableEq Effect] (advance : State → Event → State × List Effect)
+    {before after : State} {rows : List (Event × List Effect)}
+    (checked : replay advance before rows = some after) : Replayed advance before rows after := by
+  induction rows generalizing before with
+  | nil =>
+      have same := Option.some.inj checked
+      exact same ▸ .finished before
+  | cons row rest ih =>
+      obtain ⟨event, expected⟩ := row
+      cases stepped : advance before event with
+      | mk next emitted =>
+          by_cases same : emitted = expected
+          · have remaining : replay advance next rest = some after := by
+              simpa [replay, stepped, same] using checked
+            exact .advance (same ▸ stepped) (ih remaining)
+          · simp [replay, stepped, same] at checked
+
+variable {Payload : Type}
+
+inductive SealVerdict (Payload : Type) where
+  | sealed (ballot : Ballot) (issued : List (Entry Payload))
+      (head floor : Lsn) (ensemble : Ensemble) (ended : Option Lsn)
+  | fenced (promise : Ballot)
+  | active
+  | unauthorized
+  | locate
+  | unavailable
+  deriving DecidableEq, Repr
+
+private def sealVerdict : Seal.Result Payload → SealVerdict Payload
+  | .sealed holder head floor ensemble ended => .sealed holder.ballot holder.issued head floor ensemble ended
+  | .fenced promise => .fenced promise
+  | .active => .active
+  | .unauthorized => .unauthorized
+  | .locate => .locate
+  | .unavailable => .unavailable
+
+inductive SealEffect (Payload : Type) where
+  | send (rpc : Nat) (keeper : KeeperId) (request : KRequest Payload)
+  | seeded (recovery : Seal.Recovery Payload)
+  | complete (verdict : SealVerdict Payload)
+  deriving DecidableEq, Repr
+
+private def sealEffect : Seal.Effect Payload → SealEffect Payload
+  | .send rpc keeper request => .send rpc keeper request
+  | .seeded recovery => .seeded recovery
+  | .complete verdict => .complete (sealVerdict verdict)
+
+def replaySeal [DecidableEq Payload] (before : Seal.State Payload)
+    (rows : List (Seal.Event Payload × List (SealEffect Payload))) : Option (Seal.State Payload) :=
+  replay (fun state event =>
+    let (next, effects) := Seal.advance state event
+    (next, effects.map sealEffect)) before rows
+
+def replayHolder [DecidableEq Payload] [PayloadSize Payload] (before : Holder.State Payload)
+    (rows : List (Holder.Event Payload × List (Holder.Effect Payload))) : Option (Holder.State Payload) :=
+  replay Holder.advance before rows
+
+def replayObserve [DecidableEq Payload] (before : Observe.State)
+    (rows : List (Observe.Event Payload × List (Observe.Effect Payload))) : Option Observe.State :=
+  replay Observe.advance before rows
+
+end Logkeeper.Kernel.TraceCheck
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private def querySeal
+    (machine : Seal.State Nat) (keeper : KeeperId) (kernel : Model) : Seal.State Nat :=
+  let contacted := Seal.advance machine (.contact keeper)
+  match contacted.2 with
+  | [.send rpc _ request] =>
+    let answer := (Keeper.step (kernel.images keeper) request (ctx keeper)).2.1
+    (Seal.advance contacted.1 (.reply rpc keeper answer)).1
+  | _ => contacted.1
+
+private def highMachine := Seal.start (Payload := Nat) genesis [] (b 2) .none 8
+private def highA := play joined (request 0 (.promise (b 2) .none))
+private def highQuorum := play highA (request 1 (.promise (b 2) .none))
+private def expiredHigh := Seal.advance (querySeal (querySeal highMachine 0 joined) 1 highA) .exhaust
+private def lowMachine := Seal.start (Payload := Nat) genesis [] (b 1) .none 8
+private def lowA := play highQuorum (request 0 (.promise (b 1) .none))
+private def lowQuorum := play lowA (request 1 (.promise (b 1) .none))
+private def deniedLow := Seal.advance (querySeal (querySeal lowMachine 0 highQuorum) 1 lowA) .elect
+
+private def completedAs (effects : List (Seal.Effect Nat)) (expected : Option Ballot) : Bool :=
+  match effects, expected with
+  | [.complete .unavailable], none => true
+  | [.complete (.fenced q)], some ballot => q == ballot
+  | _, _ => false
+
+/-- Promise replies alone can fence a lower seal. The higher attempt expires
+before election or installation, and no committed Seal supplies the fence. -/
+theorem promise_only_fence :
+    Reachable genesis lowQuorum ∧ lowQuorum.seed (b 2) = none ∧
+      completedAs expiredHigh.2 none = true ∧ completedAs deniedLow.2 (some (b 2)) = true := by
+  have formed : genesis.WellFormed := assemble.1
+  have first := played (⟨formed, .refl initial⟩ : Reachable genesis (initial : Model))
+    (request 0 (.join genesis .create)) rfl
+  have second := played first (request 1 (.join genesis .create)) rfl
+  have highFirst := played second (request 0 (.promise (b 2) .none)) trivial
+  have highBoth := played highFirst (request 1 (.promise (b 2) .none)) trivial
+  have lowFirst := played highBoth (request 0 (.promise (b 1) .none)) trivial
+  have lowBoth := played lowFirst (request 1 (.promise (b 1) .none)) trivial
+  exact ⟨lowBoth, rfl, rfl, rfl⟩
+
+end Logkeeper.Kernel.TraceCheck.Adoption
+
+namespace Logkeeper.Kernel.TraceCheck.Adoption
+
+open _root_.Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+private def sendTo (holder : Holder.State Nat) (keeper : KeeperId) (kernel : Model) :
+    Holder.State Nat × List (Holder.Effect Nat) :=
+  let step := Holder.advance holder (.drive keeper 8)
+  match step.2 with
+  | [.send rpc _ request] =>
+    let reply := (Keeper.step (kernel.images keeper) request (ctx keeper)).2.1
+    ((Holder.advance step.1 (.reply rpc keeper reply)).1, step.2)
+  | _ => step
+
+private def installedHolder : Holder.State Nat :=
+  let fresh := Holder.ofSeed genesis (b 1) [seal₁] 0 1
+  let syncedA := (sendTo fresh 0 ready₁).1
+  let synced := (sendTo syncedA 1 votedA).1
+  let publicationA := (sendTo synced 0 voted₁).1
+  (sendTo publicationA 1 publishedA).1
+
+private def issuedByHolder :=
+  (Holder.advance installedHolder (.submit 11 1 [17])).1
+
+private def putByHolder := sendTo issuedByHolder 0 issued
+private def failedByHolder := Holder.advance putByHolder.1 .close
+
+private def observeAt (reader : Observe.State) (keeper : KeeperId) (kernel : Model) : Observe.State :=
+  let contacted := Observe.advance (Payload := Nat) reader (.contact keeper)
+  match contacted.2 with
+  | [.send rpc _ request] =>
+    let reply := (Keeper.step (kernel.images keeper) request (ctx keeper)).2.1
+    (Observe.advance contacted.1 (.reply rpc keeper reply)).1
+  | _ => contacted.1
+
+private def reader := Observe.start genesis [] .acknowledged 0
+private def checkedReader := observeAt (observeAt reader 0 oneLane) 1 observedA
+
+/-- The issued row used by the kernel adoption witness is the exact outgoing
+request from an append that reports Unavailable. The actual read machine sees
+the earlier committed head before the later seal adopts that row. -/
+theorem adopted_after_unavailable :
+    putByHolder.2 = [.send 4 0 putRequest.request] ∧
+      failedByHolder.2 = [.resolve 11 .unavailable] ∧
+      (Observe.acknowledged checkedReader).any (fun (_, view) => view.head = 0) = true ∧
+      Reachable genesis observed ∧ Reachable genesis recovered ∧
+      Chosen genesis recovered (b 2) [seal₁, row] := by
+  exact ⟨rfl, rfl, rfl, before_adoption, after_adoption, recovered_record⟩
 
 end Logkeeper.Kernel.TraceCheck.Adoption
