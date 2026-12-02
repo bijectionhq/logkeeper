@@ -555,3 +555,585 @@ theorem fenced_current_witnessed {g : Genesis} {s : System Payload}
   · exact .inr ⟨same, Ne.symm different⟩
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type}
+
+theorem holder_drive_tracks_request {holder : Holder.State Payload}
+    {keeper rpc maxEntries start cut floor : Nat} {entries : List (Entry Payload)}
+    (sent : Holder.Effect.send rpc keeper (.accept holder.ballot start entries cut floor) ∈
+      (Holder.drive holder keeper maxEntries).2) :
+    ((Holder.drive holder keeper maxEntries).1.lanes keeper).flight =
+      some (rpc, ⟨start, start + entries.length, cut, floor⟩) := by
+  dsimp only [Holder.drive] at sent ⊢
+  split at sent
+  · exact False.elim (List.not_mem_nil sent)
+  · rename_i opened
+    rw [ite_eq_right opened]
+    split at sent
+    · exact False.elim (List.not_mem_nil sent)
+    · rename_i sends
+      rw [ite_eq_right sends]
+      simp only [List.mem_singleton, Holder.Effect.send.injEq, KRequest.accept.injEq] at sent
+      obtain ⟨rpc, _, _, first, range, published, retained⟩ := sent
+      simp only [Outcome.put, ite_true, rpc, first, range, published, retained]
+
+variable [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Receipt provenance bridges the durable keeper reply to the two lane
+frontiers advanced by the actual holder machine. -/
+theorem holder_matched_accept_copy {g : Genesis} {s : System Payload}
+    {holder : Holder.State Payload} {d : Delivery Payload} {keeper start cut floor len : Nat}
+    {entries : List (Entry Payload)}
+    (reached : Reachable g s) (evidence : HolderEvidence g s holder)
+    (recorded : d ∈ s.delivered) (route : d.message.context.keeper = keeper)
+    (sent : d.message.request = .accept holder.ballot start entries cut floor)
+    (receipt : d.answer = .accepted len)
+    (stored : start + entries.length ≤ len) (within : cut ≤ start + entries.length) :
+    ∀ key,
+      AcceptedCopy s ⟨keeper, key⟩ holder.ballot
+        (holder.issued.take (start + entries.length)) ∧
+      PublishedCopy s holder.ballot ⟨keeper, key⟩ (holder.issued.take cut) := by
+  obtain ⟨image, after, accepted, count, published⟩ :=
+    accepted_delivery_receipt reached recorded sent receipt
+  rw [evidence.issued] at accepted
+  have slice : holder.issued.take (start + entries.length) <+: image.log := by
+    have length : start + entries.length ≤ image.log.length := count ▸ stored
+    exact List.prefix_of_prefix_length_le (List.take_prefix _ _) accepted
+      (Nat.le_trans (List.length_take_le _ _) length)
+  have cutPrefix := (List.take_prefix_take_left (l := holder.issued) within).trans slice
+  have bound : cut ≤ image.cut := by
+    rw [Nat.min_eq_left (Nat.le_trans within stored)] at published
+    exact published
+  intro key
+  exact ⟨⟨d, recorded, route, start, entries, cut, floor, len, image, sent, receipt, after, slice⟩,
+    d, recorded,
+      ⟨route, start, entries, cut, floor, len, image, sent, receipt, after, cutPrefix⟩,
+      image, after, Nat.le_trans (List.length_take_le _ _) bound⟩
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem own_reseal_waits_for_chosen (holder : Holder.State Payload) (ticket : Nat)
+    (openHolder : holder.closed = false) (unused : holder.waiting.lookup ticket = none) :
+    (Holder.reseal holder ticket).1.waiting.lookup ticket = some (.reseal (Holder.chosen holder) holder.nextRpc) := by
+  simp [Holder.reseal, openHolder, List.lookup_append, unused]
+
+private theorem finished_reseal (holder : Holder.State Payload) (ticket cut firstRpc head : Nat)
+    (waiting : holder.waiting.lookup ticket = some (.reseal cut firstRpc))
+    (replied : Holder.Effect.resolve ticket (.ok head) ∈ (Holder.advance holder (.finish ticket)).2) :
+    Holder.resealReady holder cut firstRpc = true ∧ head = (cutOf holder.issued cut).1 := by
+  change Holder.Effect.resolve ticket (.ok head) ∈
+    (match (holder.waiting.lookup ticket).bind (fun
+      | .submit span => Holder.appendOutcome holder span
+      | .end_ index size => if index < Holder.published holder then some (.ok size) else none
+      | .reseal p rpc => if Holder.resealReady holder p rpc then some (.ok (cutOf holder.issued p).1) else none) with
+    | none => (holder, [])
+    | some result =>
+      let closed := holder.closed || match result with | .fenced _ => true | _ => false
+      ({holder with waiting := holder.waiting.filter (fun pair => pair.1 != ticket), closed},
+       [Holder.Effect.resolve (Payload := Payload) ticket result])).2 at replied
+  rw [waiting] at replied
+  by_cases published : Holder.resealReady holder cut firstRpc = true
+  · have reported : Holder.Result.ok head = .ok (cutOf holder.issued cut).1 := by
+      simpa only [Option.bind_some, published, ite_true, List.mem_singleton,
+        Holder.Effect.resolve.injEq, true_and] using replied
+    exact ⟨published, Holder.Result.ok.inj reported⟩
+  · simp [published] at replied
+
+/-- Own re-seal publishes the chosen cut it pinned before starting the round.
+It covers each previously acknowledged record of that holder. -/
+theorem reseal_covers_own_acks {before after : Holder.State Payload}
+    (span : Holder.Span) (ticket last head : Nat)
+    (previous : Holder.appendOutcome before span = some (.ok last))
+    (index : last = (records (before.issued.take span.stop)).length)
+    (extended : before.issued <+: after.issued)
+    (request : after.waiting.lookup ticket = some (.reseal (Holder.chosen before) before.nextRpc))
+    (response : Holder.Effect.resolve ticket (.ok head) ∈ (Holder.advance after (.finish ticket)).2) :
+    last ≤ head := by
+  obtain ⟨published, _⟩ := Holder.append_ok_covers_span before span last previous
+  have inherited : span.stop ≤ Holder.chosen before :=
+    Nat.le_trans published (Holder.published_le_chosen before)
+  obtain ⟨_, exactHead⟩ := finished_reseal after ticket _ _ head request response
+  have priorInAfter := (List.take_prefix span.stop before.issued).trans extended
+  have shorter : before.issued.take span.stop <+: after.issued.take (Holder.chosen before) := by
+    apply List.prefix_of_prefix_length_le priorInAfter (List.take_prefix _ _)
+    simpa only [List.length_take] using (Nat.le_min.mpr
+      ⟨Nat.le_trans (List.length_take_le _ _) inherited, priorInAfter.length_le⟩)
+  rw [index, exactHead]
+  exact (records_prefix shorter).length_le
+
+theorem fenced_suffix_never_commits {g : Genesis} {s t : System Payload}
+    {old newer : Ballot} {seed wanted later : List (Entry Payload)}
+    (reached : Reachable g s) (installed : s.seed newer = some seed)
+    (excluded : ¬ wanted <+: seed)
+    (fenced : old.epoch < newer.epoch ∨ (old.epoch = newer.epoch ∧ old ≠ newer))
+    (remaining : Steps g s t) (vote : Chosen g t old later) :
+    ¬ wanted <+: later := by
+  intro included
+  exact excluded (included.trans (fenced_after_seal reached remaining installed vote fenced))
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload]
+
+/-- Election output identifies an actual maximum-ranked copy. A fresh
+election appends its own Seal. An identical resumed installation can only use
+an already installed own Seal at the end of the elected copy. -/
+theorem recovery_shape {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (recovered : Seal.recover state = some recovery) :
+    ∃ pick : Seal.Copy Payload,
+      Seal.winner (Seal.readyCopies state) = some pick ∧
+        recovery.winner = pick.1 ∧ recovery.grant = pick.2.1 ∧ recovery.adopted = pick.2.2 ∧
+        ((ValidNext state.genesis recovery.adopted (ownSeal state.ballot recovery.adopted) ∧
+          recovery.seed = recovery.adopted ++ [.link (ownSeal state.ballot recovery.adopted)]) ∨
+         (recovery.grant.synced = some state.ballot ∧
+          recovery.adopted.getLast? = some (.link (ownSeal state.ballot recovery.adopted)) ∧
+          recovery.seed = recovery.adopted)) := by
+  unfold Seal.recover at recovered
+  split at recovered
+  · contradiction
+  · change (Seal.winner (Seal.readyCopies state)).bind _ = some recovery at recovered
+    cases chose : Seal.winner (Seal.readyCopies state) with
+    | none =>
+        simp only [chose, Option.bind_none] at recovered
+        contradiction
+    | some pick =>
+        obtain ⟨keeper, grant, log⟩ := pick
+        simp only [chose, Option.bind_some] at recovered
+        split at recovered
+        · contradiction
+        · split at recovered
+          · contradiction
+          · rename_i eligible
+            split at recovered
+            · have same := Option.some.inj recovered
+              subst recovery
+              refine ⟨⟨keeper, grant, log⟩, rfl, rfl, rfl, rfl, ?_⟩
+              by_cases fresh : ValidNext state.genesis log
+                (.seal state.ballot.epoch (records log).length state.ballot.proposal state.ballot.tenure)
+              · refine .inl ⟨fresh, ?_⟩
+                change (if decide (ValidNext state.genesis log (ownSeal state.ballot log)) = true then
+                  log ++ [.link (ownSeal state.ballot log)] else log) =
+                    log ++ [.link (ownSeal state.ballot log)]
+                exact ite_eq_left (decide_eq_true fresh)
+              · have active : grant.synced = some state.ballot ∧
+                    log.getLast? = some (.link (ownSeal state.ballot log)) := by
+                  simpa [fresh, ownSeal] using eligible
+                refine .inr ⟨active.1, active.2, ?_⟩
+                change (if decide (ValidNext state.genesis log (ownSeal state.ballot log)) = true then
+                  log ++ [.link (ownSeal state.ballot log)] else log) = log
+                exact ite_eq_right (fun allowed => fresh (of_decide_eq_true allowed))
+            · contradiction
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type}
+
+structure SealReceipt (s : System Payload) (b : Ballot) (copy : Seal.Copy Payload) where
+  delivery : Delivery Payload
+  image : Sigma Payload
+  granted : PromisedCopy s b delivery image
+  keeper : delivery.message.context.keeper = copy.1
+  grant : copy.2.1 = ⟨image.synced, image.log.length, image.cut, image.floor⟩
+  entries : copy.2.2 = image.log
+
+/-- Promise replies and paged Fetch replies are bound to their exact keeper
+and ticket. The result of each completed Fetch is the promise's log snapshot. -/
+structure SealReceipts (g : Genesis) (s : System Payload) (state : Seal.State Payload) where
+  genesis : state.genesis = g
+  known : List (Entry Payload)
+  knownChain : state.known = links known
+  knownBefore : known = [] ∨ ∃ prior, prior.epoch < state.ballot.epoch ∧ Chosen g s prior known
+  ready : ∀ copy ∈ Seal.readyCopies state, SealReceipt s state.ballot copy
+  counted : ∀ keeper, Seal.votes state keeper = some .ok →
+    ∃ grant log, (keeper, grant, log) ∈ Seal.readyCopies state
+
+private def electedImage {s : System Payload} {b : Ballot} {copy : Seal.Copy Payload}
+    (receipt : SealReceipt s b copy) : Option (Sigma Payload) :=
+  if receipt.image.synced.isSome then some receipt.image else none
+
+private def rankedCopy (copy : Seal.Copy Payload) : Seal.Copy Payload :=
+  if copy.2.1.synced.isSome then copy else (copy.1, {copy.2.1 with len := 0, cut := 0}, [])
+
+private theorem rankable_eq_map (copies : List (Seal.Copy Payload)) :
+    Seal.rankableCopies copies = copies.map rankedCopy := by
+  apply List.map_congr_left
+  intro copy _
+  rcases copy with ⟨keeper, grant, log⟩
+  rfl
+
+private theorem ranked_copy_log {s : System Payload} {b : Ballot} {copy : Seal.Copy Payload}
+    (receipt : SealReceipt s b copy) :
+    (rankedCopy copy).2.2 = ((electedImage receipt).map Sigma.log).getD [] := by
+  simp only [rankedCopy, electedImage, receipt.grant]
+  split
+  · exact receipt.entries
+  · rfl
+
+private theorem rank_before_of_receipts {s : System Payload} {b : Ballot}
+    {first second : Seal.Copy Payload} (a : SealReceipt s b first) (c : SealReceipt s b second)
+    (ranked : c.image.synced.isSome)
+    (best : Seal.rankBefore (rankedCopy first).2.1 (rankedCopy second).2.1 = false) :
+    a.image.synced.isSome ∧ compareSnapshot c.image a.image := by
+  cases aSynced : a.image.synced with
+  | none =>
+      cases cSynced : c.image.synced with
+      | none => simp [cSynced] at ranked
+      | some ballot =>
+          have advances : Seal.rankBefore (rankedCopy first).2.1 (rankedCopy second).2.1 = true := by
+            simp only [rankedCopy, a.grant, c.grant, aSynced, cSynced, Option.isSome_none,
+              Option.isSome_some, Bool.false_eq_true, ite_false, ite_true, Seal.rankBefore, rank]
+            apply decide_eq_true
+            exact .inl (Nat.zero_lt_succ _)
+          rw [advances] at best
+          contradiction
+  | some ballotA =>
+      cases cSynced : c.image.synced with
+      | none => simp [cSynced] at ranked
+      | some ballotC =>
+          have ordered : ¬ (ballotA.epoch + 1 < ballotC.epoch + 1 ∨
+              (ballotA.epoch + 1 = ballotC.epoch + 1 ∧ a.image.log.length < c.image.log.length)) := by
+            apply of_decide_eq_false
+            simp only [rankedCopy, a.grant, c.grant, aSynced, cSynced, Option.isSome_some,
+              ite_true, Seal.rankBefore, rank] at best
+            exact best
+          refine ⟨rfl, ?_⟩
+          simp only [compareSnapshot, rank, aSynced, cSynced, Option.map_some, Option.elim_some]
+          exact ⟨by omega, fun same => by omega⟩
+
+private def survey {g : Genesis} {s : System Payload} {state : Seal.State Payload}
+    (receipts : SealReceipts g s state) : List (Delivery Payload) :=
+  (Seal.readyCopies state).attach.map fun copy => (receipts.ready copy.1 copy.2).delivery
+
+private theorem surveyed_of_ready {g : Genesis} {s : System Payload} {state : Seal.State Payload}
+    (receipts : SealReceipts g s state) {copy : Seal.Copy Payload} (present : copy ∈ Seal.readyCopies state) :
+    (receipts.ready copy present).delivery ∈ survey receipts :=
+  List.mem_map.mpr ⟨⟨copy, present⟩, by simp, rfl⟩
+
+private theorem survey_discovery {g : Genesis} {s : System Payload} {state : Seal.State Payload}
+    (receipts : SealReceipts g s state) :
+    (survey receipts).map (fun d => (replyLinks d).drop (links receipts.known).length) =
+      (Seal.readyCopies state).map (fun copy => (links copy.2.2).drop state.known.length) := by
+  calc
+    _ = (Seal.readyCopies state).attach.map
+        (fun copy => (links copy.1.2.2).drop state.known.length) := by
+      rw [survey, List.map_map]
+      apply List.map_congr_left
+      intro copy _
+      let receipt := receipts.ready copy.1 copy.2
+      change (replyLinks receipt.delivery).drop (links receipts.known).length =
+        (links copy.1.2.2).drop state.known.length
+      rw [receipts.knownChain, receipt.entries]
+      simp [replyLinks, snapshot, receipt.granted.2.2.1]
+    _ = _ := List.attach_map_val (f := fun copy : Seal.Copy Payload =>
+      (links copy.2.2).drop state.known.length)
+
+variable [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Lift a fresh W6 election to the kernel election. The sample quorum and
+the elected rank are extracted from the machine. Only provenance and the
+known lower bound are inputs from the transport and preceding calls. -/
+theorem election_refines {g : Genesis} {s : System Payload} {state : Seal.State Payload}
+    {recovery : Seal.Recovery Payload}
+    (reached : Reachable g s) (fresh : s.seed state.ballot = none)
+    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
+    ∃ round : SealRound g s state.ballot, round.history = recovery.seed ∧
+      ValidNext g round.adopted (ownSeal state.ballot round.adopted) := by
+  obtain ⟨picked, chosen, _, grant, adopted, installed⟩ := recovery_shape recovered
+  have chosenMember : picked ∈ Seal.rankableCopies (Seal.readyCopies state) :=
+    Outcome.bestBy_mem chosen
+  rw [rankable_eq_map] at chosenMember
+  obtain ⟨source, sourceReady, rated⟩ := List.mem_map.mp chosenMember
+  let selected := receipts.ready source sourceReady
+  have exactImage : recovery.adopted = (((electedImage selected).map Sigma.log).getD []) := by
+    rw [adopted, ← rated]
+    exact ranked_copy_log selected
+  have compatible : ValidNext g recovery.adopted (ownSeal state.ballot recovery.adopted) ∧
+      recovery.seed = recovery.adopted ++ [.link (ownSeal state.ballot recovery.adopted)] := by
+    rcases installed with novel | resumed
+    · exact ⟨receipts.genesis ▸ novel.1, novel.2⟩
+    · have syncedGrant : source.2.1.synced = selected.image.synced :=
+        congrArg Seal.Grant.synced selected.grant
+      have kept : (rankedCopy source).2.1.synced = selected.image.synced := by
+        unfold rankedCopy
+        split <;> exact syncedGrant
+      have impossible : selected.image.synced = some state.ballot := by
+        rw [← kept, rated, ← grant]
+        exact resumed.1
+      exact False.elim (Nat.lt_irrefl _ (fresh_promise_snapshot_older reached fresh selected.granted impossible))
+  have valid : ValidHistory g recovery.adopted := by
+    rw [exactImage]
+    unfold electedImage
+    split
+    · exact promise_snapshot_valid reached selected.granted
+    · exact .empty
+  have clean := valid.new_seal_has_no_reused_link compatible.1
+  let round : SealRound g s state.ballot :=
+    { known := receipts.known
+      promises := survey receipts
+      winner := electedImage selected
+      knownCommitted := receipts.knownBefore
+      granted := by
+        intro delivery recorded
+        obtain ⟨copy, _, rfl⟩ := List.mem_map.mp recorded
+        exact ⟨_, (receipts.ready copy.1 copy.2).granted⟩
+      olderSnapshots := by
+        intro delivery recorded image vote live synced
+        obtain ⟨copy, _, rfl⟩ := List.mem_map.mp recorded
+        let actual := receipts.ready copy.1 copy.2
+        have equal : actual.image = image := Life.live.inj (actual.granted.2.2.1.symm.trans live)
+        exact fresh_promise_snapshot_older reached fresh actual.granted (equal ▸ synced)
+      quorate := by
+        intro ensemble named
+        change ensemble ∈ namedEnsembles g (links receipts.known)
+          ((survey receipts).map (fun d => (replyLinks d).drop (links receipts.known).length)) at named
+        rw [survey_discovery receipts, ← receipts.knownChain] at named
+        have included : ensemble ∈ Seal.required state := by
+          simpa only [Seal.required, receipts.genesis] using named
+        have majority := Seal.seal_needs_majorities state recovery recovered ensemble included
+        refine ⟨(fun member => Seal.votes state member.keeper == some .ok), ?_, ?_⟩
+        · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
+            Function.comp_def] using majority
+        · intro member _ vote
+          obtain ⟨grant, log, ready⟩ := receipts.counted member.keeper (beq_iff_eq.mp vote)
+          exact ⟨_, surveyed_of_ready receipts ready, (receipts.ready _ ready).keeper⟩
+      winnerSource := by
+        intro image found
+        unfold electedImage at found
+        split at found
+        · rename_i synced
+          have same := Option.some.inj found
+          subst image
+          exact ⟨_, surveyed_of_ready receipts sourceReady, selected.granted.2.2.1, synced⟩
+        · contradiction
+      winnerFresh := by
+        intro image found
+        rw [found] at exactImage
+        change recovery.adopted = image.log at exactImage
+        exact exactImage ▸ clean
+      rankMax := by
+        intro delivery recorded image live ranked
+        obtain ⟨copy, _, rfl⟩ := List.mem_map.mp recorded
+        let contender := receipts.ready copy.1 copy.2
+        have same : contender.image = image := Life.live.inj (contender.granted.2.2.1.symm.trans live)
+        subst image
+        have present : rankedCopy copy.1 ∈ Seal.rankableCopies (Seal.readyCopies state) := by
+          rw [rankable_eq_map]
+          exact List.mem_map.mpr ⟨_, copy.2, rfl⟩
+        have below := Seal.winner_rank_maximal _ picked (rankedCopy copy.1) chosen present
+        rw [← rated] at below
+        obtain ⟨hasRank, outranks⟩ := rank_before_of_receipts selected contender ranked below
+        exact ⟨selected.image, by simp [electedImage, hasRank], outranks⟩ }
+  have roundAdopted : round.adopted = recovery.adopted := exactImage.symm
+  refine ⟨round, ?_, ?_⟩
+  · rw [SealRound.history, roundAdopted, compatible.2]
+  · rw [roundAdopted]
+    exact compatible.1
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Initial installation records one seed in the abstract model. Later
+publishing RPCs preserve that seed even if the driver retries. -/
+theorem elected_seed_steps {g : Genesis} {s : System Payload}
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (reached : Reachable g s) (fresh : s.seed state.ballot = none)
+    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
+    Next g s (s.finishSeal state.ballot recovery.seed) := by
+  obtain ⟨round, seed, valid⟩ := election_refines reached fresh receipts recovered
+  exact seed ▸ Next.sealDone state.ballot round fresh valid
+
+/-- An installation retry may continue an unconsumed issue queue. Authority
+already used for a later entry cannot be reopened as a new holder. -/
+theorem resumed_seed_matches_queue {g : Genesis} {s : System Payload}
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (reached : Reachable g s) (recovered : Seal.recover state = some recovery)
+    (present : s.seed state.ballot = some recovery.seed)
+    (sameLength : (s.issued state.ballot).length = recovery.seed.length) :
+    s.issued state.ballot = recovery.seed ∧
+      ValidNext state.genesis recovery.adopted (ownSeal state.ballot recovery.adopted) ∨
+    s.issued state.ballot = recovery.seed ∧
+      recovery.grant.synced = some state.ballot ∧
+      recovery.adopted.getLast? = some (.link (ownSeal state.ballot recovery.adopted)) := by
+  obtain ⟨_, suffix, _, _, installed⟩ := seed_shape reached state.ballot recovery.seed present
+  have fromSeed : recovery.seed <+: s.issued state.ballot := by
+    rw [installed]
+    exact List.prefix_append recovery.seed suffix
+  have exactQueue := (fromSeed.eq_of_length sameLength.symm).symm
+  obtain ⟨_, _, _, _, _, shape⟩ := recovery_shape recovered
+  exact shape.imp (fun fresh => ⟨exactQueue, fresh.1⟩)
+    (fun resumed => ⟨exactQueue, resumed.1, resumed.2.1⟩)
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+structure RpcTag where
+  actor : Nat
+  ticket : Nat
+  deriving DecidableEq, Repr
+
+structure TaggedRequest (Payload : Type) where
+  tag : RpcTag
+  message : Message Payload
+  deriving DecidableEq, Repr
+
+structure TaggedReply (Payload : Type) where
+  tag : RpcTag
+  delivery : Delivery Payload
+  deriving DecidableEq, Repr
+
+/-- Drivers track tickets separately from the durable kernel. Two tickets
+can carry the same request, including an identical retry. -/
+structure DriverTransport (Payload : Type) where
+  pending : List (TaggedRequest Payload) := []
+  replies : List (TaggedReply Payload) := []
+
+namespace DriverTransport
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+structure Sound (network : DriverTransport Payload) (kernel : System Payload) : Prop where
+  requests : (network.pending.map TaggedRequest.message).Perm kernel.net
+  recorded : ∀ reply ∈ network.replies, reply.delivery ∈ kernel.delivered
+
+def send (network : DriverTransport Payload) (packet : TaggedRequest Payload) :
+    DriverTransport Payload :=
+  {network with pending := packet :: network.pending}
+
+def removeRequest (network : DriverTransport Payload) (packet : TaggedRequest Payload) :
+    DriverTransport Payload :=
+  {network with pending := network.pending.erase packet}
+
+def deliver (network : DriverTransport Payload) (kernel : System Payload)
+    (packet : TaggedRequest Payload) : DriverTransport Payload :=
+  let written := Delivery.step packet.message (kernel.images packet.message.context.keeper)
+  {network.removeRequest packet with replies := ⟨packet.tag, written⟩ :: network.replies}
+
+def spend (network : DriverTransport Payload) (reply : TaggedReply Payload) : DriverTransport Payload :=
+  {network with replies := network.replies.erase reply}
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem Sound.request_pending {network : DriverTransport Payload} {kernel : System Payload}
+    (tracks : network.Sound kernel) {packet : TaggedRequest Payload} (pending : packet ∈ network.pending) :
+    packet.message ∈ kernel.net :=
+  tracks.requests.mem_iff.mp (List.mem_map_of_mem pending)
+
+omit [PayloadSize Payload] in
+private theorem Sound.erase_request {network : DriverTransport Payload} {kernel : System Payload}
+    (tracks : network.Sound kernel) {packet : TaggedRequest Payload} (pending : packet ∈ network.pending) :
+    ((network.removeRequest packet).pending.map TaggedRequest.message).Perm
+      (kernel.drop packet.message).net := by
+  have whole := (List.perm_cons_erase pending).map TaggedRequest.message
+  have snapshot := List.perm_cons_erase (tracks.request_pending pending)
+  exact (whole.symm.trans (tracks.requests.trans snapshot)).cons_inv
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem Sound.send {network : DriverTransport Payload} {kernel : System Payload}
+    (tracks : network.Sound kernel) (packet : TaggedRequest Payload) :
+    (network.send packet).Sound (kernel.send packet.message) :=
+  ⟨tracks.requests.cons _, tracks.recorded⟩
+
+omit [PayloadSize Payload] in
+theorem Sound.removeRequest {network : DriverTransport Payload} {kernel : System Payload}
+    (tracks : network.Sound kernel) (packet : TaggedRequest Payload) (pending : packet ∈ network.pending) :
+    (network.removeRequest packet).Sound (kernel.drop packet.message) :=
+  ⟨tracks.erase_request pending, tracks.recorded⟩
+
+theorem Sound.deliver {network : DriverTransport Payload} {kernel : System Payload}
+    (tracks : network.Sound kernel) (packet : TaggedRequest Payload) (pending : packet ∈ network.pending) :
+    (network.deliver kernel packet).Sound (kernel.deliver packet.message) := by
+  refine ⟨tracks.erase_request pending, ?_⟩
+  intro reply seen
+  rcases List.mem_cons.mp seen with rfl | earlier
+  · exact List.mem_cons_self
+  · exact List.mem_cons_of_mem _ (tracks.recorded reply earlier)
+
+omit [PayloadSize Payload] in
+theorem Sound.spend {network : DriverTransport Payload} {kernel : System Payload}
+    (tracks : network.Sound kernel) (reply : TaggedReply Payload) :
+    (network.spend reply).Sound kernel :=
+  ⟨tracks.requests, fun found queued => tracks.recorded found (List.mem_of_mem_erase queued)⟩
+
+end DriverTransport
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+variable {Payload : Type}
+
+/-- Move admission promises only to its new physical learner, on the same
+ballot. A history-key rotation continues on the existing lane. -/
+theorem move_learner_promise {state : Holder.State Payload}
+    {destination : Holder.Destination} {pending rpc : Nat} {keeper : KeeperId} {ballot : Ballot}
+    (joining : state.moving = .joining destination pending) (route : keeper = destination.member.keeper)
+    (emitted : Holder.Effect.send rpc keeper (.promise ballot .none) ∈
+      (Holder.receive state pending keeper (some .joined)).2) :
+    ballot = state.ballot ∧ keeper ∉ Outcome.keepers (Holder.governing state) := by
+  subst keeper
+  simp only [Holder.receive, joining] at emitted
+  split at emitted
+  · split at emitted
+    · change Holder.Effect.send rpc destination.member.keeper (.promise ballot .none) ∈
+          [.moveDone .unavailable] at emitted
+      simp at emitted
+    · rename_i permitted
+      have facts := List.mem_singleton.mp emitted
+      have asked := (Holder.Effect.send.inj facts).2.2
+      exact ⟨(KRequest.promise.inj asked).1, by
+        simpa only [List.contains_iff_mem] using permitted⟩
+  · rename_i mismatched
+    exact False.elim (mismatched (by simp))
+
+/-- A move's issue step cannot change its ballot or any issued record. -/
+theorem move_keeps_ballot_and_records (state : Holder.State Payload) :
+    let next := (Holder.issueMove state).1
+    next.ballot = state.ballot ∧ records next.issued = records state.issued := by
+  unfold Holder.issueMove
+  split
+  · split
+    · simp only [records_append, show records ([.link _] : List (Entry Payload)) = [] from rfl,
+        List.append_nil, true_and]
+    · exact ⟨rfl, rfl⟩
+  · exact ⟨rfl, rfl⟩
+
+end Logkeeper.Kernel
