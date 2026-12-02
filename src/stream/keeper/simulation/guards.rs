@@ -612,3 +612,82 @@ fn bare(reply: Reply) -> Reply {
         reply => reply,
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seeded_next_bijection_client_receives_verified_stamps() {
+    use crate::stream::{
+        kwire::{KReply, KRequest, Reply, Request},
+        testing::next::{Cluster, Options},
+    };
+    use journal_contract::next::{Guard, Journal, Tenure};
+    use journal_history::{kernel::Ballot, stamp::verify_stamps};
+
+    const BIJECTION: &str = "urn:logkeeper:client:bijection";
+    const WRITER: &str = "urn:logkeeper:client:w5-stamp-writer";
+    let options = Options::new([WRITER]).clients([BIJECTION]).seed(19).timed();
+    let mut cluster = Cluster::start(options).await.unwrap();
+    let client = cluster.transport(BIJECTION).unwrap();
+    let keepers = cluster.keepers();
+    let challenge = [19; 32];
+    let mut stamps = Vec::new();
+    for &keeper in keepers.iter().take(keepers.len() / 2 + 1) {
+        let reply = client
+            .call(keeper, Request::Stamp { challenge })
+            .await
+            .unwrap();
+        let Reply::Stamp(stamp) = reply else {
+            panic!("Bijection client failed to receive a stamp from {keeper:?}: {reply:?}");
+        };
+        assert_eq!((stamp.keeper, stamp.challenge), (keeper, challenge));
+        stamps.push(stamp);
+    }
+
+    let writer = cluster.journal(WRITER).unwrap();
+    let stream = writer.create(cluster.genesis(19)).await.unwrap();
+    assert_eq!(writer.seal(stream, Epoch(1), Guard::None).await, Ok(Lsn(0)),);
+    let chain = writer.verified_chain(stream).await.unwrap();
+    let verified = verify_stamps(&chain, &challenge, &stamps).unwrap();
+    assert_eq!(
+        verified.bound(),
+        (
+            stamps.iter().map(|stamp| stamp.lower_micros).min().unwrap(),
+            stamps.iter().map(|stamp| stamp.upper_micros).max().unwrap(),
+        ),
+    );
+    assert_eq!(verified.members().len(), stamps.len());
+    for (member, stamp) in verified.members().iter().zip(&stamps) {
+        assert_eq!(
+            (member.keeper, member.lower_micros, member.upper_micros),
+            (stamp.keeper, stamp.lower_micros, stamp.upper_micros),
+        );
+    }
+
+    let attempted = client
+        .call(
+            keepers[0],
+            Request::kernel(
+                stream,
+                KRequest::Promise {
+                    b: Ballot {
+                        epoch: 2,
+                        identity: client.identity_id(),
+                        proposal: 1,
+                        tenure: Tenure::Writer,
+                    },
+                    guard: Guard::None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        attempted,
+        Reply::Kernel {
+            kernel: KReply::Unauthorized,
+            ..
+        }
+    ));
+    drop(client);
+    drop(writer);
+    cluster.shutdown().await.unwrap();
+}
