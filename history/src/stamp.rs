@@ -1,8 +1,14 @@
 //! Challenge-bound clock statements signed with roster attestation keys.
+//!
+//! The funded acts in Bijection Multi are the safety consumer of G12's
+//! attested-clock premise. The signed verifier authenticates each bound with
+//! the active ensemble's roster keys and preserves its member identity.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Encloses the bounds of more than `f` distinct, authenticated members.
+/// Callers must verify membership and the challenge-bound signature first.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
         out.is_some() <==> (
