@@ -71,6 +71,7 @@
       "link_checkpoint_step"
     ],
     "stream_durable": [
+      "link_gate_advance",
       "link_gate_halt",
       "link_gate_release",
       "link_may_discard",
