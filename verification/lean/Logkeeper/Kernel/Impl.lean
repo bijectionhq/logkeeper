@@ -2726,6 +2726,23 @@ def ImplState.submit (state : ImplState Payload) (session actor : Nat) (b : Ball
     writers := if holder.issued.length < next.issued.length then
       .issue session actor holder.ballot :: state.writers else state.writers }
 
+/-- KL25. A local refusal leaves the kernel, transport and writer issue
+events unchanged, including when the proposed error is still pending. -/
+theorem impl_refused_submit_stutters {state : ImplState Payload} {b : Ballot}
+    {holder : Holder.State Payload} (present : state.holders b = some holder)
+    (session actor ticket first : Nat) (batch : List Payload) {reason : Holder.Refusal}
+    (refused : Holder.refusal holder first batch = some reason) :
+    state.submit session actor b holder ticket first batch = state := by
+  have unchanged : (Holder.submit holder ticket first batch).1 = holder :=
+    (Holder.holder_refusal_nothing_sent holder ticket first batch reason refused).1
+  have holders : System.replace state.holders b (some holder) = state.holders := by
+    funext queried
+    by_cases same : queried = b
+    · subst queried
+      simp [System.replace, present]
+    · simp [System.replace, same]
+  simp [ImplState.submit, unchanged, submitKernel, issueRecords, records, holders]
+
 theorem impl_submit_refines {g : Genesis} {state : ImplState Payload}
     (safe : Inv g state) (session actor : Nat) (b : Ballot)
     (holder : Holder.State Payload) (present : state.holders b = some holder)
