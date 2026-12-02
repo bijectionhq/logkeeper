@@ -85,6 +85,31 @@ theorem records_projection_prefix {earlier later : List (Entry Logkeeper.Contrac
       | record bytes => exact List.cons_prefix_cons.mpr ⟨rfl, ih epoch⟩
       | link link => cases link <;> exact ih _
 
+theorem records_projection_length (history : List (Entry Logkeeper.Contract.Bytes)) (epoch : Nat) :
+    (projectRecords epoch history).length = (records history).length := by
+  rw [← records_projection_exact history epoch, List.length_map]
+
+/-- Contract read pages use the same record slice and add one-based LSN labels. -/
+theorem page_projection_exact (history : List (Entry Logkeeper.Contract.Bytes)) (epoch start max : Nat)
+    (positive : 0 < start) :
+    Logkeeper.Contract.Spec.pageRecords (projectRecords epoch history) (records history).length start max =
+      ((((records history).drop (start - 1)).take max).zipIdx start).map Prod.swap := by
+  rw [← records_projection_length history epoch]
+  simp only [Logkeeper.Contract.Spec.pageRecords, Nat.ne_of_gt positive, ite_false, List.take_length]
+  rw [← records_projection_exact history epoch, ← List.map_drop, ← List.map_take, ← List.map_zipIdx,
+    List.map_map]
+  rfl
+
+theorem retained_bytes_project [PayloadSize Logkeeper.Contract.Bytes]
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (history : List (Entry Logkeeper.Contract.Bytes)) (epoch floor : Nat) :
+    Logkeeper.Contract.Spec.retained (projectRecords epoch history) floor (records history).length =
+      Keeper.retainedBytes history floor := by
+  unfold Logkeeper.Contract.Spec.retained Keeper.retainedBytes
+  rw (occs := .pos [1]) [← records_projection_length history epoch]
+  rw [List.take_length, ← records_projection_exact history epoch, ← List.map_drop, List.foldl_map]
+  simp only [sizeAgrees]
+
 open _root_.Logkeeper.Kernel.System
 
 section SealProjection
@@ -103,6 +128,10 @@ noncomputable def projectSeal (s : System Logkeeper.Contract.Bytes)
         some (epoch, holder (Classical.choose found))
       else none
   | _ => none
+
+noncomputable def projectLive (s : System Logkeeper.Contract.Bytes)
+    (history : List (Entry Logkeeper.Contract.Bytes)) (floor : Lsn) : Logkeeper.Contract.Live :=
+  ⟨projectRecords 0 history, floor, projectSeal s history, endSize (links history)⟩
 
 /-- Exact, stable projection for the latest Seal in a committed cut. -/
 theorem projectSeal_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
