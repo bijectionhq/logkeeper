@@ -1313,8 +1313,9 @@ except that the pure `Anchor::read` takes a reader and RTDB opens the path.
 ### Managed writer grants
 
 An ordinary stream enters managed mode when a quorum publishes its first
-`Stabilize` link. Upgrade every governing keeper and writer consumer before
-opting the stream in. The first stabilization inherits the final legacy
+`Stabilize` link. Upgrade every governing keeper and writer consumer, then
+drain the legacy writer or wait for its lease to expire before opting the
+stream in. The first stabilization inherits the final legacy
 writer identity, proposer nonce and generation. Its application lease remains
 in the legacy record history until an ordered grant sets a signed expiry.
 
