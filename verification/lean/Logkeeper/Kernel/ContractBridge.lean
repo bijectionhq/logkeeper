@@ -415,6 +415,26 @@ private theorem holder_too_large_argument (active : Holder.State Logkeeper.Contr
           · repeat' split at refused
             all_goals cases refused
 
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem projected_argument_refusal_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (epoch first : Nat) (batch : List Logkeeper.Contract.Bytes)
+    (error : Logkeeper.Contract.Error) (reason : Logkeeper.Contract.Refusal)
+    (argRefusal : reason ∈ Logkeeper.Contract.Spec.argRefusals x.limits first batch)
+    (matched : reason.matches frame.before.state.stream.head error = true)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err error)
+    (definite : (Logkeeper.Contract.Response.err error).unknown = false)
+    (fenceHint : Logkeeper.Contract.fenceHint x.calls frame.work.call epoch = true)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have permitted : ((Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream frame.work.call.session
+      (.append epoch first batch)).refusals.any
+      (Logkeeper.Contract.Refusal.matches frame.before.state.stream.head error)) = true := by
+    exact List.any_eq_true.mpr ⟨reason, List.mem_append_left _ argRefusal, matched⟩
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, definite, permitted,
+    Logkeeper.Contract.Mut.epoch, fenceHint, Logkeeper.Contract.guarded, inert]
+
 /-- A Holder's exact size refusal is permitted at any ordinary placement
 within the append call's window. -/
 theorem projected_too_large_ordinary (x : Logkeeper.Contract.Observed)
@@ -429,17 +449,24 @@ theorem projected_too_large_ordinary (x : Logkeeper.Contract.Observed)
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
   have reason := holder_too_large_argument active first batch sizeAgrees refused
   rw [← limitsMatch] at reason
-  have permitted : ((Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream frame.work.call.session
-      (.append active.ballot.epoch first batch)).refusals.any
-      (Logkeeper.Contract.Refusal.matches frame.before.state.stream.head (.tooLarge maximum))) = true := by
-    have included : .exact (.tooLarge maximum) ∈
-        (Logkeeper.Contract.Spec.decide x.limits frame.before.state.stream frame.work.call.session
-          (.append active.ballot.epoch first batch)).refusals := by
-      exact List.mem_append_left _ reason
-    exact List.any_eq_true.mpr ⟨_, included, by simp [Logkeeper.Contract.Refusal.matches]⟩
-  refine ⟨?_, by simp [outsideAdoption]⟩
-  simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Response.unknown,
-    permitted, Logkeeper.Contract.Mut.epoch, Logkeeper.Contract.fenceHint, Logkeeper.Contract.guarded, inert]
+  exact projected_argument_refusal_ordinary x frame active.ballot.epoch first batch
+    (.tooLarge maximum) (.exact (.tooLarge maximum)) reason (by simp [Logkeeper.Contract.Refusal.matches])
+    op returned rfl (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- An empty append's Conflict is an argument refusal. Its recorded head
+may come from the Holder's earlier committed view. -/
+theorem projected_empty_append_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (epoch first reportedHead : Nat)
+    (op : frame.work.call.op = .mut (.append epoch first []))
+    (returned : frame.work.call.result = .err (.conflict reportedHead))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have reason : .emptyBatch ∈ Logkeeper.Contract.Spec.argRefusals x.limits first [] := by
+    simp [Logkeeper.Contract.Spec.argRefusals, Logkeeper.Contract.Spec.Scalar.argOk,
+      Logkeeper.Contract.Spec.forbid]
+  exact projected_argument_refusal_ordinary x frame epoch first [] (.conflict reportedHead) .emptyBatch
+    reason rfl op returned rfl (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem acknowledged_records_extend {earlier later : Logkeeper.Contract.Stream} {epoch first : Nat}
