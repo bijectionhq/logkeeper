@@ -103,8 +103,9 @@ inductive Event (Payload : Type) where
   | expired (rpc : Ticket) (keeper : KeeperId)
   | finish (ticket : Ticket)
   | finishMove
+  | trimmed (through : Lsn) (replies : List (KeeperId × Lsn))
+  | superseded (successor : State Payload)
   | close
-  deriving DecidableEq, Repr
 
 abbrev Transition (Payload : Type) := State Payload × List (Effect Payload)
 
@@ -210,16 +211,16 @@ def holding : Move → Bool
   | .holding _ => true
   | _ => false
 
+def refusalReady (state : State Payload) : Refusal → Bool
+  | .conflict _ | .full _ | .ended _ => state.issued.length ≤ published state
+  | _ => true
+
 def submit [DecidableEq Payload] [PayloadSize Payload] (state : State Payload) (ticket : Ticket)
     (first : Lsn) (batch : List Payload) : Transition Payload :=
-  if let some reason := refusal state first batch then
-    let stable : Bool := match reason with
-      | .conflict _ | .full _ | .ended _ => state.issued.length ≤ published state
-      | _ => true
-    if stable then (state, [.resolve ticket (.refused reason)])
-    else if state.closed then (state, [.resolve ticket .unavailable])
+  if state.closed then (state, [.resolve ticket .unavailable])
+  else if let some reason := refusal state first batch then
+    if refusalReady state reason then (state, [.resolve ticket (.refused reason)])
     else (state, [])
-  else if state.closed then (state, [.resolve ticket .unavailable])
   else if holding state.moving then (state, [])
   else (admitSubmit state ticket first batch, [])
 
@@ -254,8 +255,11 @@ def barrierReady (state : State Payload) (destination : Destination) : Bool :=
 def governing (state : State Payload) : Ensemble :=
   gov state.genesis state.issued state.issued.length
 
+def rotatesSlot (state : State Payload) (destination : Destination) : Bool :=
+  ((governing state)[destination.slot]?).any (fun (member, _) => member.keeper == destination.member.keeper)
+
 def moveAdmissible (state : State Payload) (destination : Destination) : Bool :=
-  !((Outcome.keepers (governing state)).contains destination.member.keeper) &&
+  (rotatesSlot state destination || !((Outcome.keepers (governing state)).contains destination.member.keeper)) &&
     decide (ValidNext state.genesis state.issued (destination.link state.ballot.epoch (head state)))
 
 private def startMove (state : State Payload) (destination : Destination) : Transition Payload :=
@@ -264,13 +268,18 @@ private def startMove (state : State Payload) (destination : Destination) : Tran
   if state.closed || state.moving ≠ .idle || lane.flight.isSome || !moveAdmissible state destination then
     (state, [])
   else
-    let rpc := state.nextRpc
-    ({ state with
-       moving := .joining destination rpc
-       nextRpc := rpc + 1
-       lanes := Outcome.put state.lanes keeper { lane with vote := none }
-       learners := keeper :: state.learners },
-     [.send rpc keeper (.join state.genesis .learn)])
+    let lanes := Outcome.put state.lanes keeper { lane with vote := none }
+    if rotatesSlot state destination then
+      -- The same physical copy keeps its promise and log when its history key rotates.
+      ({ state with moving := .catchingUp destination, lanes }, [])
+    else
+      let rpc := state.nextRpc
+      ({ state with
+         moving := .joining destination rpc
+         nextRpc := rpc + 1
+         lanes := lanes
+         learners := keeper :: state.learners },
+       [.send rpc keeper (.join state.genesis .learn)])
 
 private def hold (state : State Payload) (maxEntries : Nat) : Transition Payload :=
   match state.moving with
@@ -397,13 +406,46 @@ private def finishMove (state : State Payload) : Transition Payload :=
     else (state, [])
   | _ => (state, [])
 
-private def close (state : State Payload) : Transition Payload :=
-  let results := state.waiting.map fun (ticket, operation) =>
-    Effect.resolve ticket ((operationOutcome state operation).getD .unavailable)
+private def close (state : State Payload) (decide : Operation → Result) : Transition Payload :=
+  let results := state.waiting.map fun (ticket, operation) => Effect.resolve ticket (decide operation)
   let moveResult := match state.moving with
     | .idle => []
     | _ => [Effect.moveDone .unavailable]
   ({ state with closed := true, waiting := [], moving := .idle }, results ++ moveResult)
+
+/-- The caller supplies matching Trim replies from the governing ensemble.
+This update is what makes the new floor visible to preflight and learner sends. -/
+def applyTrim (state : State Payload) (through : Lsn) (replies : List (KeeperId × Lsn)) : State Payload :=
+  let floor := max state.floor (through + 1)
+  if !state.closed && state.ballot.tenure == .writer &&
+      through ≤ (cutOf state.issued (published state)).1 &&
+      Outcome.majority (gov state.genesis state.issued (published state)) (fun keeper =>
+        (List.lookup keeper replies).any fun acknowledged => floor ≤ acknowledged) then
+    { state with floor }
+  else state
+
+private def exactPrefix [DecidableEq Payload] (state : State Payload) (adopted : List (Entry Payload))
+    (cut : Nat) : Bool :=
+  cut ≤ adopted.length && state.issued.take cut == adopted.take cut
+
+/-- The successor is the Holder returned by Seal after publishing its own link.
+An exact adopted span succeeds. A partly adopted span stays ambiguous. -/
+def superseded [DecidableEq Payload] (state successor : State Payload) : Transition Payload :=
+  if state.genesis ≠ successor.genesis ||
+      successor.ballot.epoch ≤ state.ballot.epoch || successor.sealCut > published successor then
+    (state, [])
+  else
+    let adopted := successor.issued.take (successor.sealCut - 1)
+    close state fun operation =>
+      if let some (.ok last) := operationOutcome state operation then .ok last else
+        match operation with
+        | .submit span =>
+          if exactPrefix state adopted span.stop then .ok span.last
+          else if adopted.length ≤ span.first then .fenced successor.ballot
+          else .unavailable
+        | .end_ index size => if exactPrefix state adopted (index + 1) then .ok size else .unavailable
+        | .reseal cut =>
+          if exactPrefix state adopted cut then .ok (cutOf state.issued cut).1 else .unavailable
 
 /-- Own re-seal creates a publication waiter for the already chosen cut. It
 leaves the ballot and issued history untouched. -/
@@ -424,7 +466,9 @@ def advance [DecidableEq Payload] [PayloadSize Payload] (state : State Payload) 
   | .expired rpc keeper => if state.closed then (state, []) else receive state rpc keeper none
   | .finish ticket => finish state ticket
   | .finishMove => finishMove state
-  | .close => close state
+  | .trimmed through replies => (applyTrim state through replies, [])
+  | .superseded successor => superseded state successor
+  | .close => close state (fun operation => (operationOutcome state operation).getD .unavailable)
 
 def Step [DecidableEq Payload] [PayloadSize Payload] (before : State Payload) (event : Event Payload)
     (after : State Payload) (effects : List (Effect Payload)) : Prop :=
@@ -437,12 +481,13 @@ theorem holder_refusal_nothing_sent [DecidableEq Payload] [PayloadSize Payload]
       ∀ rpc keeper request, Effect.send rpc keeper request ∉
         (advance state (.submit ticket first batch)).2 := by
   simp only [advance, submit, refused]
-  split <;> simp_all <;> split <;> simp_all <;> split <;> simp
+  split <;> simp_all <;> split <;> simp
 
 theorem custody_submit [DecidableEq Payload] [PayloadSize Payload] (state : State Payload)
-    (ticket : Ticket) (first : Lsn) (batch : List Payload) (custody : state.ballot.tenure = .custody) :
+    (ticket : Ticket) (first : Lsn) (batch : List Payload) (custody : state.ballot.tenure = .custody)
+    (openHolder : state.closed = false) :
     advance state (.submit ticket first batch) = (state, [.resolve ticket (.refused .unauthorized)]) := by
-  simp [advance, submit, refusal, custody]
+  simp [advance, submit, refusal, refusalReady, custody, openHolder]
 
 theorem custody_end [DecidableEq Payload] [PayloadSize Payload] (state : State Payload)
     (ticket : Ticket) (size : Lsn) (custody : state.ballot.tenure = .custody) :
@@ -454,12 +499,45 @@ theorem barrier_waits (state : State Payload) (destination : Destination)
     issueMove state = (state, []) := by
   simp [issueMove, holding, behind]
 
+theorem rotation_starts_without_promise (state : State Payload) (destination : Destination)
+    (rotation : rotatesSlot state destination = true) : (startMove state destination).2 = [] := by
+  dsimp only [startMove]
+  split <;> simp_all
+
+theorem barrier_has_accepted_prefix (state : State Payload) (destination : Destination)
+    (ready : barrierReady state destination = true) :
+    state.issued.length ≤ (state.lanes destination.member.keeper).acked ∧
+      (state.lanes destination.member.keeper).vote = some .ok := by
+  simpa [barrierReady] using ready
+
+theorem drive_carries_floor (state : State Payload) (keeper : KeeperId) (limit rpc : Nat)
+    (target : KeeperId) (request : KRequest Payload)
+    (sent : Effect.send rpc target request ∈ (drive state keeper limit).2) :
+    target = keeper ∧ ∃ first entries cut, request = .accept state.ballot first entries cut state.floor := by
+  dsimp only [drive] at sent
+  split at sent
+  · simp at sent
+  · split at sent
+    · simp at sent
+    · simp only [List.mem_singleton, Effect.send.injEq] at sent
+      exact ⟨sent.2.1, _, _, _, sent.2.2⟩
+
 theorem own_reseal_preserves_ballot_and_issued (state : State Payload) (ticket : Ticket) :
     (reseal state ticket).1.ballot = state.ballot ∧
-      (reseal state ticket).1.issued = state.issued ∧ (reseal state ticket).2 = [] ∨
-    state.closed = true := by
+      (reseal state ticket).1.issued = state.issued ∧ (state.closed = false → (reseal state ticket).2 = []) := by
   unfold reseal
   split <;> simp_all
+
+theorem trim_floor_monotone (state : State Payload) (through : Lsn) (replies : List (KeeperId × Lsn)) :
+    state.floor ≤ (applyTrim state through replies).floor := by
+  dsimp only [applyTrim]
+  split
+  · exact Nat.le_max_left ..
+  · exact Nat.le_refl _
+
+theorem custody_floor_unchanged (state : State Payload) (through : Lsn) (replies : List (KeeperId × Lsn))
+    (custody : state.ballot.tenure = .custody) : applyTrim state through replies = state := by
+  simp [applyTrim, custody]
 
 theorem partial_seed_is_not_a_vote (state : State Payload) (keeper : KeeperId)
     (partialAck : (state.lanes keeper).acked < state.sealCut) : voteLength state keeper = 0 := by
@@ -473,12 +551,57 @@ theorem published_le_chosen (state : State Payload) : published state ≤ chosen
   unfold published
   omega
 
+private theorem scanned_entry_covered (first stop entry : Nat) (eligible : Nat → Bool)
+    (afterFirst : first ≤ entry)
+    (within : entry < first + (((List.range stop).drop first).takeWhile eligible).length) :
+    eligible entry = true := by
+  let pending := (List.range stop).drop first
+  let scanned := pending.takeWhile eligible
+  have offsetIn : entry - first < scanned.length := by dsimp [scanned, pending]; omega
+  have scanPrefix : scanned <+: pending := List.takeWhile_prefix eligible
+  have entryAt : scanned[entry - first] = entry := by
+    rw [scanPrefix.getElem offsetIn]
+    simp [pending, List.getElem_drop, Nat.add_sub_of_le afterFirst]
+  have eligibleAll : scanned.all eligible = true := List.all_takeWhile
+  apply List.all_eq_true.mp eligibleAll entry
+  rw [← entryAt]
+  exact List.getElem_mem offsetIn
+
+theorem chosen_covers_entry (state : State Payload) (entry : Nat)
+    (afterInherited : state.inheritedCut ≤ entry) (within : entry < chosen state) :
+    covered state (voteLength state) entry = true :=
+  scanned_entry_covered _ _ _ _ afterInherited within
+
+theorem published_covers_entry (state : State Payload) (entry : Nat)
+    (afterInherited : state.inheritedCut ≤ entry) (within : entry < published state) :
+    covered state (fun keeper => (state.lanes keeper).published) entry = true :=
+  scanned_entry_covered _ _ _ _ afterInherited within
+
+theorem append_ok_covers_span (state : State Payload) (span : Span) (last : Lsn)
+    (reported : appendOutcome state span = some (.ok last)) :
+    span.stop ≤ published state ∧ last = span.last := by
+  unfold appendOutcome at reported
+  split at reported
+  · rename_i ready
+    exact ⟨by simpa [spanReady] using ready, (Result.ok.inj (Option.some.inj reported)).symm⟩
+  · split at reported
+    · contradiction
+    · split at reported <;> simp at reported
+
 #print axioms holder_refusal_nothing_sent
 #print axioms custody_submit
 #print axioms custody_end
 #print axioms barrier_waits
+#print axioms barrier_has_accepted_prefix
+#print axioms rotation_starts_without_promise
+#print axioms drive_carries_floor
+#print axioms trim_floor_monotone
+#print axioms custody_floor_unchanged
 #print axioms own_reseal_preserves_ballot_and_issued
 #print axioms partial_seed_is_not_a_vote
 #print axioms published_le_chosen
+#print axioms chosen_covers_entry
+#print axioms published_covers_entry
+#print axioms append_ok_covers_span
 
 end Logkeeper.Kernel.Holder

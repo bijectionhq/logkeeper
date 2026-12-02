@@ -61,12 +61,82 @@ def fenceWitness (requested : Ballot) : Option Vote → Option Ballot
       if requested.epoch ≤ promise.epoch ∧ promise ≠ requested then some promise else none
   | _ => none
 
-private def highest (left right : Ballot) : Ballot :=
-  if left.epoch < right.epoch then right else left
+/-- Select the greatest item by a strict comparison, preserving list order for ties. -/
+def bestBy {Item : Type} (less : Item → Item → Bool) : List Item → Option Item
+  | [] => none
+  | item :: rest =>
+    match bestBy less rest with
+    | none => some item
+    | some later => if less item later then some later else some item
+
+theorem bestBy_mem {Item : Type} {less : Item → Item → Bool} {items : List Item} {best : Item}
+    (found : bestBy less items = some best) : best ∈ items := by
+  induction items with
+  | nil => simp [bestBy] at found
+  | cons item rest ih =>
+    cases later : bestBy less rest with
+    | none => simp_all [bestBy]
+    | some candidate =>
+      by_cases better : less item candidate = true
+      · have same : candidate = best := by simpa [bestBy, later, better] using found
+        subst best
+        exact List.mem_cons_of_mem _ (ih later)
+      · simp_all [bestBy]
+
+theorem bestBy_maximal {Item : Type} {less : Item → Item → Bool}
+    (irrefl : ∀ item, less item item = false)
+    (flip : ∀ a b, less a b = true → less b a = false)
+    (trans : ∀ a b c, less a b = false → less b c = false → less a c = false)
+    {items : List Item} {best candidate : Item} (found : bestBy less items = some best)
+    (member : candidate ∈ items) : less best candidate = false := by
+  induction items generalizing best with
+  | nil => simp at member
+  | cons item rest ih =>
+    cases later : bestBy less rest with
+    | none =>
+      have empty : rest = [] := by
+        cases rest with
+        | nil => rfl
+        | cons first tail =>
+          cases h : bestBy less tail <;> simp [bestBy, h] at later
+          split at later <;> contradiction
+      simp_all [bestBy]
+    | some picked =>
+      by_cases better : less item picked = true
+      · have same : picked = best := by simpa [bestBy, later, better] using found
+        subst best
+        rcases List.mem_cons.mp member with rfl | inRest
+        · exact flip _ _ better
+        · exact ih later inRest
+      · have same : item = best := by simpa [bestBy, later, better] using found
+        subst best
+        rcases List.mem_cons.mp member with rfl | inRest
+        · exact irrefl _
+        · exact trans _ _ _ (by simpa using better) (ih later inRest)
 
 def fencedCurrent (requested : Ballot) (ensemble : Ensemble) (votes : Votes) : Option Ballot :=
-  ((keepers ensemble).filterMap (fun keeper => fenceWitness requested (votes keeper))).foldl
-    (fun best promise => some (best.elim promise (fun previous => highest previous promise))) none
+  bestBy (fun left right => left.epoch < right.epoch)
+    ((keepers ensemble).filterMap (fun keeper => fenceWitness requested (votes keeper)))
+
+theorem fenced_current_witnessed (requested : Ballot) (ensemble : Ensemble) (votes : Votes)
+    (current : Ballot) (fenced : fencedCurrent requested ensemble votes = some current) :
+    (∃ keeper ∈ keepers ensemble, votes keeper = some (.fenced current)) ∧
+      requested.epoch ≤ current.epoch ∧ current ≠ requested := by
+  obtain ⟨keeper, member, witness⟩ := List.mem_filterMap.mp (bestBy_mem fenced)
+  cases vote : votes keeper with
+  | none => simp [fenceWitness, vote] at witness
+  | some reply =>
+    cases reply <;> simp [fenceWitness, vote] at witness
+    obtain ⟨eligible, rfl⟩ := witness
+    exact ⟨⟨keeper, member, vote⟩, eligible⟩
+
+theorem fenced_current_is_maximum (requested : Ballot) (ensemble : Ensemble) (votes : Votes)
+    (current other : Ballot) (fenced : fencedCurrent requested ensemble votes = some current)
+    (keeper : KeeperId) (member : keeper ∈ keepers ensemble)
+    (witness : fenceWitness requested (votes keeper) = some other) : other.epoch ≤ current.epoch := by
+  have best := bestBy_maximal (less := fun l r : Ballot => decide (l.epoch < r.epoch))
+    (by simp) (by simp; omega) (by simp; omega) fenced (List.mem_filterMap.mpr ⟨keeper, member, witness⟩)
+  simpa using best
 
 def reportsFenced (requested : Ballot) (ensemble : Ensemble) (votes : Votes) : Bool :=
   majority ensemble (fun keeper => (fenceWitness requested (votes keeper)).isSome)
@@ -160,6 +230,10 @@ theorem active_requires_no_pending (requested : Ballot) (ensemble : Ensemble) (v
   simp only [reportsActive, Bool.and_eq_true, List.all_eq_true] at reported
   exact reported.1.1
 
+#print axioms bestBy_mem
+#print axioms bestBy_maximal
+#print axioms fenced_current_witnessed
+#print axioms fenced_current_is_maximum
 #print axioms definite_requires_quorum
 #print axioms active_requires_no_pending
 

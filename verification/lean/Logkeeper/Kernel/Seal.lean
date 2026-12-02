@@ -134,23 +134,45 @@ private def receive (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
       | _ => refused
   | _ => (state, [])
 
+private def epochKey : Option Nat → Nat
+  | none => 0
+  | some epoch => epoch + 1
+
 def rankBefore (left right : Grant) : Bool :=
   let (leftEpoch, leftLen) := rank left.synced left.len
   let (rightEpoch, rightLen) := rank right.synced right.len
-  compare leftEpoch rightEpoch == .lt || (leftEpoch == rightEpoch && leftLen < rightLen)
+  decide (epochKey leftEpoch < epochKey rightEpoch ∨
+    (epochKey leftEpoch = epochKey rightEpoch ∧ leftLen < rightLen))
 
 abbrev Copy (Payload : Type) := KeeperId × Grant × List (Entry Payload)
 
 /-- Unranked learners can supply links for discovery but cannot supply an
 accepted history. Keep one empty-history candidate for a fresh stream. -/
-def winner (copies : List (Copy Payload)) : Option (Copy Payload) :=
-  let rankable := copies.map fun (keeper, grant, log) =>
+def rankableCopies (copies : List (Copy Payload)) : List (Copy Payload) :=
+  copies.map fun (keeper, grant, log) =>
     if grant.synced.isSome then (keeper, grant, log)
     else (keeper, { grant with len := 0, cut := 0 }, [])
-  rankable.foldl (fun best copy =>
-    match best with
-    | none => some copy
-    | some previous => if rankBefore previous.2.1 copy.2.1 then some copy else some previous) none
+
+def winner (copies : List (Copy Payload)) : Option (Copy Payload) :=
+  Outcome.bestBy (fun first second => rankBefore first.2.1 second.2.1) (rankableCopies copies)
+
+theorem winner_rank_maximal (copies : List (Copy Payload)) (elected contender : Copy Payload)
+    (selected : winner copies = some elected) (present : contender ∈ rankableCopies copies) :
+    rankBefore elected.2.1 contender.2.1 = false := by
+  apply Outcome.bestBy_maximal (less := fun (first second : Copy Payload) => rankBefore first.2.1 second.2.1)
+    _ _ _ selected present
+  · simp [rankBefore, rank]
+  · intro left right ordered
+    dsimp only [rankBefore, rank] at ordered ⊢
+    have ascends := of_decide_eq_true ordered
+    apply decide_eq_false
+    omega
+  · intro left middle right first second
+    dsimp only [rankBefore, rank] at first second ⊢
+    have leftBound := of_decide_eq_false first
+    have rightBound := of_decide_eq_false second
+    apply decide_eq_false
+    omega
 
 private def witnessedCut [DecidableEq Payload] (adopted : List (Entry Payload)) (copy : Copy Payload) : Nat :=
   let (_, grant, log) := copy
@@ -251,6 +273,7 @@ theorem no_definite_report_during_install (state : State Payload) (holder : Hold
     (installing : state.phase = .installing holder) : report state = none := by
   simp [report, installing]
 
+#print axioms winner_rank_maximal
 #print axioms seal_needs_majorities
 #print axioms no_definite_report_during_install
 

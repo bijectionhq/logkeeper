@@ -126,13 +126,6 @@ private def picked (state : State) (eligible : Sample → Bool) : List (KeeperId
     let sample ← samples state keeper
     if eligible sample then some (keeper, sample) else none
 
-private def best (better : Sample → Sample → Bool) : List (KeeperId × Sample) → Option (KeeperId × Sample)
-  | [] => none
-  | item :: rest =>
-    match best better rest with
-    | none => some item
-    | some later => if better later.2 item.2 then some item else some later
-
 def eligible (ballot : Option Ballot) (sample : Sample) : Bool :=
   sample.promised == ballot && sample.synced == ballot
 
@@ -140,7 +133,7 @@ private def quorum (state : State) (select : Sample → Bool) : Bool :=
   Outcome.quorate (required state) (fun keeper => (samples state keeper).any select)
 
 def sampleTarget (state : State) : Option (Option Ballot × Nat) := do
-  let (_, newest) ← best (fun previous next =>
+  let (_, newest) ← Outcome.bestBy (fun (_, previous) (_, next) =>
     compare (previous.promised.map Ballot.epoch) (next.promised.map Ballot.epoch) == .lt)
     (picked state fun _ => true)
   let ballot := newest.promised
@@ -151,7 +144,7 @@ def sampleTarget (state : State) : Option (Option Ballot × Nat) := do
 
 def acknowledged (state : State) : Option (KeeperId × View) := do
   if !quorum state (usable state) then none else do
-    let (keeper, sample) ← best (fun previous next => previous.cut < next.cut) (picked state (usable state))
+    let (keeper, sample) ← Outcome.bestBy (fun (_, previous) (_, next) => previous.cut < next.cut) (picked state (usable state))
     some (keeper, view state.known none sample)
 
 def confirmable (state : State) (ballot : Option Ballot) (target : Nat) (sample : Sample) : Bool :=
@@ -160,7 +153,7 @@ def confirmable (state : State) (ballot : Option Ballot) (target : Nat) (sample 
 def confirmed (state : State) (caller ballot : Option Ballot) (target : Nat) : Option (KeeperId × View) := do
   let select := confirmable state ballot target
   if !quorum state select then none else do
-    let (keeper, sample) ← best (fun previous next => previous.cut < next.cut) (picked state select)
+    let (keeper, sample) ← Outcome.bestBy (fun (_, previous) (_, next) => previous.cut < next.cut) (picked state select)
     some (keeper, view state.known caller sample)
 
 /-- A confirming round can advance publication past the pinned target but does
@@ -253,6 +246,35 @@ theorem acknowledged_needs_majorities (state : State) (keeper : KeeperId) (answe
     (observed : acknowledged state = some (keeper, answer)) : quorum state (usable state) = true := by
   cases majority : quorum state (usable state) <;> simp_all [acknowledged]
 
+private theorem picked_origin (state : State) (eligible : Sample → Bool) (keeper : KeeperId)
+    (sample : Sample) (pickedMember : (keeper, sample) ∈ picked state eligible) :
+    keeper ∈ state.contacted ∧ samples state keeper = some sample ∧ eligible sample = true := by
+  obtain ⟨source, member, selected⟩ := List.mem_filterMap.mp pickedMember
+  cases found : samples state source with
+  | none => simp [found] at selected
+  | some seen =>
+    cases admitted : eligible seen <;> simp [found, admitted] at selected
+    obtain ⟨rfl, rfl⟩ := selected
+    exact ⟨member, found, admitted⟩
+
+theorem acknowledged_origin (state : State) (keeper : KeeperId) (answer : View)
+    (observed : acknowledged state = some (keeper, answer)) :
+    ∃ sample, samples state keeper = some sample ∧ answer = view state.known none sample := by
+  unfold acknowledged at observed
+  split at observed
+  · contradiction
+  · rename_i enough
+    generalize selected : Outcome.bestBy (fun (previous next : KeeperId × Sample) => previous.2.cut < next.2.cut)
+      (picked state (usable state)) = choice at observed
+    cases choice with
+    | none => simp at observed
+    | some copy =>
+      obtain ⟨source, sample⟩ := copy
+      have found := picked_origin state (usable state) source sample (Outcome.bestBy_mem selected)
+      simp at observed
+      obtain ⟨rfl, rfl⟩ := observed
+      exact ⟨sample, found.2.1, rfl⟩
+
 theorem confirmation_needs_publication (state : State) (caller ballot : Option Ballot) (target : Nat)
     (keeper : KeeperId) (answer : View)
     (observed : confirmed state caller ballot target = some (keeper, answer)) :
@@ -268,7 +290,29 @@ theorem contact_is_read_only (state : State) (keeper target : KeeperId) (rpc : N
   · simp only [List.mem_singleton, Effect.send.injEq] at send
     exact ⟨_, send.2.2⟩
 
+/-- Read uses one checked page. Missing or invalid responses fall through to
+other members of the selected ensemble. -/
+def selectPage {Page : Type} (ensemble : Ensemble) (replies : KeeperId → Option Page)
+    (valid : Page → Bool) : Option (KeeperId × Page) :=
+  (Outcome.keepers ensemble).findSome? fun keeper => do
+    let page ← replies keeper
+    if valid page then some (keeper, page) else none
+
+theorem read_source {Page : Type} (ensemble : Ensemble) (replies : KeeperId → Option Page)
+    (valid : Page → Bool) (keeper : KeeperId) (page : Page)
+    (selected : selectPage ensemble replies valid = some (keeper, page)) :
+    keeper ∈ Outcome.keepers ensemble ∧ replies keeper = some page ∧ valid page = true := by
+  obtain ⟨prior, source, later, positions, reported, _⟩ := List.findSome?_eq_some_iff.mp selected
+  cases reply : replies source with
+  | none => simp [reply] at reported
+  | some replyPage =>
+    cases accepted : valid replyPage <;> simp [reply, accepted] at reported
+    obtain ⟨rfl, rfl⟩ := reported
+    exact ⟨by simp [positions], reply, accepted⟩
+
 #print axioms acknowledged_needs_majorities
+#print axioms acknowledged_origin
+#print axioms read_source
 #print axioms confirmation_needs_publication
 #print axioms contact_is_read_only
 
