@@ -7,9 +7,11 @@
     "--verify-module",
     "fold",
     "--verify-module",
+    "tree",
+    "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 15,
+  "min_verified_functions": 20,
   "controls": {
     "nv12-inclusion-child-order": {
       "defect": "nv12 inclusion child order",
@@ -27,7 +29,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 14
+      "min_verified_functions": 19
     },
     "nv13-consistency-split-off-by-one": {
       "defect": "nv13 consistency split off by one",
@@ -60,7 +62,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 14
+      "min_verified_functions": 19
     },
     "nv14-accept-trailing-path": {
       "defect": "nv14 accept trailing path",
@@ -83,7 +85,7 @@
           "category": "assertion failed"
         }
       ],
-      "min_verified_functions": 14
+      "min_verified_functions": 19
     }
   }
 }

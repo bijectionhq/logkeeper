@@ -1,4 +1,6 @@
+use super::fold::{Parent, inclusion_root};
 use super::layout::*;
+use super::tree::{nonempty_root, produced_path};
 use vstd::prelude::*;
 
 verus! {
@@ -39,6 +41,15 @@ fn consistency_roots_use_the_correct_split(earlier: u64, size: u64)
 fn a_path_is_consumed_exactly(unused: u64) {
     let accepted = path_consumed(unused);
     assert(accepted == (unused == 0));
+}
+
+fn a_produced_path_verifies<H: Parent>(leaves: &[[u8; 32]], index: usize)
+    requires index < leaves.len(),
+{
+    let root = nonempty_root::<H>(leaves);
+    let path = produced_path::<H>(leaves, index);
+    let replayed = inclusion_root::<H>(index as u64, leaves.len() as u64, leaves[index], path.as_slice());
+    assert(replayed matches Some((computed, tail)) && computed == root && tail@.len() == 0);
 }
 
 }

@@ -4,6 +4,8 @@
 mod fold;
 #[path = "../../../history/src/attest/merkle_layout.rs"]
 mod layout;
+#[path = "../../../history/src/attest/merkle_tree.rs"]
+mod tree;
 
 mod laws;
 

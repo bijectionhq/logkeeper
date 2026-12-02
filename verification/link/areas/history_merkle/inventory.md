@@ -11,3 +11,4 @@
 | `verification/verus/history_merkle/laws.rs` | `inclusion_root_uses_the_ordered_child` | History verification | Verus law |
 | `verification/verus/history_merkle/laws.rs` | `consistency_roots_use_the_correct_split` | History verification | Verus law |
 | `verification/verus/history_merkle/laws.rs` | `a_path_is_consumed_exactly` | History verification | Verus law |
+| `verification/verus/history_merkle/laws.rs` | `a_produced_path_verifies` | Attest.Merkle.complete | Verus law |

@@ -8,6 +8,8 @@ mod layout;
 
 #[path = "merkle_fold.rs"]
 mod fold;
+#[path = "merkle_tree.rs"]
+mod tree;
 
 pub use fold::Parent;
 
@@ -44,38 +46,16 @@ impl Parent for Sha256Tree {
 }
 
 pub fn root<H: Hasher>(hashes: &[Digest]) -> Digest {
-    match hashes {
-        [] => H::empty(),
-        [leaf] => *leaf,
-        _ => {
-            let (left, right) = hashes.split_at(layout::split(hashes.len() as u64) as usize);
-            H::parent(root::<H>(left), root::<H>(right))
-        }
+    if hashes.is_empty() {
+        H::empty()
+    } else {
+        tree::nonempty_root::<H>(hashes)
     }
 }
 
 /// The leaf-first sibling path of a zero-based leaf index.
 pub fn path<H: Hasher>(hashes: &[Digest], index: usize) -> Option<Vec<Digest>> {
-    if index >= hashes.len() {
-        return None;
-    }
-    let mut path = Vec::new();
-    build_path::<H>(hashes, index, &mut path);
-    Some(path)
-}
-
-fn build_path<H: Hasher>(hashes: &[Digest], index: usize, path: &mut Vec<Digest>) {
-    if hashes.len() > 1 {
-        let split = layout::split(hashes.len() as u64) as usize;
-        let (left, right) = hashes.split_at(split);
-        if layout::inclusion_left(index as u64, split as u64) {
-            build_path::<H>(left, index, path);
-            path.push(root::<H>(right));
-        } else {
-            build_path::<H>(right, index - split, path);
-            path.push(root::<H>(left));
-        }
-    }
+    (index < hashes.len()).then(|| tree::produced_path::<H>(hashes, index))
 }
 
 pub fn root_from_path<H: Hasher>(
