@@ -3,3 +3,4 @@ defaultTargets = ["Logkeeper"]
 
 [[lean_lib]]
 name = "Logkeeper"
+globs = ["Logkeeper", "Logkeeper.+"]

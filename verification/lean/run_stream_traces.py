@@ -361,8 +361,8 @@ def main():
         # (CI) cargo runs directly.
         launcher = [CARGO, "logkeeper"] if CARGO.is_file() else ["cargo", "+1.94.1"]
         subprocess.run(
-            [*launcher, "test", "--locked", "--all-features", "--lib",
-             "seeded_stream_journal", "--", "--nocapture"],
+            [*launcher, "test", "--locked", "--features", "testing", "--lib",
+             "seeded_stream_journal", "--", "--test-threads=1", "--nocapture"],
             cwd=ROOT, check=True, env={**os.environ, "LOGKEEPER_SIM_FIRST_SEED": "0",
                                       "LOGKEEPER_SIM_SEEDS": str(args.seeds),
                                       "LOGKEEPER_SIM_PUBLICATION_TRACE": str(trace)},
