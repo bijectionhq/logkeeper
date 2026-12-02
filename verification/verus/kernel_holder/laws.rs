@@ -1,0 +1,69 @@
+use crate::production::*;
+use vstd::prelude::*;
+
+verus! {
+
+pub fn chosen_is_prefix_closed(votes: &[bool], link: usize)
+    requires link < votes@.len(), !votes@[link as int],
+{
+    let through = chosen(votes);
+    assert(through <= link);
+}
+
+pub fn chosen_is_monotone(before: &[bool], after: &[bool])
+    requires before@.len() <= after@.len(),
+        forall|i: int| 0 <= i < before@.len() && before@[i] ==> #[trigger] after@[i],
+{
+    let start = chosen(before);
+    let end = chosen(after);
+    assert(start <= end) by {
+        if end < start {
+            assert(before@[end as int]);
+            assert(after@[end as int]);
+        }
+    }
+}
+
+pub fn a_move_link_needs_both_majorities(outgoing: bool, incoming: bool) {
+    let chosen = entry_has_majorities(outgoing, incoming);
+    assert(chosen ==> outgoing && incoming);
+}
+
+pub fn ok_requires_choice_and_publication(end: u64, chosen: u64, published: u64) {
+    let ok = ticket_ready(end, chosen, published);
+    assert(ok ==> chosen >= end && published >= end);
+}
+
+pub fn a_joiner_must_cover_the_whole_prefix(accepted: Option<u64>, next: u64) {
+    let ready = barrier_ready(accepted, next);
+    assert(ready ==> (accepted matches Some(len) && len >= next));
+}
+
+pub fn withheld_entries_are_never_sent(issued: u64, first: u64) {
+    let limit = send_limit(issued, Some(first));
+    assert(limit <= first && limit <= issued);
+}
+
+pub fn refused_submission_cannot_send(
+    too_large: bool, conflict: bool, trimmed: bool, retained: u64, added: u64, quota: u64,
+) {
+    let decision = refusal(too_large, conflict, trimmed, retained, added, quota);
+    let sends = submit_may_send(decision);
+    assert(!(decision is Admit) ==> !sends);
+    assert(!too_large && !conflict && !trimmed && added > 0
+        && retained as int + added as int > quota as int ==> decision is Full);
+}
+
+pub fn end_needs_a_writer_at_the_exact_record_head(
+    custody: bool, expected: u64, head: u64, pending: bool, ended: bool,
+) {
+    let issues = end_may_issue(custody, expected, head, pending, ended);
+    assert(issues ==> !custody && expected == head && !pending && !ended);
+}
+
+pub fn a_move_promises_only_after_join_and_never_on_abort(joined: bool, member: bool, aborted: bool) {
+    let promise = promise_learner(joined, member, aborted);
+    assert(promise ==> joined && !member && !aborted);
+}
+
+}

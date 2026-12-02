@@ -1,0 +1,30 @@
+[
+  {
+    "name": "verus-seal-phase-next",
+    "theorem": "link_seal_phase_next",
+    "file": "src/stream/proposer/seal.rs",
+    "find": "else { ElectionPhase::Install }",
+    "replace": "else { ElectionPhase::Promise }"
+  },
+  {
+    "name": "lean-seal-phase-next",
+    "theorem": "link_seal_phase_next",
+    "file": "verification/link/areas/kernel_seal/Equivalences.lean",
+    "find": "  .seeded recovery\n",
+    "replace": "  .complete .unavailable\n"
+  },
+  {
+    "name": "verus-seal-report",
+    "theorem": "link_seal_report",
+    "file": "src/stream/proposer/seal.rs",
+    "find": "ensures out == !accept_sent",
+    "replace": "ensures out == accept_sent"
+  },
+  {
+    "name": "lean-seal-report",
+    "theorem": "link_seal_report",
+    "file": "verification/link/areas/kernel_seal/Equivalences.lean",
+    "find": "  reply.isSome\n",
+    "replace": "  reply.isNone\n"
+  }
+]

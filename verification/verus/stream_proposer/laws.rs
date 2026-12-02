@@ -1,4 +1,5 @@
 use crate::decision::*;
+use crate::observe::{covers_target, result, spend_retry};
 use vstd::prelude::*;
 
 verus! {
@@ -50,6 +51,22 @@ pub fn fenced_only_when_a_majority_refused_and_no_lane_may_hold_it(
     assert(fenced ==> fences >= 2);
     assert(fenced ==> !held && !sending);
     assert(fences < 2 ==> !fenced);
+}
+
+pub fn observe_needs_all_ensembles(known: bool, named: bool, linearizable: bool) {
+    let reported = result(known, named, linearizable, true, true);
+    assert(reported ==> known && named);
+}
+
+pub fn linearizable_observe_needs_a_published_sample(target: u64, cut: u64, sampled: bool) {
+    let published = covers_target(target, cut);
+    let reported = result(true, true, true, sampled, published);
+    assert(reported ==> sampled && cut >= target);
+}
+
+pub fn observation_retry_decreases_the_budget(remaining: u32) {
+    let next = spend_retry(remaining);
+    assert(next matches Some(left) ==> left < remaining);
 }
 
 } // verus!

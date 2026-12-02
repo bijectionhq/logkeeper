@@ -1,0 +1,21 @@
+{
+  "types": {
+    "src/stream/proposer/holder.rs": [
+      "SubmitDecision"
+    ]
+  },
+  "src/stream/proposer/holder.rs": {
+    "entry_has_majorities": {
+      "reference": "Logkeeper.Kernel.Holder.chosen",
+      "theorem": "link_holder_chosen"
+    },
+    "refusal": {
+      "reference": "Logkeeper.Kernel.Holder.refusal",
+      "theorem": "link_holder_refusal"
+    },
+    "barrier_ready": {
+      "reference": "Logkeeper.Kernel.Holder.barrierReady",
+      "theorem": "link_holder_barrier_ready"
+    }
+  }
+}

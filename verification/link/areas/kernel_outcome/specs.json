@@ -1,0 +1,21 @@
+{
+  "types": {
+    "src/stream/proposer/outcome.rs": [
+      "Decision"
+    ]
+  },
+  "src/stream/proposer/outcome.rs": {
+    "classify": {
+      "reference": "Logkeeper.Kernel.Outcome.classify",
+      "theorem": "link_outcome_classify"
+    },
+    "fenced_current": {
+      "reference": "Logkeeper.Kernel.Outcome.fencedCurrent",
+      "theorem": "link_fenced_current"
+    },
+    "reports_active": {
+      "reference": "Logkeeper.Kernel.Outcome.reportsActive",
+      "theorem": "link_reports_active"
+    }
+  }
+}

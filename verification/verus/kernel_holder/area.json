@@ -1,0 +1,115 @@
+{
+  "summary": "Holder prefix choice, publication, joiner admission, no-send refusals and withholding.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 18,
+  "controls": {
+    "NH1-skip-unchosen-entry": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "            return through;\n",
+          "replace": "            return votes.len();\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "chosen",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "NH2-short-learner-prefix": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "        Some(len) => len >= prefix,\n        None => false,\n    }\n}",
+          "replace": "        Some(len) => len >= prefix.saturating_sub(1),\n        None => false,\n    }\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "barrier_ready",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "NH4-send-withheld-suffix": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "        Some(first) if first < issued => first,\n",
+          "replace": "        Some(_) => issued,\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "send_limit",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "NO3-short-choice-coverage": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    through <= chosen && through <= published\n",
+          "replace": "    through.saturating_sub(1) <= chosen && through <= published\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "ticket_ready",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "NO7-send-full-submission": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "        SubmitDecision::Admit => true,\n",
+          "replace": "        SubmitDecision::Admit | SubmitDecision::Full => true,\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "submit_may_send",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "NH3-promise-on-abort": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    joined && !existing_member && !aborted\n",
+          "replace": "    joined && !existing_member\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "promise_learner",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    }
+  }
+}

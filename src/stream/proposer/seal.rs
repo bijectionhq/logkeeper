@@ -1,0 +1,909 @@
+//! Electing a prefix and installing a seal.
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
+pub(crate) enum ElectionPhase {
+    Promise,
+    Fetch,
+    Install,
+}
+
+/// Each flag corresponds to a required ensemble, starting with the known one.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (ensembles@.len() > 0 && forall|i: int|
+        0 <= i < ensembles@.len() ==> #[trigger] ensembles@[i]),
+))]
+pub(crate) fn promises_cover(ensembles: &[bool]) -> bool {
+    if ensembles.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant index <= ensembles@.len(),
+            ensembles@.len() > 0,
+            forall|i: int| 0 <= i < index ==> #[trigger] ensembles@[i],
+        decreases ensembles@.len() - index,
+    ))]
+    while index < ensembles.len() {
+        if !ensembles[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (
+        if !quorate { ElectionPhase::Promise }
+        else if !fetched { ElectionPhase::Fetch }
+        else { ElectionPhase::Install }
+    ),
+))]
+pub(crate) fn phase_next(quorate: bool, fetched: bool) -> ElectionPhase {
+    if !quorate {
+        ElectionPhase::Promise
+    } else if !fetched {
+        ElectionPhase::Fetch
+    } else {
+        ElectionPhase::Install
+    }
+}
+
+/// Definitive election refusals are safe only before any `Accept` is sent.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !accept_sent))]
+pub(crate) fn may_report_refusal(accept_sent: bool) -> bool {
+    !accept_sent
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
+pub(crate) enum SealRoute {
+    Retired,
+    Publish,
+    Elect,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (
+        if retired { SealRoute::Retired }
+        else if owns_ballot { SealRoute::Publish }
+        else { SealRoute::Elect }
+    ),
+))]
+pub(crate) fn seal_route(retired: bool, owns_ballot: bool) -> SealRoute {
+    if retired {
+        SealRoute::Retired
+    } else if owns_ballot {
+        SealRoute::Publish
+    } else {
+        SealRoute::Elect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn election_must_cover_every_named_ensemble_before_installing() {
+        assert_eq!(
+            phase_next(promises_cover(&[]), true),
+            ElectionPhase::Promise
+        );
+        assert_eq!(
+            phase_next(promises_cover(&[true, false]), true),
+            ElectionPhase::Promise,
+        );
+        assert_eq!(
+            phase_next(promises_cover(&[true, true]), false),
+            ElectionPhase::Fetch
+        );
+        assert_eq!(
+            phase_next(promises_cover(&[true, true]), true),
+            ElectionPhase::Install
+        );
+        assert!(!may_report_refusal(true));
+    }
+
+    #[test]
+    fn own_reseal_routes_to_publication_and_retired_ballots_cannot_elect() {
+        assert_eq!(seal_route(false, true), SealRoute::Publish);
+        assert_eq!(seal_route(true, false), SealRoute::Retired);
+        assert_eq!(seal_route(false, false), SealRoute::Elect);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use machine::*;
+
+#[cfg(not(verus_keep_ghost))]
+mod machine {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    use journal_history::{
+        KeeperId, LinkIndex, Lsn,
+        kernel::{
+            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind,
+            authority::{Prefix, named_ensembles, rank},
+        },
+    };
+
+    use crate::stream::{
+        keeper::kernel::{KReply, KRequest, Record},
+        proposer::{
+            holder::{Holder, HolderEvent, KernelEntry, LeafOf, Promise},
+            outcome::{Failure, Vote, blocked, has_majority, missing_majority},
+        },
+    };
+
+    use super::{
+        ElectionPhase, SealRoute, may_report_refusal, phase_next, promises_cover, seal_route,
+    };
+
+    /// Projection of the verified authority that the shell starts from.
+    #[derive(Clone)]
+    pub(crate) struct Known {
+        pub(crate) genesis: Genesis,
+        pub(crate) links: Vec<Link>,
+    }
+
+    impl Known {
+        pub(crate) fn ensembles<'a>(
+            &self,
+            suffixes: impl IntoIterator<Item = &'a [Link]>,
+        ) -> Vec<Ensemble> {
+            let mut required = named_ensembles(&self.genesis, &self.links, suffixes);
+            let mut seen = HashSet::new();
+            required.retain(|ensemble| seen.insert(ensemble.clone()));
+            required
+        }
+
+        pub(crate) fn after_link(&self) -> LinkIndex {
+            LinkIndex(self.links.len() as u64)
+        }
+
+        pub(crate) fn cut(&self) -> u64 {
+            self.links
+                .last()
+                .map_or(0, |link| link.at.0.saturating_add(self.links.len() as u64))
+        }
+    }
+
+    pub(crate) enum RoundEvent<P> {
+        Start,
+        Reply(KeeperId, KReply<P>),
+        Expired(KeeperId),
+        Timer,
+    }
+
+    pub(crate) enum Effects<P, O> {
+        Send(Vec<(KeeperId, KRequest<P>)>),
+        Resolve(O),
+        Locate,
+        Retry,
+    }
+
+    pub(crate) enum SealOutcome<P> {
+        Sealed {
+            holder: Holder<P>,
+            head: Lsn,
+            floor: Lsn,
+            ensemble: Ensemble,
+            ended: Option<Lsn>,
+        },
+        Refused(Failure),
+    }
+
+    /// Per-stream session state. Retiring a ballot is permanent for the session.
+    #[derive(Default)]
+    pub(crate) struct RetiredBallots {
+        retired: HashMap<Ballot, Option<Ballot>>,
+    }
+
+    impl RetiredBallots {
+        pub(crate) fn route(&self, ballot: Ballot, open: Option<Ballot>) -> SealRoute {
+            seal_route(self.retired.contains_key(&ballot), open == Some(ballot))
+        }
+
+        pub(crate) fn retire(&mut self, ballot: Ballot, successor: Option<Ballot>) {
+            let known = self.retired.entry(ballot).or_default();
+            if let Some(successor) = successor.filter(|candidate| candidate.epoch > ballot.epoch) {
+                if known.is_none_or(|old| old.epoch < successor.epoch) {
+                    *known = Some(successor);
+                }
+            }
+        }
+
+        pub(crate) fn retired_outcome(&self, ballot: Ballot) -> Failure {
+            self.retired
+                .get(&ballot)
+                .copied()
+                .flatten()
+                .map_or(Failure::Unavailable, Failure::Fenced)
+        }
+    }
+
+    const FETCH_ENTRIES: u64 = 128;
+
+    #[derive(Clone, Copy)]
+    enum Flight {
+        Promise,
+        Fetch { from: u64, max: u64 },
+    }
+
+    struct Lane<P> {
+        flight: Option<Flight>,
+        vote: Option<Vote>,
+        offer: Option<Promise>,
+        log: Vec<KernelEntry<P>>,
+        suffix: Vec<Link>,
+        complete: bool,
+    }
+
+    impl<P> Default for Lane<P> {
+        fn default() -> Self {
+            Self {
+                flight: None,
+                vote: None,
+                offer: None,
+                log: Vec::new(),
+                suffix: Vec::new(),
+                complete: false,
+            }
+        }
+    }
+
+    impl<P> Lane<P> {
+        fn fetch(&mut self, ballot: Ballot) -> Option<KRequest<P>> {
+            let offer = self.offer?;
+            let from = self.log.len() as u64;
+            let max = offer.len.checked_sub(from)?.min(FETCH_ENTRIES);
+            if max == 0 {
+                self.complete = true;
+                self.vote = Some(Vote::Ok);
+                return None;
+            }
+            self.flight = Some(Flight::Fetch { from, max });
+            Some(KRequest::Fetch {
+                b: ballot,
+                from,
+                max,
+            })
+        }
+
+        fn receive(
+            &mut self,
+            known: &Known,
+            ballot: Ballot,
+            response: Option<KReply<P>>,
+        ) -> Option<KRequest<P>> {
+            let flight = self.flight.take()?;
+            self.vote = Some(response.as_ref().map_or(Vote::Unavailable, Vote::refusal));
+            match (flight, response) {
+                (
+                    Flight::Promise,
+                    Some(KReply::Promised {
+                        synced,
+                        len,
+                        cut,
+                        floor,
+                    }),
+                ) if cut <= len && floor.0 > 0 => {
+                    self.offer = Some(Promise {
+                        synced,
+                        len,
+                        cut,
+                        floor,
+                    });
+                    self.fetch(ballot)
+                }
+                (
+                    Flight::Fetch { from, max },
+                    Some(KReply::Entries {
+                        from: start,
+                        entries,
+                    }),
+                ) if from == start && !entries.is_empty() && entries.len() as u64 <= max => {
+                    self.log.extend(entries);
+                    let links: Vec<_> = self
+                        .log
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            Entry::Link(link) => Some(link.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !links
+                        .iter()
+                        .zip(&known.links)
+                        .all(|(left, right)| left == right)
+                    {
+                        return None;
+                    }
+                    self.suffix = links.into_iter().skip(known.links.len()).collect();
+                    self.fetch(ballot)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    type Output<P> = Effects<P, SealOutcome<P>>;
+
+    pub(crate) struct Seal<P> {
+        known: Known,
+        ballot: Ballot,
+        guard: Guard,
+        leaf_of: LeafOf<P>,
+        lanes: BTreeMap<KeeperId, Lane<P>>,
+        holder: Option<Holder<P>>,
+        active: bool,
+        accept_sent: bool,
+        done: bool,
+    }
+
+    impl<P: AsRef<[u8]> + Clone> Seal<P> {
+        pub(crate) fn new(known: Known, ballot: Ballot, guard: Guard, leaf_of: LeafOf<P>) -> Self {
+            Self {
+                known,
+                ballot,
+                guard,
+                leaf_of,
+                lanes: BTreeMap::new(),
+                holder: None,
+                active: false,
+                accept_sent: false,
+                done: false,
+            }
+        }
+
+        pub(crate) fn advance(&mut self, event: RoundEvent<P>) -> Vec<Output<P>> {
+            if self.done {
+                return Vec::new();
+            }
+            if matches!(event, RoundEvent::Start) {
+                self.active = true;
+            }
+            if self.holder.is_some() {
+                let event = if matches!(event, RoundEvent::Start) {
+                    RoundEvent::Timer
+                } else {
+                    event
+                };
+                return self.installation(event);
+            }
+            if !self.active {
+                return Vec::new();
+            }
+            let mut sends = Vec::new();
+            match event {
+                RoundEvent::Start => {
+                    self.lanes
+                        .retain(|_, lane| lane.complete || lane.flight.is_some());
+                }
+                RoundEvent::Reply(keeper, reply) => self.receive(keeper, Some(reply), &mut sends),
+                RoundEvent::Expired(keeper) => self.receive(keeper, None, &mut sends),
+                RoundEvent::Timer => {}
+            }
+            let required = self
+                .known
+                .ensembles(self.lanes.values().map(|lane| lane.suffix.as_slice()));
+            for (member, _) in required.iter().flatten() {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.lanes.entry(member.keeper)
+                {
+                    slot.insert(Lane {
+                        flight: Some(Flight::Promise),
+                        ..Lane::default()
+                    });
+                    sends.push((
+                        member.keeper,
+                        KRequest::Promise {
+                            b: self.ballot,
+                            guard: self.guard,
+                        },
+                    ));
+                }
+            }
+            if !sends.is_empty() {
+                return vec![Effects::Send(sends)];
+            }
+            if self.lanes.values().any(|lane| lane.flight.is_some()) {
+                return Vec::new();
+            }
+            let votes: Vec<_> = required
+                .iter()
+                .map(|ensemble| {
+                    has_majority(ensemble, |keeper| {
+                        self.lanes.get(&keeper).is_some_and(|lane| lane.complete)
+                    })
+                })
+                .collect();
+            let Some(first) = required.first() else {
+                return self.refuse(Failure::Unavailable);
+            };
+            if missing_majority(first, |keeper| {
+                self.lanes.get(&keeper).and_then(|lane| lane.vote)
+            }) {
+                self.done = true;
+                return vec![Effects::Locate];
+            }
+            let winner = self
+                .lanes
+                .values()
+                .filter(|lane| lane.complete)
+                .filter_map(|lane| {
+                    lane.offer.map(|offer| {
+                        let len = if offer.synced.is_some() { offer.len } else { 0 };
+                        (rank(offer.synced, len), lane)
+                    })
+                })
+                .max_by_key(|(rank, _)| *rank)
+                .map(|(_, lane)| lane);
+            if phase_next(promises_cover(&votes), winner.is_some()) == ElectionPhase::Install {
+                let winner = winner.unwrap();
+                self.holder = self.adopt(winner);
+                if self.holder.is_some() {
+                    return self.installation(RoundEvent::Start);
+                }
+            }
+            let failure = required
+                .iter()
+                .map(|ensemble| {
+                    blocked(
+                        ensemble,
+                        self.ballot,
+                        |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
+                        false,
+                        false,
+                        false,
+                    )
+                })
+                .find(|result| *result != Failure::Unavailable)
+                .unwrap_or(Failure::Unavailable);
+            self.refuse(failure)
+        }
+
+        fn receive(
+            &mut self,
+            keeper: KeeperId,
+            response: Option<KReply<P>>,
+            sends: &mut Vec<(KeeperId, KRequest<P>)>,
+        ) {
+            if let Some(request) = self
+                .lanes
+                .get_mut(&keeper)
+                .and_then(|lane| lane.receive(&self.known, self.ballot, response))
+            {
+                sends.push((keeper, request));
+            }
+        }
+
+        fn adopt(&self, winner: &Lane<P>) -> Option<Holder<P>> {
+            let grant = winner.offer?;
+            let mut seed = if grant.synced.is_some() {
+                winner.log.clone()
+            } else {
+                Vec::new()
+            };
+            let promises = self
+                .lanes
+                .iter()
+                .filter_map(|(&keeper, lane)| lane.complete.then_some((keeper, lane.offer?)));
+            let inherited = promises
+                .clone()
+                .map(|(_, promise)| promise.cut)
+                .max()
+                .unwrap_or(0)
+                .max(self.known.cut());
+            let floor = promises
+                .clone()
+                .map(|(_, promise)| promise.floor)
+                .max()
+                .unwrap_or(Lsn(1));
+            if inherited > seed.len() as u64 {
+                return None;
+            }
+            let mut prefix = Prefix::from_genesis(&self.known.genesis);
+            let mut verified = self.known.links.iter();
+            for entry in &seed {
+                let valid = match entry {
+                    Entry::Record(record) => {
+                        prefix.push_record()
+                            && (prefix.head < floor || matches!(record, Record::Payload(_)))
+                    }
+                    Entry::Link(link) => {
+                        verified.next().is_none_or(|known| known == link) && prefix.push_link(link)
+                    }
+                };
+                if !valid {
+                    return None;
+                }
+            }
+            if verified.next().is_some() {
+                return None;
+            }
+            let seal = Link {
+                epoch: self.ballot.epoch,
+                at: prefix.head,
+                kind: LinkKind::Seal {
+                    proposal: self.ballot.proposal,
+                    tenure: self.ballot.tenure,
+                },
+            };
+            if prefix.push_link(&seal) {
+                seed.push(Entry::Link(seal));
+            } else if grant.synced != Some(self.ballot)
+                || !matches!(seed.last(), Some(Entry::Link(last)) if *last == seal)
+            {
+                return None;
+            }
+            let inherited = inherited.min(seed.len() as u64 - 1);
+            Holder::install(
+                self.known.genesis.clone(),
+                self.ballot,
+                seed,
+                inherited,
+                floor,
+                promises,
+                self.leaf_of,
+            )
+        }
+
+        fn installation(&mut self, event: RoundEvent<P>) -> Vec<Output<P>> {
+            let holder = self.holder.as_mut().unwrap();
+            let mut output: Vec<_> = holder
+                .advance(HolderEvent::Round(event))
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effects::Send(sends) => Some(Effects::Send(sends)),
+                    _ => None,
+                })
+                .collect();
+            self.accept_sent |= !output.is_empty();
+            if holder.installed() {
+                let holder = self.holder.take().unwrap();
+                let head = holder.published_head();
+                let floor = holder.floor();
+                let ensemble = holder.ensemble().clone();
+                let ended = holder.committed_end();
+                self.done = true;
+                output.push(Effects::Resolve(SealOutcome::Sealed {
+                    holder,
+                    head,
+                    floor,
+                    ensemble,
+                    ended,
+                }));
+            } else if self.active && !holder.has_pending_send() {
+                output.extend(self.refuse(Failure::Unavailable));
+            }
+            output
+        }
+
+        fn refuse(&mut self, failure: Failure) -> Vec<Output<P>> {
+            let failure = if may_report_refusal(self.accept_sent) {
+                failure
+            } else {
+                Failure::Unavailable
+            };
+            self.active = false;
+            self.done = failure != Failure::Unavailable;
+            vec![Effects::Resolve(SealOutcome::Refused(failure))]
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod machine_tests {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use journal_history::{
+        JournalId, KeeperId, Lsn,
+        kernel::{Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, Tenure},
+    };
+
+    use crate::stream::{
+        keeper::kernel::{Ctx, Delta, IdentityClass, JoinRole, KReply, KRequest, Life, step},
+        proposer::holder::{Holder, HolderEvent, HolderOutcome, KernelEntry, Success},
+    };
+
+    use super::{Effects, Known, RetiredBallots, RoundEvent, Seal, SealOutcome, SealRoute};
+
+    pub(crate) fn genesis() -> Genesis {
+        Genesis {
+            journal: JournalId(1),
+            creator: [4; 32],
+            nonce: 1,
+            roster_at: Lsn(0),
+            params: Params {
+                n: 3,
+                quiet_ms: 10_000,
+                quota_bytes: 4096,
+                max_record_bytes: 128,
+                max_batch_bytes: 256,
+            },
+            members: (1..=3).map(member).collect(),
+        }
+    }
+
+    pub(crate) fn member(id: u8) -> (Member, String) {
+        (
+            Member {
+                keeper: KeeperId(u128::from(id)),
+                key: [id; 32],
+            },
+            format!("zone-{id}"),
+        )
+    }
+
+    pub(crate) fn ballot(epoch: u64) -> Ballot {
+        Ballot {
+            epoch,
+            identity: [4; 32],
+            proposal: epoch as u128 + 9,
+            tenure: Tenure::Writer,
+        }
+    }
+
+    type Payload = Vec<u8>;
+
+    struct Keepers {
+        copies: BTreeMap<KeeperId, (Life, Vec<KernelEntry<Payload>>)>,
+    }
+
+    impl Keepers {
+        fn create(genesis: &Genesis) -> Self {
+            let mut keepers = Self {
+                copies: BTreeMap::new(),
+            };
+            for (member, _) in &genesis.members {
+                assert_eq!(
+                    keepers.reply(
+                        member.keeper,
+                        KRequest::Join {
+                            genesis: genesis.clone(),
+                            role: JoinRole::Create
+                        }
+                    ),
+                    KReply::Joined
+                );
+            }
+            keepers
+        }
+
+        fn reply(&mut self, keeper: KeeperId, request: KRequest<Payload>) -> KReply<Payload> {
+            let (life, log) = self
+                .copies
+                .entry(keeper)
+                .or_insert((Life::Absent, Vec::new()));
+            let (delta, reply, _) = step(
+                life,
+                log.as_slice(),
+                request,
+                Ctx {
+                    identity: [4; 32],
+                    class: IdentityClass::Writer,
+                    keeper,
+                    key: [keeper.0 as u8; 32],
+                    idle_ms: 10_000,
+                    below_reserve: false,
+                },
+            );
+            match delta {
+                Delta::None => {}
+                Delta::Join(state) => *life = Life::Live(state),
+                Delta::Promise(ballot) => {
+                    let Life::Live(state) = life else {
+                        unreachable!()
+                    };
+                    state.promised = Some(ballot);
+                }
+                Delta::Accept {
+                    start,
+                    entries,
+                    synced,
+                    cut,
+                    floor,
+                } => {
+                    let Life::Live(state) = life else {
+                        unreachable!()
+                    };
+                    log.truncate(start as usize);
+                    log.extend(entries);
+                    state.synced = synced;
+                    state.cut = cut;
+                    state.floor = floor;
+                }
+                Delta::Trim { floor } => {
+                    let Life::Live(state) = life else {
+                        unreachable!()
+                    };
+                    state.floor = floor;
+                }
+                Delta::Depart { chain, .. } => *life = Life::Departed(chain),
+            }
+            reply
+        }
+    }
+
+    fn opened() -> (Keepers, Holder<Payload>) {
+        let genesis = genesis();
+        let mut keepers = Keepers::create(&genesis);
+        let ballot = ballot(1);
+        let mut seal = Seal::new(
+            Known {
+                genesis,
+                links: Vec::new(),
+            },
+            ballot,
+            Guard::None,
+            |bytes: &Payload| [bytes[0]; 32],
+        );
+        let mut outbound = VecDeque::new();
+        let mut installed = None;
+        let mut effects = seal.advance(RoundEvent::Start);
+        let mut accept_count = 0;
+        for _ in 0..50 {
+            for effect in effects.drain(..) {
+                match effect {
+                    Effects::Send(requests) => outbound.extend(requests),
+                    Effects::Resolve(SealOutcome::Sealed {
+                        holder,
+                        head,
+                        floor,
+                        ended,
+                        ..
+                    }) => {
+                        assert_eq!((head, floor, ended), (Lsn(0), Lsn(1), None));
+                        installed = Some(holder);
+                    }
+                    _ => panic!("seal should install"),
+                }
+            }
+            if installed.is_some() {
+                break;
+            }
+            let (keeper, request) = outbound.pop_front().unwrap();
+            if matches!(request, KRequest::Accept { .. }) {
+                accept_count += 1;
+            }
+            effects = seal.advance(RoundEvent::Reply(keeper, keepers.reply(keeper, request)));
+        }
+        assert!(accept_count >= 4);
+        let mut holder = installed.unwrap();
+        while let Some((keeper, request)) = outbound.pop_front() {
+            for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                keeper,
+                keepers.reply(keeper, request),
+            ))) {
+                if let Effects::Send(requests) = effect {
+                    outbound.extend(requests);
+                }
+            }
+        }
+        (keepers, holder)
+    }
+
+    #[test]
+    fn installs_the_seal_and_reseals_by_publishing_under_the_open_ballot() {
+        let (mut keepers, mut holder) = opened();
+        let ballot = holder.ballot();
+        let mut outbound = VecDeque::new();
+        let retired = RetiredBallots::default();
+        assert_eq!(
+            retired.route(ballot, Some(holder.ballot())),
+            SealRoute::Publish
+        );
+        for effect in holder.advance(HolderEvent::Publish { ticket: 8 }) {
+            let Effects::Send(requests) = effect else {
+                panic!("the re-seal must publish again")
+            };
+            outbound.extend(requests);
+        }
+        let mut completed = false;
+        while let Some((keeper, request)) = outbound.pop_front() {
+            assert!(
+                matches!(request, KRequest::Accept { b, ref entries, .. } if b == ballot && entries.is_empty())
+            );
+            for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                keeper,
+                keepers.reply(keeper, request),
+            ))) {
+                match effect {
+                    Effects::Send(requests) => outbound.extend(requests),
+                    Effects::Resolve(result) => {
+                        assert_eq!(
+                            (result.ticket, result.result),
+                            (8, Ok(Success::Published(Lsn(0))))
+                        );
+                        completed = true;
+                    }
+                    _ => panic!("publication never elects or locates"),
+                }
+            }
+        }
+        assert!(completed);
+    }
+
+    #[test]
+    fn moves_after_a_full_learner_acknowledgement_and_joint_publication() {
+        let (mut keepers, mut holder) = opened();
+        let mut effects = holder.advance(HolderEvent::Submit {
+            ticket: 1,
+            at: Lsn(1),
+            records: vec![vec![31], vec![32]],
+        });
+        let mut pending = VecDeque::new();
+        let mut appended = false;
+        let mut moved = false;
+        let mut learner_ready = false;
+        for _ in 0..50 {
+            for effect in effects.drain(..) {
+                match effect {
+                    Effects::Send(batch) => pending.extend(batch),
+                    Effects::Resolve(HolderOutcome {
+                        ticket: 1,
+                        result: Ok(Success::Appended(Lsn(2))),
+                    }) => appended = true,
+                    Effects::Resolve(HolderOutcome {
+                        ticket: 2,
+                        result: Ok(Success::Moved(_)),
+                    }) => moved = true,
+                    _ => panic!("expected a committed change"),
+                }
+            }
+            let Some((keeper, request)) = pending.pop_front() else {
+                if appended && !moved {
+                    effects = holder.advance(HolderEvent::StartMove {
+                        ticket: 2,
+                        slot: 2,
+                        replacement: member(4),
+                        roster_at: Lsn(1),
+                    });
+                    assert!(!effects.is_empty());
+                    continue;
+                }
+                break;
+            };
+            if matches!(request, KRequest::Promise { .. } | KRequest::Join { .. }) {
+                assert_eq!(keeper, KeeperId(4));
+            }
+            let links = matches!(&request, KRequest::Accept { entries, .. } if entries.iter().any(|entry| {
+                matches!(entry, Entry::Link(Link { kind: LinkKind::Reconfigure { .. }, .. }))
+            }));
+            assert!(!links || learner_ready);
+            let reply = keepers.reply(keeper, request);
+            if keeper == KeeperId(4) && matches!(reply, KReply::Accepted { len: 3.. }) {
+                learner_ready = true;
+            }
+            effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)));
+        }
+        assert!(appended && learner_ready && moved);
+        assert_eq!(holder.published_head(), Lsn(2));
+        assert_eq!(holder.ensemble()[2], member(4));
+    }
+
+    #[test]
+    fn writer_quiet_guard_reaches_each_promise_unchanged() {
+        let known = Known {
+            genesis: genesis(),
+            links: Vec::new(),
+        };
+        let ballot = ballot(2);
+        let mut seal = Seal::new(known, ballot, Guard::Quiet { ms: 14_000 }, |_: &Payload| {
+            [0; 32]
+        });
+        let effects = seal.advance(RoundEvent::Start);
+        let [Effects::Send(batch)] = effects.as_slice() else {
+            panic!("expected a promise batch")
+        };
+        assert_eq!(batch.len(), 3);
+        assert!(batch.iter().all(|(_, request)| matches!(request,
+            KRequest::Promise { b, guard: Guard::Quiet { ms: 14_000 } } if *b == ballot)));
+    }
+}

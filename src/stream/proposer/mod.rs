@@ -3,10 +3,14 @@
 pub(super) mod append;
 pub(super) mod driver;
 pub(super) mod head;
+pub(super) mod holder;
 pub(super) mod mutation;
+pub(super) mod observe;
+pub(super) mod outcome;
 pub(super) mod read;
 pub(super) mod reconfigure;
 pub(super) mod recovery;
+pub(super) mod seal;
 mod ticket;
 
 use std::time::Duration;

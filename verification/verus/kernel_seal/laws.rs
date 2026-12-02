@@ -1,0 +1,31 @@
+use crate::production::*;
+use vstd::prelude::*;
+
+verus! {
+
+pub fn seal_requires_the_majorities_of_every_named_ensemble(ensembles: &[bool], index: usize)
+    requires index < ensembles@.len(),
+{
+    let quorate = promises_cover(ensembles);
+    let phase = phase_next(quorate, true);
+    assert(phase is Install ==> ensembles@[index as int]);
+}
+
+pub fn a_seal_does_not_install_without_a_fetched_history(quorate: bool) {
+    let phase = phase_next(quorate, false);
+    assert(!(phase is Install));
+}
+
+pub fn no_definitive_seal_refusal_after_accept(accept_sent: bool) {
+    let may_report = may_report_refusal(accept_sent);
+    assert(may_report ==> !accept_sent);
+}
+
+pub fn own_reseal_is_publication_only() {
+    let own = seal_route(false, true);
+    assert(own is Publish);
+    let retired = seal_route(true, false);
+    assert(retired is Retired);
+}
+
+}

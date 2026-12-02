@@ -7,7 +7,9 @@
     "--verify-module",
     "decision",
     "--verify-module",
-    "laws"
+    "laws",
+    "--verify-module",
+    "observe"
   ],
   "min_verified_functions": 20,
   "controls": {
@@ -130,6 +132,23 @@
         {
           "file": "src/stream/writer/decision.rs",
           "function": "reports_fenced",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 17
+    },
+    "NB1-ignore-named-ensembles": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/observe.rs",
+          "find": "\n    known && named && (!linearizable || (sampled && published))\n",
+          "replace": "\n    known && (!linearizable || (sampled && published))\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/observe.rs",
+          "function": "result",
           "category": "postcondition not satisfied"
         }
       ],

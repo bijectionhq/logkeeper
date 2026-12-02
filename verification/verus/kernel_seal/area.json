@@ -1,0 +1,64 @@
+{
+  "summary": "Require all named promise majorities and a fetched history before installing, and refuse only before Accept.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 8,
+  "controls": {
+    "NS1-known-ensemble-only": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "find": "    while index < ensembles.len() {",
+          "replace": "    while index < ensembles.len() && index == 0 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "function": "promises_cover",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "NS2-fenced-after-accept": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "find": "    !accept_sent\n",
+          "replace": "    true\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "function": "may_report_refusal",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "NS3-re-elect-own-ballot": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "find": "\n        SealRoute::Publish\n    } else {",
+          "replace": "\n        SealRoute::Elect\n    } else {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/seal.rs",
+          "function": "seal_route",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 7
+    }
+  }
+}
