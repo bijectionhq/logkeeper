@@ -20,5 +20,33 @@
         "replace": "ensures out == (issued <= received)"
       }
     ]
+  },
+  {
+    "name": "verus-observe-result",
+    "theorem": "link_observe_result",
+    "file": "src/stream/proposer/observe.rs",
+    "find": "        known && named && (!linearizable || (sampled && published))",
+    "replace": "        known && (!linearizable || (sampled && published))"
+  },
+  {
+    "name": "lean-observe-result",
+    "theorem": "link_observe_result",
+    "file": "verification/link/areas/stream_proposer/Equivalences.lean",
+    "find": "  (Observe.samples state keeper).any (Observe.confirmable state ballot target)",
+    "replace": "  (Observe.samples state keeper).any (Observe.eligible ballot)"
+  },
+  {
+    "name": "verus-ticket-measure",
+    "theorem": "link_ticket_measure",
+    "file": "src/stream/proposer/observe.rs",
+    "find": "Some((remaining - 1) as u32)",
+    "replace": "Some(remaining)"
+  },
+  {
+    "name": "lean-ticket-measure",
+    "theorem": "link_ticket_measure",
+    "file": "verification/link/areas/stream_proposer/Equivalences.lean",
+    "find": "Nat := measure.2.2",
+    "replace": "Nat := measure.2.1"
   }
 ]
