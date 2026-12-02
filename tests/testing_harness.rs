@@ -188,6 +188,9 @@ async fn historical_reads_keep_the_published_prefix_below_an_accepted_tail() {
 
     let reader = cluster.journal(OTHER).unwrap();
     assert_eq!(reader.historical_published_cut(stream).await.err(), Some(JournalError::Unavailable));
+    let serving = reader.grant_admission_cut(stream).await.unwrap();
+    assert_eq!(serving.prefix.through, Lsn(1));
+    assert!(serving.proof.verified(reader.anchor()).unwrap().checkpoint().closed_floor.is_none());
     let cut = reader.historical_read_cut(stream).await.unwrap();
     assert_eq!(cut.prefix.through, Lsn(1));
     assert_eq!(cut.prefix.first_retained, Lsn(1));
@@ -196,6 +199,11 @@ async fn historical_reads_keep_the_published_prefix_below_an_accepted_tail() {
     assert_eq!(payload, record("record 1"));
     assert!(matches!(reader.read_historical_record(&cut.proof, Lsn(2)).await, Err(JournalError::Conflict { head: Lsn(1) })));
     pending.abort();
+    let at = reader.close_for(stream, None, [7; 32]).await.unwrap();
+    let terminal = reader.grant_admission_cut(stream).await.unwrap();
+    let terminal = terminal.proof.verified(reader.anchor()).unwrap();
+    assert_eq!(terminal.checkpoint().at, at);
+    assert!(terminal.checkpoint().closed_floor.is_some());
 }
 
 // H1
