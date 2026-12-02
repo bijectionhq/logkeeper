@@ -2121,11 +2121,31 @@ def ImplState.sealReport (state : ImplState Payload) (actor : Nat) (machine : Se
   {state with elections := System.replace state.elections actor (some (Seal.advance machine .elect).1)}
 
 omit [PayloadSize Payload] in
+private def ImplState.recordSealEvent (state : ImplState Payload) (actor : Nat)
+    (machine : Seal.State Payload) (holder : Holder.State Payload) (event : Seal.Event Payload) :
+    ImplState Payload :=
+  let running := {machine with phase := .installing holder}
+  let next := (Seal.advance running event).1
+  {state with elections := System.replace state.elections actor (some next)}
+
+omit [PayloadSize Payload] in
 def ImplState.finishElection (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
     (holder : Holder.State Payload) : ImplState Payload :=
-  let running := {machine with phase := .installing holder}
-  let next := (Seal.advance running .finish).1
-  {state with elections := System.replace state.elections actor (some next)}
+  state.recordSealEvent actor machine holder .finish
+
+def ImplState.driveInstallation (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
+    (holder : Holder.State Payload) (ctx : Ctx) (maxEntries : Nat) : ImplState Payload :=
+  let queued := state.holderDrive actor machine.ballot holder ctx maxEntries
+  queued.recordSealEvent actor machine holder (.drive ctx.keeper maxEntries)
+
+theorem impl_seal_installation_drive_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+    (present : state.holders machine.ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
+    let after := state.driveInstallation actor machine holder ctx maxEntries
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  obtain ⟨stable, sent⟩ :=
+    impl_holder_drive_refines safe actor machine.ballot holder present ctx maxEntries
+  exact ⟨⟨stable.reachable, stable.transport, stable.holders, stable.writers⟩, sent⟩
 
 omit [PayloadSize Payload] in
 /-- Seal success is backed by the holder's complete issued history and its
@@ -2166,6 +2186,21 @@ set_option warningAsError true
 open _root_.Logkeeper.Kernel.System
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+structure AcceptReceipt (holder : Holder.State Payload) (reply : TaggedReply Payload) where
+  start : Nat
+  cut : Nat
+  floor : Nat
+  len : Nat
+  entries : List (Entry Payload)
+  request : reply.delivery.message.request = .accept holder.ballot start entries cut floor
+  answer : reply.delivery.answer = .accepted len
+  active : holder.closed = false
+  routed : holder.moving.acceptsTicket reply.delivery.message.context.keeper reply.tag.ticket
+  notRenewal : (holder.lanes reply.delivery.message.context.keeper).promiseFlight ≠ some reply.tag.ticket
+  pending : (holder.lanes reply.delivery.message.context.keeper).flight =
+    some (reply.tag.ticket, ⟨start, start + entries.length, cut, floor⟩)
+  through : cut ≤ start + entries.length
 
 def ImplState.receiveAccepted (state : ImplState Payload) (b : Ballot) (holder : Holder.State Payload)
     (reply : TaggedReply Payload) : ImplState Payload :=
@@ -3015,6 +3050,25 @@ theorem impl_holder_expire_refines {g : Genesis} {state : ImplState Payload}
   exact dispatch_holder_refines safe actor b holder present ctx _
     (holder_routed_callback_preserves holder rpc ctx.keeper none routed noAdvance)
 
+structure SealInstallation (state : ImplState Payload) (actor : Nat)
+    (machine : Seal.State Payload) (holder : Holder.State Payload) : Prop where
+  election : state.elections actor = some machine
+  stage : ∃ original, machine.phase = .installing original
+  current : state.holders machine.ballot = some holder
+
+def ImplState.receiveInstallation (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
+    (holder : Holder.State Payload) (reply : TaggedReply Payload) (accepted : Bool) : ImplState Payload :=
+  let keeper := reply.delivery.message.context.keeper
+  let event := Seal.Event.reply reply.tag.ticket keeper reply.delivery.answer
+  let next := if accepted then state.receiveAccepted machine.ballot holder reply
+    else state.holderReply actor machine.ballot holder reply
+  next.recordSealEvent actor machine holder event
+
+def ImplState.expireInstallation (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
+    (holder : Holder.State Payload) (rpc : Nat) (ctx : Ctx) : ImplState Payload :=
+  let next := state.holderExpire actor machine.ballot holder rpc ctx
+  next.recordSealEvent actor machine holder (.expired rpc ctx.keeper)
+
 /-- Creation, trim and departed-copy cleanup are sent by the outer driver.
 They use the same tagged transport and keeper step as proposer traffic. -/
 inductive ShellSend (g : Genesis) (kernel : System Payload) : Message Payload → Prop
@@ -3090,25 +3144,35 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       (active : state.elections actor = some machine) (recovering : machine.phase = .recovering)
       (noSeed : Seal.recover machine = none) :
       ImplNext g state (state.sealReport actor machine)
-  | sealFinish {state} (actor : Nat) (machine : Seal.State Payload)
-      (active : state.elections actor = some machine) (initialHolder : Holder.State Payload)
-      (installing : machine.phase = .installing initialHolder) (holder : Holder.State Payload)
-      (present : state.holders machine.ballot = some holder) :
+  | sealFinish {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+      (installing : SealInstallation state actor machine holder) :
       ImplNext g state (state.finishElection actor machine holder)
+  | sealInstallDrive {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+      (installing : SealInstallation state actor machine holder) (ctx : Ctx) (maxEntries : Nat) :
+      ImplNext g state (state.driveInstallation actor machine holder ctx maxEntries)
+  | sealInstallAccepted {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+      (installing : SealInstallation state actor machine holder) (reply : TaggedReply Payload)
+      (inFlight : reply ∈ state.transport.replies) (recipient : reply.tag.actor = actor)
+      (receipt : AcceptReceipt holder reply) :
+      ImplNext g state (state.receiveInstallation actor machine holder reply true)
+  | sealInstallReply {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+      (installing : SealInstallation state actor machine holder) (reply : TaggedReply Payload)
+      (inFlight : reply ∈ state.transport.replies) (recipient : reply.tag.actor = actor)
+      (active : holder.closed = false)
+      (routed : holder.moving.acceptsTicket reply.delivery.message.context.keeper reply.tag.ticket)
+      (noAdvance : ¬Holder.receiptAdvances holder reply.delivery.message.context.keeper reply.tag.ticket
+        (some reply.delivery.answer)) :
+      ImplNext g state (state.receiveInstallation actor machine holder reply false)
+  | sealInstallExpiry {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
+      (installing : SealInstallation state actor machine holder) (rpc : Nat) (ctx : Ctx)
+      (active : holder.closed = false) (routed : holder.moving.acceptsTicket ctx.keeper rpc) :
+      ImplNext g state (state.expireInstallation actor machine holder rpc ctx)
   | drive {state} (actor : Nat) (ballot : Ballot) (holder : Holder.State Payload)
       (present : state.holders ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
       ImplNext g state (state.holderDrive actor ballot holder ctx maxEntries)
   | accepted {state} (b : Ballot) (holder : Holder.State Payload) (present : state.holders b = some holder)
       (reply : TaggedReply Payload) (inFlight : reply ∈ state.transport.replies)
-      (start cut floor len : Nat) (entries : List (Entry Payload))
-      (request : reply.delivery.message.request = .accept holder.ballot start entries cut floor)
-      (received : reply.delivery.answer = .accepted len)
-      (active : holder.closed = false)
-      (routed : holder.moving.acceptsTicket reply.delivery.message.context.keeper reply.tag.ticket)
-      (notRenewal : (holder.lanes reply.delivery.message.context.keeper).promiseFlight ≠ some reply.tag.ticket)
-      (pending : (holder.lanes reply.delivery.message.context.keeper).flight =
-        some (reply.tag.ticket, ⟨start, start + entries.length, cut, floor⟩))
-      (through : cut ≤ start + entries.length) :
+      (receipt : AcceptReceipt holder reply) :
       ImplNext g state (state.receiveAccepted b holder reply)
   | submit {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
       (present : state.holders b = some holder) (sealed : holder.sealCut ≤ Holder.published holder)
@@ -3184,11 +3248,25 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact impl_seal_resume_refines safe actor machine recovery receipts selected seed unextended
   | sealReport | sealFinish =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
+  | sealInstallDrive actor machine holder installation ctx maxEntries =>
+      exact impl_seal_installation_drive_refines safe actor machine holder installation.current ctx maxEntries
+  | sealInstallAccepted actor machine holder installation reply inFlight _ receipt =>
+      obtain ⟨stable, steps⟩ := impl_accept_refines safe machine.ballot holder installation.current reply inFlight
+        receipt.request receipt.answer receipt.active receipt.routed receipt.notRenewal receipt.pending receipt.through
+      exact ⟨⟨stable.reachable, stable.transport, stable.holders, stable.writers⟩, steps⟩
+  | sealInstallReply actor machine holder installation reply _ _ _ routed noAdvance =>
+      obtain ⟨stable, steps⟩ := impl_holder_reply_refines safe actor machine.ballot holder installation.current reply
+        routed noAdvance
+      exact ⟨⟨stable.reachable, stable.transport, stable.holders, stable.writers⟩, steps⟩
+  | sealInstallExpiry actor machine holder installation rpc ctx _ routed =>
+      obtain ⟨stable, steps⟩ := impl_holder_expire_refines safe actor machine.ballot holder installation.current rpc ctx
+        routed
+      exact ⟨⟨stable.reachable, stable.transport, stable.holders, stable.writers⟩, steps⟩
   | drive actor ballot holder present ctx maxEntries =>
       exact impl_holder_drive_refines safe actor ballot holder present ctx maxEntries
-  | accepted b holder present reply inFlight _ _ _ _ _ request received active routed notRenewal pending through =>
-      exact impl_accept_refines safe b holder present reply inFlight request received active routed notRenewal
-        pending through
+  | accepted b holder present reply inFlight receipt =>
+      exact impl_accept_refines safe b holder present reply inFlight receipt.request receipt.answer receipt.active
+        receipt.routed receipt.notRenewal receipt.pending receipt.through
   | submit session actor b holder present _ ticket first batch discipline =>
       exact impl_submit_refines safe session actor b holder present ticket first batch discipline
   | issueMove session actor b holder present destination holding changed discipline =>
