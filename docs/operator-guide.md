@@ -36,7 +36,8 @@ only after durable learner catch-up and a committed `Reconfigure` link.
 Use a unique, permanent path for each configured history key. To rotate a key, install it
 at a new path and enroll it. The keeper destroys an unreferenced private key and retains a
 durable public-key record so it can finish retirement after restart. Keep retired paths
-reserved for that record.
+reserved for that record, and never reuse a retired history key on another configured path
+or as the TLS key.
 
 ### Full sync and free-space reserve
 
