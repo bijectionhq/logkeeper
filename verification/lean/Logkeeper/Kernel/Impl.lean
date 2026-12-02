@@ -905,6 +905,11 @@ structure SealReceipt (s : System Payload) (b : Ballot) (copy : Seal.Copy Payloa
   grant : copy.2.1 = ⟨image.synced, image.log.length, image.cut, image.floor⟩
   entries : copy.2.2 = image.log
 
+/-- A driver may start from stale verified authority. Its supplied links
+come from a committed prefix of this stream. -/
+def KnownChain (g : Genesis) (s : System Payload) (known : List Link) : Prop :=
+  ∃ history, known = links history ∧ Committed g s history
+
 /-- Promise replies and paged Fetch replies are bound to their exact keeper
 and ticket. The result of each completed Fetch is the promise's log snapshot. -/
 structure SealReceipts (g : Genesis) (s : System Payload) (state : Seal.State Payload) where
@@ -3122,10 +3127,10 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
   | shellSend {state} (packet : TaggedRequest Payload) (shell : ShellSend g state.kernel packet.message) :
       ImplNext g state (state.queue (some packet))
   | beginObserve {state} (actor : Nat) (known : List Link) (mode : Observe.Mode) (retries : Nat)
-      (vacant : state.observers actor = none) :
+      (vacant : state.observers actor = none) (verified : KnownChain g state.kernel known) :
       ImplNext g state (state.beginObserve actor g known mode retries)
   | beginSeal {state} (actor session : Nat) (known : List Link) (ballot : Ballot) (guard : Guard)
-      (limit : Nat) (vacant : state.elections actor = none)
+      (limit : Nat) (vacant : state.elections actor = none) (verified : KnownChain g state.kernel known)
       (discipline : WriterDiscipline (.open session ballot :: state.writers)) :
       ImplNext g state (state.beginSeal actor session g known ballot guard limit)
   | observeContact {state} (actor : Nat) (ctx : Ctx) (reader : Observe.State)
@@ -3172,7 +3177,7 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       ImplNext g state (state.installElection actor machine recovery)
   | sealReport {state} (actor : Nat) (machine : Seal.State Payload)
       (active : state.elections actor = some machine) (recovering : machine.phase = .recovering)
-      (noSeed : Seal.recover machine = none) :
+      (noSeed : Seal.recover machine = none) (verified : KnownChain g state.kernel machine.known) :
       ImplNext g state (state.sealReport actor machine)
   | sealFinish {state} (actor : Nat) (machine : Seal.State Payload) (holder : Holder.State Payload)
       (installing : SealInstallation state actor machine holder) :
@@ -3260,7 +3265,7 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact queue_refines safe (some packet) (fun made same => Option.some.inj same ▸ shell.admitted)
   | beginObserve =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
-  | beginSeal _ _ _ _ _ _ _ discipline =>
+  | beginSeal _ _ _ _ _ _ _ _ discipline =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, discipline⟩, .refl _⟩
   | observeContact actor ctx reader _ => exact impl_observe_contact_refines safe actor ctx reader
   | observeReply actor reader _ reply _ _ =>
