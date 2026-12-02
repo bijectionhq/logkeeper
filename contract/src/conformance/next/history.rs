@@ -748,6 +748,45 @@ mod tests {
     }
 
     #[test]
+    fn retired_ensemble_fence_cannot_exclude_a_still_publishing_holder() {
+        use crate::next::Guard;
+
+        let mut history = setup();
+        history.extend([
+            call(
+                THIRD,
+                4,
+                Mut::Seal(Epoch(3), Guard::None),
+                Err(JournalError::Unavailable),
+            ),
+            call(
+                SECOND,
+                6,
+                Mut::Seal(Epoch(2), Guard::None),
+                Err(JournalError::Fenced {
+                    current: Epoch(3),
+                    tenure: Tenure::Writer,
+                }),
+            ),
+            call(
+                FIRST,
+                8,
+                Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(&[17])]),
+                Ok(Value::Position(Lsn(1))),
+            ),
+        ]);
+        assert!(!linearizable(&history, LIMITS));
+        #[cfg(feature = "serde")]
+        super::super::wire::export("retired ensemble fence", STREAM, &history, LIMITS, false);
+
+        // A promise-only response can stay uncertain while the first holder publishes.
+        history[3].result = Err(JournalError::Unavailable);
+        assert!(linearizable(&history, LIMITS));
+        #[cfg(feature = "serde")]
+        super::super::wire::export("uncertain retired ensemble", STREAM, &history, LIMITS, true);
+    }
+
+    #[test]
     fn masks_span_multiple_words() {
         let mut history = setup();
         history.extend(
