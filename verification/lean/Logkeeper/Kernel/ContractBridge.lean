@@ -563,7 +563,7 @@ theorem projected_acknowledged_view_permitted {g : Genesis} {s : System Logkeepe
     {shadow history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) (ordered : shadow <+: history)
     (session : Logkeeper.Contract.Session) (installed : List (Nat × Logkeeper.Contract.Holder))
-    (sealsRecorded : ∀ b sd, s.seed b = some sd → (b.epoch, holder b) ∈ installed)
+    (sealRecorded : ∀ authority, projectSeal s shadow = some authority → authority ∈ installed)
     (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
     (view : Observe.View) (floor : Lsn) (head : view.head = (records shadow).length)
     (metadata : ViewMetadata view shadow view.floor) (readOnly : view.mine = false)
@@ -616,13 +616,13 @@ theorem projected_acknowledged_view_permitted {g : Genesis} {s : System Logkeepe
       obtain ⟨e, size, proposal, owner, rfl⟩ := latest_seal_shape selected
       have included := (links_prefix ordered).subset (List.mem_reverse.mp (List.mem_of_find?_eq_some selected))
       obtain ⟨latest, latestSeal, within⟩ := (committed_valid reached committed).link_before_latest_seal included
-      obtain ⟨ballot, seed, issued, binds, _⟩ := committed_seal_projection reached seen e size proposal owner selected
+      obtain ⟨ballot, _, _, binds, projected⟩ := committed_seal_projection reached seen e size proposal owner selected
       have fields : e = ballot.epoch ∧ proposal = ballot.proposal ∧ owner = ballot.tenure := of_decide_eq_true binds
       have epochAtView : view.epoch = some e := by simpa [selected, Link.epoch] using epoch
       have tenureAtView : view.tenure = some owner := by simpa [selected] using viewTenure
       simp only [epochAtView, tenureAtView, currentEpoch, latestSeal, Option.map_some, Logkeeper.Contract.Spec.epochLE]
-      exact ⟨Nat.ble_eq.mpr within, List.any_eq_true.mpr ⟨_, sealsRecorded ballot seed issued,
-        decide_eq_true ⟨fields.1.symm, congrArg tenure fields.2.2.symm⟩⟩⟩
+      exact ⟨Nat.ble_eq.mpr within, List.any_eq_true.mpr ⟨_, sealRecorded _ projected,
+        decide_eq_true ⟨rfl, congrArg tenure fields.2.2.symm⟩⟩⟩
   change (Logkeeper.Contract.Spec.shadowBounds live view.head view.floor view.ended &&
     Logkeeper.Contract.Spec.epochLE view.epoch (live.sealed.map Prod.fst) && !view.mine &&
     (match view.epoch, view.tenure.map tenure with
@@ -703,6 +703,17 @@ theorem projected_append_ack_frame_ordinary (x : Logkeeper.Contract.Observed)
   refine ⟨?_, by simp [outsideAdoption]⟩
   simp [Logkeeper.Contract.ordinary, acknowledging, Logkeeper.Contract.guarded, ack, inert]
 
+theorem projected_observation_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (observation : Logkeeper.Contract.Obs)
+    (op : frame.work.call.op = .obs observation)
+    (permitted : Logkeeper.Contract.Spec.permits frame.before.state.stream frame.before.state.installed
+      frame.work.call.session observation frame.work.call.result = true)
+    (acknowledged : Logkeeper.Contract.observationAck x.calls frame.work.call observation = true)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, acknowledged, permitted, Logkeeper.Contract.guarded, inert]
+
 theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (view : Logkeeper.Contract.View)
     (projection : frame.before.state.stream = .live live)
@@ -717,8 +728,7 @@ theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
   have permits : Logkeeper.Contract.Spec.permits frame.before.state.stream frame.before.state.installed
       frame.work.call.session (.head .linearizable) frame.work.call.result = true := by
     simp [Logkeeper.Contract.Spec.permits, projection, returned, exactView]
-  refine ⟨?_, by simp [outsideAdoption]⟩
-  simp [Logkeeper.Contract.ordinary, whole, op, covers, permits, Logkeeper.Contract.guarded, inert]
+  exact projected_observation_ordinary x frame (.head .linearizable) op permits covers whole inert outsideAdoption
 
 /-- A published Seal installs its ballot at the inherited head. A higher
 Seal can also close the preceding block of adopted mutations. -/

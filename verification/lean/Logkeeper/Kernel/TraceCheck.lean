@@ -98,8 +98,14 @@ def partialSeedFork : Bool :=
 theorem partial_seed_preserves_chosen : partialSeedFork = false := by decide
 
 theorem writer_guard_uses_requested_duration :
-    (Keeper.step (firstVote 0) (.promise (ballot 2) (.quiet 20_000))
-      {ctx 0 with idleMs := 10_000}).2.1 = .busy := by decide
+    let guard := Guard.quiet 20_000
+    let contender := Seal.start (Payload := Nat) (genesis 3) [] (ballot 2) guard 8
+    let promise := KRequest.promise (Payload := Nat) (ballot 2) guard
+    (Seal.advance contender (.contact 0)).2 = [.send 0 0 promise] ∧
+      Keeper.step (firstVote 0) promise {ctx 0 with idleMs := 10_000} = (firstVote 0, .busy, false) ∧
+      (Keeper.step (firstVote 0) promise {ctx 0 with idleMs := 20_000}).2.1 =
+        .promised (some (ballot 1)) 2 1 1 := by
+  exact ⟨rfl, rfl, rfl⟩
 
 private def rotatedHistoryKey : Life Nat :=
   let copy := firstVote 0
