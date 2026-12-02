@@ -517,6 +517,24 @@ theorem project_record_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {
   simp only [List.map_cons, List.map_nil] at record
   simp only [projectLive, Logkeeper.Contract.Spec.addRecord, record, projectSeal, sameSeal, sameLinks]
 
+/-- The record's contract epoch comes from the ballot that issued it, even
+when a later ballot's keeper receipt completes the commit. -/
+theorem project_committed_record_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {ballot : Ballot}
+    (reached : Reachable g s) (history : List (Entry Logkeeper.Contract.Bytes))
+    (bytes : Logkeeper.Contract.Bytes) (floor : Lsn)
+    (committed : Chosen g s ballot (history ++ [.record bytes])) :
+    ∃ owner, owner.epoch ≤ ballot.epoch ∧
+      projectSeal s history = some (owner.epoch, holder owner) ∧
+      projectLive s (history ++ [.record bytes]) floor =
+        Logkeeper.Contract.Spec.addRecord (projectLive s history floor) (owner.epoch, bytes) := by
+  obtain ⟨owner, seed, installed, sealed, issued, age⟩ := committed_record_issuer reached history bytes committed
+  have basis := (List.prefix_append history [.record bytes]).trans issued
+  obtain ⟨adopted, exactSeal⟩ := latest_seal_of_seeded_prefix reached installed sealed basis
+  have addressed : (ownSeal owner adopted).isSeal owner = true := by simp [ownSeal, Link.isSeal]
+  have authority := projectSeal_exact reached owner.epoch (records adopted).length owner.proposal
+    owner.tenure exactSeal installed addressed
+  exact ⟨owner, age, authority, project_record_cut reached installed sealed basis bytes floor⟩
+
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) :

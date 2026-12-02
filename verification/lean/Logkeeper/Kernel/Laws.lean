@@ -4555,6 +4555,19 @@ set_option warningAsError true
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
+private theorem earlier_issuer_of_seed_prefix {g : Genesis} {s : System Payload}
+    {ballot : Ballot} {seed cut : List (Entry Payload)} (reached : Reachable g s)
+    (installed : s.seed ballot = some seed) (inSeed : cut <+: seed)
+    (shorter : cut.length < seed.length) (nonempty : cut ≠ []) :
+    ∃ earlier, earlier.epoch < ballot.epoch ∧ cut <+: s.issued earlier := by
+  have fits : cut.length ≤ seed.dropLast.length := by
+    rw [List.length_dropLast]
+    omega
+  have adopted := List.prefix_of_prefix_length_le inSeed (List.dropLast_prefix _) fits
+  rcases seed_issued reached installed with empty | ⟨earlier, below, explains⟩
+  · exact False.elim (nonempty (List.eq_nil_of_prefix_nil (empty ▸ adopted)))
+  · exact ⟨earlier, below, adopted.trans explains⟩
+
 private theorem issued_seal_cut_is_seed {g : Genesis} {s : System Payload} (reached : Reachable g s)
     (basis : List (Entry Payload)) (epoch size proposal : Nat) (tenure : Tenure) (ballot : Ballot)
     (issued : basis ++ [.link (.seal epoch size proposal tenure)] <+: s.issued ballot) :
@@ -4589,15 +4602,9 @@ private theorem issued_seal_cut_is_seed {g : Genesis} {s : System Payload} (reac
         have seedPrefix : seed <+: s.issued b := queue ▸ List.prefix_append _ _
         have inSeed := List.prefix_of_prefix_length_le found seedPrefix cutFits
         by_cases inherited : cut.length < seed.length
-        · have adoptedFits : cut.length ≤ seed.dropLast.length := by
-            rw [List.length_dropLast]
-            omega
-          have inAdopted := List.prefix_of_prefix_length_le inSeed (List.dropLast_prefix _) adoptedFits
-          rcases seed_issued reached installed with empty | ⟨older, lower, explains⟩
-          · have length := inAdopted.length_le
-            rw [empty] at length
-            simp [cut] at length
-          · exact previous older.epoch (epochOf ▸ lower) older rfl (inAdopted.trans explains)
+        · obtain ⟨older, lower, explains⟩ :=
+            earlier_issuer_of_seed_prefix reached installed inSeed inherited (by simp [cut])
+          exact previous older.epoch (epochOf ▸ lower) older rfl explains
         · have same := inSeed.eq_of_length (Nat.le_antisymm cutFits (Nat.le_of_not_gt inherited))
           obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
           have exactCut : basis ++ [.link marker] = round.adopted ++ [.link (ownSeal b round.adopted)] :=
@@ -4611,6 +4618,14 @@ private theorem issued_seal_cut_is_seed {g : Genesis} {s : System Payload} (reac
           exact ⟨b, same.symm ▸ installed, own⟩
   exact origin ballot.epoch ballot rfl issued
 
+private theorem chosen_in_issue_queue {g : Genesis} {s : System Payload} {ballot : Ballot}
+    {history : List (Entry Payload)} (reached : Reachable g s) (choice : Chosen g s ballot history)
+    (nonempty : history ≠ []) : history <+: s.issued ballot := by
+  have quorum := PrefixAgreement.final_quorum choice nonempty
+  obtain ⟨_, _, ⟨_, held, includes⟩, _⟩ := quorum_overlap quorum quorum
+  obtain ⟨_, _, _, queue⟩ := votes_follow_issuer reached held
+  exact includes.trans queue
+
 /-- The committed cut ending at a Seal is exactly the seed of its issuing
 ballot, even when another ballot first chose that cut during recovery. -/
 theorem committed_seal_cut_is_seed {g : Genesis} {s : System Payload} (reached : Reachable g s)
@@ -4619,10 +4634,52 @@ theorem committed_seal_cut_is_seed {g : Genesis} {s : System Payload} (reached :
     ∃ owner, s.seed owner = some (basis ++ [.link (.seal epoch size proposal tenure)]) ∧
       Link.seal epoch size proposal tenure = ownSeal owner basis := by
   obtain ⟨ballot, choice⟩ := committed
-  have quorum := PrefixAgreement.final_quorum choice (by simp)
-  obtain ⟨member, _, ⟨log, held, includes⟩, _⟩ := quorum_overlap quorum quorum
-  obtain ⟨_, _, _, queue⟩ := votes_follow_issuer reached held
-  exact issued_seal_cut_is_seed reached basis epoch size proposal tenure ballot (includes.trans queue)
+  exact issued_seal_cut_is_seed reached basis epoch size proposal tenure ballot
+    (chosen_in_issue_queue reached choice (by simp))
+
+/-- Trace an adopted record back through prior seed copies to the ballot that
+actually issued it. That ballot's whole seed precedes the record. -/
+theorem committed_record_issuer {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (basis : List (Entry Payload)) (payload : Payload)
+    {ballot : Ballot} (committed : Chosen g s ballot (basis ++ [.record payload])) :
+    ∃ owner seed, s.seed owner = some seed ∧ seed <+: basis ∧
+      basis ++ [.record payload] <+: s.issued owner ∧ owner.epoch ≤ ballot.epoch := by
+  let cut := basis ++ [.record payload]
+  have origin : ∀ bound (b : Ballot), b.epoch = bound → cut <+: s.issued b →
+      ∃ (owner : Ballot) (seed : List (Entry Payload)), s.seed owner = some seed ∧ seed <+: basis ∧
+        cut <+: s.issued owner ∧ owner.epoch ≤ bound := by
+    intro bound
+    induction bound using Nat.strongRecOn with
+    | ind bound previous =>
+      intro b epochOf found
+      cases installed : s.seed b with
+      | none =>
+        have length := found.length_le
+        rw [issued_only_after_seal reached b installed] at length
+        simp [cut] at length
+      | some seed =>
+        obtain ⟨tail, queue, _⟩ := issued_seed_tail reached installed
+        have seedPrefix : seed <+: s.issued b := queue ▸ List.prefix_append _ _
+        by_cases inherited : cut.length < seed.length
+        · have inSeed := List.prefix_of_prefix_length_le found seedPrefix (Nat.le_of_lt inherited)
+          obtain ⟨older, below, explains⟩ :=
+            earlier_issuer_of_seed_prefix reached installed inSeed inherited (by simp [cut])
+          have lower : older.epoch < bound := epochOf ▸ below
+          obtain ⟨owner, before, put, prior, issued, age⟩ := previous older.epoch lower older rfl explains
+          exact ⟨owner, before, put, prior, issued, Nat.le_trans age (Nat.le_of_lt lower)⟩
+        · have different : cut.length ≠ seed.length := by
+            intro equal
+            have same := (List.prefix_of_prefix_length_le found seedPrefix (Nat.le_of_eq equal)).eq_of_length equal
+            obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
+            have last := congrArg List.getLast? (same.trans shape)
+            simp [cut, SealRound.history] at last
+          have seedFits : seed.length ≤ basis.length := by
+            simp [cut] at inherited different
+            omega
+          have basisInQueue : basis <+: s.issued b := (List.prefix_append basis [.record payload]).trans found
+          exact ⟨b, seed, installed, List.prefix_of_prefix_length_le seedPrefix basisInQueue seedFits,
+            found, Nat.le_of_eq epochOf⟩
+  exact origin ballot.epoch ballot rfl (chosen_in_issue_queue reached committed (by simp [cut]))
 
 /-- A committed Seal link identifies its unique ballot through the installed
 seed, including when a later ballot copied that link during recovery. -/
