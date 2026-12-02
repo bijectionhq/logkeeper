@@ -186,6 +186,58 @@ async fn a_closed_stream_certifies_one_destination_across_writers() {
 }
 
 #[tokio::test]
+async fn closing_a_managed_stream_ends_the_grant_without_changing_the_final_writer_epoch() {
+    use journal_contract::JournalError;
+    use journal_history::GrantChange;
+
+    use crate::stream::{
+        testing::{Cluster, Options},
+        writer::GrantOutcome,
+    };
+
+    const SOURCE: &str = "urn:logkeeper:client:source";
+    const CLOSER: &str = "urn:logkeeper:client:closer";
+    let cluster = Cluster::in_memory(Options::new([SOURCE, CLOSER])).await.unwrap();
+    let source = cluster.journal(SOURCE).unwrap();
+    let closer = cluster.journal(CLOSER).unwrap();
+    let stream = source.create(cluster.genesis(714)).await.unwrap();
+    source.seal(stream, E1).await.unwrap();
+    let initial = source.stabilize(stream).await.unwrap();
+    assert!(matches!(
+        source.change_grant(&initial, 1, GrantChange::Renew { expires: 100 }).await,
+        Ok(GrantOutcome::Applied(_))
+    ));
+    source.append(stream, E1, Lsn(1), vec![record("retained")]).await.unwrap();
+    let before_close = source.grant_cut(stream).await.unwrap();
+
+    let destination = [7; 32];
+    let head = closer.close_for(stream, Some((Lsn(1), Lsn(1))), destination).await.unwrap();
+    assert_eq!(head, Lsn(1));
+    assert!(source.append(stream, E1, Lsn(2), vec![record("too late")]).await.is_err());
+    let restarted = cluster.journal(CLOSER).unwrap();
+    assert_eq!(restarted.close_for(stream, None, destination).await, Ok(head));
+    assert_eq!(restarted.close_for(stream, None, [8; 32]).await, Err(JournalError::Conflict { head }));
+    let (_, committed) = restarted.read_historical_record(before_close.proof(), Lsn(1)).await.unwrap();
+    assert_eq!(committed.writer_epoch, E1);
+
+    let (authority, _) = restarted.verified_authority(stream).await.unwrap();
+    let checkpoint = authority.verify(source.anchor(), stream).unwrap().checkpoint();
+    assert_eq!(checkpoint.epoch, E1);
+    assert_eq!(checkpoint.closed_floor, Some(Lsn(1)));
+    assert_eq!(checkpoint.close_destination, Some(destination));
+    let cut = restarted.stabilize(stream).await.unwrap();
+    assert_eq!(cut.grant().generation, E1);
+    assert_eq!(cut.grant().holder, None);
+    assert_eq!(
+        restarted.change_grant(&cut, 2, GrantChange::Acquire { elapsed: 101, expires: 200, handoff: None }).await,
+        Err(JournalError::Conflict { head }),
+    );
+    let reaper = cluster.journal(CLOSER).unwrap();
+    reaper.delete(stream).await.unwrap();
+    assert_eq!(reaper.head(stream).await, Err(JournalError::Deleted));
+}
+
+#[tokio::test]
 async fn closing_a_stream_pins_its_readable_cut_across_restart_and_new_epochs() {
     use journal_contract::{Epoch, JournalError};
     use journal_history::History;

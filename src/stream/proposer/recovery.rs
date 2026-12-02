@@ -314,15 +314,20 @@ impl Recovery {
             }
         }
         let managed = links.iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. }));
-        if (stabilize && (close.is_some() || closed.is_some())) || (managed && !stabilize) {
+        if (managed && !stabilize) || (!managed && stabilize && closed.is_some()) {
             return Err(JournalError::Unavailable);
         }
         let proposal = self.election.proposal;
         let identity = self.election.identity.clone();
         let is_closed = close.is_some() || closed.is_some();
         let kind = match (stabilize, close, closed) {
+            (_, Some(close), None) => LinkKind::Close {
+                proposal,
+                identity,
+                floor: self.retained.floor,
+                destination: close.destination,
+            },
             (true, _, _) => LinkKind::Stabilize { proposal, identity },
-            (false, Some(close), None) => LinkKind::Close { proposal, identity, floor: self.retained.floor, destination: close.destination },
             _ => LinkKind::Seal { proposal, identity },
         };
         self.closed = is_closed;

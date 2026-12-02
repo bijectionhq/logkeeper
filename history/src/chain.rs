@@ -349,15 +349,18 @@ impl Chain {
         match (&link.kind, roster) {
             (LinkKind::Close { floor, destination, .. }, None)
                 if state.closed_floor.is_none()
-                    && state.grant.is_none()
                     && link.epoch > state.ballot
                     && floor.0 != 0
                     && floor.0 - 1 <= link.at.0 =>
             {
-                next.epoch = link.epoch;
+                if state.grant.is_none() {
+                    next.epoch = link.epoch;
+                }
                 next.ballot = link.epoch;
                 next.closed_floor = Some(*floor);
                 next.close_destination = *destination;
+                next.grant = state.grant.map(WriterGrant::close);
+                next.coordinator = None;
             }
             (LinkKind::Close { .. }, _) => return Err(ProofError::Link),
             (LinkKind::Seal { identity, proposal }, _) => {
@@ -368,7 +371,8 @@ impl Chain {
                 next.ballot = link.epoch;
                 next.legacy_holder = Some(grant_identity(identity, *proposal));
             }
-            (LinkKind::Stabilize { identity, proposal }, None) if state.closed_floor.is_none() && link.epoch > state.ballot => {
+            (LinkKind::Stabilize { identity, proposal }, None)
+                if (state.closed_floor.is_none() || state.grant.is_some()) && link.epoch > state.ballot => {
                 next.ballot = link.epoch;
                 next.coordinator = Some(grant_identity(identity, *proposal));
                 next.grant = Some(state.grant.unwrap_or(WriterGrant {
@@ -378,7 +382,9 @@ impl Chain {
                     release: None,
                 }));
             }
-            (LinkKind::Grant(transition), None) if same_epoch && state.coordinator == Some(transition.actor) => {
+            (LinkKind::Grant(transition), None)
+                if state.closed_floor.is_none() && same_epoch && state.coordinator == Some(transition.actor) =>
+            {
                 let grant = state.grant.and_then(|grant| grant.apply(*transition, link.at)).ok_or(ProofError::Link)?;
                 next.grant = Some(grant);
                 next.epoch = grant.generation;

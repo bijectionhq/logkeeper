@@ -96,10 +96,15 @@ impl WriterGrant {
                 crate::LinkKind::Grant(transition) => {
                     grant = Some(grant?.apply(*transition, link.at)?)
                 }
+                crate::LinkKind::Close { .. } => grant = grant.map(Self::close),
                 _ => {}
             }
         }
         grant
+    }
+
+    pub fn close(self) -> Self {
+        Self { generation: self.generation, holder: None, expires: None, release: None }
     }
 
     pub fn holds(self, actor: Digest) -> bool {
