@@ -1,3 +1,4 @@
+import Logkeeper.Kernel.Observe
 import Logkeeper.Kernel.Prefix
 
 import Logkeeper.Kernel.Keeper
@@ -2107,3 +2108,292 @@ theorem live_cut_persists {g : Genesis} {s t : System Payload} {keeper : KeeperI
   simpa only [later, RetainedCut] using retained
 
 end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+theorem fenced_reply_origin (life : Life Payload) (request : KRequest Payload)
+    (ctx : Ctx) (q : Ballot) (replyOnWire : (step life request ctx).2.1 = .fenced (some q)) :
+    ∃ state, life = .live state ∧ state.promised = some q := by
+  cases life <;> cases request <;>
+    simp only [step, stepWithGuard, join, accept, promise, fetch, trim, observe, discard,
+      guardRefusal, reply] at replyOnWire <;> try contradiction
+  all_goals
+    repeat' first
+    | solve | contradiction | exact ⟨_, rfl, KReply.fenced.inj replyOnWire⟩
+    | split at replyOnWire
+    | simp only [Option.elim] at replyOnWire
+
+end Logkeeper.Kernel.Keeper
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- Every delivered reply has a definite point in the same execution. This
+also captures a durable reply received after that keeper lost the stream. -/
+theorem delivery_origin {g : Genesis} {s : System Payload} {d : Delivery Payload}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered) :
+    ∃ before, Reachable g before ∧ d.message ∈ before.net ∧
+      d = Delivery.step d.message (before.images d.message.context.keeper) ∧
+      Steps g (before.deliver d.message) s := by
+  obtain ⟨formed, trail⟩ := reached
+  induction trail with
+  | refl => exact False.elim (List.not_mem_nil recorded)
+  | next earlier edge ih =>
+      rename_i before after
+      have advance (source : ∃ start, Reachable g start ∧ d.message ∈ start.net ∧
+          d = Delivery.step d.message (start.images d.message.context.keeper) ∧
+          Steps g (start.deliver d.message) before) :
+          ∃ start, Reachable g start ∧ d.message ∈ start.net ∧
+            d = Delivery.step d.message (start.images d.message.context.keeper) ∧
+            Steps g (start.deliver d.message) after := by
+        obtain ⟨start, reachable, pending, exactReply, suffix⟩ := source
+        exact ⟨start, reachable, pending, exactReply, .next suffix edge⟩
+      cases edge with
+      | deliver message pending =>
+          rcases List.mem_cons.mp recorded with rfl | earlierReply
+          · exact ⟨before, ⟨formed, earlier⟩, pending, rfl, .refl _⟩
+          · exact advance (ih earlierReply)
+      | _ => exact advance (ih recorded)
+
+/-- KL10, kernel origin. The promise existed at the replying keeper at
+delivery, even if that keeper is now gone or has since promised again. -/
+theorem fenced_reply_promised {g : Genesis} {s : System Payload} {d : Delivery Payload} {q : Ballot}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered) (fenced : d.answer = .fenced (some q)) :
+    ∃ (before : System Payload) (state : Sigma Payload),
+      Reachable g before ∧ before.images d.message.context.keeper = .live state ∧
+      state.promised = some q := by
+  obtain ⟨before, source, _, reply, _⟩ := delivery_origin reached recorded
+  have observed : (Keeper.step (before.images d.message.context.keeper) d.message.request
+      d.message.context).2.1 = .fenced (some q) := by
+    change (Delivery.step d.message (before.images d.message.context.keeper)).answer = _
+    rw [← reply]
+    exact fenced
+  obtain ⟨state, alive, promised⟩ := Keeper.fenced_reply_origin _ _ _ _ observed
+  exact ⟨before, state, source, alive, promised⟩
+
+theorem Steps.retired_stable {g : Genesis} {s t : System Payload}
+    (steps : Steps g s t) {keeper : KeeperId} (retired : s.retired keeper) :
+    t.retired keeper := by
+  induction steps with
+  | refl => exact retired
+  | next _ edge earlier =>
+      cases edge with
+      | wipe _ => exact Or.inr earlier
+      | _ => exact earlier
+
+/-- A wiped physical identity remains unable to host the same genesis.
+Any previously committed history still belongs to the same prefix chain. -/
+theorem id_not_reused {g : Genesis} {s t : System Payload} {keeper : KeeperId}
+    (reached : Reachable g s) (later : Steps g (s.wipe keeper) t)
+    {past future : List (Entry Payload)} (old : Committed g s past) (new : Committed g t future) :
+    t.images keeper = .gone ∧ (past <+: future ∨ future <+: past) := by
+  have wiped : Steps g s (s.wipe keeper) := .next (.refl _) (.wipe keeper)
+  have run := wiped.append later
+  have reachedLater : Reachable g t := ⟨reached.1, reached.2.append run⟩
+  have retired : t.retired keeper :=
+    later.retired_stable (by simp [wipe])
+  exact ⟨retired_keeper_gone (member := ⟨keeper, 0⟩) reachedLater retired,
+    one_history reachedLater (committed_stable old run) new⟩
+
+end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel.Keeper
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+theorem accepted_length {s : Sigma Payload} {b : Ballot} {start cut floor len : Nat}
+    {entries : List (Entry Payload)} {plan : AcceptPlan Payload} {ctx : Ctx}
+    (planned : planAccept s b start entries = some plan)
+    (accepted : (step (.live s) (.accept b start entries cut floor) ctx).2.1 = .accepted len) :
+    len = plan.log.length := by
+  simp only [step, stepWithGuard, accept, planned, reply] at accepted
+  repeat' first
+  | contradiction
+  | solve | exact (KReply.accepted.inj accepted).symm
+  | split at accepted
+  | simp only [Option.elim] at accepted
+
+end Logkeeper.Kernel.Keeper
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+theorem Steps.issued_extends {g : Genesis} {s t : System Payload}
+    (steps : Steps g s t) (reached : Reachable g s) (b : Ballot) :
+    s.issued b <+: t.issued b := by
+  induction steps with
+  | refl => exact List.prefix_rfl
+  | next segment edge ih =>
+      have prior : Reachable g _ := ⟨reached.1, reached.2.append segment⟩
+      exact ih.trans (edge.issued_extends (issued_only_after_seal prior) b)
+
+/-- Recover the exact durable range and publication bound from a matched
+Accept reply. The receiver can use a delayed receipt after loss. -/
+theorem accepted_delivery_receipt {g : Genesis} {s : System Payload} {d : Delivery Payload}
+    {b : Ballot} {start cut floor len : Nat} {entries : List (Entry Payload)}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered)
+    (sent : d.message.request = .accept b start entries cut floor)
+    (received : d.answer = .accepted len) :
+    ∃ image, d.after = .live image ∧ image.log <+: s.issued b ∧
+      len = image.log.length ∧ min cut len ≤ image.cut := by
+  obtain ⟨before, atDelivery, pending, computation, later⟩ := delivery_origin reached recorded
+  have admitted := pending_admitted atDelivery d.message pending
+  have response : (Delivery.step d.message (before.images d.message.context.keeper)).answer =
+      .accepted len := computation ▸ received
+  cases live : before.images d.message.context.keeper with
+  | live prior =>
+      have evidence := reach_copies_agree atDelivery d.message.context.keeper
+      rw [live] at evidence
+      obtain ⟨plan, installed, _, after, fromIssue⟩ :=
+        delivery_payload_anchors admitted live sent response evidence
+      have answered : (Keeper.step (.live prior) (.accept b start entries cut floor) d.message.context).2.1 =
+          .accepted len := by
+        simpa [Delivery.step, live, sent] using response
+      let image := Keeper.install prior b plan cut floor
+      have amount : len = image.log.length := Keeper.accepted_length installed answered
+      have fullRun := (Steps.next (.refl before) (Next.deliver d.message pending)).append later
+      exact ⟨image, computation.symm ▸ after, fromIssue.trans (fullRun.issued_extends atDelivery b),
+        amount, by rw [amount]; exact Nat.le_max_right _ _⟩
+  | absent | gone | departed =>
+      simp [Delivery.step, live, sent, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at response
+
+end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+theorem entry_count {Payload : Type} (history : List (Entry Payload)) :
+    (records history).length + (links history).length = history.length := by
+  induction history with
+  | nil => rfl
+  | cons entry rest count =>
+      cases entry <;>
+        simp only [links, records, List.filterMap_cons, Entry.record?, Entry.link?, List.length_cons] at count ⊢ <;>
+        omega
+
+namespace System
+
+variable {Payload : Type}
+
+private def linkInCut (cut : Nat) (positioned : Link × Nat) : Bool :=
+  decide (positioned.1.at + positioned.2 < cut)
+
+private theorem ValidHistory.position_bound {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) :
+    ∀ positioned ∈ (links history).zipIdx, positioned.1.at + positioned.2 < history.length := by
+  induction valid with
+  | empty => intro positioned found; exact False.elim (List.not_mem_nil found)
+  | @append history entry earlier admitted bound =>
+      intro positioned found
+      cases entry with
+      | record payload =>
+          have sameLinks : links (history ++ [.record payload]) = links history := by
+            rw [links_append]
+            exact List.append_nil _
+          rw [sameLinks] at found
+          have previous := bound positioned found
+          simp only [List.length_append, List.length_cons, List.length_nil]
+          omega
+      | link link =>
+          have exactPosition : link.at = (records history).length := (of_decide_eq_true admitted).1
+          have atTail : links (history ++ [.link link]) = links history ++ [link] := links_append _ _
+          rw [atTail, List.zipIdx_append] at found
+          rcases List.mem_append.mp found with before | last
+          · have previous := bound positioned before
+            simp only [List.length_append, List.length_cons, List.length_nil]
+            omega
+          · have same : positioned = (link, (links history).length) := List.mem_singleton.mp (by simpa only [List.zipIdx_singleton, Nat.zero_add] using last)
+            rw [same, exactPosition, entry_count]
+            simp
+
+private theorem takeWhile_all {Item : Type} (items : List Item) (keep : Item → Bool)
+    (accepted : items.all keep = true) : items.takeWhile keep = items := by
+  induction items with
+  | nil => rfl
+  | cons item rest ih =>
+      have every := Bool.and_eq_true_iff.mp accepted
+      simp only [List.takeWhile_cons, every.1, ite_true, ih every.2]
+
+/-- An observation reconstructs the committed links using the cut, the
+record count on each link, and its index in the link chain. -/
+theorem ValidHistory.links_at_cut {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) (cut : Nat) :
+    ((links history).zipIdx.takeWhile (linkInCut cut)).map Prod.fst = links (history.take cut) := by
+  induction valid with
+  | empty => simp [links]
+  | @append history entry earlier admitted prior =>
+      by_cases within : cut ≤ history.length
+      · rw [List.take_append_of_le_length within, ← prior]
+        cases entry with
+        | record payload =>
+            have same : links (history ++ [.record payload]) = links history := by
+              rw [links_append]
+              exact List.append_nil _
+            rw [same]
+        | link link =>
+            have pos : link.at = (records history).length := (of_decide_eq_true admitted).1
+            have atTail : links (history ++ [.link link]) = links history ++ [link] := links_append _ _
+            have beyond : linkInCut cut (link, (links history).length) = false := by
+              apply decide_eq_false
+              change ¬ link.at + (links history).length < cut
+              rw [pos, entry_count]
+              omega
+            rw [atTail, List.zipIdx_append, List.takeWhile_append]
+            split
+            · rename_i allEarlier
+              have kept : (links history).zipIdx.takeWhile (linkInCut cut) = (links history).zipIdx :=
+                (List.takeWhile_prefix (linkInCut cut)).eq_of_length allEarlier
+              simp only [List.zipIdx_singleton, Nat.zero_add, List.takeWhile_cons, beyond,
+                Bool.false_eq_true, ite_false, List.append_nil, kept]
+            · rfl
+      · have complete : (history ++ [entry]).length ≤ cut := by simp; omega
+        rw [List.take_of_length_le complete]
+        have allWithin :
+            ((links (history ++ [entry])).zipIdx).all (linkInCut cut) = true := by
+          apply List.all_eq_true.mpr
+          intro positioned member
+          apply decide_eq_true
+          exact Nat.lt_of_lt_of_le ((ValidHistory.append earlier admitted).position_bound _ member)
+            complete
+        rw [takeWhile_all _ _ allWithin]
+        exact List.zipIdx_map_fst _ _
+
+end System
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- The selected read page is the requested slice of one committed image.
+The page source matches the physical keeper from the read-only scan. -/
+theorem read_committed {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (ensemble : Ensemble) (replies : KeeperId → Option (List Payload))
+    (valid : List Payload → Bool) (start maxEntries : Nat) (keeper : KeeperId) (page : List Payload)
+    (selected : Observe.selectPage ensemble replies valid = some (keeper, page))
+    (origin : ∀ keeper page, replies keeper = some page → valid page = true →
+      ∃ image, s.images keeper = .live image ∧
+        page = ((records (Keeper.committedLog image)).drop start).take maxEntries) :
+    ∃ history, Committed g s history ∧ page = ((records history).drop start).take maxEntries := by
+  obtain ⟨_, returned, verified⟩ := Observe.read_source ensemble replies valid keeper page selected
+  obtain ⟨image, alive, exactPage⟩ := origin keeper page returned verified
+  exact ⟨Keeper.committedLog image, keeper_cut_committed (member := ⟨keeper, 0⟩) reached alive, exactPage⟩
+
+end Logkeeper.Kernel
