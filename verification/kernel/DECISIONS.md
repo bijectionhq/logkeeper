@@ -90,3 +90,10 @@ The owner asked for one Lean model of Logkeeper + RTDB. The inventory and its de
 - **K8, A-writers as a hypothesis structure (w1-kernel).** `Kernel/System.lean` states A-fresh and A-issue as a `WriterDiscipline` structure taken as a hypothesis, so RTDB can discharge it from its tenure theorems instead of assuming it.
 
 K6: w4-attest-lean exports the U18 key-destruction theorem under a stable name RTDB's G12 can cite.
+
+## Joint decisions with Bijection (2026-12-02, Bijection `verification/kernel/README.md` B.8, applied as recommended)
+
+- **J19 (w4-history, w5-contract-rust):** Bijection is a Logkeeper `clients` principal. `stamp` returns its `Stamp` to clients. Logkeeper ships a verifier for `accept_bound` (in `history`, w4-history) that Bijection vendors.
+- **J20 / U2a follow-up (closed):** Bijection accepts the f+1 attested-clock premise for its B3 (funded acts) in Multi only. Logkeeper G12's text names Bijection as G12's only safety consumer (w4-history docs).
+- **J31 (w80-link):** parameterize `verification/link/run.py` with `--package`, `--namespace`, `--root-import` and `--generators`, and add `--selftest`, at a pushed Logkeeper `main` SHA. RTDB and Bijection vendor the tool at that SHA.
+- **J35:** the position-equality theorem lives in RTDB (`r-w10-agreement`), over Logkeeper TM2.
