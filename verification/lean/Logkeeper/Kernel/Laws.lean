@@ -2628,6 +2628,14 @@ def latestSeal (history : List (Entry Payload)) : Option Link :=
     | .seal .. => true
     | _ => false
 
+def ViewMetadata (view : Observe.View) (history : List (Entry Payload)) (floor : Lsn) : Prop :=
+  view.epoch = (latestSeal history).map Link.epoch ∧
+    view.tenure = (latestSeal history).bind (fun link => match link with
+      | .seal _ _ _ tenure => some tenure
+      | _ => none) ∧
+    view.ended = (endSize (links history)).isSome ∧
+    view.retainedBytes = Keeper.retainedBytes history floor
+
 private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
     {known : List (Entry Payload)} {keeper : KeeperId} {image : Sigma Payload}
     (reached : Reachable g s) (knownCommitted : Committed g s known)
@@ -2637,7 +2645,7 @@ private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
     let history := Keeper.committedLog image
     let view := Observe.view (links known) caller sample
     Committed g s history ∧ view.cut = history.length ∧ view.head = (records history).length ∧
-      view.floor = image.floor ∧
+      view.floor = image.floor ∧ ViewMetadata view history image.floor ∧
       (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
         (latestSeal history).any (Link.isSeal b) = true) := by
   have installed := (reach_copies_valid earlier).1 keeper image arrived
@@ -2652,7 +2660,7 @@ private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
   have cut : history.length = image.cut := by
     simp [history, Keeper.committedLog, Nat.min_eq_left fits.cutFits]
   have count := entry_count history
-  refine ⟨original, ?_, ?_, ?_, ?_⟩
+  refine ⟨original, ?_, ?_, ?_, ?_, ?_⟩
   · rw [sampled]
     exact cut.symm
   · rw [sampled]
@@ -2664,6 +2672,15 @@ private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
     exact Nat.add_sub_cancel _ _
   · rw [sampled]
     rfl
+  · rw [sampled]
+    have last : (Observe.committedChain (links known) (observeSnapshot image (links known).length)).reverse.find?
+        (fun link => match link with | .seal .. => true | _ => false) = latestSeal history := by
+      rw [exactChain]
+      rfl
+    refine ⟨congrArg (Option.map Link.epoch) last, ?_, rfl, rfl⟩
+    exact congrArg (fun (candidate : Option Link) => candidate.bind fun link => match link with
+      | .seal _ _ _ tenure => some tenure
+      | _ => none) last
   · rw [sampled]
     intro mine
     cases caller with
@@ -2689,7 +2706,7 @@ theorem observed_view_at_cut {g : Genesis} {s : System Payload} {known : List (E
       Reachable g before ∧ before.images keeper = .live image ∧
       history = Keeper.committedLog image ∧ Committed g s history ∧
       view.cut = history.length ∧ view.head = (records history).length ∧
-      view.floor = image.floor ∧
+      view.floor = image.floor ∧ ViewMetadata view history image.floor ∧
       (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
         (latestSeal history).any (Link.isSeal b) = true) := by
   obtain ⟨d, recorded, route, ⟨requested, sent⟩, answered⟩ := source
@@ -2711,7 +2728,7 @@ theorem acknowledged_committed_cut {g : Genesis} {s : System Payload} {known : L
   obtain ⟨sample, sampled, computed⟩ := Observe.acknowledged_origin state keeper view answered
   have source := receipts keeper sample sampled
   rw [knows] at source computed
-  obtain ⟨_, _, history, _, _, _, committed, cut, head, _, _⟩ :=
+  obtain ⟨_, _, history, _, _, _, committed, cut, head, _, _, _⟩ :=
     observed_view_at_cut reached knownCommitted none keeper sample source
   exact ⟨history, committed, computed ▸ cut, computed ▸ head, computed ▸ rfl⟩
 
@@ -3235,7 +3252,7 @@ theorem confirmed_committed_cut {g : Genesis} {s : System Payload} {known : List
   obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
   have receipt := receipts keeper sample matched
   rw [knows] at receipt computed
-  obtain ⟨before, image, history, reached, alive, published, committed, cut, head, _, mine⟩ :=
+  obtain ⟨before, image, history, reached, alive, published, committed, cut, head, _, _, mine⟩ :=
     observed_view_at_cut reached knownCommitted caller keeper sample receipt
   have allowed := Bool.and_eq_true_iff.mp ready
   have targetCut : target.cut ≤ sample.cut :=
@@ -3630,7 +3647,7 @@ theorem observe_linearizable {g : Genesis} {invoked returned : System Payload}
       Steps g invoked atRead ∧ Steps g atRead returned ∧ atRead.images keeper = .live image ∧
       history = Keeper.committedLog image ∧ Committed g atRead history ∧
       view.cut = history.length ∧ view.head = (records history).length ∧ view.floor = image.floor ∧
-      target.cut ≤ view.cut ∧ target.floor ≤ view.floor ∧
+      target.cut ≤ view.cut ∧ target.floor ≤ view.floor ∧ ViewMetadata view history image.floor ∧
       (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
         (latestSeal history).any (Link.isSeal b) = true) := by
   obtain ⟨sample, seen, exactView, allowed, _⟩ := confirmed_origin answered
@@ -3638,12 +3655,12 @@ theorem observe_linearizable {g : Genesis} {invoked returned : System Payload}
   have sampleReachable : Reachable g atRead := ⟨reached.1, reached.2.append fromInvocation⟩
   have exactSample : sample = observeSnapshot image (links known).length := by simpa only [knows] using exactSample
   have exactView : view = Observe.view (links known) caller sample := by simpa only [knows] using exactView
-  obtain ⟨committed, cut, head, floor, mine⟩ := observe_snapshot_view sampleReachable
+  obtain ⟨committed, cut, head, floor, metadata, mine⟩ := observe_snapshot_view sampleReachable
     (committed_stable knownCommitted fromInvocation) sampleReachable alive (List.Subset.refl _)
     caller sample exactSample
   have bounds := Bool.and_eq_true_iff.mp allowed
   refine ⟨atRead, image, _, fromInvocation, toResponse, alive, rfl, committed,
-    exactView ▸ cut, exactView ▸ head, exactView ▸ floor, ?_, ?_, exactView ▸ mine⟩
+    exactView ▸ cut, exactView ▸ head, exactView ▸ floor, ?_, ?_, exactView ▸ metadata, exactView ▸ mine⟩
   · exact exactView ▸ of_decide_eq_true (Bool.and_eq_true_iff.mp bounds.1).2
   · exact exactView ▸ of_decide_eq_true bounds.2
 
