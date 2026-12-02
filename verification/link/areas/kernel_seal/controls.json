@@ -9,7 +9,7 @@
   {
     "name": "lean-seal-phase-next",
     "theorem": "link_seal_phase_next",
-    "file": "verification/link/areas/kernel_seal/Equivalences.lean",
+    "file": "verification/link/areas/kernel_seal/Projection.lean",
     "find": "  .seeded recovery\n",
     "replace": "  .complete .unavailable\n"
   },
@@ -23,7 +23,7 @@
   {
     "name": "lean-seal-report",
     "theorem": "link_seal_report",
-    "file": "verification/link/areas/kernel_seal/Equivalences.lean",
+    "file": "verification/link/areas/kernel_seal/Projection.lean",
     "find": "  reply.isSome\n",
     "replace": "  reply.isNone\n"
   }

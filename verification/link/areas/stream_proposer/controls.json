@@ -31,7 +31,7 @@
   {
     "name": "lean-observe-result",
     "theorem": "link_observe_result",
-    "file": "verification/link/areas/stream_proposer/Equivalences.lean",
+    "file": "verification/link/areas/stream_proposer/Projection.lean",
     "find": "  Observe.confirmable state target sample && Observe.publicationMajority state target.ballot sample",
     "replace": "  Observe.eligible target.ballot sample && Observe.publicationMajority state target.ballot sample"
   },
@@ -45,7 +45,7 @@
   {
     "name": "lean-ticket-measure",
     "theorem": "link_ticket_measure",
-    "file": "verification/link/areas/stream_proposer/Equivalences.lean",
+    "file": "verification/link/areas/stream_proposer/Projection.lean",
     "find": "Nat := measure.2.2",
     "replace": "Nat := measure.2.1"
   }

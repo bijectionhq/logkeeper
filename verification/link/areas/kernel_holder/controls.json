@@ -9,9 +9,9 @@
   {
     "name": "lean-holder-chosen",
     "theorem": "link_holder_chosen",
-    "file": "verification/link/areas/kernel_holder/Equivalences.lean",
+    "file": "verification/link/areas/kernel_holder/Projection.lean",
     "find": "Bool := index < Holder.voteLength state keeper",
-    "replace": "Bool := index \u2264 Holder.voteLength state keeper"
+    "replace": "Bool := index ≤ Holder.voteLength state keeper"
   },
   {
     "name": "verus-holder-barrier-ready",
@@ -23,7 +23,7 @@
   {
     "name": "lean-holder-barrier-ready",
     "theorem": "link_holder_barrier_ready",
-    "file": "verification/link/areas/kernel_holder/Equivalences.lean",
+    "file": "verification/link/areas/kernel_holder/Projection.lean",
     "find": "some lane.acked else none",
     "replace": "some (lane.acked + 1) else none"
   },
@@ -37,7 +37,7 @@
   {
     "name": "lean-holder-refusal",
     "theorem": "link_holder_refusal",
-    "file": "verification/link/areas/kernel_holder/Equivalences.lean",
+    "file": "verification/link/areas/kernel_holder/Projection.lean",
     "find": "  | some (.full _) => .Full",
     "replace": "  | some (.full _) => .Admit"
   }

@@ -1,14 +1,12 @@
 import Logkeeper.Generated.Verus
 import Logkeeper.Kernel.Seal
+import Logkeeper.Generated.Areas.kernel_seal.Projection
 
 namespace Logkeeper.Generated.kernel_seal
 
 open Logkeeper.Kernel
 
 set_option autoImplicit false
-
-private def seededWitness {Payload : Type} (recovery : Seal.Recovery Payload) : Seal.Effect Payload :=
-  .seeded recovery
 
 /-- The election arm hands a seed to installation exactly when recovery has
     a winner and the required promise majorities. -/
@@ -32,9 +30,6 @@ theorem link_seal_phase_next {Payload : Type} [DecidableEq Payload]
     have majority : Seal.promiseMajorities state = true := by
       cases h : Seal.promiseMajorities state <;> simp_all [Seal.recover]
     simp [phase_next, majority]
-
-private def reportWitness {Payload : Type} (reply : Option (Seal.Result Payload)) : Bool :=
-  reply.isSome
 
 /-- Entering installation closes the definitive-reply path. -/
 theorem link_seal_report {Payload : Type} (state : Seal.State Payload)

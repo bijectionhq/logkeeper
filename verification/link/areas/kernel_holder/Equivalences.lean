@@ -1,14 +1,12 @@
 import Logkeeper.Generated.Verus
 import Logkeeper.Kernel.Holder
+import Logkeeper.Generated.Areas.kernel_holder.Projection
 
 namespace Logkeeper.Generated.kernel_holder
 
 open Logkeeper.Kernel
 
 set_option autoImplicit false
-
-private def voteAt {Payload : Type} (state : Holder.State Payload) (index : Nat)
-    (keeper : KeeperId) : Bool := index < Holder.voteLength state keeper
 
 /-- At the next position after a covered prefix, both voters of a move
     must cover that position for `chosen` to advance past it. -/
@@ -36,9 +34,6 @@ theorem link_holder_chosen {Payload : Type} (state : Holder.State Payload) (inde
     simp [hasVote]
     omega
 
-private def acknowledgedLearner (lane : Holder.Lane) : Option Nat :=
-  if lane.vote == some .ok then some lane.acked else none
-
 theorem link_holder_barrier_ready {Payload : Type} (state : Holder.State Payload)
     (destination : Holder.Destination) :
     let lane := state.lanes destination.member.keeper
@@ -48,13 +43,6 @@ theorem link_holder_barrier_ready {Payload : Type} (state : Holder.State Payload
   unfold Holder.barrierReady
   cases vote : ((state.lanes destination.member.keeper).vote == some Outcome.Vote.ok) <;>
     simp [barrier_ready, acknowledgedLearner, vote]
-
-private def projectRefusal : Option Holder.Refusal → SubmitDecision
-  | some (.tooLarge _) => .TooLarge
-  | some (.conflict _) => .Conflict
-  | some (.trimmed _) => .Trimmed
-  | some (.full _) => .Full
-  | _ => .Admit
 
 /-- The append factors after the writer and argument checks, before any send.
     End is a separate arm with its own committed cut witness. -/

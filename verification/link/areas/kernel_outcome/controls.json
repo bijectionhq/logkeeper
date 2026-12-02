@@ -9,7 +9,7 @@
   {
     "name": "lean-outcome-classify",
     "theorem": "link_outcome_classify",
-    "file": "verification/link/areas/kernel_outcome/Equivalences.lean",
+    "file": "verification/link/areas/kernel_outcome/Projection.lean",
     "find": "  | .unauthorized => .Unauthorized",
     "replace": "  | .unauthorized => .Unavailable"
   },
@@ -23,7 +23,7 @@
   {
     "name": "lean-fenced-current",
     "theorem": "link_fenced_current",
-    "file": "verification/link/areas/kernel_outcome/Equivalences.lean",
+    "file": "verification/link/areas/kernel_outcome/Projection.lean",
     "find": "  (ballot.epoch, ballot.tenure == .custody)",
     "replace": "  (_requested.epoch, ballot.tenure == .custody)"
   },
@@ -37,7 +37,7 @@
   {
     "name": "lean-reports-active",
     "theorem": "link_reports_active",
-    "file": "verification/link/areas/kernel_outcome/Equivalences.lean",
+    "file": "verification/link/areas/kernel_outcome/Projection.lean",
     "find": "  pendingGrant ensemble votes\n",
     "replace": "  false\n"
   }

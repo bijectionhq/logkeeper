@@ -2,6 +2,7 @@ import Logkeeper.Generated.Verus
 import Logkeeper.Legacy.StreamProposer
 import Logkeeper.Kernel.Observe
 import Logkeeper.Liveness.Machine
+import Logkeeper.Generated.Areas.stream_proposer.Projection
 
 set_option warningAsError true
 set_option autoImplicit false
@@ -37,16 +38,6 @@ open Logkeeper.Kernel
 open Logkeeper.Liveness
 
 set_option autoImplicit false
-
-private def publishedSample (state : Observe.State) (target : Observe.Target)
-    (sample : Observe.Sample) : Bool :=
-  Observe.confirmable state target sample && Observe.publicationMajority state target.ballot sample
-
-private def confirmingCopies (state : Observe.State) (target : Observe.Target) :
-    List (KeeperId × Observe.Sample) :=
-  state.contacted.filterMap fun keeper => do
-    let sample ← Observe.samples state keeper
-    if publishedSample state target sample then some (keeper, sample) else none
 
 private theorem best_present {Item : Type} (less : Item → Item → Bool)
     {items : List Item} (present : items ≠ []) : (Outcome.bestBy less items).isSome = true := by
@@ -99,8 +90,6 @@ theorem link_observe_result (state : Observe.State) (caller : Option Ballot)
     simp only [blocked, result, Bool.not_false, ite_true, Option.isSome_none, Bool.false_eq_true,
       not_true_eq_false, false_or, true_and]
     exact iff_false_intro (fun ready => enough ready.1)
-
-private def ticketCount (measure : Nat × (Nat × Nat)) : Nat := measure.2.2
 
 /-- Each publication retry spends one ticket in the current work batch. -/
 theorem link_ticket_measure (remaining : Nat) (bounded : remaining < 2 ^ 32) :

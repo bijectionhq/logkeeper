@@ -1,5 +1,6 @@
 import Logkeeper.Generated.Verus
 import Logkeeper.Kernel.Outcome
+import Logkeeper.Generated.Areas.kernel_outcome.Projection
 
 namespace Logkeeper.Generated.kernel_outcome
 
@@ -9,9 +10,6 @@ set_option autoImplicit false
 
 private def activeOrFenced (requested : Ballot) (votes : Outcome.Votes) (keeper : KeeperId) : Bool :=
   votes keeper == some .active || (Outcome.fenceWitness requested (votes keeper)).isSome
-
-private def pendingGrant (ensemble : Ensemble) (votes : Outcome.Votes) : Bool :=
-  !(Outcome.keepers ensemble).all (fun keeper => (votes keeper).isSome)
 
 private theorem majority_count (ensemble : Ensemble) (voted : KeeperId → Bool) :
     Outcome.majority ensemble voted = true ↔
@@ -34,9 +32,6 @@ private theorem activeCounter (requested : Ballot) (ensemble : Ensemble) (votes 
     cases activity : (Outcome.keepers ensemble).any (fun keeper => votes keeper == some .active) <;>
     simp [*] <;> rfl
 
-private def reportsActivePending (ensemble : Ensemble) (votes : Outcome.Votes) : Bool :=
-  pendingGrant ensemble votes
-
 theorem link_reports_active (requested : Ballot) (ensemble : Ensemble) (votes : Outcome.Votes) :
     let configured := Outcome.keepers ensemble
     reports_active (configured.countP (activeOrFenced requested votes))
@@ -46,9 +41,6 @@ theorem link_reports_active (requested : Ballot) (ensemble : Ensemble) (votes : 
   have positive : (Outcome.keepers ensemble).length / 2 + 1 > 0 := by omega
   simpa only [reports_active, reportsActivePending, positive, and_assoc, true_and] using
     activeCounter requested ensemble votes
-
-private def fencePair (_requested : Ballot) (ballot : Ballot) : Nat × Bool :=
-  (ballot.epoch, ballot.tenure == .custody)
 
 /-- The Rust left fold and Lean's list selection retain the greatest
     witnessed epoch, with the original tenure and first-witness tie break. -/
@@ -106,14 +98,6 @@ theorem link_fenced_current (requested : Ballot) (ensemble : Ensemble) (votes : 
   rw [projection]
   simpa only [combine, Option.elim_some, identity] using
     folds ((Outcome.keepers ensemble).filterMap (fun keeper => Outcome.fenceWitness requested (votes keeper))) none
-
-private def outcomeTag : Outcome.Result → Decision
-  | .ok => .Ok
-  | .fenced _ => .Fenced
-  | .active => .Active
-  | .unauthorized => .Unauthorized
-  | .ended _ => .Ended
-  | .unavailable => .Unavailable
 
 private theorem fencing_has_witness (requested : Ballot) (ensemble : Ensemble) (votes : Outcome.Votes)
     (fenced : Outcome.reportsFenced requested ensemble votes = true) :
