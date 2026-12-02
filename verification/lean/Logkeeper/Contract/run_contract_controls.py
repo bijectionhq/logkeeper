@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that spec mutations break the named safety proofs or witnesses."""
+"""Check outcome refinement and that spec mutations break the named proofs."""
 
 from dataclasses import dataclass
 import os
@@ -109,9 +109,13 @@ def run_control(name, case):
 
 def main():
     try:
+        lake = os.environ.get("LAKE") or shutil.which("lake") or Path.home() / ".elan/bin/lake"
+        subprocess.run(
+            [str(lake), "env", "lean", "../contract/OutcomeClassify.lean"], cwd=LEAN, check=True,
+        )
         for name, case in CONTROLS.items():
             run_control(name, case)
-    except (OSError, ValueError, StopIteration) as error:
+    except (OSError, ValueError, StopIteration, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1
     return 0

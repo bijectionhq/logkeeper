@@ -160,4 +160,73 @@ theorem kernel_refines_contract {x : Observed} (laws : KernelLaws x) :
   obtain ⟨_, trace⟩ := tape_to_trace laws laws.tape (fun _ h => h)
   exact ⟨laws.wellFormed, trace.schedule laws.coversCalls⟩
 
+/-- Refusals returned by aggregating keeper replies. A fence vote records its
+    reason here. The kernel selects and carries the winning promise separately. -/
+inductive AggregatedRefusal where
+  | fenced
+  | unauthorized
+  | ended (size : Lsn)
+  deriving DecidableEq
+
+def AggregatedRefusal.endSize : AggregatedRefusal → Option Lsn
+  | .ended size => some size
+  | _ => none
+
+/-- The classifier's scalar evidence for a definite contract error. -/
+def RefusalTally {Keeper : Type} (members : List Keeper)
+    (reply : Keeper → Option AggregatedRefusal) : AggregatedRefusal → Prop
+  | .ended size => members.findSome? (fun keeper => (reply keeper).bind AggregatedRefusal.endSize) =
+      some size
+  | reason => members.length / 2 + 1 ≤ members.countP (fun keeper => decide (reply keeper = some reason))
+
+/-- An ordinary refusal needs distinct voters agreeing on its reason.
+    Ended needs one configured keeper with that size in its committed prefix. -/
+def RefusalEvidence {Keeper : Type} (members : List Keeper)
+    (reply : Keeper → Option AggregatedRefusal) (committedEnd : Keeper → Option Lsn) :
+    AggregatedRefusal → Prop
+  | .ended size => ∃ keeper ∈ members,
+      reply keeper = some (.ended size) ∧ committedEnd keeper = some size
+  | reason => ∃ voters : List Keeper, voters.Nodup ∧ voters ⊆ members ∧
+      members.length < 2 * voters.length ∧ ∀ keeper ∈ voters, reply keeper = some reason
+
+private theorem refusal_quorum {Keeper : Type} {members : List Keeper}
+    {reply : Keeper → Option AggregatedRefusal} {reason : AggregatedRefusal}
+    (distinct : members.Nodup)
+    (tally : members.length / 2 + 1 ≤ members.countP (fun keeper => decide (reply keeper = some reason))) :
+    ∃ voters : List Keeper, voters.Nodup ∧ voters ⊆ members ∧
+      members.length < 2 * voters.length ∧ ∀ keeper ∈ voters, reply keeper = some reason := by
+  let voters := members.filter (fun keeper => decide (reply keeper = some reason))
+  have selected : voters.Sublist members := List.filter_sublist
+  have count : voters.length = members.countP (fun keeper => decide (reply keeper = some reason)) :=
+    List.countP_eq_length_filter.symm
+  refine ⟨voters, selected.nodup distinct, selected.subset, ?_, ?_⟩
+  · omega
+  · intro keeper present
+    exact of_decide_eq_true (List.mem_filter.mp present).2
+
+/-- CR2. A definite result of the linked outcome classifier has a quorum of
+    matching refusal reasons or a terminal reply backed by a committed End. -/
+theorem definite_classification {Keeper : Type} {members : List Keeper}
+    {reply : Keeper → Option AggregatedRefusal} {committedEnd : Keeper → Option Lsn}
+    {reason : AggregatedRefusal} (distinct : members.Nodup)
+    (terminalSound : ∀ keeper ∈ members, ∀ size, reply keeper = some (.ended size) →
+      committedEnd keeper = some size)
+    (tally : RefusalTally members reply reason) : RefusalEvidence members reply committedEnd reason := by
+  cases reason with
+  | fenced => exact refusal_quorum distinct tally
+  | unauthorized => exact refusal_quorum distinct tally
+  | ended size =>
+    change (members.findSome? (fun keeper => (reply keeper).bind AggregatedRefusal.endSize)) =
+      some size at tally
+    obtain ⟨prior, keeper, later, membersEq, terminal, _⟩ := List.findSome?_eq_some_iff.mp tally
+    have present : keeper ∈ members := by simp [membersEq]
+    have ended : reply keeper = some (.ended size) := by
+      cases received : reply keeper with
+      | none => simp [received] at terminal
+      | some refusal =>
+        cases refusal <;> simp_all [AggregatedRefusal.endSize]
+    exact ⟨keeper, present, ended, terminalSound keeper present size ended⟩
+
+#print axioms definite_classification
+
 end Logkeeper.Contract
