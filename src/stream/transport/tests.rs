@@ -3,7 +3,7 @@ use std::fs;
 use bytes::Bytes;
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
 
-use super::*;
+use super::{*, mux::Mux};
 
 const CLIENT: &str = "urn:logkeeper:client:writer";
 const READ_ONLY: &str = "urn:logkeeper:client:reader";
@@ -62,6 +62,42 @@ pub(in crate::stream) fn credentials_with_usages(
         private_key,
         ca: roots.to_owned(),
     }
+}
+
+#[test]
+fn a_closed_runtime_refuses_the_first_unsent_mux_call() {
+    let (complete, answer) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+
+        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let mux = Mux::new(
+            KeeperId(1),
+            "127.0.0.1:1".to_owned(),
+            TlsConnector::from(Arc::new(config)),
+            Duration::from_secs(1),
+        );
+        let request = MeasuredRequest::new(&Request::Check {
+            stream: StreamId(1),
+            epoch: Epoch(1),
+        });
+        let outcome = handle.block_on(mux.call(request));
+        complete.send(outcome).unwrap();
+    });
+    let outcome = answer
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a closed runtime must not spin trying to reopen the mux");
+    worker.join().unwrap();
+    assert!(matches!(outcome, Err(TransportError::Unreachable)));
 }
 
 #[tokio::test]

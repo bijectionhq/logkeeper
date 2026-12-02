@@ -121,7 +121,7 @@ pub async fn run_with_clock<F, G, Timer>(
         trimming(&clients).await;
         long_polls(&clients, &now, &sleep).await;
         limits_and_lifecycle(&clients).await;
-        batches(&clients).await;
+        batches(&clients, &sleep).await;
         for seed in 0..SEEDS {
             seeded(&clients, seed)
                 .await
@@ -571,7 +571,10 @@ async fn limits_and_lifecycle(clients: &Clients<'_>) {
     );
 }
 
-async fn batches(clients: &Clients<'_>) {
+async fn batches<Timer: Future<Output = ()>>(
+    clients: &Clients<'_>,
+    sleep: &impl Fn(Duration) -> Timer,
+) {
     let a = &clients.journals[0];
     let stream = clients.create(BATCH_STREAM).await;
     let other = clients.create(BATCH_STREAM + 1).await;
@@ -590,7 +593,7 @@ async fn batches(clients: &Clients<'_>) {
     );
     expect(
         BATCH,
-        a.read(stream, Lsn(1), 4, Duration::ZERO).await,
+        read_through(a.as_ref(), BATCH, stream, Lsn(1), 4, Lsn(3), sleep).await,
         page(1, 3, &[(1, b"a"), (2, b"b"), (3, b"c")]),
     );
     expect(
@@ -645,7 +648,7 @@ async fn batches(clients: &Clients<'_>) {
     );
     expect(
         BATCH,
-        a.read(stream, Lsn(1), 8, Duration::ZERO).await,
+        read_through(a.as_ref(), BATCH, stream, Lsn(1), 8, Lsn(5), sleep).await,
         page(
             1,
             5,

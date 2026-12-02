@@ -108,12 +108,14 @@ impl Writer {
                     return self.prove_timed_original(original).await;
                 }
                 active.published(previous).await?;
+                let _placement = active.reconfiguring.read().await;
                 active.reserve_timed(original)?;
                 active.retry_lanes();
-                // The first two members of the governing ensemble stage it.
+                // The first two members may differ from the quorum that published the cut.
                 let ensemble = super::reconfigure::members(&stream, &active)
                     .ok_or(JournalError::Unavailable)?;
                 let staging = staging_members(ensemble).map(|member| member.keeper);
+                active.published_for_timed_staging(staging, previous).await?;
                 let sample = |keeper| stage(&self.io, keeper, original, payload.clone());
                 let (first, second) = tokio::try_join!(sample(staging[0]), sample(staging[1]))?;
                 let evidence = TimedEvidence {
