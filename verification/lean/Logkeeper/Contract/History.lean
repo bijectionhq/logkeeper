@@ -216,7 +216,14 @@ structure Node where
   state : State := {}
   time : Nat := 0
   remaining : List Work := []
-  deriving Repr, DecidableEq, BEq, Hashable
+  deriving Repr, DecidableEq, Hashable
+
+instance : BEq Node where
+  beq a b := decide (a = b)
+
+instance : LawfulBEq Node where
+  eq_of_beq := of_decide_eq_true
+  rfl := decide_eq_true rfl
 
 def initial (limits : Limits) (history : History) : Node :=
   { remaining := split limits history }

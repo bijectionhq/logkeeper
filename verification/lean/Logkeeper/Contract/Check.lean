@@ -33,7 +33,7 @@ theorem successors_pending {limits history node next}
     (h : next ∈ successors limits history node) : next.pending + 1 = node.pending := by
   simpa [Node.pending, pendingWork] using nextFrom_pending h
 
-private abbrev Memo := List Node
+private abbrev Memo := Std.HashSet Node
 
 private def Memo.Sound (limits : Limits) (history : History) (memo : Memo) : Prop :=
   ∀ node ∈ memo, ¬ Schedule limits history node
@@ -50,13 +50,13 @@ private def search (limits : Limits) (history : History) :
     Nat → Memo → Node → Bool × Memo
   | fuel, memo, node =>
     if node.finished then (true, memo)
-    else if memo.any (fun n => decide (n = node)) then (false, memo)
+    else if memo.contains node then (false, memo)
     else match fuel with
-      | 0 => (false, node :: memo)
+      | 0 => (false, memo.insert node)
       | fuel + 1 =>
         let (found, memo') :=
           tryChoices (search limits history fuel) memo (successors limits history node)
-        if found then (true, memo') else (false, node :: memo')
+        if found then (true, memo') else (false, memo'.insert node)
 
 private theorem schedule_iff {limits history node} :
     Schedule limits history node ↔
@@ -102,31 +102,32 @@ private theorem search_correct {limits history fuel memo node}
     by_cases finished : node.finished = true
     · simp [search, finished, Schedule.done finished, hm]
     · by_cases cached : node ∈ memo
-      · simp [search, finished, List.any_eq_true, cached, hm node cached, hm]
+      · simp [search, finished, Std.HashSet.contains_iff_mem, cached, hm node cached, hm]
       · have dead : ¬ Schedule limits history node := by
           intro h
           rcases schedule_iff.mp h with done | ⟨_, next, _⟩
           · exact finished done
           · have := successors_pending next
             omega
-        have hm' : Memo.Sound limits history (node :: memo) := by
+        have hm' : Memo.Sound limits history (memo.insert node) := by
           intro n hn
-          rcases List.mem_cons.mp hn with rfl | hn
+          have hit : node = n ∨ n ∈ memo := by simpa [Std.HashSet.mem_insert] using hn
+          rcases hit with rfl | hn
           · exact dead
           · exact hm n hn
-        simp [search, finished, List.any_eq_true, cached, dead, hm']
+        simp [search, finished, Std.HashSet.contains_iff_mem, cached, dead, hm']
   | succ fuel ih =>
     by_cases finished : node.finished = true
     · simp [search, finished, Schedule.done finished, hm]
     · by_cases cached : node ∈ memo
-      · simp [search, finished, List.any_eq_true, cached, hm node cached, hm]
+      · simp [search, finished, Std.HashSet.contains_iff_mem, cached, hm node cached, hm]
       · have h := tryChoices_correct (run := search limits history fuel)
           (choices := successors limits history node) hm (fun n hn m sound =>
             ih (node := n) (by have := successors_pending hn; omega) sound)
         cases hf : (tryChoices (search limits history fuel) memo (successors limits history node)).1 with
         | true =>
           have succeeds := schedule_iff.mpr (.inr (h.1.mp hf))
-          simp [search, finished, List.any_eq_true, cached, hf, succeeds, h.2]
+          simp [search, finished, Std.HashSet.contains_iff_mem, cached, hf, succeeds, h.2]
         | false =>
           have dead : ¬ Schedule limits history node := by
             intro hs
@@ -134,21 +135,23 @@ private theorem search_correct {limits history fuel memo node}
             · exact finished done
             · have := h.1.mpr tail
               simp [hf] at this
-          have sound : Memo.Sound limits history
-              (node :: (tryChoices (search limits history fuel) memo (successors limits history node)).2) := by
+          let updated := (tryChoices (search limits history fuel) memo (successors limits history node)).2
+          have sound : Memo.Sound limits history (updated.insert node) := by
             intro n hn
-            rcases List.mem_cons.mp hn with rfl | hn
+            have hit : node = n ∨ n ∈ updated := by simpa [Std.HashSet.mem_insert] using hn
+            rcases hit with rfl | hn
             · exact dead
             · exact h.2 n hn
-          simp [search, finished, List.any_eq_true, cached, hf, dead, sound]
+          simp [search, finished, Std.HashSet.contains_iff_mem, cached, hf, dead]
+          exact sound
 
 def check (limits : Limits) (history : History) : Bool :=
   let node := initial limits history
-  wellFormed history && (search limits history node.pending [] node).1
+  wellFormed history && (search limits history node.pending ∅ node).1
 
 private theorem check_iff (limits : Limits) (history : History) :
     check limits history = true ↔ Linearizable limits history := by
-  have emptySound : Memo.Sound limits history [] := by simp [Memo.Sound]
+  have emptySound : Memo.Sound limits history ∅ := by simp [Memo.Sound]
   simp [check, Linearizable, (search_correct (Nat.le_refl _) emptySound).1]
 
 /-- CK1. A checker acceptance yields a schedule satisfying the history rules. -/
@@ -160,8 +163,8 @@ theorem check_complete {limits history} : Linearizable limits history → check 
   (check_iff limits history).mpr
 
 /-- The failed subproblems retained during exhaustive search from the given node. -/
-def cachedRejections (limits : Limits) (history : History) (node : Node) : List Node :=
-  (search limits history node.pending [] node).2
+def cachedRejections (limits : Limits) (history : History) (node : Node) : Std.HashSet Node :=
+  (search limits history node.pending ∅ node).2
 
 /-- CK3. Every rejected key is dead for every prefix reaching that same node.
     The key includes time, remaining atoms, and the installed and returned seal evidence. -/
