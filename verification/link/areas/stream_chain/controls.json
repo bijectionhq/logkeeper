@@ -23,8 +23,9 @@
   {
     "name": "lean-retires-an-uncertified-history-key",
     "theorem": "link_may_destroy_key",
-    "file": "verification/link/areas/stream_chain/Reference.lean",
-    "find": "def publishedCertificateEvidence (verified : Bool) : Bool := verified",
-    "replace": "def publishedCertificateEvidence (_verified : Bool) : Bool := true"
+    "file": "verification/lean/Logkeeper/Attest/Keeper.lean",
+    "isolate": "mayDestroyKey",
+    "find": "  !newest && !referenced && certified",
+    "replace": "  !newest && !referenced"
   }
 ]

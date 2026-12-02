@@ -56,9 +56,8 @@ theorem link_true_of [DecidableEq Digest] (hash : Hashing Digest) (history : His
     · simp only [statementAt, ← chain]
 
 theorem link_may_destroy_key (newest referenced certified : Bool) :
-    may_destroy_key newest referenced certified ↔
-      mayDestroyKey newest referenced (publishedCertificateEvidence certified) = true := by
+    may_destroy_key newest referenced certified ↔ mayDestroyKey newest referenced certified = true := by
   cases newest <;> cases referenced <;> cases certified <;>
-    simp [may_destroy_key, mayDestroyKey, publishedCertificateEvidence]
+    simp [may_destroy_key, mayDestroyKey]
 
 end Logkeeper.Generated.stream_chain

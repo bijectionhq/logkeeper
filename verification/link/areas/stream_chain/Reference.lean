@@ -8,9 +8,6 @@ open Logkeeper.Attest Logkeeper.Kernel
 
 variable {Payload Digest : Type}
 
-/-- Project the durable certificate fact supplied by the published inventory. -/
-def publishedCertificateEvidence (verified : Bool) : Bool := verified
-
 /-- Root of a keeper's ledger through the requested record count. -/
 def rootAt (hash : Hashing Digest) (history : History Payload Digest)
     (view : List (Entry Payload)) (size : Nat) : Digest :=
