@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::kernel::{Genesis, Link as EntryLink, LinkKind, Member, Params, QUIET_MIN_MS, Tenure};
 use crate::{Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, Signer};
 
@@ -266,6 +268,167 @@ fn inclusion_derives_epoch_and_salvage_checks_payloads() {
     assert_eq!(
         pick_survivor(&[old, verified.cut().clone()]).unwrap().end(),
         Lsn(3)
+    );
+}
+
+const SALVAGE_KEEPERS: usize = 5;
+
+struct SalvageReplica {
+    records: Vec<(Lsn, Vec<u8>)>,
+    leaves: Vec<Leaf>,
+    stored_cut: Cut,
+}
+
+impl SalvageReplica {
+    fn replicate(&mut self, committed: &[(Lsn, Vec<u8>)]) {
+        for (at, bytes) in &committed[self.records.len()..] {
+            self.records.push((*at, bytes.clone()));
+            self.leaves.push(Leaf::new(bytes));
+        }
+    }
+}
+
+fn check_majority_loss(
+    anchor: &Anchor,
+    replicas: &[SalvageReplica; SALVAGE_KEEPERS],
+    oracle: &[(Lsn, Vec<u8>)],
+    coverage: &mut BTreeMap<u64, usize>,
+) {
+    // Enumerate every loss of three keepers. Salvage can access only the two
+    // survivors' stored proofs and local data.
+    for (first, replica) in replicas.iter().enumerate() {
+        for other in &replicas[first + 1..] {
+            let survivors = [replica, other];
+            let verified = survivors.map(|survivor| {
+                let cut = Cut::decode(&survivor.stored_cut.bytes().unwrap()).unwrap();
+                let checked_cut = verify_cut(anchor, &cut).unwrap();
+                let end = checked_cut.end();
+                let size = end.0 as usize;
+                let archive = verify_archive(
+                    anchor,
+                    &Archive {
+                        cut,
+                        leaves: survivor.leaves[..size].to_vec(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(archive.cut(), &checked_cut);
+                assert!(size <= oracle.len());
+
+                let mut recovered = Vec::new();
+                for records in survivor.records[..size].chunks(2) {
+                    let mut page = Page {
+                        floor: Lsn(1),
+                        head: end,
+                        records: records
+                            .iter()
+                            .map(|(at, bytes)| (*at, bytes.clone().into()))
+                            .collect(),
+                    };
+                    let checked_page = page_matches(&archive, &page).unwrap();
+                    assert_eq!(checked_page.end(), end);
+                    recovered.extend(
+                        checked_page
+                            .page()
+                            .records
+                            .iter()
+                            .map(|(at, bytes)| (*at, bytes.to_vec())),
+                    );
+
+                    page.records[0].1 = "damaged record".into();
+                    assert!(matches!(
+                        page_matches(&archive, &page),
+                        Err(ProofError::Leaf)
+                    ));
+                }
+                assert_eq!(recovered, oracle[..size]);
+
+                if let Some((at, bytes)) = survivor.records.get(size) {
+                    let past_cut = Page {
+                        floor: Lsn(1),
+                        head: end,
+                        records: vec![(*at, bytes.clone().into())],
+                    };
+                    assert!(matches!(
+                        page_matches(&archive, &past_cut),
+                        Err(ProofError::Position)
+                    ));
+                }
+                checked_cut
+            });
+            let best = pick_survivor(&verified).unwrap().end();
+            assert_eq!(
+                best,
+                survivors
+                    .map(|replica| replica.stored_cut.proof.end)
+                    .into_iter()
+                    .max()
+                    .unwrap()
+            );
+            assert!(best.0 <= oracle.len() as u64);
+            *coverage.entry(oracle.len() as u64 - best.0).or_default() += 1;
+        }
+    }
+}
+
+#[test]
+fn majority_loss_salvage_verifies_survivor_cuts_and_pages() {
+    let fixture = Fixture::new(SALVAGE_KEEPERS as u8);
+    let mut authority = fixture.authority();
+    let seal = fixture.link(&authority, 1, 0, seal(), &[], &[0, 1, 2]);
+    let statement = seal.statement().unwrap();
+    authority.links.push(seal);
+    let initial_proof = CertifiedCut {
+        head: fixture.cert(statement, &[0, 1, 2]),
+        end: Lsn(0),
+        root: statement.root,
+        path: vec![],
+    };
+    let mut replicas = std::array::from_fn(|_| SalvageReplica {
+        records: vec![],
+        leaves: vec![],
+        stored_cut: Cut {
+            authority: authority.clone(),
+            proof: initial_proof.clone(),
+        },
+    });
+    let mut oracle = Vec::new();
+    let mut coverage = BTreeMap::new();
+
+    for round in 0..SALVAGE_KEEPERS {
+        let at = Lsn(round as u64 + 1);
+        let signers = [0, 1, 2].map(|offset| (round + offset) % SALVAGE_KEEPERS);
+        oracle.push((at, format!("committed record {}", at.0).into_bytes()));
+        for signer in signers {
+            replicas[signer].replicate(&oracle);
+        }
+        let root = root(&replicas[signers[0]].leaves);
+        let proof = CertifiedCut {
+            head: fixture.cert(
+                Committed {
+                    size: at.0,
+                    root,
+                    ..statement
+                },
+                &signers,
+            ),
+            end: at,
+            root,
+            path: vec![],
+        };
+
+        // A quorum has committed, but nobody has stored the assembled cut yet.
+        check_majority_loss(&fixture.anchor, &replicas, &oracle, &mut coverage);
+        for recipient in [round, (round + 3) % SALVAGE_KEEPERS] {
+            replicas[recipient].replicate(&oracle);
+            replicas[recipient].stored_cut.proof = proof.clone();
+            check_majority_loss(&fixture.anchor, &replicas, &oracle, &mut coverage);
+        }
+    }
+    assert!(coverage.contains_key(&0));
+    assert!(coverage.keys().any(|&uncovered| uncovered > 0));
+    println!(
+        "majority-loss salvage coverage (records beyond best verified cut → loss schedules): {coverage:?}"
     );
 }
 

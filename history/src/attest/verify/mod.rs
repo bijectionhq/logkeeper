@@ -143,6 +143,14 @@ impl Chain {
 }
 
 /// A verified authority at its supplied link tip.
+///
+/// ```compile_fail,E0451
+/// use journal_history::attest::VerifiedChain;
+///
+/// fn replace_trust_base(chain: VerifiedChain) -> VerifiedChain {
+///     VerifiedChain { trust_base: Default::default(), ..chain }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedChain {
     chain: Chain,
@@ -502,6 +510,14 @@ fn verify_authority_with<H: Hasher>(
 }
 
 /// An authenticated record prefix of a verified stream.
+///
+/// ```compile_fail,E0451
+/// use journal_history::{Digest, Lsn, attest::{VerifiedChain, VerifiedCut}};
+///
+/// fn forge_cut(chain: VerifiedChain, end: Lsn, root: Digest) -> VerifiedCut {
+///     VerifiedCut { chain, end, root }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCut {
     chain: VerifiedChain,
@@ -538,6 +554,15 @@ fn verify_cut_with<H: Hasher>(anchor: &Anchor, cut: &Cut) -> Result<VerifiedCut,
     })
 }
 
+/// An authenticated leaf with its derived writer epoch.
+///
+/// ```compile_fail,E0451
+/// use journal_history::{Digest, Epoch, Lsn, StreamId, attest::VerifiedLeaf};
+///
+/// fn forge_leaf(stream: StreamId, at: Lsn, writer_epoch: Epoch, payload_sha256: Digest) -> VerifiedLeaf {
+///     VerifiedLeaf { stream, at, writer_epoch, payload_sha256 }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedLeaf {
     stream: StreamId,
@@ -597,6 +622,15 @@ fn verify_inclusion_with<H: Hasher>(
     })
 }
 
+/// An authenticated cut and all its leaves.
+///
+/// ```compile_fail,E0451
+/// use journal_history::attest::{Leaf, VerifiedArchive, VerifiedCut};
+///
+/// fn forge_archive(cut: VerifiedCut, leaves: Vec<Leaf>) -> VerifiedArchive {
+///     VerifiedArchive { cut, leaves }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedArchive {
     cut: VerifiedCut,
@@ -639,6 +673,15 @@ fn verify_archive_with<H: Hasher>(
     })
 }
 
+/// A page whose records match an authenticated archive.
+///
+/// ```compile_fail,E0451
+/// use journal_history::{Lsn, Page, StreamId, attest::VerifiedPage};
+///
+/// fn forge_page(stream: StreamId, end: Lsn, page: Page) -> VerifiedPage {
+///     VerifiedPage { stream, end, page }
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct VerifiedPage {
     stream: StreamId,
