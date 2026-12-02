@@ -2325,12 +2325,18 @@ mod authenticated {
             },
         );
         assert_eq!(store.head(), Some(&attachment.head));
-        let mut forged = attachment;
+        let mut forged = attachment.clone();
         forged.links[1].shares[0].signature[0] ^= 1;
         let mut incomplete = StoreImage::default();
         incomplete.store_certified(&chain, forged.clone());
         assert!(
             !incomplete
+                .retirement_evidence(&chain, LOCAL, &old)
+                .required_links_certified
+        );
+        incomplete.store_certified(&chain, attachment);
+        assert!(
+            incomplete
                 .retirement_evidence(&chain, LOCAL, &old)
                 .required_links_certified
         );

@@ -115,7 +115,7 @@ pub(super) use implementation::*;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod authenticated {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, btree_map::Entry};
 
     use journal_history::{
         Digest, KeeperId, LinkIndex, Lsn, ProofError, StreamId,
@@ -255,8 +255,8 @@ pub(crate) mod authenticated {
             self.links.values()
         }
 
-        /// Install only local, committed coordinates. Cryptographic material
-        /// stays opaque here and does not affect the Accept reply.
+        /// Install only local, committed coordinates. This updates the store
+        /// beside the kernel transition and cannot affect the Accept reply.
         pub(crate) fn store_certified(&mut self, chain: &Chain, attachment: Certified) {
             self.store_head(chain, attachment.head);
             self.store_links(chain, attachment.links);
@@ -291,14 +291,33 @@ pub(crate) mod authenticated {
 
         fn store_links(&mut self, chain: &Chain, links: Vec<CertifiedLink>) {
             for link in links {
-                if chain.link(link.link.index) == Some(&link.link)
-                    && link.link.index <= chain.committed_link
-                {
-                    // This slot is append-only. A later opaque attachment
-                    // cannot displace evidence already used to retire a key.
-                    self.links.entry(link.link.index).or_insert(link);
+                let index = link.link.index;
+                if index > chain.committed_link || chain.link(index) != Some(&link.link) {
+                    continue;
+                }
+                match self.links.entry(index) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(link);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        // Keep complete evidence across key destruction. A
+                        // complete attachment can repair an incomplete slot.
+                        if slot.get() != &link
+                            && !Self::link_certified(chain, slot.get())
+                            && Self::link_certified(chain, &link)
+                        {
+                            slot.insert(link);
+                        }
+                    }
                 }
             }
+        }
+
+        fn link_certified(chain: &Chain, link: &CertifiedLink) -> bool {
+            let before = LinkIndex(link.link.index.0 - 1);
+            link.statement().ok().is_some_and(|statement| {
+                attest::verify_certificate(chain.ensemble(before), &statement, &link.shares).is_ok()
+            })
         }
 
         pub(crate) fn retirement_evidence(
@@ -314,16 +333,9 @@ pub(crate) mod authenticated {
                 if chain.key(keeper, before).as_ref() != Some(key) {
                     return true;
                 }
-                self.links.get(&link.index).is_some_and(|stored| {
-                    stored.statement().ok().is_some_and(|statement| {
-                        attest::verify_certificate(
-                            chain.ensemble(before),
-                            &statement,
-                            &stored.shares,
-                        )
-                        .is_ok()
-                    })
-                })
+                self.links
+                    .get(&link.index)
+                    .is_some_and(|stored| Self::link_certified(chain, stored))
             });
             KeyRetirementEvidence {
                 tail_references_key,
