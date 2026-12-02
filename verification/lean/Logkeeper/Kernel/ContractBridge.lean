@@ -524,8 +524,11 @@ theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g 
     {known : List (Entry Logkeeper.Contract.Bytes)} (knows : reader.known = links known)
     (knownCommitted : Committed g (abs (timeline.state invocation)) known)
     {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (mode : reader.mode = .linearizable caller)
+    (phase : (reader = sampling ∧ reader.phase = .sampling) ∨ reader.phase = .confirming target)
     (pinned : Observe.sampleTarget sampling = some target)
-    (answered : Observe.confirmed reader caller target = some (keeper, view))
+    (completed : (Observe.advance (Payload := Logkeeper.Contract.Bytes) reader .evaluate).2 =
+      [.complete (.ok keeper view)])
     (session : Logkeeper.Contract.Session)
     (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length) :
     ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
@@ -535,6 +538,7 @@ theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g 
       Committed g state history ∧ view.cut = history.length ∧
       projectConfirmedView target.ballot session view =
         Logkeeper.Contract.Spec.view (projectLive state history image.floor) session := by
+  have answered := observe_completion_confirms mode phase pinned completed
   obtain ⟨position, image, started, returned, live, committed, cut, head, floor, metadata, authority⟩ :=
     timeline.confirmed_at bounded samplingMatched matched knows knownCommitted pinned answered
   have positionBound := Nat.le_trans (Nat.le_of_lt returned) bounded

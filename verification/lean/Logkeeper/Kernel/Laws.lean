@@ -3288,6 +3288,43 @@ theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
     have confirms := Bool.and_eq_true_iff.mp admitted
     exact ⟨sample, fromSample, rfl, confirms.1, confirms.2⟩
 
+/-- The machine emits a successful result only from the active observation
+mode and round whose samples produced it. -/
+theorem observe_completion_uses_result {Payload : Type} (state : Observe.State) (keeper : KeeperId) (view : Observe.View)
+    (completed : (Observe.advance (Payload := Payload) state .evaluate).2 = [.complete (.ok keeper view)]) :
+    Observe.result state = some (keeper, view) := by
+  by_cases done : state.phase = .done
+  · simp [Observe.advance, done] at completed
+  simp only [Observe.advance, ite_eq_right done] at completed
+  conv at completed =>
+    lhs
+    arg 1
+    whnf
+  split at completed
+  · rename_i source picked answer
+    change [Observe.Effect.complete (Payload := Payload) (.ok source picked)] = _ at completed
+    cases completed
+    exact answer
+  · repeat' first | contradiction | split at completed
+    all_goals
+      first
+      | cases completed
+      | cases state with
+        | mk genesis known mode retries phase discovered contacted slots nextRpc =>
+            cases retries <;> cases completed
+
+theorem observe_completion_confirms {Payload : Type} {sampling reader : Observe.State} {caller : Option Ballot}
+    {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (mode : reader.mode = .linearizable caller)
+    (phase : (reader = sampling ∧ reader.phase = .sampling) ∨ reader.phase = .confirming target)
+    (pinned : Observe.sampleTarget sampling = some target)
+    (completed : (Observe.advance (Payload := Payload) reader .evaluate).2 = [.complete (.ok keeper view)]) :
+    Observe.confirmed reader caller target = some (keeper, view) := by
+  have result := observe_completion_uses_result reader keeper view completed
+  rcases phase with ⟨rfl, samplingPhase⟩ | confirmingPhase
+  · simpa only [Observe.result, mode, samplingPhase, pinned, Option.bind_some] using result
+  · simpa only [Observe.result, mode, confirmingPhase] using result
+
 /-- A confirming round must publish the head and floor bounds it saw
 together before returning a linearizable view. -/
 def coversConfirmationFrontier (state : Observe.State) (view : Observe.View) : Bool :=
