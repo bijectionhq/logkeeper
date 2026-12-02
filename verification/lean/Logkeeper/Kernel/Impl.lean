@@ -333,6 +333,69 @@ theorem seal_fenced_sent_no_accept (state : Seal.State Payload) (holder : Holder
   contradiction
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem no_indexed_end {history : List (Entry Payload)}
+    (missing : (history.zipIdx.findSome? (fun (item, index) =>
+      match item with | .link (.end_ epoch size) => some (index, Link.end_ epoch size) | _ => none)) = none) :
+    endSize (links history) = none := by
+  apply List.findSome?_eq_none_iff.mpr
+  intro link included
+  cases link with
+  | «seal» | reconfigure => rfl
+  | end_ epoch size =>
+      obtain ⟨entry, present, picked⟩ := List.mem_filterMap.mp included
+      cases entry with
+      | record => contradiction
+      | link found =>
+          cases Option.some.inj picked
+          have inZipMap : Entry.link (.end_ epoch size) ∈ (history.zipIdx.map Prod.fst) := by
+            rwa [List.zipIdx_map_fst]
+          obtain ⟨position, inZip, exactEntry⟩ := List.mem_map.mp inZipMap
+          have check := List.findSome?_eq_none_iff.mp missing position inZip
+          obtain ⟨entry, index⟩ := position
+          cases exactEntry
+          contradiction
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem holder_end_changes (holder : Holder.State Payload) (ticket : Nat) (size : Lsn)
+    (changed : (Holder.proposeEnd holder ticket size).1.issued ≠ holder.issued) :
+    holder.ballot.tenure = .writer ∧ size = Holder.head holder ∧ endSize (links holder.issued) = none ∧
+      (Holder.proposeEnd holder ticket size).1 = { holder with
+        issued := holder.issued ++ [.link (.end_ holder.ballot.epoch size)]
+        waiting := holder.waiting ++ [(ticket, .end_ holder.issued.length size)] } := by
+  unfold Holder.proposeEnd at changed ⊢
+  split at changed
+  · exact False.elim (changed rfl)
+  · rename_i writer
+    rw [ite_eq_right writer]
+    split at changed
+    · exact False.elim (changed rfl)
+    · rename_i openHolder
+      rw [ite_eq_right openHolder]
+      split at changed
+      · exact False.elim (changed rfl)
+      · rename_i progressing
+        rw [ite_eq_right progressing]
+        split at changed
+        · split at changed
+          · exact False.elim (changed rfl)
+          · split at changed <;> exact False.elim (changed rfl)
+        · rename_i missing
+          have absent : (holder.issued.zipIdx.findSome? (fun (item, index) =>
+              match item with | .link (.end_ epoch size) => some (index, Link.end_ epoch size) | _ => none)) = none := by
+            cases found : holder.issued.zipIdx.findSome? _ with
+            | none => rfl
+            | some pair => exact False.elim (missing pair.1 pair.2 found)
+          split at changed
+          · exact False.elim (changed rfl)
+          · rename_i settled
+            rw [ite_eq_right settled]
+            split at changed
+            · exact False.elim (changed rfl)
+            · rename_i head
+              rw [ite_eq_right head]
+              exact ⟨Classical.byContradiction writer, Classical.byContradiction head, no_indexed_end absent, rfl⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
 private theorem issue_move_shape (holder : Holder.State Payload) (destination : Holder.Destination)
     (holding : holder.moving = .holding destination)
     (changed : (Holder.issueMove holder).1.issued ≠ holder.issued) :
@@ -345,25 +408,16 @@ private theorem issue_move_shape (holder : Holder.State Payload) (destination : 
     simp only [admitted, ite_true]
   · exact False.elim (changed rfl)
 
-/-- The issued Reconfigure action extends the same queue and preserves
-evidence for the existing lanes. The learner barrier is checked first. -/
-theorem holder_move_refines {g : Genesis} {driver : HolderDriver Payload}
+private theorem holder_issue_extends {g : Genesis} {driver : HolderDriver Payload}
     (proof : HolderEvidence g driver.kernel driver.holder)
     (inheritedFits : driver.holder.inheritedCut ≤ driver.holder.issued.length)
-    {destination : Holder.Destination} (holding : driver.holder.moving = .holding destination)
-    (changed : (Holder.issueMove driver.holder).1.issued ≠ driver.holder.issued) :
-    let link := destination.link driver.holder.ballot.epoch (Holder.head driver.holder)
-    let next := driver.kernel.issue driver.holder.ballot (.link link)
-    HolderEvidence g next (Holder.issueMove driver.holder).1 ∧ Steps g driver.kernel next := by
+    {entry : Entry Payload} (admissible : CanIssue g driver.kernel driver.holder.ballot entry) :
+    let next := driver.kernel.issue driver.holder.ballot entry
+    HolderEvidence g next {driver.holder with issued := driver.holder.issued ++ [entry]} ∧
+      Steps g driver.kernel next := by
   let holder := driver.holder
-  let stamp := destination.link holder.ballot.epoch (Holder.head holder)
-  let entry : Entry Payload := .link stamp
   let next := driver.kernel.issue holder.ballot entry
-  have admissible := holder_move_can_issue proof holding changed
   have allowed : Next g driver.kernel next := .issue _ _ admissible
-  have extension := issue_move_shape holder destination holding changed
-  change HolderEvidence g next (Holder.issueMove holder).1 ∧ Steps g driver.kernel next
-  rw [extension]
   refine ⟨?_, .next (.refl _) allowed⟩
   refine ⟨proof.genesis, ?_, proof.seeded, proof.floor, ?_, ?_, ?_, ?_⟩
   · change System.replace driver.kernel.issued holder.ballot
@@ -401,6 +455,50 @@ set_option warningAsError true
 open _root_.Logkeeper.Kernel.System
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+
+/-- The issued Reconfigure action extends the same queue and preserves
+receipt evidence for the existing lanes. The learner barrier is checked first. -/
+theorem holder_move_refines {g : Genesis} {driver : HolderDriver Payload}
+    (proof : HolderEvidence g driver.kernel driver.holder)
+    (inheritedFits : driver.holder.inheritedCut ≤ driver.holder.issued.length)
+    {destination : Holder.Destination} (holding : driver.holder.moving = .holding destination)
+    (changed : (Holder.issueMove driver.holder).1.issued ≠ driver.holder.issued) :
+    let link := destination.link driver.holder.ballot.epoch (Holder.head driver.holder)
+    let next := driver.kernel.issue driver.holder.ballot (.link link)
+    HolderEvidence g next (Holder.issueMove driver.holder).1 ∧ Steps g driver.kernel next := by
+  have expanded := issue_move_shape driver.holder destination holding changed
+  obtain ⟨next, steps⟩ := holder_issue_extends proof inheritedFits (holder_move_can_issue proof holding changed)
+  dsimp only
+  rw [expanded]
+  exact ⟨⟨next.genesis, next.issued, next.seeded, next.floor, next.inherited,
+    next.bounds, next.anchors, next.votes⟩, steps⟩
+
+/-- The End event may append one terminal link with the Writer's epoch and
+record count. A retry of an existing End only adds a waiter. -/
+theorem holder_end_refines {g : Genesis} {driver : HolderDriver Payload}
+    (reached : Reachable g driver.kernel) (proof : HolderEvidence g driver.kernel driver.holder)
+    (inheritedFits : driver.holder.inheritedCut ≤ driver.holder.issued.length)
+    (ticket : Nat) (size : Lsn) (changed : (Holder.proposeEnd driver.holder ticket size).1.issued ≠ driver.holder.issued) :
+    let next := driver.kernel.issue driver.holder.ballot (.link (.end_ driver.holder.ballot.epoch size))
+    HolderEvidence g next (Holder.proposeEnd driver.holder ticket size).1 ∧ Steps g driver.kernel next := by
+  let holder := driver.holder
+  obtain ⟨writer, head, openStream, expanded⟩ := holder_end_changes holder ticket size changed
+  have valid : ValidNext g (driver.kernel.issued holder.ballot) (.end_ holder.ballot.epoch size) := by
+    change size = (records (driver.kernel.issued holder.ballot)).length ∧
+      chainEpoch (links (driver.kernel.issued holder.ballot)) = some holder.ballot.epoch ∧
+      endSize (links (driver.kernel.issued holder.ballot)) = none
+    have epoch := issued_epoch reached proof.seeded
+    rw [proof.issued] at epoch ⊢
+    exact ⟨head, epoch, openStream⟩
+  have admits : CanIssue g driver.kernel holder.ballot (.link (.end_ holder.ballot.epoch size)) :=
+    ⟨proof.seeded, decide_eq_true valid, Or.inl writer, trivial⟩
+  obtain ⟨next, steps⟩ := holder_issue_extends proof inheritedFits admits
+  change HolderEvidence _ _ (Holder.proposeEnd holder ticket size).1 ∧ _
+  rw [expanded]
+  exact ⟨⟨next.genesis, next.issued, next.seeded, next.floor, next.inherited,
+    next.bounds, next.anchors, next.votes⟩, steps⟩
+
 
 private def issueRecords (s : System Payload) (b : Ballot) (payloads : List Payload) : System Payload :=
   payloads.foldl (fun next payload => next.issue b (.record payload)) s
@@ -2154,6 +2252,26 @@ theorem impl_issue_move_refines {g : Genesis} {state : ImplState Payload}
   · exact steps
   · exact discipline
 
+theorem impl_issue_end_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (session actor : Nat) (b : Ballot)
+    (holder : Holder.State Payload) (present : state.holders b = some holder)
+    (ticket : Nat) (size : Lsn) (changed : (Holder.proposeEnd holder ticket size).1.issued ≠ holder.issued)
+    (discipline : WriterDiscipline (.issue session actor holder.ballot :: state.writers)) :
+    let after := state.issueLink session actor b holder (Holder.proposeEnd holder ticket size).1
+      (.end_ holder.ballot.epoch size)
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  have old := safe.holders b holder present
+  obtain ⟨_, _, _, shape⟩ := holder_end_changes holder ticket size changed
+  let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+  obtain ⟨evidence, steps⟩ := holder_end_refines (driver := driver) safe.reachable
+    old.publication.toHolderEvidence old.inheritedFits ticket size changed
+  apply impl_issue_link_refines safe session actor b holder _ present _
+  · rw [shape]
+    exact ⟨rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
+  · exact evidence
+  · exact steps
+  · exact discipline
+
 end Logkeeper.Kernel
 
 namespace Logkeeper.Kernel
@@ -2311,6 +2429,12 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       (discipline : WriterDiscipline (.issue session actor holder.ballot :: state.writers)) :
       ImplNext g state (state.issueLink session actor b holder (Holder.issueMove holder).1
         (destination.link holder.ballot.epoch (Holder.head holder)))
+  | issueEnd {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+      (present : state.holders b = some holder) (ticket : Nat) (size : Lsn)
+      (changed : (Holder.proposeEnd holder ticket size).1.issued ≠ holder.issued)
+      (discipline : WriterDiscipline (.issue session actor holder.ballot :: state.writers)) :
+      ImplNext g state (state.issueLink session actor b holder (Holder.proposeEnd holder ticket size).1
+        (.end_ holder.ballot.epoch size))
 
 theorem impl_refines {g : Genesis} {state after : ImplState Payload}
     (safe : Inv g state) (next : ImplNext g state after) :
@@ -2342,6 +2466,8 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact impl_submit_refines safe session actor b holder present ticket first batch discipline
   | issueMove session actor b holder present destination holding changed discipline =>
       exact impl_issue_move_refines safe session actor b holder present destination holding changed discipline
+  | issueEnd session actor b holder present ticket size changed discipline =>
+      exact impl_issue_end_refines safe session actor b holder present ticket size changed discipline
 
 inductive ImplReachable (g : Genesis) : ImplState Payload → Prop
   | initial (formed : g.WellFormed) : ImplReachable g ImplState.initial

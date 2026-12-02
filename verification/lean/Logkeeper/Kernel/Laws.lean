@@ -3429,3 +3429,53 @@ theorem fenced_seal_sent_no_accept {first before : Seal.State Payload} {effects 
   · exact recovery_sends_no_accept before recovering event ticket keeper b start cut floor entries current
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel.System
+
+set_option warningAsError true
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- The issued queue stays under its original Seal. Only a fresh election
+can create a queue at a new ballot. -/
+theorem issued_epoch {g : Genesis} {s : System Payload} {b : Ballot}
+    (reached : Reachable g s) (seeded : (s.seed b).isSome) :
+    chainEpoch (links (s.issued b)) = some b.epoch := by
+  have trail := reached.2
+  clear reached
+  induction trail with
+  | refl => contradiction
+  | next _ edge prior =>
+      cases edge with
+      | sealDone ballot round fresh valid =>
+          by_cases same : b = ballot
+          · subst ballot
+            simp [finishSeal, replace, SealRound.history, links, Entry.link?, chainEpoch, ownSeal,
+              Link.epoch]
+          · simpa only [finishSeal, replace, ite_eq_right same] using
+              prior (by simpa only [finishSeal, replace, ite_eq_right same] using seeded)
+      | issue ballot entry admitted =>
+          by_cases same : b = ballot
+          · subst ballot
+            have before := prior seeded
+            simp only [System.issue, replace, ite_true, links_append]
+            cases entry with
+            | record => simpa [links, List.filterMap_cons, Entry.link?] using before
+            | link link =>
+                cases link with
+                | «seal» => exact False.elim admitted.2.2.2
+                | reconfigure epoch size slot incoming zone rosterAt =>
+                    have valid : ValidNext g _ (.reconfigure epoch size slot incoming zone rosterAt) :=
+                      of_decide_eq_true admitted.2.1
+                    have equal : chainEpoch (links _) = some epoch := valid.2.1
+                    have sameEpoch := Option.some.inj (equal.symm.trans before)
+                    simp [links, Entry.link?, chainEpoch, Link.epoch, sameEpoch]
+                | end_ epoch size =>
+                    have valid : ValidNext g _ (.end_ epoch size) := of_decide_eq_true admitted.2.1
+                    have equal : chainEpoch (links _) = some epoch := valid.2.1
+                    have sameEpoch := Option.some.inj (equal.symm.trans before)
+                    simp [links, Entry.link?, chainEpoch, Link.epoch, sameEpoch]
+          · simpa only [System.issue, replace, ite_eq_right same] using prior seeded
+      | _ => exact prior seeded
+
+end Logkeeper.Kernel.System
