@@ -232,6 +232,23 @@ def install (state : Sigma Payload) (b : Ballot) (plan : AcceptPlan Payload) (cu
     cut := max state.cut (min cut plan.log.length)
     floor := max state.floor floor}
 
+def acceptLinkAdmits (b : Ballot) (link : Link) : Bool :=
+  decide (link.epoch ≤ b.epoch) &&
+    match link with
+    | .seal epoch _ _ _ => decide (epoch ≠ b.epoch) || link.isSeal b
+    | _ => true
+
+/-- Every on-wire floor fits within the installed committed cut. An
+already installed Custody ballot cannot advance it. -/
+def acceptFloorAdmits (s : Sigma Payload) (b : Ballot) (plan : AcceptPlan Payload)
+    (cut floor : Nat) : Bool :=
+  decide (0 < floor ∧ max s.floor floor ≤ head (install s b plan cut floor) + 1 ∧
+    (s.synced = some b → b.tenure = .custody → floor ≤ s.floor))
+
+def acceptInputAdmits (s : Sigma Payload) (b : Ballot) (plan : AcceptPlan Payload)
+    (cut floor : Nat) : Bool :=
+  (links plan.added).all (acceptLinkAdmits b) && acceptFloorAdmits s b plan cut floor
+
 def accept [DecidableEq Payload] [PayloadSize Payload] (state : Sigma Payload) (b : Ballot)
     (start : Nat) (entries : List (Entry Payload)) (cut : Nat) (floor : Lsn) (ctx : Ctx) :
     Result Payload :=
@@ -246,6 +263,8 @@ def accept [DecidableEq Payload] [PayloadSize Payload] (state : Sigma Payload) (
         else if ¬(validSuffix state.genesis plan.kept plan.added = true ∧ TenureAdmits b plan) then
           let ended := if records (plan.log.drop state.cut) = [] then none else committedEnd state
           reply (.live state) (ended.elim .invalidLink .ended)
+        else if acceptInputAdmits state b plan cut floor = false then
+          reply (.live state) .invalidLink
         else if recordLimits state.params plan (max state.floor floor) = false then
           reply (.live state) .busy
         else

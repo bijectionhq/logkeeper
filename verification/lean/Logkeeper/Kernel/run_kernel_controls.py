@@ -138,6 +138,13 @@ CONTROLS = (
     Control("SEED", "KL1", "Keeper",
             "synced := if installsSeal plan b then some b else none",
             "synced := some b", "partial_seed_preserves_chosen"),
+    Control("FLOOR", "KK20", "Keeper",
+            "max s.floor floor ≤ head (install s b plan cut floor) + 1",
+            "head (install s b plan cut floor) ≤ head (install s b plan cut floor)",
+            "accepted_floor_bounds"),
+    Control("BALLOT", "KK6", "Keeper",
+            "decide (epoch ≠ b.epoch) || link.isSeal b",
+            "decide (epoch ≠ b.epoch) || true", "accepted_link_admits_ballot"),
 )
 
 DECLARATION = re.compile(r"^(?:(?:private|protected) )?(?:theorem|def|abbrev|structure|inductive)\s+(\S+)")

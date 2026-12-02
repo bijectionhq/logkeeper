@@ -60,7 +60,8 @@ inductive Change (s : Sigma Payload) (ctx : Ctx) : KRequest Payload → Life Pay
       (planned : planAccept s b start entries = some plan)
       (installed : s.synced.isSome → installsSeal plan b = true)
       (valid : validSuffix s.genesis plan.kept plan.added = true)
-      (tenure : TenureAdmits b plan) (limits : recordLimits s.params plan (max s.floor floor) = true) :
+      (tenure : TenureAdmits b plan) (input : acceptInputAdmits s b plan cut floor = true)
+      (limits : recordLimits s.params plan (max s.floor floor) = true) :
       Change s ctx (.accept b start entries cut floor) (.live (install s b plan cut floor))
   | trim (b : Ballot) (through : Nat)
       (auth : Authorized ctx b) (writer : b.tenure = .writer)
@@ -104,18 +105,25 @@ theorem step_changes (s : Sigma Payload) (request : KRequest Payload) (ctx : Ctx
               · rename_i valid
                 split
                 · exact .unchanged _
-                · rename_i limits
-                  have hasSeal (someVote : s.synced.isSome) : installsSeal plan b = true := by
-                    cases value : installsSeal plan b
-                    · exact False.elim (installed ⟨someVote, value⟩)
-                    · rfl
-                  have inLimits : recordLimits s.params plan (max s.floor floor) = true := by
-                    cases value : recordLimits s.params plan (max s.floor floor)
-                    · exact False.elim (limits value)
-                    · rfl
-                  have admissible := Decidable.not_not.mp valid
-                  exact .accept b start entries cut floor plan (Decidable.not_not.mp auth)
-                    (Decidable.not_not.mp promised) planned hasSeal admissible.1 admissible.2 inLimits
+                · rename_i input
+                  split
+                  · exact .unchanged _
+                  · rename_i limits
+                    have validInput : acceptInputAdmits s b plan cut floor = true := by
+                      cases actual : acceptInputAdmits s b plan cut floor
+                      · exact False.elim (input actual)
+                      · rfl
+                    have hasSeal (someVote : s.synced.isSome) : installsSeal plan b = true := by
+                      cases value : installsSeal plan b
+                      · exact False.elim (installed ⟨someVote, value⟩)
+                      · rfl
+                    have inLimits : recordLimits s.params plan (max s.floor floor) = true := by
+                      cases value : recordLimits s.params plan (max s.floor floor)
+                      · exact False.elim (limits value)
+                      · rfl
+                    have admissible := Decidable.not_not.mp valid
+                    exact .accept b start entries cut floor plan (Decidable.not_not.mp auth)
+                      (Decidable.not_not.mp promised) planned hasSeal admissible.1 admissible.2 validInput inLimits
   | fetch b fromIdx maxEntries =>
       by_cases auth : Authorized ctx b <;> by_cases promised : s.promised = some b <;>
         simp [step, stepWithGuard, fetch, reply, auth, promised, Change.unchanged]
@@ -201,7 +209,7 @@ theorem promise_stable {s t : Sigma Payload} {request : KRequest Payload} {ctx :
       obtain ⟨oldBound, oldTie⟩ := advances old prior
       refine ⟨b, rfl, Nat.le_trans voteBound oldBound, fun eq => ?_⟩
       exact (voteTie (by omega)).trans (oldTie (by omega))
-  | accept b start entries cut floor plan auth promised planned installed valid tenure limits =>
+  | accept b start entries cut floor plan auth promised planned installed valid tenure input limits =>
       constructor
       · intro q selected
         simp only [install] at selected
@@ -363,12 +371,16 @@ theorem backstop_refusals (s : Sigma Payload) (ctx : Ctx) (b : Ballot)
           by_cases installable : s.synced.isSome = true ∧ installsSeal plan b = false
           · simp [accept, auth, promised, planned, installable, reply] at busy
           · by_cases valid : validSuffix s.genesis plan.kept plan.added = true ∧ TenureAdmits b plan
-            · cases limits : recordLimits s.params plan (max s.floor floor)
-              · refine ⟨?_, plan, rfl, fun free => ?_⟩
-                · simp [accept, auth, promised, planned, installable, valid, limits, reply]
-                · rw [record_free_limits s.params plan _ free] at limits
-                  contradiction
-              · simp [accept, auth, promised, planned, installable, valid, limits] at busy
+            · cases input : acceptInputAdmits s b plan cut floor with
+              | false => simp [accept, auth, promised, planned, installable, valid, input, reply] at busy
+              | true =>
+                  cases limits : recordLimits s.params plan (max s.floor floor) with
+                  | false =>
+                      refine ⟨?_, plan, rfl, fun free => ?_⟩
+                      · simp [accept, auth, promised, planned, installable, valid, input, limits, reply]
+                      · rw [record_free_limits s.params plan _ free] at limits
+                        contradiction
+                  | true => simp [accept, auth, promised, planned, installable, valid, input, limits] at busy
             · simp [accept, auth, promised, planned, installable, valid, reply] at busy
               split at busy
               · contradiction
@@ -426,6 +438,39 @@ theorem floor_on_accept {s t : Sigma Payload} {ctx : Ctx} {b : Ballot} {start cu
   | unchanged => exact False.elim (changed rfl)
   | accept => rfl
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem accepted_floor_bounds {s : Sigma Payload} {b : Ballot} {plan : AcceptPlan Payload} {cut floor : Nat}
+    (admitted : acceptInputAdmits s b plan cut floor = true) :
+    0 < (install s b plan cut floor).floor ∧
+      (install s b plan cut floor).floor ≤ head (install s b plan cut floor) + 1 := by
+  have fits := of_decide_eq_true (Bool.and_eq_true_iff.mp admitted).2
+  exact ⟨Nat.lt_of_lt_of_le fits.1 (Nat.le_max_right _ _), fits.2.1⟩
+
+/-- Custody can import a previously established floor while installing its
+ballot. Once installed, it cannot increase the local floor. -/
+theorem custody_keeps_installed_floor {s t : Sigma Payload} {ctx : Ctx} {b : Ballot}
+    {start cut floor : Nat} {entries : List (Entry Payload)}
+    (next : Change s ctx (.accept b start entries cut floor) (.live t))
+    (installed : s.synced = some b) (custody : b.tenure = .custody) : t.floor = s.floor := by
+  cases next with
+  | unchanged => rfl
+  | accept ballot start entries cut floor plan auth promised planned good valid tenure input limits =>
+      have fits := of_decide_eq_true (Bool.and_eq_true_iff.mp input).2
+      exact Nat.max_eq_left (fits.2.2 installed custody)
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem accepted_link_admits_ballot {s : Sigma Payload} {b : Ballot} {plan : AcceptPlan Payload}
+    {cut floor : Nat} (accepted : acceptInputAdmits s b plan cut floor = true)
+    {link : Link} (added : link ∈ links plan.added) : link.epoch ≤ b.epoch ∧
+      (∀ epoch position proposal tenure, link = .seal epoch position proposal tenure → epoch = b.epoch →
+        link.isSeal b = true) := by
+  have allowed := List.all_eq_true.mp (Bool.and_eq_true_iff.mp accepted).1 link added
+  have admits := Bool.and_eq_true_iff.mp allowed
+  refine ⟨of_decide_eq_true admits.1, ?_⟩
+  intro epoch position proposal tenure equal current
+  rw [equal] at admits ⊢
+  simpa only [current, ne_eq, not_true_eq_false, decide_false, Bool.false_or] using admits.2
+
 theorem accepted_plan (state : Sigma Payload) (b : Ballot) (start : Nat)
     (entries : List (Entry Payload)) (cut floor length : Nat) (ctx : Ctx)
     (answer : (step (.live state) (.accept b start entries cut floor) ctx).2.1 = .accepted length) :
@@ -433,10 +478,11 @@ theorem accepted_plan (state : Sigma Payload) (b : Ballot) (start : Nat)
       Authorized ctx b ∧ state.promised = some b ∧
       (state.synced.isSome → installsSeal plan b = true) ∧
       validSuffix state.genesis plan.kept plan.added = true ∧ TenureAdmits b plan ∧
+      acceptInputAdmits state b plan cut floor = true ∧
       step (.live state) (.accept b start entries cut floor) ctx =
         (.live (install state b plan cut floor), .accepted length, !plan.added.isEmpty) := by
   change (accept state b start entries cut floor ctx).2.1 = .accepted length at answer
-  change ∃ plan, _ ∧ _ ∧ _ ∧ _ ∧ _ ∧ _ ∧
+  change ∃ plan, _ ∧ _ ∧ _ ∧ _ ∧ _ ∧ _ ∧ _ ∧
     accept state b start entries cut floor ctx =
       (.live (install state b plan cut floor), .accepted length, !plan.added.isEmpty)
   by_cases auth : Authorized ctx b
@@ -448,15 +494,19 @@ theorem accepted_plan (state : Sigma Payload) (b : Ballot) (start : Nat)
           · simp [accept, auth, promised, planned, installable, reply] at answer
           · by_cases valid : validSuffix state.genesis plan.kept plan.added = true ∧
                 TenureAdmits b plan
-            · cases limits : recordLimits state.params plan (max state.floor floor)
-              · simp [accept, auth, promised, planned, installable, valid, limits, reply] at answer
-              · have installed (someVote : state.synced.isSome) : installsSeal plan b = true := by
-                  cases actual : installsSeal plan b
-                  · exact False.elim (installable ⟨someVote, actual⟩)
-                  · rfl
-                refine ⟨plan, rfl, auth, promised, installed, valid.1, valid.2, ?_⟩
-                simp [accept, auth, promised, planned, installable, valid, limits] at answer ⊢
-                exact answer
+            · cases input : acceptInputAdmits state b plan cut floor with
+              | false => simp [accept, auth, promised, planned, installable, valid, input, reply] at answer
+              | true =>
+                  cases limits : recordLimits state.params plan (max state.floor floor) with
+                  | false => simp [accept, auth, promised, planned, installable, valid, input, limits, reply] at answer
+                  | true =>
+                      have installed (someVote : state.synced.isSome) : installsSeal plan b = true := by
+                        cases actual : installsSeal plan b
+                        · exact False.elim (installable ⟨someVote, actual⟩)
+                        · rfl
+                      refine ⟨plan, rfl, auth, promised, installed, valid.1, valid.2, input, ?_⟩
+                      simp [accept, auth, promised, planned, installable, valid, input, limits] at answer ⊢
+                      exact answer
             · simp [accept, auth, promised, planned, installable, valid, reply] at answer
               split at answer
               · contradiction
@@ -577,10 +627,13 @@ theorem refused_accept (s : Sigma Payload) (b : Ballot) (start : Nat)
           · rename_i valid
             split
             · rfl
-            · rename_i limits
-              exact (refused plan.log.length (by simp only [accept, ite_eq_right auth,
-                ite_eq_right promised, planned, ite_eq_right installable, ite_eq_right valid,
-                ite_eq_right limits])).elim
+            · rename_i input
+              split
+              · rfl
+              · rename_i limits
+                exact (refused plan.log.length (by simp only [accept, ite_eq_right auth,
+                  ite_eq_right promised, planned, ite_eq_right installable, ite_eq_right valid,
+                  ite_eq_right input, ite_eq_right limits])).elim
 
 theorem refused_promise (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : Ctx)
     (refused : (step (.live s) (.promise b guard) ctx).2.1 ≠
@@ -628,6 +681,7 @@ private structure LiveEvidence (g : Genesis) (s : System Payload) (k : KeeperId)
     BallotLE b current
   syncedEvidence : ∀ b, image.synced = some b → WasAccepted s k b
   issuerAnchor : ∀ b, image.promised = some b → WasAccepted s k b → image.log <+: s.issued b
+  floorBound : 0 < image.floor ∧ image.floor ≤ head image + 1
 
 private def CopiesAgree (g : Genesis) (s : System Payload) : Prop :=
   ∀ k, match s.images k with
@@ -663,16 +717,17 @@ private theorem delivery_payload_anchors {g : Genesis} {s : System Payload} {m :
     ∃ plan, Keeper.planAccept image b start entries = some plan ∧ image.promised = some b ∧
       (Delivery.step m (s.images m.context.keeper)).after =
         .live (Keeper.install image b plan cut floor) ∧
-      (Keeper.install image b plan cut floor).log <+: s.issued b := by
+      (Keeper.install image b plan cut floor).log <+: s.issued b ∧
+      acceptInputAdmits image b plan cut floor = true := by
   unfold CanSend at admission
   rw [request] at admission
   obtain ⟨_, _, range, _, _, anchor, _⟩ := admission
   have replied : (Keeper.step (.live image) (.accept b start entries cut floor) m.context).2.1 =
       .accepted len := by
     simpa [Delivery.step, live, request] using answer
-  obtain ⟨plan, installed, _, promise, _, _, _, exactStep⟩ :=
+  obtain ⟨plan, installed, _, promise, _, _, _, allowed, exactStep⟩ :=
     Keeper.accepted_plan image b start entries cut floor len m.context replied
-  refine ⟨plan, installed, promise, ?_, ?_⟩
+  refine ⟨plan, installed, promise, ?_, ?_, allowed⟩
   · simp [Delivery.step, live, request, exactStep]
   · have prior (shared : start ≠ 0 ∨ image.synced = some b) : WasAccepted s m.context.keeper b := by
       rcases shared with nonzero | already
@@ -720,7 +775,7 @@ private theorem accept_evidence {g : Genesis} {s : System Payload} {m : Message 
     | .absent => ∀ b, ¬WasAccepted (s.deliver m) m.context.keeper b
     | _ => True := by
   obtain ⟨_, start, entries, cut, floor, len, _, request, answer, _, _⟩ := copied
-  obtain ⟨plan, installed, promise, after, issued⟩ :=
+  obtain ⟨plan, installed, promise, after, issued, allowed⟩ :=
     delivery_payload_anchors admission live request answer evidence
   have rewritten : (s.deliver m).images m.context.keeper =
       .live (install image b plan cut floor) := by
@@ -730,7 +785,7 @@ private theorem accept_evidence {g : Genesis} {s : System Payload} {m : Message 
     have saved := Keeper.plan_preserves_cut evidence.cutFits installed
     exact Nat.max_le.mpr ⟨saved.2, Nat.min_le_right _ _⟩
   have fromSend := install_committed request installed admission evidence issued promise
-  refine ⟨cutFits, ?_, ?_, ?_, ?_⟩
+  refine ⟨cutFits, ?_, ?_, ?_, ?_, accepted_floor_bounds allowed⟩
   · change CommittedBy g (s.deliver m) ((image.promised.map Ballot.epoch).getD 0) _
     rw [promise]
     exact fromSend.carry (List.subset_cons_self _ _) (Nat.le_refl _)
@@ -784,7 +839,8 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
             simp [System.deliver, System.replace, target, Delivery.step, was, created]
           rw [after]
           exact ⟨Nat.le_refl _, initial_cut rfl, fun b seen => (noNew b seen).elim,
-            fun _ impossible => by contradiction, fun b _ seen => (noNew b seen).elim⟩
+            fun _ impossible => by contradiction, fun b _ seen => (noNew b seen).elim,
+            ⟨Nat.zero_lt_one, Nat.le_refl _⟩⟩
     | gone =>
         have after : (s.deliver m).images target = .gone := by
           simp [System.deliver, System.replace, target, Delivery.step, was, Keeper.step_gone]
@@ -815,9 +871,9 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
           | unchanged request =>
               exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
                 fun b synced => existing_copy_after (old.syncedEvidence b synced),
-                fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+                fun b held seen => old.issuerAnchor b held (noNew b seen), old.floorBound⟩
           | promise b guard auth fence =>
-              refine ⟨old.cutFits, ?_, ?_, ?_, ?_⟩
+              refine ⟨old.cutFits, ?_, ?_, ?_, ?_, old.floorBound⟩
               · have bound : (image.promised.map Ballot.epoch).getD 0 ≤ b.epoch := by
                   cases selected : image.promised with
                   | none => exact Nat.zero_le _
@@ -838,7 +894,7 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
                   omega
                 have same := aged.2 tie
                 exact old.issuerAnchor b (same ▸ selected) (noNew b seen)
-          | accept b start entries cut floor plan auth promised planned authorized valid tenure limits =>
+          | accept b start entries cut floor plan auth promised planned authorized valid tenure input limits =>
               have noReply len :
                   (Keeper.step (.live image) (.accept b start entries cut floor) m.context).2.1 ≠
                     .accepted len := by
@@ -855,11 +911,13 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
               rw [same]
               exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
                 fun b synced => existing_copy_after (old.syncedEvidence b synced),
-                fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
-          | trim =>
+                fun b held seen => old.issuerAnchor b held (noNew b seen), old.floorBound⟩
+          | trim ballot through authorized writer promised synced within =>
               exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
                 fun b synced => existing_copy_after (old.syncedEvidence b synced),
-                fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+                fun b held seen => old.issuerAnchor b held (noNew b seen),
+                ⟨Nat.lt_of_lt_of_le old.floorBound.1 (Nat.le_max_left _ _),
+                  Nat.max_le.mpr ⟨old.floorBound.2, Nat.succ_le_succ within⟩⟩⟩
           | discard => trivial
   · have old := prior member
     have unaffected : (s.deliver m).images member = s.images member := by
@@ -874,7 +932,7 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
           (List.subset_cons_self _ _) (Nat.le_refl _)
         exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
           fun b synced => existing_copy_after (old.syncedEvidence b synced),
-          fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
+          fun b held seen => old.issuerAnchor b held (noNew b seen), old.floorBound⟩
     | absent =>
         simp only [was] at old
         exact fun b seen => old b (noNew b seen)
@@ -897,7 +955,7 @@ private theorem carry_image_evidence {g : Genesis} {s t : System Payload}
     | gone | departed => trivial
     | live image =>
         rw [was] at old
-        refine ⟨old.cutFits, ?_, ?_, ?_, ?_⟩
+        refine ⟨old.cutFits, ?_, ?_, ?_, ?_, old.floorBound⟩
         · exact old.cutCommitted.carry edge.deliveries_mono (Nat.le_refl _)
         · exact fun b seen => old.promiseEvidence b ((same b).mp seen)
         · exact fun b synced => (same b).mpr (old.syncedEvidence b synced)
@@ -945,6 +1003,14 @@ theorem keeper_cut_committed {g : Genesis} {s : System Payload} {member : Member
   rw [show s.images member.keeper = .live image from live] at invariant
   obtain ⟨author, chosen, _⟩ := invariant.cutCommitted
   exact ⟨author, chosen⟩
+
+/-- All live floors fit below the next record position of a committed cut. -/
+theorem keeper_floor_fits {g : Genesis} {s : System Payload} {keeper : KeeperId} {image : Sigma Payload}
+    (reached : Reachable g s) (live : s.images keeper = .live image) :
+    0 < image.floor ∧ image.floor ≤ head image + 1 := by
+  have evidence := reach_copies_agree reached keeper
+  rw [live] at evidence
+  exact evidence.floorBound
 
 /-- KL23, identity part. A whole-disk wipe can never rejoin under a retired keeper id. -/
 theorem retired_keeper_gone {g : Genesis} {s : System Payload} {member : Member}
@@ -1010,7 +1076,7 @@ private theorem recent_vote_follows_issuer {g : Genesis} {s : System Payload} {m
   cases live : s.keepers message.context.member with
   | live prior =>
       rw [show s.images message.context.keeper = .live prior from live] at planned
-      obtain ⟨plan, installed, _, saved, fromIssue⟩ :=
+      obtain ⟨plan, installed, _, saved, fromIssue, _⟩ :=
         delivery_payload_anchors admission live request answer planned
       have actualState := Life.live.inj (after.symm.trans saved)
       subst nextImage
@@ -1242,7 +1308,7 @@ private theorem project_step (m : Message Payload) (life : Life Payload)
       · obtain ⟨b, start, entries, cut, floor, len, sent, accepted⟩ := admitted
         have reply := (raw _).mp accepted
         rw [sent] at reply
-        obtain ⟨plan, installed, _, promised, keepsVote, _, _, after⟩ :=
+        obtain ⟨plan, installed, _, promised, keepsVote, _, _, _, after⟩ :=
           Keeper.accepted_plan image b start entries cut floor len m.context reply
         exact vote_project reached active matching installed promised keepsVote sent accepted
           (by simp [d, Delivery.step, sent, after])
@@ -2263,7 +2329,7 @@ theorem accepted_delivery_receipt {g : Genesis} {s : System Payload} {d : Delive
   | live prior =>
       have evidence := reach_copies_agree atDelivery d.message.context.keeper
       rw [live] at evidence
-      obtain ⟨plan, installed, _, after, fromIssue⟩ :=
+      obtain ⟨plan, installed, _, after, fromIssue, _⟩ :=
         delivery_payload_anchors admitted live sent response evidence
       have answered : (Keeper.step (.live prior) (.accept b start entries cut floor) d.message.context).2.1 =
           .accepted len := by
@@ -2823,11 +2889,12 @@ def Activity (life : Life Payload) (request : KRequest Payload) (ctx : Ctx) : Pr
     | .promise b guard =>
         Authorized ctx b ∧ FenceAdmits image.promised b ∧
           GuardAdmits image.promised b guard ctx.idleMs image.params.quietMs
-    | .accept b start entries _ floor =>
+    | .accept b start entries cut floor =>
         Authorized ctx b ∧ image.promised = some b ∧
           ∃ plan, planAccept image b start entries = some plan ∧
             ¬ (image.synced.isSome = true ∧ installsSeal plan b = false) ∧
             (validSuffix image.genesis plan.kept plan.added = true ∧ TenureAdmits b plan) ∧
+            acceptInputAdmits image b plan cut floor = true ∧
             recordLimits image.params plan (max image.floor floor) = true ∧ plan.added ≠ []
     | .observe b _ =>
         ∃ ballot, b = some ballot ∧ b = image.promised ∧ ballot.identity = ctx.identity ∧
@@ -2859,11 +2926,12 @@ theorem step_activity_exact (life : Life Payload) (request : KRequest Payload) (
                 · simp [Activity, step, stepWithGuard, accept, reply, auth, order, planned, installed]
                 · by_cases valid : validSuffix state.genesis plan.kept plan.added = true ∧
                     TenureAdmits ballot plan
-                  · cases space : recordLimits state.params plan (max state.floor floor) <;>
+                  · cases input : acceptInputAdmits state ballot plan cut floor <;>
+                      cases space : recordLimits state.params plan (max state.floor floor) <;>
                       cases added : plan.added <;>
                       rw [added] at valid <;>
                       simp [Activity, step, stepWithGuard, accept, reply, auth, order, planned,
-                        installed, valid.1, valid.2, space, added]
+                        installed, valid.1, valid.2, input, space, added]
                     intro prior
                     cases sealed : installsSeal plan ballot with
                     | false => exact False.elim (installed ⟨prior, sealed⟩)
@@ -2964,7 +3032,7 @@ theorem accepted_receipt_votes {g : Genesis} {s : System Payload} {d : Delivery 
         simp [live, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at heard
     | live prior =>
         rw [live] at heard durable
-        obtain ⟨plan, _, _, _, _, _, _, result⟩ :=
+        obtain ⟨plan, _, _, _, _, _, _, _, result⟩ :=
           Keeper.accepted_plan prior b start entries cut floor len d.message.context heard
         rw [result] at durable
         have exactImage : Keeper.install prior b plan cut floor = image := Life.live.inj durable

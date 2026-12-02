@@ -671,4 +671,13 @@ theorem seal_after_end_returns_size_and_ended_view :
       viewAfterEnd.any (fun (_, view) => view.head == 1 && view.ended) = true := by
   exact ⟨rfl, rfl⟩
 
+/-- A short learner copy cannot install a floor beyond its published head.
+Copying the three trimmed records and publishing the resulting cut admits it. -/
+theorem learner_floor_requires_full_prefix :
+    let learner : Life Nat := .live {genesis, promised := some (b 1)}
+    let history := [seal₁, .record 13, .record 14, .record 15]
+    (Keeper.step learner (.accept (b 1) 0 [seal₁] 1 4) (ctx 3)).2.1 = .invalidLink ∧
+      (Keeper.step learner (.accept (b 1) 0 history 4 4) (ctx 3)).2.1 = .accepted 4 := by
+  exact ⟨rfl, rfl⟩
+
 end Logkeeper.Kernel.TraceCheck.Adoption
