@@ -380,6 +380,7 @@ impl Chain {
                     holder: state.legacy_holder,
                     expires: None,
                     release: None,
+                    roster: None,
                 }));
             }
             (LinkKind::Grant(transition), None)
