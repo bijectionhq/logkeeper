@@ -1888,7 +1888,7 @@ private theorem ValidHistory.checked {g : Genesis} {history : List (Entry Payloa
   | @append history entry earlier justified prior =>
       simp [valid_suffix_concat, prior, validSuffix, justified]
 
-private theorem endSize_append (a b : List Link) :
+theorem endSize_append (a b : List Link) :
     endSize (a ++ b) = (endSize a).or (endSize b) := by
   simp [endSize]
 
@@ -1964,6 +1964,27 @@ theorem end_terminal {g : Genesis} {s : System Payload}
   refine ⟨?_, onlyLinks⟩
   simp only [records_append, terminalRecord, noRecords, List.append_nil]
   exact atEnd.symm
+
+theorem committed_end_head {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
+    (reached : Reachable g s) (committed : Committed g s history) {size : Lsn}
+    (ended : endSize (links history) = some size) : (records history).length = size := by
+  obtain ⟨marker, present, picked⟩ := List.exists_of_findSome?_eq_some ended
+  cases marker with
+  | «seal» | reconfigure => contradiction
+  | end_ epoch head =>
+      have exactSize : head = size := Option.some.inj picked
+      subst head
+      obtain ⟨entry, found, selected⟩ := List.mem_filterMap.mp present
+      cases entry with
+      | record => contradiction
+      | link marker =>
+          have exactLink : marker = .end_ epoch size := Option.some.inj selected
+          subst marker
+          obtain ⟨basis, tail, arranged⟩ := List.append_of_mem found
+          have shape : history = (basis ++ [Entry.link (.end_ epoch size)]) ++ tail := by
+            simpa only [List.append_assoc, List.singleton_append] using arranged
+          rw [shape] at committed ⊢
+          exact (end_terminal reached committed).1
 
 end Logkeeper.Kernel.System
 namespace Logkeeper.Kernel.Keeper
@@ -2520,7 +2541,7 @@ open _root_.Logkeeper.Kernel.System
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
-private def observeSnapshot (image : Sigma Payload) (afterLink : Nat) : Observe.Sample :=
+def observeSnapshot (image : Sigma Payload) (afterLink : Nat) : Observe.Sample :=
   ⟨image.log.length, image.cut, image.floor, image.promised, image.synced,
     (Keeper.committedEnd image).isSome, Keeper.retainedBytes (Keeper.committedLog image) image.floor,
     (links image.log).drop afterLink⟩
@@ -2677,7 +2698,7 @@ def ViewMetadata (view : Observe.View) (history : List (Entry Payload)) (floor :
     view.ended = (endSize (links history)).isSome ∧
     view.retainedBytes = Keeper.retainedBytes history floor
 
-private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
+theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
     {known : List (Entry Payload)} {keeper : KeeperId} {image : Sigma Payload}
     (reached : Reachable g s) (knownCommitted : Committed g s known)
     (earlier : Reachable g before) (arrived : before.images keeper = .live image)
@@ -3191,7 +3212,7 @@ theorem acknowledged_selects_maximum_cut (state : Observe.State) (source : Keepe
     rw [result]
     exact Nat.le_of_not_gt (of_decide_eq_false maximal)
 
-private theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
+theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
     {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
     (confirmed : Observe.confirmed state caller target = some (keeper, view)) :
     ∃ sample, Observe.samples state keeper = some sample ∧ view = Observe.view state.known caller sample ∧

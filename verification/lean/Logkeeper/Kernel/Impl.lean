@@ -3449,11 +3449,13 @@ def DriverTimeline.ReadMatches {g : Genesis} (timeline : DriverTimeline g Payloa
       abs (timeline.state (position + 1)) = (abs (timeline.state position)).deliver d.message ∧
       d.answer = sample.onWire d.message.context.idleMs
 
-theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g Payload)
-    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
-    (matched : timeline.ReadMatches invocation response reader) :
-    ObservationWindow g (abs (timeline.state invocation)) (abs (timeline.state response)) reader := by
-  intro keeper sample recorded
+theorem DriverTimeline.read_at {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} {reader : Observe.State}
+    (matched : timeline.ReadMatches invocation response reader) {keeper : KeeperId} {sample : Observe.Sample}
+    (recorded : Observe.samples reader keeper = some sample) :
+    keeper ∈ reader.contacted ∧ ∃ (position : Nat) (image : Sigma Payload),
+      invocation ≤ position ∧ position < response ∧ (abs (timeline.state position)).images keeper = .live image ∧
+      sample = observeSnapshot image reader.known.length := by
   obtain ⟨contacted, position, d, invoked, responded, _, ⟨caller, sent⟩, delivered, _, answer⟩ :=
     matched keeper sample recorded
   have received : (Keeper.step ((abs (timeline.state position)).images keeper)
@@ -3463,9 +3465,44 @@ theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g
     exact answer
   rw [sent] at received
   obtain ⟨image, live, snapshot⟩ := atomic_observe_sample _ caller reader.known.length _ sample received
+  exact ⟨contacted, position, image, invoked, responded, live, snapshot⟩
+
+theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    (matched : timeline.ReadMatches invocation response reader) :
+    ObservationWindow g (abs (timeline.state invocation)) (abs (timeline.state response)) reader := by
+  intro keeper sample recorded
+  obtain ⟨contacted, position, image, invoked, responded, live, snapshot⟩ := timeline.read_at matched recorded
   refine ⟨contacted, abs (timeline.state position), image, ?_, ?_, live, snapshot⟩
   · exact timeline.between invoked (Nat.le_trans (Nat.le_of_lt responded) bounded)
   · exact timeline.between (Nat.le_of_lt responded) bounded
+
+/-- The source selected during confirmation identifies an actual position
+in the attributed driver execution. -/
+theorem DriverTimeline.confirmed_at {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    (matched : timeline.ReadMatches invocation response reader)
+    {known : List (Entry Payload)} (knows : reader.known = links known)
+    (knownCommitted : Committed g (abs (timeline.state invocation)) known)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed reader caller target = some (keeper, view)) :
+    ∃ (position : Nat) (image : Sigma Payload),
+      let history := Keeper.committedLog image
+      invocation ≤ position ∧ position < response ∧
+      (abs (timeline.state position)).images keeper = .live image ∧
+      Committed g (abs (timeline.state position)) history ∧
+      view.cut = history.length ∧ view.head = (records history).length ∧ view.floor = image.floor ∧
+      ViewMetadata view history image.floor := by
+  obtain ⟨sample, recorded, correct, _, _⟩ := confirmed_origin answered
+  obtain ⟨_, position, image, invoked, responded, live, snapshot⟩ := timeline.read_at matched recorded
+  have positionBound := Nat.le_trans (Nat.le_of_lt responded) bounded
+  have reached := impl_laws (timeline.reached positionBound)
+  have knownAt := committed_stable knownCommitted (timeline.between invoked positionBound)
+  rw [knows] at snapshot correct
+  obtain ⟨committed, cut, head, floor, metadata, _⟩ :=
+    observe_snapshot_view reached knownAt reached live (List.Subset.refl _) caller sample snapshot
+  exact ⟨position, image, invoked, responded, live, committed, correct ▸ cut, correct ▸ head,
+    correct ▸ floor, correct ▸ metadata⟩
 
 /-- Create enters the machine execution using a real Join receipt. The same
 keeper image can then vote in an election. -/

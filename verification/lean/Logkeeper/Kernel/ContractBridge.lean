@@ -206,6 +206,27 @@ theorem committed_seal_projection {g : Genesis} {s : System Logkeeper.Contract.B
   obtain ⟨owner, seed, issued, binds⟩ := committed_seal_owner reached committed epoch size proposal tenure included
   exact ⟨owner, seed, issued, binds, projectSeal_exact reached epoch size proposal tenure last issued binds⟩
 
+/-- Installing the ballot adds authority at the inherited cut. The records,
+floor, and terminal size remain those of that cut. -/
+theorem project_own_seal_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
+    (reached : Reachable g s) (history : List (Entry Logkeeper.Contract.Bytes)) (floor : Lsn)
+    (installed : s.seed b = some (history ++ [.link (ownSeal b history)])) :
+    projectLive s (history ++ [.link (ownSeal b history)]) floor =
+      {projectLive s history floor with sealed := some (b.epoch, holder b)} := by
+  have sameRecords : projectRecords 0 (history ++ [.link (ownSeal b history)]) = projectRecords 0 history := by
+    rw [projectRecords_append]
+    exact List.append_nil _
+  have ended : endSize (links (history ++ [.link (ownSeal b history)])) = endSize (links history) := by
+    rw [links_append, endSize_append]
+    exact Option.or_none
+  have last : latestSeal (history ++ [.link (ownSeal b history)]) =
+      some (.seal b.epoch (records history).length b.proposal b.tenure) := by
+    simp [latestSeal, links, Entry.link?, ownSeal]
+  have ballot : (Link.seal b.epoch (records history).length b.proposal b.tenure).isSeal b = true := by
+    simp [Link.isSeal]
+  have authority := projectSeal_exact reached b.epoch (records history).length b.proposal b.tenure last installed ballot
+  simp only [projectLive, sameRecords, ended, authority]
+
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) :
@@ -250,7 +271,47 @@ theorem project_linearizable_view {g : Genesis} {s : System Logkeeper.Contract.B
   exact ⟨size, retainedFloor, viewEpoch.trans epoch.symm, reportedTenure, authority, ended,
     congrArg some (bytes.trans room.symm)⟩
 
+/-- A page of a committed cut admits the exact requested byte slice, including
+the terminal size when the cut contains End. -/
+theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (session : Logkeeper.Contract.Session)
+    (installed : List (Nat × Logkeeper.Contract.Holder)) (floor start maxEntries : Lsn)
+    (positive : 0 < floor) (floorFits : floor ≤ (records history).length + 1) (available : floor ≤ start) :
+    let head := (records history).length
+    let ended := (endSize (links history)).isSome
+    let page := ((((records history).drop (start - 1)).take maxEntries).zipIdx start).map Prod.swap
+    Logkeeper.Contract.Spec.permits (.live (projectLive s history floor)) installed session (.read start maxEntries)
+      (.ok (.page ⟨head, floor, ended, page⟩)) = true := by
+  have terminal : endSize (links history) = none ∨
+      endSize (links history) = some (records history).length := by
+    cases ended : endSize (links history) with
+    | none => exact .inl rfl
+    | some size => exact .inr (congrArg some (committed_end_head reached committed ended).symm)
+  have floorPositive : 1 ≤ floor := positive
+  have content := page_projection_exact history 0 start maxEntries (Nat.lt_of_lt_of_le positive available)
+  simp [Logkeeper.Contract.Spec.permits, Logkeeper.Contract.Spec.shadowBounds, projectLive,
+    Logkeeper.Contract.Live.head, records_projection_length, Nat.ble_eq, floorPositive, floorFits, available,
+    terminal, content]
+
 end SealProjection
+
+theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (view : Observe.View)
+    (projection : frame.before.state.stream = .live live)
+    (exactView : projectView view = Logkeeper.Contract.Spec.view live frame.work.call.session)
+    (op : frame.work.call.op = .obs (.head .linearizable))
+    (returned : frame.work.call.result = .ok (.view (projectView view)))
+    (acknowledged : Logkeeper.Contract.ackLower x.calls frame.work.call ≤ view.head)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have covers : Logkeeper.Contract.observationAck x.calls frame.work.call (.head .linearizable) = true := by
+    simpa [Logkeeper.Contract.observationAck, returned, projectView, Nat.ble_eq] using acknowledged
+  have permits : Logkeeper.Contract.Spec.permits frame.before.state.stream frame.before.state.installed
+      frame.work.call.session (.head .linearizable) frame.work.call.result = true := by
+    simp [Logkeeper.Contract.Spec.permits, projection, returned, exactView]
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, covers, permits, Logkeeper.Contract.guarded, inert]
 
 /-- The public driver may report a definite Seal fence after a confirmed
 publication supplies the excluding ballot. -/
