@@ -53,13 +53,16 @@ def guard : Guard → Logkeeper.Contract.Guard
 def limits (params : Params) : Logkeeper.Contract.Limits :=
   ⟨params.maxRecordBytes, params.maxBatchBytes, params.quotaBytes⟩
 
+private def advanceEpoch (epoch : Nat) : Entry Logkeeper.Contract.Bytes → Nat
+  | .link (.seal next _ _ _) => next
+  | _ => epoch
+
 /-- Links update the epoch of subsequent records without consuming an LSN. -/
 def projectRecords (epoch : Nat) :
     List (Entry Logkeeper.Contract.Bytes) → List Logkeeper.Contract.Record
   | [] => []
   | .record bytes :: rest => (epoch, bytes) :: projectRecords epoch rest
-  | .link (.seal next _ _ _) :: rest => projectRecords next rest
-  | .link _ :: rest => projectRecords epoch rest
+  | .link link :: rest => projectRecords (advanceEpoch epoch (.link link)) rest
 
 theorem records_projection_exact (entries : List (Entry Logkeeper.Contract.Bytes)) (epoch : Nat) :
     (projectRecords epoch entries).map Prod.snd = records entries := by
@@ -89,6 +92,29 @@ theorem records_projection_length (history : List (Entry Logkeeper.Contract.Byte
     (projectRecords epoch history).length = (records history).length := by
   rw [← records_projection_exact history epoch, List.length_map]
 
+private theorem projectRecords_append (basis tail : List (Entry Logkeeper.Contract.Bytes)) (epoch : Nat) :
+    projectRecords epoch (basis ++ tail) =
+      projectRecords epoch basis ++ projectRecords (basis.foldl advanceEpoch epoch) tail := by
+  induction basis generalizing epoch with
+  | nil => rfl
+  | cons entry rest ih =>
+      cases entry <;> simp only [List.cons_append, List.foldl_cons, projectRecords, advanceEpoch, ih]
+
+private theorem folded_epoch_is_latest (history : List (Entry Logkeeper.Contract.Bytes)) (epoch : Nat) :
+    history.foldl advanceEpoch epoch = ((latestSeal history).map Link.epoch).getD epoch := by
+  induction history generalizing epoch with
+  | nil => rfl
+  | cons entry rest ih =>
+      cases entry with
+      | record => exact ih epoch
+      | link marker =>
+          rw [List.foldl_cons, ih]
+          have last : latestSeal (.link marker :: rest) = (latestSeal rest).or
+              (match marker with | .seal .. => some marker | _ => none) := by
+            cases marker <;> simp [latestSeal, links, Entry.link?]
+          rw [last]
+          cases latestSeal rest <;> cases marker <;> rfl
+
 /-- Contract read pages use the same record slice and add one-based LSN labels. -/
 theorem page_projection_exact (history : List (Entry Logkeeper.Contract.Bytes)) (epoch start max : Nat)
     (positive : 0 < start) :
@@ -111,6 +137,23 @@ theorem retained_bytes_project [PayloadSize Logkeeper.Contract.Bytes]
   simp only [sizeAgrees]
 
 open _root_.Logkeeper.Kernel.System
+
+/-- Appending at the current Seal attributes the new bytes to that ballot,
+while keeping the original epochs on the adopted records. -/
+theorem project_appended_records [PayloadSize Logkeeper.Contract.Bytes]
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
+    {seed history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (installed : s.seed b = some seed) (afterSeal : seed <+: history) (issued : history <+: s.issued b)
+    (bytes : List Logkeeper.Contract.Bytes) :
+    projectRecords 0 (history ++ bytes.map Entry.record) =
+      projectRecords 0 history ++ bytes.map (b.epoch, ·) := by
+  obtain ⟨_, latest⟩ := latest_seal_of_seeded_prefix reached installed afterSeal issued
+  rw [projectRecords_append, folded_epoch_is_latest, latest]
+  change projectRecords 0 history ++ projectRecords b.epoch (bytes.map Entry.record) = _
+  congr 1
+  induction bytes with
+  | nil => rfl
+  | cons first rest ih => simp only [List.map_cons, projectRecords, ih]
 
 section SealProjection
 

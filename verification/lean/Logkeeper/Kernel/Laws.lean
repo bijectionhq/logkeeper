@@ -2628,6 +2628,41 @@ def latestSeal (history : List (Entry Payload)) : Option Link :=
     | .seal .. => true
     | _ => false
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem latest_seal_shape {history : List (Entry Payload)} {link : Link}
+    (selected : latestSeal history = some link) :
+    ∃ epoch size proposal tenure, link = .seal epoch size proposal tenure := by
+  have sealLink := List.find?_some selected
+  cases link with
+  | «seal» epoch size proposal tenure => exact ⟨epoch, size, proposal, tenure, rfl⟩
+  | reconfigure | end_ => contradiction
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem System.ValidHistory.latest_seal_epoch {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) : (latestSeal history).map Link.epoch = chainEpoch (links history) := by
+  induction valid with
+  | empty => rfl
+  | @append history entry earlier admitted prior =>
+      cases entry with
+      | record payload =>
+          have noLink : links (history ++ [Entry.record payload]) = links history := by
+            rw [links_append]
+            exact List.append_nil _
+          simpa only [latestSeal, noLink] using prior
+      | link marker =>
+          have tail : chainEpoch (links (history ++ [Entry.link marker])) = some marker.epoch := by
+            simp [chainEpoch, links, Entry.link?]
+          rw [tail]
+          cases marker with
+          | «seal» => simp [latestSeal, links, Entry.link?, Link.epoch]
+          | reconfigure epoch size slot incoming zone rosterAt =>
+              have valid : ValidNext g history (.reconfigure epoch size slot incoming zone rosterAt) :=
+                of_decide_eq_true admitted
+              simpa [latestSeal, links_append, links, Entry.link?, Link.epoch] using prior.trans valid.2.1
+          | end_ epoch size =>
+              have valid : ValidNext g history (.end_ epoch size) := of_decide_eq_true admitted
+              simpa [latestSeal, links_append, links, Entry.link?, Link.epoch] using prior.trans valid.2.1
+
 def ViewMetadata (view : Observe.View) (history : List (Entry Payload)) (floor : Lsn) : Prop :=
   view.epoch = (latestSeal history).map Link.epoch ∧
     view.tenure = (latestSeal history).bind (fun link => match link with
@@ -3632,6 +3667,18 @@ theorem issued_epoch {g : Genesis} {s : System Payload} {b : Ballot}
           · simpa only [System.issue, replace, ite_eq_right same] using prior seeded
       | _ => exact prior seeded
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem no_seal_in_links {tail : List (Entry Payload)}
+    (clean : ∀ epoch size proposal tenure, Entry.link (.seal epoch size proposal tenure) ∉ tail)
+    (epoch size proposal : Nat) (tenure : Tenure) : Link.seal epoch size proposal tenure ∉ links tail := by
+  intro found
+  obtain ⟨entry, present, body⟩ := List.mem_filterMap.mp found
+  cases entry with
+  | record => simp [Entry.link?] at body
+  | link marker =>
+      have same : marker = .seal epoch size proposal tenure := Option.some.inj body
+      exact clean epoch size proposal tenure (same ▸ present)
+
 private theorem issued_seed_tail {g : Genesis} {s : System Payload} {b : Ballot}
     {seed : List (Entry Payload)} (reached : Reachable g s) (seeded : s.seed b = some seed) :
     ∃ tail, s.issued b = seed ++ tail ∧
@@ -3679,14 +3726,11 @@ theorem latest_seal_of_seeded_prefix {g : Genesis} {s : System Payload} {b : Bal
       | _ => false) = none := by
     apply List.find?_eq_none.mpr
     intro link found
-    obtain ⟨entry, present, body⟩ := List.mem_filterMap.mp (List.mem_reverse.mp found)
-    cases entry with
-    | record => simp [Entry.link?] at body
-    | link seen =>
-        obtain rfl : seen = link := Option.some.inj body
-        cases seen with
-        | «seal» epoch size proposal tenure => exact False.elim (clean _ _ _ _ (suffixPrefix.subset present))
-        | reconfigure | end_ => exact Bool.false_ne_true
+    cases link with
+    | «seal» epoch size proposal tenure =>
+        exact False.elim (no_seal_in_links clean epoch size proposal tenure
+          ((links_prefix suffixPrefix).subset (List.mem_reverse.mp found)))
+    | reconfigure | end_ => exact Bool.false_ne_true
   refine ⟨adopted, ?_⟩
   rw [latestSeal, links_append, List.reverse_append, List.find?_append, noSeal, seedShape,
     links_append, List.reverse_append]
@@ -4205,35 +4249,14 @@ private theorem issued_seals_in_seed {g : Genesis} {s : System Payload} (reached
     (b : Ballot) (epoch size proposal : Nat) (tenure : Tenure)
     (present : Link.seal epoch size proposal tenure ∈ links (s.issued b)) :
     ∃ seed, s.seed b = some seed ∧ Link.seal epoch size proposal tenure ∈ links seed := by
-  have trace := reached.2
-  clear reached
-  induction trace with
-  | refl => exact False.elim (List.not_mem_nil present)
-  | next _ edge prior =>
-      cases edge with
-      | sealDone ballot round fresh valid =>
-          by_cases same : b = ballot
-          · subst ballot
-            refine ⟨round.history, ?_, ?_⟩
-            · simp [System.finishSeal, System.replace]
-            · simpa only [System.finishSeal, System.replace, ite_true] using present
-          · have inherited := prior (by
-                simpa only [System.finishSeal, System.replace, ite_eq_right same] using present)
-            simpa only [System.finishSeal, System.replace, ite_eq_right same] using inherited
-      | issue ballot entry admitted =>
-          by_cases same : b = ballot
-          · subst ballot
-            simp only [System.issue, System.replace, ite_true, links_append, List.mem_append] at present
-            rcases present with old | new
-            · exact prior old
-            · cases entry with
-              | record => exact False.elim (List.not_mem_nil new)
-              | link link =>
-                  have equal := List.mem_singleton.mp new
-                  subst link
-                  exact False.elim admitted.2.2.2
-          · exact prior (by simpa only [System.issue, System.replace, ite_eq_right same] using present)
-      | _ => exact prior present
+  cases installed : s.seed b with
+  | none =>
+      rw [issued_only_after_seal reached b installed] at present
+      exact False.elim (List.not_mem_nil present)
+  | some seed =>
+      obtain ⟨tail, queue, clean⟩ := issued_seed_tail reached installed
+      rw [queue, links_append] at present
+      exact ⟨seed, rfl, (List.mem_append.mp present).resolve_right (no_seal_in_links clean epoch size proposal tenure)⟩
 
 private theorem issued_seal_owner {g : Genesis} {s : System Payload} (reached : Reachable g s)
     (ballot : Ballot) (epoch size proposal : Nat) (tenure : Tenure)
@@ -4289,5 +4312,42 @@ theorem seal_link_has_one_owner {g : Genesis} {s : System Payload} {a b : Ballot
   have epochA := (of_decide_eq_true markA).1
   have epochB := (of_decide_eq_true markB).1
   exact one_owner_per_epoch reached first second (epochA.symm.trans epochB)
+
+/-- Extending a verified committed cut preserves an excluding Seal. A later
+Seal either belongs to the same ballot or excludes at a strictly higher epoch. -/
+theorem committed_seal_exclusion_monotone {g : Genesis} {s : System Payload}
+    {known history seed : List (Entry Payload)} {prior requested : Ballot} {reference : Link}
+    (reached : Reachable g s) (committed : Committed g s history) (covered : known <+: history)
+    (listed : reference ∈ links known) (installed : s.seed prior = some seed)
+    (owns : reference.isSeal prior = true)
+    (excludes : requested.epoch < prior.epoch ∨ (requested.epoch = prior.epoch ∧ requested ≠ prior)) :
+    ∃ (current : Ballot) (sealed : List (Entry Payload)) (link : Link),
+      latestSeal history = some link ∧ s.seed current = some sealed ∧ link.isSeal current = true ∧
+      (requested.epoch < current.epoch ∨ (requested.epoch = current.epoch ∧ requested ≠ current)) := by
+  have referenceEpoch : reference.epoch = prior.epoch := by
+    cases reference with
+    | «seal» => exact (of_decide_eq_true owns).1
+    | reconfigure | end_ => contradiction
+  have valid := committed_valid reached committed
+  obtain ⟨latest, chainEpoch, progresses⟩ := final_epoch_bounds_links valid reference ((links_prefix covered).subset listed)
+  have exactEpoch := valid.latest_seal_epoch
+  rw [chainEpoch] at exactEpoch
+  cases chosen : latestSeal history with
+  | none => rw [chosen] at exactEpoch; contradiction
+  | some link =>
+      obtain ⟨epoch, size, proposal, tenure, rfl⟩ := latest_seal_shape chosen
+      have topEpoch : epoch = latest := by
+        rw [chosen] at exactEpoch
+        exact Option.some.inj exactEpoch
+      have member := List.mem_reverse.mp (List.mem_of_find?_eq_some chosen)
+      obtain ⟨current, currentSeed, seeded, winner⟩ := committed_seal_owner reached committed epoch size proposal tenure member
+      have ownerEpoch : epoch = current.epoch := (of_decide_eq_true winner).1
+      have higher : prior.epoch ≤ current.epoch := by rwa [referenceEpoch, ← topEpoch, ownerEpoch] at progresses
+      refine ⟨current, currentSeed, _, rfl, seeded, winner, ?_⟩
+      rcases Nat.lt_or_eq_of_le higher with strict | sameEpoch
+      · rcases excludes with earlier | ⟨equal, _⟩
+        · exact .inl (Nat.lt_trans earlier strict)
+        · exact .inl (equal ▸ strict)
+      · exact one_owner_per_epoch reached installed seeded sameEpoch ▸ excludes
 
 end Logkeeper.Kernel.System
