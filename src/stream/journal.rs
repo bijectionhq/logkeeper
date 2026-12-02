@@ -17,6 +17,22 @@ use journal_history::{
 use super::wire::{KeeperId, Refusal, Reply, Request, Transport};
 use super::{repair, transport, writer::Writer};
 
+const POSSESSION_DOMAIN: &[u8] = b"logkeeper/possession\0";
+
+fn possession_message(keeper: KeeperId, key: &[u8; 32]) -> Vec<u8> {
+    [POSSESSION_DOMAIN, &keeper.0.to_be_bytes(), key].concat()
+}
+
+/// Prove possession of this keeper's enrollment key to the journal tool.
+pub fn sign_possession(keeper: KeeperId, signer: &Signer) -> [u8; 64] {
+    signer.sign(&possession_message(keeper, &signer.public_key()))
+}
+
+/// Check possession against the keeper and history key named in enrollment.
+pub fn verify_possession(keeper: KeeperId, key: &[u8; 32], signature: &[u8; 64]) -> bool {
+    journal_history::verify_signature(key, &possession_message(keeper, key), signature)
+}
+
 /// What a keeper signs to show that it holds the history key of the member
 /// it enrolls: its admission before the journal's first link.
 pub fn admission(member: Member) -> Statement {
@@ -248,4 +264,155 @@ where
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Bootstrap and enrollment for the authenticated kernel journal.
+pub mod kernel {
+    use std::{collections::BTreeSet, io, time::Duration};
+
+    use futures::future::try_join_all;
+    use journal_history::{
+        JournalId, KeeperId, Signer,
+        attest::{Anchor, RosterEntry},
+        kernel::{Genesis, Member, Params},
+    };
+
+    use crate::stream::kwire::{JoinRole, KReply, KRequest, Reply, Request, Transport};
+
+    use super::{invalid, retry, sign_possession, verify_possession};
+
+    /// Enrollment is authenticated by the node transport and binds the history
+    /// key named in the response to a proof of possession in its own domain.
+    pub fn enrollment(
+        keeper: KeeperId,
+        signer: &Signer,
+        attestation: Option<[u8; 32]>,
+        zone: &str,
+    ) -> io::Result<Reply> {
+        let key = signer.public_key();
+        if keeper.0 == 0 || !valid_zone(zone) || attestation == Some(key) {
+            return Err(invalid("invalid kernel keeper enrollment"));
+        }
+        Ok(Reply::Enrollment {
+            entry: RosterEntry {
+                member: Member { keeper, key },
+                zone: zone.to_owned(),
+                attestation,
+            },
+            possession: sign_possession(keeper, signer),
+        })
+    }
+
+    pub async fn enrolled(transport: &dyn Transport, keeper: KeeperId) -> io::Result<RosterEntry> {
+        let reply = transport
+            .call(keeper, Request::Enrollment)
+            .await
+            .map_err(transport_error)?;
+        match reply {
+            Reply::Enrollment { entry, possession }
+                if entry.member.keeper == keeper
+                    && keeper.0 != 0
+                    && valid_zone(&entry.zone)
+                    && entry.attestation != Some(entry.member.key)
+                    && verify_possession(keeper, &entry.member.key, &possession) =>
+            {
+                Ok(entry)
+            }
+            Reply::Refused(crate::stream::kwire::Refusal::Unauthorized) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keeper refused enrollment",
+            )),
+            Reply::Refused(crate::stream::kwire::Refusal::Busy) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "keeper enrollment is busy",
+            )),
+            _ => Err(invalid("keeper enrollment does not verify")),
+        }
+    }
+
+    /// Verify every bootstrap keeper before asking any of them to create the
+    /// journal. The same genesis is sent to every member.
+    pub async fn init(
+        transport: &dyn Transport,
+        keepers: &[KeeperId],
+        journal: JournalId,
+        params: Params,
+        deadline: Duration,
+    ) -> io::Result<Anchor> {
+        if keepers.len() != usize::from(params.n)
+            || keepers.contains(&KeeperId(0))
+            || keepers.iter().collect::<BTreeSet<_>>().len() != keepers.len()
+        {
+            return Err(invalid(
+                "bootstrap routes must name each keeper exactly once",
+            ));
+        }
+        let until = tokio::time::Instant::now() + deadline;
+        tokio::time::timeout_at(until, async {
+            let entries = try_join_all(
+                keepers
+                    .iter()
+                    .map(|&keeper| retry(until, move || enrolled(transport, keeper))),
+            )
+            .await?;
+            let anchor = Anchor::new(journal, params, entries).map_err(io::Error::other)?;
+            let genesis = anchor.genesis();
+            try_join_all(
+                keepers
+                    .iter()
+                    .map(|&keeper| retry(until, move || join(transport, keeper, genesis))),
+            )
+            .await?;
+            Ok(anchor)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "journal init timed out"))?
+    }
+
+    async fn join(
+        transport: &dyn Transport,
+        keeper: KeeperId,
+        genesis: &Genesis,
+    ) -> io::Result<()> {
+        let stream = genesis.stream_id().map_err(io::Error::other)?;
+        let request = Request::kernel(
+            stream,
+            KRequest::Join {
+                genesis: genesis.clone(),
+                role: JoinRole::Create,
+            },
+        );
+        match transport
+            .call(keeper, request)
+            .await
+            .map_err(transport_error)?
+        {
+            Reply::Kernel {
+                kernel: KReply::Joined,
+                ..
+            } => Ok(()),
+            Reply::Kernel {
+                kernel: KReply::Unauthorized,
+                ..
+            } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keeper refused journal creation",
+            )),
+            Reply::Kernel {
+                kernel: KReply::Busy,
+                ..
+            } => Err(io::Error::new(io::ErrorKind::WouldBlock, "keeper is busy")),
+            reply => Err(invalid(&format!(
+                "unexpected kernel journal Join reply {reply:?}"
+            ))),
+        }
+    }
+
+    fn valid_zone(zone: &str) -> bool {
+        !zone.is_empty() && zone.len() <= usize::from(u8::MAX)
+    }
+
+    fn transport_error(error: crate::stream::kwire::TransportError) -> io::Error {
+        io::Error::other(format!("kernel keeper delivery failed: {error:?}"))
+    }
 }
