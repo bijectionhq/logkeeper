@@ -457,6 +457,17 @@ private theorem refusal_none_open (h : Holder.State Payload) (first : Lsn) (batc
       simp only [dropped, nonempty, ended] at accepted
       repeat' first | contradiction | split at accepted
 
+private def submitKernel (s : System Payload) (before after : Holder.State Payload) : System Payload :=
+  issueRecords s before.ballot (records (after.issued.drop before.issued.length))
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem records_of_issued (payloads : List Payload) : records (payloads.map Entry.record) = payloads := by
+  induction payloads with
+  | nil => rfl
+  | cons first rest ih =>
+      change first :: records (rest.map Entry.record) = first :: rest
+      rw [ih]
+
 /-- An admitted submission issues just its new records. Every element of the
 batch is represented by its own atomic issue step before an Accept can send it. -/
 theorem holder_submit_refines {g : Genesis} {driver : HolderDriver Payload}
@@ -464,35 +475,51 @@ theorem holder_submit_refines {g : Genesis} {driver : HolderDriver Payload}
     (inheritedFits : driver.holder.inheritedCut ≤ driver.holder.issued.length)
     (ticket : Nat) (first : Lsn) (batch : List Payload) :
     let nextHolder := (Holder.submit driver.holder ticket first batch).1
-    ∃ next, Steps g driver.kernel next ∧ HolderEvidence g next nextHolder := by
+    let after := submitKernel driver.kernel driver.holder nextHolder
+    Steps g driver.kernel after ∧ HolderEvidence g after nextHolder := by
   let h := driver.holder
-  change ∃ next, Steps g driver.kernel next ∧ HolderEvidence g next (Holder.submit h ticket first batch).1
+  have stayed : submitKernel driver.kernel h h = driver.kernel := by
+    simp [submitKernel, issueRecords, records]
+  dsimp only
   unfold Holder.submit
   split
-  · exact ⟨_, .refl _, proof⟩
+  · rw [show submitKernel driver.kernel h h = driver.kernel from stayed]
+    exact ⟨.refl _, proof⟩
   · split
-    · split <;> exact ⟨_, .refl _, proof⟩
+    · split <;>
+        rw [show submitKernel driver.kernel h h = driver.kernel from stayed] <;> exact ⟨.refl _, proof⟩
     · rename_i permitted
       have accepted : Holder.refusal h first batch = none := by
         cases refusal : Holder.refusal h first batch with
         | none => rfl
         | some reason => exact False.elim (permitted reason refusal)
       split
-      · exact ⟨_, .refl _, proof⟩
+      · rw [show submitKernel driver.kernel h h = driver.kernel from stayed]
+        exact ⟨.refl _, proof⟩
       · let added := batch.drop (Holder.head h + 1 - first)
+        let next := issueRecords driver.kernel h.ballot added
+        let actual := issueRecords driver.kernel h.ballot
+          (records ((h.issued ++ added.map Entry.record).drop h.issued.length))
+        have exactSystem : actual = next := by
+          simp [actual, records_of_issued, next]
+        change Steps g driver.kernel actual ∧ HolderEvidence g actual _
+        rw [exactSystem]
         have queue : driver.kernel.issued h.ballot = h.issued := proof.issued
-        have updates : ∃ next, Steps g driver.kernel next ∧
+        have updates : Steps g driver.kernel next ∧
             next.issued h.ballot = h.issued ++ added.map Entry.record ∧
             next.seed = driver.kernel.seed ∧ next.delivered = driver.kernel.delivered := by
           by_cases empty : added = []
-          · exact ⟨_, .refl _, by simp [queue, empty], rfl, rfl⟩
+          · have noChange : next = driver.kernel := by simp [next, issueRecords, empty]
+            rw [noChange]
+            exact ⟨.refl _, by simp [queue, empty], rfl, rfl⟩
           · have writer := refusal_none_writer h first batch accepted
             have openHistory := refusal_none_open h first batch accepted empty
             obtain ⟨steps, exactQueue, installed, delivered⟩ :=
               issueRecords_refines (g := g) proof.seeded writer (queue ▸ openHistory) added
-            exact ⟨_, steps, by rw [exactQueue, queue], installed, delivered⟩
-        obtain ⟨next, steps, exactQueue, installed, delivered⟩ := updates
-        refine ⟨next, steps, proof.genesis, exactQueue, ?_, proof.floor, ?_, ?_, ?_, ?_⟩
+            exact ⟨steps, by rw [show next.issued h.ballot = driver.kernel.issued h.ballot ++
+              added.map Entry.record from exactQueue, queue], installed, delivered⟩
+        obtain ⟨steps, exactQueue, installed, delivered⟩ := updates
+        refine ⟨steps, proof.genesis, exactQueue, ?_, proof.floor, ?_, ?_, ?_, ?_⟩
         · rw [installed]
           exact proof.seeded
         · obtain ⟨b, age, chosen⟩ := proof.inherited
@@ -1172,5 +1199,845 @@ theorem holder_accept_updates_lane (holder : Holder.State Payload) (keeper : Kee
     | none => _) = _
   rw [pending]
   simp [covered, markAccepted, normal]
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- A matched reply preserves the holder's issue queue and substitutes
+durable receipt evidence for the advanced acceptance and publication bounds. -/
+theorem holder_accept_preserves_publication {g : Genesis} {s : System Payload}
+    {holder : Holder.State Payload} {d : Delivery Payload} {seed entries : List (Entry Payload)}
+    {keeper : KeeperId} {rpc start cut floor len : Nat}
+    (reached : Reachable g s) (prior : HolderPublication g s holder)
+    (seeded : s.seed holder.ballot = some seed) (sealCut : holder.sealCut = seed.length)
+    (normal : holder.moving = .idle)
+    (notRenewal : (holder.lanes keeper).promiseFlight ≠ some rpc)
+    (pending : (holder.lanes keeper).flight = some (rpc, ⟨start, start + entries.length, cut, floor⟩))
+    (recorded : d ∈ s.delivered) (route : d.message.context.keeper = keeper)
+    (request : d.message.request = .accept holder.ballot start entries cut floor)
+    (received : d.answer = .accepted len) (stored : start + entries.length ≤ len)
+    (within : cut ≤ start + entries.length) :
+    HolderPublication g s (Holder.receive holder rpc keeper (some (.accepted len))).1 := by
+  let stop := start + entries.length
+  let flight : Holder.AcceptFlight := ⟨start, stop, cut, floor⟩
+  let after := {holder with lanes := Outcome.put holder.lanes keeper (markAccepted (holder.lanes keeper) rpc flight)}
+  have actual := holder_accept_updates_lane holder keeper rpc len flight normal notRenewal pending stored
+  rw [actual]
+  change HolderPublication g s after
+  have copies := holder_matched_accept_copy reached prior.toHolderEvidence recorded route request received stored within
+  obtain ⟨image, _, issued, length, _⟩ := accepted_delivery_receipt reached recorded request received
+  have fits : stop ≤ holder.issued.length := by
+    rw [← prior.issued]
+    exact Nat.le_trans (length ▸ stored) issued.length_le
+  have exactLane : after.lanes keeper = markAccepted (holder.lanes keeper) rpc flight := by
+    simp [after, Outcome.put]
+  have otherLane (k : KeeperId) (other : k ≠ keeper) : after.lanes k = holder.lanes k := by
+    simp [after, Outcome.put, other]
+  have acked : (after.lanes keeper).acked = max (holder.lanes keeper).acked stop := by
+    rw [exactLane]
+    rfl
+  have published : (after.lanes keeper).published = max (holder.lanes keeper).published cut := by
+    rw [exactLane]
+    rfl
+  refine ⟨⟨prior.genesis, prior.issued, prior.seeded, prior.floor, prior.inherited, ?_, ?_, ?_⟩, ?_⟩
+  · intro k
+    by_cases same : k = keeper
+    · subst k
+      rw [acked]
+      exact Nat.max_le.mpr ⟨prior.bounds keeper, fits⟩
+    · rw [otherLane k same]
+      exact prior.bounds k
+  · intro member positive
+    by_cases same : member.keeper = keeper
+    · rw [same, acked] at positive ⊢
+      by_cases smaller : stop ≤ (holder.lanes keeper).acked
+      · rw [Nat.max_eq_left smaller] at positive ⊢
+        simpa only [same] using prior.anchors member (by simpa only [same] using positive)
+      · rw [Nat.max_eq_right (Nat.le_of_not_ge smaller)]
+        obtain ⟨id, key⟩ := member
+        change id = keeper at same
+        subst id
+        exact (copies key).1
+    · rw [otherLane member.keeper same] at positive ⊢
+      exact prior.anchors member positive
+  · intro member positive
+    by_cases same : member.keeper = keeper
+    · by_cases smaller : stop ≤ (holder.lanes keeper).acked
+      · have kept : Holder.voteLength after member.keeper = Holder.voteLength holder member.keeper := by
+          simp only [Holder.voteLength, show after.sealCut = holder.sealCut from rfl, same, acked,
+            Nat.max_eq_left smaller]
+        rw [kept] at positive ⊢
+        exact prior.votes member positive
+      · have advanced : (after.lanes member.keeper).acked = stop := by
+          rw [same, acked, Nat.max_eq_right (Nat.le_of_not_ge smaller)]
+        have entered : holder.sealCut ≤ stop := by
+          by_cases enough : holder.sealCut ≤ stop
+          · exact enough
+          · simp only [Holder.voteLength, show after.sealCut = holder.sealCut from rfl, advanced,
+              ite_eq_right enough, Nat.lt_irrefl] at positive
+        have voted := accepted_receipt_votes reached recorded request received seeded
+          (Nat.le_trans (sealCut ▸ entered) stored)
+        obtain ⟨log, exactVote, order, logLen⟩ := voted
+        refine ⟨log, ⟨d, recorded, (route.trans same.symm) ▸ exactVote⟩, ?_⟩
+        simp only [Holder.voteLength, show after.sealCut = holder.sealCut from rfl, advanced,
+          ite_eq_left entered, show after.issued = holder.issued from rfl]
+        rw [← prior.issued]
+        exact List.prefix_of_prefix_length_le (List.take_prefix _ _) order
+          (Nat.le_trans (List.length_take_le _ _) (logLen ▸ stored))
+    · have kept : Holder.voteLength after member.keeper = Holder.voteLength holder member.keeper := by
+        simp only [Holder.voteLength, show after.sealCut = holder.sealCut from rfl, otherLane _ same]
+      rw [kept] at positive ⊢
+      exact prior.votes member positive
+  · intro member positive
+    by_cases same : member.keeper = keeper
+    · rw [same, published] at positive ⊢
+      by_cases smaller : cut ≤ (holder.lanes keeper).published
+      · rw [Nat.max_eq_left smaller] at positive ⊢
+        simpa only [same] using prior.cuts member (by simpa only [same] using positive)
+      · rw [Nat.max_eq_right (Nat.le_of_not_ge smaller)]
+        obtain ⟨id, key⟩ := member
+        change id = keeper at same
+        subst id
+        exact (copies key).2
+    · rw [otherLane member.keeper same] at positive ⊢
+      exact prior.cuts member positive
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type}
+
+structure ImplState (Payload : Type) where
+  kernel : System Payload
+  transport : DriverTransport Payload
+  holders : Ballot → Option (Holder.State Payload) := fun _ => none
+  elections : Nat → Option (Seal.State Payload) := fun _ => none
+  observers : Nat → Option Observe.State := fun _ => none
+  writers : List (WriterEvent Nat Nat) := []
+
+def abs (state : ImplState Payload) : System Payload := state.kernel
+
+variable [DecidableEq Payload] [PayloadSize Payload]
+
+structure HolderAt (g : Genesis) (kernel : System Payload) (b : Ballot) (holder : Holder.State Payload) : Prop where
+  ballot : holder.ballot = b
+  publication : HolderPublication g kernel holder
+  seed : ∃ seed, kernel.seed holder.ballot = some seed ∧ holder.sealCut = seed.length
+  inheritedFits : holder.inheritedCut ≤ holder.issued.length
+  publishedFits : ∀ keeper, (holder.lanes keeper).published ≤ holder.issued.length
+
+structure Inv (g : Genesis) (state : ImplState Payload) : Prop where
+  reachable : Reachable g (abs state)
+  transport : state.transport.Sound (abs state)
+  holders : ∀ b h, state.holders b = some h → HolderAt g (abs state) b h
+  writers : WriterDiscipline state.writers
+
+def ImplState.initial : ImplState Payload := ⟨System.initial, {}, fun _ => none, fun _ => none, fun _ => none, []⟩
+
+theorem impl_initial_inv {g : Genesis} (formed : g.WellFormed) : Inv g (ImplState.initial : ImplState Payload) :=
+  ⟨⟨formed, .refl _⟩, ⟨.nil, fun _ pending => False.elim (List.not_mem_nil pending)⟩,
+    fun _ _ absent => by contradiction,
+    ⟨fun _ appears => False.elim (List.not_mem_nil appears),
+      fun appears => False.elim (List.not_mem_nil appears)⟩⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem HolderEvidence.carry {g : Genesis} {s t : System Payload}
+    {h : Holder.State Payload} (evidence : HolderEvidence g s h)
+    (queue : t.issued h.ballot = s.issued h.ballot)
+    (seed : t.seed h.ballot = s.seed h.ballot)
+    (receipts : s.delivered ⊆ t.delivered) : HolderEvidence g t h := by
+  refine ⟨evidence.genesis, queue.trans evidence.issued, seed.symm ▸ evidence.seeded,
+    evidence.floor, ?_, evidence.bounds, ?_, ?_⟩
+  · obtain ⟨b, compatible, committed⟩ := evidence.inherited
+    exact ⟨b, compatible, chosen_of_deliveries receipts committed⟩
+  · intro member positive
+    exact accepted_copy_preserved (evidence.anchors member positive) receipts
+  · intro member positive
+    obtain ⟨log, ⟨d, recorded, voted⟩, covered⟩ := evidence.votes member positive
+    exact ⟨log, ⟨d, receipts recorded, voted⟩, covered⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem PublishedCopy.retained {s t : System Payload} {ballot : Ballot}
+    {member : Member} {history : List (Entry Payload)} (held : PublishedCopy s ballot member history)
+    (received : s.delivered ⊆ t.delivered) : PublishedCopy t ballot member history := by
+  obtain ⟨d, recorded, accepted, image, live, through⟩ := held
+  exact ⟨d, received recorded, accepted, image, live, through⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem HolderAt.carry {g : Genesis} {s t : System Payload} {b : Ballot}
+    {holder : Holder.State Payload} (ready : HolderAt g s b holder)
+    (queue : t.issued holder.ballot = s.issued holder.ballot)
+    (seed : t.seed holder.ballot = s.seed holder.ballot)
+    (received : s.delivered ⊆ t.delivered) : HolderAt g t b holder := by
+  exact ⟨ready.ballot,
+    ⟨ready.publication.toHolderEvidence.carry queue seed received,
+      fun member positive => (ready.publication.cuts member positive).retained received⟩,
+    seed.symm ▸ ready.seed, ready.inheritedFits, ready.publishedFits⟩
+
+inductive NetworkEvent (Payload : Type) where
+  | deliver (packet : TaggedRequest Payload)
+  | drop (packet : TaggedRequest Payload)
+  | duplicate (packet : TaggedRequest Payload)
+  | spend (reply : TaggedReply Payload)
+  | restart
+  | lose (member : Member)
+  | wipe (keeper : KeeperId)
+
+def NetworkEvent.enabled (state : ImplState Payload) : NetworkEvent Payload → Prop
+  | .deliver packet | .drop packet | .duplicate packet => packet ∈ state.transport.pending
+  | .spend reply => reply ∈ state.transport.replies
+  | _ => True
+
+def ImplState.networkStep (state : ImplState Payload) : NetworkEvent Payload → ImplState Payload
+  | .deliver packet =>
+      { state with
+        kernel := state.kernel.deliver packet.message
+        transport := state.transport.deliver state.kernel packet }
+  | .drop packet =>
+      { state with
+        kernel := state.kernel.drop packet.message
+        transport := state.transport.removeRequest packet }
+  | .duplicate packet =>
+      { state with
+        kernel := state.kernel.send packet.message
+        transport := state.transport.send packet }
+  | .spend reply => {state with transport := state.transport.spend reply}
+  | .restart => state
+  | .lose member => {state with kernel := state.kernel.lose member}
+  | .wipe keeper => {state with kernel := state.kernel.wipe keeper}
+
+private theorem network_abstract_step {g : Genesis} {state : ImplState Payload}
+    (tracks : state.transport.Sound state.kernel) (event : NetworkEvent Payload)
+    (enabled : event.enabled state) :
+    Next g (abs state) (abs (state.networkStep event)) := by
+  cases event with
+  | deliver packet => exact .deliver packet.message (tracks.request_pending enabled)
+  | drop packet => exact .drop packet.message (tracks.request_pending enabled)
+  | duplicate packet => exact .dup packet.message (tracks.request_pending enabled)
+  | spend | restart => exact .restart _
+  | lose member => exact .lose member
+  | wipe keeper => exact .wipe keeper
+
+private theorem network_tracks {state : ImplState Payload}
+    (tracks : state.transport.Sound state.kernel) (event : NetworkEvent Payload)
+    (enabled : event.enabled state) :
+    (state.networkStep event).transport.Sound (abs (state.networkStep event)) := by
+  cases event with
+  | deliver packet => exact tracks.deliver packet enabled
+  | drop packet => exact tracks.removeRequest packet enabled
+  | duplicate packet => exact tracks.send packet
+  | spend reply => exact tracks.spend reply
+  | restart => exact tracks
+  | lose | wipe => exact ⟨tracks.requests, tracks.recorded⟩
+
+theorem impl_network_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (event : NetworkEvent Payload) (enabled : event.enabled state) :
+    let after := state.networkStep event
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let after := state.networkStep event
+  have reached := network_abstract_step (g := g) safe.transport event enabled
+  refine ⟨⟨⟨safe.reachable.1, .next safe.reachable.2 reached⟩,
+    network_tracks safe.transport event enabled, ?_, ?_⟩, .next (.refl _) reached⟩
+  · intro b holder installed
+    have same : after.holders b = state.holders b := by cases event <;> rfl
+    have prior := safe.holders b holder (same.symm.trans installed)
+    exact prior.carry (by cases event <;> rfl) (by cases event <;> rfl) reached.deliveries_mono
+  · cases event <;> exact safe.writers
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type}
+
+private def tagHolderSend (actor : Nat) (ctx : Ctx) : Holder.Effect Payload → Option (TaggedRequest Payload)
+  | .send rpc keeper request => if keeper = ctx.keeper then some ⟨⟨actor, rpc⟩, ⟨request, ctx⟩⟩ else none
+  | _ => none
+
+private theorem tag_projects_send (actor : Nat) (ctx : Ctx) (effect : Holder.Effect Payload) :
+    (tagHolderSend actor ctx effect).map TaggedRequest.message = deliverable ctx effect := by
+  cases effect with
+  | send rpc keeper request =>
+      simp only [tagHolderSend, deliverable]
+      split <;> rfl
+  | resolve | moveDone => rfl
+
+private theorem drive_packet_sound (state : ImplState Payload) (holder : Holder.State Payload)
+    (actor : Nat) (ctx : Ctx) (limit : Nat) (tracks : state.transport.Sound state.kernel) :
+    let packet := (Holder.drive holder ctx.keeper limit).2.head?.bind (tagHolderSend actor ctx)
+    let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+    let network := (packet.map state.transport.send).getD state.transport
+    network.Sound (driver.drive ctx limit).kernel := by
+  let effect := (Holder.drive holder ctx.keeper limit).2.head?
+  let packet := effect.bind (tagHolderSend actor ctx)
+  let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+  have sent : packet.map TaggedRequest.message = effect.bind (deliverable ctx) := by
+    cases choice : effect <;> simp [packet, choice, tag_projects_send]
+  change ((packet.map state.transport.send).getD state.transport).Sound
+    (match effect.bind (deliverable ctx) with
+    | none => state.kernel
+    | some message => state.kernel.send message)
+  rw [← sent]
+  cases packet with
+  | none => exact tracks
+  | some packet => exact tracks.send packet
+
+def ImplState.holderDrive (state : ImplState Payload) (actor : Nat) (ballot : Ballot)
+    (holder : Holder.State Payload) (ctx : Ctx) (maxEntries : Nat) : ImplState Payload :=
+  let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+  let after := driver.drive ctx maxEntries
+  let packet := (Holder.drive holder ctx.keeper maxEntries).2.head?.bind (tagHolderSend actor ctx)
+  { state with
+    kernel := after.kernel
+    holders := System.replace state.holders ballot (some after.holder)
+    transport := (packet.map state.transport.send).getD state.transport }
+
+private theorem drive_keeps_published (holder : Holder.State Payload) (target member : KeeperId)
+    (maxEntries : Nat) :
+    ((Holder.drive holder target maxEntries).1.lanes member).published = (holder.lanes member).published := by
+  dsimp only [Holder.drive]
+  split
+  · rfl
+  · split
+    · rfl
+    · by_cases same : member = target
+      · subst member
+        simp [Outcome.put]
+      · simp [Outcome.put, same]
+
+variable [DecidableEq Payload] [PayloadSize Payload]
+
+theorem impl_holder_drive_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (ballot : Ballot) (holder : Holder.State Payload)
+    (present : state.holders ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
+    let after := state.holderDrive actor ballot holder ctx maxEntries
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  have active := safe.holders ballot holder present
+  let sound := active.publication.toHolderEvidence
+  let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+  let after := state.holderDrive actor ballot holder ctx maxEntries
+  obtain ⟨nextHolder, advances⟩ := holder_drive_refines (driver := driver) sound ctx maxEntries
+  refine ⟨⟨⟨safe.reachable.1, safe.reachable.2.append advances⟩,
+    drive_packet_sound state holder actor ctx maxEntries safe.transport, ?_, safe.writers⟩, advances⟩
+  intro b updated installed
+  by_cases same : b = ballot
+  · subst b
+    have equality : (driver.drive ctx maxEntries).holder = updated := by
+      exact Option.some.inj (by simpa only [ImplState.holderDrive, System.replace, ite_true] using installed)
+    subst updated
+    have shape := drive_does_not_change_issued holder ctx.keeper maxEntries
+    have seed : (driver.drive ctx maxEntries).kernel.seed holder.ballot = state.kernel.seed holder.ballot := by
+      unfold HolderDriver.drive
+      split <;> split <;> rfl
+    refine ⟨shape.ballot.trans active.ballot, ⟨nextHolder, ?_⟩, ?_, ?_, ?_⟩
+    · intro member positive
+      have published := drive_keeps_published holder ctx.keeper member.keeper maxEntries
+      change 0 < ((Holder.drive holder ctx.keeper maxEntries).1.lanes member.keeper).published at positive
+      rw [published] at positive
+      change PublishedCopy (driver.drive ctx maxEntries).kernel (Holder.drive holder ctx.keeper maxEntries).1.ballot
+        member ((Holder.drive holder ctx.keeper maxEntries).1.issued.take
+          ((Holder.drive holder ctx.keeper maxEntries).1.lanes member.keeper).published)
+      rw [shape.ballot, shape.issued, published]
+      exact (active.publication.cuts member positive).retained advances.deliveries_mono
+    · obtain ⟨seedValue, installed, exactLength⟩ := active.seed
+      refine ⟨seedValue, ?_, shape.sealCut.trans exactLength⟩
+      change (driver.drive ctx maxEntries).kernel.seed (Holder.drive holder ctx.keeper maxEntries).1.ballot =
+        some seedValue
+      rwa [shape.ballot, seed]
+    · change (Holder.drive holder ctx.keeper maxEntries).1.inheritedCut ≤
+        (Holder.drive holder ctx.keeper maxEntries).1.issued.length
+      rw [shape.inherited, shape.issued]
+      exact active.inheritedFits
+    · intro keeper
+      change ((Holder.drive holder ctx.keeper maxEntries).1.lanes keeper).published ≤
+        (Holder.drive holder ctx.keeper maxEntries).1.issued.length
+      rw [drive_keeps_published, shape.issued]
+      exact active.publishedFits keeper
+  · have prior := safe.holders b updated (by simpa [ImplState.holderDrive, System.replace, same] using installed)
+    refine prior.carry ?_ ?_ advances.deliveries_mono
+    · change (driver.drive ctx maxEntries).kernel.issued updated.ballot = _
+      unfold HolderDriver.drive
+      split <;> split <;> rfl
+    · change (driver.drive ctx maxEntries).kernel.seed updated.ballot = _
+      unfold HolderDriver.drive
+      split <;> split <;> rfl
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type}
+
+private def ImplState.queue (state : ImplState Payload) :
+    Option (TaggedRequest Payload) → ImplState Payload
+  | none => state
+  | some packet => {state with kernel := state.kernel.send packet.message, transport := state.transport.send packet}
+
+private theorem from_head {Input Output : Type} {effects : List Input} {encode : Input → Option Output}
+    {packet : Output} (tagged : effects.head?.bind encode = some packet) :
+    ∃ effect ∈ effects, encode effect = some packet := by
+  obtain ⟨effect, found, result⟩ := Option.bind_eq_some_iff.mp tagged
+  exact ⟨effect, List.mem_of_head? found, result⟩
+
+private def routed (actor : Nat) (ctx : Ctx) (rpc : Nat) (keeper : KeeperId)
+    (request : KRequest Payload) : Option (TaggedRequest Payload) :=
+  if keeper = ctx.keeper then some ⟨⟨actor, rpc⟩, ⟨request, ctx⟩⟩ else none
+
+private theorem routed_request {actor : Nat} {ctx : Ctx} {rpc : Nat} {keeper : KeeperId}
+    {request : KRequest Payload} {packet : TaggedRequest Payload}
+    (exact : routed actor ctx rpc keeper request = some packet) :
+    packet.message.request = request := by
+  unfold routed at exact
+  split at exact
+  · have same := Option.some.inj exact
+    exact same ▸ rfl
+  · contradiction
+
+private def observePacket (actor : Nat) (ctx : Ctx) : Observe.Effect Payload → Option (TaggedRequest Payload)
+  | .send rpc keeper request => routed actor ctx rpc keeper request
+  | .complete _ => none
+
+private def sealPacket (actor : Nat) (ctx : Ctx) : Seal.Effect Payload → Option (TaggedRequest Payload)
+  | .send rpc keeper request => routed actor ctx rpc keeper request
+  | _ => none
+
+def ImplState.observeContact (state : ImplState Payload) (actor : Nat) (ctx : Ctx)
+    (reader : Observe.State) : ImplState Payload :=
+  let (next, fired) := Observe.advance (Payload := Payload) reader (.contact ctx.keeper)
+  let queued := state.queue (fired.head?.bind (observePacket actor ctx))
+  {queued with observers := System.replace state.observers actor (some next)}
+
+variable [DecidableEq Payload] [PayloadSize Payload]
+
+private theorem queue_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (packet : Option (TaggedRequest Payload))
+    (allowed : ∀ tagged, packet = some tagged → CanSend g state.kernel tagged.message) :
+    Inv g (state.queue packet) ∧ Steps g (abs state) (abs (state.queue packet)) := by
+  cases packet with
+  | none => exact ⟨safe, .refl _⟩
+  | some tagged =>
+      have send : Next g state.kernel (state.kernel.send tagged.message) :=
+        .send _ (allowed tagged rfl)
+      refine ⟨⟨⟨safe.reachable.1, .next safe.reachable.2 send⟩,
+        safe.transport.send tagged, ?_, safe.writers⟩, .next (.refl _) send⟩
+      intro b holder installed
+      have prior := safe.holders b holder installed
+      exact prior.carry rfl rfl send.deliveries_mono
+
+theorem impl_observe_contact_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (ctx : Ctx) (reader : Observe.State) :
+    let after := state.observeContact actor ctx reader
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let transition := Observe.advance (Payload := Payload) reader (.contact ctx.keeper)
+  let packet := transition.2.head?.bind (observePacket actor ctx)
+  have allowed (tagged : TaggedRequest Payload) (assembled : packet = some tagged) :
+      CanSend g state.kernel tagged.message := by
+    obtain ⟨effect, emitted, exact⟩ := from_head assembled
+    cases effect with
+    | complete => contradiction
+    | send rpc keeper request =>
+        have actualReq := routed_request exact
+        by_cases done : reader.phase = .done
+        · simp [transition, Observe.advance, done] at emitted
+        · have probe : ∃ ballot, request = .observe ballot reader.known.length := by
+            apply Observe.contact_is_read_only reader ctx.keeper keeper rpc request
+            simpa only [transition, Observe.advance, ite_eq_right done] using emitted
+          obtain ⟨ballot, query⟩ := probe
+          simp [CanSend, actualReq, query]
+  obtain ⟨well, frame⟩ := queue_refines safe packet allowed
+  exact ⟨⟨well.reachable, well.transport, well.holders, well.writers⟩, frame⟩
+
+omit [PayloadSize Payload] in
+def ImplState.sealContact (state : ImplState Payload) (actor : Nat) (ctx : Ctx)
+    (sealer : Seal.State Payload) : ImplState Payload :=
+  let (next, fired) := Seal.advance sealer (.contact ctx.keeper)
+  let queued := state.queue (fired.head?.bind (sealPacket actor ctx))
+  {queued with elections := System.replace state.elections actor (some next)}
+
+theorem impl_seal_contact_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (ctx : Ctx) (sealer : Seal.State Payload)
+    (recovering : sealer.phase = .recovering) :
+    let after := state.sealContact actor ctx sealer
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let transition := Seal.advance sealer (.contact ctx.keeper)
+  let packet := transition.2.head?.bind (sealPacket actor ctx)
+  have allowed (tagged : TaggedRequest Payload) (assembled : packet = some tagged) :
+      CanSend g state.kernel tagged.message := by
+    obtain ⟨effect, emitted, exact⟩ := from_head assembled
+    cases effect with
+    | complete | seeded => contradiction
+    | send rpc keeper request =>
+        have actualReq := routed_request exact
+        have phase : keeper = ctx.keeper ∧ request = .promise sealer.ballot sealer.guard := by
+          apply Seal.contact_carries_guard sealer ctx.keeper rpc keeper request
+          simpa only [transition, Seal.advance, Seal.phaseNext, recovering] using emitted
+        simp [CanSend, actualReq, phase.2]
+  obtain ⟨well, frame⟩ := queue_refines safe packet allowed
+  exact ⟨⟨well.reachable, well.transport, well.holders, well.writers⟩, frame⟩
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+private def installingHolder (machine : Seal.State Payload) (recovery : Seal.Recovery Payload) :
+    Holder.State Payload :=
+  { Holder.ofSeed machine.genesis machine.ballot recovery.seed
+      recovery.inheritedCut recovery.floor machine.guard with
+    nextRpc := machine.nextRpc }
+
+omit [PayloadSize Payload] in
+def ImplState.elect (state : ImplState Payload) (actor : Nat) (machine : Seal.State Payload)
+    (recovery : Seal.Recovery Payload) : ImplState Payload :=
+  { state with
+    kernel := state.kernel.finishSeal machine.ballot recovery.seed
+    elections := System.replace state.elections actor (some (Seal.advance machine .elect).1)
+    holders := System.replace state.holders machine.ballot (some (installingHolder machine recovery)) }
+
+theorem impl_seal_election_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload)
+    (recovery : Seal.Recovery Payload)
+    (receipts : SealReceipts g state.kernel machine)
+    (result : Seal.recover machine = some recovery) (fresh : state.kernel.seed machine.ballot = none)
+    (floor : 0 < recovery.floor)
+    (inherited : ∃ earlier, earlier.epoch ≤ machine.ballot.epoch ∧
+      Chosen g state.kernel earlier (recovery.seed.take (min recovery.inheritedCut recovery.seed.length))) :
+    let after := state.elect actor machine recovery
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let after := state.elect actor machine recovery
+  have event : Next g state.kernel after.kernel :=
+    elected_seed_steps safe.reachable fresh receipts result
+  refine ⟨⟨⟨safe.reachable.1, .next safe.reachable.2 event⟩,
+    ⟨safe.transport.requests, safe.transport.recorded⟩, ?_, safe.writers⟩, .next (.refl _) event⟩
+  intro b holder present
+  by_cases same : b = machine.ballot
+  · subst b
+    have exactHolder : installingHolder machine recovery = holder := by
+      exact Option.some.inj (by simpa [after, ImplState.elect, System.replace] using present)
+    subst holder
+    refine ⟨rfl, ⟨⟨receipts.genesis, ?_, ?_, floor, ?_, ?_, ?_, ?_⟩, ?_⟩, ?_, ?_, ?_⟩
+    · simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
+    · simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
+    · obtain ⟨earlier, age, chosen⟩ := inherited
+      exact ⟨earlier, age, chosen_of_deliveries event.deliveries_mono chosen⟩
+    · exact fun _ => Nat.zero_le _
+    · intro _ positive
+      exact False.elim ((Nat.lt_irrefl 0) positive)
+    · intro member positive
+      simp [Holder.voteLength, installingHolder, Holder.ofSeed] at positive
+    · intro _ positive
+      exact False.elim ((Nat.lt_irrefl 0) positive)
+    · refine ⟨recovery.seed, ?_, rfl⟩
+      simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
+    · exact Nat.min_le_right _ _
+    · exact fun _ => Nat.zero_le _
+  · have existing : state.holders b = some holder := by
+      simpa [after, ImplState.elect, System.replace, same] using present
+    have prior := safe.holders b holder existing
+    have other : holder.ballot ≠ machine.ballot := fun equal => same (prior.ballot.symm.trans equal)
+    refine prior.carry ?_ ?_ event.deliveries_mono
+    · simp [abs, ImplState.elect, System.finishSeal, System.replace, other]
+    · simp [abs, ImplState.elect, System.finishSeal, System.replace, other]
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+def ImplState.receiveAccepted (state : ImplState Payload) (b : Ballot) (holder : Holder.State Payload)
+    (reply : TaggedReply Payload) : ImplState Payload :=
+  let event := Holder.Event.reply reply.tag.ticket reply.delivery.message.context.keeper reply.delivery.answer
+  let next := (Holder.advance holder event).1
+  { state with
+    holders := System.replace state.holders b (some next)
+    transport := state.transport.spend reply }
+
+theorem impl_accept_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (b : Ballot) (holder : Holder.State Payload)
+    (present : state.holders b = some holder) (reply : TaggedReply Payload)
+    (inFlight : reply ∈ state.transport.replies)
+    {start cut floor len : Nat} {entries : List (Entry Payload)}
+    (request : reply.delivery.message.request = .accept holder.ballot start entries cut floor)
+    (received : reply.delivery.answer = .accepted len)
+    (active : holder.closed = false) (normal : holder.moving = .idle)
+    (notRenewal : (holder.lanes reply.delivery.message.context.keeper).promiseFlight ≠ some reply.tag.ticket)
+    (pending : (holder.lanes reply.delivery.message.context.keeper).flight =
+        some (reply.tag.ticket, ⟨start, start + entries.length, cut, floor⟩))
+    (stored : start + entries.length ≤ len) (through : cut ≤ start + entries.length) :
+    let after := state.receiveAccepted b holder reply
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let after := state.receiveAccepted b holder reply
+  let keeper := reply.delivery.message.context.keeper
+  let rpc := reply.tag.ticket
+  let event := Holder.Event.reply rpc keeper reply.delivery.answer
+  let next := (Holder.advance holder event).1
+  have prior := safe.holders b holder present
+  obtain ⟨seed, installed, exactLength⟩ := prior.seed
+  have d := safe.transport.recorded reply inFlight
+  have publication : HolderPublication g state.kernel next := by
+    have accepted := holder_accept_preserves_publication
+      (s := state.kernel) (keeper := keeper) (rpc := rpc) safe.reachable prior.publication installed exactLength
+      normal notRenewal pending d rfl request received stored through
+    change HolderPublication g state.kernel (Holder.advance holder (.reply rpc keeper reply.delivery.answer)).1
+    rw [received]
+    simp only [Holder.advance, active, Bool.false_eq_true, ite_false]
+    exact accepted
+  let flight : Holder.AcceptFlight := ⟨start, start + entries.length, cut, floor⟩
+  let updated := {holder with lanes := Outcome.put holder.lanes keeper (markAccepted (holder.lanes keeper) rpc flight)}
+  have exactNext : next = updated := by
+    change (Holder.advance holder (.reply rpc keeper reply.delivery.answer)).1 = updated
+    rw [received]
+    have simplified := holder_accept_updates_lane holder keeper rpc len flight normal notRenewal pending stored
+    simp [Holder.advance, active, simplified, updated]
+  obtain ⟨accepted, _, full, amount, _⟩ := accepted_delivery_receipt safe.reachable d request received
+  have withinQueue : cut ≤ holder.issued.length := by
+    rw [← prior.publication.issued]
+    exact Nat.le_trans through (Nat.le_trans (amount ▸ stored) full.length_le)
+  refine ⟨⟨safe.reachable, safe.transport.spend reply, ?_, safe.writers⟩, .refl _⟩
+  intro q h seen
+  by_cases same : q = b
+  · subst q
+    have exactHolder : next = h := Option.some.inj (by
+      simpa [ImplState.receiveAccepted, System.replace, next, event, keeper, rpc] using seen)
+    subst h
+    rw [exactNext] at publication ⊢
+    refine ⟨prior.ballot, publication, ⟨seed, installed, exactLength⟩, prior.inheritedFits, ?_⟩
+    intro copy
+    by_cases same : copy = keeper
+    · subst copy
+      simp only [updated, Outcome.put, ite_true, markAccepted]
+      exact Nat.max_le.mpr ⟨prior.publishedFits keeper, withinQueue⟩
+    · simpa only [updated, Outcome.put, ite_eq_right same] using prior.publishedFits copy
+  · exact safe.holders q h (by simpa [ImplState.receiveAccepted, System.replace, same] using seen)
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem issue_records_keeps_frame (s : System Payload) (b : Ballot) (payloads : List Payload) :
+    let next := issueRecords s b payloads
+    next.seed = s.seed ∧ next.delivered = s.delivered ∧ next.net = s.net ∧
+      ∀ q, q ≠ b → next.issued q = s.issued q := by
+  induction payloads generalizing s with
+  | nil => exact ⟨rfl, rfl, rfl, fun _ _ => rfl⟩
+  | cons payload rest ih =>
+      let changed := s.issue b (.record payload)
+      obtain ⟨seed, received, net, other⟩ := ih changed
+      refine ⟨seed, received, net, ?_⟩
+      intro q different
+      change (issueRecords changed b rest).issued q = s.issued q
+      rw [other q different]
+      simp [changed, System.issue, System.replace, different]
+
+private structure SubmitShape (old new : Holder.State Payload) : Prop where
+  ballot : new.ballot = old.ballot
+  sealCut : new.sealCut = old.sealCut
+  inherited : new.inheritedCut = old.inheritedCut
+  lanes : new.lanes = old.lanes
+  issues : old.issued <+: new.issued
+
+private theorem submit_shape (holder : Holder.State Payload) (ticket : Nat) (first : Lsn)
+    (batch : List Payload) : SubmitShape holder (Holder.submit holder ticket first batch).1 := by
+  unfold Holder.submit
+  split
+  · exact ⟨rfl, rfl, rfl, rfl, List.prefix_rfl⟩
+  · split
+    · split <;> exact ⟨rfl, rfl, rfl, rfl, List.prefix_rfl⟩
+    · split
+      · exact ⟨rfl, rfl, rfl, rfl, List.prefix_rfl⟩
+      · exact ⟨rfl, rfl, rfl, rfl, List.prefix_append _ _⟩
+
+def ImplState.submit (state : ImplState Payload) (session actor : Nat) (b : Ballot)
+    (holder : Holder.State Payload) (ticket : Nat) (first : Lsn) (batch : List Payload) : ImplState Payload :=
+  let next := (Holder.submit holder ticket first batch).1
+  { state with
+    kernel := submitKernel state.kernel holder next
+    holders := System.replace state.holders b (some next)
+    writers := if holder.issued.length < next.issued.length then
+      .issue session actor holder.ballot :: state.writers else state.writers }
+
+theorem impl_submit_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (session actor : Nat) (b : Ballot)
+    (holder : Holder.State Payload) (present : state.holders b = some holder)
+    (ticket : Nat) (first : Lsn) (batch : List Payload)
+    (discipline : WriterDiscipline (state.submit session actor b holder ticket first batch).writers) :
+    let after := state.submit session actor b holder ticket first batch
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let next := (Holder.submit holder ticket first batch).1
+  let after := state.submit session actor b holder ticket first batch
+  let driver : HolderDriver Payload := ⟨state.kernel, holder⟩
+  have prior := safe.holders b holder present
+  obtain ⟨advanced, sound⟩ := holder_submit_refines
+    (driver := driver) prior.publication.toHolderEvidence prior.inheritedFits ticket first batch
+  have renamed : SubmitShape holder next := submit_shape holder ticket first batch
+  have shape := issue_records_keeps_frame state.kernel holder.ballot
+    (records (next.issued.drop holder.issued.length))
+  have queue : after.kernel.seed = state.kernel.seed := shape.1
+  have retained : state.kernel.delivered ⊆ after.kernel.delivered := advanced.deliveries_mono
+  have transport : after.transport.Sound after.kernel :=
+    ⟨shape.2.2.1.symm ▸ safe.transport.requests, fun reply queued =>
+      retained (safe.transport.recorded reply queued)⟩
+  refine ⟨⟨⟨safe.reachable.1, safe.reachable.2.append advanced⟩,
+    transport, ?_, discipline⟩, advanced⟩
+  intro q h active
+  by_cases same : q = b
+  · subst q
+    have exactHolder : next = h := Option.some.inj (by
+      simpa only [ImplState.submit, System.replace, ite_true, next] using active)
+    subst h
+    refine ⟨renamed.ballot.trans prior.ballot, ⟨sound, ?_⟩, ?_, ?_, ?_⟩
+    · intro member observable
+      rw [renamed.lanes] at observable ⊢
+      rw [renamed.ballot, ← take_of_prefix renamed.issues (prior.publishedFits member.keeper)]
+      exact (prior.publication.cuts member observable).retained retained
+    · obtain ⟨seed, found, width⟩ := prior.seed
+      refine ⟨seed, ?_, renamed.sealCut.trans width⟩
+      change after.kernel.seed next.ballot = some seed
+      rwa [renamed.ballot, queue]
+    · rw [renamed.inherited]
+      exact Nat.le_trans prior.inheritedFits renamed.issues.length_le
+    · intro keeper
+      rw [renamed.lanes]
+      exact Nat.le_trans (prior.publishedFits keeper) renamed.issues.length_le
+  · have old := safe.holders q h (by simpa [ImplState.submit, System.replace, same] using active)
+    have different : h.ballot ≠ holder.ballot := fun equals => same (old.ballot.symm.trans (equals.trans prior.ballot))
+    exact old.carry (shape.2.2.2 h.ballot different) (congrFun queue _) retained
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+def ImplState.beginObserve (state : ImplState Payload) (actor : Nat) (genesis : Genesis)
+    (known : List Link) (mode : Observe.Mode) (retries : Nat) : ImplState Payload :=
+  {state with observers := System.replace state.observers actor (some (Observe.start genesis known mode retries))}
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+def ImplState.beginSeal (state : ImplState Payload) (actor session : Nat) (genesis : Genesis)
+    (known : List Link) (ballot : Ballot) (guard : Guard) (limit : Nat) : ImplState Payload :=
+  { state with
+    elections := System.replace state.elections actor (some (Seal.start genesis known ballot guard limit))
+    writers := .open session ballot :: state.writers }
+
+inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → Prop
+  | network {state} (event : NetworkEvent Payload) (pending : event.enabled state) :
+      ImplNext g state (state.networkStep event)
+  | beginObserve {state} (actor : Nat) (known : List Link) (mode : Observe.Mode) (retries : Nat)
+      (vacant : state.observers actor = none) :
+      ImplNext g state (state.beginObserve actor g known mode retries)
+  | beginSeal {state} (actor session : Nat) (known : List Link) (ballot : Ballot) (guard : Guard)
+      (limit : Nat) (vacant : state.elections actor = none)
+      (discipline : WriterDiscipline (.open session ballot :: state.writers)) :
+      ImplNext g state (state.beginSeal actor session g known ballot guard limit)
+  | observeContact {state} (actor : Nat) (ctx : Ctx) (reader : Observe.State)
+      (active : state.observers actor = some reader) :
+      ImplNext g state (state.observeContact actor ctx reader)
+  | sealContact {state} (actor : Nat) (ctx : Ctx) (machine : Seal.State Payload)
+      (active : state.elections actor = some machine) (recovering : machine.phase = .recovering) :
+      ImplNext g state (state.sealContact actor ctx machine)
+  | election {state} (actor : Nat) (machine : Seal.State Payload) (recovery : Seal.Recovery Payload)
+      (active : state.elections actor = some machine) (recovering : machine.phase = .recovering)
+      (receipts : SealReceipts g state.kernel machine) (selected : Seal.recover machine = some recovery)
+      (fresh : state.kernel.seed machine.ballot = none) (floor : 0 < recovery.floor)
+      (inherited : ∃ earlier, earlier.epoch ≤ machine.ballot.epoch ∧
+        Chosen g state.kernel earlier (recovery.seed.take (min recovery.inheritedCut recovery.seed.length))) :
+      ImplNext g state (state.elect actor machine recovery)
+  | drive {state} (actor : Nat) (ballot : Ballot) (holder : Holder.State Payload)
+      (present : state.holders ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
+      ImplNext g state (state.holderDrive actor ballot holder ctx maxEntries)
+  | accepted {state} (b : Ballot) (holder : Holder.State Payload) (present : state.holders b = some holder)
+      (reply : TaggedReply Payload) (inFlight : reply ∈ state.transport.replies)
+      (start cut floor len : Nat) (entries : List (Entry Payload))
+      (request : reply.delivery.message.request = .accept holder.ballot start entries cut floor)
+      (received : reply.delivery.answer = .accepted len)
+      (active : holder.closed = false) (normal : holder.moving = .idle)
+      (notRenewal : (holder.lanes reply.delivery.message.context.keeper).promiseFlight ≠ some reply.tag.ticket)
+      (pending : (holder.lanes reply.delivery.message.context.keeper).flight =
+        some (reply.tag.ticket, ⟨start, start + entries.length, cut, floor⟩))
+      (stored : start + entries.length ≤ len) (through : cut ≤ start + entries.length) :
+      ImplNext g state (state.receiveAccepted b holder reply)
+  | submit {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+      (present : state.holders b = some holder) (sealed : holder.sealCut ≤ Holder.published holder)
+      (ticket : Nat) (first : Lsn) (batch : List Payload)
+      (discipline : WriterDiscipline (state.submit session actor b holder ticket first batch).writers) :
+      ImplNext g state (state.submit session actor b holder ticket first batch)
+
+theorem impl_refines {g : Genesis} {state after : ImplState Payload}
+    (safe : Inv g state) (next : ImplNext g state after) :
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  cases next with
+  | network event pending => exact impl_network_refines safe event pending
+  | beginObserve =>
+      exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
+  | beginSeal _ _ _ _ _ _ _ discipline =>
+      exact ⟨⟨safe.reachable, safe.transport, safe.holders, discipline⟩, .refl _⟩
+  | observeContact actor ctx reader _ => exact impl_observe_contact_refines safe actor ctx reader
+  | sealContact actor ctx machine _ recovering => exact impl_seal_contact_refines safe actor ctx machine recovering
+  | election actor machine recovery _ _ receipts selected fresh floor inherited =>
+      exact impl_seal_election_refines safe actor machine recovery receipts selected fresh floor inherited
+  | drive actor ballot holder present ctx maxEntries =>
+      exact impl_holder_drive_refines safe actor ballot holder present ctx maxEntries
+  | accepted b holder present reply inFlight _ _ _ _ _ request received active normal notRenewal pending stored through =>
+      exact impl_accept_refines safe b holder present reply inFlight request received active normal notRenewal
+        pending stored through
+  | submit session actor b holder present _ ticket first batch discipline =>
+      exact impl_submit_refines safe session actor b holder present ticket first batch discipline
+
+inductive ImplReachable (g : Genesis) : ImplState Payload → Prop
+  | initial (formed : g.WellFormed) : ImplReachable g ImplState.initial
+  | next {state after} : ImplReachable g state → ImplNext g state after → ImplReachable g after
+
+theorem ImplReachable.inv {g : Genesis} {state : ImplState Payload}
+    (prior : ImplReachable g state) : Inv g state := by
+  induction prior with
+  | initial formed => exact impl_initial_inv formed
+  | next _ next safe => exact (impl_refines safe next).1
+
+theorem impl_laws {g : Genesis} {state : ImplState Payload}
+    (execution : ImplReachable g state) : Reachable g (abs state) :=
+  execution.inv.reachable
 
 end Logkeeper.Kernel
