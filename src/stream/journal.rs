@@ -283,6 +283,7 @@ pub mod kernel {
 
     #[cfg(feature = "stream")]
     pub use client::ClientTransport;
+    pub use operator::{Operator, RosterOperation};
 
     #[cfg(feature = "stream")]
     mod client {
@@ -534,6 +535,275 @@ pub mod kernel {
 
             fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
                 self.algorithms.supported_schemes()
+            }
+        }
+    }
+
+    mod operator {
+        use std::{io, sync::Arc, time::Duration};
+
+        use crate::stream::{
+            kwire::Transport,
+            writer::{
+                session::{AuthoritySource, Writer},
+                verify::Source,
+            },
+        };
+        use bytes::Bytes;
+        use journal_contract::next::{self, BoxFuture, Epoch, Guard, Journal, JournalError};
+        use journal_history::{
+            KeeperId, Lsn, StreamId,
+            attest::{
+                self, Anchor, Archive, Authority, Cut, JournalProof, RosterRecord, VerifiedChain,
+            },
+            kernel::LinkKind,
+        };
+
+        use super::{enrolled, invalid, retry};
+
+        const OPERATOR_DEADLINE: Duration = Duration::from_secs(60);
+
+        impl AuthoritySource for Source {
+            fn locate(&self, stream: StreamId) -> BoxFuture<'_, next::Result<Authority>> {
+                Box::pin(async move { Source::locate(self, stream).await.map_err(proof_error) })
+            }
+
+            fn roster(&self) -> BoxFuture<'_, next::Result<JournalProof>> {
+                Box::pin(async move { Source::roster(self).await.map_err(proof_error) })
+            }
+        }
+
+        fn proof_error(error: journal_contract::JournalError) -> JournalError {
+            match error {
+                journal_contract::JournalError::Corrupted => JournalError::Corrupted,
+                journal_contract::JournalError::NotFound => JournalError::NotFound,
+                _ => JournalError::Unavailable,
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        pub enum RosterOperation {
+            Enroll(KeeperId),
+            Rotate(KeeperId),
+            Retire(KeeperId),
+        }
+
+        /// The operator writes only records and the ordinary kernel links. Every
+        /// roster mutation starts from the exact authenticated prefix it extends.
+        pub struct Operator {
+            writer: Writer,
+            source: Arc<Source>,
+        }
+
+        impl Operator {
+            pub fn new(
+                anchor: Arc<Anchor>,
+                transport: Arc<dyn Transport>,
+                routes: Vec<KeeperId>,
+            ) -> Self {
+                let source = Arc::new(Source::new(anchor.clone(), transport, routes));
+                let writer = Writer::new(source.transport(), anchor, source.clone());
+                Self { writer, source }
+            }
+
+            pub async fn change_roster(&self, operation: RosterOperation) -> io::Result<Lsn> {
+                let transport = self.source.transport();
+                let record = match operation {
+                    RosterOperation::Enroll(keeper) => {
+                        RosterRecord::Enroll(enrolled(&*transport, keeper).await?)
+                    }
+                    RosterOperation::Rotate(keeper) => {
+                        RosterRecord::Rotate(enrolled(&*transport, keeper).await?)
+                    }
+                    RosterOperation::Retire(keeper) => RosterRecord::Retire(keeper),
+                };
+                let (epoch, head) = self.seal().await?;
+                let (authority, chain) = self.sealed_roster(epoch, head).await?;
+                let previous = authority
+                    .journal
+                    .roster_records
+                    .iter()
+                    .position(|stored| stored == &record);
+                let unchanged = match &record {
+                    RosterRecord::Enroll(entry) | RosterRecord::Rotate(entry) => chain
+                        .roster_at(head)
+                        .is_some_and(|mut roster| roster.any(|current| current == entry)),
+                    RosterRecord::Retire(_) => previous.is_some(),
+                };
+                if unchanged {
+                    if let Some(previous) = previous {
+                        return Ok(Lsn(previous as u64 + 1));
+                    }
+                    if matches!(&record, RosterRecord::Enroll(entry) if self.writer.anchor().initial().contains(entry))
+                    {
+                        return Ok(Lsn(0));
+                    }
+                    return Err(invalid("no new roster change to commit"));
+                }
+                attest::validate_roster_extension(&chain, &record).map_err(io::Error::other)?;
+                let at = Lsn(head
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("journal roster is full"))?);
+                let bytes = Bytes::from(record.bytes().map_err(io::Error::other)?);
+                self.writer
+                    .append(self.writer.anchor().stream(), epoch, at, vec![bytes])
+                    .await
+                    .map_err(io::Error::other)?;
+                let (published, _) = self
+                    .await_authority(|_, chain| chain.roster_end() >= at)
+                    .await?;
+                if published.journal.roster_records.get(head.0 as usize) != Some(&record) {
+                    return Err(invalid(
+                        "certified roster differs from the acknowledged record",
+                    ));
+                }
+                Ok(at)
+            }
+
+            pub async fn reconfigure(&self, slot: usize, keeper: KeeperId) -> io::Result<()> {
+                let (epoch, head) = self.seal().await?;
+                let (_, chain) = self.sealed_roster(epoch, head).await?;
+                let replacement = chain
+                    .roster_at(head)
+                    .and_then(|mut roster| roster.find(|entry| entry.member.keeper == keeper))
+                    .map(|entry| (entry.member, entry.zone.clone()))
+                    .ok_or_else(|| {
+                        invalid("incoming keeper is absent from the certified roster")
+                    })?;
+                let current = chain
+                    .ensemble()
+                    .get(slot)
+                    .ok_or_else(|| invalid("invalid journal slot"))?;
+                if current != &replacement {
+                    let expected = LinkKind::Reconfigure {
+                        slot: slot
+                            .try_into()
+                            .map_err(|_| invalid("invalid journal slot"))?,
+                        member: replacement.0,
+                        zone: replacement.1.clone(),
+                        roster_at: head,
+                    };
+                    self.writer
+                        .move_slot(self.writer.anchor().stream(), slot, replacement, head)
+                        .await
+                        .map_err(io::Error::other)?;
+                    self.await_authority(|authority, _| {
+                        authority.links.iter().any(|certified| {
+                            let link = &certified.link.entry;
+                            link.epoch == epoch.0 && link.at == head && link.kind == expected
+                        })
+                    })
+                    .await?;
+                }
+                Ok(())
+            }
+
+            pub async fn end(&self, size: Lsn) -> io::Result<()> {
+                let (epoch, _) = self.seal().await?;
+                match self
+                    .writer
+                    .end(self.writer.anchor().stream(), epoch, size)
+                    .await
+                {
+                    Ok(()) => (),
+                    Err(JournalError::Ended { size: current }) if current == size => (),
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+                self.await_authority(|_, chain| chain.end() == Some(size))
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn cut(&self) -> io::Result<Cut> {
+                self.source
+                    .cut(self.writer.anchor().stream())
+                    .await
+                    .map_err(io::Error::other)
+            }
+
+            pub async fn archive(&self) -> io::Result<Archive> {
+                self.source
+                    .archive(self.writer.anchor().stream())
+                    .await
+                    .map_err(io::Error::other)
+            }
+
+            async fn seal(&self) -> io::Result<(Epoch, Lsn)> {
+                let stream = self.writer.anchor().stream();
+                let chain = self
+                    .writer
+                    .verified_chain(stream)
+                    .await
+                    .map_err(io::Error::other)?;
+                let mut last = chain.epoch_lower_bound();
+                tokio::time::timeout(OPERATOR_DEADLINE, async {
+                    loop {
+                        let epoch = Epoch(
+                            last.0
+                                .checked_add(1)
+                                .ok_or_else(|| invalid("journal epoch is exhausted"))?,
+                        );
+                        match self.writer.seal(stream, epoch, Guard::None).await {
+                            Ok(head) => return Ok((epoch, head)),
+                            Err(JournalError::Fenced { current, .. }) => last = current.max(epoch),
+                            Err(error) => return Err(io::Error::other(error)),
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "journal seal timed out"))?
+            }
+
+            async fn sealed_roster(
+                &self,
+                epoch: Epoch,
+                head: Lsn,
+            ) -> io::Result<(Authority, VerifiedChain)> {
+                let (authority, chain) = self
+                    .await_authority(|_, chain| {
+                        chain.epoch_lower_bound() >= epoch && chain.roster_end() >= head
+                    })
+                    .await?;
+                if chain.epoch_lower_bound() != epoch || chain.roster_end() != head {
+                    return Err(io::Error::other(JournalError::Unavailable));
+                }
+                Ok((authority, chain))
+            }
+
+            async fn await_authority(
+                &self,
+                ready: impl Fn(&Authority, &VerifiedChain) -> bool,
+            ) -> io::Result<(Authority, VerifiedChain)> {
+                let until = tokio::time::Instant::now() + OPERATOR_DEADLINE;
+                let anchor = self.writer.anchor();
+                tokio::time::timeout_at(
+                    until,
+                    retry(until, || async {
+                        let authority =
+                            self.source.locate(anchor.stream()).await.map_err(|error| {
+                                match proof_error(error) {
+                                    JournalError::Corrupted => {
+                                        invalid("journal proof is corrupted")
+                                    }
+                                    error => io::Error::other(error),
+                                }
+                            })?;
+                        let chain = attest::verify_authority(anchor, anchor.stream(), &authority)
+                            .map_err(|error| invalid(&error.to_string()))?;
+                        if !ready(&authority, &chain) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "waiting for the certified journal change",
+                            ));
+                        }
+                        Ok((authority, chain))
+                    }),
+                )
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "journal certification timed out")
+                })?
             }
         }
     }

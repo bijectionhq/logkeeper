@@ -6,17 +6,19 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
 use journal_history::{
+    KeeperId, Lsn,
     attest::{Anchor, Archive, Cut, verify_archive, verify_cut},
     kernel::{Params, QUIET_MIN_MS},
 };
 use logkeeper::stream::{
     journal::{
         self,
-        kernel::{self, ClientTransport},
+        kernel::{self, ClientTransport, Operator, RosterOperation},
     },
     keeper::Limits,
     transport::{self, Credentials},
@@ -24,7 +26,7 @@ use logkeeper::stream::{
 
 type CommandResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-pub(super) const USAGE: &str = "Usage: logkeeper journal kernel init --url URL --tls DIR --out ANCHOR\n       logkeeper journal kernel <verify-cut|verify-archive> --anchor FILE --proof FILE";
+pub(super) const USAGE: &str = "Usage: logkeeper journal kernel init --url URL --tls DIR --out ANCHOR\n       logkeeper journal kernel <enroll|rotate|retire> --url URL --tls DIR --anchor FILE --keeper UUID\n       logkeeper journal kernel reconfigure --url URL --tls DIR --anchor FILE --slot INDEX --keeper UUID\n       logkeeper journal kernel end --url URL --tls DIR --anchor FILE --size N\n       logkeeper journal kernel <cut|archive> --url URL --tls DIR --anchor FILE --out PROOF\n       logkeeper journal kernel <verify-cut|verify-archive> --anchor FILE --proof FILE";
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const BOOTSTRAP_MEMBERS: u8 = 5;
@@ -43,6 +45,42 @@ pub(super) async fn run(args: &[String]) -> CommandResult<()> {
                 required(&flags, "--out")?,
             )
             .await
+        }
+        "enroll" | "rotate" | "retire" => {
+            let flags = options(flags, &["--url", "--tls", "--anchor", "--keeper"])?;
+            let keeper = keeper(&flags)?;
+            let change = match verb.as_str() {
+                "enroll" => RosterOperation::Enroll(keeper),
+                "rotate" => RosterOperation::Rotate(keeper),
+                _ => RosterOperation::Retire(keeper),
+            };
+            let at = operator(&flags)?.change_roster(change).await?;
+            println!("{}", at.0);
+            Ok(())
+        }
+        "reconfigure" => {
+            let flags = options(flags, &["--url", "--tls", "--anchor", "--slot", "--keeper"])?;
+            let slot = required(&flags, "--slot")?.parse()?;
+            operator(&flags)?.reconfigure(slot, keeper(&flags)?).await?;
+            Ok(())
+        }
+        "end" => {
+            let flags = options(flags, &["--url", "--tls", "--anchor", "--size"])?;
+            let size = Lsn(required(&flags, "--size")?.parse()?);
+            operator(&flags)?.end(size).await?;
+            Ok(())
+        }
+        "cut" | "archive" => {
+            let flags = options(flags, &["--url", "--tls", "--anchor", "--out"])?;
+            let out = required(&flags, "--out")?;
+            let operator = operator(&flags)?;
+            let proof = if verb == "cut" {
+                operator.cut().await?.bytes()?
+            } else {
+                operator.archive().await?.bytes()?
+            };
+            write_new(out, &proof)?;
+            Ok(())
         }
         _ => Err(USAGE.into()),
     }
@@ -89,6 +127,39 @@ pub(super) async fn init(url: &str, tls: &str, out: &str) -> CommandResult<()> {
     file.sync_all()?;
     println!("{url}");
     Ok(())
+}
+
+fn operator(flags: &BTreeMap<&str, &str>) -> CommandResult<Operator> {
+    let anchor = Arc::new(Anchor::decode(&fs::read(required(flags, "--anchor")?)?)?);
+    let entries = transport::journal_url_entries(required(flags, "--url")?)?;
+    let keepers = entries.iter().map(|(id, _)| *id).collect();
+    let transport = Arc::new(ClientTransport::new(
+        &credentials(flags)?,
+        &entries,
+        RPC_TIMEOUT,
+    )?);
+    Ok(Operator::new(anchor, transport, keepers))
+}
+
+fn credentials(flags: &BTreeMap<&str, &str>) -> CommandResult<Credentials> {
+    Ok(Credentials::from_directory(Path::new(required(
+        flags, "--tls",
+    )?)))
+}
+
+fn keeper(flags: &BTreeMap<&str, &str>) -> CommandResult<KeeperId> {
+    Ok(KeeperId(
+        uuid::Uuid::parse_str(required(flags, "--keeper")?)?.as_u128(),
+    ))
+}
+
+fn write_new(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn verify(verb: &str, flags: &[String]) -> CommandResult<()> {
