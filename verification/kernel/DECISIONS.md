@@ -81,3 +81,12 @@ The completion checklist lives in the coordinator's wave directory. A lane repor
   adapter, not an engine record kind. (4) **LK W9 owns only RTDB `rust/crates/journal-logkeeper/**`**
   and exposes the adapter API. RTDB's W8 (the Codex Multi lane) owns every RTDB call site
   listed in G.5.
+
+## Unified Lean model with RTDB (2026-12-02)
+
+The owner asked for one Lean model of Logkeeper + RTDB. The inventory and its decisions UL1–UL12 are in RTDB `verification/kernel/UNIFIED-LEAN.md` (RTDB `main` `94a0b93e8a`). RTDB composes through Logkeeper's contract (`Contract.Spec`, CAP1), never through kernel internals. Two Logkeeper items are new:
+
+- **K7, stream projection (new lane w10-streams).** `Logkeeper/Streams.lean` and `Logkeeper/Streams/**`: a multi-stream keeper execution (shared WAL, shared identity, the roster on the journal stream) projects to one single-stream `System` execution per stream (`Streams.project_run`), and an action on one stream leaves every other stream's projection unchanged (`Streams.independent`). w10-streams owns these files and adds its registration line to `Logkeeper.lean`.
+- **K8, A-writers as a hypothesis structure (w1-kernel).** `Kernel/System.lean` states A-fresh and A-issue as a `WriterDiscipline` structure taken as a hypothesis, so RTDB can discharge it from its tenure theorems instead of assuming it.
+
+K6: w4-attest-lean exports the U18 key-destruction theorem under a stable name RTDB's G12 can cite.
