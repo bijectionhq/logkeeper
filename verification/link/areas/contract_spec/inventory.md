@@ -28,3 +28,6 @@
 | `verification/verus/contract_spec/laws.rs` | `sum_sizes` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `quota_steps` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `append_quota_folds_over_each_record` | — | Verus law |
+| `verification/verus/contract_spec/laws.rs` | `seals_ordered` | — | Verus specification |
+| `verification/verus/contract_spec/laws.rs` | `installing_a_seal_preserves_epoch_order` | — | Verus law |
+| `verification/verus/contract_spec/laws.rs` | `acknowledged_epoch_does_not_exceed_the_latest_seal` | — | Verus law |

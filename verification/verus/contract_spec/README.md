@@ -10,8 +10,9 @@ They prove that a successful log append adds a contiguous suffix, an ended
 log keeps its prefix, and a refusal prevents a success effect. A page
 matches the committed positions and bytes for its reported cut. An
 acknowledged view reports an epoch and tenure witnessed by its seal
-history, or omits both. The quota fold relates the batch byte total to
-every successive prefix.
+history, or omits both. Seal installation preserves strict epoch order,
+so a witnessed epoch also meets the Lean model's latest-seal bound. The
+quota fold relates the batch byte total to every successive prefix.
 
 ```sh
 python3 verification/verus/run.py --verus "$LK_TOOLS/verus" contract_spec

@@ -148,4 +148,58 @@ proof fn append_quota_folds_over_each_record(retained: nat, quota: nat, sizes: S
     }
 }
 
+spec fn seals_ordered(seals: Seq<(u64, Holder)>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < seals.len() ==>
+        (#[trigger] seals[i]).0 < (#[trigger] seals[j]).0
+}
+
+fn installing_a_seal_preserves_epoch_order(seals: &mut Vec<(u64, Holder)>, epoch: u64, holder: Holder)
+    requires seals_ordered(old(seals)@),
+    ensures seals_ordered(final(seals)@),
+{
+    let ghost before = seals@;
+    if install_seal(seals, epoch, holder) {
+        assert forall|i: int, j: int| 0 <= i < j < seals@.len() implies
+            (#[trigger] seals@[i]).0 < (#[trigger] seals@[j]).0 by {
+            if j < before.len() {
+                assert(seals@[j] == before[j]);
+                assert(seals@[i] == before[i]);
+            } else {
+                assert(j == before.len());
+                assert(seals@[j] == (epoch, holder));
+                assert(seals@[i] == before[i]);
+                if i < j - 1 {
+                    assert(before[i].0 < before[j - 1].0);
+                }
+            }
+        };
+    }
+}
+
+/// A witnessed epoch meets the upper bound in Lean's acknowledged observation rule.
+fn acknowledged_epoch_does_not_exceed_the_latest_seal(
+    seals: &[(u64, Holder)],
+    epoch: Option<u64>,
+    custody: Option<bool>,
+) -> (permitted: bool)
+    requires seals_ordered(seals@),
+    ensures
+        permitted && epoch.is_some() ==>
+            seals@.len() > 0 && epoch.unwrap() <= seals@[seals@.len() as int - 1].0,
+{
+    let permitted = witnessed_seal(seals, epoch, custody);
+    if permitted {
+        if let Some(epoch) = epoch {
+            proof {
+                let i = choose|i: int| 0 <= i < seals@.len() && (#[trigger] seals@[i]).0 == epoch;
+                let last = seals@.len() as int - 1;
+                if i < last {
+                    assert(seals@[i].0 < seals@[last].0);
+                }
+            }
+        }
+    }
+    permitted
+}
+
 }
