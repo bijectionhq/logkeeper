@@ -2531,37 +2531,30 @@ private def ObservedFrom (s : System Payload) (known : List Link) (keeper : Keep
     (∃ caller, d.message.request = .observe caller known.length) ∧
     d.answer = sample.onWire d.message.context.idleMs
 
-/-- A selected source has one committed cut from one real atomic sample,
-including on a reader starting with a committed but stale known chain. -/
-theorem observed_view_at_cut {g : Genesis} {s : System Payload} {known : List (Entry Payload)}
+private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
+    {known : List (Entry Payload)} {keeper : KeeperId} {image : Sigma Payload}
     (reached : Reachable g s) (knownCommitted : Committed g s known)
-    (caller : Option Ballot) (keeper : KeeperId) (sample : Observe.Sample)
-    (source : ObservedFrom s (links known) keeper sample) :
+    (earlier : Reachable g before) (arrived : before.images keeper = .live image)
+    (store : before.delivered ⊆ s.delivered) (caller : Option Ballot) (sample : Observe.Sample)
+    (sampled : sample = observeSnapshot image (links known).length) :
+    let history := Keeper.committedLog image
     let view := Observe.view (links known) caller sample
-    ∃ (before : System Payload) (image : Sigma Payload) (history : List (Entry Payload)),
-      Reachable g before ∧ before.images keeper = .live image ∧
-      history = Keeper.committedLog image ∧ Committed g s history ∧
-      view.cut = history.length ∧ view.head = (records history).length ∧
+    Committed g s history ∧ view.cut = history.length ∧ view.head = (records history).length ∧
       view.floor = image.floor ∧
       (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
-  obtain ⟨d, recorded, route, ⟨requested, sent⟩, answered⟩ := source
-  obtain ⟨before, image, earlier, arrived, sampled, retained⟩ :=
-    observed_receipt reached recorded requested sent sample answered
-  have installed := (reach_copies_valid earlier).1 d.message.context.keeper image arrived
-  have fits := reach_copies_agree earlier d.message.context.keeper
+  have installed := (reach_copies_valid earlier).1 keeper image arrived
+  have fits := reach_copies_agree earlier keeper
   rw [arrived] at fits
   let history := Keeper.committedLog image
-  obtain ⟨b, chosen⟩ := keeper_cut_committed (member := d.message.context.member) earlier arrived
-  have copied : Chosen g (before.deliver d.message) b history :=
-    chosen_of_deliveries (List.subset_cons_self _ _) chosen
-  have original := committed_stable ⟨b, copied⟩ retained
+  obtain ⟨b, chosen⟩ := keeper_cut_committed (member := ⟨keeper, 0⟩) earlier arrived
+  have original : Committed g s history := ⟨b, chosen_of_deliveries store chosen⟩
   have compared := one_history reached knownCommitted original
   have exactChain := reconstruct_cut_chain installed.2 (committed_valid reached knownCommitted)
     fits.cutFits compared
   have cut : history.length = image.cut := by
     simp [history, Keeper.committedLog, Nat.min_eq_left fits.cutFits]
   have count := entry_count history
-  refine ⟨before, image, history, earlier, route ▸ arrived, rfl, original, ?_, ?_, ?_, ?_⟩
+  refine ⟨original, ?_, ?_, ?_, ?_⟩
   · rw [sampled]
     exact cut.symm
   · rw [sampled]
@@ -2582,6 +2575,27 @@ theorem observed_view_at_cut {g : Genesis} {s : System Payload} {known : List (E
         simp only [Observe.view, Option.any_some, Bool.and_eq_true, beq_iff_eq,
           observeSnapshot] at mine
         exact mine.1
+
+/-- A selected source has one committed cut from one real atomic sample,
+including on a reader starting with a committed but stale known chain. -/
+theorem observed_view_at_cut {g : Genesis} {s : System Payload} {known : List (Entry Payload)}
+    (reached : Reachable g s) (knownCommitted : Committed g s known)
+    (caller : Option Ballot) (keeper : KeeperId) (sample : Observe.Sample)
+    (source : ObservedFrom s (links known) keeper sample) :
+    let view := Observe.view (links known) caller sample
+    ∃ (before : System Payload) (image : Sigma Payload) (history : List (Entry Payload)),
+      Reachable g before ∧ before.images keeper = .live image ∧
+      history = Keeper.committedLog image ∧ Committed g s history ∧
+      view.cut = history.length ∧ view.head = (records history).length ∧
+      view.floor = image.floor ∧
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+  obtain ⟨d, recorded, route, ⟨requested, sent⟩, answered⟩ := source
+  obtain ⟨before, image, earlier, arrived, sampled, retained⟩ :=
+    observed_receipt reached recorded requested sent sample answered
+  have store : before.delivered ⊆ s.delivered :=
+    (List.subset_cons_self _ _).trans retained.deliveries_mono
+  have exactView := observe_snapshot_view reached knownCommitted earlier arrived store caller sample sampled
+  exact ⟨before, image, _, earlier, route ▸ arrived, rfl, exactView⟩
 
 theorem acknowledged_committed_cut {g : Genesis} {s : System Payload} {known : List (Entry Payload)}
     (reached : Reachable g s) (knownCommitted : Committed g s known)
@@ -3479,3 +3493,118 @@ theorem issued_epoch {g : Genesis} {s : System Payload} {b : Ballot}
       | _ => exact prior seeded
 
 end Logkeeper.Kernel.System
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- The window attaches each read sample to its matched atomic keeper image.
+The transport chooses these witnesses from its delivered Observe tickets. -/
+def ObservationWindow (g : Genesis) (invoked returned : System Payload) (state : Observe.State) : Prop :=
+  ∀ keeper sample, Observe.samples state keeper = some sample →
+    keeper ∈ state.contacted ∧ ∃ (atRead : System Payload) (image : Sigma Payload),
+      Steps g invoked atRead ∧ Steps g atRead returned ∧ atRead.images keeper = .live image ∧
+      sample = observeSnapshot image state.known.length
+
+/-- KL21, the selected cut is inside the call window. Confirmation obtains a
+publication majority at that cut. The mine bit documents authority in the
+same snapshot that supplied the returned head and floor. -/
+theorem observe_linearizable {g : Genesis} {invoked returned : System Payload}
+    (reached : Reachable g invoked)
+    {known : List (Entry Payload)} (knownCommitted : Committed g invoked known)
+    {state : Observe.State} (knows : state.known = links known)
+    (receiptWindow : ObservationWindow g invoked returned state)
+    (caller : Option Ballot) (target : Observe.Target) (keeper : KeeperId) (view : Observe.View)
+    (answered : Observe.confirmed state caller target = some (keeper, view)) :
+    ∃ (atRead : System Payload) (image : Sigma Payload) (history : List (Entry Payload)),
+      Steps g invoked atRead ∧ Steps g atRead returned ∧ atRead.images keeper = .live image ∧
+      history = Keeper.committedLog image ∧ Committed g atRead history ∧
+      view.cut = history.length ∧ view.head = (records history).length ∧ view.floor = image.floor ∧
+      target.cut ≤ view.cut ∧ target.floor ≤ view.floor ∧
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+  obtain ⟨sample, seen, exactView, allowed, _⟩ := confirmed_origin answered
+  obtain ⟨_, atRead, image, fromInvocation, toResponse, alive, exactSample⟩ := receiptWindow keeper sample seen
+  have sampleReachable : Reachable g atRead := ⟨reached.1, reached.2.append fromInvocation⟩
+  have exactSample : sample = observeSnapshot image (links known).length := by simpa only [knows] using exactSample
+  have exactView : view = Observe.view (links known) caller sample := by simpa only [knows] using exactView
+  obtain ⟨committed, cut, head, floor, mine⟩ := observe_snapshot_view sampleReachable
+    (committed_stable knownCommitted fromInvocation) sampleReachable alive (List.Subset.refl _)
+    caller sample exactSample
+  have bounds := Bool.and_eq_true_iff.mp allowed
+  refine ⟨atRead, image, _, fromInvocation, toResponse, alive, rfl, committed,
+    exactView ▸ cut, exactView ▸ head, exactView ▸ floor, ?_, ?_, exactView ▸ mine⟩
+  · exact exactView ▸ of_decide_eq_true (Bool.and_eq_true_iff.mp bounds.1).2
+  · exact exactView ▸ of_decide_eq_true bounds.2
+
+/-- Confirmed reads leave a quorum witness for their returned cut. A later
+read that discovers this ensemble crosses that quorum in its sampling round. -/
+theorem confirmed_view_published {g : Genesis} {invoked returned : System Payload}
+    (reached : Reachable g invoked) {known : List (Entry Payload)}
+    (knownCommitted : Committed g invoked known)
+    {state : Observe.State} (knows : state.known = links known) (genesis : state.genesis = g)
+    (receiptWindow : ObservationWindow g invoked returned state)
+    (caller : Option Ballot) (target : Observe.Target) (keeper : KeeperId) (view : Observe.View)
+    (answered : Observe.confirmed state caller target = some (keeper, view)) :
+    ∃ history, Committed g returned history ∧ view.cut = history.length ∧
+      Quorum (members (gov g history history.length)) (fun member =>
+        ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
+          before.keepers member = .live image ∧ history <+: Keeper.committedLog image ∧
+          Steps g before returned) := by
+  obtain ⟨selected, matched, computed, _, published⟩ := confirmed_origin answered
+  obtain ⟨_, atRead, image, started, returnedAfter, arrived, sampled⟩ := receiptWindow keeper selected matched
+  let history := Keeper.committedLog image
+  have atSample : Reachable g atRead := ⟨reached.1, reached.2.append started⟩
+  have after : Reachable g returned := ⟨reached.1, atSample.2.append returnedAfter⟩
+  have knownLater := committed_stable knownCommitted (started.append returnedAfter)
+  have fromSelected : Committed g returned history :=
+    committed_stable (keeper_cut_committed (member := ⟨keeper, 0⟩) atSample arrived) returnedAfter
+  have fitting := reach_copies_agree atSample keeper
+  rw [arrived] at fitting
+  have limit : history.length = image.cut := by simp [history, Keeper.committedLog, Nat.min_eq_left fitting.cutFits]
+  have fromImage := (reach_copies_valid atSample).1 keeper image arrived
+  have exactChain := reconstruct_cut_chain fromImage.2 (committed_valid after knownLater)
+    fitting.cutFits (one_history after knownLater fromSelected)
+  have ensemble : Observe.committedEnsemble state selected = gov g history history.length := by
+    change (Observe.committedChain state.known selected).foldl applyLink state.genesis.members = _
+    rw [sampled, knows, exactChain, genesis, gov, List.take_length]
+  have exactCut : selected.cut = history.length := by rw [sampled]; exact limit.symm
+  let accepts := fun copy => (Observe.samples state copy).any
+    (Observe.confirmable state ⟨target.ballot, selected.cut, selected.floor⟩)
+  change Outcome.majority (Observe.committedEnsemble state selected) accepts = true at published
+  rw [ensemble] at published
+  have forms := of_decide_eq_true published
+  refine ⟨history, fromSelected, computed ▸ exactCut, accepts ∘ Member.keeper, ?_, ?_⟩
+  · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
+      Function.comp_def] using forms
+  · intro member _ counted
+    change (Observe.samples state member.keeper).any
+      (Observe.confirmable state ⟨target.ballot, selected.cut, selected.floor⟩) = true at counted
+    cases matchedCopy : Observe.samples state member.keeper with
+    | none => simp [matchedCopy] at counted
+    | some sample =>
+        have checked : Observe.confirmable state ⟨target.ballot, selected.cut, selected.floor⟩ sample = true := by
+          simpa only [matchedCopy, Option.any_some] using counted
+        have covers : selected.cut ≤ sample.cut :=
+          of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).1).2
+        obtain ⟨_, atCopy, stored, began, completed, alive, exactSample⟩ :=
+          receiptWindow member.keeper sample matchedCopy
+        have atSupport : Reachable g atCopy := ⟨reached.1, reached.2.append began⟩
+        have support := committed_stable (keeper_cut_committed (member := member) atSupport alive) completed
+        have fits := reach_copies_agree atSupport member.keeper
+        rw [alive] at fits
+        have enough : sample.cut = (Keeper.committedLog stored).length := by
+          rw [exactSample]
+          simp [observeSnapshot, Keeper.committedLog, Nat.min_eq_left fits.cutFits]
+        rw [exactCut, enough] at covers
+        have agrees := one_history after fromSelected support
+        have retains : history <+: Keeper.committedLog stored := by
+          rcases agrees with included | reverse
+          · exact included
+          · exact List.prefix_of_prefix_length_le List.prefix_rfl reverse covers
+        exact ⟨atCopy, stored, atSupport, alive, retains, completed⟩
+
+end Logkeeper.Kernel
