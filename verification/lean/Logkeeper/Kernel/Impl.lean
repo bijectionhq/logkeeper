@@ -2838,6 +2838,118 @@ theorem impl_admission_reply_refines {g : Genesis} {state : ImplState Payload}
     (holder_admission_reply_admitted holder reply.tag.ticket reply.delivery.message.context.keeper
       reply.delivery.answer reply.delivery.message.request matching)
 
+/-- A matching successful Accept may grow the durable frontiers. Renewal,
+expiry, and rejection keep both frontiers and change only lane bookkeeping. -/
+def Holder.receiptAdvances (holder : Holder.State Payload) (keeper : KeeperId)
+    (ticket : Nat) (answer : Option (KReply Payload)) : Prop :=
+  ∃ flight len, (holder.lanes keeper).flight = some (ticket, flight) ∧
+    answer = some (.accepted len) ∧ flight.stop ≤ len
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem holder_idle_reply_preserves {g : Genesis} {kernel : System Payload}
+    (holder : Holder.State Payload) (rpc : Nat) (keeper : KeeperId) (answer : Option (KReply Payload))
+    (idle : holder.moving = .idle)
+    (noAdvance : ¬Holder.receiptAdvances holder keeper rpc answer) :
+    HolderRequestStep g kernel holder (Holder.receive holder rpc keeper answer) := by
+  have unchanged : HolderRequestStep g kernel holder (holder, []) :=
+    ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _),
+      fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
+  simp only [Holder.receive, idle]
+  change HolderRequestStep g kernel holder (if (holder.lanes keeper).promiseFlight = some rpc then _ else _)
+  split
+  · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, ?_, Nat.le_refl _⟩,
+      fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
+    intro viewed
+    by_cases same : viewed = keeper <;> simp [Outcome.put, same]
+  · change HolderRequestStep g kernel holder (match (holder.lanes keeper).flight with
+      | some (_, _) => _
+      | none => _)
+    cases pending : (holder.lanes keeper).flight with
+    | none => simpa only [pending] using unchanged
+    | some held =>
+        obtain ⟨ticket, flight⟩ := held
+        change HolderRequestStep g kernel holder (if ticket ≠ rpc then _ else _)
+        split
+        · exact unchanged
+        · rename_i matching
+          have same : ticket = rpc := Classical.byContradiction matching
+          subst ticket
+          let confirmed : Option (KReply Payload) → Bool := fun response => match response with
+            | some (.accepted len) => decide (flight.stop ≤ len)
+            | _ => false
+          have rejected : confirmed answer = false := by
+            cases answer with
+            | none => rfl
+            | some reply =>
+                cases reply <;> try rfl
+                apply decide_eq_false
+                intro success
+                exact noAdvance ⟨flight, _, pending, rfl, success⟩
+          refine ⟨⟨rfl, rfl, rfl, rfl, rfl, ?_, Nat.le_refl _⟩,
+            fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
+          intro viewed
+          by_cases same : viewed = keeper
+          · subst viewed
+            simp only [Outcome.put, ite_true]
+            let lane := holder.lanes keeper
+            change (if confirmed answer then max lane.acked flight.stop else lane.acked) = lane.acked ∧
+              (if confirmed answer then max lane.published flight.cut else lane.published) = lane.published
+            rw [rejected]
+            exact ⟨rfl, rfl⟩
+          · simp [Outcome.put, same]
+
+private def holderCallback (holder : Holder.State Payload) (rpc : Nat) (keeper : KeeperId)
+    (answer : Option (KReply Payload)) : Holder.Transition Payload :=
+  let event := answer.elim (.expired rpc keeper) (Holder.Event.reply rpc keeper)
+  Holder.advance holder event
+
+private theorem holder_idle_callback_preserves {g : Genesis} {kernel : System Payload}
+    (holder : Holder.State Payload) (rpc : Nat) (keeper : KeeperId) (answer : Option (KReply Payload))
+    (idle : holder.moving = .idle) (noAdvance : ¬Holder.receiptAdvances holder keeper rpc answer) :
+    HolderRequestStep g kernel holder (holderCallback holder rpc keeper answer) := by
+  have preserved := holder_idle_reply_preserves (g := g) (kernel := kernel) holder rpc keeper answer idle noAdvance
+  unfold holderCallback
+  cases answer <;> simp only [Option.elim_none, Option.elim_some, Holder.advance] <;> split
+  all_goals first | exact preserved | exact
+    ⟨.ofLanes rfl rfl rfl rfl rfl rfl (Nat.le_refl _), fun _ _ _ sent => False.elim (List.not_mem_nil sent)⟩
+
+def ImplState.holderReply (state : ImplState Payload) (actor : Nat) (b : Ballot)
+    (holder : Holder.State Payload) (reply : TaggedReply Payload) : ImplState Payload :=
+  let ctx := reply.delivery.message.context
+  let transition := holderCallback holder reply.tag.ticket ctx.keeper (some reply.delivery.answer)
+  let spent := {state with transport := state.transport.spend reply}
+  spent.dispatchHolder actor b ctx transition
+
+theorem impl_holder_reply_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+    (present : state.holders b = some holder) (reply : TaggedReply Payload)
+    (idle : holder.moving = .idle)
+    (noAdvance : ¬Holder.receiptAdvances holder reply.delivery.message.context.keeper
+      reply.tag.ticket (some reply.delivery.answer)) :
+    let after := state.holderReply actor b holder reply
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  let spent := {state with transport := state.transport.spend reply}
+  have spentSafe : Inv g spent := ⟨safe.reachable, safe.transport.spend reply, safe.holders, safe.writers⟩
+  exact dispatch_holder_refines spentSafe actor b holder present reply.delivery.message.context _
+    (holder_idle_callback_preserves holder reply.tag.ticket reply.delivery.message.context.keeper
+      (some reply.delivery.answer) idle noAdvance)
+
+def ImplState.holderExpire (state : ImplState Payload) (actor : Nat) (b : Ballot)
+    (holder : Holder.State Payload) (rpc : Nat) (ctx : Ctx) : ImplState Payload :=
+  state.dispatchHolder actor b ctx (holderCallback holder rpc ctx.keeper none)
+
+theorem impl_holder_expire_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+    (present : state.holders b = some holder) (rpc : Nat) (ctx : Ctx) (idle : holder.moving = .idle) :
+    let after := state.holderExpire actor b holder rpc ctx
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  have noAdvance : ¬Holder.receiptAdvances holder ctx.keeper rpc none := by
+    intro receipt
+    obtain ⟨_, _, _, incompatible, _⟩ := receipt
+    contradiction
+  exact dispatch_holder_refines safe actor b holder present ctx _
+    (holder_idle_callback_preserves holder rpc ctx.keeper none idle noAdvance)
+
 /-- Creation, trim and departed-copy cleanup are sent by the outer driver.
 They use the same tagged transport and keeper step as proposer traffic. -/
 inductive ShellSend (g : Genesis) (kernel : System Payload) : Message Payload → Prop
@@ -2964,6 +3076,16 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       (matching : holder.moving.admissionRequest reply.delivery.message.context.keeper reply.tag.ticket
         holder.genesis holder.ballot = some reply.delivery.message.request) :
       ImplNext g state (state.admissionReply actor b holder reply)
+  | holderReply {state} (actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+      (present : state.holders b = some holder) (reply : TaggedReply Payload)
+      (received : reply ∈ state.transport.replies) (recipient : reply.tag.actor = actor)
+      (idle : holder.moving = .idle)
+      (noAdvance : ¬Holder.receiptAdvances holder reply.delivery.message.context.keeper
+        reply.tag.ticket (some reply.delivery.answer)) :
+      ImplNext g state (state.holderReply actor b holder reply)
+  | holderExpire {state} (actor : Nat) (b : Ballot) (holder : Holder.State Payload)
+      (present : state.holders b = some holder) (rpc : Nat) (ctx : Ctx) (idle : holder.moving = .idle) :
+      ImplNext g state (state.holderExpire actor b holder rpc ctx)
 
 theorem impl_refines {g : Genesis} {state after : ImplState Payload}
     (safe : Inv g state) (next : ImplNext g state after) :
@@ -3008,6 +3130,10 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact impl_holder_request_refines safe actor b holder present ctx event
   | admissionReply actor b holder present reply _ _ matching =>
       exact impl_admission_reply_refines safe actor b holder present reply matching
+  | holderReply actor b holder present reply _ _ idle noAdvance =>
+      exact impl_holder_reply_refines safe actor b holder present reply idle noAdvance
+  | holderExpire actor b holder present rpc ctx idle =>
+      exact impl_holder_expire_refines safe actor b holder present rpc ctx idle
 
 inductive ImplReachable (g : Genesis) : ImplState Payload → Prop
   | initial (formed : g.WellFormed) : ImplReachable g ImplState.initial

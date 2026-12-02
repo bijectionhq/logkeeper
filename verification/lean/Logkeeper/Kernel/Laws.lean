@@ -3608,3 +3608,42 @@ theorem confirmed_view_published {g : Genesis} {invoked returned : System Payloa
         exact ⟨atCopy, stored, atSupport, alive, retains, completed⟩
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
+/-- A later confirming read preserves a previously confirmed cut once its
+sampling round has named the earlier publication ensemble. Discovery can
+supply that ensemble from a committed lower bound. -/
+theorem confirmed_view_monotone {g : Genesis} {firstInvoked firstReturned nextInvoked nextReturned : System Payload}
+    (reached : Reachable g firstInvoked) (interval : Steps g firstReturned nextInvoked)
+    {known : List (Entry Payload)} (knownCommitted : Committed g firstInvoked known)
+    {first sampling confirming : Observe.State} (knows : first.known = links known) (genesis : first.genesis = g)
+    (firstWindow : ObservationWindow g firstInvoked firstReturned first)
+    (samplingWindow : ObservationWindow g nextInvoked nextReturned sampling)
+    {caller laterCaller : Option Ballot} {earlierTarget target : Observe.Target} {oldKeeper newKeeper : KeeperId}
+    {earlier later : Observe.View}
+    (firstAnswer : Observe.confirmed first caller earlierTarget = some (oldKeeper, earlier))
+    (pinned : Observe.sampleTarget sampling = some target)
+    (nextAnswer : Observe.confirmed confirming laterCaller target = some (newKeeper, later))
+    (discovered : ∀ history, Committed g firstReturned history → history.length = earlier.cut →
+      gov g history history.length ∈ Observe.required sampling) : earlier.cut ≤ later.cut := by
+  obtain ⟨history, chosen, exactCut, quorate⟩ := confirmed_view_published reached knownCommitted knows genesis
+    firstWindow caller earlierTarget oldKeeper earlier firstAnswer
+  have published : Quorum (members (gov g history history.length)) (fun member =>
+      ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
+        before.keepers member = .live image ∧ history <+: Keeper.committedLog image ∧ Steps g before nextInvoked) :=
+    quorate.mono fun _ _ ⟨atCopy, image, live, stored, holds, completed⟩ =>
+      ⟨atCopy, image, live, stored, holds, completed.append interval⟩
+  rw [exactCut]
+  apply confirmed_covers_prior_cut pinned nextAnswer (discovered history chosen exactCut.symm) published
+  intro keeper sample matched
+  obtain ⟨contacted, sampled, image, started, _, stored, measured⟩ := samplingWindow keeper sample matched
+  exact ⟨contacted, sampled, image, started, stored, measured⟩
+
+end Logkeeper.Kernel
