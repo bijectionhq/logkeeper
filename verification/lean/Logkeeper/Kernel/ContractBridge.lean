@@ -456,32 +456,40 @@ theorem project_linearizable_view {g : Genesis} {s : System Logkeeper.Contract.B
     congrArg some (bytes.trans room.symm)⟩
 
 /-- A confirmed read tests ownership against the authenticated session at
-the selected cut. A handle keeps its identity and proposal across epochs. -/
-noncomputable def projectConfirmedView (s : System Logkeeper.Contract.Bytes)
-    (history : List (Entry Logkeeper.Contract.Bytes)) (session : Logkeeper.Contract.Session)
+the sampled ballot. A handle keeps its identity and proposal across epochs. -/
+def projectConfirmedView (authority : Option Ballot) (session : Logkeeper.Contract.Session)
     (view : Observe.View) : Logkeeper.Contract.View :=
-  let mine := (projectSeal s history).any (fun (_, owner) => decide (owner = session.holder)) && session.authorized
+  let mine := authority.any (fun ballot => decide (holder ballot = session.holder)) && session.authorized
   {projectView view with mine}
 
 theorem project_confirmed_view_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) (session : Logkeeper.Contract.Session)
+    (authority : Option Ballot) (verified : projectSeal s history = authority.map fun b => (b.epoch, holder b))
     (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
     (view : Observe.View) (floor : Lsn) (size : view.head = (records history).length)
     (retainedFloor : view.floor = floor) (metadata : ViewMetadata view history floor) :
-    projectConfirmedView s history session view = Logkeeper.Contract.Spec.view (projectLive s history floor) session :=
-  project_linearizable_view reached committed session sizeAgrees
-    {view with mine := (projectSeal s history).any (fun (_, owner) => decide (owner = session.holder)) && session.authorized}
-    floor size retainedFloor metadata rfl
+    projectConfirmedView authority session view = Logkeeper.Contract.Spec.view (projectLive s history floor) session := by
+  let mine := authority.any (fun ballot => decide (holder ballot = session.holder)) && session.authorized
+  let sameSession : Nat × Logkeeper.Contract.Holder → Bool := fun (_, owner) => decide (owner = session.holder)
+  have sameOwner : mine = ((projectSeal s history).any sameSession && session.authorized) := calc
+    mine = ((authority.map fun b => (b.epoch, holder b)).any sameSession && session.authorized) := by
+      simp only [mine, Option.any_map, sameSession]
+    _ = ((projectSeal s history).any sameSession && session.authorized) :=
+      congrArg (fun seals => seals.any sameSession && session.authorized) verified.symm
+  exact project_linearizable_view reached committed session sizeAgrees {view with mine}
+    floor size retainedFloor metadata sameOwner
 
 /-- The driver's selected reply identifies a committed view at a concrete
 position during Head, including the session ownership at that position. -/
 theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
-    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {sampling reader : Observe.State}
+    (samplingMatched : timeline.ReadMatches invocation response sampling)
     (matched : timeline.ReadMatches invocation response reader)
     {known : List (Entry Logkeeper.Contract.Bytes)} (knows : reader.known = links known)
     (knownCommitted : Committed g (abs (timeline.state invocation)) known)
     {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (pinned : Observe.sampleTarget sampling = some target)
     (answered : Observe.confirmed reader caller target = some (keeper, view))
     (session : Logkeeper.Contract.Session)
     (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length) :
@@ -490,14 +498,25 @@ theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g 
       let history := Keeper.committedLog image
       invocation ≤ position ∧ position < response ∧ state.images keeper = .live image ∧
       Committed g state history ∧ view.cut = history.length ∧
-      projectConfirmedView state history session view =
+      projectConfirmedView target.ballot session view =
         Logkeeper.Contract.Spec.view (projectLive state history image.floor) session := by
-  obtain ⟨position, image, started, returned, live, committed, cut, head, floor, metadata⟩ :=
-    timeline.confirmed_at bounded matched knows knownCommitted answered
+  obtain ⟨position, image, started, returned, live, committed, cut, head, floor, metadata, authority⟩ :=
+    timeline.confirmed_at bounded samplingMatched matched knows knownCommitted pinned answered
   have positionBound := Nat.le_trans (Nat.le_of_lt returned) bounded
   have reached := impl_laws (timeline.reached positionBound)
-  exact ⟨position, image, started, returned, live, committed, cut,
-    project_confirmed_view_exact reached committed session sizeAgrees view image.floor head floor metadata⟩
+  have verified : projectSeal (abs (timeline.state position)) (Keeper.committedLog image) =
+      target.ballot.map (fun b => (b.epoch, holder b)) := by
+    cases sampled : target.ballot with
+    | none =>
+      rw [sampled] at authority
+      simp [projectSeal, authority]
+    | some b =>
+      rw [sampled] at authority
+      obtain ⟨adopted, _, issued, latest⟩ := authority
+      exact projectSeal_exact reached b.epoch (records adopted).length b.proposal b.tenure
+        latest issued (by simp [Link.isSeal])
+  exact ⟨position, image, started, returned, live, committed, cut, project_confirmed_view_exact reached committed
+    session target.ballot verified sizeAgrees view image.floor head floor metadata⟩
 
 /-- A page of a committed cut admits the exact requested byte slice, including
 the terminal size when the cut contains End. -/
@@ -929,7 +948,7 @@ private def sameSessionHeadHistory : History :=
    ⟨author 1, 4, 9, .obs (.head .linearizable), .ok (.view oldCallerView)⟩,
    ⟨author 1, 5, 8, .mut (.seal 2 .none), .ok (.position 0)⟩]
 
-private def projectSameSessionHead : Option History := do
+private def projectSameSessionHead (project : Ballot → Session → Observe.View → View) : Option History := do
   let (installed, observed) := TraceCheck.Adoption.sameSessionSealingView
   let (_, view) ← observed
   match installed with
@@ -937,22 +956,28 @@ private def projectSameSessionHead : Option History := do
       let session : Session := ⟨holder ballot, true⟩
       some [⟨session, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
         ⟨session, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
-        ⟨session, 4, 9, .obs (.head .linearizable), .ok (.view (projectView view))⟩,
+        ⟨session, 4, 9, .obs (.head .linearizable), .ok (.view (project ballot session view))⟩,
         ⟨session, 5, 8, .mut (.seal ballot.epoch .none), .ok (.position head)⟩]
   | _ => none
 
 /-- A concurrent Seal on the same handle can be visible to a reader that
 started with its previous ballot. U21 identifies both ballots as one session. -/
 theorem same_session_head_needs_current_owner :
-    projectSameSessionHead = some sameSessionHeadHistory ∧ ¬ Linearizable testLimits sameSessionHeadHistory :=
-  ⟨rfl, enumerate_rejects (by decide)⟩
+    projectSameSessionHead (fun _ _ => projectView) = some sameSessionHeadHistory ∧
+      ¬ Linearizable testLimits sameSessionHeadHistory := by
+  refine ⟨?_, enumerate_rejects (by decide)⟩
+  rw [projectSameSessionHead, TraceCheck.Adoption.same_session_higher_seal_reads_old_ballot] <;> rfl
 
 private def sameSessionHeadConfirmed : History :=
   sameSessionHeadHistory.modify 2 fun call => {call with result := .ok (.view {oldCallerView with mine := true})}
 
 theorem same_session_confirmed_owner_is_linearizable :
-    Linearizable testLimits sameSessionHeadConfirmed := by
+    projectSameSessionHead (fun ballot => projectConfirmedView (some ballot)) = some sameSessionHeadConfirmed ∧
+      Linearizable testLimits sameSessionHeadConfirmed := by
   let node := initial testLimits sameSessionHeadConfirmed
-  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+  refine ⟨?_, by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+  rw [projectSameSessionHead, TraceCheck.Adoption.same_session_higher_seal_reads_old_ballot] <;>
+    simp [sameSessionHeadConfirmed, sameSessionHeadHistory, oldCallerView, projectConfirmedView, projectView,
+    List.modify, author, holder, sessionId, tenure]
 
 end Logkeeper.Kernel.ContractBridge

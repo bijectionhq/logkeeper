@@ -3844,29 +3844,52 @@ theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g
 /-- The source selected during confirmation identifies an actual position
 in the attributed driver execution. -/
 theorem DriverTimeline.confirmed_at {g : Genesis} (timeline : DriverTimeline g Payload)
-    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {sampling reader : Observe.State}
+    (samplingMatched : timeline.ReadMatches invocation response sampling)
     (matched : timeline.ReadMatches invocation response reader)
     {known : List (Entry Payload)} (knows : reader.known = links known)
     (knownCommitted : Committed g (abs (timeline.state invocation)) known)
     {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (pinned : Observe.sampleTarget sampling = some target)
     (answered : Observe.confirmed reader caller target = some (keeper, view)) :
     ∃ (position : Nat) (image : Sigma Payload),
+      let state := abs (timeline.state position)
       let history := Keeper.committedLog image
       invocation ≤ position ∧ position < response ∧
-      (abs (timeline.state position)).images keeper = .live image ∧
-      Committed g (abs (timeline.state position)) history ∧
+      state.images keeper = .live image ∧ Committed g state history ∧
       view.cut = history.length ∧ view.head = (records history).length ∧ view.floor = image.floor ∧
-      ViewMetadata view history image.floor := by
-  obtain ⟨sample, recorded, correct, _, _⟩ := confirmed_origin answered
+      ViewMetadata view history image.floor ∧
+      (match target.ballot with
+      | none => latestSeal history = none
+      | some ballot => ∃ (adopted seed : List (Entry Payload)),
+          state.seed ballot = some seed ∧ latestSeal history = some (ownSeal ballot adopted)) := by
+  obtain ⟨sample, recorded, correct, ready, _⟩ := confirmed_origin answered
   obtain ⟨_, position, image, invoked, responded, live, snapshot⟩ := timeline.read_at matched recorded
   have positionBound := Nat.le_trans (Nat.le_of_lt responded) bounded
   have reached := impl_laws (timeline.reached positionBound)
-  have knownAt := committed_stable knownCommitted (timeline.between invoked positionBound)
-  rw [knows] at snapshot correct
+  have fromInvocation := timeline.between invoked positionBound
+  have throughReturn := timeline.between (Nat.le_of_lt responded) bounded
+  have knownAt := committed_stable knownCommitted fromInvocation
+  have atKnown : sample = observeSnapshot image (links known).length := by simpa only [knows] using snapshot
+  rw [knows] at correct
   obtain ⟨committed, cut, head, floor, metadata, _⟩ :=
-    observe_snapshot_view reached knownAt reached live (List.Subset.refl _) caller sample snapshot
-  exact ⟨position, image, invoked, responded, live, committed, correct ▸ cut, correct ▸ head,
-    correct ▸ floor, correct ▸ metadata⟩
+    observe_snapshot_view reached knownAt reached live (List.Subset.refl _) caller sample atKnown
+  have exactMetadata : ViewMetadata view (Keeper.committedLog image) image.floor := correct ▸ metadata
+  refine ⟨position, image, invoked, responded, live, committed, correct ▸ cut, correct ▸ head,
+    correct ▸ floor, exactMetadata, ?_⟩
+  have atInvocation := impl_laws (timeline.reached (Nat.le_trans invoked positionBound))
+  cases ballot : target.ballot with
+  | none =>
+    have unsealed := confirmed_unsealed_view atInvocation knownCommitted knows
+      (timeline.observe_window bounded matched) ballot answered
+    have epoch := exactMetadata.1
+    rw [unsealed] at epoch
+    cases lastSeal : latestSeal (Keeper.committedLog image) with
+    | none => rfl
+    | some link => simp [lastSeal] at epoch
+  | some owner =>
+    exact confirmable_sample_has_seal atInvocation (timeline.observe_window bounded samplingMatched)
+      ballot pinned fromInvocation throughReturn live snapshot ready
 
 /-- Create enters the machine execution using a real Join receipt. The same
 keeper image can then vote in an election. -/

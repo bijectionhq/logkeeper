@@ -3914,22 +3914,26 @@ theorem observe_linearizable {g : Genesis} {invoked returned : System Payload}
   · exact exactView ▸ of_decide_eq_true (Bool.and_eq_true_iff.mp bounds.1).2
   · exact exactView ▸ of_decide_eq_true bounds.2
 
-/-- A sealed confirmation includes the Seal from its sampling ballot. Its
-mine bit is true exactly when the caller supplied that ballot. -/
-theorem confirmed_uses_sampled_seal {g : Genesis} {invoked returned : System Payload}
-    (reached : Reachable g invoked) {known : List (Entry Payload)}
-    (knownCommitted : Committed g invoked known)
-    {sampling confirming : Observe.State} (knows : confirming.known = links known)
+theorem confirmable_ballot {state : Observe.State} {target : Observe.Target} {sample : Observe.Sample}
+    (ready : Observe.confirmable state target sample = true) :
+    sample.promised = target.ballot ∧ sample.synced = target.ballot := by
+  have eligible := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ready).1).1).1
+  simpa [Observe.eligible] using eligible
+
+/-- A durable sample satisfying a pinned target includes that ballot's Seal.
+The first round provides the length bound for the full initial seed. -/
+theorem confirmable_sample_has_seal {g : Genesis} {invoked returned atRead : System Payload}
+    (reached : Reachable g invoked) {sampling confirming : Observe.State}
     (samplingWindow : ObservationWindow g invoked returned sampling)
-    (confirmingWindow : ObservationWindow g invoked returned confirming)
     {target : Observe.Target} {b : Ballot} (ballot : target.ballot = some b)
     (pinned : Observe.sampleTarget sampling = some target)
-    {caller : Option Ballot} {keeper : KeeperId} {view : Observe.View}
-    (answered : Observe.confirmed confirming caller target = some (keeper, view)) :
-    ∃ (atRead : System Payload) (image : Sigma Payload) (adopted : List (Entry Payload)),
-      Steps g invoked atRead ∧ Steps g atRead returned ∧ atRead.images keeper = .live image ∧
-      latestSeal (Keeper.committedLog image) = some (ownSeal b adopted) ∧
-      (view.mine = true ↔ caller = some b) := by
+    {keeper : KeeperId} {image : Sigma Payload} {sample : Observe.Sample}
+    (started : Steps g invoked atRead) (finished : Steps g atRead returned)
+    (live : atRead.images keeper = .live image)
+    (exactSample : sample = observeSnapshot image confirming.known.length)
+    (ready : Observe.confirmable confirming target sample = true) :
+    ∃ (adopted seed : List (Entry Payload)),
+      atRead.seed b = some seed ∧ latestSeal (Keeper.committedLog image) = some (ownSeal b adopted) := by
   obtain ⟨firstKeeper, firstSample, firstMatched, _, firstSynced, firstLen⟩ := sample_target_origin pinned
   obtain ⟨_, firstRead, firstImage, firstStarted, firstFinished, firstLive, firstExact⟩ :=
     samplingWindow firstKeeper firstSample firstMatched
@@ -3938,14 +3942,9 @@ theorem confirmed_uses_sampled_seal {g : Genesis} {invoked returned : System Pay
     rw [firstExact, ballot] at firstSynced
     exact firstSynced
   obtain ⟨firstSeed, firstInstalled, firstPrefix, _⟩ := ranked_copy_seed firstReachable firstLive firstRanked
-  obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
-  obtain ⟨_, atRead, image, started, finished, live, exactSample⟩ := confirmingWindow keeper sample matched
-  have eligible := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ready).1).1).1
-  have fields : sample.promised = some b ∧ sample.synced = some b := by
-    simpa [Observe.eligible, ballot] using eligible
   have ranked : image.synced = some b := by
-    have actual := fields.2
-    rw [exactSample] at actual
+    have actual := (confirmable_ballot ready).2
+    rw [exactSample, ballot] at actual
     exact actual
   have atReadReachable : Reachable g atRead := ⟨reached.1, reached.2.append started⟩
   obtain ⟨seed, installed, seeded, issued⟩ := ranked_copy_seed atReadReachable live ranked
@@ -3967,6 +3966,32 @@ theorem confirmed_uses_sampled_seal {g : Genesis} {invoked returned : System Pay
       simpa only [committedLength, ← sameSeed] using (Nat.le_trans firstBound targetCut))
   obtain ⟨adopted, latest⟩ := latest_seal_of_seeded_prefix atReadReachable installed seedDurable
     ((List.take_prefix _ _).trans issued)
+  exact ⟨adopted, seed, installed, latest⟩
+
+/-- A sealed confirmation includes the Seal from its sampling ballot. Its
+mine bit is true exactly when the caller supplied that ballot. -/
+theorem confirmed_uses_sampled_seal {g : Genesis} {invoked returned : System Payload}
+    (reached : Reachable g invoked) {known : List (Entry Payload)}
+    (knownCommitted : Committed g invoked known)
+    {sampling confirming : Observe.State} (knows : confirming.known = links known)
+    (samplingWindow : ObservationWindow g invoked returned sampling)
+    (confirmingWindow : ObservationWindow g invoked returned confirming)
+    {target : Observe.Target} {b : Ballot} (ballot : target.ballot = some b)
+    (pinned : Observe.sampleTarget sampling = some target)
+    {caller : Option Ballot} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed confirming caller target = some (keeper, view)) :
+    ∃ (atRead : System Payload) (image : Sigma Payload) (adopted : List (Entry Payload)),
+      Steps g invoked atRead ∧ Steps g atRead returned ∧ atRead.images keeper = .live image ∧
+      latestSeal (Keeper.committedLog image) = some (ownSeal b adopted) ∧
+      (view.mine = true ↔ caller = some b) := by
+  obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
+  obtain ⟨_, atRead, image, started, finished, live, exactSample⟩ := confirmingWindow keeper sample matched
+  obtain ⟨adopted, _, _, latest⟩ :=
+    confirmable_sample_has_seal reached samplingWindow ballot pinned started finished live exactSample ready
+  have fields : sample.promised = some b ∧ sample.synced = some b := ballot ▸ confirmable_ballot ready
+  have atReadReachable : Reachable g atRead := ⟨reached.1, reached.2.append started⟩
+  have fits := reach_copies_agree atReadReachable keeper
+  rw [live] at fits
   refine ⟨atRead, image, adopted, started, finished, live, latest, ?_⟩
   have validImage := (reach_copies_valid atReadReachable).1 keeper image live
   have exactChain := reconstruct_cut_chain validImage.2

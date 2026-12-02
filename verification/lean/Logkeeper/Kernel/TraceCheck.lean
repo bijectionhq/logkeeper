@@ -721,10 +721,9 @@ def sameSessionSealingView : List (SealEffect Nat) × Option (KeeperId × Observ
   (attempt.2.map sealEffect, Observe.result confirmed)
 
 theorem same_session_higher_seal_reads_old_ballot :
-    sameSessionSealingView.1 =
-      [.complete (.sealed nextOwnBallot [seal₁, .link (.seal 2 0 1 .writer)] 0 1 genesis.members none)] ∧
-    sameSessionSealingView.2.any (fun (_, view) => view.epoch == some 2 && !view.mine) = true :=
-  ⟨rfl, rfl⟩
+    sameSessionSealingView =
+      ([.complete (.sealed ⟨2, 0, 1, .writer⟩ [seal₁, .link (.seal 2 0 1 .writer)] 0 1 genesis.members none)],
+       some (1, ⟨2, 0, 1, some 2, some .writer, false, false, 0⟩)) := rfl
 
 end Logkeeper.Kernel.TraceCheck.Adoption
 
