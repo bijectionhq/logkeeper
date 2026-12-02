@@ -160,5 +160,19 @@
     "file": "verification/lean/Logkeeper/Kernel/Keeper.lean",
     "find": "| .record _ :: rest => !sealed && custodySuffix",
     "replace": "| .record _ :: rest => sealed && custodySuffix"
+  },
+  {
+    "name": "verus-kernel_keeper-step",
+    "theorem": "link_step",
+    "file": "src/stream/keeper/kernel.rs",
+    "find": "if join { on_join } else if live { on_live }",
+    "replace": "if join { on_gone } else if live { on_live }"
+  },
+  {
+    "name": "lean-kernel_keeper-step",
+    "theorem": "link_step",
+    "file": "verification/lean/Logkeeper/Kernel/Keeper.lean",
+    "find": "| _, .absent | _, .gone => reply life .gone",
+    "replace": "| _, .absent | _, .gone => reply life .departed"
   }
 ]

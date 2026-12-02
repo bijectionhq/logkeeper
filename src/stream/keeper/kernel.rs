@@ -1,7 +1,7 @@
 //! The deterministic transition for one keeper's copy of a stream.
 
 use journal_history::kernel::{
-    Ballot, Entry, Genesis, Guard, IdentityId, Link, Member, Tenure, Zone,
+    Ballot, Entry, Genesis, Guard, IdentityId, Link, LinkKind, Member, Tenure, Zone,
 };
 use journal_history::{KeeperId, LinkIndex, Lsn};
 
@@ -9,7 +9,7 @@ use journal_history::{KeeperId, LinkIndex, Lsn};
 use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
-pub use transition::{LogEntry, LogView, step};
+pub use transition::{LogEntry, LogView, step_from_view as step};
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
@@ -38,7 +38,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    #[cfg(not(verus_keep_ghost))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out.keeper == self.keeper && out.key@ == self.key@))]
     fn member(&self) -> Member {
         Member {
             keeper: self.keeper,
@@ -433,8 +433,9 @@ fn accepts_span(start: u64, end: u64, stable: u64, installed: bool) -> bool {
     requires cut <= len, start <= end,
     ensures match out {
         Some((keep, overlap, next_len)) =>
-            cut <= keep <= next_len && start <= keep && overlap <= end - start &&
+            cut <= keep <= len && keep <= next_len && start <= keep && overlap <= end - start &&
             (installed ==> keep == len) && (!installed ==> keep == cut && end >= cut) &&
+            overlap as int == (if keep - start < end - start { keep as int - start } else { end as int - start }) &&
             next_len as int == keep as int + (end as int - start as int - overlap as int),
         None => if installed { len < start } else { cut < start || end < cut },
     },
@@ -525,35 +526,6 @@ fn promise_refusal<P>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures
-        out.2 == spec_promise_admits(state.promised, b, spec_guard_duration(guard), ctx, state.genesis.params.quiet_ms),
-        out.2 ==> out.0 == Delta::<P>::Promise(b) && out.1 == (KReply::<P>::Promised {
-            synced: state.synced, len, cut: state.cut, floor: state.floor,
-        }),
-        !out.2 ==> out.0 == Delta::<P>::None,
-        out.2 && state.promised.is_some() ==> state.promised.unwrap().epoch <= b.epoch,
-        out.2 && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
-            ==> spec_same_ballot(state.promised.unwrap(), b),
-))]
-fn promise_effect<P>(state: &Sigma, b: Ballot, guard: Guard, ctx: Ctx, len: u64) -> Step<P> {
-    if let Some(reply) =
-        promise_refusal(state.promised, b, guard, ctx, state.genesis.params.quiet_ms)
-    {
-        return unchanged(reply);
-    }
-    (
-        Delta::Promise(b),
-        KReply::Promised {
-            synced: state.synced,
-            len,
-            cut: state.cut,
-            floor: state.floor,
-        },
-        true,
-    )
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires old <= len,
     ensures
         old <= out <= len,
@@ -634,13 +606,671 @@ fn accepted_vote(old: Option<Ballot>, b: Ballot, sealed: bool) -> Option<Option<
     }
 }
 
+mod rules {
+    use super::*;
+
+    /// Facts obtained by reading a prefix in the caller's log representation.
+    pub(super) struct PrefixView {
+        pub(super) head: Lsn,
+        pub(super) ended: bool,
+        pub(super) retained_bytes: u64,
+        pub(super) ensemble: Vec<(Member, Zone)>,
+    }
+
+    /// The validated suffix of an Accept. The view reader checks overlap, link
+    /// interpretation, record representation and byte lengths while it has access
+    /// to the original payload representation.
+    pub(super) struct SuffixView {
+        pub(super) cut_head: Lsn,
+        pub(super) sealed: bool,
+        pub(super) adds_record: bool,
+        pub(super) oversized: bool,
+        pub(super) retained_bytes: u128,
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) trait StepLog<P>: Sized {
+        fn len(&self) -> u64;
+        fn genesis_valid(&self, genesis: &Genesis) -> bool;
+        fn committed_end(&self, cut: u64) -> Option<Lsn>;
+        fn prefix(&self, state: &Sigma, end: u64, floor: Lsn) -> Option<PrefixView>;
+        fn entries(&self, from: u64, end: u64) -> Option<Vec<Entry<Record<P>>>>;
+        fn links(&self, cut: u64, after_link: LinkIndex) -> Option<DepartedChain>;
+        fn check_suffix(
+            &self,
+            state: &Sigma,
+            b: Ballot,
+            start: u64,
+            stable: u64,
+            overlap: u64,
+            entries: &[Entry<Record<P>>],
+            cut: u64,
+            requested_floor: Lsn,
+            floor: Lsn,
+        ) -> Result<SuffixView, KReply<P>>;
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        pub(super) trait StepLog<P>: Sized {
+            spec fn history(&self) -> Seq<Entry<Record<P>>>;
+            spec fn valid_genesis(&self, genesis: Genesis) -> bool;
+            spec fn valid_link(&self, genesis: Genesis, prior: Seq<Entry<Record<P>>>, link: Link) -> bool;
+            spec fn end_at(&self, cut: u64) -> Option<Lsn>;
+            spec fn prefix_at(&self, state: Sigma, end: u64, floor: Lsn) -> Option<PrefixView>;
+            spec fn links_after(&self, cut: u64, after_link: LinkIndex) -> Option<DepartedChain>;
+            spec fn suffix_at(&self, state: Sigma, b: Ballot, start: u64, stable: u64, overlap: u64,
+                entries: Seq<Entry<Record<P>>>, cut: u64, requested_floor: Lsn, floor: Lsn)
+                -> Result<SuffixView, KReply<P>>;
+
+            fn len(&self) -> (out: u64)
+                ensures out == self.history().len();
+            fn genesis_valid(&self, genesis: &Genesis) -> (out: bool)
+                ensures out == self.valid_genesis(*genesis);
+            fn committed_end(&self, cut: u64) -> (out: Option<Lsn>)
+                ensures out == self.end_at(cut);
+            fn prefix(&self, state: &Sigma, end: u64, floor: Lsn) -> (out: Option<PrefixView>)
+                ensures out == self.prefix_at(*state, end, floor);
+            fn entries(&self, from: u64, end: u64) -> (out: Option<Vec<Entry<Record<P>>>>)
+                requires end <= self.history().len(),
+                ensures out.is_some() ==> out.unwrap()@ ==
+                    if from >= end { Seq::empty() } else { self.history().subrange(from as int, end as int) };
+            fn links(&self, cut: u64, after_link: LinkIndex) -> (out: Option<DepartedChain>)
+                ensures out == self.links_after(cut, after_link);
+            fn check_suffix(
+                &self, state: &Sigma, b: Ballot, start: u64, stable: u64, overlap: u64,
+                entries: &[Entry<Record<P>>], cut: u64, requested_floor: Lsn, floor: Lsn,
+            ) -> (out: Result<SuffixView, KReply<P>>)
+                requires overlap <= entries@.len(),
+                ensures
+                    out == self.suffix_at(*state, b, start, stable, overlap, entries@, cut, requested_floor, floor),
+                    out matches Ok(suffix) ==> suffix.adds_record ==
+                        (exists|i: int| overlap <= i < entries@.len() && (#[trigger] entries@[i]) is Record),
+                    out is Ok ==> suffix_rules(self.history(), b, stable, entries@.skip(overlap as int), requested_floor,
+                        |before: Seq<Entry<Record<P>>>, link: Link| self.valid_link(state.genesis, before, link)),
+                    out matches Err(reply) ==> reply is Conflict || reply is InvalidLink || reply is Ended || reply is Trimmed;
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        spec fn spec_member(ctx: Ctx, ensemble: Seq<(Member, Zone)>) -> bool {
+            exists|i: int| 0 <= i < ensemble.len()
+                && (#[trigger] ensemble[i]).0.keeper.0 == ctx.keeper.0
+                && ensemble[i].0.key@ == ctx.key@
+        }
+
+        spec fn spec_unchanged<P>(reply: KReply<P>) -> Step<P> {
+            (Delta::None, reply, false)
+        }
+
+        spec fn spec_join<P, L: StepLog<P>>(life: Life, log: &L, genesis: Genesis, role: JoinRole, ctx: Ctx) -> Step<P> {
+            if ctx.class == IdentityClass::Client { spec_unchanged(KReply::Unauthorized) }
+            else {
+                match life {
+                    Life::Gone => spec_unchanged(KReply::Gone),
+                    Life::Departed(chain) => match spec_departed_end(chain.links@, chain.committed_links.0 as int) {
+                        Some(size) => spec_unchanged(KReply::Ended { size }),
+                        None => spec_unchanged(KReply::Departed),
+                    },
+                    Life::Live(state) => {
+                        match log.end_at(state.cut) {
+                            Some(size) if role == JoinRole::Create => spec_unchanged(KReply::Ended { size }),
+                            _ => spec_unchanged(KReply::Joined),
+                        }
+                    },
+                    Life::Absent => {
+                        if role == JoinRole::Create && !spec_member(ctx, genesis.members@) {
+                            spec_unchanged(KReply::NotMember)
+                        } else if !log.valid_genesis(genesis) {
+                            spec_unchanged(KReply::InvalidLink)
+                        } else {
+                            (Delta::Join(Sigma { genesis, promised: None, synced: None, cut: 0, floor: Lsn(1) }),
+                             KReply::Joined, false)
+                        }
+                    },
+                }
+            }
+        }
+
+        spec fn has_end<P>(log: Seq<Entry<Record<P>>>) -> bool {
+            exists|i: int| 0 <= i < log.len() && match (#[trigger] log[i]) {
+                Entry::Link(link) => link.kind is End,
+                _ => false,
+            }
+        }
+
+        spec fn has_seal<P>(log: Seq<Entry<Record<P>>>, b: Ballot) -> bool {
+            exists|i: int| 0 <= i < log.len() && match (#[trigger] log[i]) {
+                Entry::Link(link) => link.epoch == b.epoch && match link.kind {
+                    LinkKind::Seal { proposal, tenure } => proposal == b.proposal && tenure == b.tenure,
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+
+        // KK6, KK8, KK20. The view reader establishes interpretation and storage
+        // facts for each entry, in the order in which the delta installs them.
+        pub(super) closed spec fn suffix_rules<P>(
+            history: Seq<Entry<Record<P>>>, b: Ballot, stable: u64, suffix: Seq<Entry<Record<P>>>, floor: Lsn,
+            valid_link: spec_fn(Seq<Entry<Record<P>>>, Link) -> bool,
+        ) -> bool {
+            forall|i: int| 0 <= i < suffix.len() ==> {
+                let before = history.take(stable as int) + suffix.take(i);
+                match (#[trigger] suffix[i]) {
+                    Entry::Record(record) =>
+                        !has_end(before)
+                        && (b.tenure == Tenure::Custody ==> !has_seal(before, b))
+                        && (before.filter(|entry: Entry<Record<P>>| entry is Record).len() + 1 < floor.0
+                            ==> record is Leaf),
+                    Entry::Link(link) => valid_link(before, link)
+                        && link.epoch <= b.epoch
+                        && (b.tenure == Tenure::Custody && has_seal(before, b) ==> link.kind is Reconfigure),
+                }
+            }
+        }
+
+        // KK4, KK5, KK6, KK8, KK11, KK15, KK19 and KK20. A delta retains the exact
+        // prefix selected by start, so it cannot change anything below the old cut.
+        spec fn spec_accept_step<P, L: StepLog<P>>(
+            state: Sigma, log: &L, b: Ballot, start: u64, supplied: Seq<Entry<Record<P>>>,
+            requested_cut: u64, requested_floor: Lsn, below_reserve: bool, out: Step<P>,
+        ) -> bool {
+            match out.0 {
+                Delta::Accept { start: keep, entries, synced, cut, floor } => {
+                    let installed = spec_promised_matches(state.synced, b);
+                    let overlap = supplied.len() - entries@.len();
+                    let next_len = keep as int + entries@.len();
+                    let checked = log.suffix_at(state, b, start, keep, overlap as u64, supplied, cut, requested_floor, floor);
+                    state.cut <= keep <= log.history().len() && start <= keep
+                        && state.cut <= cut <= next_len
+                        && cut as int == (if requested_cut <= state.cut { state.cut as int }
+                                         else if requested_cut <= next_len { requested_cut as int }
+                                         else { next_len })
+                        && (installed ==> keep == log.history().len())
+                        && entries@.len() <= supplied.len()
+                        && entries@ == supplied.skip(overlap)
+                        && suffix_rules(log.history(), b, keep, entries@, requested_floor,
+                            |before: Seq<Entry<Record<P>>>, link: Link| log.valid_link(state.genesis, before, link))
+                        && floor.0 == (if state.floor.0 >= requested_floor.0 { state.floor.0 } else { requested_floor.0 })
+                        && 0 < requested_floor.0 && 0 < floor.0
+                        && (installed && b.tenure == Tenure::Custody ==> floor.0 == state.floor.0)
+                        && (checked matches Ok(suffix) && floor.0 as int <= suffix.cut_head.0 as int + 1
+                            && (suffix.sealed ==> synced == Some(b))
+                            && (!suffix.sealed ==> synced.is_none() && state.synced.is_none())
+                            && (suffix.adds_record ==> !below_reserve && !suffix.oversized &&
+                                suffix.retained_bytes <= state.genesis.params.quota_bytes))
+                        && (out.1 matches KReply::Accepted { len } && len == next_len)
+                        && out.2 == (entries@.len() != 0)
+                },
+                Delta::None => !out.2 && (out.1 is Conflict || out.1 is InvalidLink || out.1 is Ended || out.1 is Trimmed
+                    || (out.1 is Busy && exists|i: int| 0 <= i < supplied.len() && (#[trigger] supplied[i]) is Record)),
+                _ => false,
+            }
+        }
+
+        spec fn spec_observe_confirmation(ctx: Ctx, promised: Option<Ballot>, b: Option<Ballot>) -> bool {
+            match b {
+                Some(ballot) => ctx.class != IdentityClass::Client && spec_promised_matches(promised, ballot)
+                    && ballot.identity@ == ctx.identity@,
+                None => false,
+            }
+        }
+
+        spec fn spec_ballot_refusal<P>(state: Sigma, b: Ballot, ctx: Ctx) -> Step<P> {
+            if !spec_authorized(ctx, b) { spec_unchanged(KReply::Unauthorized) }
+            else { spec_unchanged(KReply::Fenced { promised: state.promised }) }
+        }
+
+        // KK1, KK2, KK11, KK12, KK13. Guard evaluation can only replace an admitted
+        // unguarded Promise with an unchanged refusal.
+        spec fn spec_promise<P>(state: Sigma, b: Ballot, guard: Guard, ctx: Ctx, len: u64) -> Step<P> {
+            if !spec_authorized(ctx, b) { spec_unchanged(KReply::Unauthorized) }
+            else if !spec_fence_admits(state.promised, b) { spec_unchanged(KReply::Fenced { promised: state.promised }) }
+            else if !spec_guard_admits(state.promised, b, spec_guard_duration(guard), ctx.idle_ms, state.genesis.params.quiet_ms) {
+                if b.tenure == Tenure::Writer { spec_unchanged(KReply::Busy) }
+                else { spec_unchanged(KReply::Active { quiet_ms: state.genesis.params.quiet_ms }) }
+            } else {
+                (Delta::Promise(b), KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
+            }
+        }
+
+        spec fn spec_live_step<P, L: StepLog<P>>(state: Sigma, log: &L, req: KRequest<P>, ctx: Ctx, out: Step<P>) -> bool {
+            match req {
+                KRequest::Join { genesis, role } => out == spec_join(Life::Live(state), log, genesis, role, ctx),
+                KRequest::Promise { b, guard } => {
+                    out == spec_promise(state, b, guard, ctx, log.history().len() as u64)
+                        && (out.0 is Promise && state.promised.is_some() ==> state.promised.unwrap().epoch <= b.epoch)
+                        && (out.0 is Promise && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
+                            ==> spec_same_ballot(state.promised.unwrap(), b))
+                },
+                KRequest::Accept { b, start, entries, cut, floor } => {
+                    if spec_fetch_admits(state.promised, b, ctx) {
+                        spec_accept_step(state, log, b, start, entries@, cut, floor, ctx.below_reserve, out)
+                    } else { out == spec_ballot_refusal(state, b, ctx) }
+                },
+                // KK9. An inconsistent physical view can fail closed with InvalidLink.
+                KRequest::Fetch { b, from, max } => {
+                    if !spec_fetch_admits(state.promised, b, ctx) { out == spec_ballot_refusal(state, b, ctx) }
+                    else {
+                        let end = if log.history().len() <= from as int + max as int {
+                            log.history().len() as int
+                        } else { from as int + max as int };
+                        out.0 is None && !out.2 && match out.1 {
+                            KReply::Entries { from: actual, entries } => actual == from && entries@ ==
+                                if from >= end { Seq::empty() } else { log.history().subrange(from as int, end) },
+                            KReply::InvalidLink => true,
+                            _ => false,
+                        }
+                    }
+                },
+                // KK8, KK10, KK17, KK19.
+                KRequest::Trim { b, through } => {
+                    if b.tenure != Tenure::Writer { out == spec_unchanged(KReply::Unauthorized) }
+                    else if !spec_fetch_admits(state.promised, b, ctx) { out == spec_ballot_refusal(state, b, ctx) }
+                    else {
+                        match log.prefix_at(state, state.cut, state.floor) {
+                            None => out == spec_unchanged(KReply::InvalidLink),
+                            Some(view) => {
+                                if !spec_promised_matches(state.synced, b) || through.0 > view.head.0 || through.0 == u64::MAX {
+                                    out == spec_unchanged(KReply::Conflict { cut: state.cut })
+                                } else {
+                                    match out.0 {
+                                        Delta::Trim { floor } => out.1 == (KReply::Trimmed { floor }) && !out.2
+                                            && floor.0 as int == (if through.0 >= state.floor.0 { through.0 as int + 1 } else { state.floor.0 as int })
+                                            && (state.floor.0 as int <= view.head.0 as int + 1 ==> floor.0 as int <= view.head.0 as int + 1),
+                                        _ => false,
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+                KRequest::Observe { b, after_link } => {
+                    match (log.prefix_at(state, state.cut, state.floor), log.links_after(state.cut, after_link)) {
+                        (Some(view), Some(chain)) => out == (Delta::None, KReply::Observed {
+                            len: log.history().len() as u64, cut: state.cut, floor: state.floor,
+                            promised: state.promised, synced: state.synced, ended: view.ended,
+                            retained_bytes: view.retained_bytes, idle_ms: ctx.idle_ms, links: chain.links,
+                        }, spec_observe_confirmation(ctx, state.promised, b)),
+                        _ => out == spec_unchanged(KReply::InvalidLink),
+                    }
+                },
+                // KK17, KK18, KK19.
+                KRequest::Discard { b } => {
+                    if !spec_authorized(ctx, b) || !spec_fence_admits(state.promised, b) {
+                        out == spec_ballot_refusal(state, b, ctx)
+                    } else {
+                        match (log.prefix_at(state, log.history().len() as u64, state.floor), log.links_after(state.cut, LinkIndex(0))) {
+                            (Some(view), Some(chain)) if !spec_member(ctx, view.ensemble@) =>
+                                out == (Delta::Depart { promised: b, chain }, KReply::Departed, false),
+                            _ => out == spec_unchanged(KReply::InvalidLink),
+                        }
+                    }
+                },
+            }
+        }
+
+        pub open spec fn spec_step<R>(join: bool, live: bool, departed: bool,
+            on_join: R, on_live: R, on_departed: R, on_gone: R) -> R
+        {
+            if join { on_join } else if live { on_live } else if departed { on_departed } else { on_gone }
+        }
+
+        pub(super) closed spec fn spec_keeper_step<P, L: StepLog<P>>(life: Life, log: &L, req: KRequest<P>, ctx: Ctx, out: Step<P>) -> bool {
+            let join = match req {
+                KRequest::Join { genesis, role } => out == spec_join(life, log, genesis, role, ctx),
+                _ => false,
+            };
+            let live = match life {
+                Life::Live(state) => spec_live_step(state, log, req, ctx, out),
+                _ => false,
+            };
+            // KK7 and KK16. Join has precedence over all life-state refusals.
+            spec_step(req is Join, life is Live, life is Departed, join, live,
+                out == spec_unchanged(KReply::Departed), out == spec_unchanged(KReply::Gone))
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        spec fn spec_departed_end(links: Seq<Link>, limit: int) -> Option<Lsn>
+            decreases links.len(),
+        {
+            if limit <= 0 || links.len() == 0 { None }
+            else if links[0].kind is End { Some(links[0].at) }
+            else { spec_departed_end(links.drop_first(), limit - 1) }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        out == spec_departed_end(chain.links@, chain.committed_links.0 as int),
+    ))]
+    fn departed_end(chain: &DepartedChain) -> Option<Lsn> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(chain.links@.skip(0) =~= chain.links@); }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= chain.links.len(),
+                spec_departed_end(chain.links@, chain.committed_links.0 as int) ==
+                    spec_departed_end(chain.links@.skip(i as int), chain.committed_links.0 as int - i as int),
+            decreases chain.links.len() - i,
+        ))]
+        while i < chain.links.len() && (i as u64) < chain.committed_links.0 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rest = chain.links@.skip(i as int);
+                assert(rest[0] == chain.links@[i as int]);
+                assert(rest.drop_first() =~= chain.links@.skip(i as int + 1));
+            }
+            let link = &chain.links[i];
+            if matches!(link.kind, LinkKind::End) {
+                return Some(link.at);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires count <= entries@.len(),
+        ensures out@ == entries@.skip(count as int),
+    ))]
+    fn drop_overlap<T>(mut entries: Vec<T>, count: u64) -> Vec<T> {
+        if count == 0 {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(entries@.skip(0) =~= entries@); }
+            entries
+        } else {
+            #[cfg(verus_keep_ghost)]
+            let len = entries.len();
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost original = entries@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(count <= len); }
+            let suffix = entries.split_off(count as usize);
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(suffix@ =~= original.skip(count as int)); }
+            suffix
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            out == spec_promise(*state, b, guard, ctx, len),
+            out.2 == spec_promise_admits(state.promised, b, spec_guard_duration(guard), ctx, state.genesis.params.quiet_ms),
+            out.2 ==> out.0 == Delta::<P>::Promise(b) && out.1 == (KReply::<P>::Promised {
+                synced: state.synced, len, cut: state.cut, floor: state.floor,
+            }),
+            !out.2 ==> out.0 == Delta::<P>::None,
+            out.2 && state.promised.is_some() ==> state.promised.unwrap().epoch <= b.epoch,
+            out.2 && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
+                ==> spec_same_ballot(state.promised.unwrap(), b),
+    ))]
+    fn promise_effect<P>(state: &Sigma, b: Ballot, guard: Guard, ctx: Ctx, len: u64) -> Step<P> {
+        if let Some(reply) =
+            promise_refusal(state.promised, b, guard, ctx, state.genesis.params.quiet_ms)
+        {
+            return unchanged(reply);
+        }
+        (
+            Delta::Promise(b),
+            KReply::Promised {
+                synced: state.synced,
+                len,
+                cut: state.cut,
+                floor: state.floor,
+            },
+            true,
+        )
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures spec_keeper_step(*life, log, req, ctx, out)))]
+    pub(super) fn step<P>(
+        life: &Life,
+        log: &impl StepLog<P>,
+        req: KRequest<P>,
+        ctx: Ctx,
+    ) -> Step<P> {
+        let req = match req {
+            KRequest::Join { genesis, role } => return join_case(life, log, genesis, role, ctx),
+            other => other,
+        };
+        let Life::Live(state) = life else {
+            return unchanged(non_live_reply(matches!(life, Life::Departed(_))));
+        };
+
+        match req {
+            KRequest::Join { genesis, role } => join_case(life, log, genesis, role, ctx),
+            KRequest::Promise { b, guard } => promise_effect(state, b, guard, ctx, log.len()),
+            KRequest::Accept {
+                b,
+                start,
+                entries,
+                cut,
+                floor,
+            } => {
+                if let Some(reply) = ballot_refusal(state.promised, b, ctx) {
+                    return unchanged(reply);
+                }
+                accept(state, log, b, start, entries, cut, floor, ctx.below_reserve)
+            }
+            KRequest::Fetch { b, from, max } => {
+                if let Some(reply) = ballot_refusal(state.promised, b, ctx) {
+                    return unchanged(reply);
+                }
+                let end = fetch_end(from, max, log.len());
+                let Some(entries) = log.entries(from, end) else {
+                    return unchanged(KReply::InvalidLink);
+                };
+                unchanged(KReply::Entries { from, entries })
+            }
+            KRequest::Trim { b, through } => {
+                if !trim_tenure_allows(b.tenure) {
+                    return unchanged(KReply::Unauthorized);
+                }
+                if let Some(reply) = ballot_refusal(state.promised, b, ctx) {
+                    return unchanged(reply);
+                }
+                let Some(committed) = log.prefix(state, state.cut, state.floor) else {
+                    return unchanged(KReply::InvalidLink);
+                };
+                let Some(floor) =
+                    trimmed_floor(state.floor, through, committed.head, state.synced, b)
+                else {
+                    return unchanged(KReply::Conflict { cut: state.cut });
+                };
+                (Delta::Trim { floor }, KReply::Trimmed { floor }, false)
+            }
+            KRequest::Observe { b, after_link } => {
+                let Some(committed) = log.prefix(state, state.cut, state.floor) else {
+                    return unchanged(KReply::InvalidLink);
+                };
+                let Some(links) = log.links(state.cut, after_link) else {
+                    return unchanged(KReply::InvalidLink);
+                };
+                (
+                    Delta::None,
+                    KReply::Observed {
+                        len: log.len(),
+                        cut: state.cut,
+                        floor: state.floor,
+                        promised: state.promised,
+                        synced: state.synced,
+                        ended: committed.ended,
+                        retained_bytes: committed.retained_bytes,
+                        idle_ms: ctx.idle_ms,
+                        links: links.links,
+                    },
+                    observe_activity(b, state.promised, ctx),
+                )
+            }
+            KRequest::Discard { b } => {
+                if !authorized(ctx, b) {
+                    return unchanged(KReply::Unauthorized);
+                }
+                if !fence_admits(state.promised, b) {
+                    return unchanged(KReply::Fenced {
+                        promised: state.promised,
+                    });
+                }
+                let Some(accepted) = log.prefix(state, log.len(), state.floor) else {
+                    return unchanged(KReply::InvalidLink);
+                };
+                if !discard_admits(
+                    b,
+                    state.promised,
+                    names(&accepted.ensemble, ctx.member()),
+                    ctx,
+                ) {
+                    return unchanged(KReply::InvalidLink);
+                }
+                let Some(chain) = log.links(state.cut, LinkIndex(0)) else {
+                    return unchanged(KReply::InvalidLink);
+                };
+                (
+                    Delta::Depart { promised: b, chain },
+                    KReply::Departed,
+                    false,
+                )
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_join(*life, log, genesis, role, ctx)))]
+    fn join_case<P>(
+        life: &Life,
+        log: &impl StepLog<P>,
+        genesis: Genesis,
+        role: JoinRole,
+        ctx: Ctx,
+    ) -> Step<P> {
+        if !join_role_allows(ctx.class) {
+            return unchanged(KReply::Unauthorized);
+        }
+        match life {
+            Life::Gone => unchanged(KReply::Gone),
+            Life::Departed(chain) => unchanged(match departed_end(chain) {
+                Some(size) => KReply::Ended { size },
+                None => KReply::Departed,
+            }),
+            Life::Live(state) => {
+                if matches!(role, JoinRole::Create) {
+                    if let Some(end) = log.committed_end(state.cut) {
+                        return unchanged(KReply::Ended { size: end });
+                    }
+                }
+                unchanged(KReply::Joined)
+            }
+            Life::Absent => {
+                if !absent_join_admits(role, names(&genesis.members, ctx.member())) {
+                    return unchanged(KReply::NotMember);
+                }
+                if !log.genesis_valid(&genesis) {
+                    return unchanged(KReply::InvalidLink);
+                }
+                (
+                    Delta::Join(Sigma {
+                        genesis,
+                        promised: None,
+                        synced: None,
+                        cut: 0,
+                        floor: Lsn(1),
+                    }),
+                    KReply::Joined,
+                    false,
+                )
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        spec_accept_step(*state, log, b, start, entries@, requested_cut, requested_floor, below_reserve, out),
+    ))]
+    fn accept<P>(
+        state: &Sigma,
+        log: &impl StepLog<P>,
+        b: Ballot,
+        start: u64,
+        entries: Vec<Entry<Record<P>>>,
+        requested_cut: u64,
+        requested_floor: Lsn,
+        below_reserve: bool,
+    ) -> Step<P> {
+        if state.cut > log.len() {
+            return unchanged(KReply::InvalidLink);
+        }
+        let installed = promised_matches(state.synced, b);
+
+        let Some(end) = start.checked_add(entries.len() as u64) else {
+            return unchanged(KReply::Conflict { cut: state.cut });
+        };
+        let Some((stable, overlap_len, new_len)) =
+            accept_plan(installed, log.len(), state.cut, start, end)
+        else {
+            return unchanged(KReply::Conflict { cut: state.cut });
+        };
+        let floor = Lsn(accepted_floor(state.floor.0, requested_floor.0));
+        let cut = accepted_cut(state.cut, requested_cut, new_len);
+        let suffix = match log.check_suffix(
+            state,
+            b,
+            start,
+            stable,
+            overlap_len,
+            &entries,
+            cut,
+            requested_floor,
+            floor,
+        ) {
+            Ok(suffix) => suffix,
+            Err(reply) => return unchanged(reply),
+        };
+        // A learner can import the chosen floor before it installs the ballot.
+        // Only an installed Writer can advance the floor on its own ballot.
+        if !accept_floor_admits(
+            requested_floor,
+            floor,
+            state.floor,
+            suffix.cut_head,
+            installed,
+            b.tenure,
+        ) {
+            return unchanged(KReply::InvalidLink);
+        }
+        let Some(synced) = accepted_vote(state.synced, b, suffix.sealed) else {
+            return unchanged(KReply::Conflict { cut: state.cut });
+        };
+        if !reserve_admits(suffix.adds_record, below_reserve)
+            || (suffix.adds_record
+                && (suffix.oversized
+                    || suffix.retained_bytes > state.genesis.params.quota_bytes as u128))
+        {
+            return unchanged(KReply::Busy);
+        }
+        let entries = drop_overlap(entries, overlap_len);
+        let activity = !entries.is_empty();
+        (
+            Delta::Accept {
+                start: stable,
+                entries,
+                synced,
+                cut,
+                floor,
+            },
+            KReply::Accepted { len: new_len },
+            activity,
+        )
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod transition {
+    use super::rules::{PrefixView, StepLog, SuffixView};
     use super::*;
-    use journal_history::kernel::{
-        LinkKind,
-        authority::{Prefix, genesis_ok},
-    };
+    use journal_history::kernel::authority::{Prefix, genesis_ok};
 
     pub enum LogEntry<'a, P> {
         Record(&'a Record<P>),
@@ -680,178 +1310,90 @@ mod transition {
         }
     }
 
+    struct View<'a, L: ?Sized>(&'a L);
+
+    impl<L: LogView + ?Sized> StepLog<L::Payload> for View<'_, L> {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+
+        fn genesis_valid(&self, genesis: &Genesis) -> bool {
+            genesis_ok(genesis)
+        }
+
+        fn committed_end(&self, cut: u64) -> Option<Lsn> {
+            committed_end(self.0, cut)
+        }
+
+        fn prefix(&self, state: &Sigma, end: u64, floor: Lsn) -> Option<PrefixView> {
+            let read = scan(state, self.0, end, floor)?;
+            Some(PrefixView {
+                head: read.prefix.head,
+                ended: read.prefix.ended.is_some(),
+                retained_bytes: u64::try_from(read.bytes).unwrap_or(u64::MAX),
+                ensemble: read.prefix.ensemble,
+            })
+        }
+
+        fn entries(&self, from: u64, end: u64) -> Option<Vec<Entry<Record<L::Payload>>>> {
+            let mut entries = Vec::new();
+            for i in from..end {
+                entries.push(match self.0.entry_at(i)? {
+                    LogEntry::Record(record) => Entry::Record(record.clone()),
+                    LogEntry::Link(link) => Entry::Link(link.clone()),
+                });
+            }
+            Some(entries)
+        }
+
+        fn links(&self, cut: u64, after_link: LinkIndex) -> Option<DepartedChain> {
+            let mut chain = departing_chain(self.0, cut)?;
+            if after_link.0 != 0 {
+                let skip = usize::try_from(after_link.0).unwrap_or(usize::MAX);
+                chain.links = chain.links.into_iter().skip(skip).collect();
+            }
+            Some(chain)
+        }
+
+        fn check_suffix(
+            &self,
+            state: &Sigma,
+            b: Ballot,
+            start: u64,
+            stable: u64,
+            overlap: u64,
+            entries: &[Entry<Record<L::Payload>>],
+            cut: u64,
+            requested_floor: Lsn,
+            floor: Lsn,
+        ) -> Result<SuffixView, KReply<L::Payload>> {
+            check_suffix(
+                state,
+                self.0,
+                b,
+                start,
+                stable,
+                overlap,
+                entries,
+                cut,
+                requested_floor,
+                floor,
+            )
+        }
+    }
+
     fn own_seal(link: &Link, b: Ballot) -> bool {
         link.epoch == b.epoch
             && matches!(link.kind, LinkKind::Seal { proposal, tenure } if proposal == b.proposal && tenure == b.tenure)
     }
 
-    pub fn step<L: LogView + ?Sized>(
+    pub fn step_from_view<L: LogView + ?Sized>(
         life: &Life,
         log: &L,
         req: KRequest<L::Payload>,
         ctx: Ctx,
     ) -> Step<L::Payload> {
-        if let KRequest::Join { genesis, role } = req {
-            return join_case(life, log, genesis, role, ctx);
-        }
-        let Life::Live(state) = life else {
-            return unchanged(non_live_reply(matches!(life, Life::Departed(_))));
-        };
-
-        match req {
-            KRequest::Join { .. } => unreachable!(),
-            KRequest::Promise { b, guard } => promise_effect(state, b, guard, ctx, log.len()),
-            KRequest::Accept {
-                b,
-                start,
-                entries,
-                cut,
-                floor,
-            } => {
-                if let Some(reply) = ballot_refusal(state.promised, b, ctx) {
-                    return unchanged(reply);
-                }
-                accept(state, log, b, start, entries, cut, floor, ctx.below_reserve)
-            }
-            KRequest::Fetch { b, from, max } => {
-                if let Some(reply) = ballot_refusal(state.promised, b, ctx) {
-                    return unchanged(reply);
-                }
-                let end = fetch_end(from, max, log.len());
-                let mut entries = Vec::new();
-                for index in from..end {
-                    match log.entry_at(index) {
-                        Some(LogEntry::Record(record)) => {
-                            entries.push(Entry::Record(record.clone()))
-                        }
-                        Some(LogEntry::Link(link)) => entries.push(Entry::Link(link.clone())),
-                        None => return unchanged(KReply::InvalidLink),
-                    }
-                }
-                unchanged(KReply::Entries { from, entries })
-            }
-            KRequest::Trim { b, through } => {
-                if !trim_tenure_allows(b.tenure) {
-                    return unchanged(KReply::Unauthorized);
-                }
-                if let Some(reply) = ballot_refusal(state.promised, b, ctx) {
-                    return unchanged(reply);
-                }
-                let Some(committed) = scan(state, log, state.cut, state.floor) else {
-                    return unchanged(KReply::InvalidLink);
-                };
-                let Some(floor) =
-                    trimmed_floor(state.floor, through, committed.prefix.head, state.synced, b)
-                else {
-                    return unchanged(KReply::Conflict { cut: state.cut });
-                };
-                (Delta::Trim { floor }, KReply::Trimmed { floor }, false)
-            }
-            KRequest::Observe { b, after_link } => {
-                let Some(committed) = scan(state, log, state.cut, state.floor) else {
-                    return unchanged(KReply::InvalidLink);
-                };
-                let Some(links) = departing_chain(log, state.cut) else {
-                    return unchanged(KReply::InvalidLink);
-                };
-                let skip = usize::try_from(after_link.0).unwrap_or(usize::MAX);
-                (
-                    Delta::None,
-                    KReply::Observed {
-                        len: log.len(),
-                        cut: state.cut,
-                        floor: state.floor,
-                        promised: state.promised,
-                        synced: state.synced,
-                        ended: committed.prefix.ended.is_some(),
-                        retained_bytes: u64::try_from(committed.bytes).unwrap_or(u64::MAX),
-                        idle_ms: ctx.idle_ms,
-                        links: links.links.into_iter().skip(skip).collect(),
-                    },
-                    observe_activity(b, state.promised, ctx),
-                )
-            }
-            KRequest::Discard { b } => {
-                if !authorized(ctx, b) {
-                    return unchanged(KReply::Unauthorized);
-                }
-                if !fence_admits(state.promised, b) {
-                    return unchanged(KReply::Fenced {
-                        promised: state.promised,
-                    });
-                }
-                let Some(accepted) = scan(state, log, log.len(), state.floor) else {
-                    return unchanged(KReply::InvalidLink);
-                };
-                if !discard_admits(
-                    b,
-                    state.promised,
-                    names(&accepted.prefix.ensemble, ctx.member()),
-                    ctx,
-                ) {
-                    return unchanged(KReply::InvalidLink);
-                }
-                let Some(chain) = departing_chain(log, state.cut) else {
-                    return unchanged(KReply::InvalidLink);
-                };
-                (
-                    Delta::Depart { promised: b, chain },
-                    KReply::Departed,
-                    false,
-                )
-            }
-        }
-    }
-
-    fn join_case<L: LogView + ?Sized>(
-        life: &Life,
-        log: &L,
-        genesis: Genesis,
-        role: JoinRole,
-        ctx: Ctx,
-    ) -> Step<L::Payload> {
-        if !join_role_allows(ctx.class) {
-            return unchanged(KReply::Unauthorized);
-        }
-        match life {
-            Life::Gone => unchanged(KReply::Gone),
-            Life::Departed(chain) => {
-                let committed = usize::try_from(chain.committed_links.0).unwrap_or(usize::MAX);
-                let end = chain
-                    .links
-                    .iter()
-                    .take(committed)
-                    .find(|link| matches!(link.kind, LinkKind::End));
-                unchanged(end.map_or(KReply::Departed, |link| KReply::Ended { size: link.at }))
-            }
-            Life::Live(state) => {
-                if role == JoinRole::Create {
-                    if let Some(end) = committed_end(log, state.cut) {
-                        return unchanged(KReply::Ended { size: end });
-                    }
-                }
-                unchanged(KReply::Joined)
-            }
-            Life::Absent => {
-                if !absent_join_admits(role, names(&genesis.members, ctx.member())) {
-                    return unchanged(KReply::NotMember);
-                }
-                if !genesis_ok(&genesis) {
-                    return unchanged(KReply::InvalidLink);
-                }
-                (
-                    Delta::Join(Sigma {
-                        genesis,
-                        promised: None,
-                        synced: None,
-                        cut: 0,
-                        floor: Lsn(1),
-                    }),
-                    KReply::Joined,
-                    false,
-                )
-            }
-        }
+        rules::step(life, &View(log), req, ctx)
     }
 
     fn committed_end(log: &(impl LogView + ?Sized), cut: u64) -> Option<Lsn> {
@@ -912,35 +1454,23 @@ mod transition {
         Some(scan)
     }
 
-    fn accept<L: LogView + ?Sized>(
+    fn check_suffix<L: LogView + ?Sized>(
         state: &Sigma,
         log: &L,
         b: Ballot,
         start: u64,
-        mut entries: Vec<Entry<Record<L::Payload>>>,
-        requested_cut: u64,
+        stable: u64,
+        overlap_len: u64,
+        entries: &[Entry<Record<L::Payload>>],
+        cut: u64,
         requested_floor: Lsn,
-        below_reserve: bool,
-    ) -> Step<L::Payload> {
-        if state.cut > log.len() {
-            return unchanged(KReply::InvalidLink);
-        }
-        let installed = state.synced == Some(b);
-        let conflict = || unchanged(KReply::Conflict { cut: state.cut });
-        let Some(end) = start.checked_add(entries.len() as u64) else {
-            return conflict();
-        };
-        let Some((stable, overlap_len, new_len)) =
-            accept_plan(installed, log.len(), state.cut, start, end)
-        else {
-            return conflict();
-        };
-        let floor = Lsn(accepted_floor(state.floor.0, requested_floor.0));
+        floor: Lsn,
+    ) -> Result<SuffixView, KReply<L::Payload>> {
         let Some(mut history) = scan(state, log, stable, floor) else {
-            return unchanged(KReply::InvalidLink);
+            return Err(KReply::InvalidLink);
         };
         let Some(mut overlap) = scan(state, log, start, floor).map(|scan| scan.prefix.head) else {
-            return unchanged(KReply::InvalidLink);
+            return Err(KReply::InvalidLink);
         };
         let overlap_len = overlap_len as usize;
         for (offset, entry) in entries[..overlap_len].iter().enumerate() {
@@ -953,29 +1483,28 @@ mod transition {
                         Record::Leaf(next) if overlap < requested_floor => {
                             if let Record::Leaf(old) = old {
                                 if next != old {
-                                    return conflict();
+                                    return Err(KReply::Conflict { cut: state.cut });
                                 }
                             }
                         }
                         Record::Payload(next) if overlap >= requested_floor => {
                             if overlap < state.floor {
-                                return unchanged(KReply::Trimmed { floor: state.floor });
+                                return Err(KReply::Trimmed { floor: state.floor });
                             }
                             if !log.same_payload(i, next.as_ref()) {
-                                return conflict();
+                                return Err(KReply::Conflict { cut: state.cut });
                             }
                         }
-                        _ => return unchanged(KReply::InvalidLink),
+                        _ => return Err(KReply::InvalidLink),
                     }
                 }
-                _ => return conflict(),
+                _ => return Err(KReply::Conflict { cut: state.cut }),
             }
         }
 
-        let cut = accepted_cut(state.cut, requested_cut, new_len);
         let mut cut_head = if cut < stable {
             let Some(committed) = scan(state, log, cut, floor) else {
-                return unchanged(KReply::InvalidLink);
+                return Err(KReply::InvalidLink);
             };
             committed.prefix.head
         } else {
@@ -995,15 +1524,13 @@ mod transition {
                     })
                 ),
             ) {
-                return unchanged(KReply::InvalidLink);
+                return Err(KReply::InvalidLink);
             }
             match entry {
                 Entry::Record(record) => {
                     if !history.prefix.push_record() {
-                        return unchanged(
-                            committed_end(log, state.cut)
-                                .map_or(KReply::InvalidLink, |size| KReply::Ended { size }),
-                        );
+                        return Err(committed_end(log, state.cut)
+                            .map_or(KReply::InvalidLink, |size| KReply::Ended { size }));
                     }
                     adds_record = true;
                     match record {
@@ -1016,7 +1543,7 @@ mod transition {
                                 history.bytes += u128::from(bytes);
                             }
                         }
-                        _ => return unchanged(KReply::InvalidLink),
+                        _ => return Err(KReply::InvalidLink),
                     }
                 }
                 Entry::Link(link) => {
@@ -1024,7 +1551,7 @@ mod transition {
                         && matches!(link.kind, LinkKind::Seal { .. })
                         && !own_seal(link, b);
                     if link.epoch > b.epoch || wrong_seal || !history.prefix.push_link(link) {
-                        return unchanged(KReply::InvalidLink);
+                        return Err(KReply::InvalidLink);
                     }
                 }
             }
@@ -1033,46 +1560,18 @@ mod transition {
             }
         }
 
-        // A learner can import the chosen floor before it installs the ballot.
-        // Only an installed Writer can advance the floor on its own ballot.
-        if !accept_floor_admits(
-            requested_floor,
-            floor,
-            state.floor,
+        Ok(SuffixView {
             cut_head,
-            installed,
-            b.tenure,
-        ) {
-            return unchanged(KReply::InvalidLink);
-        }
-        let Some(synced) = accepted_vote(state.synced, b, history.prefix.epoch == Some(b.epoch))
-        else {
-            return conflict();
-        };
-        if !reserve_admits(adds_record, below_reserve)
-            || (adds_record
-                && (oversized || history.bytes > u128::from(state.genesis.params.quota_bytes)))
-        {
-            return unchanged(KReply::Busy);
-        }
-        entries.drain(..overlap_len);
-        let activity = !entries.is_empty();
-        (
-            Delta::Accept {
-                start: stable,
-                entries,
-                synced,
-                cut,
-                floor,
-            },
-            KReply::Accepted { len: new_len },
-            activity,
-        )
+            sealed: history.prefix.epoch == Some(b.epoch),
+            adds_record,
+            oversized,
+            retained_bytes: history.bytes,
+        })
     }
 
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use super::{step_from_view as step, *};
         use journal_history::{
             JournalId,
             kernel::{Params, QUIET_MIN_MS},

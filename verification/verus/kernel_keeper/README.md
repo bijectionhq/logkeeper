@@ -1,11 +1,12 @@
 # Keeper transition
 
-The harness loads the production ballot, request and reply representations and the
-decision functions called by the keeper transition. It can exercise the rules
-without I/O or transport state. The contracts cover the Promise effect, the Accept
-span, cut, floor and vote installation checks, exact byte equality, and the monotone
-Trim result. Cargo tests exercise those rules with `LogView` and the retained-prefix
-and leaf/body deltas.
+The harness loads the production ballot, request and reply representations and
+checks `step` by request arm. It checks lifecycle routing, authorizations, replies,
+and state deltas. The Join and Accept contracts are on the functions that return
+those deltas. The verified step is parameterized by reads from `StepLog`. The
+Cargo implementation obtains the read facts through `LogView`, including committed
+ends, prefix interpretation and the validation of overlapping and new entries.
+The focused Rust tests exercise that adapter and the leaf/body deltas.
 
 The joint U3 Promise contract admits any tenure at the genesis quiet ceiling.
 Before that ceiling, Custody waits and a Writer may proceed if its guard admits.

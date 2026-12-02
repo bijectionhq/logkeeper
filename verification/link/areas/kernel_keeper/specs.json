@@ -53,6 +53,10 @@
     "spec_promised_matches": null,
     "spec_role_allows": null,
     "spec_fence_admits": null,
-    "spec_writer_guard": null
+    "spec_writer_guard": null,
+    "spec_step": {
+      "reference": "Logkeeper.Kernel.Keeper.step",
+      "theorem": "link_step"
+    }
   }
 }

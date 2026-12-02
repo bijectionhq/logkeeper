@@ -220,4 +220,52 @@ theorem link_tenure_admits {Payload : Type} (b : Kernel.Ballot) (plan : Kernel.K
     cases entry <;> cases h : b.tenure <;> cases start <;>
       simp [suffix, tenure_admits, Kernel.Keeper.custodySuffix, ih, h]
 
+local instance (Payload : Type) : Nonempty (Kernel.Keeper.Result Payload) :=
+  ⟨(.absent, .gone, false)⟩
+
+private def isJoin {Payload : Type} : Kernel.KRequest Payload → Bool
+  | .join _ _ => true
+  | _ => false
+
+private def isLive {Payload : Type} : Kernel.Life Payload → Bool
+  | .live _ => true
+  | _ => false
+
+private def isDeparted {Payload : Type} : Kernel.Life Payload → Bool
+  | .departed _ => true
+  | _ => false
+
+private def joinArm {Payload : Type} (life : Kernel.Life Payload) (ctx : Kernel.Ctx)
+    (req : Kernel.KRequest Payload) : Kernel.Keeper.Result Payload :=
+  match req with
+  | .join genesis role => Kernel.Keeper.join life genesis role ctx
+  | _ => Kernel.Keeper.reply life .gone
+
+private def liveArm {Payload : Type} [DecidableEq Payload] [Kernel.PayloadSize Payload]
+    (life : Kernel.Life Payload) (ctx : Kernel.Ctx) (req : Kernel.KRequest Payload) :
+    Kernel.Keeper.Result Payload :=
+  match life with
+  | .live state =>
+    match req with
+    | .join genesis role => Kernel.Keeper.join life genesis role ctx
+    | .promise b guard => Kernel.Keeper.promise true state b guard ctx
+    | .accept b start entries cut floor => Kernel.Keeper.accept state b start entries cut floor ctx
+    | .fetch b fromIdx max => Kernel.Keeper.fetch state b fromIdx max ctx
+    | .trim b through => Kernel.Keeper.trim state b through ctx
+    | .observe b afterLink => Kernel.Keeper.observe state b afterLink ctx
+    | .discard b => Kernel.Keeper.discard state b ctx
+  | _ => Kernel.Keeper.reply life .gone
+
+/-- The production dispatch postcondition selects the same whole transition as
+`Keeper.step` when applied to the arm semantics of the abstract kernel. -/
+theorem link_step {Payload : Type} [DecidableEq Payload] [Kernel.PayloadSize Payload]
+    (life : Kernel.Life Payload) (req : Kernel.KRequest Payload) (ctx : Kernel.Ctx) :
+    spec_step (isJoin req) (isLive life) (isDeparted life)
+        (joinArm life ctx req) (liveArm life ctx req)
+        (Kernel.Keeper.reply life .departed) (Kernel.Keeper.reply life .gone) =
+      Kernel.Keeper.step life req ctx := by
+  cases req <;> cases life <;>
+    simp [spec_step, Kernel.Keeper.step, Kernel.Keeper.stepWithGuard, isJoin, isLive,
+      isDeparted, joinArm, liveArm]
+
 end Logkeeper.Generated.kernel_keeper

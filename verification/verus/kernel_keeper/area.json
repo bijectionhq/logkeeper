@@ -5,6 +5,8 @@
     "--verify-module",
     "production",
     "--verify-module",
+    "production::rules",
+    "--verify-module",
     "laws"
   ],
   "min_verified_functions": 0,
@@ -364,6 +366,42 @@
         {
           "file": "src/stream/keeper/kernel.rs",
           "function": "guard_admits",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "step-departed-reply": {
+      "defect": "A departed keeper answers Gone on non-Join requests.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "return unchanged(non_live_reply(matches!(life, Life::Departed(_))));",
+          "replace": "return unchanged(non_live_reply(false));"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "step",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "accept-activity": {
+      "defect": "A successful Accept with new entries fails to refresh the activity clock.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "let activity = !entries.is_empty();",
+          "replace": "let activity = false;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "accept",
           "category": "postcondition not satisfied"
         }
       ],
