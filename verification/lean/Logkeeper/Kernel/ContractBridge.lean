@@ -557,6 +557,82 @@ theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g 
   exact ⟨position, image, started, returned, live, committed, cut, project_confirmed_view_exact reached committed
     session target.ballot verified sizeAgrees view image.floor head floor metadata⟩
 
+/-- An acknowledged read can expose a shorter committed view under the
+current history. Its seal and retained bytes come from the same prefix. -/
+theorem projected_acknowledged_view_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {shadow history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (ordered : shadow <+: history)
+    (session : Logkeeper.Contract.Session) (installed : List (Nat × Logkeeper.Contract.Holder))
+    (sealsRecorded : ∀ b sd, s.seed b = some sd → (b.epoch, holder b) ∈ installed)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (view : Observe.View) (floor : Lsn) (head : view.head = (records shadow).length)
+    (metadata : ViewMetadata view shadow view.floor) (readOnly : view.mine = false)
+    (validFloor : 0 < view.floor ∧ view.floor ≤ view.head + 1 ∧ view.floor ≤ floor) :
+    Logkeeper.Contract.Spec.permits (.live (projectLive s history floor)) installed session (.head .acknowledged)
+      (.ok (.view (projectView view))) = true := by
+  let live := projectLive s history floor
+  have seen := committed.prefix ordered
+  have ⟨epoch, viewTenure, ended, bytes⟩ := metadata
+  have storedHead : view.head ≤ live.head := by
+    rw [head]
+    simpa [live, projectLive, Logkeeper.Contract.Live.head, records_projection_length] using (records_prefix ordered).length_le
+  have terminal : view.ended = true → live.ended = some view.head := by
+    intro closed
+    cases terminal : endSize (links shadow) with
+    | none => simp [terminal, closed] at ended
+    | some size =>
+      obtain ⟨suffix, exactHistory⟩ := ordered
+      have sizeAtCut := (committed_end_head reached seen terminal).symm
+      change endSize (links history) = some view.head
+      rw [← exactHistory, links_append, endSize_append, terminal, head, sizeAtCut]
+      rfl
+  have shadowBounds : Logkeeper.Contract.Spec.shadowBounds live view.head view.floor view.ended = true := by
+    have floorBound : view.floor ≤ min live.floor (view.head + 1) := Nat.le_min.mpr ⟨validFloor.2.2, validFloor.2.1⟩
+    by_cases closed : view.ended = true
+    · simp [Logkeeper.Contract.Spec.shadowBounds, Nat.ble_eq.mpr storedHead,
+        Nat.ble_eq.mpr validFloor.1, Nat.ble_eq.mpr floorBound, closed, terminal closed]
+    · simp [Logkeeper.Contract.Spec.shadowBounds, Nat.ble_eq.mpr storedHead,
+        Nat.ble_eq.mpr validFloor.1, Nat.ble_eq.mpr floorBound, Bool.eq_false_iff.mpr closed]
+  have exactBytes : Logkeeper.Contract.Spec.retained live.log view.floor view.head = view.retainedBytes := by
+    have span : view.head = (projectRecords 0 shadow).length := head.trans (records_projection_length shadow 0).symm
+    have kept := take_of_prefix (records_projection_prefix ordered 0) (Nat.le_of_eq span)
+    unfold Logkeeper.Contract.Spec.retained
+    change (((projectRecords 0 history).take view.head).drop (view.floor - 1)).foldl
+      (fun size r => size + r.2.length) 0 = _
+    rw [← kept, span, List.take_length]
+    have retained := (retained_bytes_project sizeAgrees shadow 0 view.floor).trans bytes.symm
+    simpa [Logkeeper.Contract.Spec.retained, ← records_projection_length shadow 0] using retained
+  have ⟨currentEpoch, _⟩ := projected_seal_metadata reached committed
+  change (live.sealed.map Prod.fst) = (latestSeal history).map Link.epoch at currentEpoch
+  have authority : Logkeeper.Contract.Spec.epochLE view.epoch (live.sealed.map Prod.fst) = true ∧
+      (match view.epoch, view.tenure.map tenure with
+      | none, none => true
+      | some e, some t => installed.any (fun (epoch, owner) => decide (epoch = e ∧ owner.tenure = t))
+      | _, _ => false) = true := by
+    cases selected : latestSeal shadow with
+    | none => simp [selected] at epoch viewTenure
+              simp [epoch, viewTenure, Logkeeper.Contract.Spec.epochLE]
+    | some old =>
+      obtain ⟨e, size, proposal, owner, rfl⟩ := latest_seal_shape selected
+      have included := (links_prefix ordered).subset (List.mem_reverse.mp (List.mem_of_find?_eq_some selected))
+      obtain ⟨latest, latestSeal, within⟩ := (committed_valid reached committed).link_before_latest_seal included
+      obtain ⟨ballot, seed, issued, binds, _⟩ := committed_seal_projection reached seen e size proposal owner selected
+      have fields : e = ballot.epoch ∧ proposal = ballot.proposal ∧ owner = ballot.tenure := of_decide_eq_true binds
+      have epochAtView : view.epoch = some e := by simpa [selected, Link.epoch] using epoch
+      have tenureAtView : view.tenure = some owner := by simpa [selected] using viewTenure
+      simp only [epochAtView, tenureAtView, currentEpoch, latestSeal, Option.map_some, Logkeeper.Contract.Spec.epochLE]
+      exact ⟨Nat.ble_eq.mpr within, List.any_eq_true.mpr ⟨_, sealsRecorded ballot seed issued,
+        decide_eq_true ⟨fields.1.symm, congrArg tenure fields.2.2.symm⟩⟩⟩
+  change (Logkeeper.Contract.Spec.shadowBounds live view.head view.floor view.ended &&
+    Logkeeper.Contract.Spec.epochLE view.epoch (live.sealed.map Prod.fst) && !view.mine &&
+    (match view.epoch, view.tenure.map tenure with
+      | none, none => true
+      | some e, some t => installed.any (fun (epoch, owner) => decide (epoch = e ∧ owner.tenure = t))
+      | _, _ => false) &&
+    (!(Logkeeper.Contract.Spec.view live session).mine ||
+      some view.retainedBytes == some (Logkeeper.Contract.Spec.retained live.log view.floor view.head))) = true
+  rw [shadowBounds, authority.1, readOnly, authority.2, exactBytes] <;> simp
+
 /-- A page of a committed cut admits the exact requested byte slice, including
 the terminal size when the cut contains End. -/
 theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}

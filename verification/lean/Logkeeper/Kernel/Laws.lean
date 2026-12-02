@@ -3028,6 +3028,18 @@ private theorem final_epoch_bounds_links {g : Genesis} {history : List (Entry Pa
           · exact (List.mem_singleton.mp latest) ▸ Nat.le_refl new.epoch
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem ValidHistory.link_before_latest_seal {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) {link : Link} (included : link ∈ links history) :
+    ∃ latest, latestSeal history = some latest ∧ link.epoch ≤ latest.epoch := by
+  obtain ⟨epoch, chain, bound⟩ := final_epoch_bounds_links valid link included
+  have current := valid.latest_seal_epoch.trans chain
+  cases found : latestSeal history with
+  | none => simp [found] at current
+  | some latest =>
+      have exactEpoch : latest.epoch = epoch := Option.some.inj (by simpa only [found, Option.map_some] using current)
+      exact ⟨latest, rfl, exactEpoch.symm ▸ bound⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
 theorem ValidHistory.new_seal_has_no_reused_link {g : Genesis} {history : List (Entry Payload)}
     {b : Ballot} (valid : ValidHistory g history) (fresh : ValidNext g history (ownSeal b history)) :
     (links history).any (Link.isSeal b) = false := by
