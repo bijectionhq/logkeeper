@@ -1,0 +1,100 @@
+[
+  {
+    "name": "verus-contract-holds",
+    "theorem": "link_holds",
+    "file": "contract/src/spec.rs",
+    "find": "e == epoch && p == proposal)",
+    "replace": "e == epoch && p != proposal)"
+  },
+  {
+    "name": "lean-contract-holds",
+    "theorem": "link_holds",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "decide (sealed = some (epoch, proposal))",
+    "replace": "decide (sealed = some (epoch + 1, proposal))"
+  },
+  {
+    "name": "verus-contract-decide-seal",
+    "theorem": "link_decide_seal",
+    "file": "contract/src/spec.rs",
+    "find": "else if epoch == e && proposal == p { SealDecision::Same }",
+    "replace": "else if epoch == e { SealDecision::Same }"
+  },
+  {
+    "name": "lean-contract-decide-seal",
+    "theorem": "link_decide_seal",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "if sealRefuses current epoch (holder == proposal) then .fenced",
+    "replace": "if sealRefuses current epoch (holder == holder) then .fenced"
+  },
+  {
+    "name": "verus-contract-arg-ok",
+    "theorem": "link_arg_ok",
+    "file": "contract/src/spec.rs",
+    "find": "batch: count > 1 && total as int > max_append_bytes as int,",
+    "replace": "batch: total as int > max_append_bytes as int,"
+  },
+  {
+    "name": "lean-contract-arg-ok",
+    "theorem": "link_arg_ok",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "decide (1 < count \u2227 maxBatchBytes < total)\u27e9",
+    "replace": "decide (maxBatchBytes < total)\u27e9"
+  },
+  {
+    "name": "verus-contract-decide-put",
+    "theorem": "link_decide_put",
+    "file": "contract/src/spec.rs",
+    "find": "ended: ended && at as int == head as int + 1,",
+    "replace": "ended: false,"
+  },
+  {
+    "name": "lean-contract-decide-put",
+    "theorem": "link_decide_put",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "\u27e8!held, ended && extending, belowFloor position floor,",
+    "replace": "\u27e8!held, ended && false, belowFloor position floor,"
+  },
+  {
+    "name": "verus-contract-decide-trim",
+    "theorem": "link_decide_trim",
+    "file": "contract/src/spec.rs",
+    "find": "else if through > head { TrimDecision::Conflict }",
+    "replace": "else if through > head + 1 { TrimDecision::Conflict }"
+  },
+  {
+    "name": "lean-contract-decide-trim",
+    "theorem": "link_decide_trim",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "else if trimPastHead through head then .conflict",
+    "replace": "else if trimPastHead through (head + 1) then .conflict"
+  },
+  {
+    "name": "verus-contract-decide-end",
+    "theorem": "link_decide_end",
+    "file": "contract/src/spec.rs",
+    "find": "None => if size == head { EndDecision::Install } else { EndDecision::Conflict }",
+    "replace": "None => EndDecision::Install"
+  },
+  {
+    "name": "lean-contract-decide-end",
+    "theorem": "link_decide_end",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "| none => if equalSize head size then .install else .conflict",
+    "replace": "| none => if equalSize size size then .install else .conflict"
+  },
+  {
+    "name": "verus-contract-decide-create",
+    "theorem": "link_decide_create",
+    "file": "contract/src/spec.rs",
+    "find": "ensures out == if !may_write { CreateDecision::Unauthorized } else {",
+    "replace": "ensures out == if false { CreateDecision::Unauthorized } else {"
+  },
+  {
+    "name": "lean-contract-decide-create",
+    "theorem": "link_decide_create",
+    "file": "verification/lean/Logkeeper/Contract/Spec.lean",
+    "find": "if !mayWrite then .unauthorized",
+    "replace": "if !mayWrite && mayWrite then .unauthorized"
+  }
+]

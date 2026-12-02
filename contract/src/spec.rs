@@ -211,6 +211,17 @@ pub(crate) fn may_commit(refusal_count: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if refusal_count == 0 { Some(candidate) } else { None },
+))]
+pub(crate) fn finish_success<T>(refusal_count: usize, candidate: T) -> Option<T> {
+    if may_commit(refusal_count) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (left@ == right@)
 ))]
 pub(crate) fn same_bytes(left: &[u8], right: &[u8]) -> bool {
@@ -238,12 +249,83 @@ pub(crate) fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures final(log)@ == old(log)@.push(record)
-))]
-pub(crate) fn append_record<T>(log: &mut Vec<T>, record: T) {
-    log.push(record);
+pub(crate) mod committed {
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
+
+    #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Hash))]
+    pub(crate) struct CommittedLog<T>(Vec<T>);
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        impl<T> View for CommittedLog<T> {
+            type V = Seq<T>;
+            closed spec fn view(&self) -> Seq<T> {
+                self.0@
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == Seq::<T>::empty()))]
+    pub(crate) fn empty<T>() -> CommittedLog<T> {
+        CommittedLog(Vec::new())
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == log@))]
+    pub(crate) fn records<T>(log: &CommittedLog<T>) -> &[T] {
+        log.0.as_slice()
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out@ == {
+            let first = if log@.len() > start as int { start as int } else { log@.len() as int };
+            let last = if log@.len() > first + max as int {
+                first + max as int
+            } else {
+                log@.len() as int
+            };
+            log@.subrange(first, last)
+        },
+    ))]
+    pub(crate) fn slice<T>(log: &CommittedLog<T>, start: u64, max: usize) -> &[T] {
+        let entries = records(log);
+        let first = if start < entries.len() as u64 {
+            start as usize
+        } else {
+            entries.len()
+        };
+        let available = entries.len() - first;
+        let count = if max < available { max } else { available };
+        &entries[first..first + count]
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            out == (terminal.is_none() && at as int == old(log)@.len() + 1
+                && records@.len() > 0 && at as int + records@.len() <= u64::MAX),
+            final(log)@ == if out { old(log)@ + records@ } else { old(log)@ },
+    ))]
+    pub(crate) fn append<T>(
+        log: &mut CommittedLog<T>,
+        terminal: Option<u64>,
+        at: u64,
+        mut records: Vec<T>,
+    ) -> bool {
+        let head = log.0.len() as u64;
+        if terminal.is_some()
+            || at <= head
+            || at - head != 1
+            || records.len() == 0
+            || at.checked_add(records.len() as u64).is_none()
+        {
+            return false;
+        }
+        log.0.append(&mut records);
+        true
+    }
 }
+
+pub(crate) use committed::CommittedLog;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (
@@ -272,12 +354,152 @@ pub(crate) fn shadow_bounds(
             })
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (retained as int + added as int <= quota as int)
+))]
+pub(crate) fn quota_admits(retained: u64, added: u128, quota: u64) -> bool {
+    retained <= quota && added <= (quota - retained) as u128
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (
+        previous < next
+            && next as int <= head as int + 1
+    )
+))]
+pub(crate) fn advances_floor(previous: u64, next: u64, head: u64) -> bool {
+    previous < next && (next <= head || next - head == 1)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (reported matches Some(bytes) && bytes as int == exact as int)
+))]
+pub(crate) fn permits_retained(reported: Option<u64>, exact: u128) -> bool {
+    match reported {
+        Some(bytes) => bytes as u128 == exact,
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (header_matches
+        && (!mine || (reported matches Some(bytes) && bytes == exact))),
+))]
+pub(crate) fn permits_linear_view(
+    header_matches: bool,
+    mine: bool,
+    reported: Option<u64>,
+    exact: u64,
+) -> bool {
+    header_matches && (!mine || permits_retained(reported, exact as u128))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out <= count,
+        out as int == if count as int <= head as int - (if at == 0 { 0 } else { at as int - 1 }) {
+            count as int
+        } else if head as int >= (if at == 0 { 0 } else { at as int - 1 }) {
+            head as int - (if at == 0 { 0 } else { at as int - 1 })
+        } else {
+            0
+        },
+))]
+pub(crate) fn overlap_count(head: u64, at: u64, count: usize) -> usize {
+    let present = head.saturating_sub(at.saturating_sub(1));
+    if present >= count as u64 {
+        count
+    } else {
+        present as usize
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_some() <==> (
+            at as int + (if count == 0 { 0 } else { count as int - 1 }) < u64::MAX
+        ),
+        out matches Some(last) ==>
+            last as int == at as int + (if count == 0 { 0 } else { count as int - 1 }),
+))]
+pub(crate) fn append_last(at: u64, count: usize) -> Option<u64> {
+    let following = count.saturating_sub(1) as u64;
+    let Some(last) = at.checked_add(following) else {
+        return None;
+    };
+    if last < u64::MAX { Some(last) } else { None }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires head < u64::MAX,
+    ensures out == (PutRefusals {
+        fenced: !held,
+        ended: ended && adds_records,
+        trimmed: at < floor,
+        conflict: at == 0 || at as int > head as int + 1 || (at <= head && !identical),
+        full: adds_records && 0 < at && at as int <= head as int + 1 && !room,
+    })
+))]
+pub(crate) fn append_state_refusals(
+    held: bool,
+    ended: bool,
+    at: u64,
+    floor: u64,
+    head: u64,
+    identical: bool,
+    adds_records: bool,
+    room: bool,
+) -> PutRefusals {
+    let placement = decide_put(held, ended, at, floor, head, identical, room);
+    let extension = decide_put(held, ended, head + 1, floor, head, true, room);
+    PutRefusals {
+        fenced: placement.fenced,
+        ended: adds_records && extension.ended,
+        trimmed: placement.trimmed,
+        conflict: placement.conflict,
+        full: adds_records && at > 0 && at <= head + 1 && extension.full,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires from > 0,
+    ensures
+        out <= max,
+        out as int == if from > head {
+            0
+        } else if max as int <= head as int + 1 - from as int {
+            max as int
+        } else {
+            head as int + 1 - from as int
+        },
+))]
+pub(crate) fn page_count(head: u64, from: u64, max: usize) -> usize {
+    if from == 0 || from > head {
+        return 0;
+    }
+    let available = head - from + 1;
+    if max as u64 <= available {
+        max
+    } else {
+        available as usize
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (from < witnessed && witnessed <= committed),
+))]
+pub(crate) fn permits_trimmed(from: u64, witnessed: u64, committed: u64) -> bool {
+    from < witnessed && witnessed <= committed
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod model {
     use super::{
-        CreateDecision, EndDecision, SealDecision, TrimDecision, append_record, arg_ok,
-        decide_create, decide_end, decide_put, decide_seal, decide_trim, holds, identical,
-        may_commit, same_bytes, shadow_bounds,
+        CommittedLog, CreateDecision, EndDecision, SealDecision, TrimDecision, advances_floor,
+        append_last, append_state_refusals, arg_ok, committed, decide_create, decide_end,
+        decide_seal, decide_trim, finish_success, holds, identical, overlap_count, page_count,
+        permits_linear_view, permits_retained, permits_trimmed, quota_admits, same_bytes,
+        shadow_bounds,
     };
     use crate::next::{
         Epoch, Guard, JournalError, Lsn, MAX_APPEND_RECORDS, Mode, Page, Result, StreamId, Tenure,
@@ -379,16 +601,16 @@ mod model {
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Live {
-        pub(crate) log: Vec<(Epoch, Bytes)>,
-        pub(crate) floor: Lsn,
-        pub(crate) seals: Vec<(Epoch, Holder)>,
-        pub(crate) ended: Option<Lsn>,
+        log: CommittedLog<(Epoch, Bytes)>,
+        floor: Lsn,
+        seals: Vec<(Epoch, Holder)>,
+        ended: Option<Lsn>,
         retained: u64,
     }
 
     impl Live {
         pub fn head(&self) -> Lsn {
-            Lsn(self.log.len() as u64)
+            Lsn(committed::records(&self.log).len() as u64)
         }
 
         pub fn floor(&self) -> Lsn {
@@ -403,14 +625,14 @@ mod model {
             self.seals.last().copied()
         }
 
+        #[cfg(feature = "conformance")]
+        pub(crate) fn was_sealed(&self, epoch: Epoch, holder: Holder) -> bool {
+            self.seals.contains(&(epoch, holder))
+        }
+
         pub fn page(&self, from: Lsn, max: usize) -> Page {
-            let start = usize::try_from(from.0.saturating_sub(1)).unwrap_or(usize::MAX);
-            let records = self
-                .log
-                .get(start..)
-                .unwrap_or_default()
+            let records = committed::slice(&self.log, from.0.saturating_sub(1), max)
                 .iter()
-                .take(max)
                 .enumerate()
                 .map(|(offset, (_, bytes))| (Lsn(from.0 + offset as u64), bytes.clone()))
                 .collect();
@@ -456,9 +678,8 @@ mod model {
         }
 
         fn finish(mut self, value: Value, delta: impl FnOnce() -> Option<Delta>) -> Self {
-            if may_commit(self.refusals.len()) {
-                self.success = Some((value, delta()));
-            }
+            self.success = finish_success(self.refusals.len(), (value, delta))
+                .map(|(value, delta)| (value, delta()));
             self
         }
     }
@@ -550,35 +771,34 @@ mod model {
                 decision.finish(Value::Position(head), || delta)
             }
             Mut::Append(_, at, records) => {
-                let overlap =
-                    (head.0.saturating_sub(at.0.saturating_sub(1)) as usize).min(records.len());
+                let overlap = overlap_count(head.0, at.0, records.len());
                 let matching = records[..overlap]
                     .iter()
-                    .zip(live.log.iter().skip(at.0.saturating_sub(1) as usize))
+                    .zip(committed::slice(&live.log, at.0.saturating_sub(1), overlap))
                     .all(|(record, (stored_epoch, stored))| {
                         identical(stored_epoch.0, epoch.0, same_bytes(record, stored))
                     });
                 let added = &records[overlap..];
-                let room = live.retained as u128
-                    + added
-                        .iter()
-                        .map(|record| record.len() as u128)
-                        .sum::<u128>()
-                    <= limits.quota_bytes as u128;
-                let ended = live.ended.is_some();
-                let put = decide_put(held, ended, at.0, live.floor.0, head.0, matching, room);
+                let added_bytes = added.iter().map(|record| record.len() as u128).sum();
+                let room = quota_admits(live.retained, added_bytes, limits.quota_bytes);
+                let put = append_state_refusals(
+                    held,
+                    live.ended.is_some(),
+                    at.0,
+                    live.floor.0,
+                    head.0,
+                    matching,
+                    !added.is_empty(),
+                    room,
+                );
                 if put.fenced {
                     decision.add(fenced);
                 }
-                if !added.is_empty() {
-                    let extend =
-                        decide_put(held, ended, head.0 + 1, live.floor.0, head.0, true, room);
-                    if extend.ended {
-                        decision.add(JournalError::Ended { size: head });
-                    }
-                    if extend.full && at.0 != 0 && at.0 <= head.0 + 1 {
-                        decision.add(JournalError::Full);
-                    }
+                if put.ended {
+                    decision.add(JournalError::Ended { size: head });
+                }
+                if put.full {
+                    decision.add(JournalError::Full);
                 }
                 if put.trimmed {
                     decision.add(JournalError::Trimmed { floor: live.floor });
@@ -636,7 +856,7 @@ mod model {
     pub fn apply(stream: &mut Stream, delta: Delta) -> bool {
         if delta == Delta::Created && matches!(stream, Stream::Absent) {
             *stream = Stream::Live(Live {
-                log: Vec::new(),
+                log: committed::empty(),
                 floor: Lsn(1),
                 seals: Vec::new(),
                 ended: None,
@@ -651,28 +871,26 @@ mod model {
             Delta::Sealed(epoch, holder) if live.sealed().is_none_or(|(e, _)| epoch > e) => {
                 live.seals.push((epoch, holder));
             }
-            Delta::Appended(at, records)
-                if live.ended.is_none()
-                    && at.0 == live.head().0 + 1
-                    && !records.is_empty()
-                    && at.0.checked_add(records.len() as u64).is_some()
-                    && records.iter().all(|(epoch, _)| {
-                        live.seals
-                            .binary_search_by_key(epoch, |(e, _)| *e)
-                            .is_ok_and(|index| live.seals[index].1.tenure() == Tenure::Writer)
-                    }) =>
-            {
+            Delta::Appended(at, records) => {
+                if !records.iter().all(|(epoch, _)| {
+                    live.seals
+                        .binary_search_by_key(epoch, |(e, _)| *e)
+                        .is_ok_and(|index| live.seals[index].1.tenure() == Tenure::Writer)
+                }) {
+                    return false;
+                }
                 let bytes: u128 = records.iter().map(|(_, record)| record.len() as u128).sum();
                 let Ok(retained) = u64::try_from(live.retained as u128 + bytes) else {
                     return false;
                 };
-                live.retained = retained;
-                for record in records {
-                    append_record(&mut live.log, record);
+                if !committed::append(&mut live.log, live.ended.map(|size| size.0), at.0, records) {
+                    return false;
                 }
+                live.retained = retained;
             }
-            Delta::Floor(floor) if live.floor < floor && floor.0 <= live.head().0 + 1 => {
-                let removed: u64 = live.log[(live.floor.0 - 1) as usize..(floor.0 - 1) as usize]
+            Delta::Floor(floor) if advances_floor(live.floor.0, floor.0, live.head().0) => {
+                let removed: u64 = committed::records(&live.log)
+                    [(live.floor.0 - 1) as usize..(floor.0 - 1) as usize]
                     .iter()
                     .map(|(_, record)| record.len() as u64)
                     .sum();
@@ -721,10 +939,13 @@ mod model {
         match (obs, reply) {
             (Obs::Head(Mode::Linearizable), Ok(Value::View(reported))) => {
                 let mut expected = view(stream, caller).expect("live stream has a view");
-                if !expected.mine {
-                    expected.retained_bytes = reported.retained_bytes;
-                }
-                *reported == expected
+                expected.retained_bytes = reported.retained_bytes;
+                permits_linear_view(
+                    *reported == expected,
+                    expected.mine,
+                    reported.retained_bytes,
+                    live.retained,
+                )
             }
             (Obs::Head(Mode::Acknowledged), Ok(Value::View(reported))) => {
                 if reported.mine || !shadow(reported.head, reported.floor, reported.ended) {
@@ -735,12 +956,12 @@ mod model {
                         .sealed()
                         .is_some_and(|(_, holder)| holder == caller.holder())
                 {
-                    let retained: u128 = live.log
-                        [(reported.floor.0 - 1) as usize..reported.head.0 as usize]
+                    let count = page_count(reported.head.0, reported.floor.0, usize::MAX);
+                    let retained: u128 = committed::slice(&live.log, reported.floor.0 - 1, count)
                         .iter()
                         .map(|(_, record)| record.len() as u128)
                         .sum();
-                    if reported.retained_bytes.map(u128::from) != Some(retained) {
+                    if !permits_retained(reported.retained_bytes, retained) {
                         return false;
                     }
                 }
@@ -754,15 +975,14 @@ mod model {
                 }
             }
             (Obs::Read(from, _), Err(JournalError::Trimmed { floor })) => {
-                from < floor && *floor <= live.floor
+                permits_trimmed(from.0, floor.0, live.floor.0)
             }
             (Obs::Read(from, max), Ok(Value::Page(page))) => {
                 if !shadow(page.head, page.floor, page.ended) || *from < page.floor {
                     return false;
                 }
-                let count = page.head.0.saturating_add(1).saturating_sub(from.0);
-                let max = (*max).min(count as usize);
-                live.page(*from, max).records == page.records
+                let count = page_count(page.head.0, from.0, *max);
+                live.page(*from, count).records == page.records
             }
             _ => false,
         }
@@ -781,10 +1001,7 @@ mod model {
             records.iter().map(|r| r.len() as u128).sum(),
             limits.max_append_bytes,
         );
-        let last =
-            at.0.checked_add(records.len().saturating_sub(1) as u64)
-                .filter(|&n| n < u64::MAX)
-                .map(Lsn);
+        let last = append_last(at.0, records.len()).map(Lsn);
         AppendArguments {
             last,
             empty: args.empty,

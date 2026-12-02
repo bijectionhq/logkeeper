@@ -1,0 +1,117 @@
+{
+  "summary": "Verified decisions, log updates and observation bounds for the next contract model",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "production::committed",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 42,
+  "controls": {
+    "R1-strict-seal-order": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "Some((e, p)) if epoch <= e => {",
+          "replace": "Some((e, p)) if epoch < e => {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "decide_seal",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 41
+    },
+    "R2-retry-ignores-epoch": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "    stored_epoch == epoch && same_bytes\n",
+          "replace": "    same_bytes\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "identical",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 41
+    },
+    "R3-lone-record-uses-batch-limit": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "batch: count > 1 && total > max_append_bytes as u128,",
+          "replace": "batch: total > max_append_bytes as u128,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "arg_ok",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 41
+    },
+    "R4-trim-ignores-head": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "    } else if through > head {",
+          "replace": "    } else if through > head && through - head > 1 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "decide_trim",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 41
+    },
+    "R5-append-ignores-end": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "    PutRefusals {\n        fenced: !held,\n        ended: ended && extending,",
+          "replace": "    PutRefusals {\n        fenced: !held,\n        ended: false,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "decide_put",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 41
+    },
+    "R6-refused-mutation-commits": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "    refusal_count == 0\n",
+          "replace": "    refusal_count <= 1\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "may_commit",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 41
+    }
+  }
+}

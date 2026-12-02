@@ -200,3 +200,41 @@ fn guarded_writer_waits_for_recent_activity() {
         assert_eq!(next.seal(stream, Epoch(2), quiet).await, Ok(Lsn(1)));
     });
 }
+
+#[test]
+fn unknown_batch_effects_stop_at_the_first_refused_record() {
+    use crate::spec::{self, Holder, Mut, Session, Stream};
+
+    let limits = Limits {
+        max_record_bytes: 8,
+        max_append_bytes: 8,
+        quota_bytes: 3,
+    };
+    let caller = Session {
+        proposal: 1,
+        may_write: true,
+    };
+    let mut stream = Stream::Absent;
+    assert!(spec::apply(&mut stream, spec::Delta::Created));
+    assert!(spec::apply(
+        &mut stream,
+        spec::Delta::Sealed(Epoch(1), Holder::Session(1)),
+    ));
+    let bytes = Bytes::from_static(b"ab");
+    let batch = Mut::Append(Epoch(1), Lsn(1), vec![bytes.clone(), bytes.clone()]);
+    let decision = spec::decide(&limits, &stream, &caller, &batch);
+    assert_eq!(decision.refusals, vec![JournalError::Full]);
+    assert!(decision.success.is_none());
+
+    let effects = spec::effects(&limits, &stream, &caller, &batch);
+    assert_eq!(
+        effects,
+        vec![spec::Delta::Appended(Lsn(1), vec![(Epoch(1), bytes)])],
+    );
+    let [prefix]: [spec::Delta; 1] = effects.try_into().unwrap();
+    assert!(spec::apply(&mut stream, prefix));
+    assert_eq!(
+        spec::view(&stream, &caller).unwrap().retained_bytes,
+        Some(2),
+    );
+}

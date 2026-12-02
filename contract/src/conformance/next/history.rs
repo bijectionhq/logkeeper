@@ -429,7 +429,7 @@ impl Search {
                 && state
                     .stream
                     .live()
-                    .is_some_and(|live| live.seals.contains(&(epoch, call.session.holder())))
+                    .is_some_and(|live| live.was_sealed(epoch, call.session.holder()))
             {
                 let decision = spec::decide_as(
                     &self.limits,
