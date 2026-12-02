@@ -1,0 +1,43 @@
+{
+  "summary": "Check the production stateless-clock quorum and interval envelope.",
+  "flags": [
+    "--no-external-by-default"
+  ],
+  "min_verified_functions": 8,
+  "controls": {
+    "NT1-accept-f-stamps": {
+      "mutate": [
+        {
+          "file": "history/src/stamp.rs",
+          "find": "    if members.len() <= f {",
+          "replace": "    if members.len() == 0 || members.len() < f {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/stamp.rs",
+          "function": "accept_bound",
+          "category": "invariant not satisfied before loop"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "NT1-count-duplicate-keeper": {
+      "mutate": [
+        {
+          "file": "history/src/stamp.rs",
+          "find": "            if members[j].0 == keeper {\n                return None;\n            }\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/stamp.rs",
+          "function": "accept_bound",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 7
+    }
+  }
+}

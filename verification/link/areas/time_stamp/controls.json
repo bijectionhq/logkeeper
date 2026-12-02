@@ -1,0 +1,17 @@
+[
+  {
+    "name": "verus-stamp-lower-from-upper",
+    "theorem": "link_accept_bound",
+    "file": "verification/verus/time_stamp/laws.rs",
+    "find": "&& lower == (#[trigger] members[i]).1",
+    "replace": "&& lower == (#[trigger] members[i]).2"
+  },
+  {
+    "name": "lean-stamp-raises-the-lower-bound",
+    "theorem": "link_accept_bound",
+    "file": "verification/lean/Logkeeper/Time/Stamp.lean",
+    "isolate": "acceptBound",
+    "find": "return ⟨members, ⟨lower, upper⟩⟩",
+    "replace": "return ⟨members, ⟨lower + 1, upper⟩⟩"
+  }
+]

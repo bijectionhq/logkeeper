@@ -9,6 +9,7 @@ pub mod keeper;
 mod placement;
 mod proposer;
 pub mod repair;
+mod stamp;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod timed;
