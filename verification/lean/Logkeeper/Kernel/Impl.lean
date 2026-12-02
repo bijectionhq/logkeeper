@@ -1137,3 +1137,40 @@ theorem move_keeps_ballot_and_records (state : Holder.State Payload) :
   · exact ⟨rfl, rfl⟩
 
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+variable {Payload : Type}
+
+private def markAccepted (lane : Holder.Lane) (rpc : Nat) (flight : Holder.AcceptFlight) : Holder.Lane :=
+  { lane with
+    flight := none
+    vote := some .ok
+    needsPromise := false
+    publication := some (rpc, flight.cut)
+    acked := max lane.acked flight.stop
+    published := max lane.published flight.cut
+    floor := max lane.floor flight.floor }
+
+/-- A matched, successful Accept clears its flight and advances the active
+lane using the request's own acknowledged range and publication cut. -/
+theorem holder_accept_updates_lane (holder : Holder.State Payload) (keeper : KeeperId)
+    (rpc length : Nat) (flight : Holder.AcceptFlight)
+    (normal : holder.moving = .idle)
+    (notRenewal : (holder.lanes keeper).promiseFlight ≠ some rpc)
+    (pending : (holder.lanes keeper).flight = some (rpc, flight))
+    (covered : flight.stop ≤ length) :
+    Holder.receive holder rpc keeper (some (.accepted length)) =
+      ({holder with lanes := Outcome.put holder.lanes keeper (markAccepted (holder.lanes keeper) rpc flight)}, []) := by
+  simp only [Holder.receive, normal]
+  change (if (holder.lanes keeper).promiseFlight = some rpc then _ else _) = _
+  rw [ite_eq_right notRenewal]
+  change (match (holder.lanes keeper).flight with
+    | some (pending, sent) => _
+    | none => _) = _
+  rw [pending]
+  simp [covered, markAccepted, normal]
+
+end Logkeeper.Kernel
