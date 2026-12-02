@@ -3,6 +3,7 @@
 - Commit: `93715305ae3ac15d2c5544e5e151681b72df200b`
 - Host: `sachas-mini-2`
 - Result: **passed**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W4/93715305ae3ac15d2c5544e5e151681b72df200b/W4-shells-b24fw3ps/`
 
 | Command | Exit | Duration | Outcome | Log |
