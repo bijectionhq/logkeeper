@@ -288,14 +288,21 @@ verus! {
         }
     }
 
-    pub open spec fn spec_writer_guard(guard: Guard, idle_ms: u64) -> bool {
+    pub open spec fn spec_guard_duration(guard: Guard) -> Option<u64> {
         match guard {
-            Guard::None => true,
-            Guard::Quiet { ms } => idle_ms >= ms,
+            Guard::None => None,
+            Guard::Quiet { ms } => Some(ms),
         }
     }
 
-    pub open spec fn spec_guard_admits(promised: Option<Ballot>, b: Ballot, guard: Guard, idle_ms: u64, quiet_ms: u64) -> bool {
+    pub open spec fn spec_writer_guard(guard: Option<u64>, idle_ms: u64) -> bool {
+        match guard {
+            None => true,
+            Some(ms) => idle_ms >= ms,
+        }
+    }
+
+    pub open spec fn spec_guard_admits(promised: Option<Ballot>, b: Ballot, guard: Option<u64>, idle_ms: u64, quiet_ms: u64) -> bool {
         promised.is_none() || spec_promised_matches(promised, b)
             || match b.tenure {
                 Tenure::Writer => spec_writer_guard(guard, idle_ms),
@@ -303,7 +310,7 @@ verus! {
             }
     }
 
-    pub open spec fn spec_promise_admits(promised: Option<Ballot>, b: Ballot, guard: Guard, ctx: Ctx, quiet_ms: u64) -> bool {
+    pub open spec fn spec_promise_admits(promised: Option<Ballot>, b: Ballot, guard: Option<u64>, ctx: Ctx, quiet_ms: u64) -> bool {
         spec_authorized(ctx, b) && spec_fence_admits(promised, b) && spec_guard_admits(promised, b, guard, ctx.idle_ms, quiet_ms)
     }
 
@@ -350,7 +357,7 @@ fn fence_admits(promised: Option<Ballot>, b: Ballot) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    spec_writer_guard(guard, idle_ms)
+    spec_writer_guard(spec_guard_duration(guard), idle_ms)
 )))]
 fn writer_guard_admits(guard: Guard, idle_ms: u64) -> bool {
     match guard {
@@ -359,7 +366,7 @@ fn writer_guard_admits(guard: Guard, idle_ms: u64) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_guard_admits(promised, b, guard, idle_ms, quiet_ms)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_guard_admits(promised, b, spec_guard_duration(guard), idle_ms, quiet_ms)))]
 pub fn guard_admits(
     promised: Option<Ballot>,
     b: Ballot,
@@ -490,11 +497,11 @@ fn ballot_refusal<P>(promised: Option<Ballot>, b: Ballot, ctx: Ctx) -> Option<KR
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out.is_none() == spec_promise_admits(promised, b, guard, ctx, quiet_ms),
+    out.is_none() == spec_promise_admits(promised, b, spec_guard_duration(guard), ctx, quiet_ms),
     out == (
     if !spec_authorized(ctx, b) { Some(KReply::<P>::Unauthorized) }
     else if !spec_fence_admits(promised, b) { Some(KReply::<P>::Fenced { promised }) }
-    else if !spec_guard_admits(promised, b, guard, ctx.idle_ms, quiet_ms) {
+    else if !spec_guard_admits(promised, b, spec_guard_duration(guard), ctx.idle_ms, quiet_ms) {
         if b.tenure == Tenure::Writer { Some(KReply::<P>::Busy) } else { Some(KReply::<P>::Active { quiet_ms }) }
     }
     else { None }
@@ -523,7 +530,7 @@ fn promise_refusal<P>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
-        out.2 == spec_promise_admits(state.promised, b, guard, ctx, state.genesis.params.quiet_ms),
+        out.2 == spec_promise_admits(state.promised, b, spec_guard_duration(guard), ctx, state.genesis.params.quiet_ms),
         out.2 ==> out.0 == Delta::<P>::Promise(b) && out.1 == (KReply::<P>::Promised {
             synced: state.synced, len, cut: state.cut, floor: state.floor,
         }),
