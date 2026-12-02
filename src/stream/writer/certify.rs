@@ -393,3 +393,76 @@ mod tests {
         assert!(certify.attach(KeeperId(2), interval, now).is_some());
     }
 }
+
+/// Adds certificates selected by the history reader to the writer's existing
+/// Accepts. The kernel request and its reply retain their protocol meaning.
+pub(crate) mod authenticated {
+    use std::{collections::HashMap, sync::Arc};
+
+    use journal_contract::BoxFuture;
+    use journal_history::{KeeperId, StreamId, kernel::IdentityId};
+    use parking_lot::Mutex;
+
+    use crate::stream::kwire::{Certified, KRequest, Reply, Request, Transport, TransportError};
+
+    pub(crate) struct Certifying {
+        transport: Arc<dyn Transport>,
+        latest: Mutex<HashMap<StreamId, Certified>>,
+    }
+
+    impl Certifying {
+        pub(crate) fn new(transport: Arc<dyn Transport>) -> Self {
+            Self {
+                transport,
+                latest: Mutex::default(),
+            }
+        }
+
+        /// The caller has verified the head and all supplied links against the
+        /// anchor. Keep the highest verified cut even if replies reorder.
+        pub(crate) fn remember(&self, certified: Certified) {
+            let head = certified.head.statement;
+            let mut latest = self.latest.lock();
+            if latest.get(&head.stream).is_none_or(|stored| {
+                let old = stored.head.statement;
+                head.size >= old.size
+                    && head.link >= old.link
+                    && (head.size > old.size
+                        || head.link > old.link
+                        || certified.links.len() > stored.links.len())
+            }) {
+                latest.insert(head.stream, certified);
+            }
+        }
+    }
+
+    impl Transport for Certifying {
+        fn identity_id(&self) -> IdentityId {
+            self.transport.identity_id()
+        }
+
+        fn call(
+            &self,
+            keeper: KeeperId,
+            mut request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            if let Request::Kernel {
+                stream,
+                kernel,
+                certified,
+            } = &mut request
+                && matches!(kernel, KRequest::Accept { entries, .. } if entries.is_empty())
+                && certified.is_none()
+            {
+                let proof = self.latest.lock().get(stream).cloned();
+                // Check the logical body. Large attachments can use network
+                // continuation frames without splitting the kernel operation.
+                *certified = proof.filter(|proof| {
+                    crate::stream::kwire::codec::encode_wal_request(*stream, kernel, Some(proof))
+                        .is_ok()
+                });
+            }
+            self.transport.call(keeper, request)
+        }
+    }
+}

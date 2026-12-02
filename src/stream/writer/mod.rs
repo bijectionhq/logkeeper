@@ -15,6 +15,7 @@ mod read;
 mod reconfigure;
 mod recovery;
 mod timed;
+pub(crate) mod verify;
 
 pub use reconfigure::{Reconfiguration, Reconfigurations, WriterStats};
 
