@@ -35,12 +35,14 @@ The design is `README.md`, revision 2. The five boundary files are annexes, and 
   - OD-EG10/SC14: the note's wording amendments.
 - **Operations (§F.8).** OD-OPS1 (b): cell creation is an owner step until W12-2.
 
-## Left to the owner
+## Owner decisions
 
-- **OD-EG8 and OD-EG8b: transferring the inactive Codex Multi lane's paths.** The paths are `server/src/multi`, `node`, `db/src/multi`, `crates/multi`, `lineage` and `settlement`. The 22 unmerged `origin/codex/multi-*` branches go with them. That work belongs to another session, so the coordinator does not take it over without the owner's word. W1-1 onward waits on this.
+- **OD-EG8 and OD-EG8b: approved by the owner on 2026-12-03** ("yes for rtdb multi lane"). The transfer is recorded in RTDB `verification/kernel/DECISIONS.md` and in `AGENTS-COORDINATION.md`.
+
+## Left to the owner
 - **OD-EG13: relaunching lanes that report DONE under their old briefs.** The coordinator applies this lane by lane, only when an audit finds a gap.
 - **Owner steps OS-1 to OS-27 (README §G).** These are infrastructure, and they are the owner's acts.
 
 ## Launch
 
-The EG wave launches once OD-EG8 is decided and free disk allows. The existing kernel waves (Logkeeper, RTDB, Bijection) continue unchanged until their switch steps. The design's §H plan migrates them; it never contradicts them.
+The EG wave launched on 2026-12-03 with the readiness lanes (EG-W1, EG-W2). Later lanes launch as their dependencies land. The existing kernel waves (Logkeeper, RTDB, Bijection) continue unchanged until their switch steps. The design's §H plan migrates them; it never contradicts them.
