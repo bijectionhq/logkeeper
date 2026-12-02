@@ -2357,6 +2357,126 @@ def ImplState.beginSeal (state : ImplState Payload) (actor session : Nat) (genes
     elections := System.replace state.elections actor (some (Seal.start genesis known ballot guard limit))
     writers := .open session ballot :: state.writers }
 
+inductive HolderLocalEvent (Payload : Type) where
+  | finish (ticket : Nat)
+  | finishMove
+  | reseal (ticket : Nat)
+  | trimmed (through : Lsn) (replies : List (KeeperId × Lsn))
+  | superseded (successor : Holder.State Payload)
+  | close
+
+def HolderLocalEvent.machine : HolderLocalEvent Payload → Holder.Event Payload
+  | .finish ticket => .finish ticket
+  | .finishMove => .finishMove
+  | .reseal ticket => .reseal ticket
+  | .trimmed through replies => .trimmed through replies
+  | .superseded successor => .superseded successor
+  | .close => .close
+
+def HolderLocalEvent.enabled (state : ImplState Payload) (holder : Holder.State Payload) :
+    HolderLocalEvent Payload → Prop
+  | .trimmed through replies => ∀ keeper floor, (keeper, floor) ∈ replies →
+      ∃ reply ∈ state.kernel.delivered, reply.message.context.keeper = keeper ∧
+        reply.message.request = .trim holder.ballot through ∧ reply.answer = .trimmed floor
+  | .superseded successor => state.holders successor.ballot = some successor
+  | _ => True
+
+private structure HolderLocalFrame (holder next : Holder.State Payload) : Prop where
+  genesis : next.genesis = holder.genesis
+  ballot : next.ballot = holder.ballot
+  issued : next.issued = holder.issued
+  sealCut : next.sealCut = holder.sealCut
+  inherited : next.inheritedCut = holder.inheritedCut
+  lanes : next.lanes = holder.lanes
+  floor : holder.floor ≤ next.floor
+
+private theorem holder_local_frame (holder : Holder.State Payload) (event : HolderLocalEvent Payload) :
+    HolderLocalFrame holder (Holder.advance holder event.machine).1 := by
+  cases event with
+  | finish ticket =>
+      change HolderLocalFrame holder (((match (holder.waiting.lookup ticket).bind (β := Holder.Result) _ with
+        | none => _ | some _ => _) : Holder.Transition Payload).1)
+      split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+  | finishMove =>
+      change HolderLocalFrame holder (((match holder.moving with
+        | .linked _ => _ | _ => _) : Holder.Transition Payload).1)
+      split
+      · split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+      · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+  | reseal ticket =>
+      change HolderLocalFrame holder (Holder.reseal holder ticket).1
+      unfold Holder.reseal
+      split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+  | trimmed through replies =>
+      change HolderLocalFrame holder (Holder.applyTrim holder through replies)
+      unfold Holder.applyTrim
+      dsimp only
+      split
+      · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _⟩
+      · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+  | superseded successor =>
+      change HolderLocalFrame holder (Holder.superseded holder successor).1
+      unfold Holder.superseded
+      split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+  | close => exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem HolderAt.local {g : Genesis} {kernel : System Payload} {b : Ballot}
+    {holder next : Holder.State Payload} (prior : HolderAt g kernel b holder)
+    (changed : HolderLocalFrame holder next) : HolderAt g kernel b next := by
+  refine ⟨changed.ballot.trans prior.ballot, ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩, ?_, ?_, ?_⟩
+  · exact changed.genesis.trans prior.publication.genesis
+  · rw [changed.ballot, changed.issued]
+    exact prior.publication.issued
+  · exact changed.ballot.symm ▸ prior.publication.seeded
+  · exact Nat.lt_of_lt_of_le prior.publication.floor changed.floor
+  · rw [changed.ballot, changed.issued, changed.inherited]
+    exact prior.publication.inherited
+  · intro keeper
+    rw [changed.lanes, changed.issued]
+    exact prior.publication.bounds keeper
+  · intro member positive
+    rw [changed.lanes] at positive ⊢
+    rw [changed.ballot, changed.issued]
+    exact prior.publication.anchors member positive
+  · intro member positive
+    have votes : Holder.voteLength next member.keeper = Holder.voteLength holder member.keeper := by
+      simp only [Holder.voteLength, changed.sealCut, changed.lanes]
+    rw [votes] at positive ⊢
+    rw [changed.ballot, changed.issued]
+    exact prior.publication.votes member positive
+  · intro member positive
+    rw [changed.lanes] at positive ⊢
+    rw [changed.ballot, changed.issued]
+    exact prior.publication.cuts member positive
+  · obtain ⟨seed, installed, length⟩ := prior.seed
+    exact ⟨seed, changed.ballot.symm ▸ installed, changed.sealCut.trans length⟩
+  · rw [changed.inherited, changed.issued]
+    exact prior.inheritedFits
+  · intro keeper
+    rw [changed.lanes, changed.issued]
+    exact prior.publishedFits keeper
+
+def ImplState.holderLocal (state : ImplState Payload) (b : Ballot) (holder : Holder.State Payload)
+    (event : HolderLocalEvent Payload) : ImplState Payload :=
+  let next := (Holder.advance holder event.machine).1
+  {state with holders := System.replace state.holders b (some next)}
+
+theorem impl_holder_local_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (b : Ballot) (holder : Holder.State Payload)
+    (present : state.holders b = some holder) (event : HolderLocalEvent Payload) :
+    let after := state.holderLocal b holder event
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  refine ⟨⟨safe.reachable, safe.transport, ?_, safe.writers⟩, .refl _⟩
+  intro q h installed
+  by_cases same : q = b
+  · subst q
+    have actual : (Holder.advance holder event.machine).1 = h := Option.some.inj (by
+      simpa only [ImplState.holderLocal, System.replace, ite_true] using installed)
+    subst h
+    exact (safe.holders b holder present).local (holder_local_frame holder event)
+  · exact safe.holders q h (by simpa only [ImplState.holderLocal, System.replace, ite_eq_right same] using installed)
+
 inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → Prop
   | network {state} (event : NetworkEvent Payload) (pending : event.enabled state) :
       ImplNext g state (state.networkStep event)
@@ -2435,6 +2555,10 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
       (discipline : WriterDiscipline (.issue session actor holder.ballot :: state.writers)) :
       ImplNext g state (state.issueLink session actor b holder (Holder.proposeEnd holder ticket size).1
         (.end_ holder.ballot.epoch size))
+  | localHolder {state} (b : Ballot) (holder : Holder.State Payload)
+      (present : state.holders b = some holder) (event : HolderLocalEvent Payload)
+      (enabled : event.enabled state holder) :
+      ImplNext g state (state.holderLocal b holder event)
 
 theorem impl_refines {g : Genesis} {state after : ImplState Payload}
     (safe : Inv g state) (next : ImplNext g state after) :
@@ -2468,6 +2592,7 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
       exact impl_issue_move_refines safe session actor b holder present destination holding changed discipline
   | issueEnd session actor b holder present ticket size changed discipline =>
       exact impl_issue_end_refines safe session actor b holder present ticket size changed discipline
+  | localHolder b holder present event _ => exact impl_holder_local_refines safe b holder present event
 
 inductive ImplReachable (g : Genesis) : ImplState Payload → Prop
   | initial (formed : g.WellFormed) : ImplReachable g ImplState.initial
