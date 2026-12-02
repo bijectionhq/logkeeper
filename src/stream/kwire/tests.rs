@@ -12,7 +12,7 @@ use super::{
     Refusal, Reply, Request,
     codec::{
         decode_reply, decode_request, decode_wal_request, encode_reply, encode_request,
-        encode_wal_request,
+        encode_wal_request, read_reply, read_request, write_reply, write_request,
     },
     layout::{ACCEPT_HEADER_BYTES, ENTRY_HEADER_BYTES},
 };
@@ -614,4 +614,102 @@ fn kernel_config_distinguishes_authenticated_transport_roles() {
     json["unknown"] = serde_json::json!(true);
     std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
     assert!(KernelConfig::read(&path).is_err());
+}
+
+#[tokio::test]
+async fn continued_frames_deliver_one_complete_accept_and_fetch_reply() {
+    use tokio::io::AsyncReadExt;
+
+    let payload = Bytes::from(vec![0xa7; super::MAX_FRAME_BYTES / 2]);
+    let entries = vec![
+        Entry::Record(Record::Payload(payload.clone())),
+        Entry::Record(Record::Payload(payload)),
+        Entry::Link(Link {
+            epoch: BALLOT.epoch,
+            at: Lsn(2),
+            kind: LinkKind::Seal {
+                proposal: BALLOT.proposal,
+                tenure: BALLOT.tenure,
+            },
+        }),
+    ];
+    let kernel = KRequest::Accept {
+        b: BALLOT,
+        start: 0,
+        entries: entries.clone(),
+        cut: 2,
+        floor: Lsn(1),
+    };
+
+    let body = encode_wal_request(STREAM, &kernel, None).unwrap();
+    assert!(body.len() > super::MAX_FRAME_BYTES);
+    let (replayed, certified) = decode_wal_request(STREAM, body).unwrap();
+    assert!(replayed == kernel, "WAL replay changed the Accept");
+    assert!(certified.is_none());
+    drop(replayed);
+
+    let request = Request::kernel(STREAM, kernel);
+    let mut frames = Vec::new();
+    write_request(&mut frames, &request).await.unwrap();
+    let first_end = 4 + u32::from_be_bytes(frames[..4].try_into().unwrap()) as usize;
+    assert_eq!(first_end, super::MAX_FRAME_BYTES);
+    assert!(first_end < frames.len());
+
+    assert!(read_request(&mut &frames[..first_end]).await.is_err());
+    assert!(read_request(&mut &frames[first_end..]).await.is_err());
+
+    // A changed continuation with a valid physical CRC fails the message CRC.
+    let mut changed_tail = frames[first_end + 8..frames.len() - 4].to_vec();
+    *changed_tail.last_mut().unwrap() ^= 1;
+    let changed_frame = frame_with_valid_checksum(&changed_tail);
+    let mut corrupted = (&frames[..first_end]).chain(changed_frame.as_ref());
+    let error = read_request(&mut corrupted).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "kwire fragmented message checksum mismatch"
+    );
+
+    let next = Request::Enrollment;
+    let next_start = frames.len();
+    write_request(&mut frames, &next).await.unwrap();
+    assert_eq!(
+        &frames[next_start..],
+        encode_request(&next).unwrap().as_ref()
+    );
+    let mut stream = frames.as_slice();
+    assert!(
+        read_request(&mut stream).await.unwrap() == request,
+        "continued Accept changed"
+    );
+    assert_eq!(read_request(&mut stream).await.unwrap(), next);
+    assert!(stream.is_empty());
+    drop(frames);
+
+    let reply = Reply::kernel(KReply::Entries { from: 0, entries });
+    let mut frames = Vec::new();
+    write_reply(&mut frames, &reply).await.unwrap();
+    assert!(frames.len() > super::MAX_FRAME_BYTES);
+    assert!(
+        read_reply(&mut frames.as_slice()).await.unwrap() == reply,
+        "continued Fetch reply changed"
+    );
+}
+
+#[tokio::test]
+async fn continuations_reject_noncanonical_lengths_and_offsets() {
+    const HEADER_BYTES: usize = 1 + 8 + 8 + 4;
+    let mut fragment = vec![0; HEADER_BYTES + 1];
+    fragment[0] = 0xff;
+
+    for (total, offset) in [
+        (1, 0), // Fits in a single frame.
+        (super::MAX_FRAME_BYTES as u64, 1),
+        (super::MAX_FRAME_BYTES as u64, 0), // The first fragment must fill its frame.
+        (u64::MAX, 0),
+    ] {
+        fragment[1..9].copy_from_slice(&total.to_be_bytes());
+        fragment[9..17].copy_from_slice(&u64::to_be_bytes(offset));
+        let frame = frame_with_valid_checksum(&fragment);
+        assert!(read_request(&mut frame.as_ref()).await.is_err());
+    }
 }

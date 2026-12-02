@@ -12,8 +12,9 @@ The [typed codec](../../../src/stream/kwire/codec.rs) takes the header
 fields and entries directly from `KRequest::Accept`. Its live and WAL
 decoders use the same body parser. Rust tests check the composition with
 the entry count and the shell attachment, including a fixed byte fixture,
-every torn prefix and every single-bit change in representative frames.
-The WAL supplies its own checksum and authenticated stream routing.
+every torn prefix and every single-bit change in representative frames. Rust
+also checks that continuation frames yield one complete Accept or Fetch reply.
+The WAL supplies its own checksum and checked stream routing.
 
 The [Lean equivalence](../../link/areas/stream_accept_wire/Equivalences.lean)
 links the fixed-field widths, request tag and entry tags to

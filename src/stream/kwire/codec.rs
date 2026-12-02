@@ -18,15 +18,23 @@ use super::{
 };
 use crate::stream::keeper::kernel::{JoinRole, KReply, KRequest};
 
+pub use super::frame::{read_reply, read_request, write_reply, write_request};
+
+/// Encode a request that fits in one physical frame.
 pub fn encode_request(request: &Request) -> io::Result<Bytes> {
     let mut out = Encoder::frame();
+    write_request_body(&mut out, request)?;
+    Ok(out.finish_frame())
+}
+
+pub(super) fn write_request_body(out: &mut Encoder, request: &Request) -> io::Result<()> {
     match request {
         Request::Kernel {
             stream,
             kernel,
             certified,
         } => {
-            write_kernel_request(&mut out, *stream, kernel, certified.as_ref())?;
+            write_kernel_request(out, *stream, kernel, certified.as_ref())?;
         }
         Request::Stamp { challenge } => {
             out.u8(8)?;
@@ -73,11 +81,14 @@ pub fn encode_request(request: &Request) -> io::Result<Bytes> {
             out.u64(size.0)?;
         }
     }
-    Ok(out.finish_frame())
+    Ok(())
 }
 
 pub fn decode_request(frame: Bytes) -> io::Result<Request> {
-    let mut input = Decoder::frame(frame)?;
+    read_request_body(Decoder::frame(frame)?)
+}
+
+pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
     let tag = input.tag()?;
     if (1..=7).contains(&tag) {
         let (stream, kernel, certified) = read_kernel_request(&mut input)?;
@@ -140,7 +151,7 @@ pub fn decode_wal_request(
     stream: StreamId,
     body: Bytes,
 ) -> io::Result<(KRequest<Bytes>, Option<Certified>)> {
-    let mut input = Decoder::body(body)?;
+    let mut input = Decoder::body(body);
     let (decoded_stream, kernel, certified) = read_kernel_request(&mut input)?;
     input.finish()?;
     if decoded_stream != stream {
@@ -340,7 +351,7 @@ fn read_entry(input: &mut Decoder) -> io::Result<Entry<Record<Bytes>>> {
             Entry::Record(Record::Leaf(digest))
         }
         layout::LINK_TAG => {
-            let mut field = Decoder::body(body)?;
+            let mut field = Decoder::body(body);
             let link = read_link(&mut field)?;
             field.finish()?;
             Entry::Link(link)
@@ -349,11 +360,17 @@ fn read_entry(input: &mut Decoder) -> io::Result<Entry<Record<Bytes>>> {
     })
 }
 
+/// Encode a reply that fits in one physical frame.
 pub fn encode_reply(reply: &Reply) -> io::Result<Bytes> {
     let mut out = Encoder::frame();
+    write_reply_body(&mut out, reply)?;
+    Ok(out.finish_frame())
+}
+
+pub(super) fn write_reply_body(out: &mut Encoder, reply: &Reply) -> io::Result<()> {
     match reply {
         Reply::Kernel { kernel, shares } => {
-            write_kernel_reply(&mut out, kernel)?;
+            write_kernel_reply(out, kernel)?;
             out.sequence(shares, write_certificate)?;
         }
         Reply::Stamp(stamp) => {
@@ -366,7 +383,7 @@ pub fn encode_reply(reply: &Reply) -> io::Result<Bytes> {
         }
         Reply::Enrollment { entry, possession } => {
             out.u8(0xa2)?;
-            write_member(&mut out, &entry.member)?;
+            write_member(out, &entry.member)?;
             out.blob(entry.zone.as_bytes())?;
             out.option(entry.attestation.as_ref(), write_digest)?;
             out.put(possession)?;
@@ -392,7 +409,7 @@ pub fn encode_reply(reply: &Reply) -> io::Result<Bytes> {
             certified,
         } => {
             out.u8(0xa4)?;
-            write_genesis(&mut out, genesis)?;
+            write_genesis(out, genesis)?;
             out.sequence(links, write_certified_link)?;
             out.option(certified.as_ref(), write_certificate)?;
         }
@@ -402,19 +419,22 @@ pub fn encode_reply(reply: &Reply) -> io::Result<Bytes> {
         }
         Reply::Path { leaf, path } => {
             out.u8(0xa6)?;
-            write_leaf(&mut out, leaf)?;
+            write_leaf(out, leaf)?;
             out.sequence(path, write_digest)?;
         }
         Reply::Refused(refusal) => {
             out.u8(0xa7)?;
-            write_refusal(&mut out, *refusal)?;
+            write_refusal(out, *refusal)?;
         }
     }
-    Ok(out.finish_frame())
+    Ok(())
 }
 
 pub fn decode_reply(frame: Bytes) -> io::Result<Reply> {
-    let mut input = Decoder::frame(frame)?;
+    read_reply_body(Decoder::frame(frame)?)
+}
+
+pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
     let reply = match input.u8()? {
         tag @ 0x80..=0x8f => Reply::Kernel {
             kernel: read_kernel_reply(tag, &mut input)?,

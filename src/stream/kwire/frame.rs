@@ -1,14 +1,23 @@
 use std::io;
 
 use bytes::{Buf, Bytes};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::MAX_FRAME_BYTES;
-use super::layout;
+use super::{
+    MAX_FRAME_BYTES, Reply, Request,
+    codec::{read_reply_body, read_request_body, write_reply_body, write_request_body},
+    layout,
+};
 
 const MAGIC: [u8; 4] = *b"LKW1";
 const LENGTH_BYTES: usize = 4;
 const CHECKSUM_BYTES: usize = 4;
-pub(super) const OVERHEAD: usize = LENGTH_BYTES + MAGIC.len() + CHECKSUM_BYTES;
+const HEADER_BYTES: usize = LENGTH_BYTES + MAGIC.len();
+const OVERHEAD: usize = HEADER_BYTES + CHECKSUM_BYTES;
+const MAX_BODY_BYTES: usize = MAX_FRAME_BYTES - OVERHEAD;
+const FRAGMENT: u8 = 0xff;
+const FRAGMENT_HEADER_BYTES: usize = 1 + 8 + 8 + 4;
+const MAX_FRAGMENT_BYTES: usize = MAX_BODY_BYTES - FRAGMENT_HEADER_BYTES;
 
 pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -23,15 +32,13 @@ impl Encoder {
     pub fn body() -> Self {
         Self {
             bytes: Vec::new(),
-            limit: MAX_FRAME_BYTES - OVERHEAD,
+            limit: isize::MAX as usize,
         }
     }
 
     pub fn frame() -> Self {
-        let mut bytes = vec![0; LENGTH_BYTES];
-        bytes.extend_from_slice(&MAGIC);
         Self {
-            bytes,
+            bytes: vec![0; HEADER_BYTES],
             limit: MAX_FRAME_BYTES - CHECKSUM_BYTES,
         }
     }
@@ -41,19 +48,19 @@ impl Encoder {
     }
 
     pub fn finish_frame(mut self) -> Bytes {
-        let crc = crc32fast::hash(&self.bytes[LENGTH_BYTES..]);
-        self.bytes.extend_from_slice(&crc.to_be_bytes());
-        let len = (self.bytes.len() - LENGTH_BYTES) as u32;
-        self.bytes[..LENGTH_BYTES].copy_from_slice(&len.to_be_bytes());
+        let body = &self.bytes[HEADER_BYTES..];
+        let header = physical_header(body.len());
+        let crc = physical_checksum(&[], body);
+        self.bytes[..HEADER_BYTES].copy_from_slice(&header);
+        self.bytes.extend_from_slice(&crc);
         self.bytes.into()
     }
 
-    fn reserve(&self, len: usize) -> io::Result<()> {
-        if len <= self.limit - self.bytes.len() {
-            Ok(())
-        } else {
-            Err(invalid("kwire frame too large"))
+    fn reserve(&mut self, len: usize) -> io::Result<()> {
+        if len > self.limit - self.bytes.len() {
+            return Err(invalid("kwire message exceeds its size limit"));
         }
+        self.bytes.try_reserve(len).map_err(io::Error::other)
     }
 
     pub fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -136,11 +143,8 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub fn body(bytes: Bytes) -> io::Result<Self> {
-        if bytes.len() > MAX_FRAME_BYTES - OVERHEAD {
-            return Err(invalid("kwire body too large"));
-        }
-        Ok(Self { bytes })
+    pub fn body(bytes: Bytes) -> Self {
+        Self { bytes }
     }
 
     pub fn frame(frame: Bytes) -> io::Result<Self> {
@@ -276,5 +280,158 @@ impl Decoder {
         } else {
             Err(invalid("trailing kwire bytes"))
         }
+    }
+}
+
+/// Write a complete request, using continuation frames for a large message.
+pub async fn write_request(
+    stream: &mut (impl AsyncWrite + Unpin),
+    request: &Request,
+) -> io::Result<()> {
+    let mut out = Encoder::body();
+    write_request_body(&mut out, request)?;
+    write_message(stream, out.finish_body()).await
+}
+
+/// Read one logical request before allowing the caller to dispatch it.
+pub async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
+    read_request_body(read_message(stream).await?)
+}
+
+/// Write a complete reply, using continuation frames for a large message.
+pub async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> io::Result<()> {
+    let mut out = Encoder::body();
+    write_reply_body(&mut out, reply)?;
+    write_message(stream, out.finish_body()).await
+}
+
+/// Read one logical reply, including any continuation frames.
+pub async fn read_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Reply> {
+    read_reply_body(read_message(stream).await?)
+}
+
+fn physical_header(body_len: usize) -> [u8; HEADER_BYTES] {
+    let len = (MAGIC.len() + body_len + CHECKSUM_BYTES) as u32;
+    let mut header = [0; HEADER_BYTES];
+    header[..LENGTH_BYTES].copy_from_slice(&len.to_be_bytes());
+    header[LENGTH_BYTES..].copy_from_slice(&MAGIC);
+    header
+}
+
+fn physical_checksum(prefix: &[u8], body: &[u8]) -> [u8; CHECKSUM_BYTES] {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&MAGIC);
+    crc.update(prefix);
+    crc.update(body);
+    crc.finalize().to_be_bytes()
+}
+
+/// Write one logical message without changing its canonical body encoding.
+async fn write_message(stream: &mut (impl AsyncWrite + Unpin), body: Bytes) -> io::Result<()> {
+    if body.len() <= MAX_BODY_BYTES {
+        write_physical_frame(stream, &[], &body).await?;
+    } else {
+        let total = (body.len() as u64).to_be_bytes();
+        let checksum = crc32fast::hash(&body).to_be_bytes();
+        let mut offset = 0usize;
+        for chunk in body.chunks(MAX_FRAGMENT_BYTES) {
+            let mut header = [FRAGMENT; FRAGMENT_HEADER_BYTES];
+            header[1..9].copy_from_slice(&total);
+            header[9..17].copy_from_slice(&(offset as u64).to_be_bytes());
+            header[17..].copy_from_slice(&checksum);
+            write_physical_frame(stream, &header, chunk).await?;
+            offset += chunk.len();
+        }
+    }
+    stream.flush().await
+}
+
+async fn write_physical_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    prefix: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
+    let header = physical_header(prefix.len() + body.len());
+    let crc = physical_checksum(prefix, body);
+    stream.write_all(&header).await?;
+    stream.write_all(prefix).await?;
+    stream.write_all(body).await?;
+    stream.write_all(&crc).await
+}
+
+/// Return only after a complete logical message has passed all integrity checks.
+async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Decoder> {
+    let first = read_physical_frame(stream).await?;
+    if first.tag()? != FRAGMENT {
+        return Ok(first);
+    }
+    let mut fragment = Fragment::decode(first)?;
+    let total = fragment.total;
+    let checksum = fragment.checksum;
+    if total <= MAX_BODY_BYTES || total > isize::MAX as usize {
+        return Err(invalid("invalid kwire fragmented message length"));
+    }
+
+    let mut body = Vec::new();
+    let mut crc = crc32fast::Hasher::new();
+    loop {
+        let remaining = total - body.len();
+        if fragment.total != total
+            || fragment.checksum != checksum
+            || fragment.offset != body.len()
+            || fragment.payload.len() != remaining.min(MAX_FRAGMENT_BYTES)
+        {
+            return Err(invalid("invalid kwire fragment sequence"));
+        }
+        body.try_reserve(fragment.payload.len())
+            .map_err(io::Error::other)?;
+        crc.update(&fragment.payload);
+        body.extend_from_slice(&fragment.payload);
+
+        if body.len() == total {
+            if !layout::checksum_matches(checksum, crc.finalize()) {
+                return Err(invalid("kwire fragmented message checksum mismatch"));
+            }
+            return Ok(Decoder::body(body.into()));
+        }
+        fragment = Fragment::decode(read_physical_frame(stream).await?)?;
+    }
+}
+
+async fn read_physical_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Decoder> {
+    let len = stream.read_u32().await? as usize;
+    if len <= OVERHEAD - LENGTH_BYTES || len > MAX_FRAME_BYTES - LENGTH_BYTES {
+        return Err(invalid("invalid kwire frame length"));
+    }
+
+    let mut frame = vec![0; len + LENGTH_BYTES];
+    frame[..LENGTH_BYTES].copy_from_slice(&(len as u32).to_be_bytes());
+    stream.read_exact(&mut frame[LENGTH_BYTES..]).await?;
+    Decoder::frame(frame.into())
+}
+
+struct Fragment {
+    total: usize,
+    offset: usize,
+    checksum: u32,
+    payload: Bytes,
+}
+
+impl Fragment {
+    fn decode(mut input: Decoder) -> io::Result<Self> {
+        if input.u8()? != FRAGMENT {
+            return Err(invalid("expected a kwire continuation frame"));
+        }
+        let total = usize::try_from(input.u64()?)
+            .map_err(|_| invalid("kwire fragmented message length is too large"))?;
+        let offset = usize::try_from(input.u64()?)
+            .map_err(|_| invalid("kwire fragment offset is too large"))?;
+        let checksum = input.u32()?;
+        Ok(Self {
+            total,
+            offset,
+            checksum,
+            payload: input.bytes,
+        })
     }
 }

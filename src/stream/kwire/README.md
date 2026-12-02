@@ -2,7 +2,7 @@
 
 A network message is a big-endian u32 length, the four bytes `LKW1`, one
 request or reply body, and a big-endian CRC32 of the version and body. The
-length counts everything after itself. A complete frame occupies at most
+length counts everything after itself. A physical frame occupies at most
 64 MiB. The decoder checks length, version, checksum, tags and complete
 consumption. This catches torn frames and checksum mismatches. CRC32 detects
 single-bit errors. The transport authenticates network peers with mTLS.
@@ -24,6 +24,21 @@ the ballot and a guard byte, 0 for None or 1 followed by Quiet milliseconds
 (u64). Kernel replies
 end with the shell's sequence of one-share certificates from the durable
 round. The history layer verifies those certificates.
+
+## Continuations
+
+A larger message uses successive physical frames with tag 0xff. After the
+tag, each fragment carries the full logical length (u64), the fragment's starting byte offset
+(u64), and the logical body's CRC32 (u32). Every fragment except the last fills
+its physical frame. Offsets start at zero and follow the received payload
+lengths. The receiver checks the physical CRCs, each fragment's bounds and
+offset, the common length and CRC, and the final CRC before decoding one
+logical body. A torn transfer produces no request or reply.
+
+Use `codec::{write_request,read_request,write_reply,read_reply}` on the
+authenticated stream. The synchronous encode and decode helpers handle one
+physical frame. The raw WAL functions share the body encoding, and the WAL
+owns fragmentation, integrity checking, and atomic replay of that body.
 
 ## Accept
 

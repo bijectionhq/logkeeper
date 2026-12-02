@@ -18,7 +18,10 @@ mod values;
 #[cfg(test)]
 mod tests;
 
-/// Maximum size of one complete request or reply, including its envelope.
+/// TLS protocol for the kernel wire.
+pub const ALPN: &[u8] = b"logkeeper/kernel/1";
+
+/// Maximum size of a physical frame, including its envelope.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Most entries in one List reply.
 pub const LIST_MAX: u32 = 4096;
@@ -44,7 +47,9 @@ pub enum Request {
         challenge: Digest,
     },
     List {
+        /// Resume after this stream. None starts at the beginning.
         cursor: Option<StreamId>,
+        /// KeeperId(0) lists all copies, including recorded losses.
         member: KeeperId,
         max: u32,
     },
