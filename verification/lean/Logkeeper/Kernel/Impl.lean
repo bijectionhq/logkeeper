@@ -3788,6 +3788,24 @@ theorem DriverTimeline.first_commit_unique {g : Genesis} (timeline : DriverTimel
   · have retained := (timeline.tip_grows (Nat.succ_le_of_lt later) (Nat.le_of_lt firstInside)).length_le
     exact False.elim (Nat.not_lt_of_ge (Nat.le_trans retained firstAbsent) secondPresent)
 
+/-- Committed indices are in event order, with an ordinal when one delivery
+chooses more than one entry. -/
+theorem DriverTimeline.first_commits_ordered {g : Genesis} (timeline : DriverTimeline g Payload)
+    {leftIndex rightIndex first second : Nat} (indices : leftIndex < rightIndex)
+    (firstInside : first < timeline.stop) (secondInside : second < timeline.stop)
+    (firstAbsent : (timeline.tipAt first (Nat.le_of_lt firstInside)).length ≤ leftIndex)
+    (secondPresent : rightIndex < (timeline.tipAt (second + 1) secondInside).length) :
+    first < second ∨ (first = second ∧
+      leftIndex - (timeline.tipAt first (Nat.le_of_lt firstInside)).length <
+        rightIndex - (timeline.tipAt second (Nat.le_of_lt secondInside)).length) := by
+  rcases Nat.lt_trichotomy first second with earlier | rfl | later
+  · exact Or.inl earlier
+  · exact Or.inr ⟨rfl, Nat.sub_lt_sub_right firstAbsent indices⟩
+  · have retained : (timeline.tipAt (second + 1) secondInside).length ≤
+        (timeline.tipAt first (Nat.le_of_lt firstInside)).length :=
+      (timeline.tip_grows (Nat.succ_le_of_lt later) (Nat.le_of_lt firstInside)).length_le
+    exact False.elim (Nat.not_lt_of_ge (Nat.le_trans retained (Nat.le_trans firstAbsent (Nat.le_of_lt indices))) secondPresent)
+
 theorem DriverTimeline.first_commit_has_new_delivery {g : Genesis} (timeline : DriverTimeline g Payload)
     {position index : Nat} (inside : position < timeline.stop)
     (absent : (timeline.tipAt position (Nat.le_of_lt inside)).length ≤ index)
