@@ -1674,6 +1674,33 @@ set_option warningAsError true
 
 variable {Payload : Type}
 
+/-- Starting a move learns only a new physical replica. Rotating a present
+member's history key stays on its existing lane without sending Join. -/
+theorem move_learner_join [DecidableEq Payload] [PayloadSize Payload] {state : Holder.State Payload}
+    {destination : Holder.Destination} {rpc : Nat} {keeper : KeeperId} {genesis : Genesis}
+    (emitted : Holder.Effect.send rpc keeper (.join genesis .learn) ∈
+      (Holder.advance state (.startMove destination)).2) :
+    keeper = destination.member.keeper ∧ genesis = state.genesis ∧
+      keeper ∉ Outcome.keepers (Holder.governing state) := by
+  change Holder.Effect.send rpc keeper (.join genesis .learn) ∈
+    ((if _ then _ else _) : Holder.Transition Payload).2 at emitted
+  split at emitted
+  · exact False.elim (List.not_mem_nil emitted)
+  · rename_i starts
+    split at emitted
+    · exact False.elim (List.not_mem_nil emitted)
+    · rename_i noRotation
+      have admits : Holder.moveAdmissible state destination = true := by
+        by_cases granted : Holder.moveAdmissible state destination = true
+        · exact granted
+        · exact False.elim (starts (by simp [Bool.eq_false_of_ne_true granted]))
+      have different := Bool.eq_false_of_ne_true noRotation
+      have outside : destination.member.keeper ∉ Outcome.keepers (Holder.governing state) := by
+        simp only [Holder.moveAdmissible, different, Bool.false_or, Bool.and_eq_true] at admits
+        simpa [List.contains_iff_mem] using admits.1
+      have exactSend := Holder.Effect.send.inj (List.mem_singleton.mp emitted)
+      exact ⟨exactSend.2.1, (KRequest.join.inj exactSend.2.2).1, exactSend.2.1.symm ▸ outside⟩
+
 /-- Move admission promises only to its new physical learner, on the same
 ballot. A history-key rotation continues on the existing lane. -/
 theorem move_learner_promise {state : Holder.State Payload}
