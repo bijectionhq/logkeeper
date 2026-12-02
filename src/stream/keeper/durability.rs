@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// How a durable write reaches stable storage.
 ///
 /// On Apple platforms `fsync` only hands the data to the drive, whose volatile
-/// write cache may still lose it on power loss; `F_FULLFSYNC` also drains that
-/// cache. Elsewhere both modes flush the same way: Linux's `fsync` and
-/// `fdatasync` already ask the device to flush its cache.
+/// write cache may still lose it on power loss. `F_FULLFSYNC` also drains that
+/// cache. Full sync uses `fsync` on Linux, where it asks the device to flush
+/// its cache.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 #[cfg_attr(
     feature = "stream",
@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 )]
 pub enum SyncMode {
     /// `fsync`, which on Apple platforms leaves the data in the drive's
-    /// write cache. Available only in test builds.
-    #[cfg(feature = "testing")]
+    /// write cache. Available only to unit-test builds.
+    #[cfg(test)]
     Fsync,
     /// `F_FULLFSYNC` on Apple platforms, which survives power loss.
     #[default]
@@ -37,14 +37,14 @@ static MODE: AtomicU8 = AtomicU8::new(UNSET);
 impl SyncMode {
     fn code(self) -> u8 {
         match self {
-            #[cfg(feature = "testing")]
+            #[cfg(test)]
             SyncMode::Fsync => 1,
             SyncMode::Full => 2,
         }
     }
 
     fn decode(code: u8) -> Self {
-        #[cfg(feature = "testing")]
+        #[cfg(test)]
         if code == SyncMode::Fsync.code() {
             return SyncMode::Fsync;
         }
@@ -118,42 +118,21 @@ pub fn sync_data(file: &File) -> std::io::Result<()> {
 
 /// Flushes a file's data and metadata to the device in `mode`.
 pub fn flush(file: &File, mode: SyncMode) -> std::io::Result<()> {
-    #[cfg(not(feature = "testing"))]
-    {
-        let _ = mode;
-        sync_full(file)
-    }
-    #[cfg(all(feature = "testing", target_vendor = "apple"))]
-    {
-        use std::os::fd::AsRawFd;
-        let descriptor = file.as_raw_fd();
-        if mode == SyncMode::Full {
-            loop {
-                // SAFETY: the descriptor is owned by `file`, which outlives the call.
-                if unsafe { libc::fcntl(descriptor, libc::F_FULLFSYNC) } != -1 {
-                    return Ok(());
-                }
-                let error = std::io::Error::last_os_error();
-                match error.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    // A file system without a full flush, such as some network
-                    // or virtual ones, gets the strongest flush it has.
-                    Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY) => break,
-                    _ => return Err(error),
-                }
+    match mode {
+        SyncMode::Full => sync_full(file),
+        #[cfg(all(test, target_vendor = "apple"))]
+        SyncMode::Fsync => {
+            use std::os::fd::AsRawFd;
+
+            // SAFETY: the descriptor belongs to the open file for this call.
+            if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
             }
         }
-        // SAFETY: the descriptor is owned by `file`, which outlives the call.
-        if unsafe { libc::fsync(descriptor) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(all(feature = "testing", not(target_vendor = "apple")))]
-    {
-        let _ = mode;
-        file.sync_all()
+        #[cfg(all(test, not(target_vendor = "apple")))]
+        SyncMode::Fsync => file.sync_all(),
     }
 }
 
@@ -162,10 +141,8 @@ pub fn sync_directory(path: &Path) -> std::io::Result<()> {
     sync_file(&open_for_sync(path)?)
 }
 
-/// Flushes the kernel keeper's data and metadata all the way to the device.
-///
-/// The kernel keeper uses this regardless of the legacy process-wide mode.
-/// An unsupported full flush is a fail-stop I/O error.
+/// Flushes file data and metadata all the way to the device.
+/// An unsupported full flush returns an I/O error.
 pub fn sync_full(file: &File) -> std::io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
@@ -240,27 +217,21 @@ mod tests {
             SyncMode::decode(mode.load(Ordering::Acquire)),
             SyncMode::Full
         );
-        #[cfg(feature = "testing")]
-        {
-            install_into(&mode, SyncMode::Fsync);
-            assert_eq!(
-                SyncMode::decode(mode.load(Ordering::Acquire)),
-                SyncMode::Fsync
-            );
-        }
+        install_into(&mode, SyncMode::Fsync);
+        assert_eq!(
+            SyncMode::decode(mode.load(Ordering::Acquire)),
+            SyncMode::Fsync
+        );
         install_into(&mode, SyncMode::Full);
         assert_eq!(
             SyncMode::decode(mode.load(Ordering::Acquire)),
             SyncMode::Full
         );
-        #[cfg(feature = "testing")]
-        {
-            install_into(&mode, SyncMode::Fsync);
-            assert_eq!(
-                SyncMode::decode(mode.load(Ordering::Acquire)),
-                SyncMode::Full
-            );
-        }
+        install_into(&mode, SyncMode::Fsync);
+        assert_eq!(
+            SyncMode::decode(mode.load(Ordering::Acquire)),
+            SyncMode::Full
+        );
         assert_eq!(SyncMode::default(), SyncMode::Full);
     }
 
@@ -269,10 +240,7 @@ mod tests {
     fn configurations_name_the_mode_in_lowercase() {
         let parse = |text: &str| serde_json::from_str::<SyncMode>(text);
         assert_eq!(parse("\"full\"").unwrap(), SyncMode::Full);
-        #[cfg(feature = "testing")]
         assert_eq!(parse("\"fsync\"").unwrap(), SyncMode::Fsync);
-        #[cfg(not(feature = "testing"))]
-        assert!(parse("\"fsync\"").is_err());
         assert!(parse("\"Full\"").is_err());
         assert!(parse("\"fdatasync\"").is_err());
     }
@@ -283,12 +251,7 @@ mod tests {
         let path = directory.path().join("file");
         std::fs::write(&path, b"durable").unwrap();
         let file = File::options().read(true).write(true).open(&path).unwrap();
-        let modes = [
-            #[cfg(feature = "testing")]
-            SyncMode::Fsync,
-            SyncMode::Full,
-        ];
-        for mode in modes {
+        for mode in [SyncMode::Fsync, SyncMode::Full] {
             flush(&file, mode).unwrap();
             flush(&open_for_sync(directory.path()).unwrap(), mode).unwrap();
         }
@@ -306,12 +269,16 @@ mod tests {
 
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn kernel_full_flush_surfaces_unsupported_devices() {
+    fn full_flush_surfaces_unsupported_devices() {
         use std::os::fd::AsRawFd;
 
         let device = File::open("/dev/null").unwrap();
         // SAFETY: the descriptor belongs to the open device for this call.
         assert_eq!(unsafe { libc::fsync(device.as_raw_fd()) }, 0);
-        assert!(sync_full(&device).is_err());
+        let error = sync_full(&device).unwrap_err();
+        assert_eq!(
+            flush(&device, SyncMode::Full).unwrap_err().raw_os_error(),
+            error.raw_os_error(),
+        );
     }
 }

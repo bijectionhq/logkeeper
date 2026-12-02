@@ -8,17 +8,6 @@ use super::{*, mux::Mux};
 const CLIENT: &str = "urn:logkeeper:client:writer";
 const READ_ONLY: &str = "urn:logkeeper:client:reader";
 
-fn test_sync_mode() -> SyncMode {
-    #[cfg(feature = "testing")]
-    {
-        SyncMode::Fsync
-    }
-    #[cfg(not(feature = "testing"))]
-    {
-        SyncMode::Full
-    }
-}
-
 pub(in crate::stream) fn ca(path: &Path) -> Issuer<'static, KeyPair> {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -421,7 +410,7 @@ async fn writer_round_trips_through_three_tls_keepers() {
             limits: Limits::default(),
             history: test_history(dir, keeper),
             clock: None,
-            sync_mode: test_sync_mode(),
+            sync_mode: SyncMode::Fsync,
             scrub: Default::default(),
         };
         tasks.push(tokio::spawn(config.serve(listener, stop.clone())));
@@ -562,7 +551,7 @@ async fn concurrent_calls_share_one_connection_and_envelopes_authorize_each_requ
         limits,
         history: test_history(dir, keeper),
         clock: None,
-        sync_mode: test_sync_mode(),
+        sync_mode: SyncMode::Fsync,
         scrub: Default::default(),
     };
     let stop = CancellationToken::new();
@@ -744,7 +733,7 @@ async fn repair_moves_a_parked_stream_and_a_named_url_follows_it() {
             limits: Limits::default(),
             history: test_history(dir, keeper),
             clock: None,
-            sync_mode: test_sync_mode(),
+            sync_mode: SyncMode::Fsync,
             scrub: Default::default(),
         };
         let stop = CancellationToken::new();
@@ -926,7 +915,7 @@ async fn a_client_starts_with_one_keeper_unreachable() {
             limits: Limits::default(),
             history: test_history(dir, keeper),
             clock: None,
-            sync_mode: test_sync_mode(),
+            sync_mode: SyncMode::Fsync,
             scrub: Default::default(),
         };
         tasks.push(tokio::spawn(config.serve(listener, stop.clone())));

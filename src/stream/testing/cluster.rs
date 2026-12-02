@@ -274,7 +274,8 @@ impl Cluster {
         if !options.principals.iter().any(|p| p == HARNESS_PRINCIPAL) {
             options.principals.push(HARNESS_PRINCIPAL.to_owned());
         }
-        // A full flush costs milliseconds on macOS; tests share one drive.
+        // Unit tests share one drive and can use the faster flush.
+        #[cfg(test)]
         SyncMode::installed().unwrap_or(SyncMode::Fsync).install();
         let root = match &options.directory {
             Some(path) => {
@@ -775,7 +776,7 @@ impl Cluster {
                 "round_requests": limits.round_requests,
             },
             "history": { "keys": self.history_keys(keeper)? },
-            "sync_mode": "fsync",
+            "sync_mode": SyncMode::Full,
         });
         let path = self.slot_dir(keeper).join("keeper.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&json)?)?;

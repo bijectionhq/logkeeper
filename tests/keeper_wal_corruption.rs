@@ -19,6 +19,18 @@ const SUCCESSOR: &str = "urn:logkeeper:client:successor";
 const E1: Epoch = Epoch(1);
 const RECORDS: u64 = 3;
 
+// Integration tests link the library without cfg(test), even with feature testing.
+#[test]
+fn keeper_library_accepts_only_full_sync_with_testing_feature() {
+    use logkeeper::stream::transport::SyncMode;
+
+    assert_eq!(
+        serde_json::from_str::<SyncMode>("\"full\"").unwrap(),
+        SyncMode::Full,
+    );
+    assert!(serde_json::from_str::<SyncMode>("\"fsync\"").is_err());
+}
+
 fn record(at: u64) -> Bytes {
     Bytes::from(format!("committed-record-{at}-0123456789abcdef0123456789abcdef"))
 }

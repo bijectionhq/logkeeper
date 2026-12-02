@@ -106,7 +106,7 @@ Use Rust 1.94.1 or newer. The image build is in [`deploy/README.md`](../deploy/R
   disk that honors `fsync`. Qualify the filesystem first ([qualification](../deploy/README.md#qualify-fsync)).
 - `limits` bound a stream's bytes, a record, the WAL bytes one stream may take in a round, and
   the requests in a round.
-- `sync_mode` is `"full"` (default) or `"fsync"`. Only `"full"` survives power loss on macOS.
+- `sync_mode` accepts `"full"` and defaults to it. On macOS, full sync requires `F_FULLFSYNC`.
 - `clock` mounts the timed-original clock on a keeper that stages originals. See
   [timed original keeper mounts](../deploy/README.md#timed-original-keeper-mounts). Leave it out
   otherwise.
