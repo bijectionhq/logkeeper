@@ -347,7 +347,10 @@ mod implementation {
                     current.and_then(|grant| grant.apply(*transition, link.at, journal_history::funding_identity(identity)))
                         .map(Some).ok_or_else(refused)
                 }
-                LinkKind::Close { .. } if !self.journal && self.close.is_none() && link.epoch > ballot => {
+                LinkKind::Close { identity, .. } if !self.journal && self.close.is_none() && link.epoch > ballot
+                    && current.and_then(|grant| grant.roster).is_none_or(|roster| {
+                        roster.authority() == journal_history::funding_identity(identity)
+                    }) => {
                     Ok(current.map(WriterGrant::close))
                 }
                 LinkKind::Stabilize { .. } | LinkKind::Grant(_) => Err(refused()),

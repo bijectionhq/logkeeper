@@ -49,6 +49,10 @@ impl Writer {
         grant_identity(self.io.transport.identity(), self.io.proposal)
     }
 
+    pub fn funding_authority(&self) -> Digest {
+        journal_history::funding_identity(self.io.transport.identity())
+    }
+
     /// Settle the prior accepted history under a new recovery ballot. Keeping
     /// the incumbent's logical grant lets it resume under its own new ballot.
     pub async fn stabilize(&self, id: StreamId) -> Result<GrantCut> {
@@ -163,24 +167,28 @@ impl Writer {
             change,
         };
         // A recovered operation is looked up before considering the new cut.
-        if let Some(prior) = active.chain().into_iter().find(
-            |link| matches!(link.kind, LinkKind::Grant(prior) if prior.operation == operation),
+        let links = active.chain();
+        if let Some((index, prior)) = links.iter().enumerate().find(
+            |(_, link)| matches!(link.kind, LinkKind::Grant(prior) if prior.operation == operation),
         ) {
             let LinkKind::Grant(prior_command) = prior.kind else {
                 unreachable!()
             };
-            if prior_command.actor != command.actor || prior_command.change != change {
+            let same_authority = matches!(change, GrantChange::Recommission { .. } | GrantChange::Pause | GrantChange::Resume { .. })
+                && links[..index].iter().rev().find_map(|link| match &link.kind {
+                    LinkKind::Stabilize { identity, .. } => Some(identity),
+                    _ => None,
+                }).is_some_and(|identity| identity == self.io.transport.identity());
+            if prior_command.change != change || (prior_command.actor != command.actor && !same_authority) {
                 return Ok(GrantOutcome::Changed);
             }
             if prior.index > active.tip().index {
-                tokio::time::timeout(RPC_TIMEOUT, reconfigure::settle(&stream, &active, &prior))
+                tokio::time::timeout(RPC_TIMEOUT, reconfigure::settle(&stream, &active, prior))
                     .await
                     .map_err(|_| JournalError::Unavailable)??;
                 *active.grant.lock() = WriterGrant::from_links(active.chain().iter());
             }
-            let applied =
-                WriterGrant::from_links(active.chain().iter().take(prior.index.0 as usize))
-                    .ok_or(JournalError::Corrupted)?;
+            let applied = WriterGrant::from_links(links[..=index].iter()).ok_or(JournalError::Corrupted)?;
             return Ok(GrantOutcome::Applied(applied));
         }
         if active.recovery.is_closed() {
