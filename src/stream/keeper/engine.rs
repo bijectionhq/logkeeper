@@ -308,7 +308,7 @@ mod crash_tests {
         checkpoint::{CheckpointEvent, CheckpointMachine},
         life::FixtureLife as Life,
         plan::leaves_cover,
-        wal::{FRAME_OVERHEAD, Groups},
+        wal::{FRAME_OVERHEAD, Groups, SEGMENT_BYTES},
         wal_layout::{replayable_prefix, round_end},
     };
 
@@ -359,6 +359,55 @@ mod crash_tests {
         .await?;
         assert_eq!(applied, 0);
         assert_eq!(engine.wal.cover().sequence, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn operation_larger_than_one_wal_segment_replays_once() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let identity = scratch.path().join("identity");
+        let data = scratch.path().join("data");
+        let keeper = KeeperId(1);
+        let stream = StreamId(1);
+        let (mut engine, ()) = Engine::open(
+            &identity,
+            &data,
+            keeper,
+            StoreMount::Enroll,
+            |_| Ok(((), HashSet::new())),
+            |_, _, _| unreachable!(),
+        )
+        .await?;
+        let len = SEGMENT_BYTES as usize + 8 * 1024;
+        let mut bytes = vec![0x71; len];
+        bytes[0] = 1;
+        bytes[len - 1] = 0x72;
+        let mut plan = RoundPlan::<()>::default();
+        plan.entries.push_back((stream, Bytes::from(bytes)));
+        engine.run_round(plan, |_| Ok(())).await?;
+        assert!(engine.wal.cover().sequence > 0);
+        drop(engine);
+
+        let (_, applied) = Engine::open(
+            &identity,
+            &data,
+            keeper,
+            StoreMount::Reopen,
+            |_| Ok((0, HashSet::new())),
+            |applied, route, entry| {
+                let Entry06::Operation(payload) = entry else {
+                    panic!("expected a complete operation");
+                };
+                assert_eq!(route, stream);
+                assert_eq!(payload.len(), len - 1);
+                assert_eq!(payload[payload.len() - 1], 0x72);
+                assert!(payload[..payload.len() - 1].iter().all(|&b| b == 0x71));
+                *applied += 1;
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(applied, 1);
         Ok(())
     }
 

@@ -1218,12 +1218,10 @@ mod keeper06 {
     use tokio::sync::oneshot;
 
     use super::{
-        FRAME_OVERHEAD, MAX_ENTRY_BYTES, Round, SEGMENT_BYTES, durable_end_path, read_durable_end,
+        FRAME_OVERHEAD, Round, SEGMENT_BYTES, durable_end_path, read_durable_end,
         replayable_prefix, round_end, segment_files, segment_path, wal_bytes,
     };
-    use crate::stream::keeper::durability::{
-        sync_full, sync_full_directory as sync_directory,
-    };
+    use crate::stream::keeper::durability::{sync_full, sync_full_directory as sync_directory};
     use crate::stream::{
         codec::invalid,
         keeper::{
@@ -1235,7 +1233,6 @@ mod keeper06 {
     };
 
     pub(in crate::stream::keeper) const STORAGE_EXIT_CODE: i32 = 74;
-    pub(in crate::stream::keeper) const KERNEL_ENTRY_LIMIT: usize = MAX_ENTRY_BYTES;
 
     pub(in crate::stream::keeper) struct Delivery<R> {
         pub done: oneshot::Sender<R>,
@@ -1352,7 +1349,7 @@ mod keeper06 {
                         "LKKEEP06 WAL length differs from its published end",
                     ));
                 }
-                replay.segment(BufReader::new(file), end, KERNEL_ENTRY_LIMIT, &mut apply)?;
+                replay.segment(BufReader::new(file), end, &mut apply)?;
             }
             // Never append to an old boot's torn tail or continue a partial entry.
             if self.file.metadata()?.len() > self.cover.end {
@@ -1639,10 +1636,7 @@ mod keeper06 {
 
     impl Groups {
         pub fn new(entries: VecDeque<(StreamId, Bytes)>) -> io::Result<Self> {
-            if entries
-                .iter()
-                .any(|(_, entry)| entry.is_empty() || entry.len() > KERNEL_ENTRY_LIMIT)
-            {
+            if entries.iter().any(|(_, entry)| entry.is_empty()) {
                 return Err(invalid("invalid LKKEEP06 WAL operation"));
             }
             Ok(Self { entries, offset: 0 })
@@ -1654,6 +1648,4 @@ mod keeper06 {
     }
 }
 
-pub(super) use keeper06::{
-    Delivery, Groups, KERNEL_ENTRY_LIMIT, Output, WalIo, atomic_file06, directories06,
-};
+pub(super) use keeper06::{Delivery, Groups, Output, WalIo, atomic_file06, directories06};
