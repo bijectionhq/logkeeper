@@ -1697,6 +1697,40 @@ theorem move_learner_promise {state : Holder.State Payload}
   · rename_i mismatched
     exact False.elim (mismatched (by simp))
 
+/-- Joining and transferring the current ballot leave a governing member's
+promise intact. The move's only Promise is routed outside those members. -/
+theorem own_move_never_fences [DecidableEq Payload] [PayloadSize Payload]
+    {holder : Holder.State Payload} {kernel : System Payload} {packet : Message Payload}
+    {keeper : KeeperId} {before : Sigma Payload}
+    (governs : keeper ∈ Outcome.keepers (Holder.governing holder))
+    (live : kernel.images keeper = .live before)
+    (transfer :
+      (∃ genesis, packet.request = .join genesis .learn) ∨
+      (∃ start entries cut floor, packet.request = .accept holder.ballot start entries cut floor) ∨
+      (∃ guard, packet.request = .promise holder.ballot guard ∧
+        packet.context.keeper ∉ Outcome.keepers (Holder.governing holder))) :
+    ∃ after, (kernel.deliver packet).images keeper = .live after ∧ after.promised = before.promised := by
+  by_cases routed : keeper = packet.context.keeper
+  · have framed :
+        ∃ after, (Keeper.step (.live before) packet.request packet.context).1 = .live after ∧
+          after.promised = before.promised := by
+      rcases transfer with ⟨genesis, join⟩ | ⟨start, entries, cut, floor, accept⟩ | ⟨_, _, outside⟩
+      · rw [join]
+        have changes := Keeper.step_changes before (.join genesis .learn) packet.context
+        generalize (Keeper.step (.live before) (.join genesis .learn) packet.context).1 = result at changes ⊢
+        cases changes
+        exact ⟨before, rfl, rfl⟩
+      · rw [accept]
+        have changes := Keeper.step_changes before (.accept holder.ballot start entries cut floor) packet.context
+        generalize (Keeper.step (.live before) (.accept holder.ballot start entries cut floor)
+          packet.context).1 = result at changes ⊢
+        cases changes <;> exact ⟨_, rfl, rfl⟩
+      · exact False.elim (outside (routed ▸ governs))
+    obtain ⟨after, installed, preserved⟩ := framed
+    refine ⟨after, ?_, preserved⟩
+    simpa [System.deliver, System.replace, Delivery.step, ← routed, live] using installed
+  · exact ⟨before, by simpa [System.deliver, System.replace, routed] using live, rfl⟩
+
 /-- A move's issue step cannot change its ballot or any issued record. -/
 theorem move_keeps_ballot_and_records (state : Holder.State Payload) :
     let next := (Holder.issueMove state).1
