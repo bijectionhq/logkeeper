@@ -1,0 +1,65 @@
+{
+  "summary": "Verify the production Accept layout and frame rejection primitives shared by the wire codec and WAL replay.",
+  "flags": [
+    "--crate-type=lib",
+    "--no-external-by-default",
+    "--verify-module",
+    "layout",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 25,
+  "controls": {
+    "accept-wrong-tag": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "    out.push(ACCEPT_TAG);",
+          "replace": "    out.push(4);"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "function": "write_accept_header",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
+    "accept-cut-in-place-of-floor": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "        floor,\n        count,",
+          "replace": "        floor: cut,\n        count,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "function": "read_accept_header",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
+    "accept-leaf-as-variable-payload": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "tag == LEAF_TAG && len == LEAF_BYTES",
+          "replace": "tag == LEAF_TAG"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "function": "valid_entry",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 24
+    }
+  }
+}

@@ -104,6 +104,84 @@ pub struct Config {
     pub scrub: Scrub,
 }
 
+pub use crate::stream::keeper::kernel::IdentityClass;
+
+/// Keeper configuration for kernel dispatch, with a separate custody ACL.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelConfig {
+    #[serde(flatten)]
+    pub keeper: Config,
+    #[serde(default)]
+    pub repairers: Vec<String>,
+}
+
+impl KernelConfig {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        config.validate_identities()?;
+        Ok(config)
+    }
+
+    fn validate_identities(&self) -> io::Result<()> {
+        if self
+            .keeper
+            .clients
+            .iter()
+            .chain(&self.keeper.writers)
+            .chain(&self.repairers)
+            .any(|uri| !valid_client_uri(uri))
+        {
+            return Err(invalid("invalid authorized client URI"));
+        }
+        if self
+            .repairers
+            .iter()
+            .any(|uri| self.keeper.writers.contains(uri))
+        {
+            return Err(invalid(
+                "a principal cannot be both a writer and a repairer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve the ACL against the certificate already authenticated by mTLS.
+    pub fn authenticate(
+        &self,
+        certificate: &CertificateDer<'_>,
+    ) -> io::Result<(journal_history::kernel::IdentityId, IdentityClass)> {
+        let identity = client_identity(certificate)?;
+        let uri = identity.as_str();
+        let writes = self.keeper.writers.iter().any(|entry| entry == uri);
+        let repairs = self.repairers.iter().any(|entry| entry == uri);
+        let class = match (writes, repairs) {
+            (true, false) => IdentityClass::Writer,
+            (false, true) => IdentityClass::Repairer,
+            (false, false) if self.keeper.clients.iter().any(|entry| entry == uri) => {
+                IdentityClass::Client
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unauthorized keeper client",
+                ));
+            }
+        };
+        Ok((identity_id(&identity), class))
+    }
+}
+
+/// Bind the ballot to the authenticated URI SAN across certificate renewals.
+pub fn identity_id(identity: &Identity) -> journal_history::kernel::IdentityId {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"logkeeper/transport/identity/v1\0");
+    digest.update(identity.as_str().as_bytes());
+    digest.finalize().into()
+}
+
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicationPeers {

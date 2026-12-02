@@ -6,6 +6,7 @@ pub mod clock;
 pub mod codec;
 pub mod journal;
 pub mod keeper;
+pub mod kwire;
 mod placement;
 mod proposer;
 pub mod repair;
