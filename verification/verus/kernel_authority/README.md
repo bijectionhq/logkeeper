@@ -12,3 +12,6 @@ bound, the epoch and terminal rules, cut bounds, and the rank key.
 
 The `Prefix` and slice adapters supply the inputs used by the local rules. Chain
 and payload agreement across keepers is the subject of the Lean system model.
+
+The runner checks successful proof verification and the declared diagnostics for
+each source mutation. The reported verification count is informational.

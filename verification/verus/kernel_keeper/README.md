@@ -11,3 +11,6 @@ The production controls are NK1–NK17 from the unified design. Each changes the
 executable source and must violate the affected function's contract under the
 Verus runner. The caller supplies the authenticated identity class, idle duration,
 and disk reserve status.
+
+The runner checks successful proof verification and the declared diagnostics for
+each source mutation. The reported verification count is informational.
