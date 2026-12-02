@@ -1,5 +1,7 @@
 //! A page comes from one keeper and is bounded by its first reply's head.
 
+pub(in crate::stream) mod next;
+
 use std::time::Duration;
 
 use journal_contract::{JournalError, Lsn, Page, Result, StreamId};

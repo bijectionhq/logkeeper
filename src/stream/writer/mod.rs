@@ -14,6 +14,7 @@ mod opening;
 mod read;
 mod reconfigure;
 mod recovery;
+pub mod session;
 mod timed;
 pub(crate) mod verify;
 

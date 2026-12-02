@@ -1,5 +1,7 @@
 //! Interpret proposer effects and return outcomes to the originating operation.
 
+pub(in crate::stream) mod next;
+
 use std::{future::Future, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};

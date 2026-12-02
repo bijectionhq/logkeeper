@@ -1,6 +1,8 @@
 //! Proposer transitions driven by invocations, transport outcomes and elapsed time.
 
+pub(super) mod access;
 pub(super) mod append;
+pub(super) mod create;
 pub(super) mod driver;
 pub(super) mod head;
 pub(super) mod holder;
@@ -12,6 +14,7 @@ pub(super) mod reconfigure;
 pub(super) mod recovery;
 pub(super) mod seal;
 mod ticket;
+pub(super) mod watch;
 
 use std::time::Duration;
 
