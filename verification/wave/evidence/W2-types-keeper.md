@@ -1,43 +1,36 @@
 # W2-types-keeper gate
 
-- Commit: `9a5f3cd090e698503eb674331b6230e36904d73a`
-- Host: `sachas-mini`
-- Result: **passed after the inventory-only link retry**
-- Worktree changes: none
-- Logs: `verification/wave/.results/W2/9a5f3cd090e698503eb674331b6230e36904d73a/W2-types-keeper-tqon8tk5/`
+- Commit: `1af1b17e1d79d42760f47ae2d876e6b5c4ff2a13`
+- Host: `sachas-mini-2`
+- Result: **passed**
+- Logs: `verification/wave/.results/W2/1af1b17e1d79d42760f47ae2d876e6b5c4ff2a13/W2-types-keeper-k150ryb2/`
 
 | Command | Exit | Duration | Outcome | Log |
 | --- | ---: | ---: | --- | --- |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --workspace --features testing` | 0 | 436.88 s | pass | `01.log` |
-| `cd verification/lean && /Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.elan/bin/lake build` | 0 | 18.46 s | pass | `02.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/audit_axioms.py` | 0 | 12.93 s | pass | `03.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/verus/run.py --verus /Users/sachaichbiah/code/codesign-agents/tools/verus kernel_authority kernel_keeper stream_append_batch stream_append_wire stream_chain stream_keeper stream_proposer stream_wal stream_wal_replay stream_writer` | 0 | 1400.02 s | pass | `04.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/link/run.py --lake /Users/sachaichbiah/.elan/bin/lake` | 1 | 0.29 s | expected exit 0, got 1 | `05.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked -p journal-history kernel::` | 0 | 3.42 s | pass | `06.log` |
-| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::keeper::kernel` | 0 | 0.32 s | pass | `07.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --workspace --features testing` | 0 | 805.69 s | pass | `01-retry-1.log` |
+| `cd verification/lean && /Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.elan/bin/lake build` | 0 | 200.26 s | pass | `02-retry-1.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/audit_axioms.py` | 0 | 147.47 s | pass | `03-retry-1.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/verus/run.py --verus /Users/sachaichbiah/code/codesign-agents/tools/verus contract_spec history_encoding history_merkle history_rules kernel_authority kernel_holder kernel_keeper kernel_outcome kernel_seal stream_accept_wire stream_append_batch stream_append_wire stream_chain stream_checkpoint stream_durable stream_keeper stream_proposer stream_repair stream_wal stream_wal_replay stream_writer time_stamp` | 0 | 612.01 s | pass | `04-w8-link.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/link/run.py --lake /Users/sachaichbiah/.elan/bin/lake` | 0 | 743.50 s | pass | `05-w8-link.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked -p journal-history kernel::` | 0 | 668.45 s | pass | `06-retry-1.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::keeper::kernel` | 0 | 0.45 s | pass | `07-retry-1.log` |
 | `git grep -nE 'verify\|Signature\|ed25519\|sha2\|Sha256' -- src/stream/keeper/kernel.rs history/src/kernel` | 1 | 0.03 s | pass | `08.log` |
 
+The gate ran on the clean, landed commit `1af1b17e`. `b38674fc` introduced the
+checked keeper adapter and six keeper controls. `1af1b17e` records the downstream
+proof diagnostics expected from existing authority mutations.
 
-## Link retry after the W4 inventory correction
+The initial workspace run returned exit 101 in
+`h4_timed_original_proofs_bind_the_requested_epoch` with `Unavailable`. The
+initial disk preflight deferred the remaining heavy commands below 30 GiB free.
+The original logs `01.log`–`07.log` retain those outcomes. The table records the successful retries on the same clean commit. The Rust
+commands used Rust 1.94.1 and `RUST_TEST_THREADS=1`.
 
-The gate ran from a clean landed checkout of `9a5f3cd0` with `RUST_TEST_THREADS=1`. The workspace, Lake build, axiom audit, full Verus suite, focused Cargo tests and cryptography grep passed there. The link command stopped at a stale W4 inventory row.
+The Verus and D.4 results come from the clean same-commit
+[W8.0-link gate](W8.0-link.md) published at `0b75757f`. The Verus run covered
+all areas in the registered W2 command. The D.4 command and inputs were identical.
+The archived Verus output was checked against every W2 baseline and declared
+mutation diagnostic count before reuse.
 
-W4 corrected the shared inventory in `2c006316`. The exact registered link command passed from a clean checkout at that SHA. The intervening commits touch the W4 link inventory and documentation, including W2’s targeted evidence. The test, proof and program inputs for the other gate commands match `9a5f3cd0`. Both tested revisions were checked as ancestors of `origin/main`.
-
-The link run passed 91 equivalences and rejected 193 controls at their target theorems. Its command, verdict and raw output are archived under `~/code/lk-kernel-wave/reports/w2-types-keeper-w4-audit-logs/`.
-
-
-## W4 authority audit handoff
-
-The handoff proofs landed at `9a5f3cd090e698503eb674331b6230e36904d73a`. The focused post-land `cargo test --locked -p journal-history kernel::` run passed. The post-land `python3 verification/verus/run.py --verus "$LK_TOOLS/verus" kernel_authority` run verified the authority baseline and rejected every declared control at its expected diagnostic. The proof inputs match the landed source tree and the logs are archived under `~/code/lk-kernel-wave/reports/w2-types-keeper-w4-audit-logs/`.
-
-| Authority law | Rejected control |
-| --- | --- |
-| `a_seal_raises_the_epoch` | NV6 |
-| `reconfigure_and_end_keep_the_epoch` | `reconfigure-keeps-epoch` and `end-keeps-epoch` |
-| `no_zone_holds_more_than_f` | NV9 |
-| `after_end_only_seal_or_reconfigure_at_its_size` | `after-end-accepts-a-second-end` |
-| `the_epoch_of_a_record_is_the_last_link_strictly_before_it` | NV11 |
-| `a_reconfigure_changes_exactly_one_slot` | NV7 |
-
-W4’s authenticated slot/enrollment law and history-boundary NA2 landed at `bcfbfc95`. Its history-side NV7 landed at `cfd49f67`.
+Verus rejected KK5, KK6, KK9, KK13, KK14 and KK15 at their declared proof
+obligations. D.4 checked the registered links and their negative controls.
