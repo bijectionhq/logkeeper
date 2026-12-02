@@ -287,6 +287,48 @@ theorem projected_admitted_append {g : Genesis} {state : ImplState Logkeeper.Con
   exact nextReady.ballot ▸ projected_append_acknowledgement safeAfter.reachable nextReady span.stop first next.floor
     batch ownOffset stored
 
+theorem holder_admits_contract_arguments (active : Holder.State Logkeeper.Contract.Bytes)
+    (first : Lsn) (batch : List Logkeeper.Contract.Bytes)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length)
+    (admitted : Holder.refusal active first batch = none) :
+    0 < first ∧ Logkeeper.Contract.Spec.argOk (limits active.genesis.params) first batch = true := by
+  dsimp only [Holder.refusal] at admitted
+  split at admitted
+  · contradiction
+  · split at admitted
+    · contradiction
+    · rename_i basic
+      split at admitted
+      · contradiction
+      · rename_i count
+        split at admitted
+        · contradiction
+        · rename_i recordsFit
+          split at admitted
+          · contradiction
+          · rename_i batchFits
+            have basic : (batch.isEmpty || decide (first = 0) ||
+                decide (Logkeeper.Contract.maxLsn ≤ first + batch.length - 1)) = false := Bool.eq_false_iff.mpr basic
+            obtain ⟨shape, fitsPosition⟩ := Bool.or_eq_false_iff.mp basic
+            obtain ⟨nonempty, positive⟩ := Bool.or_eq_false_iff.mp shape
+            have count : decide (Logkeeper.Contract.maxBatchRecords < batch.length) = false := decide_eq_false count
+            have recordsFit : (batch.any fun bytes => active.genesis.params.maxRecordBytes < bytes.length) = false := by
+              simpa only [sizeAgrees] using Bool.eq_false_iff.mpr recordsFit
+            have sameSize : (PayloadSize.byteSize : Logkeeper.Contract.Bytes → Nat) = List.length := funext sizeAgrees
+            have batchFits : decide (1 < batch.length ∧ active.genesis.params.maxBatchBytes <
+                (batch.map List.length).sum) = false := by
+              apply decide_eq_false
+              intro tooLarge
+              apply batchFits
+              rw [sameSize]
+              exact Bool.and_eq_true_iff.mpr ⟨decide_eq_true tooLarge.1, decide_eq_true tooLarge.2⟩
+            refine ⟨Nat.zero_lt_of_ne_zero (of_decide_eq_false positive), ?_⟩
+            simp [Logkeeper.Contract.Spec.argOk, Logkeeper.Contract.Spec.argRefusals,
+              Logkeeper.Contract.Spec.Scalar.argOk, Logkeeper.Contract.Spec.rejectWhen,
+              Logkeeper.Contract.Spec.forbid, limits, count, fitsPosition]
+            refine ⟨List.isEmpty_eq_false_iff.mp nonempty, ?_, batchFits⟩
+            exact fun bytes member => Bool.eq_false_iff.mpr (List.any_eq_false.mp recordsFit bytes member)
+
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem acknowledged_records_extend {earlier later : Logkeeper.Contract.Stream} {epoch first : Nat}
     {batch : List Logkeeper.Contract.Bytes} (ordered : earlier.log <+: later.log)
@@ -437,6 +479,20 @@ theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.By
     terminal, content]
 
 end SealProjection
+
+theorem projected_append_ack_frame_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (epoch first : Nat) (batch : List Logkeeper.Contract.Bytes)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .ok (.position (first + batch.length - 1)))
+    (validArgs : Logkeeper.Contract.Spec.argOk x.limits first batch = true) (positive : 0 < first)
+    (published : Logkeeper.Contract.acknowledgedRecords frame.before.state.stream epoch first batch = true)
+    (acknowledging : frame.atom = .acknowledge) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have position : Nat.blt 0 first = true := Nat.blt_eq.mpr positive
+  have ack : Logkeeper.Contract.ackResult x.limits frame.before.state frame.work.call = true := by
+    simp [Logkeeper.Contract.ackResult, op, returned, validArgs, position, published]
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, acknowledging, Logkeeper.Contract.guarded, ack, inert]
 
 theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (view : Observe.View)
