@@ -141,6 +141,11 @@
           "file": "verification/verus/kernel_authority/laws.rs",
           "function": "reconfigure_and_end_keep_the_epoch",
           "category": "assertion failed"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "valid_next",
+          "category": "postcondition not satisfied"
         }
       ],
       "min_verified_functions": 0
@@ -164,6 +169,11 @@
           "file": "verification/verus/kernel_authority/laws.rs",
           "function": "reconfigure_and_end_keep_the_epoch",
           "category": "assertion failed"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "valid_next",
+          "category": "postcondition not satisfied"
         }
       ],
       "min_verified_functions": 0
@@ -246,6 +256,11 @@
           "file": "verification/verus/kernel_authority/laws.rs",
           "function": "a_seal_raises_the_epoch",
           "category": "assertion failed"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "valid_next",
+          "category": "postcondition not satisfied"
         }
       ],
       "min_verified_functions": 0
@@ -274,6 +289,11 @@
           "file": "verification/verus/kernel_authority/laws.rs",
           "function": "a_reconfigure_changes_exactly_one_slot",
           "category": "assertion failed"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "replace_slot",
+          "category": "postcondition not satisfied"
         }
       ],
       "min_verified_functions": 0
@@ -307,6 +327,11 @@
           "file": "verification/verus/kernel_authority/laws.rs",
           "function": "no_zone_holds_more_than_f",
           "category": "assertion failed"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "ensemble_ok",
+          "category": "postcondition not satisfied"
         }
       ],
       "min_verified_functions": 0
@@ -330,6 +355,11 @@
           "file": "verification/verus/kernel_authority/laws.rs",
           "function": "after_end_only_seal_or_reconfigure_at_its_size",
           "category": "assertion failed"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "valid_next",
+          "category": "postcondition not satisfied"
         }
       ],
       "min_verified_functions": 0
