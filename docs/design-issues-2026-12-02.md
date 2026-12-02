@@ -530,7 +530,7 @@ The main open trade-off is choosing the log backend per database. Latency and co
 ## Design study: lessons from existing systems
 
 A first-principles study of how to redesign RTDB Multi and Logkeeper, informed by systems that solved the same problems.
-Sources are the research notes gathered on 2026-12-02. Figures marked *vendor* are vendor claims. The notes found no independent benchmarks except Jepsen's Bufstream report.
+Sources are the research notes and report in [`research/`](research/), gathered on 2026-12-02. Figures marked *vendor* are vendor claims. The notes found no independent benchmarks except Jepsen's Bufstream report.
 Aurora facts were recalled from its SIGMOD papers rather than re-read, and are marked *recalled*.
 
 ### Summary of prior art
@@ -633,6 +633,8 @@ Aurora facts were recalled from its SIGMOD papers rather than re-read, and are m
 3. Detect a dead holder from its lease in the log: the quiet guard at keepers, using local elapsed time.
 4. Run failover as a reconciler. It takes a per-database lock or compare-and-swap, re-reads the lease, then acts, with rate limits and damping so it never marks many nodes dead at once (item 4).
 5. Publish failover timing as a measured distribution, as FoundationDB does, and target seconds independent of size.
+6. Count ordinary data appends as lease renewals, and park idle databases quickly. A lease kept in the log otherwise costs one append per awake database per renewal. CockroachDB found per-range lease renewals expensive enough to redesign them; the cost estimate for us is inferred, not measured.
+7. Enforce a minimum interval between failovers of the same database, so one database cannot flap between nodes.
 
 **Trade-off.** Detection waits for a lease to lapse (seconds), not a probe timeout (hundreds of ms). That is slower for crashes and far safer under load and partitions.
 
