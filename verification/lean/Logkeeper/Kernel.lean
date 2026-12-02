@@ -1,5 +1,9 @@
 import Logkeeper.Kernel.Interface
 import Logkeeper.Kernel.Laws
+import Logkeeper.Kernel.Holder
+import Logkeeper.Kernel.Observe
+import Logkeeper.Kernel.Outcome
+import Logkeeper.Kernel.Seal
 import Logkeeper.Kernel.TraceCheck
 
 /-! Aggregator for the Logkeeper kernel modules. -/
