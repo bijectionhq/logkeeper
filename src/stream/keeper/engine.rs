@@ -487,6 +487,1156 @@ mod crash_tests {
     }
 }
 
+#[cfg(not(feature = "testing"))]
+pub(crate) use kernel_path::{Caller, KernelKeeper, KernelKeeperConfig, Outputs};
+#[cfg(feature = "testing")]
+pub use kernel_path::{Caller, KernelKeeper, KernelKeeperConfig, Outputs};
+
+mod kernel_path {
+    use std::{
+        collections::{HashMap, HashSet},
+        io,
+        path::Path,
+        sync::Arc,
+        time::Duration,
+    };
+
+    use journal_history::{
+        Digest, KeeperId, Lsn, StreamId,
+        attest::{Certificate, Leaf, RosterEntry, merkle, stamp::Stamp},
+        kernel::{Entry, Genesis, LinkKind},
+    };
+    use tokio::{
+        sync::{mpsc, oneshot},
+        task::JoinHandle,
+        time::{Instant, sleep_until},
+    };
+
+    use super::Engine;
+    use crate::stream::{
+        codec::invalid,
+        keeper::{
+            checkpoint::{load_images, snapshot_bytes, snapshot_images},
+            kernel::{Life, Record},
+            ledger::{Ledger06, may_discard},
+            life::Image,
+            plan::{
+                AfterSync, KernelPlan, RoundInput, Work, apply_replayed, pending_leaf_budget,
+                plan_round, reserve_admits, run_plan,
+            },
+            sigma::{ActivityImage, Images, record_leaf},
+            store_id::StoreMount,
+            wal::Output,
+        },
+        kwire::{CopyStatus, LIST_MAX, ListedStream, Refusal, Reply, Request, TransportError},
+    };
+
+    pub use crate::stream::keeper::plan::Caller;
+
+    const WORK_QUEUE: usize = 1024;
+    const MAX_ROUND_WORK: usize = 32;
+    const CHECKPOINT_SEGMENTS: u64 = 4;
+    const CHECKPOINT_METADATA_BYTES: u64 = 16 * 1024;
+    const READ_DATA_BYTES: usize = 60 * 1024 * 1024;
+
+    pub struct KernelKeeperConfig {
+        pub keeper: KeeperId,
+        pub key: [u8; 32],
+        pub reserve_bytes: u64,
+    }
+
+    /// W4 and the transport supply these node outputs. The engine calls the
+    /// attester with a committed prefix only, after synchronizing its WAL.
+    pub trait Outputs: Send + Sync + 'static {
+        fn stamp(&self, challenge: Digest) -> Option<Stamp>;
+
+        fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])>;
+
+        fn sign(
+            &self,
+            stream: StreamId,
+            genesis: &Genesis,
+            entries: &[Entry<Record<bytes::Bytes>>],
+        ) -> Vec<Certificate>;
+    }
+
+    #[derive(Clone)]
+    pub struct KernelKeeper {
+        work: mpsc::Sender<Work>,
+    }
+
+    impl KernelKeeper {
+        /// Commission fresh state for a newly issued keeper identity.
+        pub async fn enroll(
+            identity: &Path,
+            data: &Path,
+            config: KernelKeeperConfig,
+            outputs: Arc<dyn Outputs>,
+        ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+            Self::open(identity, data, config, outputs, StoreMount::Enroll).await
+        }
+
+        /// Reopen existing state. This entry point requires enrollment on both
+        /// mounts, even when both directories have been wiped.
+        pub async fn reopen(
+            identity: &Path,
+            data: &Path,
+            config: KernelKeeperConfig,
+            outputs: Arc<dyn Outputs>,
+        ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+            Self::open(identity, data, config, outputs, StoreMount::Reopen).await
+        }
+
+        async fn open(
+            identity: &Path,
+            data: &Path,
+            config: KernelKeeperConfig,
+            outputs: Arc<dyn Outputs>,
+            mount: StoreMount,
+        ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+            let (mut storage, mut images) = Engine::open(
+                identity,
+                data,
+                config.keeper,
+                mount,
+                load_images,
+                |images, stream, entry| apply_replayed(config.keeper, images, stream, entry),
+            )
+            .await?;
+            let ledger = Ledger06::open(data)?;
+            let mut lost = Vec::new();
+            for (&stream, state) in &images {
+                if !state.material_complete() || !ledger.compare(stream, state.retained_leaves())? {
+                    lost.push(Work::Lose(stream));
+                }
+            }
+            let clock = Instant::now();
+            let mut activity = ActivityImage::recovered(
+                images.iter().filter_map(|(&stream, image)| {
+                    matches!(image.meta, Life::Live(_)).then_some(stream)
+                }),
+                0,
+            );
+            let mut cache = HashMap::new();
+            if !lost.is_empty() {
+                let plan = plan_round(
+                    &mut images,
+                    &mut activity,
+                    lost,
+                    round_input(&config, 0, 0),
+                    |_, _| unreachable!(),
+                )?;
+                execute_plan(&mut storage, &ledger, plan, &*outputs, &mut cache).await?;
+            }
+            let (work, incoming) = mpsc::channel(WORK_QUEUE);
+            let engine = Runtime {
+                config,
+                clock,
+                storage,
+                ledger,
+                outputs,
+                images,
+                activity,
+                cache,
+            };
+            let handle = tokio::runtime::Handle::current();
+            let join = tokio::task::spawn_blocking(move || handle.block_on(engine.run(incoming)));
+            Ok((Self { work }, join))
+        }
+
+        pub async fn call(
+            &self,
+            caller: Caller,
+            request: Request,
+        ) -> Result<Reply, TransportError> {
+            let (response, receive) = oneshot::channel();
+            self.work
+                .send(Work::Request {
+                    caller,
+                    request,
+                    response,
+                })
+                .await
+                .map_err(|_| TransportError::Unreachable)?;
+            receive.await.map_err(|_| TransportError::Unreachable)
+        }
+
+        /// A local scrub or read checksum finding selects only its stream for
+        /// loss. There is no wire variant for this work.
+        pub async fn report_loss(&self, stream: StreamId) -> Result<(), TransportError> {
+            self.work
+                .send(Work::Lose(stream))
+                .await
+                .map_err(|_| TransportError::Unreachable)
+        }
+    }
+
+    type Cache = HashMap<StreamId, (usize, Vec<Certificate>)>;
+
+    struct Runtime {
+        config: KernelKeeperConfig,
+        clock: Instant,
+        storage: Engine,
+        ledger: Ledger06,
+        outputs: Arc<dyn Outputs>,
+        images: Images,
+        activity: ActivityImage,
+        cache: Cache,
+    }
+
+    struct WaitingRead {
+        work: Work,
+        stream: StreamId,
+        from: Lsn,
+        deadline: Instant,
+    }
+
+    fn empty_live_page(images: &Images, stream: StreamId, from: Lsn) -> bool {
+        let Some(image) = live(images.get(&stream)) else {
+            return false;
+        };
+        let Life::Live(state) = &image.meta else {
+            return false;
+        };
+        from >= state.floor && from > image.committed_cut().0 && !ended(image)
+    }
+
+    impl Runtime {
+        async fn run(mut self, mut incoming: mpsc::Receiver<Work>) -> io::Result<()> {
+            let mut waiting = Vec::<WaitingRead>::new();
+            let mut batch = Vec::with_capacity(MAX_ROUND_WORK);
+            let mut newly_received = Vec::with_capacity(MAX_ROUND_WORK);
+            loop {
+                let now = Instant::now();
+                let mut pending = Vec::with_capacity(waiting.len());
+                for read in waiting.drain(..) {
+                    if read.deadline <= now
+                        || !empty_live_page(&self.images, read.stream, read.from)
+                    {
+                        batch.push(read.work);
+                    } else {
+                        pending.push(read);
+                    }
+                }
+                waiting = pending;
+                if batch.is_empty() {
+                    let count = match waiting.iter().map(|read| read.deadline).min() {
+                        Some(deadline) => tokio::select! {
+                            count = incoming.recv_many(&mut newly_received, MAX_ROUND_WORK) => count,
+                            () = sleep_until(deadline) => continue,
+                        },
+                        None => {
+                            incoming
+                                .recv_many(&mut newly_received, MAX_ROUND_WORK)
+                                .await
+                        }
+                    };
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    for work in newly_received.drain(..) {
+                        match &work {
+                            Work::Request {
+                                request:
+                                    Request::Read {
+                                        stream,
+                                        from,
+                                        max,
+                                        wait_ms,
+                                    },
+                                ..
+                            } if *max != 0
+                                && *wait_ms != 0
+                                && waiting.len() < WORK_QUEUE
+                                && empty_live_page(&self.images, *stream, *from) =>
+                            {
+                                let (stream, from) = (*stream, *from);
+                                let deadline =
+                                    Instant::now() + Duration::from_millis(u64::from(*wait_ms));
+                                waiting.push(WaitingRead {
+                                    work,
+                                    stream,
+                                    from,
+                                    deadline,
+                                });
+                            }
+                            _ => batch.push(work),
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
+                }
+                let free = match self.storage.wal.free_bytes() {
+                    Ok(free) => free,
+                    Err(error) => return self.storage.fail(error).await,
+                };
+                let now = self.clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let mut inspected = HashSet::new();
+                let mut losses = Vec::new();
+                for work in &batch {
+                    let Work::Request { request, .. } = work else {
+                        continue;
+                    };
+                    let id = match request {
+                        Request::Kernel { stream, .. }
+                        | Request::Read { stream, .. }
+                        | Request::Chain { stream, .. }
+                        | Request::Leaves { stream, .. }
+                        | Request::Path { stream, .. } => *stream,
+                        _ => continue,
+                    };
+                    let Some(image) = self.images.get(&id) else {
+                        continue;
+                    };
+                    if inspected.insert(id) {
+                        match self.ledger.compare(id, image.retained_leaves()) {
+                            Ok(true) => (),
+                            Ok(false) => losses.push(Work::Lose(id)),
+                            Err(error) => return self.storage.fail(error).await,
+                        }
+                    }
+                }
+                let plan = match plan_round(
+                    &mut self.images,
+                    &mut self.activity,
+                    losses.into_iter().chain(batch.drain(..)),
+                    round_input(&self.config, now, free),
+                    |images, request| dispatch(images, request, Arc::clone(&self.outputs)),
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => return self.storage.fail(error).await,
+                };
+                execute_plan(
+                    &mut self.storage,
+                    &self.ledger,
+                    plan,
+                    &*self.outputs,
+                    &mut self.cache,
+                )
+                .await?;
+                if self
+                    .storage
+                    .wal
+                    .cover()
+                    .sequence
+                    .saturating_sub(self.storage.checkpoint_sequence)
+                    >= CHECKPOINT_SEGMENTS
+                {
+                    match self.snapshot_fits() {
+                        Ok(true) => (),
+                        Ok(false) => continue,
+                        Err(error) => return self.storage.fail(error).await,
+                    }
+                    self.storage
+                        .checkpoint(|rows| snapshot_images(&self.images, rows))
+                        .await?;
+                    let load = || -> io::Result<Images> {
+                        let (_, rows) = crate::stream::keeper::checkpoint::open_checkpoint06(
+                            self.storage.wal.root(),
+                        )?
+                        .ok_or_else(|| {
+                            invalid("LKKEEP06 checkpoint index vanished after publication")
+                        })?;
+                        let (packed, _) = load_images(Some(rows))?;
+                        Ok(packed)
+                    };
+                    self.images = match load() {
+                        Ok(images) => images,
+                        Err(error) => return self.storage.fail(error).await,
+                    };
+                }
+            }
+        }
+
+        fn snapshot_fits(&self) -> io::Result<bool> {
+            let free = self
+                .storage
+                .wal
+                .free_bytes()?
+                .saturating_sub(pending_leaf_budget(&self.images));
+            let reserve = self.config.reserve_bytes;
+            if free.saturating_sub(reserve) < CHECKPOINT_METADATA_BYTES {
+                return Ok(false);
+            }
+            let bytes = snapshot_bytes(&self.images)?.saturating_add(CHECKPOINT_METADATA_BYTES);
+            Ok(reserve_admits(true, free, reserve, bytes))
+        }
+    }
+
+    fn round_input(config: &KernelKeeperConfig, now: u64, free: u64) -> RoundInput {
+        RoundInput {
+            now,
+            free,
+            reserve: config.reserve_bytes,
+            keeper: config.keeper,
+            key: config.key,
+        }
+    }
+
+    async fn execute_plan(
+        storage: &mut Engine,
+        ledger: &Ledger06,
+        plan: KernelPlan,
+        outputs: &dyn Outputs,
+        cache: &mut Cache,
+    ) -> io::Result<()> {
+        for fill in &plan.fills {
+            let through = fill.previous + fill.values.len() as u64;
+            match ledger.fill(fill) {
+                Ok(durable) if may_discard(through, durable) => (),
+                Ok(_) => {
+                    return storage
+                        .fail(invalid("LKKEEP06 floor exceeds durable leaf coverage"))
+                        .await;
+                }
+                Err(error) => return storage.fail(error).await,
+            }
+        }
+        storage
+            .run_round(plan.round, |deliveries| {
+                for job in plan.sign {
+                    let (stream, image, delivery) = match job {
+                        AfterSync::Observe {
+                            delivery,
+                            stream,
+                            image,
+                        } => (stream, image, Some(delivery)),
+                        AfterSync::Committed { stream, image } => (stream, image, None),
+                    };
+                    let entries = image.committed();
+                    let cut = entries.len();
+                    let Some(genesis) = image.genesis() else {
+                        continue;
+                    };
+                    let entry = cache
+                        .entry(stream)
+                        .or_insert_with(|| (cut, outputs.sign(stream, genesis, entries)));
+                    if entry.0 != cut {
+                        *entry = (cut, outputs.sign(stream, genesis, entries));
+                    }
+                    if let Some(index) = delivery {
+                        let Some(delivery) = deliveries[index].as_mut() else {
+                            return Err(invalid("missing LKKEEP06 attestation delivery"));
+                        };
+                        let Output::Reply(Reply::Kernel { shares, .. }) = &mut delivery.output
+                        else {
+                            return Err(invalid("LKKEEP06 attestation delivery is not an Observe"));
+                        };
+                        shares.clone_from(&entry.1);
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub(super) fn dispatch(
+        images: &Images,
+        request: Request,
+        outputs: Arc<dyn Outputs>,
+    ) -> io::Result<Output<Reply>> {
+        let reply = match request {
+            Request::Stamp { challenge } => {
+                return Ok(run_plan(move || {
+                    outputs
+                        .stamp(challenge)
+                        .map_or(Reply::Refused(Refusal::Busy), Reply::Stamp)
+                }));
+            }
+            Request::Enrollment => {
+                return Ok(run_plan(move || {
+                    outputs
+                        .enrollment()
+                        .map_or(Reply::Refused(Refusal::Busy), |(entry, possession)| {
+                            Reply::Enrollment { entry, possession }
+                        })
+                }));
+            }
+            Request::List {
+                cursor,
+                member,
+                max,
+            } => list(images, cursor, member, max),
+            Request::Read {
+                stream, from, max, ..
+            } => read(images.get(&stream), from, max)?,
+            Request::Chain { stream, from } => {
+                let Some(image) = images.get(&stream) else {
+                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                };
+                let Some(genesis) = image.genesis() else {
+                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                };
+                let (links, certified) =
+                    image
+                        .store
+                        .certified
+                        .as_ref()
+                        .map_or((Vec::new(), None), |attached| {
+                            (
+                                attached
+                                    .links
+                                    .iter()
+                                    .skip(usize::try_from(from.0).unwrap_or(usize::MAX))
+                                    .cloned()
+                                    .collect(),
+                                Some(attached.head.clone()),
+                            )
+                        });
+                Reply::Chain {
+                    genesis: genesis.clone(),
+                    links,
+                    certified,
+                }
+            }
+            Request::Leaves { stream, from, max } => {
+                let Some(image) = live(images.get(&stream)) else {
+                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                };
+                let start = usize::try_from(from.0.saturating_sub(1)).unwrap_or(usize::MAX);
+                let leaves = committed_leaves(image)
+                    .skip(start)
+                    .take(max.min(LIST_MAX) as usize)
+                    .collect();
+                Reply::Leaves { leaves }
+            }
+            Request::Path { stream, at, size } => {
+                let Some(image) = live(images.get(&stream)) else {
+                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                };
+                let head = image.committed_cut().0;
+                if at.0 == 0 || at > size || size > head {
+                    Reply::Refused(Refusal::AboveHead { head })
+                } else {
+                    let index = (at.0 - 1) as usize;
+                    let mut record = None;
+                    let hashes = committed_leaves(image)
+                        .take(size.0 as usize)
+                        .enumerate()
+                        .map(|(i, leaf)| {
+                            if i == index {
+                                record = Some(leaf.clone());
+                            }
+                            leaf.hash()
+                        })
+                        .collect::<Vec<_>>();
+                    let path = merkle::path::<merkle::Sha256Tree>(&hashes, index)
+                        .expect("index within checked committed size");
+                    Reply::Path {
+                        leaf: record.expect("index within checked committed size"),
+                        path,
+                    }
+                }
+            }
+            Request::Kernel { .. } => unreachable!("planned by the kernel"),
+        };
+        Ok(Output::Reply(reply))
+    }
+
+    fn live(image: Option<&Image>) -> Option<&Image> {
+        image.filter(|image| matches!(image.meta, Life::Live(_)))
+    }
+
+    fn committed_leaves(image: &Image) -> impl Iterator<Item = Leaf> + '_ {
+        image.committed().iter().filter_map(|entry| match entry {
+            Entry::Record(record) => Some(Leaf {
+                payload_sha256: record_leaf(record),
+            }),
+            Entry::Link(_) => None,
+        })
+    }
+
+    fn ended(image: &Image) -> bool {
+        image
+            .committed()
+            .iter()
+            .any(|entry| matches!(entry, Entry::Link(link) if matches!(link.kind, LinkKind::End)))
+    }
+
+    fn read(image: Option<&Image>, from: Lsn, max: u32) -> io::Result<Reply> {
+        let Some(image) = live(image) else {
+            return Ok(Reply::Refused(Refusal::NotFound));
+        };
+        let Life::Live(state) = &image.meta else {
+            unreachable!("live")
+        };
+        let floor = state.floor;
+        if from < floor {
+            return Ok(Reply::Refused(Refusal::Trimmed { floor }));
+        }
+        let head = image.committed_cut().0;
+        let ended = ended(image);
+        let mut at = Lsn(0);
+        let mut bytes = 0;
+        let mut records = Vec::new();
+        for (index, entry) in image.committed().iter().enumerate() {
+            let Entry::Record(record) = entry else {
+                continue;
+            };
+            at.0 += 1;
+            if at < from {
+                continue;
+            }
+            if records.len() >= max.min(LIST_MAX) as usize {
+                break;
+            }
+            let Record::Payload(payload) = record else {
+                return Err(invalid("LKKEEP06 retained page lacks its bytes"));
+            };
+            bytes += payload.len();
+            if !records.is_empty() && bytes > READ_DATA_BYTES {
+                break;
+            }
+            let persisted = image
+                .payload(index)?
+                .ok_or_else(|| invalid("LKKEEP06 retained page lacks its bytes"))?;
+            records.push((at, persisted));
+        }
+        Ok(Reply::Records {
+            floor,
+            records,
+            head,
+            ended,
+        })
+    }
+
+    fn list(images: &Images, cursor: Option<StreamId>, member: KeeperId, max: u32) -> Reply {
+        let mut ids = images
+            .keys()
+            .filter(|id| cursor.is_none_or(|cursor| id.0 > cursor.0))
+            .collect::<Vec<_>>();
+        ids.sort_unstable_by_key(|id| id.0);
+        let streams = ids
+            .into_iter()
+            .filter_map(|&stream| {
+                let image = &images[&stream];
+                let status = match image.meta {
+                    Life::Live(_) => CopyStatus::Live,
+                    Life::Departed(_) => CopyStatus::Departed,
+                    Life::Gone => CopyStatus::Gone,
+                    Life::Absent => return None,
+                };
+                let ensemble = image.ensemble();
+                (member.0 == 0 || ensemble.contains(&member) || status != CopyStatus::Live)
+                    .then_some(ListedStream {
+                        stream,
+                        status,
+                        ensemble,
+                    })
+            })
+            .take(max.min(LIST_MAX) as usize)
+            .collect();
+        Reply::Listed(streams)
+    }
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    use std::{io, sync::Arc};
+
+    use bytes::Bytes;
+    use journal_history::{
+        Digest, JournalId, KeeperId, Lsn, StreamId,
+        attest::{Certificate, RosterEntry, stamp::Stamp},
+        kernel::{
+            Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, QUIET_MIN_MS, Tenure,
+        },
+    };
+
+    use super::{Caller, KernelKeeper, KernelKeeperConfig, Outputs};
+    use crate::stream::{
+        keeper::{
+            kernel::{IdentityClass, JoinRole, KReply, KRequest, Life, Record},
+            ledger::Ledger06,
+            life::{Image, Store},
+            sigma::StoredEntry,
+        },
+        kwire::{CopyStatus, Reply, Request},
+    };
+
+    struct NoOutputs;
+    impl Outputs for NoOutputs {
+        fn stamp(&self, challenge: Digest) -> Option<Stamp> {
+            let signer = journal_history::Signer::from_seed(&[4; 32]);
+            Some(Stamp::sign(&signer, challenge, KeeperId(1), 10, 11))
+        }
+        fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
+            None
+        }
+        fn sign(&self, _: StreamId, _: &Genesis, _: &[StoredEntry]) -> Vec<Certificate> {
+            Vec::new()
+        }
+    }
+
+    fn config() -> KernelKeeperConfig {
+        KernelKeeperConfig {
+            keeper: KeeperId(1),
+            key: [1; 32],
+            reserve_bytes: 4096,
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            identity: [7; 32],
+            class: IdentityClass::Writer,
+        }
+    }
+
+    fn genesis() -> Genesis {
+        Genesis {
+            journal: JournalId(1),
+            creator: [7; 32],
+            nonce: 42,
+            roster_at: Lsn(1),
+            params: Params {
+                n: 3,
+                quiet_ms: QUIET_MIN_MS,
+                quota_bytes: 4096,
+                max_record_bytes: 1024,
+                max_batch_bytes: 1024,
+            },
+            members: (1..=3)
+                .map(|id| {
+                    (
+                        Member {
+                            keeper: KeeperId(id),
+                            key: [id as u8; 32],
+                        },
+                        format!("zone-{id}"),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    async fn call(
+        keeper: &KernelKeeper,
+        stream: StreamId,
+        request: KRequest<Bytes>,
+    ) -> KReply<Bytes> {
+        match keeper
+            .call(caller(), Request::kernel(stream, request))
+            .await
+            .unwrap()
+        {
+            Reply::Kernel { kernel, .. } => kernel,
+            other => panic!("expected a kernel reply, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stamp_dispatch_uses_no_stream() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let identity = root.path().join("identity");
+        let (keeper, run) =
+            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
+        let challenge = [81; 32];
+        let client = Caller {
+            identity: [8; 32],
+            class: IdentityClass::Client,
+        };
+        let reply = keeper
+            .call(client, Request::Stamp { challenge })
+            .await
+            .unwrap();
+        let Reply::Stamp(stamp) = reply else {
+            panic!("expected a node stamp")
+        };
+        assert_eq!(stamp.challenge, challenge);
+        assert_eq!((stamp.lower_micros, stamp.upper_micros), (10, 11));
+        assert_eq!(stamp.keeper, KeeperId(1));
+        drop(keeper);
+        run.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_nd5() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let identity = root.path().join("identity");
+        let (keeper, run) =
+            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
+        let genesis = genesis();
+        let stream = genesis.stream_id().unwrap();
+        assert_eq!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Join {
+                    genesis,
+                    role: JoinRole::Create
+                }
+            )
+            .await,
+            KReply::Joined
+        );
+        let b = Ballot {
+            epoch: 1,
+            identity: [7; 32],
+            proposal: 1,
+            tenure: Tenure::Writer,
+        };
+        assert!(matches!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Promise {
+                    b,
+                    guard: Guard::None
+                }
+            )
+            .await,
+            KReply::Promised { .. }
+        ));
+        let digest: Digest = [17; 32];
+        let entries = vec![
+            Entry::Link(Link {
+                epoch: 1,
+                at: Lsn(0),
+                kind: LinkKind::Seal {
+                    proposal: 1,
+                    tenure: Tenure::Writer,
+                },
+            }),
+            Entry::Record(Record::Leaf(digest)),
+        ];
+        let accepted = call(
+            &keeper,
+            stream,
+            KRequest::Accept {
+                b,
+                start: 0,
+                entries,
+                cut: 2,
+                floor: Lsn(2),
+            },
+        )
+        .await;
+        assert_eq!(accepted, KReply::Accepted { len: 2 });
+        assert!(Ledger06::open(&data)?.compare(stream, [digest])?);
+        assert!(!Ledger06::open(&data)?.compare(stream, [digest, digest])?);
+        drop(keeper);
+        run.await.unwrap()?;
+        let (keeper, run) =
+            KernelKeeper::reopen(&identity, &data, config(), Arc::new(NoOutputs)).await?;
+        assert!(matches!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Observe {
+                    b: None,
+                    after_link: journal_history::LinkIndex(0)
+                }
+            )
+            .await,
+            KReply::Observed {
+                floor: Lsn(2),
+                cut: 2,
+                ..
+            }
+        ));
+        drop(keeper);
+        run.await.unwrap()
+    }
+
+    #[test]
+    fn snapshot_preserves_life_and_retained_record_bytes() -> io::Result<()> {
+        use crate::stream::codec::MAX_FRAME_BYTES;
+        use crate::stream::keeper::{
+            checkpoint::{load_images, snapshot_bytes, snapshot_images},
+            kernel::{DepartedChain, Sigma},
+            sigma::Images,
+        };
+        use std::io::Seek;
+        let g = genesis();
+        let stream = g.stream_id().unwrap();
+        let mut departed_genesis = g.clone();
+        departed_genesis.nonce += 1;
+        let gone = StreamId(12);
+        let departed = departed_genesis.stream_id().unwrap();
+        let b = Ballot {
+            epoch: 1,
+            identity: [7; 32],
+            proposal: 1,
+            tenure: Tenure::Writer,
+        };
+        let link = Link {
+            epoch: b.epoch,
+            at: Lsn(0),
+            kind: LinkKind::Seal {
+                proposal: b.proposal,
+                tenure: b.tenure,
+            },
+        };
+        let retained = Bytes::from(vec![0x42; MAX_FRAME_BYTES + 1]);
+        let original = Image {
+            meta: Life::Live(Sigma {
+                genesis: g,
+                promised: Some(b),
+                synced: Some(b),
+                cut: 2,
+                floor: Lsn(1),
+            }),
+            entries: vec![
+                Entry::Link(link.clone()),
+                Entry::Record(Record::Payload(retained.clone())),
+            ],
+            ..Image::default()
+        };
+        let departed_image = Image {
+            meta: Life::Departed(DepartedChain {
+                links: vec![link],
+                committed_links: journal_history::LinkIndex(1),
+            }),
+            store: Store {
+                departed_genesis: Some(departed_genesis),
+                ..Store::default()
+            },
+            ..Image::default()
+        };
+        let mut missing = Image::default();
+        missing.lose();
+        let images = Images::from([
+            (stream, original),
+            (departed, departed_image),
+            (gone, missing),
+        ]);
+        let mut file = tempfile::tempfile()?;
+        snapshot_images(&images, &mut file)?;
+        assert_eq!(snapshot_bytes(&images)?, file.metadata()?.len());
+        file.rewind()?;
+        let (opened, lost) = load_images(Some(file))?;
+        assert_eq!(lost.len(), 1);
+        assert!(lost.contains(&gone));
+        for (stream, before) in images {
+            assert_eq!(opened[&stream].meta, before.meta);
+            assert!(opened[&stream].entries == before.entries);
+            assert_eq!(opened[&stream].genesis(), before.genesis());
+        }
+        assert!(opened[&stream].payload(1)? == Some(retained));
+        Ok(())
+    }
+
+    #[test]
+    fn page_checks_pack_after_an_earlier_publication_in_the_round() -> io::Result<()> {
+        use super::kernel_path::dispatch;
+        use crate::stream::{
+            keeper::{
+                checkpoint::{load_images, snapshot_images},
+                kernel::Sigma,
+                plan::{RoundInput, Work, plan_round},
+                sigma::{ActivityImage, Images},
+                wal::Output,
+                wal_replay::Entry06,
+            },
+            kwire::Refusal,
+        };
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use tokio::sync::oneshot;
+
+        let genesis = genesis();
+        let stream = genesis.stream_id().unwrap();
+        let b = Ballot {
+            epoch: 1,
+            identity: caller().identity,
+            proposal: 1,
+            tenure: Tenure::Writer,
+        };
+        let image = Image {
+            meta: Life::Live(Sigma {
+                genesis,
+                promised: Some(b),
+                synced: Some(b),
+                cut: 1,
+                floor: Lsn(1),
+            }),
+            entries: vec![
+                Entry::Link(Link {
+                    epoch: b.epoch,
+                    at: Lsn(0),
+                    kind: LinkKind::Seal {
+                        proposal: b.proposal,
+                        tenure: b.tenure,
+                    },
+                }),
+                Entry::Record(Record::Payload(Bytes::from_static(b"retained"))),
+            ],
+            ..Image::default()
+        };
+        let mut file = tempfile::tempfile()?;
+        snapshot_images(&Images::from([(stream, image)]), &mut file)?;
+        file.rewind()?;
+        let (mut images, _) = load_images(Some(file.try_clone()?))?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        file.seek(SeekFrom::End(-1))?;
+        file.write_all(&[last[0] ^ 1])?;
+
+        let mut activity = ActivityImage::recovered([stream], 0);
+        let (publish, _) = oneshot::channel();
+        let (page, _) = oneshot::channel();
+        let plan = plan_round(
+            &mut images,
+            &mut activity,
+            [
+                Work::Request {
+                    caller: caller(),
+                    request: Request::kernel(
+                        stream,
+                        KRequest::Accept {
+                            b,
+                            start: 2,
+                            entries: Vec::new(),
+                            cut: 2,
+                            floor: Lsn(1),
+                        },
+                    ),
+                    response: publish,
+                },
+                Work::Request {
+                    caller: caller(),
+                    request: Request::Read {
+                        stream,
+                        from: Lsn(1),
+                        max: 1,
+                        wait_ms: 0,
+                    },
+                    response: page,
+                },
+            ],
+            RoundInput {
+                now: 0,
+                free: 0,
+                reserve: 1,
+                keeper: KeeperId(1),
+                key: [1; 32],
+            },
+            |images, request| dispatch(images, request, Arc::new(NoOutputs)),
+        )?;
+        let held = |index: usize| &plan.round.deliveries[index].as_ref().unwrap().output;
+        assert!(matches!(
+            held(0),
+            Output::Reply(Reply::Kernel {
+                kernel: KReply::Accepted { len: 2 },
+                ..
+            })
+        ));
+        assert!(matches!(
+            held(1),
+            Output::Reply(Reply::Refused(Refusal::NotFound))
+        ));
+        assert!(matches!(images[&stream].meta, Life::Gone));
+        assert_eq!(plan.round.entries.len(), 2);
+        let (route, bytes) = plan.round.entries.back().unwrap();
+        assert_eq!(*route, stream);
+        assert!(matches!(Entry06::decode(bytes.clone())?, Entry06::Lose));
+        Ok(())
+    }
+
+    #[test]
+    fn control_nd14() {
+        // Exhaustive patterns cease to compile if activity is introduced in
+        // either part of this durable image.
+        let Image {
+            meta,
+            entries,
+            packed,
+            store,
+        } = Image::default();
+        let Store {
+            certified,
+            departed_genesis,
+        } = store;
+        assert!(matches!(meta, Life::Absent));
+        assert!(entries.is_empty() && packed.is_empty());
+        assert!(certified.is_none() && departed_genesis.is_none());
+    }
+
+    #[tokio::test]
+    async fn control_nd16() -> io::Result<()> {
+        use crate::stream::kwire::Refusal;
+
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let identity = root.path().join("identity");
+        let (keeper, run) =
+            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
+        let g = genesis();
+        let stream = g.stream_id().unwrap();
+        let observe = || {
+            Request::kernel(
+                stream,
+                KRequest::Observe {
+                    b: None,
+                    after_link: journal_history::LinkIndex(0),
+                },
+            )
+        };
+        assert!(matches!(
+            keeper.call(caller(), observe()).await.unwrap(),
+            Reply::Refused(Refusal::NotFound)
+        ));
+        assert_eq!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Join {
+                    genesis: g.clone(),
+                    role: JoinRole::Create
+                }
+            )
+            .await,
+            KReply::Joined
+        );
+        keeper.report_loss(stream).await.unwrap();
+        assert!(matches!(
+            keeper.call(caller(), observe()).await.unwrap(),
+            Reply::Kernel {
+                kernel: KReply::Gone,
+                ..
+            }
+        ));
+        assert_eq!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Join {
+                    genesis: g.clone(),
+                    role: JoinRole::Create
+                }
+            )
+            .await,
+            KReply::Gone
+        );
+        assert!(
+            matches!(keeper.call(caller(), Request::List { cursor: None, member: KeeperId(1), max: 1 }).await.unwrap(),
+            Reply::Listed(listed) if listed[0].stream == stream && listed[0].status == CopyStatus::Gone)
+        );
+        drop(keeper);
+        run.await.unwrap()?;
+        let (keeper, run) =
+            KernelKeeper::reopen(&identity, &data, config(), Arc::new(NoOutputs)).await?;
+        assert_eq!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Join {
+                    genesis: g,
+                    role: JoinRole::Create
+                }
+            )
+            .await,
+            KReply::Gone
+        );
+        drop(keeper);
+        run.await.unwrap()
+    }
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn control_nd19() {

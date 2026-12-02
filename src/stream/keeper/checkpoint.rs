@@ -908,3 +908,411 @@ async fn checkpoint_effect(
         None => Ok(()),
     }
 }
+
+pub(super) use keeper_kernel_rows::{PackedEntry, load_images, snapshot_bytes, snapshot_images};
+
+mod keeper_kernel_rows {
+    use std::{
+        collections::HashSet,
+        fs::File,
+        io::{self, BufReader, Read, Seek, SeekFrom, Write},
+        sync::Arc,
+    };
+
+    use bytes::{Buf, BufMut, Bytes, BytesMut};
+    use journal_history::{
+        LinkIndex, Lsn, StreamId,
+        kernel::{Ballot, Entry, Guard, Tenure},
+    };
+    use parking_lot::Mutex;
+
+    use crate::stream::{
+        codec::invalid,
+        keeper::{
+            checkpoint_bytes::life_row_tag,
+            kernel::{DepartedChain, JoinRole, KRequest, Life, Record, Sigma},
+            life::Image,
+            sigma::{Images, StoredEntry},
+            wal_bytes::{decode_frame_body, decode_frame_header, encode_frame},
+        },
+        kwire::{Certified, codec},
+    };
+
+    const LIVE: u8 = 0;
+    const DEPARTED: u8 = 1;
+    const GONE: u8 = 2;
+    const METADATA: usize = 1 + 16 + 8 + 8 + 8;
+    const EXTENT: usize = 8;
+    const PAYLOAD_ROW: &[u8] = &[0];
+    #[derive(Clone)]
+    pub(in crate::stream::keeper) struct PackedEntry {
+        file: Arc<Mutex<File>>,
+        start: u64,
+        end: u64,
+    }
+
+    impl PackedEntry {
+        pub fn read(&self) -> io::Result<Bytes> {
+            let mut file = self.file.lock();
+            file.seek(SeekFrom::Start(self.start))?;
+            let mut length = self.end - self.start;
+            if read_frame(&mut *file, &mut length)?.as_ref() != PAYLOAD_ROW {
+                return Err(invalid("LKKEEP06 pack row changed"));
+            }
+            let payload = read_frame(&mut *file, &mut length)?;
+            if length != 0 {
+                return Err(invalid("LKKEEP06 pack row changed"));
+            }
+            Ok(payload)
+        }
+    }
+
+    const FALLBACK_BALLOT: Ballot = Ballot {
+        epoch: 0,
+        identity: [0; 32],
+        proposal: 0,
+        tenure: Tenure::Writer,
+    };
+
+    pub(in crate::stream::keeper) fn snapshot_bytes(images: &Images) -> io::Result<u64> {
+        struct Count(u64);
+
+        impl Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| invalid("LKKEEP06 snapshot length exceeds u64"))?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut count = Count(0);
+        snapshot_images(images, &mut count)?;
+        Ok(count.0)
+    }
+
+    pub(in crate::stream::keeper) fn snapshot_images(
+        images: &Images,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut streams = images.iter().collect::<Vec<_>>();
+        streams.sort_unstable_by_key(|(stream, _)| stream.0);
+        for (&stream, image) in streams {
+            let (tag, count, cut, floor, promised, synced) = match &image.meta {
+                Life::Absent => continue,
+                Life::Live(sigma) => (
+                    LIVE,
+                    image.entries.len() as u64,
+                    sigma.cut,
+                    sigma.floor.0,
+                    sigma.promised,
+                    sigma.synced,
+                ),
+                Life::Departed(chain) => (
+                    DEPARTED,
+                    chain.links.len() as u64,
+                    chain.committed_links.0,
+                    0,
+                    None,
+                    None,
+                ),
+                Life::Gone => (GONE, 0, 0, 0, None, None),
+            };
+            let mut row = BytesMut::with_capacity(METADATA);
+            row.put_u8(tag);
+            row.put_u128(stream.0);
+            row.put_u64(count);
+            row.put_u64(cut);
+            row.put_u64(floor);
+            write_frame(writer, &row)?;
+            if tag == GONE {
+                continue;
+            }
+            let genesis = image
+                .genesis()
+                .ok_or_else(|| invalid("LKKEEP06 snapshot misses its genesis"))?;
+            write_request(
+                writer,
+                stream,
+                KRequest::Join {
+                    genesis: genesis.clone(),
+                    role: JoinRole::Learn,
+                },
+            )?;
+            for b in [promised, synced] {
+                match b {
+                    Some(b) => write_request(
+                        writer,
+                        stream,
+                        KRequest::Promise {
+                            b,
+                            guard: Guard::None,
+                        },
+                    )?,
+                    None => write_frame(writer, &[0])?,
+                }
+            }
+            let attachment = encode_entries(stream, Vec::new(), image.store.certified.as_ref())?;
+            write_frame(writer, &attachment)?;
+            match &image.meta {
+                Life::Live(_) => {
+                    for entry in &image.entries {
+                        if let Entry::Record(Record::Payload(payload)) = entry {
+                            // Keep the entire u32-sized frame available for record bytes.
+                            write_frame(writer, PAYLOAD_ROW)?;
+                            write_frame(writer, payload)?;
+                        } else {
+                            write_frame(
+                                writer,
+                                &encode_entries(stream, vec![entry.clone()], None)?,
+                            )?;
+                        }
+                    }
+                }
+                Life::Departed(chain) => {
+                    for link in &chain.links {
+                        write_frame(
+                            writer,
+                            &encode_entries(stream, vec![Entry::Link(link.clone())], None)?,
+                        )?;
+                    }
+                }
+                _ => unreachable!("handled above"),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_request(
+        writer: &mut impl Write,
+        stream: StreamId,
+        request: KRequest<Bytes>,
+    ) -> io::Result<()> {
+        write_frame(writer, &codec::encode_wal_request(stream, &request, None)?)
+    }
+
+    fn encode_entries(
+        stream: StreamId,
+        entries: Vec<StoredEntry>,
+        certified: Option<&Certified>,
+    ) -> io::Result<Bytes> {
+        codec::encode_wal_request(
+            stream,
+            &KRequest::Accept {
+                b: FALLBACK_BALLOT,
+                start: 0,
+                entries,
+                cut: 0,
+                floor: Lsn(1),
+            },
+            certified,
+        )
+    }
+
+    fn decode_entries(
+        stream: StreamId,
+        bytes: Bytes,
+    ) -> io::Result<(Vec<StoredEntry>, Option<Certified>)> {
+        match codec::decode_wal_request(stream, bytes)? {
+            (
+                KRequest::Accept {
+                    b: FALLBACK_BALLOT,
+                    start: 0,
+                    entries,
+                    cut: 0,
+                    floor: Lsn(1),
+                },
+                certified,
+            ) => Ok((entries, certified)),
+            _ => Err(invalid("LKKEEP06 invalid snapshot log frame")),
+        }
+    }
+
+    fn read_entry(
+        stream: StreamId,
+        reader: &mut impl Read,
+        left: &mut u64,
+    ) -> io::Result<StoredEntry> {
+        let frame = read_frame(reader, left)?;
+        if frame.as_ref() == PAYLOAD_ROW {
+            return Ok(Entry::Record(Record::Payload(read_frame(reader, left)?)));
+        }
+        let (mut entries, attached) = decode_entries(stream, frame)?;
+        match entries.pop() {
+            Some(entry @ (Entry::Record(Record::Leaf(_)) | Entry::Link(_)))
+                if entries.is_empty() && attached.is_none() =>
+            {
+                Ok(entry)
+            }
+            _ => Err(invalid("LKKEEP06 invalid snapshot entry extent")),
+        }
+    }
+
+    pub(in crate::stream::keeper) fn load_images(
+        rows: Option<File>,
+    ) -> io::Result<(Images, HashSet<StreamId>)> {
+        let Some(rows) = rows else {
+            return Ok((Images::new(), HashSet::new()));
+        };
+        let total = rows.metadata()?.len();
+        let mut left = total;
+        let pack = Arc::new(Mutex::new(rows.try_clone()?));
+        let mut rows = BufReader::new(rows);
+        let mut images = Images::new();
+        let mut gone = HashSet::new();
+        while left > 0 {
+            let mut metadata = read_frame(&mut rows, &mut left)?;
+            if metadata.len() != METADATA {
+                return Err(invalid("LKKEEP06 invalid snapshot metadata"));
+            }
+            let tag = life_row_tag(metadata.get_u8())
+                .ok_or_else(|| invalid("LKKEEP06 invalid life flag"))?;
+            let stream = StreamId(metadata.get_u128());
+            let count = metadata.get_u64();
+            let cut = metadata.get_u64();
+            let floor = metadata.get_u64();
+            if count > left / EXTENT as u64 || cut > count || images.contains_key(&stream) {
+                return Err(invalid("LKKEEP06 invalid snapshot stream"));
+            }
+            let mut image = Image::default();
+            if tag == GONE {
+                if count != 0 || floor != 0 {
+                    return Err(invalid("LKKEEP06 invalid Gone row"));
+                }
+                image.lose();
+                gone.insert(stream);
+            } else {
+                let request = read_request(stream, &mut rows, &mut left)?;
+                let KRequest::Join {
+                    genesis,
+                    role: JoinRole::Learn,
+                } = request
+                else {
+                    return Err(invalid("LKKEEP06 invalid snapshot genesis"));
+                };
+                if genesis.stream_id() != Ok(stream) {
+                    return Err(invalid("LKKEEP06 invalid snapshot genesis route"));
+                }
+                let promised = read_ballot(stream, &mut rows, &mut left)?;
+                let synced = read_ballot(stream, &mut rows, &mut left)?;
+                let (empty, certified) = decode_entries(stream, read_frame(&mut rows, &mut left)?)?;
+                if !empty.is_empty() {
+                    return Err(invalid("LKKEEP06 invalid snapshot attachment"));
+                }
+                image.store.certified = certified;
+                let mut entries = Vec::new();
+                let mut packed = Vec::new();
+                for _ in 0..count {
+                    let start = total - left;
+                    let entry = read_entry(stream, &mut rows, &mut left)?;
+                    let disk =
+                        matches!(entry, Entry::Record(Record::Payload(_))).then(|| PackedEntry {
+                            file: Arc::clone(&pack),
+                            start,
+                            end: total - left,
+                        });
+                    packed.push(disk);
+                    entries.push(entry);
+                }
+                if tag == LIVE && floor != 0 {
+                    image.meta = Life::Live(Sigma {
+                        genesis,
+                        promised,
+                        synced,
+                        cut,
+                        floor: Lsn(floor),
+                    });
+                    image.entries = entries;
+                    image.packed = packed;
+                    if !image.material_complete() {
+                        return Err(invalid("LKKEEP06 snapshot omitted retained record data"));
+                    }
+                } else if tag == DEPARTED && floor == 0 && promised.is_none() && synced.is_none() {
+                    let links = entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            Entry::Link(link) => Ok(link),
+                            Entry::Record(_) => {
+                                Err(invalid("LKKEEP06 departed snapshot contains a record"))
+                            }
+                        })
+                        .collect::<io::Result<_>>()?;
+                    image.meta = Life::Departed(DepartedChain {
+                        links,
+                        committed_links: LinkIndex(cut),
+                    });
+                    image.store.departed_genesis = Some(genesis);
+                } else {
+                    return Err(invalid("LKKEEP06 invalid snapshot lifecycle"));
+                }
+            }
+            images.insert(stream, image);
+        }
+        Ok((images, gone))
+    }
+
+    fn write_frame(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
+        let header =
+            encode_frame(&[], body).ok_or_else(|| invalid("LKKEEP06 snapshot row is too large"))?;
+        writer.write_all(&header)?;
+        writer.write_all(body)
+    }
+
+    fn read_frame(reader: &mut impl Read, left: &mut u64) -> io::Result<Bytes> {
+        if *left < EXTENT as u64 {
+            return Err(invalid("LKKEEP06 snapshot truncated"));
+        }
+        let mut header = [0; EXTENT];
+        reader.read_exact(&mut header)?;
+        let (len, crc) = decode_frame_header(&header, *left, u32::MAX as usize)
+            .ok_or_else(|| invalid("LKKEEP06 invalid snapshot frame length"))?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(len as usize)
+            .map_err(io::Error::other)?;
+        body.resize(len as usize, 0);
+        reader.read_exact(&mut body)?;
+        if !decode_frame_body(len, crc, &body) {
+            return Err(invalid("LKKEEP06 snapshot frame checksum mismatch"));
+        }
+        *left -= EXTENT as u64 + u64::from(len);
+        Ok(Bytes::from(body))
+    }
+
+    fn read_request(
+        stream: StreamId,
+        reader: &mut impl Read,
+        left: &mut u64,
+    ) -> io::Result<KRequest<Bytes>> {
+        parse_request(stream, read_frame(reader, left)?)
+    }
+
+    fn parse_request(stream: StreamId, frame: Bytes) -> io::Result<KRequest<Bytes>> {
+        match codec::decode_wal_request(stream, frame)? {
+            (kernel, None) => Ok(kernel),
+            _ => Err(invalid("LKKEEP06 invalid snapshot metadata request")),
+        }
+    }
+
+    fn read_ballot(
+        stream: StreamId,
+        reader: &mut impl Read,
+        left: &mut u64,
+    ) -> io::Result<Option<Ballot>> {
+        let frame = read_frame(reader, left)?;
+        if frame.as_ref() == [0] {
+            return Ok(None);
+        }
+        match parse_request(stream, frame)? {
+            KRequest::Promise {
+                b,
+                guard: Guard::None,
+            } => Ok(Some(b)),
+            _ => Err(invalid("LKKEEP06 invalid snapshot ballot")),
+        }
+    }
+}
