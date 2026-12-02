@@ -4592,6 +4592,28 @@ theorem committed_tip_spec {g : Genesis} {s : System Payload} (reached : Reachab
       ∀ history, Committed g s history → history <+: committedTip reached :=
   Classical.choose_spec (exists_committed_tip reached)
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem initial_committed_empty {g : Genesis} {history : List (Entry Payload)}
+    (committed : Committed g (initial : System Payload) history) : history = [] := by
+  by_cases nonempty : history = []
+  · exact nonempty
+  exfalso
+  obtain ⟨_, chosen⟩ := committed
+  have quorum := PrefixAgreement.final_quorum chosen nonempty
+  obtain ⟨_, _, ⟨_, ⟨_, recorded, _⟩, _⟩, _⟩ := quorum_overlap quorum quorum
+  exact List.not_mem_nil recorded
+
+theorem committed_tip_of_same_deliveries {g : Genesis} {s t : System Payload}
+    (before : Reachable g s) (after : Reachable g t) (same : s.delivered = t.delivered) :
+    committedTip before = committedTip after := by
+  obtain ⟨priorBallot, prior⟩ := (committed_tip_spec before).1
+  obtain ⟨laterBallot, later⟩ := (committed_tip_spec after).1
+  have forward : s.delivered ⊆ t.delivered := by rw [same]; exact List.Subset.refl _
+  have backward : t.delivered ⊆ s.delivered := by rw [same]; exact List.Subset.refl _
+  have prefixForward := (committed_tip_spec after).2 _ ⟨priorBallot, chosen_of_deliveries forward prior⟩
+  have prefixBackward := (committed_tip_spec before).2 _ ⟨laterBallot, chosen_of_deliveries backward later⟩
+  exact prefixForward.eq_of_length_le prefixBackward.length_le
+
 theorem committed_tip_grows {g : Genesis} {s t : System Payload} (before : Reachable g s)
     (after : Reachable g t) (elapsed : Steps g s t) : committedTip before <+: committedTip after :=
   (committed_tip_spec after).2 _ (committed_stable (committed_tip_spec before).1 elapsed)

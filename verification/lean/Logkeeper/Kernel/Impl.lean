@@ -3751,6 +3751,55 @@ theorem DriverTimeline.tip_grows {g : Genesis} (timeline : DriverTimeline g Payl
   committed_tip_grows (impl_laws (timeline.reached (Nat.le_trans ordered bounded)))
     (impl_laws (timeline.reached bounded)) (timeline.between ordered bounded)
 
+theorem DriverTimeline.initial_tip {g : Genesis} (timeline : DriverTimeline g Payload) :
+    timeline.tipAt 0 (Nat.zero_le _) = [] := by
+  have committed := (committed_tip_spec (impl_laws (timeline.reached (Nat.zero_le timeline.stop)))).1
+  change Committed g (abs (timeline.state 0)) (timeline.tipAt 0 (Nat.zero_le _)) at committed
+  have initial : abs (timeline.state 0) = System.initial := congrArg abs timeline.initial
+  exact initial_committed_empty (initial ▸ committed)
+
+/-- Each final entry has an event that first adds it to the committed tip. -/
+theorem DriverTimeline.first_commit {g : Genesis} (timeline : DriverTimeline g Payload)
+    {index last : Nat} (bounded : last ≤ timeline.stop) (present : index < (timeline.tipAt last bounded).length) :
+    ∃ (position : Nat) (inside : position < last),
+      (timeline.tipAt position (Nat.le_trans (Nat.le_of_lt inside) bounded)).length ≤ index ∧
+      index < (timeline.tipAt (position + 1) (Nat.le_trans inside bounded)).length := by
+  induction last with
+  | zero =>
+    rw [timeline.initial_tip] at present
+    exact False.elim (Nat.not_lt_zero _ present)
+  | succ previous earlier =>
+    have previousBound := Nat.le_trans (Nat.le_succ previous) bounded
+    by_cases already : index < (timeline.tipAt previous previousBound).length
+    · obtain ⟨position, inside, before, after⟩ := earlier previousBound already
+      exact ⟨position, Nat.lt_trans inside (Nat.lt_succ_self _), before, after⟩
+    · exact ⟨previous, Nat.lt_succ_self _, Nat.le_of_not_gt already, present⟩
+
+theorem DriverTimeline.first_commit_unique {g : Genesis} (timeline : DriverTimeline g Payload)
+    {index first second : Nat} (firstInside : first < timeline.stop) (secondInside : second < timeline.stop)
+    (firstAbsent : (timeline.tipAt first (Nat.le_of_lt firstInside)).length ≤ index)
+    (firstPresent : index < (timeline.tipAt (first + 1) firstInside).length)
+    (secondAbsent : (timeline.tipAt second (Nat.le_of_lt secondInside)).length ≤ index)
+    (secondPresent : index < (timeline.tipAt (second + 1) secondInside).length) : first = second := by
+  rcases Nat.lt_trichotomy first second with earlier | same | later
+  · have retained := (timeline.tip_grows (Nat.succ_le_of_lt earlier) (Nat.le_of_lt secondInside)).length_le
+    exact False.elim (Nat.not_lt_of_ge (Nat.le_trans retained secondAbsent) firstPresent)
+  · exact same
+  · have retained := (timeline.tip_grows (Nat.succ_le_of_lt later) (Nat.le_of_lt firstInside)).length_le
+    exact False.elim (Nat.not_lt_of_ge (Nat.le_trans retained firstAbsent) secondPresent)
+
+theorem DriverTimeline.first_commit_has_new_delivery {g : Genesis} (timeline : DriverTimeline g Payload)
+    {position index : Nat} (inside : position < timeline.stop)
+    (absent : (timeline.tipAt position (Nat.le_of_lt inside)).length ≤ index)
+    (present : index < (timeline.tipAt (position + 1) inside).length) :
+    (abs (timeline.state position)).delivered ≠ (abs (timeline.state (position + 1))).delivered := by
+  intro same
+  have equal := committed_tip_of_same_deliveries
+    (impl_laws (timeline.reached (Nat.le_of_lt inside))) (impl_laws (timeline.reached inside)) same
+  change timeline.tipAt position (Nat.le_of_lt inside) = timeline.tipAt (position + 1) inside at equal
+  rw [← equal] at present
+  exact Nat.not_lt_of_ge absent present
+
 /-- Ordinals identify prefixes when one delivered event chooses several
 entries. Each available cut is already committed after that event. -/
 noncomputable def DriverTimeline.eventCut {g : Genesis} (timeline : DriverTimeline g Payload)
@@ -3763,6 +3812,18 @@ theorem DriverTimeline.event_cut_committed {g : Genesis} (timeline : DriverTimel
     Committed g (abs (timeline.state (position + 1))) (timeline.eventCut position ordinal inside) := by
   have reached := impl_laws (timeline.reached (position := position + 1) inside)
   exact (committed_tip_spec reached).1.prefix (List.take_prefix _ _)
+
+/-- Consecutive ordinals inside a delivery's new suffix differ by exactly
+one entry, even when the delivery chooses a batch. -/
+theorem DriverTimeline.event_cut_step {g : Genesis} (timeline : DriverTimeline g Payload)
+    (position ordinal : Nat) (inside : position < timeline.stop)
+    (newEntry : (timeline.tipAt position (Nat.le_of_lt inside)).length + ordinal <
+      (timeline.tipAt (position + 1) inside).length) :
+    timeline.eventCut position (ordinal + 1) inside = timeline.eventCut position ordinal inside ++
+      [(timeline.tipAt (position + 1) inside)[(timeline.tipAt position (Nat.le_of_lt inside)).length + ordinal]] := by
+  unfold eventCut
+  rw [← Nat.add_assoc]
+  exact List.take_succ_eq_append_getElem newEntry
 
 def DriverTimeline.keeperCut {g : Genesis} (timeline : DriverTimeline g Payload)
     (keeper : KeeperId) (time : Nat) : List (Entry Payload) :=
