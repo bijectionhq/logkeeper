@@ -41,6 +41,7 @@ structure State (Payload : Type) where
   genesis : Genesis
   known : List Link
   ballot : Ballot
+  guard : Guard
   fetchLimit : Nat
   phase : Phase Payload := .recovering
   lanes : KeeperId → Option (Lane Payload) := fun _ => none
@@ -71,8 +72,9 @@ inductive Event (Payload : Type) where
 
 abbrev Transition (Payload : Type) := State Payload × List (Effect Payload)
 
-def start (genesis : Genesis) (known : List Link) (ballot : Ballot) (fetchLimit : Nat) : State Payload :=
-  { genesis, known, ballot, fetchLimit := max 1 fetchLimit }
+def start (genesis : Genesis) (known : List Link) (ballot : Ballot) (guard : Guard) (fetchLimit : Nat) :
+    State Payload :=
+  { genesis, known, ballot, guard, fetchLimit := max 1 fetchLimit }
 
 def readyCopies (state : State Payload) : List (KeeperId × Grant × List (Entry Payload)) :=
   state.contacted.filterMap fun keeper =>
@@ -101,7 +103,7 @@ private def contact (state : State Payload) (keeper : KeeperId) : Transition Pay
   else
     let rpc := state.nextRpc
     let next := { state with contacted := keeper :: state.contacted, nextRpc := rpc + 1 }
-    (replacing next keeper (.promising rpc), [.send rpc keeper (.promise state.ballot)])
+    (replacing next keeper (.promising rpc), [.send rpc keeper (.promise state.ballot state.guard)])
 
 private def fetch (state : State Payload) (keeper : KeeperId) (grant : Grant)
     (fetched : List (Entry Payload)) : Transition Payload :=
@@ -207,8 +209,7 @@ def recover [DecidableEq Payload] (state : State Payload) : Option (Recovery Pay
 def report (state : State Payload) : Option (Result Payload) :=
   match state.phase with
   | .recovering =>
-    let knownEnsemble := state.known.foldl applyLink state.genesis.members
-    if Outcome.missingMajority knownEnsemble (votes state) then some .locate
+    if (required state).any (fun ensemble => Outcome.missingMajority ensemble (votes state)) then some .locate
     else
       match Outcome.classify state.ballot (required state) (votes state) false with
       | .fenced promise => some (.fenced promise)
@@ -269,12 +270,23 @@ theorem seal_needs_majorities [DecidableEq Payload] (state : State Payload) (rec
   simp only [promiseMajorities, Outcome.quorate, Bool.and_eq_true, List.all_eq_true] at quorate
   exact of_decide_eq_true (quorate.2 ensemble named)
 
+theorem contact_carries_guard (state : State Payload) (keeper : KeeperId)
+    (rpc : Ticket) (target : KeeperId) (request : KRequest Payload)
+    (sent : Effect.send rpc target request ∈ (contact state keeper).2) :
+    target = keeper ∧ request = .promise state.ballot state.guard := by
+  dsimp only [contact] at sent
+  split at sent
+  · simp at sent
+  · simp only [List.mem_singleton, Effect.send.injEq] at sent
+    exact sent.2
+
 theorem no_definite_report_during_install (state : State Payload) (holder : Holder.State Payload)
     (installing : state.phase = .installing holder) : report state = none := by
   simp [report, installing]
 
 #print axioms winner_rank_maximal
 #print axioms seal_needs_majorities
+#print axioms contact_carries_guard
 #print axioms no_definite_report_during_install
 
 end Logkeeper.Kernel.Seal

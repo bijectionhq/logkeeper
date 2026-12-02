@@ -372,7 +372,7 @@ def receive (state : State Payload) (rpc : Ticket) (keeper : KeeperId)
         else
           let next := state.nextRpc
           ({ state with moving := .promising destination next, nextRpc := next + 1 },
-           [.send next keeper (.promise state.ballot)])
+           [.send next keeper (.promise state.ballot .none)])
       | _ => abortMove state
     else receiveAccept state rpc keeper reply
   | .promising destination pending =>

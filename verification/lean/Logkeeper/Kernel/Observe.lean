@@ -238,7 +238,7 @@ private def retry (state : State) (phase : Phase) : Transition Payload :=
 
 private def evaluate (state : State) : Transition Payload :=
   if let some (keeper, view) := result state then settle state (.ok keeper view)
-  else if Outcome.missingMajority (state.known.foldl applyLink state.genesis.members) (votes state) then
+  else if (required state).any (fun ensemble => Outcome.missingMajority ensemble (votes state)) then
     settle state .locate
   else if (required state).any (fun ensemble => Outcome.reportsUnauthorized ensemble (votes state)) then
     settle state .unauthorized
