@@ -69,11 +69,11 @@ theorem replay_images_append (m : Interpreter Image Request Reply) (base : Strea
   funext stream
   exact replay_append _ _ _ _ _
 
-theorem deliver_in_published_commands (m : Interpreter Image Request Reply)
+theorem deliver_at_published_command (m : Interpreter Image Request Reply)
     (base : Stream → Image) (rows : List (Row Stream Request)) (index : Nat)
     {stream : Stream} {request : Request} (atIndex : rows[index]? = some (stream, .request request)) :
-    .deliver stream request (m.decide (replay m stream (base stream) (rows.take index)) request).2 ∈
-      commands m base rows := by
+    (commands m base rows)[index]? = some
+      (.deliver stream request (m.decide (replay m stream (base stream) (rows.take index)) request).2) := by
   induction rows generalizing base index with
   | nil => simp at atIndex
   | cons row rest ih =>
@@ -81,10 +81,10 @@ theorem deliver_in_published_commands (m : Interpreter Image Request Reply)
     | zero =>
       simp only [List.getElem?_cons_zero, Option.some.injEq] at atIndex
       subst row
-      exact List.mem_cons_self
+      rfl
     | succ index =>
       simp only [List.getElem?_cons_succ] at atIndex
-      exact List.mem_cons_of_mem _ (ih (applyImages m base row) index atIndex)
+      exact ih (applyImages m base row) index atIndex
 
 def absorb (m : Interpreter Image Request Reply) (s : State Stream Image Request Reply) : Stream → Image :=
   image m s.disk s.gate.published
@@ -98,8 +98,8 @@ theorem released_packet_matches_new_deliver (m : Interpreter Image Request Reply
     (base : s.disk.base = t.disk.base) {extra : List (Row Stream Request)}
     (published : s.disk.log.take s.gate.published ++ extra = t.disk.log.take t.gate.published)
     {held : Held Stream Request Reply} (released : held ∈ outputs effects) :
-    .deliver held.reply.stream held.reply.request held.reply.value ∈
-      commands m (absorb m s) extra := by
+    (commands m (absorb m s) extra)[held.reply.readAt - s.gate.published]? =
+      some (.deliver held.reply.stream held.reply.request held.reply.value) := by
   obtain ⟨effect, member, release⟩ := List.mem_flatMap.mp released
   cases effect <;> try simp at release
   case release replies =>
@@ -116,7 +116,7 @@ theorem released_packet_matches_new_deliver (m : Interpreter Image Request Reply
       simpa [List.getElem?_take, beforePublish] using row
     have coveredRead : prior.length ≤ held.reply.readAt := width ▸ afterFrontier
     rw [List.getElem?_append_right coveredRead] at recorded
-    have packet := deliver_in_published_commands m (absorb m s) extra _ recorded
+    have packet := deliver_at_published_command m (absorb m s) extra _ recorded
     have readImage : image m t.disk held.reply.readAt held.reply.stream =
         replay m held.reply.stream (absorb m s held.reply.stream)
           (extra.take (held.reply.readAt - prior.length)) := by
@@ -129,7 +129,7 @@ theorem released_packet_matches_new_deliver (m : Interpreter Image Request Reply
         rw [List.take_append, List.take_of_length_le coveredRead]
       rw [image, prefixDecomp, ← base, replay_append]
       rfl
-    simpa [value, readImage] using packet
+    simpa [width, value, readImage] using packet
 
 def schedule (m : Interpreter Image Request Reply) (s t : State Stream Image Request Reply)
     (event : Event Stream Request) : List (Action Stream Request Reply) :=
@@ -145,7 +145,8 @@ structure Simulation (m : Interpreter Image Request Reply) (s t : State Stream I
     (event : Event Stream Request) (effects : List (Effect Stream Request Reply)) : Prop where
   steps : Path m (absorb m s) (schedule m s t event) (absorb m t)
   emitted : ∀ held ∈ outputs effects,
-    .deliver held.reply.stream held.reply.request held.reply.value ∈ schedule m s t event
+    (schedule m s t event)[held.reply.readAt - s.gate.published]? =
+      some (.deliver held.reply.stream held.reply.request held.reply.value)
 
 /-- An abstract transition follows every I/O completion and publication.
     Appending a speculative group, and replacing its checkpoint representation,

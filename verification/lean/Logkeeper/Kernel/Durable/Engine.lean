@@ -135,7 +135,8 @@ inductive Next (m : Interpreter Image Request Reply) : State Stream Image Reques
       Next m s (.complete completion) (s.complete completion).1 (s.complete completion).2
   | restart {s ending lost} : CrashEnd s.gate ending →
       Next m s (.restart ending lost) (s.boot ending lost) []
-  | checkpoint {s boundary} : boundary ≤ s.gate.published → Next m s (.checkpoint boundary) s []
+  | checkpoint {s boundary} : s.gate.halted = false → boundary ≤ s.gate.published →
+      Next m s (.checkpoint boundary) s []
 
 inductive Reachable (m : Interpreter Image Request Reply) : State Stream Image Request Reply → Prop
   | initial (base) : Reachable m (.initial base)
@@ -292,15 +293,22 @@ theorem released_survives (m : Interpreter Image Request Reply)
     {replies : List (Held Stream Request Reply)} (released : Gate.Effect.release replies ∈ effects)
     {held : Held Stream Request Reply} (member : held ∈ replies) :
     image m u.disk u.gate.published held.reply.stream = m.gone ∨
-    ∃ suffix, image m u.disk u.gate.published held.reply.stream =
-      replay m held.reply.stream (image m t.disk held.cover held.reply.stream) suffix := by
+    ∃ suffix, u.disk.log.take u.gate.published = t.disk.log.take held.cover ++ suffix ∧
+      image m u.disk u.gate.published held.reply.stream = replay m held.reply.stream (image m t.disk held.cover held.reply.stream) suffix := by
   have covered := (cover_is_dependency m reachable step released member).2
   have keep := (later_extends m (.step reachable step) later).2
   have fromCover : Extends t.disk t.disk held.cover t.gate.published :=
     ⟨rfl, List.take_prefix_take_left covered⟩
-  rcases released_replies_survive m held.reply.stream (fromCover.trans keep) with gone | ⟨tail, _, exactImage⟩
+  rcases released_replies_survive m held.reply.stream (fromCover.trans keep) with gone | ⟨tail, rows, exactImage⟩
   · exact Or.inl gone
-  · exact Or.inr ⟨tail, exactImage⟩
+  · exact Or.inr ⟨tail, rows, exactImage⟩
+
+/-- DU12 across the whole engine trace, including old and new crash markers. -/
+theorem published_loss_is_absorbing (m : Interpreter Image Request Reply)
+    {s t : State Stream Image Request Reply} (reachable : Reachable m s) (later : Later m s t)
+    (stream : Stream) (lost : image m s.disk s.gate.published stream = m.gone) :
+    image m t.disk t.gate.published stream = m.gone :=
+  gone_absorbing m stream (later_extends m reachable later).2 lost
 
 /-- DU13. A decision made on `Gone` is silent about authority and is released
     only when that lost image is itself in the published prefix. -/

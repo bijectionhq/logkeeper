@@ -60,6 +60,30 @@ def gateHalt (halted failed : Bool) : Bool := halted || failed
 
 def mayRelease (cover published : Cover) : Bool := cover ≤ published
 
+/-- The gate's linear coordinate preserves physical lexicographic order. -/
+theorem physical_cover_order (sequence ending publishedSequence publishedEnd : Nat)
+    (endBound : ending < 2 ^ 64) (publishedBound : publishedEnd < 2 ^ 64) :
+    coverPublished sequence ending publishedSequence publishedEnd =
+      mayRelease (sequence * 2 ^ 64 + ending) (publishedSequence * 2 ^ 64 + publishedEnd) := by
+  have precedes (earlier later low high : Nat) (ordered : earlier < later) (bound : low < 2 ^ 64) :
+      earlier * 2 ^ 64 + low < later * 2 ^ 64 + high := calc
+    earlier * 2 ^ 64 + low < (earlier + 1) * 2 ^ 64 := by
+      rw [Nat.add_mul, Nat.one_mul]
+      exact Nat.add_lt_add_left bound _
+    _ ≤ later * 2 ^ 64 := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt ordered)
+    _ ≤ later * 2 ^ 64 + high := Nat.le_add_right _ _
+  apply Bool.eq_iff_iff.mpr
+  simp only [coverPublished, mayRelease, decide_eq_true_eq]
+  constructor
+  · rintro (earlier | ⟨rfl, fits⟩)
+    · exact Nat.le_of_lt (precedes _ _ _ _ earlier endBound)
+    · exact Nat.add_le_add_left fits _
+  · intro order
+    rcases Nat.lt_trichotomy sequence publishedSequence with earlier | rfl | later
+    · exact Or.inl earlier
+    · exact Or.inr ⟨rfl, Nat.le_of_add_le_add_left order⟩
+    · exact (Nat.not_le_of_lt (precedes _ _ _ _ later publishedBound) order).elim
+
 private def stop (s : State Reply) : State Reply × List (Effect Reply) :=
   ({ s with halted := gateHalt s.halted true, held := [] }, [.stop])
 
@@ -228,6 +252,30 @@ theorem positions_monotone {s : State Reply} (ordered : Ordered s) (event : Even
       exact ⟨by simpa [good.2] using ordered.published, by simp, by simp⟩
     · exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
   case failed => exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
+
+theorem pending_monotone {s : State Reply} (ordered : Ordered s) (event : Event Reply) :
+    let next := (advance s event).1
+    s.pending.getD s.published ≤ next.pending.getD next.published := by
+  unfold advance
+  split
+  · exact Nat.le_refl _
+  cases event <;> simp only [advanceRunning]
+  case planned =>
+    split
+    · split <;> simp
+    · exact Nat.le_refl _
+  case renamed =>
+    split
+    · rename_i valid
+      simpa [valid.2.2] using ordered.pending
+    · exact Nat.le_refl _
+  case published =>
+    split
+    · rename_i valid
+      simp [valid.2]
+    · exact Nat.le_refl _
+  case failed => exact Nat.le_refl _
+  all_goals split <;> exact Nat.le_refl _
 
 def Event.newlyHeld : Event Reply → List (Held Reply)
   | .planned _ held => held
