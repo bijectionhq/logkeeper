@@ -37,9 +37,15 @@ inductive Answer where
   | refused (vote : Outcome.Vote)
   deriving DecidableEq, Repr
 
+structure Target where
+  ballot : Option Ballot
+  cut : Nat
+  floor : Lsn
+  deriving DecidableEq, Repr
+
 inductive Phase where
   | sampling
-  | confirming (ballot : Option Ballot) (target : Nat)
+  | confirming (target : Target)
   | done
   deriving DecidableEq, Repr
 
@@ -105,6 +111,9 @@ header) and preceding links. Accepted links past the cut stay discovery-only. -/
 def committedChain (known : List Link) (sample : Sample) : List Link :=
   ((known ++ sample.links).zipIdx.takeWhile (fun (link, index) => link.at + index < sample.cut)).map Prod.fst
 
+def committedEnsemble (state : State) (sample : Sample) : Ensemble :=
+  (committedChain state.known sample).foldl applyLink state.genesis.members
+
 private def lastSeal (chain : List Link) : Option Link :=
   chain.reverse.find? fun link => match link with | .seal .. => true | _ => false
 
@@ -132,38 +141,57 @@ def eligible (ballot : Option Ballot) (sample : Sample) : Bool :=
 private def quorum (state : State) (select : Sample → Bool) : Bool :=
   Outcome.quorate (required state) (fun keeper => (samples state keeper).any select)
 
-def sampleTarget (state : State) : Option (Option Ballot × Nat) := do
-  let (_, newest) ← Outcome.bestBy (fun (_, previous) (_, next) =>
-    compare (previous.promised.map Ballot.epoch) (next.promised.map Ballot.epoch) == .lt)
-    (picked state fun _ => true)
-  let ballot := newest.promised
-  if quorum state (eligible ballot) then
-    let target := (picked state (eligible ballot)).foldl (fun cut (_, sample) => max cut sample.len) 0
-    some (ballot, target)
-  else none
+def observedQuorums (state : State) : Bool := quorum state (fun _ => true)
+
+private def samplingCandidate (state : State) (sample : Sample) : Bool :=
+  eligible sample.promised sample &&
+    Outcome.majority (committedEnsemble state sample) (fun keeper =>
+      (samples state keeper).any (eligible sample.promised))
+
+def sampleTarget (state : State) : Option Target := do
+  if !observedQuorums state then none else do
+    let (_, newest) ← Outcome.bestBy (fun (_, previous) (_, next) =>
+      compare (previous.promised.map Ballot.epoch) (next.promised.map Ballot.epoch) == .lt)
+      (picked state (samplingCandidate state))
+    let copies := picked state (fun _ => true)
+    let cut := copies.foldl (fun cut (_, sample) =>
+      max cut (if eligible newest.promised sample then sample.len else sample.cut)) 0
+    let floor := copies.foldl (fun floor (_, sample) =>
+      if eligible newest.promised sample then max floor sample.floor else floor) 1
+    some ⟨newest.promised, cut, floor⟩
 
 def acknowledged (state : State) : Option (KeeperId × View) := do
   if !quorum state (usable state) then none else do
-    let (keeper, sample) ← Outcome.bestBy (fun (_, previous) (_, next) => previous.cut < next.cut) (picked state (usable state))
+    let (keeper, sample) ← Outcome.bestBy (fun (_, previous) (_, next) => previous.cut < next.cut)
+      (picked state (usable state))
     some (keeper, view state.known none sample)
 
-def confirmable (state : State) (ballot : Option Ballot) (target : Nat) (sample : Sample) : Bool :=
-  eligible ballot sample && usable state sample && target ≤ sample.cut
+def confirmable (state : State) (target : Target) (sample : Sample) : Bool :=
+  eligible target.ballot sample && usable state sample && target.cut ≤ sample.cut && target.floor ≤ sample.floor
 
-def confirmed (state : State) (caller ballot : Option Ballot) (target : Nat) : Option (KeeperId × View) := do
-  let select := confirmable state ballot target
-  if !quorum state select then none else do
-    let (keeper, sample) ← Outcome.bestBy (fun (_, previous) (_, next) => previous.cut < next.cut) (picked state select)
+/-- The selected committed ensemble publishes the cut and floor. Earlier
+ensembles are sampled for discovery even after their removed lanes stop advancing. -/
+def publicationMajority (state : State) (ballot : Option Ballot) (sample : Sample) : Bool :=
+  Outcome.majority (committedEnsemble state sample) (fun keeper =>
+    (samples state keeper).any (confirmable state ⟨ballot, sample.cut, sample.floor⟩))
+
+private def publishable (state : State) (target : Target) (sample : Sample) : Bool :=
+  confirmable state target sample && publicationMajority state target.ballot sample
+
+def confirmed (state : State) (caller : Option Ballot) (target : Target) : Option (KeeperId × View) := do
+  if !observedQuorums state then none else do
+    let (keeper, sample) ← Outcome.bestBy (fun (_, previous) (_, next) =>
+      previous.floor < next.floor || (previous.floor == next.floor && previous.cut < next.cut))
+      (picked state (publishable state target))
     some (keeper, view state.known caller sample)
 
-/-- A confirming round can advance publication past the pinned target but does
-not move the target to a newly sampled, still uncommitted tail. -/
+/-- A confirming round can advance publication past the pinned cut and floor.
+New accepted entries leave the pinned target unchanged. -/
 def result (state : State) : Option (KeeperId × View) :=
   match state.mode, state.phase with
   | .acknowledged, .sampling => acknowledged state
-  | .linearizable caller, .sampling =>
-    (sampleTarget state).bind fun (ballot, target) => confirmed state caller ballot target
-  | .linearizable caller, .confirming ballot target => confirmed state caller ballot target
+  | .linearizable caller, .sampling => (sampleTarget state).bind (confirmed state caller)
+  | .linearizable caller, .confirming target => confirmed state caller target
   | _, _ => none
 
 private def contact (state : State) (keeper : KeeperId) : Transition Payload :=
@@ -220,14 +248,14 @@ private def evaluate (state : State) : Transition Payload :=
     | .acknowledged, _ => settle state .unavailable
     | .linearizable _, .sampling =>
       match sampleTarget state with
-      | some (ballot, target) => retry state (.confirming ballot target)
+      | some target => retry state (.confirming target)
       | none => retry state .sampling
-    | .linearizable _, .confirming ballot target =>
+    | .linearizable _, .confirming target =>
       -- A higher promise may never publish the older ballot. Re-sample only
       -- when this round has evidence that it must use a later ballot.
       let higher := (picked state fun sample =>
-        compare (ballot.map Ballot.epoch) (sample.promised.map Ballot.epoch) == .lt).isEmpty == false
-      retry state (if higher then .sampling else .confirming ballot target)
+        compare (target.ballot.map Ballot.epoch) (sample.promised.map Ballot.epoch) == .lt).isEmpty == false
+      retry state (if higher then .sampling else .confirming target)
     | _, .done => (state, [])
 
 def advance (state : State) (event : Event Payload) : Transition Payload :=
@@ -275,11 +303,30 @@ theorem acknowledged_origin (state : State) (keeper : KeeperId) (answer : View)
       obtain ⟨rfl, rfl⟩ := observed
       exact ⟨sample, found.2.1, rfl⟩
 
-theorem confirmation_needs_publication (state : State) (caller ballot : Option Ballot) (target : Nat)
-    (keeper : KeeperId) (answer : View)
-    (observed : confirmed state caller ballot target = some (keeper, answer)) :
-    quorum state (confirmable state ballot target) = true := by
-  cases majority : quorum state (confirmable state ballot target) <;> simp_all [confirmed]
+theorem confirmation_needs_publication (state : State) (caller : Option Ballot) (target : Target)
+    (keeper : KeeperId) (answer : View) (observed : confirmed state caller target = some (keeper, answer)) :
+    observedQuorums state = true ∧ ∃ sample, samples state keeper = some sample ∧
+      target.cut ≤ sample.cut ∧ target.floor ≤ sample.floor ∧
+      publicationMajority state target.ballot sample = true := by
+  unfold confirmed at observed
+  split at observed
+  · contradiction
+  · rename_i enough
+    have quorate : observedQuorums state = true := by cases h : observedQuorums state <;> simp_all
+    generalize selected : Outcome.bestBy (fun (previous next : KeeperId × Sample) =>
+      previous.2.floor < next.2.floor ||
+        (previous.2.floor == next.2.floor && previous.2.cut < next.2.cut))
+      (picked state (publishable state target)) = choice at observed
+    cases choice with
+    | none => simp at observed
+    | some copy =>
+      obtain ⟨source, sample⟩ := copy
+      have found := picked_origin state (publishable state target) source sample (Outcome.bestBy_mem selected)
+      simp at observed
+      obtain ⟨rfl, rfl⟩ := observed
+      have published := found.2.2
+      simp only [publishable, confirmable, Bool.and_eq_true, decide_eq_true_eq] at published
+      exact ⟨quorate, sample, found.2.1, published.1.1.2, published.1.2, published.2⟩
 
 theorem contact_is_read_only (state : State) (keeper target : KeeperId) (rpc : Nat)
     (request : KRequest Payload) (send : Effect.send rpc target request ∈ (contact state keeper).2) :

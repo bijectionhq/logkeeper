@@ -35,11 +35,13 @@ structure AcceptFlight where
   first : Nat
   stop : Nat
   cut : Nat
+  floor : Lsn
   deriving DecidableEq, Repr
 
 structure Lane where
   acked : Nat := 0
   published : Nat := 0
+  floor : Lsn := 0
   flight : Option (Ticket × AcceptFlight) := none
   uncertain : List AcceptFlight := []
   vote : Option Outcome.Vote := none
@@ -324,10 +326,11 @@ def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Trans
     let stop := lane.acked + entries.length
     let cut := min stop (chosen state)
     let needsBarrierAck := catchingUp state.moving keeper && lane.vote != some .ok
-    if entries.isEmpty && cut ≤ lane.published && !needsBarrierAck then (state, [])
+    if entries.isEmpty && cut ≤ lane.published && state.floor ≤ lane.floor && !needsBarrierAck then
+      (state, [])
     else
       let rpc := state.nextRpc
-      let flight := ⟨lane.acked, stop, cut⟩
+      let flight := ⟨lane.acked, stop, cut, state.floor⟩
       ({ state with
          nextRpc := rpc + 1
          lanes := Outcome.put state.lanes keeper { lane with flight := some (rpc, flight), vote := none } },
@@ -353,7 +356,8 @@ private def receiveAccept (state : State Payload) (rpc : Ticket) (keeper : Keepe
         vote := some vote
         uncertain := uncertain
         acked := if confirmed then max lane.acked flight.stop else lane.acked
-        published := if confirmed then max lane.published flight.cut else lane.published }
+        published := if confirmed then max lane.published flight.cut else lane.published
+        floor := if confirmed then max lane.floor flight.floor else lane.floor }
       ({ state with lanes := Outcome.put state.lanes keeper lane }, [])
   | none => (state, [])
 
@@ -522,6 +526,17 @@ theorem drive_carries_floor (state : State Payload) (keeper : KeeperId) (limit r
     · simp only [List.mem_singleton, Effect.send.injEq] at sent
       exact ⟨sent.2.1, _, _, _, sent.2.2⟩
 
+theorem floor_lag_sends_empty_accept (state : State Payload) (keeper : KeeperId) (limit : Nat)
+    (openHolder : state.closed = false) (idle : (state.lanes keeper).flight = none)
+    (member : (Outcome.keepers (governing state)).contains keeper = true)
+    (caughtUp : (state.lanes keeper).acked = state.issued.length)
+    (lagging : (state.lanes keeper).floor < state.floor) :
+    (drive state keeper limit).2 = [.send state.nextRpc keeper
+      (.accept state.ballot state.issued.length [] (min state.issued.length (chosen state)) state.floor)] := by
+  have canSend : participating state keeper = true := by
+    simp only [participating, member, Bool.true_or]
+  simp [drive, openHolder, idle, canSend, caughtUp, Nat.not_le.mpr lagging]
+
 theorem own_reseal_preserves_ballot_and_issued (state : State Payload) (ticket : Ticket) :
     (reseal state ticket).1.ballot = state.ballot ∧
       (reseal state ticket).1.issued = state.issued ∧ (state.closed = false → (reseal state ticket).2 = []) := by
@@ -595,6 +610,7 @@ theorem append_ok_covers_span (state : State Payload) (span : Span) (last : Lsn)
 #print axioms barrier_has_accepted_prefix
 #print axioms rotation_starts_without_promise
 #print axioms drive_carries_floor
+#print axioms floor_lag_sends_empty_accept
 #print axioms trim_floor_monotone
 #print axioms custody_floor_unchanged
 #print axioms own_reseal_preserves_ballot_and_issued
