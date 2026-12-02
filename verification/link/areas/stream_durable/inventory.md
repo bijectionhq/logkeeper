@@ -27,3 +27,9 @@
 | `verification/verus/stream_durable/laws.rs` | `reserve_admits_record_free` | — | Verus proof |
 | `verification/verus/stream_durable/laws.rs` | `published_after_synced_and_renamed` | — | Verus proof |
 | `verification/verus/stream_durable/laws.rs` | `a_published_group_covers_its_reply_dependency` | — | Verus proof |
+| `verification/verus/stream_durable/laws.rs` | `positions` | — | Verus specification of physical gate frontiers |
+| `verification/verus/stream_durable/laws.rs` | `valid_target` | — | Verus invariant for the in-flight group |
+| `verification/verus/stream_durable/laws.rs` | `recovered_positions` | — | Verus proof |
+| `verification/verus/stream_durable/laws.rs` | `release_keeps_positions` | — | Verus proof |
+| `verification/verus/stream_durable/laws.rs` | `positions_monotone` | — | Verus proof |
+| `verification/verus/stream_durable/laws.rs` | `plan_applies_decoded_log_entry` | — | Verus proof over the logged context and request bytes |

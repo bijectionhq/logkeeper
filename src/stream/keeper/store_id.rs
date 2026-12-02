@@ -138,6 +138,11 @@ mod tests {
 
     #[test]
     fn control_nd20() -> io::Result<()> {
+        store_id_mismatch_refuses()
+    }
+
+    #[test]
+    fn store_id_mismatch_refuses() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let identity = root.path().join("identity");
         let data = root.path().join("data");

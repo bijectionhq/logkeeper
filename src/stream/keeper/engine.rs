@@ -521,18 +521,19 @@ mod kernel_path {
             chain::authenticated::StoreImage,
             checkpoint::{load_images, snapshot_bytes, snapshot_images},
             kernel::{KReply, Life, Record},
-            ledger::{Ledger06, may_discard},
+            ledger::{LeafCoverage, LeafFill, Ledger06, may_discard},
             life::Image,
             plan::{
-                AfterSync, KernelPlan, RoundInput, Work, apply_replayed, pending_leaf_budget,
-                plan_round, reserve_admits, run_plan,
+                AfterSync, KernelPlan, RoundInput, Work, apply_replayed, chain_source, live_image,
+                node_reply, path_source, pending_leaf_budget, plan_round, read_source,
+                reserve_admits, run_plan,
             },
             round::authenticated::Shares,
             sigma::{ActivityImage, Images, record_leaf},
             store_id::StoreMount,
             wal::{Delivery, Output},
         },
-        kwire::{CopyStatus, LIST_MAX, ListedStream, Refusal, Reply, Request, TransportError},
+        kwire::{CopyStatus, LIST_MAX, ListedStream, Reply, Request, TransportError},
     };
 
     pub use crate::stream::keeper::plan::Caller;
@@ -630,7 +631,12 @@ mod kernel_path {
             let ledger = Ledger06::open(data)?;
             let mut lost = Vec::new();
             for (&stream, state) in &images {
-                if !state.material_complete() || !ledger.compare(stream, state.retained_leaves())? {
+                if !state.material_complete()
+                    || matches!(
+                        check_ledger(&ledger, config.keeper, stream, state)?,
+                        LedgerCheck::Lost
+                    )
+                {
                     lost.push(Work::Lose(stream));
                 }
             }
@@ -729,7 +735,7 @@ mod kernel_path {
     }
 
     fn empty_live_page(images: &Images, stream: StreamId, from: Lsn) -> bool {
-        let Some(image) = live(images.get(&stream)) else {
+        let Ok(image) = live_image(images.get(&stream)) else {
             return false;
         };
         let Life::Live(state) = &image.meta else {
@@ -804,13 +810,10 @@ mod kernel_path {
                         continue;
                     }
                 }
-                let free = match self.storage.wal.free_bytes() {
-                    Ok(free) => free,
-                    Err(error) => return self.storage.fail(error).await,
-                };
                 let now = self.clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 let mut inspected = HashSet::new();
                 let mut losses = Vec::new();
+                let mut learner_gaps = HashSet::new();
                 for work in &batch {
                     let Work::Request { request, .. } = work else {
                         continue;
@@ -827,18 +830,27 @@ mod kernel_path {
                         continue;
                     };
                     if inspected.insert(id) {
-                        match self.ledger.compare(id, image.retained_leaves()) {
-                            Ok(true) => (),
-                            Ok(false) => losses.push(Work::Lose(id)),
+                        match check_ledger(&self.ledger, self.config.keeper, id, image) {
+                            Ok(LedgerCheck::Intact) => (),
+                            Ok(LedgerCheck::Repaired) => {
+                                learner_gaps.insert(id);
+                            }
+                            Ok(LedgerCheck::Lost) => losses.push(Work::Lose(id)),
                             Err(error) => return self.storage.fail(error).await,
                         }
                     }
                 }
+                let free = match self.storage.wal.free_bytes() {
+                    Ok(free) => free,
+                    Err(error) => return self.storage.fail(error).await,
+                };
+                let mut input = round_input(&self.config, now, free);
+                input.learner_gaps = learner_gaps;
                 let plan = match plan_round(
                     &mut self.images,
                     &mut self.activity,
                     losses.into_iter().chain(batch.drain(..)),
-                    round_input(&self.config, now, free),
+                    input,
                     |images, request| {
                         dispatch(images, request, Arc::clone(&self.outputs), &self.cache)
                     },
@@ -904,6 +916,37 @@ mod kernel_path {
         }
     }
 
+    enum LedgerCheck {
+        Intact,
+        Repaired,
+        Lost,
+    }
+
+    fn check_ledger(
+        ledger: &Ledger06,
+        keeper: KeeperId,
+        stream: StreamId,
+        image: &Image,
+    ) -> io::Result<LedgerCheck> {
+        match ledger.coverage(stream, image.retained_leaves())? {
+            LeafCoverage::Complete => Ok(LedgerCheck::Intact),
+            LeafCoverage::Missing { through }
+                if matches!(image.meta, Life::Live(_)) && !image.ensemble().contains(&keeper) =>
+            {
+                // The published learner image can reconstruct the exact missing
+                // suffix. Its current Accept must retry after the repair.
+                let values = image.retained_leaves().skip(through as usize).collect();
+                ledger.fill(&LeafFill {
+                    stream,
+                    previous: through,
+                    values,
+                })?;
+                Ok(LedgerCheck::Repaired)
+            }
+            _ => Ok(LedgerCheck::Lost),
+        }
+    }
+
     fn round_input(config: &KernelKeeperConfig, now: u64, free: u64) -> RoundInput {
         RoundInput {
             now,
@@ -911,6 +954,7 @@ mod kernel_path {
             reserve: config.reserve_bytes,
             keeper: config.keeper,
             key: config.key,
+            learner_gaps: HashSet::new(),
         }
     }
 
@@ -1071,18 +1115,14 @@ mod kernel_path {
         let reply = match request {
             Request::Stamp { challenge } => {
                 return Ok(run_plan(move || {
-                    outputs
-                        .stamp(challenge)
-                        .map_or(Reply::Refused(Refusal::Busy), Reply::Stamp)
+                    node_reply(outputs.stamp(challenge), Reply::Stamp)
                 }));
             }
             Request::Enrollment => {
                 return Ok(run_plan(move || {
-                    outputs
-                        .enrollment()
-                        .map_or(Reply::Refused(Refusal::Busy), |(entry, possession)| {
-                            Reply::Enrollment { entry, possession }
-                        })
+                    node_reply(outputs.enrollment(), |(entry, possession)| {
+                        Reply::Enrollment { entry, possession }
+                    })
                 }));
             }
             Request::List {
@@ -1094,11 +1134,9 @@ mod kernel_path {
                 stream, from, max, ..
             } => read(images.get(&stream), from, max)?,
             Request::Chain { stream, from } => {
-                let Some(image) = images.get(&stream) else {
-                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
-                };
-                let Some(genesis) = image.genesis() else {
-                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                let (image, genesis) = match chain_source(images.get(&stream)) {
+                    Ok(source) => source,
+                    Err(refusal) => return Ok(Output::Reply(refusal.into())),
                 };
                 let (mut links, certified) =
                     image
@@ -1126,8 +1164,9 @@ mod kernel_path {
                 }
             }
             Request::Leaves { stream, from, max } => {
-                let Some(image) = live(images.get(&stream)) else {
-                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                let image = match live_image(images.get(&stream)) {
+                    Ok(image) => image,
+                    Err(refusal) => return Ok(Output::Reply(refusal.into())),
                 };
                 let start = usize::try_from(from.0.saturating_sub(1)).unwrap_or(usize::MAX);
                 let leaves = committed_leaves(image)
@@ -1137,40 +1176,32 @@ mod kernel_path {
                 Reply::Leaves { leaves }
             }
             Request::Path { stream, at, size } => {
-                let Some(image) = live(images.get(&stream)) else {
-                    return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
+                let image = match path_source(images.get(&stream), at, size) {
+                    Ok(image) => image,
+                    Err(refusal) => return Ok(Output::Reply(refusal.into())),
                 };
-                let head = image.committed_cut().0;
-                if at.0 == 0 || at > size || size > head {
-                    Reply::Refused(Refusal::AboveHead { head })
-                } else {
-                    let index = (at.0 - 1) as usize;
-                    let mut record = None;
-                    let hashes = committed_leaves(image)
-                        .take(size.0 as usize)
-                        .enumerate()
-                        .map(|(i, leaf)| {
-                            if i == index {
-                                record = Some(leaf.clone());
-                            }
-                            leaf.hash()
-                        })
-                        .collect::<Vec<_>>();
-                    let path = merkle::path::<merkle::Sha256Tree>(&hashes, index)
-                        .expect("index within checked committed size");
-                    Reply::Path {
-                        leaf: record.expect("index within checked committed size"),
-                        path,
-                    }
+                let index = (at.0 - 1) as usize;
+                let mut record = None;
+                let hashes = committed_leaves(image)
+                    .take(size.0 as usize)
+                    .enumerate()
+                    .map(|(i, leaf)| {
+                        if i == index {
+                            record = Some(leaf.clone());
+                        }
+                        leaf.hash()
+                    })
+                    .collect::<Vec<_>>();
+                let path = merkle::path::<merkle::Sha256Tree>(&hashes, index)
+                    .expect("index within checked committed size");
+                Reply::Path {
+                    leaf: record.expect("index within checked committed size"),
+                    path,
                 }
             }
             Request::Kernel { .. } => unreachable!("planned by the kernel"),
         };
         Ok(Output::Reply(reply))
-    }
-
-    fn live(image: Option<&Image>) -> Option<&Image> {
-        image.filter(|image| matches!(image.meta, Life::Live(_)))
     }
 
     fn committed_leaves(image: &Image) -> impl Iterator<Item = Leaf> + '_ {
@@ -1190,16 +1221,10 @@ mod kernel_path {
     }
 
     fn read(image: Option<&Image>, from: Lsn, max: u32) -> io::Result<Reply> {
-        let Some(image) = live(image) else {
-            return Ok(Reply::Refused(Refusal::NotFound));
+        let (image, floor) = match read_source(image, from) {
+            Ok(source) => source,
+            Err(refusal) => return Ok(refusal.into()),
         };
-        let Life::Live(state) = &image.meta else {
-            unreachable!("live")
-        };
-        let floor = state.floor;
-        if from < floor {
-            return Ok(Reply::Refused(Refusal::Trimmed { floor }));
-        }
         let head = image.committed_cut().0;
         let ended = ended(image);
         let mut at = Lsn(0);
@@ -1491,6 +1516,157 @@ mod kernel_tests {
     }
 
     #[tokio::test]
+    async fn join_rejects_genesis_hash_mismatch() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (keeper, run) = KernelKeeper::enroll(
+            &root.path().join("identity"),
+            &root.path().join("data"),
+            config(),
+            Arc::new(NoOutputs),
+        )
+        .await?;
+        let genesis = genesis();
+        let stream = genesis.stream_id().unwrap();
+        let mut other = genesis.clone();
+        other.nonce += 1;
+        let wrong_stream = other.stream_id().unwrap();
+        let join = KRequest::Join {
+            genesis,
+            role: JoinRole::Create,
+        };
+        assert_eq!(
+            call(&keeper, wrong_stream, join.clone()).await,
+            KReply::InvalidLink
+        );
+        assert_eq!(call(&keeper, stream, join).await, KReply::Joined);
+        let reply = keeper
+            .call(
+                caller(),
+                Request::List {
+                    cursor: None,
+                    member: KeeperId(0),
+                    max: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::Listed(listed) if listed.len() == 1 && listed[0].stream == stream)
+        );
+        drop(keeper);
+        run.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn learner_ledger_gap_refuses_accept_until_repaired() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let (keeper, run) = KernelKeeper::enroll(
+            &root.path().join("identity"),
+            &data,
+            KernelKeeperConfig {
+                keeper: KeeperId(4),
+                key: [4; 32],
+                ..config()
+            },
+            Arc::new(NoOutputs),
+        )
+        .await?;
+        let genesis = genesis();
+        let stream = genesis.stream_id().unwrap();
+        assert_eq!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Join {
+                    genesis,
+                    role: JoinRole::Learn
+                }
+            )
+            .await,
+            KReply::Joined
+        );
+        let b = Ballot {
+            epoch: 1,
+            identity: [7; 32],
+            proposal: 1,
+            tenure: Tenure::Writer,
+        };
+        assert!(matches!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Promise {
+                    b,
+                    guard: Guard::None
+                }
+            )
+            .await,
+            KReply::Promised { .. }
+        ));
+        let leaf = [17; 32];
+        let entries = vec![
+            Entry::Link(Link {
+                epoch: 1,
+                at: Lsn(0),
+                kind: LinkKind::Seal {
+                    proposal: 1,
+                    tenure: Tenure::Writer,
+                },
+            }),
+            Entry::Record(Record::Leaf(leaf)),
+        ];
+        assert_eq!(
+            call(
+                &keeper,
+                stream,
+                KRequest::Accept {
+                    b,
+                    start: 0,
+                    entries,
+                    cut: 2,
+                    floor: Lsn(2)
+                }
+            )
+            .await,
+            KReply::Accepted { len: 2 }
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(
+                data.join("leaves-v6")
+                    .join(format!("{:032x}.leaf", stream.0)),
+            )?
+            .set_len(0)?;
+        let ledger = Ledger06::open(&data)?;
+        assert!(!ledger.compare(stream, [leaf])?);
+        let bytes = Bytes::from_static(b"after the gap");
+        let accept = KRequest::Accept {
+            b,
+            start: 2,
+            entries: vec![Entry::Record(Record::Payload(bytes))],
+            cut: 3,
+            floor: Lsn(2),
+        };
+        assert_eq!(call(&keeper, stream, accept.clone()).await, KReply::Busy);
+        assert!(ledger.compare(stream, [leaf])?);
+        let observe = KRequest::Observe {
+            b: None,
+            after_link: journal_history::LinkIndex(0),
+        };
+        assert!(matches!(
+            call(&keeper, stream, observe).await,
+            KReply::Observed { cut: 2, .. }
+        ));
+        assert_eq!(
+            call(&keeper, stream, accept).await,
+            KReply::Accepted { len: 3 }
+        );
+        drop(keeper);
+        run.await.unwrap()
+    }
+
+    #[tokio::test]
     async fn control_nd5() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let data = root.path().join("data");
@@ -1753,6 +1929,7 @@ mod kernel_tests {
                 reserve: 1,
                 keeper: KeeperId(1),
                 key: [1; 32],
+                learner_gaps: Default::default(),
             },
             |images, request| dispatch(images, request, Arc::new(NoOutputs), &Cache::default()),
         )?;

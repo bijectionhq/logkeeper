@@ -4,6 +4,18 @@ use vstd::prelude::*;
 pub(super) const START: u8 = 1;
 pub(super) const END: u8 = 2;
 const WHOLE: u8 = 3;
+pub(super) const OPERATION_TAG: u8 = 1;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_some() == (bytes@.len() > 1 && bytes@[0] == OPERATION_TAG),
+    out matches Some(body) ==> body@ == bytes@.skip(1),
+))]
+pub(super) fn operation_body(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes.split_first() {
+        Some((&OPERATION_TAG, body)) if !body.is_empty() => Some(body),
+        _ => None,
+    }
+}
 
 pub(super) enum Fragment {
     Middle,
@@ -95,7 +107,7 @@ pub(super) fn gone_after(already_gone: bool, lose: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use keeper06::{Entry06, Replay06};
+pub(super) use keeper06::{Entry06, recover};
 
 #[cfg(not(verus_keep_ghost))]
 mod keeper06 {
@@ -106,7 +118,7 @@ mod keeper06 {
 
     use bytes::Bytes;
 
-    use super::{END, Fragment, data_fragment, entry_complete, gone_after};
+    use super::{END, Fragment, data_fragment, entry_complete, gone_after, operation_body};
     use crate::stream::{
         codec::invalid,
         keeper::{
@@ -124,17 +136,34 @@ mod keeper06 {
     const MAX_FRAME_BODY: usize = SEGMENT_BYTES as usize - FRAME_HEADER_BYTES;
 
     impl Entry06 {
-        pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
-            match bytes.first() {
-                Some(0) if bytes.len() == 1 => Ok(Self::Lose),
-                Some(1) if bytes.len() > 1 => Ok(Self::Operation(bytes.split_off(1))),
-                _ => Err(invalid("invalid LKKEEP06 WAL entry")),
+        pub fn decode(bytes: Bytes) -> io::Result<Self> {
+            if bytes.as_ref() == [0] {
+                return Ok(Self::Lose);
             }
+            let body =
+                operation_body(&bytes).ok_or_else(|| invalid("invalid LKKEEP06 WAL entry"))?;
+            Ok(Self::Operation(bytes.slice_ref(body)))
         }
 
         pub fn encode_lose() -> Bytes {
             Bytes::from_static(&[0])
         }
+    }
+
+    /// Fold the checkpoint base through the published prefixes in sequence order.
+    pub(in crate::stream::keeper) fn recover<R: Read>(
+        segments: impl IntoIterator<Item = io::Result<(R, u64)>>,
+        known_gone: HashSet<StreamId>,
+        mut apply: impl FnMut(StreamId, Entry06) -> io::Result<()>,
+    ) -> io::Result<Vec<StreamId>> {
+        let mut replay = Replay06::with_gone(known_gone);
+        for segment in segments {
+            let (reader, end) = segment?;
+            replay.replay_segment(reader, end, &mut apply)?;
+        }
+        let mut lost = replay.discovered_loss().collect::<Vec<_>>();
+        lost.sort_unstable_by_key(|stream| stream.0);
+        Ok(lost)
     }
 
     #[derive(Default)]
@@ -156,7 +185,7 @@ mod keeper06 {
             self.undisclosed_loss.iter().copied()
         }
 
-        pub fn segment(
+        pub fn replay_segment(
             &mut self,
             mut reader: impl Read,
             end: u64,
@@ -263,7 +292,7 @@ mod keeper06_tests {
         wire::StreamId,
     };
 
-    use super::{Entry06, Replay06};
+    use super::{Entry06, keeper06::Replay06};
 
     #[test]
     fn control_nd8() -> io::Result<()> {
@@ -276,7 +305,7 @@ mod keeper06_tests {
         fragment(&mut segment, other, true, true, &[1, 23]);
         let mut applied = Vec::new();
         let mut replay = Replay06::default();
-        replay.segment(segment.as_slice(), segment.len() as u64, |stream, op| {
+        replay.replay_segment(segment.as_slice(), segment.len() as u64, |stream, op| {
             let byte = match op {
                 Entry06::Lose => 0,
                 Entry06::Operation(bytes) => bytes[0],

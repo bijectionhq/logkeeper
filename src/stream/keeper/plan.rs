@@ -3,6 +3,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use super::wal_replay::OPERATION_TAG;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == (!adds_record || reserve as int + wal_bytes as int <= free as int),
 ))]
@@ -15,6 +17,34 @@ pub(super) fn reserve_admits(adds_record: bool, free: u64, reserve: u64, wal_byt
 ))]
 pub(super) fn ledger_complete(first_missing: u64, floor: u64) -> bool {
     first_missing >= floor
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const CONTEXT_BYTES: usize = 1 + 32 + 16 + 32 + 8 + 1;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out@ == seq![OPERATION_TAG] + context@ + request@,
+))]
+pub(super) fn encode_logged(context: &[u8; CONTEXT_BYTES], request: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(request.len().saturating_add(CONTEXT_BYTES + 1));
+    out.push(OPERATION_TAG);
+    out.extend_from_slice(context);
+    out.extend_from_slice(request);
+    out
+}
+
+/// Split the logged operation body after the entry tag has been consumed.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_some() == (body@.len() > CONTEXT_BYTES),
+    out matches Some((context, request)) ==>
+        context@ == body@.take(CONTEXT_BYTES as int)
+        && request@ == body@.skip(CONTEXT_BYTES as int),
+))]
+pub(super) fn split_logged(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    if body.len() <= CONTEXT_BYTES {
+        return None;
+    }
+    Some(body.split_at(CONTEXT_BYTES))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -93,13 +123,14 @@ pub(super) fn leaves_cover(through: u64, leaves_durable: u64) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 mod keeper_kernel {
-    use super::{RoundPlan, reserve_admits};
-    use bytes::{Buf, BufMut, Bytes, BytesMut};
+    use std::{collections::HashSet, io};
+
+    use super::{CONTEXT_BYTES, RoundPlan, encode_logged, reserve_admits, split_logged};
+    use bytes::{Buf, BufMut, Bytes};
     use journal_history::{
-        KeeperId, StreamId,
-        kernel::{Entry, IdentityId},
+        KeeperId, Lsn, StreamId,
+        kernel::{Entry, Genesis, IdentityId},
     };
-    use std::io;
     use tokio::sync::oneshot;
 
     use crate::stream::keeper::{
@@ -147,7 +178,74 @@ mod keeper_kernel {
         pub sign: Vec<AfterSync>,
     }
 
-    const CONTEXT_BYTES: usize = 1 + 32 + 16 + 32 + 8 + 1;
+    // Transport services have their own wire replies, separate from KReply.
+    pub(in crate::stream::keeper) enum ServiceStatus {
+        NotFound,
+        Unavailable,
+        Trimmed(Lsn),
+        AboveHead(Lsn),
+    }
+
+    impl From<ServiceStatus> for Reply {
+        fn from(status: ServiceStatus) -> Self {
+            Self::Refused(match status {
+                ServiceStatus::NotFound => Refusal::NotFound,
+                ServiceStatus::Unavailable => Refusal::Busy,
+                ServiceStatus::Trimmed(floor) => Refusal::Trimmed { floor },
+                ServiceStatus::AboveHead(head) => Refusal::AboveHead { head },
+            })
+        }
+    }
+
+    pub(in crate::stream::keeper) fn node_reply<T>(
+        data: Option<T>,
+        reply: impl FnOnce(T) -> Reply,
+    ) -> Reply {
+        data.map_or_else(|| ServiceStatus::Unavailable.into(), reply)
+    }
+
+    pub(in crate::stream::keeper) fn live_image(
+        image: Option<&Image>,
+    ) -> Result<&Image, ServiceStatus> {
+        image
+            .filter(|image| matches!(image.meta, Life::Live(_)))
+            .ok_or(ServiceStatus::NotFound)
+    }
+
+    pub(in crate::stream::keeper) fn chain_source(
+        image: Option<&Image>,
+    ) -> Result<(&Image, &Genesis), ServiceStatus> {
+        let image = image.ok_or(ServiceStatus::NotFound)?;
+        let genesis = image.genesis().ok_or(ServiceStatus::NotFound)?;
+        Ok((image, genesis))
+    }
+
+    pub(in crate::stream::keeper) fn read_source(
+        image: Option<&Image>,
+        from: Lsn,
+    ) -> Result<(&Image, Lsn), ServiceStatus> {
+        let image = live_image(image)?;
+        let Life::Live(state) = &image.meta else {
+            unreachable!("checked live image")
+        };
+        if from < state.floor {
+            return Err(ServiceStatus::Trimmed(state.floor));
+        }
+        Ok((image, state.floor))
+    }
+
+    pub(in crate::stream::keeper) fn path_source(
+        image: Option<&Image>,
+        at: Lsn,
+        size: Lsn,
+    ) -> Result<&Image, ServiceStatus> {
+        let image = live_image(image)?;
+        let head = image.committed_cut().0;
+        if at.0 == 0 || at > size || size > head {
+            return Err(ServiceStatus::AboveHead(head));
+        }
+        Ok(image)
+    }
 
     pub(in crate::stream::keeper) struct RoundInput {
         pub now: u64,
@@ -155,6 +253,7 @@ mod keeper_kernel {
         pub reserve: u64,
         pub keeper: KeeperId,
         pub key: [u8; 32],
+        pub learner_gaps: HashSet<StreamId>,
     }
 
     pub(in crate::stream::keeper) fn plan_round(
@@ -233,6 +332,7 @@ mod keeper_kernel {
                         .hold(response, Output::Reply(Reply::kernel(KReply::Busy)));
                     continue;
                 }
+                Err(PlanError::Codec(error)) => return Err(error),
                 Err(PlanError::Storage(error)) if material_damaged(&error) => {
                     free = free.saturating_sub(lose(images, &mut plan.round, stream));
                     plan.round
@@ -241,6 +341,11 @@ mod keeper_kernel {
                 }
                 Err(PlanError::Storage(error)) => return Err(error),
             };
+            if matches!(reply, KReply::Accepted { .. }) && input.learner_gaps.contains(&stream) {
+                plan.round
+                    .hold(response, Output::Reply(Reply::kernel(KReply::Busy)));
+                continue;
+            }
             activity.record(stream, input.now, active);
             if let Some(Change(logged, delta, certified, fill)) = change {
                 if let Some(fill) = fill {
@@ -271,7 +376,7 @@ mod keeper_kernel {
                 });
             }
             let reply = if absent && matches!(reply, KReply::Gone) {
-                Reply::Refused(Refusal::NotFound)
+                ServiceStatus::NotFound.into()
             } else {
                 Reply::kernel(reply)
             };
@@ -301,6 +406,7 @@ mod keeper_kernel {
 
     enum PlanError {
         Request,
+        Codec(io::Error),
         Storage(io::Error),
     }
 
@@ -334,7 +440,7 @@ mod keeper_kernel {
             KRequest::Accept { entries, .. } => leaf_charge(entries),
             _ => 0,
         };
-        let mut encoded = encode_operation(stream, req, certified.as_ref(), ctx)
+        let mut encoded = encode_operation(stream, &req, certified.as_ref(), ctx)
             .map_err(|_| PlanError::Request)?;
         // The kernel determines whether this Accept actually adds a record. In
         // particular, a retry, an empty publication or a new link may use reserve.
@@ -345,13 +451,23 @@ mod keeper_kernel {
             wal_charge(encoded.len()).saturating_add(possible_leaves),
         );
         encoded[CONTEXT_BYTES] = u8::from(below);
-        let logged = encoded.freeze();
-        let decoded = Entry06::decode(logged.clone()).map_err(PlanError::Storage)?;
+        let logged = Bytes::from(encoded);
+        let decoded = Entry06::decode(logged.clone()).map_err(PlanError::Codec)?;
         let Entry06::Operation(body) = decoded else {
             unreachable!("encoded an operation")
         };
+        let operation = decode_operation(stream, body).map_err(PlanError::Codec)?;
+        let expected_ctx = Ctx {
+            below_reserve: below,
+            ..ctx
+        };
+        if operation != (req, certified, expected_ctx) {
+            return Err(PlanError::Codec(invalid(
+                "LKKEEP06 WAL operation failed its round trip",
+            )));
+        }
         let (delta, reply, activity, certified) =
-            step_logged(image, stream, body, ctx.keeper).map_err(PlanError::Storage)?;
+            step_logged(image, stream, operation, ctx.keeper).map_err(PlanError::Storage)?;
         if matches!(delta, Delta::None) {
             return Ok((reply, activity, None));
         }
@@ -379,7 +495,8 @@ mod keeper_kernel {
             image.lose();
             return Ok(());
         };
-        let (delta, _, _, certified) = step_logged(image, stream, body, keeper)?;
+        let operation = decode_operation(stream, body)?;
+        let (delta, _, _, certified) = step_logged(image, stream, operation, keeper)?;
         if matches!(delta, Delta::None) {
             return Err(invalid("LKKEEP06 WAL operation is not replayable"));
         }
@@ -390,13 +507,14 @@ mod keeper_kernel {
         Ok(())
     }
 
+    type LoggedOperation = (KRequest<Bytes>, Option<Certified>, Ctx);
+
     fn step_logged(
         image: &Image,
         stream: StreamId,
-        body: Bytes,
+        (request, certified, context): LoggedOperation,
         keeper: KeeperId,
     ) -> io::Result<(Delta<Bytes>, KReply<Bytes>, bool, Option<Certified>)> {
-        let (request, certified, context) = decode_operation(stream, body)?;
         if context.keeper != keeper || !valid_join_id(stream, &request) {
             return Err(invalid(
                 "LKKEEP06 WAL operation does not match its keeper or stream",
@@ -445,51 +563,45 @@ mod keeper_kernel {
 
     fn encode_operation(
         stream: StreamId,
-        request: KRequest<Bytes>,
+        request: &KRequest<Bytes>,
         certified: Option<&Certified>,
         ctx: Ctx,
-    ) -> io::Result<BytesMut> {
-        let body = codec::encode_wal_request(stream, &request, certified)?;
-        let size = body
-            .len()
+    ) -> io::Result<Vec<u8>> {
+        let body = codec::encode_wal_request(stream, request, certified)?;
+        body.len()
             .checked_add(CONTEXT_BYTES + 1)
             .ok_or_else(|| invalid("LKKEEP06 request length overflows"))?;
-        let mut out = BytesMut::with_capacity(size);
-        out.put_u8(1);
+        let mut context = [0; CONTEXT_BYTES];
+        let mut out = context.as_mut_slice();
         out.put_u8(match ctx.class {
             IdentityClass::Client => 0,
             IdentityClass::Writer => 1,
             IdentityClass::Repairer => 2,
         });
-        out.extend_from_slice(&ctx.identity);
+        out.put_slice(&ctx.identity);
         out.put_u128(ctx.keeper.0);
-        out.extend_from_slice(&ctx.key);
+        out.put_slice(&ctx.key);
         out.put_u64(ctx.idle_ms);
         out.put_u8(u8::from(ctx.below_reserve));
-        out.extend_from_slice(&body);
-        Ok(out)
+        Ok(encode_logged(&context, &body))
     }
 
-    fn decode_operation(
-        stream: StreamId,
-        mut body: Bytes,
-    ) -> io::Result<(KRequest<Bytes>, Option<Certified>, Ctx)> {
-        if body.len() <= CONTEXT_BYTES {
-            return Err(invalid("short LKKEEP06 WAL context"));
-        }
-        let class = match body.get_u8() {
+    fn decode_operation(stream: StreamId, body: Bytes) -> io::Result<LoggedOperation> {
+        let (mut context, request) =
+            split_logged(&body).ok_or_else(|| invalid("short LKKEEP06 WAL context"))?;
+        let class = match context.get_u8() {
             0 => IdentityClass::Client,
             1 => IdentityClass::Writer,
             2 => IdentityClass::Repairer,
             _ => return Err(invalid("invalid LKKEEP06 caller class")),
         };
         let mut identity = [0; 32];
-        body.copy_to_slice(&mut identity);
-        let keeper = KeeperId(body.get_u128());
+        context.copy_to_slice(&mut identity);
+        let keeper = KeeperId(context.get_u128());
         let mut key = [0; 32];
-        body.copy_to_slice(&mut key);
-        let idle_ms = body.get_u64();
-        let below_reserve = match body.get_u8() {
+        context.copy_to_slice(&mut key);
+        let idle_ms = context.get_u64();
+        let below_reserve = match context.get_u8() {
             0 => false,
             1 => true,
             _ => return Err(invalid("invalid LKKEEP06 reserve flag")),
@@ -502,7 +614,7 @@ mod keeper_kernel {
             idle_ms,
             below_reserve,
         };
-        let (request, certified) = codec::decode_wal_request(stream, body)?;
+        let (request, certified) = codec::decode_wal_request(stream, body.slice_ref(request))?;
         if matches!(request, KRequest::Fetch { .. } | KRequest::Observe { .. }) {
             return Err(invalid("LKKEEP06 WAL contains a read-only request"));
         }
@@ -542,7 +654,9 @@ mod keeper_kernel {
                 KRequest::Accept {
                     b,
                     start: 17,
-                    entries: Vec::new(),
+                    entries: vec![Entry::Record(kernel::Record::Payload(Bytes::from_static(
+                        b"logged payload",
+                    )))],
                     cut: 15,
                     floor: Lsn(4),
                 },
@@ -553,9 +667,8 @@ mod keeper_kernel {
                 KRequest::Discard { b },
             ];
             for request in requests {
-                let Entry06::Operation(bytes) = Entry06::decode(
-                    encode_operation(stream, request.clone(), None, ctx)?.freeze(),
-                )?
+                let Entry06::Operation(bytes) =
+                    Entry06::decode(Bytes::from(encode_operation(stream, &request, None, ctx)?))?
                 else {
                     unreachable!("encoded an operation")
                 };
@@ -679,6 +792,7 @@ mod keeper_kernel {
                     reserve: 1 << 18,
                     keeper,
                     key: [1; 32],
+                    learner_gaps: HashSet::new(),
                 },
                 |_, _| unreachable!(),
             )?;
@@ -713,5 +827,6 @@ mod keeper_kernel {
 pub use keeper_kernel::Caller;
 #[cfg(not(verus_keep_ghost))]
 pub(super) use keeper_kernel::{
-    AfterSync, KernelPlan, RoundInput, Work, apply_replayed, pending_leaf_budget, plan_round,
+    AfterSync, KernelPlan, RoundInput, Work, apply_replayed, chain_source, live_image, node_reply,
+    path_source, pending_leaf_budget, plan_round, read_source,
 };

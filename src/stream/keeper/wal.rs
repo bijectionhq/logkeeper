@@ -1227,7 +1227,7 @@ mod keeper06 {
         keeper::{
             gate::{Cover, Effect, Event},
             store_id::{StoreIdentity, StoreMount},
-            wal_replay::{Entry06, Replay06},
+            wal_replay::{Entry06, recover},
         },
         wire::{KeeperId, StreamId},
     };
@@ -1314,11 +1314,11 @@ mod keeper06 {
             &mut self,
             first: u64,
             known_gone: HashSet<StreamId>,
-            mut apply: impl FnMut(StreamId, Entry06) -> io::Result<()>,
+            apply: impl FnMut(StreamId, Entry06) -> io::Result<()>,
         ) -> io::Result<Vec<StreamId>> {
+            let latest = self.cover.sequence;
             let paths = segment_files(&self.segments, "seg")?;
             let ends = segment_files(&self.segments, "end")?;
-            let latest = self.cover.sequence;
             if !paths.contains_key(&first) {
                 return Err(invalid("LKKEEP06 checkpoint does not match the WAL"));
             }
@@ -1330,9 +1330,8 @@ mod keeper06 {
                     return Err(invalid("LKKEEP06 WAL durable end has no segment"));
                 }
             }
-            let mut replay = Replay06::with_gone(known_gone);
             let mut expected = Some(first);
-            for (&sequence, path) in paths.range(first..) {
+            let segments = paths.range(first..).map(|(&sequence, path)| {
                 if expected != Some(sequence) {
                     return Err(invalid("missing LKKEEP06 WAL segment"));
                 }
@@ -1349,8 +1348,9 @@ mod keeper06 {
                         "LKKEEP06 WAL length differs from its published end",
                     ));
                 }
-                replay.segment(BufReader::new(file), end, &mut apply)?;
-            }
+                Ok((BufReader::new(file), end))
+            });
+            let lost = recover(segments, known_gone, apply)?;
             // Never append to an old boot's torn tail or continue a partial entry.
             if self.file.metadata()?.len() > self.cover.end {
                 self.file.set_len(self.cover.end)?;
@@ -1359,8 +1359,6 @@ mod keeper06 {
             if self.cover.end != 0 {
                 self.roll(false)?;
             }
-            let mut lost = replay.discovered_loss().collect::<Vec<_>>();
-            lost.sort_unstable_by_key(|stream| stream.0);
             Ok(lost)
         }
 

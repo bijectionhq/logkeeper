@@ -195,6 +195,47 @@
         }
       ],
       "min_verified_functions": 0
+    },
+    "positions-can-regress": {
+      "defect": "let a plan move the publication target behind the current frontier",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/gate.rs",
+          "find": "s.stage != Stage::Ready || !cover_le(s.published, end) || !all_covered(held, end)",
+          "replace": "s.stage != Stage::Ready || !all_covered(held, end)"
+        },
+        {
+          "file": "src/stream/keeper/gate.rs",
+          "find": "            || !cover_published(\n                self.published.sequence,\n                self.published.end,\n                end.sequence,\n                end.end,\n            )\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_durable/laws.rs",
+          "function": "positions_monotone",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "logged-request-drops-byte": {
+      "defect": "drop the first request byte from the logged envelope",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/plan.rs",
+          "find": "    out.extend_from_slice(request);",
+          "replace": "    if !request.is_empty() {\n        out.extend_from_slice(&request[1..]);\n    }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/plan.rs",
+          "function": "encode_logged",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
     }
   }
 }

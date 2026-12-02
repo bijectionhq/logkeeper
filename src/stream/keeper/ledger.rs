@@ -947,7 +947,7 @@ mod tests {
 pub(super) fn may_discard(through: u64, leaves_durable: u64) -> bool {
     super::plan::leaves_cover(through, leaves_durable)
 }
-pub(super) use keeper06::{LEAF_WORD, LeafFill, Ledger06};
+pub(super) use keeper06::{LEAF_WORD, LeafCoverage, LeafFill, Ledger06};
 
 mod keeper06 {
     use std::{
@@ -973,6 +973,12 @@ mod keeper06 {
 
     pub(in crate::stream::keeper) struct Ledger06 {
         root: PathBuf,
+    }
+
+    pub(in crate::stream::keeper) enum LeafCoverage {
+        Complete,
+        Missing { through: u64 },
+        Damaged,
     }
 
     impl Ledger06 {
@@ -1018,32 +1024,50 @@ mod keeper06 {
             Ok(position)
         }
 
+        #[cfg(test)]
         pub fn compare(
             &self,
             stream: StreamId,
             leaves: impl IntoIterator<Item = [u8; 32]>,
         ) -> io::Result<bool> {
+            Ok(matches!(
+                self.coverage(stream, leaves)?,
+                LeafCoverage::Complete
+            ))
+        }
+
+        pub fn coverage(
+            &self,
+            stream: StreamId,
+            leaves: impl IntoIterator<Item = [u8; 32]>,
+        ) -> io::Result<LeafCoverage> {
             let mut leaves = leaves.into_iter().peekable();
             if leaves.peek().is_none() {
-                return Ok(true);
+                return Ok(LeafCoverage::Complete);
             }
             let mut file = match File::open(self.path(stream)) {
                 Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(LeafCoverage::Missing { through: 0 });
+                }
                 Err(error) => return Err(error),
             };
             for (position, leaf) in (1..).zip(leaves) {
                 let mut word = [0; LEAF_WORD as usize];
                 match file.read_exact(&mut word) {
                     Ok(()) => (),
-                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Ok(LeafCoverage::Missing {
+                            through: position - 1,
+                        });
+                    }
                     Err(error) => return Err(error),
                 }
                 if word != encode_leaf_word(stream, position, &leaf) {
-                    return Ok(false);
+                    return Ok(LeafCoverage::Damaged);
                 }
             }
-            Ok(true)
+            Ok(LeafCoverage::Complete)
         }
     }
 
