@@ -54,6 +54,13 @@ pub enum CreateDecision {
     Same,
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq, Hash))]
+pub enum Holder {
+    Session(u128),
+    Custody(u128),
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (sealed matches Some((e, p)) && e == epoch && p == proposal)
 ))]
@@ -519,6 +526,70 @@ pub(crate) fn matches_page(from: u64, expected: &[&[u8]], reported: &[(u64, &[u8
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == match (epoch, custody) {
+        (None, None) => true,
+        (Some(epoch), Some(custody)) => exists|i: int|
+            0 <= i < seals@.len()
+                && (#[trigger] seals@[i]).0 == epoch
+                && (seals@[i].1 matches Holder::Custody(_)) == custody,
+        _ => false,
+    },
+))]
+pub(crate) fn witnessed_seal(
+    seals: &[(u64, Holder)],
+    epoch: Option<u64>,
+    custody: Option<bool>,
+) -> bool {
+    let (Some(requested_epoch), Some(requested_custody)) = (epoch, custody) else {
+        return epoch.is_none() && custody.is_none();
+    };
+    let mut index = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= seals@.len(),
+            epoch == Some(requested_epoch),
+            custody == Some(requested_custody),
+            forall|i: int| 0 <= i < index ==>
+                (#[trigger] seals@[i]).0 != requested_epoch
+                    || (seals@[i].1 matches Holder::Custody(_)) != requested_custody,
+        decreases seals@.len() - index,
+    ))]
+    while index < seals.len() {
+        let (sealed_epoch, holder) = seals[index];
+        if sealed_epoch == requested_epoch
+            && matches!(holder, Holder::Custody(_)) == requested_custody
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(seals@[index as int].0 == requested_epoch);
+                assert((seals@[index as int].1 matches Holder::Custody(_)) == requested_custody);
+                assert(exists|i: int|
+                    0 <= i < seals@.len()
+                        && (#[trigger] seals@[i]).0 == requested_epoch
+                        && (seals@[i].1 matches Holder::Custody(_)) == requested_custody);
+            }
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == (old(seals)@.len() == 0 || old(seals)@[old(seals)@.len() as int - 1].0 < epoch),
+        final(seals)@ == if out { old(seals)@.push((epoch, holder)) } else { old(seals)@ },
+))]
+pub(crate) fn install_seal(seals: &mut Vec<(u64, Holder)>, epoch: u64, holder: Holder) -> bool {
+    let len = seals.len();
+    if len != 0 && seals[len - 1].0 >= epoch {
+        return false;
+    }
+    seals.push((epoch, holder));
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (from < witnessed && witnessed <= committed),
 ))]
 pub(crate) fn permits_trimmed(from: u64, witnessed: u64, committed: u64) -> bool {
@@ -528,11 +599,11 @@ pub(crate) fn permits_trimmed(from: u64, witnessed: u64, committed: u64) -> bool
 #[cfg(not(verus_keep_ghost))]
 mod model {
     use super::{
-        CommittedLog, CreateDecision, EndDecision, SealDecision, TrimDecision, advances_floor,
-        append_last, append_state_refusals, arg_ok, committed, decide_create, decide_end,
-        decide_seal, decide_trim, finish_success, holds, identical, matches_page, overlap_count,
-        page_count, permits_linear_view, permits_retained, permits_trimmed, quota_admits,
-        same_bytes, shadow_bounds,
+        CommittedLog, CreateDecision, EndDecision, Holder, SealDecision, TrimDecision,
+        advances_floor, append_last, append_state_refusals, arg_ok, committed, decide_create,
+        decide_end, decide_seal, decide_trim, finish_success, holds, identical, install_seal,
+        matches_page, overlap_count, page_count, permits_linear_view, permits_retained,
+        permits_trimmed, quota_admits, same_bytes, shadow_bounds, witnessed_seal,
     };
     use crate::next::{
         Epoch, Guard, JournalError, Lsn, MAX_APPEND_RECORDS, Mode, Page, Result, StreamId, Tenure,
@@ -545,12 +616,6 @@ mod model {
     pub struct Session {
         pub proposal: u128,
         pub may_write: bool,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Holder {
-        Session(u128),
-        Custody(u128),
     }
 
     impl Holder {
@@ -636,7 +701,7 @@ mod model {
     pub struct Live {
         log: CommittedLog<(Epoch, Bytes)>,
         floor: Lsn,
-        seals: Vec<(Epoch, Holder)>,
+        seals: Vec<(u64, Holder)>,
         ended: Option<Lsn>,
         retained: u64,
     }
@@ -655,12 +720,14 @@ mod model {
         }
 
         pub fn sealed(&self) -> Option<(Epoch, Holder)> {
-            self.seals.last().copied()
+            self.seals
+                .last()
+                .map(|&(epoch, holder)| (Epoch(epoch), holder))
         }
 
         #[cfg(feature = "conformance")]
         pub(crate) fn was_sealed(&self, epoch: Epoch, holder: Holder) -> bool {
-            self.seals.contains(&(epoch, holder))
+            self.seals.contains(&(epoch.0, holder))
         }
 
         pub fn page(&self, from: Lsn, max: usize) -> Page {
@@ -901,13 +968,11 @@ mod model {
             return false;
         };
         match delta {
-            Delta::Sealed(epoch, holder) if live.sealed().is_none_or(|(e, _)| epoch > e) => {
-                live.seals.push((epoch, holder));
-            }
+            Delta::Sealed(epoch, holder) => return install_seal(&mut live.seals, epoch.0, holder),
             Delta::Appended(at, records) => {
                 if !records.iter().all(|(epoch, _)| {
                     live.seals
-                        .binary_search_by_key(epoch, |(e, _)| *e)
+                        .binary_search_by_key(&epoch.0, |(e, _)| *e)
                         .is_ok_and(|index| live.seals[index].1.tenure() == Tenure::Writer)
                 }) {
                     return false;
@@ -930,7 +995,12 @@ mod model {
                 live.retained -= removed;
                 live.floor = floor;
             }
-            Delta::Ended(size) if live.ended.is_none() && size == live.head() => {
+            Delta::Ended(size)
+                if matches!(
+                    decide_end(true, live.ended.map(|size| size.0), size.0, live.head().0),
+                    EndDecision::Install
+                ) =>
+            {
                 live.ended = Some(size);
             }
             _ => return false,
@@ -998,14 +1068,11 @@ mod model {
                         return false;
                     }
                 }
-                match (reported.epoch, reported.tenure) {
-                    (None, None) => true,
-                    (Some(epoch), Some(tenure)) => live
-                        .seals
-                        .iter()
-                        .any(|(e, holder)| *e == epoch && holder.tenure() == tenure),
-                    _ => false,
-                }
+                witnessed_seal(
+                    &live.seals,
+                    reported.epoch.map(|epoch| epoch.0),
+                    reported.tenure.map(|tenure| tenure == Tenure::Custody),
+                )
             }
             (Obs::Read(from, _), Err(JournalError::Trimmed { floor })) => {
                 permits_trimmed(from.0, floor.0, live.floor.0)

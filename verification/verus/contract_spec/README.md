@@ -7,9 +7,11 @@ checker use those functions.
 The laws cover same-epoch ownership, byte equality with the original epoch,
 single-record limits, termination, the monotone floor and genesis reuse.
 They prove that a successful log append adds a contiguous suffix, an ended
-log keeps its prefix, observations select the exact committed slice for
-their reported cut, and a refusal prevents a success effect. The quota
-fold relates the batch byte total to every successive prefix.
+log keeps its prefix, and a refusal prevents a success effect. A page
+matches the committed positions and bytes for its reported cut. An
+acknowledged view reports an epoch and tenure witnessed by its seal
+history, or omits both. The quota fold relates the batch byte total to
+every successive prefix.
 
 ```sh
 python3 verification/verus/run.py --verus "$LK_TOOLS/verus" contract_spec

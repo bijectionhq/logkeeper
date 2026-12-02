@@ -9,6 +9,9 @@
 | `contract/src/spec.rs` | `decide_trim` | `Logkeeper.Contract.Spec.Scalar.decideTrim` | Equivalence |
 | `contract/src/spec.rs` | `decide_end` | `Logkeeper.Contract.Spec.Scalar.decideEnd` | Equivalence |
 | `contract/src/spec.rs` | `decide_create` | `Logkeeper.Contract.Spec.Scalar.decideCreate` | Equivalence |
+| `contract/src/spec.rs` | `matches_page` | — | Verus law |
+| `contract/src/spec.rs` | `witnessed_seal` | — | Verus law |
+| `contract/src/spec.rs` | `install_seal` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `seal_does_not_transfer_an_epoch` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `reseal_retains_the_ballot` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `retry_requires_original_epoch` | — | Verus law |
