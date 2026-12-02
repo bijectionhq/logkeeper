@@ -102,6 +102,15 @@ impl Writer {
     /// Read an exact historical prefix from two governing voters, including
     /// when their current promises differ. This is separate from fresh head.
     pub async fn historical_published_cut(&self, stream: StreamId) -> Result<HistoricalPublishedCut> {
+        self.witnessed_prefix(stream, true).await
+    }
+
+    /// Certify the published prefix for read-only replay while voters hold a later accepted tail.
+    pub async fn historical_read_cut(&self, stream: StreamId) -> Result<HistoricalPublishedCut> {
+        self.witnessed_prefix(stream, false).await
+    }
+
+    async fn witnessed_prefix(&self, stream: StreamId, settled: bool) -> Result<HistoricalPublishedCut> {
         let known = self.chain_of(stream).await?;
         let mut calls = FuturesUnordered::from_iter(known.ensemble.iter().copied().map(|keeper| async move {
             let (view, share) = futures::join!(
@@ -123,10 +132,8 @@ impl Writer {
             if share.keeper != keeper
                 || tree.stream != stream
                 || tree.size != view.head.0
-                || view.head != view.tail
-                || tree.link != known.head
                 || tree.link != view.chain_head
-                || view.chain_head != view.chain_tail
+                || (settled && (view.head != view.tail || tree.link != known.head || view.chain_head != view.chain_tail))
             {
                 continue;
             }
@@ -136,7 +143,7 @@ impl Writer {
                 first_retained: retained.floor,
                 bookmark: retained.bookmark,
                 replay: retained.replay.filter(|mark| mark.covers(retained.floor, view.head)),
-                retained_bytes: view.retained_bytes,
+                retained_bytes: if settled { view.retained_bytes } else { None },
             };
             witnesses.push((prefix, *tree, share.clone()));
         }

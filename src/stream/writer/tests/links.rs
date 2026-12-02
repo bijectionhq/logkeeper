@@ -232,6 +232,11 @@ async fn closing_a_managed_stream_ends_the_grant_without_changing_the_final_writ
         restarted.change_grant(&cut, 2, GrantChange::Acquire { elapsed: 101, expires: 200, handoff: None }).await,
         Err(JournalError::Conflict { head }),
     );
+    let cut = source.stabilize(stream).await.unwrap();
+    assert_eq!(
+        source.change_grant(&cut, 1, GrantChange::Renew { expires: 100 }).await,
+        Ok(GrantOutcome::Applied(before_close.grant())),
+    );
     let reaper = cluster.journal(CLOSER).unwrap();
     reaper.delete(stream).await.unwrap();
     assert_eq!(reaper.head(stream).await, Err(JournalError::Deleted));

@@ -4,7 +4,7 @@ use journal_contract::{Epoch, JournalError, Lsn, Result, StreamId};
 
 use crate::stream::proposer::{
     driver,
-    recovery::{CloseIntent, Election, SyncLane, floor_reply, floor_request, recover_request},
+    recovery::{Adoption, CloseIntent, Election, SyncLane, floor_reply, floor_request, recover_request},
 };
 use crate::stream::wire::Transport;
 
@@ -27,7 +27,7 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option
         io.transport.identity().clone(),
         io.proposal,
         chain_head,
-    ).managed(stabilize);
+    ).managed(stabilize || close.is_some());
     let mut recovery =
         match driver::run(&*io.transport, election.clone(), Some(driver::RPC_TIMEOUT)).await? {
             Chosen::History(recovery) => recovery,
@@ -38,9 +38,13 @@ pub(super) async fn choose(io: &Io, stream: &Stream, epoch: Epoch, close: Option
     let mut asked: Vec<KeeperId> = stream.ensemble().to_vec();
     loop {
         let (links, tip) = adopted(io, &recovery, stream).await?;
-        let close_now = close.filter(|selection| selection.matches(recovery.tail(), recovery.retained.floor))
-            .map(|selection| CloseIntent { destination: selection.destination });
-        recovery.adopt(links, tip, close_now, stabilize)?;
+        let adoption = match close {
+            Some(selection) => Adoption::Close(selection.matches(recovery.tail(), recovery.retained.floor)
+                .then_some(CloseIntent { destination: selection.destination })),
+            None if stabilize => Adoption::Stabilize,
+            None => Adoption::LegacySeal,
+        };
+        recovery.adopt(links, tip, adoption)?;
         let named = recovery.named(stream.ensemble());
         if recovery.quorate(&named) {
             return Ok(Chosen::History(recovery));

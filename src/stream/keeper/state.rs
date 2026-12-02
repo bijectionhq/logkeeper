@@ -598,7 +598,7 @@ pub(super) fn decide(
         && match request {
             Request::Seal { .. } => state.chain.as_ref().and_then(Chain::grant).is_some(),
             Request::Prepare { epoch, .. } => epoch.0 == 0 || state.opening_namespace()
-                || state.chain.as_ref().is_none_or(|chain| chain.journal() || chain.closed_cut().is_some() && chain.grant().is_none()),
+                || state.chain.as_ref().is_none_or(Chain::journal),
             _ => false,
         }
     {
