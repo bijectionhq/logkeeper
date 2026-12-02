@@ -235,6 +235,7 @@ from the table.
 | `end-then-repair` | A writer tries to end a one-record stream at its head or at a wrong size. A custody seal and move repair the ended stream, a later Writer seal preserves the terminal size, and trim removes the body. The probe tries a new record and a second `End`. A separate append with a gap on the ended stream exercises both legal refusals. |
 | `five-keeper-2-2-1` | A learner can replace one slot in a five-voter ensemble. TLC tests a valid 2-2-1 assignment, a 1-3-1 proposal, every single-zone outage, and every set of up to two individual voter losses. The valid assignment can commit a further record after any of these outages. |
 | `ballot-promises` | Three keepers hold different promises. The model varies same-epoch changes to proposal, tenure, and identity, followed by accept probes and a fencing quorum. It also checks the custody quiet threshold, a retry, a fresh learner's promise, and a custody record attempt. |
+| `guarded-seal` | A contender observes a quiet quorum, then the holder publishes on an intersecting quorum. The intersecting keeper refuses the contender until its requested Writer interval elapses. TLC uses intervals on both sides of the Custody threshold and checks that the eventual seal preserves the intervening record. |
 | `leaves-below-floor` | A Writer trims one record to a leaf and sends floor and history to a learner. TLC explores complete material and a missing leaf. Only the complete transfer can release an admission acknowledgement and permit the move. |
 | `stale-reader-after-move` | Linearizable and Acknowledged reads start on the original ensemble after two moves. Any observed accepted link can name another majority. Views use publication cuts, and the Acknowledged view can be verified by a current quorum using its retained leaves. |
 | `stale-discard` | A removed member has accepted its re-admission, with its published cut still showing the earlier removal. The delayed discard is refused. A discard of the member actually removed by the accepted log succeeds. |
@@ -252,6 +253,11 @@ quorum with the matching published prefix and leaves. The fairness model starts
 after GST and abstracts the learner timeout as a continuously enabled expiry
 action. Each temporal control removes fairness from one action and checks one
 temporal property.
+
+A guarded Writer promise uses the requested quiet interval. Custody uses the
+genesis interval. A fresh keeper and an identical ballot retry pass the
+quiet check. While the Writer guard blocks a higher ballot, the keeper
+returns `Busy` and preserves its promise. See the [joint RTDB decision](../kernel/DECISIONS.md#joint-decisions-with-rtdb-2026-12-02-rtdb-kernel-design-b9-applied-as-recommended).
 
 
 ## Shared checkpoint boundary and append latency

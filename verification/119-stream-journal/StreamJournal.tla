@@ -1115,10 +1115,22 @@ KEmpty(life,key) == KImage(life,key,KNone,<<>>,0)
 KLive(h,cut) == KImage("Live",1,KW1,h,cut)
 KCut(p) == KPrefix(p.log,p.cut)
 KQuiet == 2
+KGuardNone == [kind |-> "None", ms |-> 0]
+KGuardQuiet(ms) == [kind |-> "Quiet", ms |-> ms]
 KRole(b) == IF b.tenure = "Writer" THEN "writer" ELSE "repairer"
 KAuthorized(b,identity,role) == b.identity = identity /\ KRole(b) = role
 KFenceAllows(p,b) == p.promised.epoch < b.epoch \/ p.promised = b
-KPReply(p,b,identity,role) ==
+KGuardAllows(p,b,guard) ==
+    \/ p.promised = KNone
+    \/ p.promised = b /\
+          (Fault # "guarded-retry-waits" \/ b.tenure # "Writer" \/ guard.kind = "None")
+    \/ IF b.tenure = "Custody"
+       THEN p.idle >= KQuiet \/ Fault = "no-quiet-guard"
+       ELSE \/ guard.kind = "None"
+            \/ p.idle >= IF Fault = "writer-raises-guard" THEN Max(KQuiet,guard.ms) ELSE guard.ms
+            \/ Fault = "writer-ignores-guard"
+            \/ Fault = "writer-clips-guard" /\ p.idle >= KQuiet
+KPReply(p,b,identity,role,guard) ==
     CASE p.life # "Live" ->
             IF Fault = "departed-promises" /\ p.life \in {"Departed","Gone"}
             THEN "Promised" ELSE p.life
@@ -1127,15 +1139,15 @@ KPReply(p,b,identity,role) ==
            (Fault = "promise-ignores-proposal" /\ [b EXCEPT !.proposal = p.promised.proposal] = p.promised) \/
            (Fault = "promise-ignores-tenure" /\ [b EXCEPT !.tenure = p.promised.tenure] = p.promised) \/
            (Fault = "promise-ignores-identity" /\ [b EXCEPT !.identity = p.promised.identity] = p.promised)) -> "Fenced"
-      [] ~(p.promised = KNone \/ p.promised = b \/ b.tenure = "Writer" \/
-           p.idle >= KQuiet \/ Fault = "no-quiet-guard") -> "Active"
+      [] ~KGuardAllows(p,b,guard) -> IF b.tenure = "Custody" THEN "Active" ELSE "Busy"
       [] OTHER -> "Promised"
-KPromise(p,b,identity,role) ==
-    IF KPReply(p,b,identity,role) # "Promised" THEN p
+KPromise(p,b,identity,role,guard) ==
+    IF KPReply(p,b,identity,role,guard) # "Promised" THEN p
     \* Incorrectly granting an empty promise also installs an empty voting lane.
     ELSE IF p.life # "Live" THEN [KEmpty("Live",p.key) EXCEPT !.promised = b]
     ELSE [p EXCEPT !.promised = b, !.idle = 0]
-KPromiseFor(p,b) == KPromise(p,b,b.identity,KRole(b))
+KPromiseFor(p,b) == KPromise(p,b,b.identity,KRole(b),KGuardNone)
+KPReplyFor(p,b) == KPReply(p,b,b.identity,KRole(b),KGuardNone)
 
 KJoinReply(k,p,create) ==
     CASE p.life = "Gone" -> "Gone"
@@ -1240,6 +1252,8 @@ KernelInit ==
            ks = KState([k \in KIds |-> IF k = 5 THEN KEmpty("Absent",1)
                      ELSE KLive(Append(KMovedOnce,KMove(KReturn)),Len(KMovedOnce))],
                      {KMovedOnce,Append(KMovedOnce,KMove(KReturn))},"")
+      [] Scenario = "guarded-seal" ->
+           \E mode \in {"shorter","longer"} : ks = [KStart(KOld) EXCEPT !.route = mode]
       [] OTHER -> ks = KStart(KOld)
 
 KNamed(w,reports) ==
@@ -1260,7 +1274,7 @@ KCollectSeal ==
     /\ \E k \in KTargets(kernel,kernel.promises) \ kernel.seen :
           LET p == kernel.nodes[k] q == KPromiseFor(p,KW2)
           IN ks' = [kernel EXCEPT !.seen = @ \cup {k}, !.nodes[k] = q,
-               !.promises = IF KPReply(p,KW2,KW2.identity,KRole(KW2)) = "Promised"
+               !.promises = IF KPReplyFor(p,KW2) = "Promised"
                             THEN @ \cup {k} ELSE @]
 KLocateSeal ==
     /\ kernel.pc = 0 /\ ~kernel.located
@@ -1428,7 +1442,7 @@ KBallotNext ==
         \E b \in {KOtherProposal,KOtherTenure,KOtherIdentity} :
            LET p == [kernel.nodes[1] EXCEPT !.idle = KQuiet] q == KPromiseFor(p,b)
            IN KGo([kernel EXCEPT !.nodes[1] = q, !.before = p, !.after = q,
-                    !.reply = KPReply(p,b,b.identity,KRole(b))],2)
+                    !.reply = KPReplyFor(p,b)],2)
       [] kernel.pc = 2 ->
         \E b \in {KW2,KOtherProposal,KOtherTenure} :
            LET identity == IF b = KW2 THEN "other" ELSE b.identity
@@ -1438,27 +1452,67 @@ KBallotNext ==
       [] kernel.pc = 3 ->
         LET p == kernel.nodes[1] q == kernel.nodes[2]
         IN /\ KQuorum({1,2},KGen)
-           /\ KPReply(p,KW1,KW1.identity,KRole(KW1)) = "Fenced"
-           /\ KPReply(q,KW1,KW1.identity,KRole(KW1)) = "Fenced"
+           /\ KPReplyFor(p,KW1) = "Fenced"
+           /\ KPReplyFor(q,KW1) = "Fenced"
            /\ KGo([kernel EXCEPT !.promise = IF Fault = "fence-echoes-request" THEN KW1
                          ELSE IF p.promised.epoch > q.promised.epoch THEN p.promised ELSE q.promised],4)
       [] kernel.pc = 4 ->
         LET p == [kernel.nodes[1] EXCEPT !.idle = KQuiet-1] q == KPromiseFor(p,KC3)
         IN KGo([kernel EXCEPT !.before = p, !.after = q, !.nodes[1] = q,
-                  !.reply = KPReply(p,KC3,KC3.identity,KRole(KC3))],5)
+                  !.reply = KPReplyFor(p,KC3)],5)
       [] kernel.pc = 5 ->
         LET p == [kernel.nodes[1] EXCEPT !.idle = KQuiet] q == KPromiseFor(p,KC3)
         IN KGo([kernel EXCEPT !.nodes[1] = q],6)
       [] kernel.pc = 6 ->
         LET p == kernel.nodes[1] learner == KJoin(4,kernel.nodes[4],FALSE)
-        IN /\ KPReply(p,KC3,KC3.identity,KRole(KC3)) = "Promised"
-           /\ KPReply(learner,KC3,KC3.identity,KRole(KC3)) = "Promised"
+        IN /\ KPReplyFor(p,KC3) = "Promised"
+           /\ KPReplyFor(learner,KC3) = "Promised"
            /\ KGo([kernel EXCEPT !.nodes[4] = KPromiseFor(learner,KC3)],7)
       [] kernel.pc = 7 ->
         LET h == Append(Append(KOld,KSeal(KC3)),KRecord(2))
         IN KGo([kernel EXCEPT !.reply =
                   IF KAccepts(kernel.nodes[1],KC3,KC3.identity,KRole(KC3),h)
                   THEN "Accepted" ELSE "Refused"],8)
+      [] OTHER -> FALSE
+
+\* The append quorum intersects the contender's earlier quiet round at 2.
+\* The request can ask for less or more time than the custody interval.
+KWriterGuard == KGuardQuiet(IF kernel.route = "shorter" THEN KQuiet-1 ELSE KQuiet+2)
+KGuardedReply(p) == KPReply(p,KW2,KW2.identity,KRole(KW2),KWriterGuard)
+KGuardedPromise(p) == KPromise(p,KW2,KW2.identity,KRole(KW2),KWriterGuard)
+KGuardedSealNext ==
+    CASE kernel.pc = 0 ->
+        LET n == [k \in KIds |-> [kernel.nodes[k] EXCEPT !.idle = KWriterGuard.ms]]
+        IN KGo([kernel EXCEPT !.nodes = n, !.seen = {2,3}],1)
+      [] kernel.pc = 1 ->
+        LET h == Append(KOld,KRecord(2))
+            w == KBatch(kernel,KW1,h,{1,2},Len(KOld),1)
+            pub == KPublish(w,KW1,h,{1,2},1)
+        IN /\ KPublished(pub,h,{1,2})
+           /\ KGo([pub EXCEPT !.result = h],2)
+      [] kernel.pc = 2 ->
+        LET p == [kernel.nodes[2] EXCEPT !.idle = KWriterGuard.ms-1]
+            q == kernel.nodes[3]
+        IN KGo([kernel EXCEPT !.nodes[2] = KGuardedPromise(p),
+                   !.nodes[3] = KGuardedPromise(q), !.reply = KGuardedReply(p),
+                   !.promises = {k \in kernel.seen : KGuardedReply(IF k = 2 THEN p ELSE q) = "Promised"}],3)
+      [] kernel.pc = 3 ->
+        LET p == [kernel.nodes[2] EXCEPT !.idle = KWriterGuard.ms]
+        IN KGo([kernel EXCEPT !.nodes[2] = KGuardedPromise(p), !.reply = KGuardedReply(p),
+                   !.promises = IF KGuardedReply(p) = "Promised" THEN @ \cup {2} ELSE @],4)
+      [] kernel.pc = 4 ->
+        /\ KQuorum(kernel.promises,KGen)
+        /\ \E k \in kernel.promises :
+               LET h == Append(kernel.nodes[k].log,KSeal(KW2))
+                   w == KBatch(kernel,KW2,h,kernel.promises,Len(KOld),1)
+                   pub == KPublish(w,KW2,h,kernel.promises,1)
+               IN /\ \A j \in kernel.promises : KRankLE(kernel.nodes[j],kernel.nodes[k])
+                  /\ KPublished(pub,h,kernel.promises)
+                  /\ KGo([pub EXCEPT !.issued = h],5)
+      [] kernel.pc = 5 ->
+        LET learner == KJoin(4,kernel.nodes[4],FALSE)
+        IN KGo([kernel EXCEPT !.nodes[4] = KGuardedPromise(learner),
+                   !.reply = KGuardedReply(kernel.nodes[2])],6)
       [] OTHER -> FALSE
 
 KWipeNext ==
@@ -1516,6 +1570,7 @@ KernelNext ==
       [] Scenario = "end-then-repair" -> KEndNext
       [] Scenario = "five-keeper-2-2-1" -> KZoneNext
       [] Scenario = "ballot-promises" -> KBallotNext
+      [] Scenario = "guarded-seal" -> KGuardedSealNext
       [] Scenario = "leaves-below-floor" -> KLeafNext
       [] Scenario = "stale-reader-after-move" -> KObserveNext
       [] Scenario = "stale-discard" -> KDiscardNext
@@ -1564,6 +1619,17 @@ KernelFenceWitnessed ==
 KernelCustodyQuiet ==
     kernel.pc = 5 => kernel.reply = "Active" /\ kernel.before = kernel.after
 KernelCustodyConfined == kernel.pc = 8 => kernel.reply = "Refused"
+KernelGuardedWriterNotFenced ==
+    kernel.pc = 3 =>
+        /\ kernel.reply = "Busy"
+        /\ kernel.nodes[2].promised = KW1
+        /\ ~KQuorum(kernel.promises,KGen)
+        /\ KQuorum({k \in KIds : kernel.nodes[k].promised = KW1},KGen)
+KernelGuardedReady ==
+    kernel.pc = 4 => kernel.reply = "Promised" /\ KQuorum(kernel.promises,KGen)
+KernelGuardedSealCovers == kernel.pc >= 5 => Prefix(kernel.result,kernel.issued)
+KernelGuardedRetry ==
+    kernel.pc = 6 => kernel.reply = "Promised" /\ kernel.nodes[4].promised = KW2
 KernelJoinerHoldsHistory ==
     (kernel.pc = 3 /\ kernel.reply = "Accepted") \/ kernel.pc = 4 =>
         /\ Prefix(KOld,kernel.nodes[4].log)
@@ -1605,6 +1671,12 @@ NoKernelZoneMove ==
 NoKernelFullBallot ==
     ~(kernel.pc = 8 /\ kernel.promise = KC3 /\ kernel.nodes[3].promised.epoch = KC3.epoch+1 /\
       kernel.nodes[1].promised = KC3 /\ kernel.nodes[4].promised = KC3)
+KGuardedSealReturned ==
+    /\ kernel.pc = 6 /\ kernel.issued = Append(kernel.result,KSeal(KW2))
+    /\ KPublished(kernel,kernel.issued,kernel.promises)
+    /\ kernel.reply = "Promised" /\ kernel.nodes[4].promised = KW2
+NoKernelShortGuardSeal == ~(kernel.route = "shorter" /\ KGuardedSealReturned)
+NoKernelLongGuardSeal == ~(kernel.route = "longer" /\ KGuardedSealReturned)
 NoKernelLeafMove ==
     ~(kernel.pc = 4 /\ kernel.issued \in kernel.committed /\
       kernel.nodes[4].floor = 2 /\ KLeafSet(KOld,1,1) \subseteq kernel.nodes[4].leaves)
