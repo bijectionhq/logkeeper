@@ -4603,6 +4603,69 @@ theorem initial_committed_empty {g : Genesis} {history : List (Entry Payload)}
   obtain ⟨_, _, ⟨_, ⟨_, recorded, _⟩, _⟩, _⟩ := quorum_overlap quorum quorum
   exact List.not_mem_nil recorded
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+/-- When a new delivery is needed for a choice, it is a durable vote for
+some prefix of that choice. Prior choices can use all of their old votes. -/
+theorem choice_depends_on_new_vote {g : Genesis} {s t : System Payload} {receipt : Delivery Payload}
+    (added : ∀ delivery ∈ t.delivered, delivery ∈ s.delivered ∨ delivery = receipt)
+    {ballot : Ballot} {history : List (Entry Payload)} (chosen : Chosen g t ballot history) :
+    Chosen g s ballot history ∨ ∃ b log prefixCut, prefixCut <+: history ∧ 0 < prefixCut.length ∧
+      prefixCut <+: log ∧ DeliveryVoteAt receipt receipt.message.context.keeper b log := by
+  classical
+  induction chosen with
+  | empty ballot => exact .inl (.empty ballot)
+  | @extend _ current basis entry _ ordered supports prior =>
+      rcases prior with oldPrefix | ⟨b, log, prefixCut, included, nonempty, holds, voted⟩
+      · by_cases used : ∃ b log prefixCut, prefixCut <+: basis ++ [entry] ∧ 0 < prefixCut.length ∧
+            prefixCut <+: log ∧ DeliveryVoteAt receipt receipt.message.context.keeper b log
+        · exact .inr used
+        · refine .inl (.extend oldPrefix ordered fun ensemble named => ?_)
+          apply (supports ensemble named).mono
+          intro member _ witness
+          obtain ⟨log, ⟨delivery, seen, voted⟩, stores⟩ := witness
+          rcases added delivery seen with earlier | rfl
+          · exact ⟨log, ⟨delivery, earlier, voted⟩, stores⟩
+          · exact False.elim (used ⟨current, log, basis ++ [entry], List.prefix_rfl, by simp, stores, rfl, voted.2⟩)
+      · exact .inr ⟨b, log, prefixCut, included.trans (List.prefix_append _ _), nonempty, holds, voted⟩
+
+theorem Next.new_commit_from_vote {g : Genesis} {s t : System Payload} {history : List (Entry Payload)}
+    (step : Next g s t) (fresh : ¬ Committed g s history) (committed : Committed g t history) :
+    ∃ (message : Message Payload) (ballot : Ballot) (log prefixCut : List (Entry Payload)),
+      message ∈ s.net ∧ t = s.deliver message ∧ prefixCut <+: history ∧ 0 < prefixCut.length ∧ prefixCut <+: log ∧
+      DeliveryVoteAt (Delivery.step message (s.images message.context.keeper)) message.context.keeper ballot log := by
+  obtain ⟨current, chosen⟩ := committed
+  have preserved (same : t.delivered = s.delivered) : False :=
+    fresh ⟨current, chosen_of_deliveries (fun _ found => same ▸ found) chosen⟩
+  cases step <;> try exact False.elim (preserved rfl)
+  rename_i message pending
+  let receipt := Delivery.step message (s.images message.context.keeper)
+  have added : ∀ delivery ∈ (s.deliver message).delivered, delivery ∈ s.delivered ∨ delivery = receipt := fun _ seen =>
+    (List.mem_cons.mp seen).symm
+  rcases choice_depends_on_new_vote added chosen with earlier | ⟨ballot, log, prefixCut, prefixOf, positive, holds, vote⟩
+  · exact False.elim (fresh ⟨current, earlier⟩)
+  · exact ⟨message, ballot, log, prefixCut, pending, rfl, prefixOf, positive, holds, vote⟩
+
+theorem Steps.first_commit_vote {g : Genesis} {s t : System Payload} {history : List (Entry Payload)}
+    (steps : Steps g s t) (fresh : ¬ Committed g s history) (committed : Committed g t history) :
+    ∃ (before : System Payload) (message : Message Payload) (ballot : Ballot) (log prefixCut : List (Entry Payload)),
+      Steps g s before ∧ ¬ Committed g before history ∧ message ∈ before.net ∧
+      Committed g (before.deliver message) history ∧ Steps g (before.deliver message) t ∧
+      prefixCut <+: history ∧ 0 < prefixCut.length ∧ prefixCut <+: log ∧
+      DeliveryVoteAt (Delivery.step message (before.images message.context.keeper)) message.context.keeper ballot log := by
+  classical
+  induction steps with
+  | refl => exact False.elim (fresh committed)
+  | @next prior _ elapsed edge ih =>
+      by_cases wasCommitted : Committed g prior history
+      · obtain ⟨before, message, ballot, log, prefixCut, toBefore, notYet, pending, chosen, after, cut, positive, held, vote⟩ :=
+          ih wasCommitted
+        exact ⟨before, message, ballot, log, prefixCut, toBefore, notYet, pending, chosen, .next after edge,
+          cut, positive, held, vote⟩
+      · obtain ⟨message, ballot, log, prefixCut, pending, rfl, cut, positive, held, vote⟩ :=
+          edge.new_commit_from_vote wasCommitted committed
+        exact ⟨prior, message, ballot, log, prefixCut, elapsed, wasCommitted, pending, committed, .refl _,
+          cut, positive, held, vote⟩
+
 theorem committed_tip_of_same_deliveries {g : Genesis} {s t : System Payload}
     (before : Reachable g s) (after : Reachable g t) (same : s.delivered = t.delivered) :
     committedTip before = committedTip after := by

@@ -3800,6 +3800,32 @@ theorem DriverTimeline.first_commit_has_new_delivery {g : Genesis} (timeline : D
   rw [← equal] at present
   exact Nat.not_lt_of_ge absent present
 
+/-- Entering a new committed index in the driver requires an atomic keeper
+acceptance on that event's projected execution. -/
+theorem DriverTimeline.first_commit_receipt {g : Genesis} (timeline : DriverTimeline g Payload)
+    {position index : Nat} (inside : position < timeline.stop)
+    (absent : (timeline.tipAt position (Nat.le_of_lt inside)).length ≤ index)
+    (present : index < (timeline.tipAt (position + 1) inside).length) :
+    let history := (timeline.tipAt (position + 1) inside).take (index + 1)
+    ∃ (before : System Payload) (message : Message Payload) (ballot : Ballot) (log prefixCut : List (Entry Payload)),
+      Steps g (abs (timeline.state position)) before ∧ ¬ Committed g before history ∧ message ∈ before.net ∧
+      Committed g (before.deliver message) history ∧ Steps g (before.deliver message) (abs (timeline.state (position + 1))) ∧
+      prefixCut <+: history ∧ 0 < prefixCut.length ∧ prefixCut <+: log ∧
+      DeliveryVoteAt (Delivery.step message (before.images message.context.keeper)) message.context.keeper ballot log := by
+  let history := (timeline.tipAt (position + 1) inside).take (index + 1)
+  have current := impl_laws (timeline.reached (Nat.le_of_lt inside))
+  have next := impl_laws (timeline.reached inside)
+  have length : history.length = index + 1 := by
+    simp [history, Nat.min_eq_left (Nat.succ_le_of_lt present)]
+  have fresh : ¬ Committed g (abs (timeline.state position)) history := by
+    intro existing
+    have covered := ((committed_tip_spec current).2 _ existing).length_le
+    change history.length ≤ (timeline.tipAt position (Nat.le_of_lt inside)).length at covered
+    omega
+  have newCut : Committed g (abs (timeline.state (position + 1))) history :=
+    (committed_tip_spec next).1.prefix (List.take_prefix _ _)
+  exact (timeline.between (Nat.le_succ position) inside).first_commit_vote fresh newCut
+
 /-- Ordinals identify prefixes when one delivered event chooses several
 entries. Each available cut is already committed after that event. -/
 noncomputable def DriverTimeline.eventCut {g : Genesis} (timeline : DriverTimeline g Payload)
