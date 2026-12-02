@@ -150,23 +150,29 @@ def CutOK (ats : List Nat) (size link : Nat) : Prop :=
 instance (ats : List Nat) (size link : Nat) : Decidable (CutOK ats size link) :=
   inferInstanceAs (Decidable (_ ∧ _ ∧ _))
 
-def ValidNext (g : Genesis) (history : List (Entry Payload)) (link : Link) : Prop :=
-  let chain := links history
+def ValidLink (g : Genesis) (chain : List Link) (size : Nat) (link : Link) : Prop :=
   let epoch := chainEpoch chain
-  link.at = (records history).length ∧
+  link.at = size ∧
   match link with
   | .seal e _ _ _ => (epoch.all fun prev => prev < e) = true
   | .reconfigure e _ slot member zone _ =>
-      let before := gov g history history.length
+      let before := chain.foldl applyLink g.members
       let after := applyLink before link
       epoch = some e ∧ slot < before.length ∧
         before[slot]? ≠ some (member, zone) ∧ Distinct after ∧ DomainOK after g.params.f
   | .end_ e _ => epoch = some e ∧ endSize chain = none
 
-instance (g : Genesis) (history : List (Entry Payload)) (link : Link) :
-    Decidable (ValidNext g history link) := by
-  unfold ValidNext
+instance (g : Genesis) (chain : List Link) (size : Nat) (link : Link) :
+    Decidable (ValidLink g chain size link) := by
+  unfold ValidLink
   cases link <;> infer_instance
+
+def ValidNext (g : Genesis) (history : List (Entry Payload)) (link : Link) : Prop :=
+  ValidLink g (links history) (records history).length link
+
+instance (g : Genesis) (history : List (Entry Payload)) (link : Link) :
+    Decidable (ValidNext g history link) :=
+  inferInstanceAs (Decidable (ValidLink g (links history) (records history).length link))
 
 def validEntry (g : Genesis) (history : List (Entry Payload)) : Entry Payload → Bool
   | .record _ => (endSize (links history)).isNone
@@ -175,13 +181,18 @@ def validEntry (g : Genesis) (history : List (Entry Payload)) : Entry Payload �
 def rank (synced : Option Ballot) (len : Nat) : Option Nat × Nat :=
   (synced.map Ballot.epoch, len)
 
+/-- New ensembles in chain order after the supplied starting ensemble. -/
+def changedEnsembles (current : Ensemble) : List Link → List Ensemble
+  | [] => []
+  | link :: rest =>
+      let next := applyLink current link
+      let later := changedEnsembles next rest
+      if link.isReconfigure then next :: later else later
+
 /-- Interpret the links first named beyond a known lower bound. The first ensemble
 is the one governing the known chain. Each accepted chain then continues from it. -/
 def namedEnsembles (g : Genesis) (known : List Link) (replies : List (List Link)) : List Ensemble :=
   let initial := known.foldl applyLink g.members
-  initial :: replies.flatMap (fun chain =>
-    (chain.foldl (fun (current, seen) link =>
-      let next := applyLink current link
-      (next, if link.isReconfigure then next :: seen else seen)) (initial, [])).2.reverse)
+  initial :: replies.flatMap (changedEnsembles initial)
 
 end Logkeeper.Kernel
