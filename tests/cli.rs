@@ -703,3 +703,51 @@ async fn dev_stop_file_leaves_a_verified_quorum() {
     assert!(again.cut.same_prefix(&before.cut));
     assert_eq!(again.verify(&anchor).unwrap(), &leaf);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_keeper_reopens_an_abandoned_managed_prepare_and_grants_the_successor() {
+    use journal_history::GrantChange;
+    use logkeeper::stream::writer::GrantOutcome;
+
+    const SUCCESSOR: &str = "urn:logkeeper:client:managed-successor";
+    let mut cluster = Cluster::start(Options::new([APP, SUCCESSOR])).await.unwrap();
+    let incumbent = cluster.journal(APP).unwrap();
+    let stream = stream_with(&incumbent, 1).await;
+    let cut = incumbent.stabilize(stream).await.unwrap();
+    assert!(matches!(incumbent.change_grant(&cut, 1, GrantChange::Renew { expires: 100 }).await, Ok(GrantOutcome::Applied(_))));
+    let [restart, live, absent] = incumbent.ensemble(stream).await.unwrap();
+    cluster.stop(absent).await.unwrap();
+    let cut = incumbent.grant_cut(stream).await.unwrap();
+    let higher = Epoch(cut.ballot().0 + 1);
+    cluster.prepare_recovery_ballot(SUCCESSOR, restart, stream, higher, 4242).await.unwrap();
+    let config = cluster.config_file(restart).unwrap();
+    cluster.stop(restart).await.unwrap();
+    let _keeper = Child(Command::new(env!("CARGO_BIN_EXE_logkeeper"))
+        .args(["keeper", "--config"])
+        .arg(&config)
+        .stdout(Stdio::null())
+        .spawn().unwrap());
+    let transport = cluster.transport(SUCCESSOR).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let check = Request::Check { stream, epoch: Epoch(0) };
+            if matches!(transport.call(restart, check).await, Ok(Reply::Checked(view)) if view.promised.as_ref().is_some_and(|(ballot, ..)| *ballot == higher)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(cluster.keeper_frontiers(live, stream).await.unwrap(), (Lsn(1), Lsn(1)));
+
+    let successor = cluster.journal(SUCCESSOR).unwrap();
+    let cut = successor.stabilize(stream).await.unwrap();
+    assert_eq!(cut.grant().generation, E1);
+    assert_eq!(cut.grant().expires, Some(100));
+    assert!(cut.ballot() > higher);
+    let claim = GrantChange::Acquire { elapsed: 101, expires: 200, handoff: None };
+    let GrantOutcome::Applied(grant) = successor.change_grant(&cut, 2, claim).await.unwrap() else {
+        panic!("the successor did not acquire the expired grant");
+    };
+    assert_eq!(grant.generation, Epoch(2));
+    assert_eq!(successor.append(stream, grant.generation, Lsn(2), vec![Bytes::from_static(b"after recovery")]).await, Ok(Lsn(2)));
+}
