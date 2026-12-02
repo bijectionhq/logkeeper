@@ -2623,6 +2623,11 @@ private def ObservedFrom (s : System Payload) (known : List Link) (keeper : Keep
     (∃ caller, d.message.request = .observe caller known.length) ∧
     d.answer = sample.onWire d.message.context.idleMs
 
+def latestSeal (history : List (Entry Payload)) : Option Link :=
+  (links history).reverse.find? fun link => match link with
+    | .seal .. => true
+    | _ => false
+
 private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
     {known : List (Entry Payload)} {keeper : KeeperId} {image : Sigma Payload}
     (reached : Reachable g s) (knownCommitted : Committed g s known)
@@ -2633,7 +2638,8 @@ private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
     let view := Observe.view (links known) caller sample
     Committed g s history ∧ view.cut = history.length ∧ view.head = (records history).length ∧
       view.floor = image.floor ∧
-      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
+        (latestSeal history).any (Link.isSeal b) = true) := by
   have installed := (reach_copies_valid earlier).1 keeper image arrived
   have fits := reach_copies_agree earlier keeper
   rw [arrived] at fits
@@ -2666,7 +2672,11 @@ private theorem observe_snapshot_view {g : Genesis} {s before : System Payload}
         refine ⟨b, rfl, ?_⟩
         simp only [Observe.view, Option.any_some, Bool.and_eq_true, beq_iff_eq,
           observeSnapshot] at mine
-        exact mine.1
+        have current := mine.2
+        change ((Observe.committedChain (links known) (observeSnapshot image (links known).length)).reverse.find?
+          (fun link => match link with | .seal .. => true | _ => false)).any (Link.isSeal b) = true at current
+        rw [exactChain] at current
+        exact ⟨mine.1.1, mine.1.2, current⟩
 
 /-- A selected source has one committed cut from one real atomic sample,
 including on a reader starting with a committed but stale known chain. -/
@@ -2680,7 +2690,8 @@ theorem observed_view_at_cut {g : Genesis} {s : System Payload} {known : List (E
       history = Keeper.committedLog image ∧ Committed g s history ∧
       view.cut = history.length ∧ view.head = (records history).length ∧
       view.floor = image.floor ∧
-      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
+        (latestSeal history).any (Link.isSeal b) = true) := by
   obtain ⟨d, recorded, route, ⟨requested, sent⟩, answered⟩ := source
   obtain ⟨before, image, earlier, arrived, sampled, retained⟩ :=
     observed_receipt reached recorded requested sent sample answered
@@ -3219,7 +3230,8 @@ theorem confirmed_committed_cut {g : Genesis} {s : System Payload} {known : List
       history = Keeper.committedLog image ∧ Committed g s history ∧
       view.cut = history.length ∧ view.head = (records history).length ∧
       target.cut ≤ view.cut ∧ target.floor ≤ view.floor ∧
-      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
+        (latestSeal history).any (Link.isSeal b) = true) := by
   obtain ⟨sample, matched, computed, ready, _⟩ := confirmed_origin answered
   have receipt := receipts keeper sample matched
   rw [knows] at receipt computed
@@ -3619,7 +3631,8 @@ theorem observe_linearizable {g : Genesis} {invoked returned : System Payload}
       history = Keeper.committedLog image ∧ Committed g atRead history ∧
       view.cut = history.length ∧ view.head = (records history).length ∧ view.floor = image.floor ∧
       target.cut ≤ view.cut ∧ target.floor ≤ view.floor ∧
-      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b) := by
+      (view.mine = true → ∃ b, caller = some b ∧ image.promised = some b ∧ image.synced = some b ∧
+        (latestSeal history).any (Link.isSeal b) = true) := by
   obtain ⟨sample, seen, exactView, allowed, _⟩ := confirmed_origin answered
   obtain ⟨_, atRead, image, fromInvocation, toResponse, alive, exactSample⟩ := receiptWindow keeper sample seen
   have sampleReachable : Reachable g atRead := ⟨reached.1, reached.2.append fromInvocation⟩
