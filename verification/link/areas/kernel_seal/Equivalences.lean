@@ -19,6 +19,7 @@ theorem link_seal_phase_next {Payload : Type} [DecidableEq Payload]
     ∃ r, Seal.Effect.seeded r ∈ ((match Seal.recover state with
       | some r =>
         let holder := Holder.ofSeed state.genesis state.ballot r.seed r.inheritedCut r.floor
+          state.guard
         let holder := { holder with nextRpc := state.nextRpc }
         ({ state with phase := .installing holder }, [Seal.Effect.seeded r])
       | none => match Seal.report state with
