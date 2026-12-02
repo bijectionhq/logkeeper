@@ -5,6 +5,11 @@ use journal_contract::{Epoch, Journal, Lsn};
 
 use super::{Cluster, Options};
 
+#[tokio::test(start_paused = true)]
+async fn h6_fault_journal_scripts_refusals_and_head_modes() {
+    super::next::assert_scripted_faults().await;
+}
+
 #[tokio::test]
 async fn h7_dev_reopens_a_persistent_loopback_cluster() {
     // `logkeeper dev` uses this persistent loopback entry point. The CLI

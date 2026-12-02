@@ -36,6 +36,7 @@
 //! inspect durable evidence before delivering or losing the reply.
 
 pub mod dst;
+pub mod next;
 
 mod clock;
 mod cluster;
