@@ -199,22 +199,28 @@ W6 = stages(
     )),
 )
 W6["rust"] = stages(machines=W6["machines-rust"], session=W6["session"])[""]
+DECIDE_TRACE = "$GATE_LOGS/repair-decisions.jsonl"
+DECIDE_REPLAY = f"{LEAN}/run_decide_replay.py"
 W7 = stages(
     lean=Gate((lake("build", "Logkeeper.Takeover", "Logkeeper.Liveness", "Logkeeper.Time"),
                python(STUDY, "--scenario", "custody", heavy=True))),
     rust=Gate((
         *root_tests("stream::repair", "stream::placement", "stream::stamp"),
-        *root_tests("stream::keeper::simulation::repair", simulator=True),
-        *root_tests("stream::keeper::simulation::reconfigure", simulator=True),
+        *(cargo("--features", "testing", "--lib", "--", f"stream::keeper::simulation::{module}",
+                "--test-threads=1", "--skip", "control_", env=(("LK_DECIDE_TRACE", DECIDE_TRACE),))
+          for module in ("repair", "reconfigure")),
         cargo("--features", "testing", "--lib", "--", "control_nk1", "--test-threads=1",
               required_tests=("control_nk10", "control_nk13")),
-        python(f"{LEAN}/run_decide_replay.py", heavy=True),
+        python(DECIDE_REPLAY, heavy=True, output=r"rejected incorrect replay"),
+        Command(("test", "-s", DECIDE_TRACE)),
+        python(DECIDE_REPLAY, DECIDE_TRACE, heavy=True),
         wave_check("repair-size"),
     ), ("stream_repair", "time_stamp", "kernel_keeper"), (
         *(("stream_repair", f"NR{number}") for number in range(1, 11)),
         ("kernel_keeper", "NK10"), ("kernel_keeper", "NK13"),
     )),
 )
+W7["placement"] = Gate(root_tests("stream::placement", "stream::repair::decide"))
 THIN_SHELLS = (
     wave_check("durability-sends"),
     no_matches(rf"{WORD_START}Refusal::", "src/stream/keeper/sigma.rs"),

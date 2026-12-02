@@ -28,19 +28,22 @@ def git(*args):
     return subprocess.check_output(("git", *args), cwd=ROOT, text=True).strip()
 
 
-def expand(value, sha):
+def expand(value, sha, logs):
     if value == "$SHA":
         return sha
+    if logs is not None and value.startswith("$GATE_LOGS/"):
+        return str(logs / value.removeprefix("$GATE_LOGS/"))
     if value in ("$RTDB_ROOT", "$LOGKEEPER_RTDB_GATE"):
         return os.environ.get(value[1:]) or value
     return value
 
 
-def invocation(command, sha):
-    argv = tuple(expand(arg, sha) for arg in command.argv)
+def invocation(command, sha, logs=None):
+    argv = tuple(expand(arg, sha, logs) for arg in command.argv)
     if command.heavy and HEAVY.is_file():
         argv = (str(HEAVY), *argv)
-    return argv, expand(command.cwd, sha)
+    env = tuple((key, expand(value, sha, logs)) for key, value in command.env)
+    return argv, expand(command.cwd, sha, logs), env
 
 
 def describe(argv, cwd, env):
@@ -74,8 +77,8 @@ def verdict(command, code, output):
     return ""
 
 
-def execute(argv, cwd, command, log):
-    env = {**os.environ, **dict(command.env)}
+def execute(argv, cwd, env, command, log):
+    env = {**os.environ, **dict(env)}
     # Keep libtest text predictable even when the caller normally forces color.
     env["CARGO_TERM_COLOR"] = "never"
     try:
@@ -141,8 +144,8 @@ def main():
     sha = git("rev-parse", "HEAD")
     if args.list:
         for command in commands:
-            argv, cwd = invocation(command, sha)
-            print(describe(argv, cwd, command.env))
+            argv, cwd, env = invocation(command, sha)
+            print(describe(argv, cwd, env))
         return 0
 
     label = "-".join(part for part in (args.workstream, args.step) if part)
@@ -155,12 +158,12 @@ def main():
     status = "interrupted"
     try:
         for index, command in enumerate(commands, 1):
-            argv, cwd = invocation(command, sha)
-            display = describe(argv, cwd, command.env)
+            argv, cwd, env = invocation(command, sha, logs)
+            display = describe(argv, cwd, env)
             log = logs / f"{index:02}.log"
             print(f"[{index}/{len(commands)}] {display}", flush=True)
             started = time.monotonic()
-            code, problem = execute(argv, cwd, command, log)
+            code, problem = execute(argv, cwd, env, command, log)
             duration = time.monotonic() - started
             problem = problem or verdict(command, code, log.read_text(encoding="utf-8", errors="replace"))
             rows.append((display, code, duration, problem, log))

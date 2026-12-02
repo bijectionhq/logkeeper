@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from absent_names import RETIRED
-from gate import verdict
-from gates import Command, SHELL_POLICY, cargo, command_list
+from gate import invocation, verdict
+from gates import Command, DECIDE_REPLAY, SHELL_POLICY, cargo, command_list
 
 
 EMPTY = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
@@ -55,6 +55,18 @@ class GateTests(unittest.TestCase):
         self.assertIn("stream_repair/NR1", verdict(command, 0, "stream_repair nr10: 2 verified, 1 expected diagnostic(s)"))
         self.assertIn("stream_repair/NR1", verdict(command, 0, "stream_repair nr1: 2 verified, 0 expected diagnostic(s)"))
         self.assertEqual(verdict(command, 0, "stream_repair nr1-seal-before-spare: 2 verified, 1 expected diagnostic(s)"), "")
+
+    def test_w7_replays_the_same_nonempty_trace_its_simulator_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory)
+            trace = str(logs / "repair-decisions.jsonl")
+            commands = [invocation(command, "sha", logs) for command in command_list("W7", "rust")]
+        recording = [index for index, (_, _, env) in enumerate(commands) if ("LK_DECIDE_TRACE", trace) in env]
+        self.assertEqual(len(recording), 2)
+        check = next(index for index, (argv, _, _) in enumerate(commands) if argv == ("test", "-s", trace))
+        replay = next(index for index, (argv, _, _) in enumerate(commands) if argv[-2:] == (DECIDE_REPLAY, trace))
+        self.assertLess(max(recording), check)
+        self.assertLess(check, replay)
 
 
 if __name__ == "__main__":
