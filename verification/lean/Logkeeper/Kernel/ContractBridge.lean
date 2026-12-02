@@ -1463,6 +1463,33 @@ structure PublishedSealFence {Payload : Type} (g : Genesis) (s : System Payload)
   latest : (latestSeal history).any (Link.isSeal ballot) = true
   excludes : request.epoch < ballot.epoch ∨ (request.epoch = ballot.epoch ∧ request ≠ ballot)
 
+/-- After a confirmed excluding Seal, an unresolved append starting past
+the observed head has no record chosen under its old ballot, even later. -/
+theorem published_head_excludes_unresolved_append {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+    {g : Genesis} {s t : System Payload} {request : Ballot}
+    (reached : Reachable g s) (confirmation : PublishedSealFence g s request)
+    {first : Lsn} (pastHead : (records confirmation.history).length < first)
+    (later : Steps g s t) {history : List (Entry Payload)} (chosen : Chosen g t request history) :
+    (records history).length < first := by
+  have basis : confirmation.seed <+: confirmation.history := by
+    have witnessed := confirmation.latest
+    cases last : latestSeal confirmation.history with
+    | none => simp [last] at witnessed
+    | some link =>
+      obtain ⟨epoch, size, proposal, ownerTenure, rfl⟩ := latest_seal_shape last
+      have known : (Link.seal epoch size proposal ownerTenure).isSeal confirmation.ballot = true := by
+        simpa [last] using witnessed
+      have included := List.mem_reverse.mp (List.mem_of_find?_eq_some last)
+      obtain ⟨owner, seed, installed, matchesMark, covered⟩ :=
+        committed_seal_owner_prefix reached confirmation.committed epoch size proposal ownerTenure included
+      have same := seal_link_has_one_owner reached installed confirmation.installed epoch size proposal ownerTenure
+        matchesMark known
+      subst owner
+      have exactSeed := Option.some.inj (installed.symm.trans confirmation.installed)
+      exact exactSeed ▸ covered
+  have old := fenced_after_seal reached later confirmation.installed chosen confirmation.excludes
+  exact Nat.lt_of_le_of_lt (records_prefix (old.trans basis)).length_le pastHead
+
 private def sealFenceReport : Option Ballot → Logkeeper.Contract.Response
   | some ballot => .err (.fenced ballot.epoch (tenure ballot.tenure))
   | none => .err .unavailable

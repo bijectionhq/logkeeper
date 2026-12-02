@@ -4715,10 +4715,11 @@ theorem committed_record_issuer {g : Genesis} {s : System Payload}
 
 /-- A committed Seal link identifies its unique ballot through the installed
 seed, including when a later ballot copied that link during recovery. -/
-theorem committed_seal_owner {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
+theorem committed_seal_owner_prefix {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
     (reached : Reachable g s) (committed : Committed g s history) (epoch size proposal : Nat)
     (tenure : Tenure) (present : Link.seal epoch size proposal tenure ∈ links history) :
-    ∃ owner seed, s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true := by
+    ∃ owner seed, s.seed owner = some seed ∧
+      (Link.seal epoch size proposal tenure).isSeal owner = true ∧ seed <+: history := by
   obtain ⟨entry, present, picked⟩ := List.mem_filterMap.mp present
   have contains : Entry.link (.seal epoch size proposal tenure) ∈ history := by
     cases entry with
@@ -4731,7 +4732,18 @@ theorem committed_seal_owner {g : Genesis} {s : System Payload} {history : List 
     rfl
   obtain ⟨owner, installed, own⟩ :=
     committed_seal_cut_is_seed reached basis epoch size proposal tenure (committed.prefix part)
-  exact ⟨owner, _, installed, by rw [own]; simp [ownSeal, Link.isSeal]⟩
+  have binds : (Link.seal epoch size proposal tenure).isSeal owner = true := by
+    rw [own]
+    simp [ownSeal, Link.isSeal]
+  exact ⟨owner, _, installed, binds, part⟩
+
+theorem committed_seal_owner {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
+    (reached : Reachable g s) (committed : Committed g s history) (epoch size proposal : Nat)
+    (tenure : Tenure) (present : Link.seal epoch size proposal tenure ∈ links history) :
+    ∃ owner seed, s.seed owner = some seed ∧ (Link.seal epoch size proposal tenure).isSeal owner = true := by
+  obtain ⟨owner, seed, installed, binds, _⟩ :=
+    committed_seal_owner_prefix reached committed epoch size proposal tenure present
+  exact ⟨owner, seed, installed, binds⟩
 
 theorem seal_link_has_one_owner {g : Genesis} {s : System Payload} {a b : Ballot}
     {seedA seedB : List (Entry Payload)} (reached : Reachable g s)
