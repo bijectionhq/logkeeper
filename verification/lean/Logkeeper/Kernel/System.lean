@@ -88,6 +88,10 @@ inductive Chosen (g : Genesis) (s : System Payload) : Ballot → List (Entry Pay
 def Committed (g : Genesis) (s : System Payload) (history : List (Entry Payload)) : Prop :=
   ∃ b, Chosen g s b history
 
+def CommittedBy (g : Genesis) (s : System Payload) (epoch : Nat)
+    (history : List (Entry Payload)) : Prop :=
+  ∃ b, Chosen g s b history ∧ b.epoch ≤ epoch
+
 /-- An accepted storage acknowledgement for the specified ballot. Catch-up
 acknowledgements can precede installation of the ballot's own seal. -/
 def DeliveryAcceptanceAt (d : Delivery Payload) (keeper : KeeperId) (ballot : Ballot)
@@ -164,7 +168,7 @@ def CanSend (g : Genesis) (s : System Payload) (message : Message Payload) : Pro
       (s.seed ballot).isSome ∧
       start ≤ (s.issued ballot).length ∧
       entries <+: (s.issued ballot).drop start ∧
-      cut ≤ (s.issued ballot).length ∧ Committed g s ((s.issued ballot).take cut) ∧
+      cut ≤ (s.issued ballot).length ∧ CommittedBy g s ballot.epoch ((s.issued ballot).take cut) ∧
       (start = 0 ∨ AcceptedCopy s message.context.member ballot ((s.issued ballot).take start)) ∧
       0 < floor
   | .discard ballot =>
@@ -282,6 +286,20 @@ theorem Chosen.prefix {g : Genesis} {s : System Payload} {b : Ballot}
           omega
         obtain ⟨a, holds, within⟩ := ih smallerPrefix
         exact ⟨a, holds, Nat.le_trans within ordered⟩
+
+theorem CommittedBy.prefix {g : Genesis} {s : System Payload} {epoch : Nat}
+    {history smaller : List (Entry Payload)} (committed : CommittedBy g s epoch history)
+    (contained : smaller <+: history) : CommittedBy g s epoch smaller := by
+  obtain ⟨_, chosen, atMost⟩ := committed
+  obtain ⟨earlier, choice, bound⟩ := chosen.prefix contained
+  exact ⟨earlier, choice, Nat.le_trans bound atMost⟩
+
+theorem CommittedBy.carry {g : Genesis} {s t : System Payload} {before after : Nat}
+    {history : List (Entry Payload)} (committed : CommittedBy g s before history)
+    (retained : s.delivered ⊆ t.delivered) (ordered : before ≤ after) :
+    CommittedBy g t after history := by
+  obtain ⟨_, chosen, atMost⟩ := committed
+  exact ⟨_, chosen_of_deliveries retained chosen, Nat.le_trans atMost ordered⟩
 
 theorem Committed.prefix {g : Genesis} {s : System Payload} {history smaller : List (Entry Payload)}
     (committed : Committed g s history) (contained : smaller <+: history) :
@@ -439,8 +457,7 @@ theorem CanSend.preserve [DecidableEq Payload] [PayloadSize Payload] {g : Genesi
         Nat.le_trans within growth.length_le, range.trans (drop_of_prefix growth within),
         Nat.le_trans cutWithin growth.length_le, ?_, ?_, positive⟩
       · rw [← previousCut]
-        obtain ⟨voter, chosen⟩ := chosen
-        exact ⟨voter, chosen_of_deliveries next.deliveries_mono chosen⟩
+        exact chosen.carry next.deliveries_mono (Nat.le_refl _)
       · rw [← previousStart]
         exact anchor.imp id (fun copy => accepted_copy_preserved copy next.deliveries_mono)
   | discard b =>

@@ -112,8 +112,8 @@ theorem holder_drive_can_send {g : Genesis} {s : System Payload} {holder : Holde
         Nat.le_trans (Nat.min_le_left _ _) (by
           change start ≤ holder.issued.length at startsWithin
           omega)
-      obtain ⟨b, _, covered⟩ := holder_chosen_committed evidence fits (Nat.min_le_right _ _)
-      refine ⟨evidence.seeded, startsWithin, List.take_prefix _ _, fits, ⟨b, covered⟩, ?_, evidence.floor⟩
+      obtain ⟨b, age, covered⟩ := holder_chosen_committed evidence fits (Nat.min_le_right _ _)
+      refine ⟨evidence.seeded, startsWithin, List.take_prefix _ _, fits, ⟨b, covered, age⟩, ?_, evidence.floor⟩
       · by_cases zero : (holder.lanes keeper).acked = 0
         · exact Or.inl zero
         · exact Or.inr (by simpa only [Ctx.member, route] using
@@ -723,6 +723,13 @@ open _root_.Logkeeper.Kernel.System
 
 variable {Payload : Type} [DecidableEq Payload]
 
+private def witnessedCut (adopted : List (Entry Payload)) (copy : Seal.Copy Payload) : Nat :=
+  let (_, grant, entries) := copy
+  if entries.take grant.cut = adopted.take grant.cut && grant.cut ≤ adopted.length then grant.cut else 0
+
+private def knownCut (known : List Link) : Nat :=
+  (known.getLast?.map (fun link => link.at + known.length)).getD 0
+
 /-- Election output identifies an actual maximum-ranked copy. A fresh
 election appends its own Seal. An identical resumed installation can only use
 an already installed own Seal at the end of the elected copy. -/
@@ -735,7 +742,11 @@ theorem recovery_shape {state : Seal.State Payload} {recovery : Seal.Recovery Pa
           recovery.seed = recovery.adopted ++ [.link (ownSeal state.ballot recovery.adopted)]) ∨
          (recovery.grant.synced = some state.ballot ∧
           recovery.adopted.getLast? = some (.link (ownSeal state.ballot recovery.adopted)) ∧
-          recovery.seed = recovery.adopted)) := by
+          recovery.seed = recovery.adopted)) ∧
+        recovery.floor = (Seal.readyCopies state).foldl (fun floor copy => max floor copy.2.1.floor) 1 ∧
+        recovery.inheritedCut = min ((Seal.readyCopies state).foldl
+          (fun cut copy => max cut (witnessedCut recovery.adopted copy)) (knownCut state.known))
+          (recovery.seed.length - 1) := by
   unfold Seal.recover at recovered
   split at recovered
   · contradiction
@@ -755,7 +766,7 @@ theorem recovery_shape {state : Seal.State Payload} {recovery : Seal.Recovery Pa
             split at recovered
             · have same := Option.some.inj recovered
               subst recovery
-              refine ⟨⟨keeper, grant, log⟩, rfl, rfl, rfl, rfl, ?_⟩
+              refine ⟨⟨keeper, grant, log⟩, rfl, rfl, rfl, rfl, ?_, rfl, rfl⟩
               by_cases fresh : ValidNext state.genesis log
                 (.seal state.ballot.epoch (records log).length state.ballot.proposal state.ballot.tenure)
               · refine .inl ⟨fresh, ?_⟩
@@ -891,8 +902,8 @@ theorem election_refines {g : Genesis} {s : System Payload} {state : Seal.State 
     (reached : Reachable g s) (fresh : s.seed state.ballot = none)
     (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
     ∃ round : SealRound g s state.ballot, round.history = recovery.seed ∧
-      ValidNext g round.adopted (ownSeal state.ballot round.adopted) := by
-  obtain ⟨picked, chosen, _, grant, adopted, installed⟩ := recovery_shape recovered
+      round.adopted = recovery.adopted ∧ ValidNext g round.adopted (ownSeal state.ballot round.adopted) := by
+  obtain ⟨picked, chosen, _, grant, adopted, installed, _, _⟩ := recovery_shape recovered
   have chosenMember : picked ∈ Seal.rankableCopies (Seal.readyCopies state) :=
     Outcome.bestBy_mem chosen
   rw [rankable_eq_map] at chosenMember
@@ -978,7 +989,7 @@ theorem election_refines {g : Genesis} {s : System Payload} {state : Seal.State 
         obtain ⟨hasRank, outranks⟩ := rank_before_of_receipts selected contender ranked below
         exact ⟨selected.image, by simp [electedImage, hasRank], outranks⟩ }
   have roundAdopted : round.adopted = recovery.adopted := exactImage.symm
-  refine ⟨round, ?_, ?_⟩
+  refine ⟨round, ?_, roundAdopted, ?_⟩
   · rw [SealRound.history, roundAdopted, compatible.2]
   · rw [roundAdopted]
     exact compatible.1
@@ -1000,8 +1011,100 @@ theorem elected_seed_steps {g : Genesis} {s : System Payload}
     (reached : Reachable g s) (fresh : s.seed state.ballot = none)
     (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
     Next g s (s.finishSeal state.ballot recovery.seed) := by
-  obtain ⟨round, seed, valid⟩ := election_refines reached fresh receipts recovered
+  obtain ⟨round, seed, _, valid⟩ := election_refines reached fresh receipts recovered
   exact seed ▸ Next.sealDone state.ballot round fresh valid
+
+private theorem fold_max_lower {Item : Type} (items : List Item) (measure : Item → Nat) (start : Nat) :
+    start ≤ items.foldl (fun lower item => max lower (measure item)) start := by
+  induction items generalizing start with
+  | nil => exact Nat.le_refl _
+  | cons item rest prior =>
+      exact Nat.le_trans (Nat.le_max_left _ _) (prior (max start (measure item)))
+
+omit [PayloadSize Payload] in
+theorem recovery_floor_positive {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (answered : Seal.recover state = some recovery) : 0 < recovery.floor := by
+  obtain ⟨_, _, _, _, _, _, floor, _⟩ := recovery_shape answered
+  rw [floor]
+  exact Nat.lt_of_lt_of_le Nat.zero_lt_one (fold_max_lower _ _ _)
+
+private theorem fold_max_holds {Item : Type} {holds : Nat → Prop} (items : List Item)
+    (measure : Item → Nat) (start : Nat) (baseline : holds start)
+    (witnessed : ∀ item ∈ items, holds (measure item)) :
+    holds (items.foldl (fun lower item => max lower (measure item)) start) := by
+  induction items generalizing start with
+  | nil => exact baseline
+  | cons head tail ih =>
+      apply ih (max start (measure head)) _ (fun item found => witnessed item (List.mem_cons_of_mem _ found))
+      rcases Nat.le_total (measure head) start with below | above
+      · rw [Nat.max_eq_left below]
+        exact baseline
+      · rw [Nat.max_eq_right above]
+        exact witnessed head List.mem_cons_self
+
+/-- Every inherited cut comes from a known committed link or a matching
+durable Promise snapshot. The fresh Seal remains outside that cut. -/
+theorem recovery_inherited_committed {g : Genesis} {s : System Payload}
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (reached : Reachable g s) (fresh : s.seed state.ballot = none)
+    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery) :
+    CommittedBy g s state.ballot.epoch
+      (recovery.seed.take (min recovery.inheritedCut recovery.seed.length)) := by
+  obtain ⟨round, seed, adopted, valid⟩ := election_refines reached fresh receipts recovered
+  obtain ⟨_, _, _, _, _, _, _, inherited⟩ := recovery_shape recovered
+  have seedShape : recovery.seed = recovery.adopted ++ [.link (ownSeal state.ballot recovery.adopted)] := by
+    rw [← seed, SealRound.history, adopted]
+  have seedStart : recovery.adopted <+: recovery.seed := by
+    rw [seedShape]
+    exact List.prefix_append _ _
+  have knownWitness :
+      CommittedBy g s state.ballot.epoch (recovery.seed.take (knownCut state.known)) := by
+    rcases receipts.knownBefore with empty | ⟨previous, older, chosen⟩
+    · rw [receipts.knownChain, empty]
+      exact ⟨state.ballot, .empty _, Nat.le_refl _⟩
+    · have step : Next g s (s.finishSeal state.ballot recovery.seed) :=
+        seed ▸ Next.sealDone state.ballot round fresh valid
+      have after : Reachable g (s.finishSeal state.ballot recovery.seed) :=
+        ⟨reached.1, .next reached.2 step⟩
+      have installed : (s.finishSeal state.ballot recovery.seed).seed state.ballot = some recovery.seed := by
+        simp [System.finishSeal, System.replace]
+      have knownPrefix := seal_covers after installed (chosen_of_deliveries step.deliveries_mono chosen) older
+      have knownToSeed := knownPrefix.trans (List.dropLast_prefix _)
+      have bound : knownCut state.known ≤ receipts.known.length := by
+        rw [receipts.knownChain]
+        exact (committed_valid reached ⟨previous, chosen⟩).last_link_fits
+      rw [← take_of_prefix knownToSeed bound]
+      exact CommittedBy.prefix ⟨previous, chosen, Nat.le_of_lt older⟩ (List.take_prefix _ _)
+  have copiedWitness : ∀ copy ∈ Seal.readyCopies state,
+      CommittedBy g s state.ballot.epoch (recovery.seed.take (witnessedCut recovery.adopted copy)) := by
+    intro copy found
+    obtain ⟨keeper, grant, entries⟩ := copy
+    let receipt := receipts.ready (keeper, grant, entries) found
+    unfold witnessedCut
+    dsimp only
+    split
+    · rename_i matching
+      have stored := promise_snapshot_cut reached receipt.granted
+      have equalCut := of_decide_eq_true (Bool.and_eq_true_iff.mp matching).1
+      have fits := of_decide_eq_true (Bool.and_eq_true_iff.mp matching).2
+      have exactCut : entries.take grant.cut = Keeper.committedLog receipt.image := by
+        have exactGrant : grant = ⟨receipt.image.synced, receipt.image.log.length, receipt.image.cut,
+          receipt.image.floor⟩ := receipt.grant
+        calc
+          _ = receipt.image.log.take grant.cut := congrArg (List.take grant.cut) receipt.entries
+          _ = _ := congrArg (fun cut => receipt.image.log.take cut) (congrArg Seal.Grant.cut exactGrant)
+      rw [← take_of_prefix seedStart fits, ← equalCut, exactCut]
+      exact stored
+    · exact ⟨state.ballot, .empty _, Nat.le_refl _⟩
+  let published := (Seal.readyCopies state).foldl
+    (fun cut copy => max cut (witnessedCut recovery.adopted copy)) (knownCut state.known)
+  have committed : CommittedBy g s state.ballot.epoch (recovery.seed.take published) :=
+    fold_max_holds (holds := fun cut => CommittedBy g s state.ballot.epoch (recovery.seed.take cut))
+      (Seal.readyCopies state) (witnessedCut recovery.adopted) (knownCut state.known) knownWitness copiedWitness
+  have within : min recovery.inheritedCut recovery.seed.length ≤ published := by
+    rw [inherited]
+    exact Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _)
+  exact committed.prefix (List.take_prefix_take_left within)
 
 /-- An installation retry may continue an unconsumed issue queue. Authority
 already used for a later entry cannot be reopened as a new holder. -/
@@ -1020,7 +1123,7 @@ theorem resumed_seed_matches_queue {g : Genesis} {s : System Payload}
     rw [installed]
     exact List.prefix_append recovery.seed suffix
   have exactQueue := (fromSeed.eq_of_length sameLength.symm).symm
-  obtain ⟨_, _, _, _, _, shape⟩ := recovery_shape recovered
+  obtain ⟨_, _, _, _, _, shape, _, _⟩ := recovery_shape recovered
   exact shape.imp (fun fresh => ⟨exactQueue, fresh.1⟩)
     (fun resumed => ⟨exactQueue, resumed.1, resumed.2.1⟩)
 
@@ -1723,13 +1826,12 @@ theorem impl_seal_election_refines {g : Genesis} {state : ImplState Payload}
     (safe : Inv g state) (actor : Nat) (machine : Seal.State Payload)
     (recovery : Seal.Recovery Payload)
     (receipts : SealReceipts g state.kernel machine)
-    (result : Seal.recover machine = some recovery) (fresh : state.kernel.seed machine.ballot = none)
-    (floor : 0 < recovery.floor)
-    (inherited : ∃ earlier, earlier.epoch ≤ machine.ballot.epoch ∧
-      Chosen g state.kernel earlier (recovery.seed.take (min recovery.inheritedCut recovery.seed.length))) :
+    (result : Seal.recover machine = some recovery) (fresh : state.kernel.seed machine.ballot = none) :
     let after := state.elect actor machine recovery
     Inv g after ∧ Steps g (abs state) (abs after) := by
   let after := state.elect actor machine recovery
+  have floor := recovery_floor_positive result
+  have inherited := recovery_inherited_committed safe.reachable fresh receipts result
   have event : Next g state.kernel after.kernel :=
     elected_seed_steps safe.reachable fresh receipts result
   refine ⟨⟨⟨safe.reachable.1, .next safe.reachable.2 event⟩,
@@ -1743,7 +1845,7 @@ theorem impl_seal_election_refines {g : Genesis} {state : ImplState Payload}
     refine ⟨rfl, ⟨⟨receipts.genesis, ?_, ?_, floor, ?_, ?_, ?_, ?_⟩, ?_⟩, ?_, ?_, ?_⟩
     · simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
     · simp [abs, ImplState.elect, System.finishSeal, System.replace, installingHolder, Holder.ofSeed]
-    · obtain ⟨earlier, age, chosen⟩ := inherited
+    · obtain ⟨earlier, chosen, age⟩ := inherited
       exact ⟨earlier, age, chosen_of_deliveries event.deliveries_mono chosen⟩
     · exact fun _ => Nat.zero_le _
     · intro _ positive
@@ -2057,9 +2159,7 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
   | election {state} (actor : Nat) (machine : Seal.State Payload) (recovery : Seal.Recovery Payload)
       (active : state.elections actor = some machine) (recovering : machine.phase = .recovering)
       (receipts : SealReceipts g state.kernel machine) (selected : Seal.recover machine = some recovery)
-      (fresh : state.kernel.seed machine.ballot = none) (floor : 0 < recovery.floor)
-      (inherited : ∃ earlier, earlier.epoch ≤ machine.ballot.epoch ∧
-        Chosen g state.kernel earlier (recovery.seed.take (min recovery.inheritedCut recovery.seed.length))) :
+      (fresh : state.kernel.seed machine.ballot = none) :
       ImplNext g state (state.elect actor machine recovery)
   | drive {state} (actor : Nat) (ballot : Ballot) (holder : Holder.State Payload)
       (present : state.holders ballot = some holder) (ctx : Ctx) (maxEntries : Nat) :
@@ -2096,8 +2196,8 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
   | observeEvaluate | observeExhaust | observeExpire =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | sealContact actor ctx machine _ recovering => exact impl_seal_contact_refines safe actor ctx machine recovering
-  | election actor machine recovery _ _ receipts selected fresh floor inherited =>
-      exact impl_seal_election_refines safe actor machine recovery receipts selected fresh floor inherited
+  | election actor machine recovery _ _ receipts selected fresh =>
+      exact impl_seal_election_refines safe actor machine recovery receipts selected fresh
   | drive actor ballot holder present ctx maxEntries =>
       exact impl_holder_drive_refines safe actor ballot holder present ctx maxEntries
   | accepted b holder present reply inFlight _ _ _ _ _ request received active normal notRenewal pending stored through =>

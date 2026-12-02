@@ -225,7 +225,8 @@ private theorem vote₁_admissible (k : KeeperId) {s : Model}
     (seeded : s.seed (b 1) = some [seal₁]) (queue : s.issued (b 1) = [seal₁]) :
     CanSend genesis s (vote₁ k) := by
   simp only [CanSend, vote₁, request, seeded, queue]
-  exact ⟨rfl, Nat.zero_le _, List.prefix_rfl, Nat.zero_le _, ⟨b 1, .empty _⟩, Or.inl trivial, by decide⟩
+  exact ⟨rfl, Nat.zero_le _, List.prefix_rfl, Nat.zero_le _, ⟨b 1, .empty _, Nat.le_refl _⟩,
+    Or.inl trivial, by decide⟩
 
 private theorem reached_voted : Reachable genesis voted₁ :=
   played (played assemble _ (vote₁_admissible 0 rfl rfl)) _ (vote₁_admissible 1 rfl rfl)
@@ -246,7 +247,7 @@ private theorem first_is_chosen : Chosen genesis voted₁ (b 1) [seal₁] := by
 private theorem accepted_from_zero (s : Model) (ballot : Ballot) (k cut : Nat)
     (log : List (Entry Nat)) (seeded : (s.seed ballot).isSome)
     (issued : s.issued ballot = log) (inLog : cut ≤ log.length)
-    (chosen : Committed genesis s (log.take cut)) :
+    (chosen : CommittedBy genesis s ballot.epoch (log.take cut)) :
     CanSend genesis s (request k (.accept ballot 0 log cut 1)) := by
   simp only [CanSend, request, issued, List.drop_zero]
   exact ⟨seeded, Nat.zero_le _, List.prefix_rfl, inLog, chosen, Or.inl trivial, by decide⟩
@@ -270,10 +271,10 @@ private def observed : Model := play observedA (checkShort 1)
 private theorem before_adoption : Reachable genesis observed := by
   have pubA : Reachable genesis publishedA :=
     played reached_voted _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
-      ⟨b 1, first_is_chosen⟩)
+      ⟨b 1, first_is_chosen, Nat.le_refl _⟩)
   have didPublish : Reachable genesis published :=
     played pubA _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
-      ⟨b 1, play_keeps_choice (publish 0) first_is_chosen⟩)
+      ⟨b 1, play_keeps_choice (publish 0) first_is_chosen, Nat.le_refl _⟩)
   have appended : Reachable genesis issued :=
     ⟨didPublish.1, .next didPublish.2 (.issue (b 1) row ⟨rfl, rfl, Or.inl rfl, trivial⟩)⟩
   have selected : Chosen genesis issued (b 1) [seal₁] :=
@@ -283,7 +284,7 @@ private theorem before_adoption : Reachable genesis observed := by
     ⟨deliveredBy voted₁ (publish 0), List.mem_cons_of_mem _ List.mem_cons_self,
       rfl, 0, [seal₁], 1, 1, 1, _, rfl, rfl, rfl, List.prefix_rfl⟩
   have oneAccepted : Reachable genesis oneLane :=
-    played appended putRequest ⟨rfl, by decide, List.prefix_rfl, by decide, ⟨b 1, selected⟩,
+    played appended putRequest ⟨rfl, by decide, List.prefix_rfl, by decide, ⟨b 1, selected, Nat.le_refl _⟩,
       Or.inr start, by decide⟩
   exact played (played oneAccepted (checkShort 0) trivial) (checkShort 1) trivial
 
@@ -360,8 +361,9 @@ private theorem after_adoption : Reachable genesis recovered := by
     played (played before_adoption promptA trivial) promptB trivial
   have decided : Reachable genesis ready₂ :=
     ⟨prepared.1, .next prepared.2 (.sealDone (b 2) secondRound rfl (by decide))⟩
-  exact played (played decided _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide) ⟨b 2, .empty (b 2)⟩))
-    _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide) ⟨b 2, .empty (b 2)⟩)
+  exact played (played decided _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
+      ⟨b 2, .empty _, Nat.le_refl _⟩))
+    _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide) ⟨b 2, .empty _, Nat.le_refl _⟩)
 
 private theorem recovered_record : Chosen genesis recovered (b 2) [seal₁, row] := by
   let voted (history : List (Entry Nat)) (initialPart : history <+: secondRound.history) :=

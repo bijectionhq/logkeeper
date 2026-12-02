@@ -622,7 +622,7 @@ private theorem AcceptedAt.any_accept {s : System Payload} {member : KeeperId} {
 private structure LiveEvidence (g : Genesis) (s : System Payload) (k : KeeperId)
     (image : Sigma Payload) : Prop where
   cutFits : image.cut ≤ image.log.length
-  cutCommitted : Committed g s (committedLog image)
+  cutCommitted : CommittedBy g s ((image.promised.map Ballot.epoch).getD 0) (committedLog image)
   promiseEvidence : ∀ b, WasAccepted s k b → ∃ current, image.promised = some current ∧
     BallotLE b current
   syncedEvidence : ∀ b, image.synced = some b → WasAccepted s k b
@@ -682,9 +682,10 @@ private theorem delivery_payload_anchors {g : Genesis} {s : System Payload} {m :
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
 private theorem initial_cut {g : Genesis} {s : System Payload} {image : Sigma Payload}
-    (empty : image.log = []) : Committed g s (committedLog image) := by
+    (empty : image.log = []) :
+    CommittedBy g s ((image.promised.map Ballot.epoch).getD 0) (committedLog image) := by
   simp only [committedLog, empty, List.take_nil]
-  exact ⟨⟨0, 0, 0, .writer⟩, .empty _⟩
+  exact ⟨⟨0, 0, 0, .writer⟩, .empty _, Nat.zero_le _⟩
 
 omit [PayloadSize Payload] in
 private theorem install_committed {g : Genesis} {s : System Payload} {m : Message Payload}
@@ -692,16 +693,16 @@ private theorem install_committed {g : Genesis} {s : System Payload} {m : Messag
     {plan : AcceptPlan Payload} (request : m.request = .accept b start entries cut floor)
     (installed : planAccept image b start entries = some plan)
     (admitted : CanSend g s m) (evidence : LiveEvidence g s m.context.keeper image)
-    (fromIssue : plan.log <+: s.issued b) :
-    Committed g s (committedLog (install image b plan cut floor)) := by
+    (fromIssue : plan.log <+: s.issued b) (promise : image.promised = some b) :
+    CommittedBy g s b.epoch (committedLog (install image b plan cut floor)) := by
   have saved := Keeper.plan_preserves_cut evidence.cutFits installed
   unfold CanSend at admitted
   rw [request] at admitted
   have localLand := admitted.2.2.2.2.1
-  change Committed g s (plan.log.take (max image.cut (min cut plan.log.length)))
+  change CommittedBy g s b.epoch (plan.log.take (max image.cut (min cut plan.log.length)))
   by_cases retained : min cut plan.log.length ≤ image.cut
   · rw [Nat.max_eq_left retained, saved.1]
-    exact evidence.cutCommitted
+    simpa only [promise, Option.map_some, Option.getD_some] using evidence.cutCommitted
   · rw [Nat.max_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge retained))]
     have withinLog : min cut plan.log.length ≤ plan.log.length := Nat.min_le_right _ _
     rw [take_of_prefix fromIssue withinLog]
@@ -727,10 +728,11 @@ private theorem accept_evidence {g : Genesis} {s : System Payload} {m : Message 
   have cutFits : (install image b plan cut floor).cut ≤ plan.log.length := by
     have saved := Keeper.plan_preserves_cut evidence.cutFits installed
     exact Nat.max_le.mpr ⟨saved.2, Nat.min_le_right _ _⟩
-  have fromSend := install_committed request installed admission evidence issued
+  have fromSend := install_committed request installed admission evidence issued promise
   refine ⟨cutFits, ?_, ?_, ?_, ?_⟩
-  · obtain ⟨author, chosen⟩ := fromSend
-    exact ⟨author, chosen_of_deliveries (List.subset_cons_self _ _) chosen⟩
+  · change CommittedBy g (s.deliver m) ((image.promised.map Ballot.epoch).getD 0) _
+    rw [promise]
+    exact fromSend.carry (List.subset_cons_self _ _) (Nat.le_refl _)
   · intro ballot seen
     rcases delivered_copy_cases seen with earlier | atDelivery
     · obtain ⟨current, recorded, bound⟩ := evidence.promiseEvidence ballot earlier
@@ -799,9 +801,8 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
         · have noNew (b : Ballot) (accepted : WasAccepted (s.deliver m) target b) :
               WasAccepted s target b :=
             (delivered_copy_cases accepted).resolve_right (fun proof => arrived ⟨b, proof⟩)
-          have liftCut : Committed g (s.deliver m) (committedLog image) := by
-            obtain ⟨b, vote⟩ := old.cutCommitted
-            exact ⟨b, chosen_of_deliveries (List.subset_cons_self _ _) vote⟩
+          have liftCut := old.cutCommitted.carry (t := s.deliver m)
+            (List.subset_cons_self _ _) (Nat.le_refl _)
           have changed := Keeper.step_changes image m.request m.context
           have after : (s.deliver m).images target = (Keeper.step (.live image) m.request m.context).1 := by
             simp [System.deliver, System.replace, target, Delivery.step, was]
@@ -815,7 +816,12 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
                 fun b synced => existing_copy_after (old.syncedEvidence b synced),
                 fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
           | promise b guard auth fence =>
-              refine ⟨old.cutFits, liftCut, ?_, ?_, ?_⟩
+              refine ⟨old.cutFits, ?_, ?_, ?_, ?_⟩
+              · have bound : (image.promised.map Ballot.epoch).getD 0 ≤ b.epoch := by
+                  cases selected : image.promised with
+                  | none => exact Nat.zero_le _
+                  | some prior => exact (Keeper.fence_epoch (selected ▸ fence)).1
+                exact liftCut.carry (List.Subset.refl _) bound
               · intro ballot seen
                 obtain ⟨p, selected, aged⟩ := old.promiseEvidence ballot (noNew ballot seen)
                 exact ⟨b, rfl, ballot_trans aged (ballot_le_of_fence (selected ▸ fence))⟩
@@ -863,9 +869,8 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
     cases was : s.images member with
     | live image =>
         simp only [was] at old
-        have liftCut : Committed g (s.deliver m) (committedLog image) := by
-          obtain ⟨b, vote⟩ := old.cutCommitted
-          exact ⟨b, chosen_of_deliveries (List.subset_cons_self _ _) vote⟩
+        have liftCut := old.cutCommitted.carry (t := s.deliver m)
+          (List.subset_cons_self _ _) (Nat.le_refl _)
         exact ⟨old.cutFits, liftCut, fun b seen => old.promiseEvidence b (noNew b seen),
           fun b synced => existing_copy_after (old.syncedEvidence b synced),
           fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
@@ -892,7 +897,7 @@ private theorem carry_image_evidence {g : Genesis} {s t : System Payload}
     | live image =>
         rw [was] at old
         refine ⟨old.cutFits, ?_, ?_, ?_, ?_⟩
-        · exact committed_stable old.cutCommitted (.next (.refl s) edge)
+        · exact old.cutCommitted.carry edge.deliveries_mono (Nat.le_refl _)
         · exact fun b seen => old.promiseEvidence b ((same b).mp seen)
         · exact fun b synced => (same b).mpr (old.syncedEvidence b synced)
         · exact fun b promise seen => (old.issuerAnchor b promise ((same b).mp seen)).trans
@@ -937,7 +942,8 @@ theorem keeper_cut_committed {g : Genesis} {s : System Payload} {member : Member
     Committed g s (committedLog image) := by
   have invariant := reach_copies_agree reached member.keeper
   rw [show s.images member.keeper = .live image from live] at invariant
-  exact invariant.cutCommitted
+  obtain ⟨author, chosen, _⟩ := invariant.cutCommitted
+  exact ⟨author, chosen⟩
 
 /-- KL23, identity part. A whole-disk wipe can never rejoin under a retired keeper id. -/
 theorem retired_keeper_gone {g : Genesis} {s : System Payload} {member : Member}
@@ -2319,6 +2325,21 @@ private theorem ValidHistory.position_bound {g : Genesis} {history : List (Entry
             rw [same, exactPosition, entry_count]
             simp
 
+theorem ValidHistory.last_link_fits {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) :
+    ((links history).getLast?.map (fun link => link.at + (links history).length)).getD 0 ≤ history.length := by
+  cases last : (links history).getLast? with
+  | none => exact Nat.zero_le _
+  | some link =>
+      have nonempty : 0 < (links history).length :=
+        List.length_pos_iff.mpr (List.ne_nil_of_mem (List.mem_of_getLast? last))
+      have tail : ((links history).zipIdx).getLast? = some (link, (links history).length - 1) := by
+        simp [List.getLast?_zipIdx, last]
+      have fits := valid.position_bound _ (List.mem_of_getLast? tail)
+      change link.at + ((links history).length - 1) < history.length at fits
+      change link.at + (links history).length ≤ history.length
+      omega
+
 private theorem takeWhile_all {Item : Type} (items : List Item) (keep : Item → Bool)
     (accepted : items.all keep = true) : items.takeWhile keep = items := by
   induction items with
@@ -2692,6 +2713,36 @@ theorem promise_snapshot_valid {g : Genesis} {s : System Payload}
     rw [← actual]
     exact promise.2.2.1
   exact ((reach_copies_valid atDelivery).1 _ _ live).2
+
+/-- A granted Promise's reported publication was chosen no later than its
+requested ballot, including when a later recovery handles the reply. -/
+theorem promise_snapshot_cut {g : Genesis} {s : System Payload}
+    {b : Ballot} {delivery : Delivery Payload} {image : Sigma Payload}
+    (reached : Reachable g s) (promise : s.PromisedCopy b delivery image) :
+    CommittedBy g s b.epoch (committedLog image) := by
+  obtain ⟨before, atDelivery, _, actual, remaining⟩ := delivery_origin reached promise.1
+  have live : before.images delivery.message.context.keeper = .live image := by
+    change (Delivery.step delivery.message (before.images delivery.message.context.keeper)).before = _
+    rw [← actual]
+    exact promise.2.2.1
+  obtain ⟨guard, asked⟩ := promise.2.1
+  have answer : (Keeper.step (.live image) (.promise b guard) delivery.message.context).2.1 =
+      .promised image.synced image.log.length image.cut image.floor := by
+    calc
+      _ = (Delivery.step delivery.message (before.images delivery.message.context.keeper)).answer := by
+        simp only [Delivery.step, live, asked]
+      _ = delivery.answer := congrArg Delivery.answer actual.symm
+      _ = _ := promise.2.2.2
+  have admitted := (Keeper.promised_grant image b guard delivery.message.context answer).1
+  have bound : (image.promised.map Ballot.epoch).getD 0 ≤ b.epoch := by
+    cases current : image.promised with
+    | none => exact Nat.zero_le _
+    | some prior => exact (Keeper.fence_epoch (current ▸ admitted)).1
+  have evidence := reach_copies_agree atDelivery delivery.message.context.keeper
+  rw [live] at evidence
+  have recorded : before.delivered ⊆ s.delivered :=
+    (List.subset_cons_self _ _).trans remaining.deliveries_mono
+  exact evidence.cutCommitted.carry recorded bound
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
 private theorem final_epoch_bounds_links {g : Genesis} {history : List (Entry Payload)}
