@@ -1,5 +1,7 @@
 //! Shared values and rules for the stream kernel.
 
+#[allow(unexpected_cfgs)]
+pub mod authority;
 pub mod types;
 
 pub use types::{

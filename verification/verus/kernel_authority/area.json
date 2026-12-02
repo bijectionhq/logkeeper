@@ -1,0 +1,67 @@
+{
+  "summary": "Check quorum intersection and the executable authority rules.",
+  "flags": [
+    "--no-external-by-default",
+    "--verify-module",
+    "production",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 21,
+  "controls": {
+    "NA1": {
+      "defect": "Reconfiguration needs only the outgoing ensemble.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "        result.push(incoming);",
+          "replace": "        let _ = incoming;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "voter_ensembles",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 20
+    },
+    "NA2": {
+      "defect": "A failure domain may contain f + 1 members.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    count <= f as usize\n}",
+          "replace": "    count <= f as usize + 1\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "zone_count_ok",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 20
+    },
+    "NA3": {
+      "defect": "An End admits a record or another End.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    !ended\n}",
+          "replace": "    let _ = ended;\n    true\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "function": "record_allowed",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 20
+    }
+  }
+}
