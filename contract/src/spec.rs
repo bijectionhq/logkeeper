@@ -486,6 +486,39 @@ pub(crate) fn page_count(head: u64, from: u64, max: usize) -> usize {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (
+        reported@.len() == expected@.len()
+            && forall|i: int| 0 <= i < expected@.len() ==>
+                (#[trigger] reported@[i]).0 as int == from as int + i
+                    && reported@[i].1@ == expected@[i]@
+    ),
+))]
+pub(crate) fn matches_page(from: u64, expected: &[&[u8]], reported: &[(u64, &[u8])]) -> bool {
+    if expected.len() != reported.len() {
+        return false;
+    }
+    let mut index = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= expected@.len(),
+            expected@.len() == reported@.len(),
+            forall|i: int| 0 <= i < index ==>
+                (#[trigger] reported@[i]).0 as int == from as int + i
+                    && reported@[i].1@ == expected@[i]@,
+        decreases expected@.len() - index,
+    ))]
+    while index < expected.len() {
+        let (position, bytes) = reported[index];
+        if position < from || position - from != index as u64 || !same_bytes(bytes, expected[index])
+        {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (from < witnessed && witnessed <= committed),
 ))]
 pub(crate) fn permits_trimmed(from: u64, witnessed: u64, committed: u64) -> bool {
@@ -497,9 +530,9 @@ mod model {
     use super::{
         CommittedLog, CreateDecision, EndDecision, SealDecision, TrimDecision, advances_floor,
         append_last, append_state_refusals, arg_ok, committed, decide_create, decide_end,
-        decide_seal, decide_trim, finish_success, holds, identical, overlap_count, page_count,
-        permits_linear_view, permits_retained, permits_trimmed, quota_admits, same_bytes,
-        shadow_bounds,
+        decide_seal, decide_trim, finish_success, holds, identical, matches_page, overlap_count,
+        page_count, permits_linear_view, permits_retained, permits_trimmed, quota_admits,
+        same_bytes, shadow_bounds,
     };
     use crate::next::{
         Epoch, Guard, JournalError, Lsn, MAX_APPEND_RECORDS, Mode, Page, Result, StreamId, Tenure,
@@ -982,7 +1015,16 @@ mod model {
                     return false;
                 }
                 let count = page_count(page.head.0, from.0, *max);
-                live.page(*from, count).records == page.records
+                let expected: Vec<_> = committed::slice(&live.log, from.0 - 1, count)
+                    .iter()
+                    .map(|(_, bytes)| bytes.as_ref())
+                    .collect();
+                let reported: Vec<_> = page
+                    .records
+                    .iter()
+                    .map(|(position, bytes)| (position.0, bytes.as_ref()))
+                    .collect();
+                matches_page(from.0, &expected, &reported)
             }
             _ => false,
         }
