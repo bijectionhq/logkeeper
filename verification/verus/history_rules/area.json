@@ -330,6 +330,29 @@
         }
       ],
       "min_verified_functions": 22
+    },
+    "nv7-reconfigure-overwrites-two-slots": {
+      "defect": "Move the replacement into the preceding slot as well as changing the named slot.",
+      "mutate": [
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "        final(ensemble)@ == spec_govern_slot(old(ensemble)@, slot, member),\n        old(ensemble)@[slot as int] != member ==> exists|j: int| 0 <= j < final(ensemble)@.len()\n            && final(ensemble)@[j] != old(ensemble)@[j]\n            && (forall|k: int| 0 <= k < final(ensemble)@.len() && k != j\n                ==> #[trigger] final(ensemble)@[k] == old(ensemble)@[k]),",
+          "replace": "        final(ensemble)@ == if slot > 0 {\n            old(ensemble)@.update(slot as int - 1, member)\n                .update(slot as int, old(ensemble)@[slot as int - 1])\n        } else {\n            spec_govern_slot(old(ensemble)@, slot, member)\n        },"
+        },
+        {
+          "file": "history/src/kernel/authority.rs",
+          "find": "    ensemble[slot] = member;\n",
+          "replace": "    ensemble[slot] = member;\n    if slot > 0 { ensemble.swap(slot - 1, slot); }\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/history_rules/laws.rs",
+          "function": "a_reconfigure_changes_one_slot_to_an_enrolled_member",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 22
     }
   }
 }
