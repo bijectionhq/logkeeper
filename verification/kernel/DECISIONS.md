@@ -1,0 +1,50 @@
+# Applied owner decisions and launch overrides
+
+2026-12-02. The owner asked the coordinator to apply its recommendation on every open decision
+and to launch the implementation wave without waiting for approval. This file records what
+was applied. It supersedes the "Owner decisions" and "launch checkpoint" wording in
+`README.md` sections F and G: every checkpoint listed there is cleared.
+
+## Decisions (all as recommended in README.md section F)
+
+| ID | Applied |
+| --- | --- |
+| U0 | (b) Re-base on `60294046`, delete managed writer grants at R, and fold historical-cut reads into `head(Acknowledged)` plus `verify_cut`. |
+| U1 | (b) Authentication out of acceptance; one `Committed` statement; slim leaf. |
+| U2a | (d) Timed originals become RTDB records (effect at c+1, Evidence or Refuse at c+2). Deleting the timed code happens at R. Bijection's acceptance of the f+1 attested-clock premise is recorded as an RTDB/Bijection follow-up and does not block the wave. |
+| U2b | Stamp with per-member bounds is in this wave. |
+| U3 | Generic n = 2f+1 kernel. Deploy n = 5 for the journal stream and the RTDB root and activation control streams, n = 3 for application streams. |
+| U4 | (c) No zone may hold more than f members, checked by keepers and verifiers, with the roster binding. |
+| U5 | (c) One `End` link; `end(s, e, size)`; seal and trim are still allowed after `End`. |
+| U6 | (d) `View` drops quota; `retained_bytes` is exact for the holding session and advisory for readers. |
+| U7 | (c) Delete the replay bookmark; RTDB carries `replay_from` in its record envelope. |
+| U8 | (d) Keyed opening becomes a deterministic keyed genesis, a pure function in RTDB's adapter. |
+| U9 | (b) Salvage wording plus a page check. |
+| U10 | (b) Per-stream `Params` in the genesis. |
+| U11 | (b) Seal contract statement: `Fenced` is a witnessed hint, refusals are a set. |
+| U12 | (c) Delete `Stale`. |
+| U13 | (b) Four-field ballot, checked locally and bound to the transport identity. |
+| U14 | (d) Custody tenure plus the keeper-enforced quiet guard; KK8 justified by LC2. |
+| U15 | Delete `rebalance`. |
+| U16 | Accept all RTDB doc and API corrections. |
+| U17 | (c) Roster as journal-stream records. |
+| U18 | (b) The keeper destroys unreferenced history keys. |
+| U19 | (b) Full sync only, exit on I/O error, free-space reserve. |
+| U20 | (b) Unrecoverable damage makes the stream `Gone`; `Lose` is a WAL entry. |
+| U21 | (b) The Lean contract is the single source of truth; one handle is one session. |
+| U22 | (c) Settlement independence through `trust_base()`. |
+| U23 | (b) Strangler on `main` with one switch step S and one retirement step R. |
+| U24 | (c) A W9 RTDB adapter that starts against the Phase 2 types. |
+
+## Launch overrides of README.md section G
+
+- **Host.** The owner asked for every Codex lane to run on the design host (`sachas-mini-2`),
+  which now has enough free disk. Section G.0's host sheet (M1, M4, mac-mini-1) does not apply.
+  The 10,000-seed shards of G.4a and G.4b run sequentially on this host.
+- **Lanes.** The workstreams are split into finer lanes with disjoint ownership. The lane
+  briefs live in the coordinator's wave directory, and each lane names its parent
+  workstream.
+- **Registration lines.** To avoid round trips between more than 20 agents, the owner of a
+  new child may add its own registration line (`mod x;`, an aggregator `import`, a
+  `[[lean_exe]]`, a `run.py` scenario entry, or a Verus area in the CI matrix) to the parent
+  file, rebasing to resolve conflicts. All other cross-owner edits still go through requests.
