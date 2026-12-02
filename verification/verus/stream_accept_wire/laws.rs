@@ -57,6 +57,24 @@ fn accept_entry_round_trip(tag: u8, body: &[u8])
     assert(decoded@ == body@);
 }
 
+fn measured_scalar_size_matches_emission(value: [u8; 8]) {
+    let mut out = Vec::new();
+    write_scalar(&mut out, value);
+    assert(out@.len() == SCALAR_BYTES);
+}
+
+fn measured_record_size_matches_emission(tag: u8, body: &[u8])
+    requires
+        body@.len() <= u32::MAX,
+        body@.len() + 1 + accept_layout()[13] <= usize::MAX,
+        tag_ok(tag, body@.len()),
+{
+    let size = entry_size(body.len()).unwrap();
+    let mut out = Vec::new();
+    let written = write_entry(&mut out, tag, body);
+    assert(written && out@.len() == size);
+}
+
 fn reject_torn_or_corrupt_frame(declared: u32, actual: usize, stored: u32, computed: u32)
     requires declared as nat != actual as nat || stored != computed,
 {

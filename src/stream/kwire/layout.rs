@@ -8,6 +8,8 @@ pub(super) const ACCEPT_TAG: u8 = 3;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const ACCEPT_HEADER_BYTES: usize = 102;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const SCALAR_BYTES: usize = 8;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const ENTRY_HEADER_BYTES: usize = 5;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const PAYLOAD_TAG: u8 = 1;
@@ -106,18 +108,23 @@ pub(super) proof fn header_wire_split(h: AcceptHeader, bytes: Seq<u8>, rest: Seq
 pub(super) fn write_accept_header(out: &mut Vec<u8>, header: AcceptHeader) {
     out.push(ACCEPT_TAG);
     out.extend_from_slice(&header.stream);
-    out.extend_from_slice(&header.epoch);
+    write_scalar(out, header.epoch);
     out.extend_from_slice(&header.identity);
     out.extend_from_slice(&header.proposal);
     out.push(header.tenure);
-    out.extend_from_slice(&header.start);
-    out.extend_from_slice(&header.cut);
-    out.extend_from_slice(&header.floor);
+    write_scalar(out, header.start);
+    write_scalar(out, header.cut);
+    write_scalar(out, header.floor);
     out.extend_from_slice(&header.count);
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(out@ =~= old(out)@ + header_wire(header));
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures final(out)@ == old(out)@ + value@))]
+pub(super) fn write_scalar(out: &mut Vec<u8>, value: [u8; 8]) {
+    out.extend_from_slice(&value);
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -243,6 +250,20 @@ fn read_length(bytes: [u8; 4]) -> u32 {
         | ((bytes[1] as u32) << 16)
         | ((bytes[2] as u32) << 8)
         | bytes[3] as u32
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(size => ensures
+    match size {
+        Some(size) => len <= u32::MAX && size as nat == len as nat + 1 + accept_layout()[13],
+        None => len > u32::MAX || len as nat + 1 + accept_layout()[13] > usize::MAX,
+    },
+))]
+pub(super) fn entry_size(len: usize) -> Option<usize> {
+    if len > u32::MAX as usize || len > usize::MAX - ENTRY_HEADER_BYTES {
+        None
+    } else {
+        Some(len + ENTRY_HEADER_BYTES)
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures

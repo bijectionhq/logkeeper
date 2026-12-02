@@ -60,6 +60,40 @@
         }
       ],
       "min_verified_functions": 24
+    },
+    "accept-undercount-scalar": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "pub(super) const SCALAR_BYTES: usize = 8;",
+          "replace": "pub(super) const SCALAR_BYTES: usize = 7;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "verification/verus/stream_accept_wire/laws.rs",
+          "function": "measured_scalar_size_matches_emission",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 24
+    },
+    "accept-undercount-entry": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "        Some(len + ENTRY_HEADER_BYTES)",
+          "replace": "        Some(len + ENTRY_HEADER_BYTES - 1)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "function": "entry_size",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 24
     }
   }
 }

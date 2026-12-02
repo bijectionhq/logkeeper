@@ -78,7 +78,9 @@ impl Encoder {
     }
 
     pub fn u64(&mut self, value: u64) -> io::Result<()> {
-        self.put(&value.to_be_bytes())
+        self.reserve(layout::SCALAR_BYTES)?;
+        layout::write_scalar(&mut self.bytes, value.to_be_bytes());
+        Ok(())
     }
 
     pub fn u128(&mut self, value: u128) -> io::Result<()> {
@@ -129,7 +131,8 @@ impl Encoder {
     }
 
     pub fn entry(&mut self, tag: u8, body: &[u8]) -> io::Result<()> {
-        self.reserve(layout::ENTRY_HEADER_BYTES.saturating_add(body.len()))?;
+        let size = layout::entry_size(body.len()).ok_or_else(|| invalid("invalid kwire entry"))?;
+        self.reserve(size)?;
         if layout::write_entry(&mut self.bytes, tag, body) {
             Ok(())
         } else {
