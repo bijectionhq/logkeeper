@@ -1622,4 +1622,167 @@ theorem surviving_copy_holds {g : Genesis} {s : System Payload} {tip history : L
   obtain ⟨image, attests⟩ := available member present alive
   exact ⟨member.1, enrolled, image, attests, (evidence member.1 enrolled voted).2 image attests⟩
 
+
+inductive ValidHistory (g : Genesis) : List (Entry Payload) → Prop
+  | empty : ValidHistory g []
+  | append {history entry} (valid : ValidHistory g history)
+      (next : validEntry g history entry = true) : ValidHistory g (history ++ [entry])
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem ValidHistory.prefix {g : Genesis} {history basis : List (Entry Payload)}
+    (valid : ValidHistory g history) (part : basis <+: history) : ValidHistory g basis := by
+  induction valid with
+  | empty => exact (List.eq_nil_of_prefix_nil part).symm ▸ .empty
+  | @append history entry earlier valid prior =>
+      by_cases endOfLog : basis = history ++ [entry]
+      · exact endOfLog.symm ▸ .append earlier valid
+      · have len := part.length_le
+        have differentLen : basis.length ≠ (history ++ [entry]).length :=
+          fun equal => endOfLog (part.eq_of_length equal)
+        have fits : basis.length ≤ history.length := by
+          simp at len differentLen
+          omega
+        exact prior (List.prefix_of_prefix_length_le part (List.prefix_append _ _) fits)
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem append_valid_suffix {g : Genesis} {history suffix : List (Entry Payload)}
+    (prefixValid : ValidHistory g history) (suffixValid : validSuffix g history suffix = true) :
+    ValidHistory g (history ++ suffix) := by
+  induction suffix generalizing history with
+  | nil => simpa using prefixValid
+  | cons entry rest ih =>
+      have valid := Bool.and_eq_true_iff.mp suffixValid
+      simpa only [List.append_assoc, List.singleton_append] using
+        ih (.append prefixValid valid.1) valid.2
+
+omit [PayloadSize Payload] in
+private theorem accept_keeps_prefix {image : Sigma Payload} {b : Ballot} {start : Nat}
+    {entries : List (Entry Payload)} {plan : AcceptPlan Payload}
+    (planned : planAccept image b start entries = some plan) : plan.kept <+: image.log := by
+  unfold planAccept at planned
+  split at planned <;> dsimp only at planned
+  · split at planned
+    · cases Option.some.inj planned
+      exact List.prefix_rfl
+    · contradiction
+  · split at planned
+    · cases Option.some.inj planned
+      exact List.take_prefix _ _
+    · contradiction
+
+private def CopiesValid (g : Genesis) (s : System Payload) : Prop :=
+  (∀ member image, s.keepers member = .live image →
+    image.genesis = g ∧ ValidHistory g image.log) ∧
+  (∀ delivery ∈ s.delivered, ∀ image, delivery.after = .live image →
+    image.genesis = g ∧ ValidHistory g image.log)
+
+private theorem next_live_valid {g : Genesis} {s : System Payload} {m : Message Payload}
+    {image : Sigma Payload} (admitted : CanSend g s m) (prior : CopiesValid g s)
+    (after : (Delivery.step m (s.keepers m.context.member)).after = .live image) :
+    image.genesis = g ∧ ValidHistory g image.log := by
+  have exactStep : (Keeper.step (s.keepers m.context.member) m.request m.context).1 = .live image := after
+  cases was : s.keepers m.context.member with
+  | absent =>
+      rw [was] at exactStep
+      rcases Keeper.step_absent m.request m.context with stayed | ⟨genesis, joined, role, request⟩
+      · rw [stayed] at exactStep
+        contradiction
+      · have exactImage := Life.live.inj (exactStep.symm.trans joined)
+        subst image
+        unfold CanSend at admitted
+        rw [request] at admitted
+        exact ⟨admitted, .empty⟩
+  | gone =>
+      rw [was, Keeper.step_gone] at exactStep
+      contradiction
+  | departed chain =>
+      rw [was, Keeper.step_departed] at exactStep
+      contradiction
+  | live before =>
+      have valid := prior.1 m.context.member before was
+      rw [was] at exactStep
+      have effect := Keeper.step_changes before m.request m.context
+      rw [exactStep] at effect
+      generalize m.request = request at effect
+      cases effect with
+      | unchanged | promise | trim => exact valid
+      | accept b start entries cut floor plan auth promised planned installed validated =>
+          refine ⟨valid.1, ?_⟩
+          have prefixValid := valid.2.prefix (accept_keeps_prefix planned)
+          exact append_valid_suffix prefixValid (valid.1 ▸ validated)
+
+private theorem reach_copies_valid {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) : CopiesValid g s := by
+  obtain ⟨formed, trail⟩ := reached
+  induction trail with
+  | refl => simp [CopiesValid, initial]
+  | next previous edge ih =>
+      cases edge with
+      | deliver message pending =>
+          have allowed := pending_admitted (And.intro formed previous) message pending
+          constructor
+          · intro member image alive
+            by_cases same : member = message.context.member
+            · subst member
+              exact next_live_valid allowed ih (by simpa [System.deliver, System.replace] using alive)
+            · exact ih.1 member image (by simpa [System.deliver, System.replace, same] using alive)
+          · intro d seen image installed
+            rcases List.mem_cons.mp seen with rfl | earlier
+            · exact next_live_valid allowed ih installed
+            · exact ih.2 d earlier image installed
+      | lose member =>
+          refine ⟨?_, ih.2⟩
+          intro other image live
+          by_cases same : other = member
+          · simp [lose, replace, same] at live
+          · exact ih.1 other image (by simpa [lose, replace, same] using live)
+      | wipe keeper =>
+          refine ⟨?_, ih.2⟩
+          intro other image live
+          by_cases same : other.keeper = keeper
+          · simp [wipe, same] at live
+          · exact ih.1 other image (by simpa [wipe, same] using live)
+      | _ => exact ih
+
+theorem committed_valid {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
+    (reached : Reachable g s) (committed : Committed g s history) : ValidHistory g history := by
+  by_cases empty : history = []
+  · rw [empty]
+    exact .empty
+  obtain ⟨b, chosen⟩ := committed
+  have quorum := PrefixAgreement.final_quorum chosen empty
+  obtain ⟨member, _, ⟨log, ⟨d, recorded, vote⟩, included⟩, _⟩ := quorum_overlap quorum quorum
+  obtain ⟨_, _, _, _, _, _, image, _, _, installed, _, rfl⟩ := vote
+  exact ((reach_copies_valid reached).2 d recorded image installed).2.prefix included
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+theorem ValidHistory.domains {g : Genesis} {history : List (Entry Payload)}
+    (valid : ValidHistory g history) (origin : DomainOK g.members g.params.f) :
+    DomainOK (gov g history history.length) g.params.f := by
+  induction valid with
+  | empty => exact origin
+  | @append h entry prior justified ih =>
+      have base : gov g h h.length = (links h).foldl applyLink g.members := by
+        simp [gov]
+      simp only [gov, List.take_length, links_append, List.foldl_append]
+      rw [base] at ih
+      cases entry with
+      | record payload => exact ih
+      | link link =>
+          cases link with
+          | «seal» => exact ih
+          | end_ => exact ih
+          | reconfigure epoch pos slot member zone rosterAt =>
+              have admitted : ValidNext g h (.reconfigure epoch pos slot member zone rosterAt) :=
+                of_decide_eq_true justified
+              exact admitted.2.2.2.2.2
+
+/-- KL16a. Every configuration in a committed history has the genesis zone bound. -/
+theorem domains_hold {g : Genesis} {s : System Payload} {history : List (Entry Payload)}
+    (reached : Reachable g s) (committed : Committed g s history) (i : Nat) :
+    DomainOK (gov g history i) g.params.f := by
+  have valid := committed_valid reached committed
+  have bounded := (valid.prefix (List.take_prefix i history)).domains reached.1.2.2.2.2
+  simpa only [gov, List.take_length] using bounded
+
 end Logkeeper.Kernel.System
