@@ -341,7 +341,8 @@ reset_parameters() {
 }
 
 bootstrap_kernel() {
-    "$root/deploy/init-kernel-journal.sh" "$fixture/kernel-init.json" "$fixture/client" "$fixture/$1"
+    LOGKEEPER="$fixture/kernel-bin/logkeeper" \
+        "$root/deploy/init-kernel-journal.sh" "$fixture/kernel-init.json" "$fixture/client" "$fixture/$1"
 }
 
 reset_parameters
