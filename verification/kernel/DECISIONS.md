@@ -48,3 +48,14 @@ was applied. It supersedes the "Owner decisions" and "launch checkpoint" wording
   new child may add its own registration line (`mod x;`, an aggregator `import`, a
   `[[lean_exe]]`, a `run.py` scenario entry, or a Verus area in the CI matrix) to the parent
   file, rebasing to resolve conflicts. All other cross-owner edits still go through requests.
+
+## Coordinator rulings (2026-12-02, from the completion-checklist audit)
+
+- **Conformance case C6.** After `End`, `seal` returns `Ok(size)` with `View.ended`, as X10 and U5(c) say. B1's "seal returns `Ended`" is superseded. Applies to w5-contract-rust, w5-contract-lean and w6-session.
+- **Acceptor and Prefix.** C.1 wins: they become `Kernel/Acceptor.lean` and `Kernel/Prefix.lean` (w1-kernel). The top-level `DurableAcceptor.lean` and `PrefixAgreement.lean` move to `Legacy/` and are deleted at R. C.4's end state is corrected to match.
+- **KL21–KL22.** w1-kernel owns the theorems and proves them in `Kernel/Laws.lean` over the Observe definitions that w6-machines-lean publishes in `Kernel/Observe.lean`. w6-machines-lean does not state them.
+- **`history/src/stamp.rs`.** w4-history owns the file, including `accept_bound` and its `verus_spec` attributes. w7-repair owns the Verus area `time_stamp` and its controls, and asks w4-history for attribute changes.
+- **Contract controls.** D.5's NC1–NC30 is superseded by the 43 controls listed in the checklist (`NC.F/H/K/L/R/W.*`), all owned by w5 lanes except the two simulator `Writer` controls (w5-contract-rust).
+- **Stretch link `link_gate_advance`.** If it is not attempted, deleting `RoundPublicationOrder` (C.4, E39) rests on `link_gate_release` and `link_gate_halt`.
+
+The completion checklist lives in the coordinator's wave directory. A lane reporting DONE ticks nothing by itself: the coordinator ticks items only against evidence on `origin/main`.
