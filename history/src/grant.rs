@@ -13,6 +13,47 @@ pub struct WriterGrant {
     pub holder: Option<Digest>,
     pub expires: Option<i64>,
     pub release: Option<ReleasedGrant>,
+    pub roster: Option<WriterRoster>,
+}
+
+/// The two authenticated proposers admitted to acquire a protected writer grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WriterRoster {
+    actors: [Digest; 2],
+    funding: Digest,
+}
+
+impl WriterRoster {
+    pub fn new(first: Digest, second: Digest, funding: Digest) -> Option<Self> {
+        let mut actors = [first, second];
+        actors.sort_unstable();
+        (actors[0] != [0; 32] && actors[0] < actors[1] && funding != [0; 32])
+            .then_some(Self { actors, funding })
+    }
+
+    pub fn contains(self, actor: Digest) -> bool {
+        self.actors.contains(&actor)
+    }
+
+    pub fn funding(self) -> Digest {
+        self.funding
+    }
+
+    fn put(self, out: &mut Vec<u8>) {
+        for actor in self.actors {
+            out.extend_from_slice(&actor);
+        }
+        out.extend_from_slice(&self.funding);
+    }
+
+    fn take(input: &mut Take<'_>) -> Result<Self, ProofError> {
+        let first = input.array()?;
+        let second = input.array()?;
+        let funding = input.array()?;
+        Self::new(first, second, funding)
+            .filter(|roster| roster.actors == [first, second])
+            .ok_or(ProofError::Encoding)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +74,7 @@ pub enum GrantChange {
         expires: i64,
         handoff: Option<u128>,
     },
+    SetRoster(WriterRoster),
 }
 
 /// The link's position and predecessor digest identify the ordered cut.
@@ -62,7 +104,8 @@ impl WriterGrant {
             out,
             u8::from(self.holder.is_some())
                 | (u8::from(self.expires.is_some()) << 1)
-                | (u8::from(self.release.is_some()) << 2),
+                | (u8::from(self.release.is_some()) << 2)
+                | (u8::from(self.roster.is_some()) << 3),
         );
         if let Some(holder) = self.holder {
             out.extend_from_slice(&holder);
@@ -73,6 +116,9 @@ impl WriterGrant {
         if let Some(release) = self.release {
             put_u128(out, release.token);
             out.extend_from_slice(&release.recipient);
+        }
+        if let Some(roster) = self.roster {
+            roster.put(out);
         }
     }
 
@@ -91,6 +137,7 @@ impl WriterGrant {
                         holder: legacy.map(|(_, holder)| holder),
                         expires: None,
                         release: None,
+                        roster: None,
                     });
                 }
                 crate::LinkKind::Grant(transition) => {
@@ -104,7 +151,7 @@ impl WriterGrant {
     }
 
     pub fn close(self) -> Self {
-        Self { generation: self.generation, holder: None, expires: None, release: None }
+        Self { holder: None, expires: None, release: None, ..self }
     }
 
     pub fn holds(self, actor: Digest) -> bool {
@@ -131,15 +178,20 @@ impl WriterGrant {
                     ..self
                 }
             }
-            GrantChange::Release(release) if incumbent && release.token != 0 => Self {
+            GrantChange::Release(release) if incumbent && release.token != 0
+                && (release.recipient == [0; 32] || self.roster.is_none_or(|roster| roster.contains(release.recipient))) => Self {
                 release: Some(release),
                 ..self
             },
+            GrantChange::SetRoster(roster) if incumbent && self.expires.is_some() && roster.contains(transition.actor) => {
+                Self { roster: Some(roster), ..self }
+            }
             GrantChange::Acquire {
                 elapsed,
                 expires,
                 handoff,
             } if self.holder != Some(transition.actor)
+                && self.roster.is_none_or(|roster| roster.contains(transition.actor))
                 && expires > elapsed
                 && match self.release {
                     Some(release) if release.recipient != [0; 32] => {
@@ -153,6 +205,7 @@ impl WriterGrant {
                     holder: Some(transition.actor),
                     expires: Some(expires),
                     release: None,
+                    roster: self.roster,
                 }
             }
             _ => return None,
@@ -187,6 +240,10 @@ impl GrantTransition {
                 put_u64(out, expires as u64);
                 put_u128(out, handoff.unwrap_or(0));
             }
+            GrantChange::SetRoster(roster) => {
+                put_u8(out, 4);
+                roster.put(out);
+            }
         }
     }
 
@@ -214,6 +271,7 @@ impl GrantTransition {
                     handoff: (token != 0).then_some(token),
                 }
             }
+            4 => GrantChange::SetRoster(WriterRoster::take(input)?),
             _ => return Err(ProofError::Encoding),
         };
         Ok(Self {
