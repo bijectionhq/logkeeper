@@ -1994,6 +1994,15 @@ private theorem suffix_after_end {g : Genesis} {history suffix : List (Entry Pay
 
 variable [DecidableEq Payload] [PayloadSize Payload]
 
+theorem committed_last_link_valid {g : Genesis} {s : System Payload}
+    {history : List (Entry Payload)} {link : Link} (reached : Reachable g s)
+    (committed : Committed g s (history ++ [.link link])) : ValidNext g history link := by
+  have checked := (committed_valid reached committed).checked
+  rw [valid_suffix_concat g [] history [Entry.link link]] at checked
+  have last := (Bool.and_eq_true_iff.mp checked).2
+  rw [List.nil_append] at last
+  exact of_decide_eq_true (Bool.and_eq_true_iff.mp last).1
+
 /-- KL17a. Once the history contains the End, only Seal and Reconfigure
 links can extend it, with the original record count. -/
 theorem end_terminal {g : Genesis} {s : System Payload}
@@ -2004,15 +2013,10 @@ theorem end_terminal {g : Genesis} {s : System Payload}
   have checked := (committed_valid reached committed).checked
   have splitEnd := valid_suffix_concat g [] (history ++ [Entry.link (Link.end_ epoch size)]) tail
   rw [splitEnd] at checked
-  obtain ⟨endedPrefix, validTail⟩ := Bool.and_eq_true_iff.mp checked
+  have validTail := (Bool.and_eq_true_iff.mp checked).2
   rw [List.nil_append] at validTail
-  have splitPrefix := valid_suffix_concat g [] history [Entry.link (Link.end_ epoch size)]
-  rw [splitPrefix] at endedPrefix
-  have last := (Bool.and_eq_true_iff.mp endedPrefix).2
-  rw [List.nil_append] at last
-  have allowed : ValidNext g history (.end_ epoch size) := by
-    apply of_decide_eq_true
-    exact (Bool.and_eq_true_iff.mp last).1
+  have allowed := committed_last_link_valid reached
+    (committed.prefix (List.prefix_append (history ++ [.link (.end_ epoch size)]) tail))
   have atEnd : size = (records history).length := allowed.1
   have lastEnd : endSize (links (history ++ [.link (.end_ epoch size)])) = some size := by
     have old : endSize (links history) = none := allowed.2.2

@@ -500,6 +500,17 @@ theorem project_end_cut (s : System Logkeeper.Contract.Bytes) (history : List (E
     rfl
   simp only [projectLive, projectSeal, sameRecords, sameSeal, ended]
 
+/-- A chosen End supplies its exact size and has an open preceding cut. -/
+theorem project_committed_end_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) (history : List (Entry Logkeeper.Contract.Bytes))
+    (epoch size floor : Nat) (committed : Committed g s (history ++ [.link (.end_ epoch size)])) :
+    (projectLive s history floor).log.length = size ∧ (projectLive s history floor).ended = none ∧
+      projectLive s (history ++ [.link (.end_ epoch size)]) floor =
+        {projectLive s history floor with ended := some size} := by
+  have valid := committed_last_link_valid reached committed
+  exact ⟨(records_projection_length history 0).trans valid.1.symm, valid.2.2,
+    project_end_cut s history epoch size floor valid.2.2⟩
+
 /-- Put at a holder's next committed LSN adds its bytes under the current Seal. -/
 theorem project_record_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
     {seed history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
