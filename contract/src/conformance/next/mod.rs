@@ -121,21 +121,30 @@ async fn c1_activation_race(clients: &Clients, genesis: &impl Fn(u128) -> Genesi
         writer.append(stream, epoch, Lsn(1), one(record)).await
     };
     let (a, b) = together(attempt(0, Epoch(1), b"a"), attempt(1, Epoch(2), b"b")).await;
-    let payload: &'static [u8] = match (a, b) {
-        (Ok(Lsn(1)) | Err(Unavailable), Err(Fenced { .. } | Conflict { .. })) => b"a",
-        (Err(Fenced { .. } | Conflict { .. }), Ok(Lsn(1)) | Err(Unavailable)) => b"b",
-        outcomes => panic!("C1 activation race: {outcomes:?}"),
-    };
     let page = clients
         .writer(2)
         .read(stream, Lsn(1), 2, Duration::from_secs(2))
         .await
         .unwrap();
-    expect(
-        "C1 activation race",
-        page.records,
-        vec![(Lsn(1), Bytes::from_static(payload))],
-    );
+    let [(Lsn(1), committed)] = page.records.as_slice() else {
+        panic!("C1 activation must commit exactly one first record: {page:?}");
+    };
+    assert!(matches!(committed.as_ref(), b"a" | b"b"));
+    for (outcome, submitted) in [(a, b"a"), (b, b"b")] {
+        let won = committed.as_ref() == submitted;
+        match outcome {
+            Ok(Lsn(1)) => assert!(
+                won,
+                "C1 acknowledged bytes differ from the committed record"
+            ),
+            Err(Fenced { .. } | Conflict { .. }) => {
+                assert!(!won, "C1 definitely refused bytes were committed");
+            }
+            // A seal that sent Accept before the other promise can lose its reply.
+            Err(Unavailable) => {}
+            other => panic!("C1 activation race: {other:?}"),
+        }
+    }
 }
 
 async fn c2_commissioning_race(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
