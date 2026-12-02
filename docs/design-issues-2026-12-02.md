@@ -468,11 +468,35 @@ Each step below keeps one total order and a basis of one position.
 - Deterministic execution needs read and write sets up front. Interactive transactions finish on the Bijection side and arrive as batches, which is the current model. A transaction whose writes depend on values it reads needs a check step and a retry.
 - Each cross-range batch costs one exchange round. A mostly cross-range workload pays the latency without the throughput gain.
 
+**Workloads that split by key.**
+In step 2 each executor owns a key range.
+- A single-range transaction keeps all its reads, writes and `ASSERT`s in one range, so one executor handles it without coordination.
+- A transaction touching k ranges costs about k units of work and one exchange round.
+
+Throughput scales roughly as N executors divided by the average number of ranges per transaction.
+If transactions touch one range, adding executors scales almost linearly. If they touch every range, it adds no write throughput.
+
+| Splits well | Splits badly |
+| --- | --- |
+| Per-user state: settings, sessions, inbox, activity | Transfers between two arbitrary accounts |
+| Per-document or per-world edits | A global counter or sequence, which is one hot key |
+| Per-account ledgers posting to one account | Uniqueness on a secondary attribute, such as email, when data is split by user |
+| Ingestion keyed by device, tenant or stream | Foreign-key checks across tables split by different keys |
+| | `ASSERT NOT EXISTS` over a predicate that does not include the split key |
+
+Consequences for this system:
+1. **Default keys split badly.** Storage is ordered by IID, a hash of `_id`, so a split by key prefix is a split by hash. Related rows scatter, and most multi-key transactions become cross-range.
+2. **Splitting well requires a locality key.** Each table would declare a key that groups what transactions touch together, such as a user, document or world ID, like a partition key in Spanner, DynamoDB or Cosmos DB. Hashing applies only within that group.
+3. **Read-set validation dominates.** Bijection turns each read range into an `ASSERT NOT EXISTS`. Point reads route to one range. Range and predicate reads span every range unless the predicate includes the locality key.
+4. **Only writes are affected.** Stateless readers scale reads regardless of the split.
+5. **The engine cannot infer the locality key.** It is a data-model decision. If a workload has no natural locality key, its write throughput stays near one machine's, and the remedies are application-level sharding or accepting the limit.
+
 **Decision for now.** Keep the interfaces separable while one holder does all three jobs:
 - a log position that can become global;
 - execution that reads the log;
 - state split by key prefix;
-- batches with declared read and write sets.
+- batches with declared read and write sets;
+- a per-table locality key in the schema, even while unused.
 
 Each step can then be added when a tenant needs it, without redesigning cuts, history or proofs.
 Independent partitioned orders with two-phase commit come off the roadmap.
