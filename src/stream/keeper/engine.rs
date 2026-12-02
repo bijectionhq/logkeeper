@@ -488,23 +488,24 @@ mod crash_tests {
 }
 
 #[cfg(not(feature = "testing"))]
-pub(crate) use kernel_path::{Caller, KernelKeeper, KernelKeeperConfig, Outputs};
+pub(crate) use kernel_path::{Caller, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs};
 #[cfg(feature = "testing")]
-pub use kernel_path::{Caller, KernelKeeper, KernelKeeperConfig, Outputs};
+pub use kernel_path::{Caller, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs};
 
 mod kernel_path {
     use std::{
         collections::{HashMap, HashSet},
         io,
-        path::Path,
+        path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
     };
 
     use journal_history::{
-        Digest, KeeperId, Lsn, StreamId,
+        Digest, KeeperId, Lsn, Signer, StreamId,
         attest::{Certificate, Leaf, RosterEntry, merkle, stamp::Stamp},
-        kernel::{Entry, Genesis, LinkKind},
+        kernel::{Entry, LinkKind},
+        merkle::Frontier,
     };
     use tokio::{
         sync::{mpsc, oneshot},
@@ -516,17 +517,20 @@ mod kernel_path {
     use crate::stream::{
         codec::invalid,
         keeper::{
+            attest::{self, Chain, HistoryKeyring, RoundShare},
+            chain::authenticated::StoreImage,
             checkpoint::{load_images, snapshot_bytes, snapshot_images},
-            kernel::{Life, Record},
+            kernel::{KReply, Life, Record},
             ledger::{Ledger06, may_discard},
             life::Image,
             plan::{
                 AfterSync, KernelPlan, RoundInput, Work, apply_replayed, pending_leaf_budget,
                 plan_round, reserve_admits, run_plan,
             },
+            round::authenticated::Shares,
             sigma::{ActivityImage, Images, record_leaf},
             store_id::StoreMount,
-            wal::Output,
+            wal::{Delivery, Output},
         },
         kwire::{CopyStatus, LIST_MAX, ListedStream, Refusal, Reply, Request, TransportError},
     };
@@ -545,19 +549,39 @@ mod kernel_path {
         pub reserve_bytes: u64,
     }
 
-    /// W4 and the transport supply these node outputs. The engine calls the
-    /// attester with a committed prefix only, after synchronizing its WAL.
+    /// The mounted history signing keys belong to the node, beside its data.
+    pub struct HistoryKeys(HistoryKeyring);
+
+    impl HistoryKeys {
+        pub fn open(paths: &[PathBuf], tls_key: &[u8]) -> io::Result<Self> {
+            HistoryKeyring::open(paths, tls_key).map(Self)
+        }
+
+        pub fn newest(&self) -> &Signer {
+            self.0.newest()
+        }
+    }
+
+    /// The transport supplies node outputs and the history signing keys.
     pub trait Outputs: Send + Sync + 'static {
         fn stamp(&self, challenge: Digest) -> Option<Stamp>;
 
         fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])>;
 
+        fn history_keys(&self) -> Option<&HistoryKeys> {
+            None
+        }
+
+        /// Local test fixtures can inject a signer without mounting keys.
+        #[cfg(feature = "testing")]
         fn sign(
             &self,
-            stream: StreamId,
-            genesis: &Genesis,
-            entries: &[Entry<Record<bytes::Bytes>>],
-        ) -> Vec<Certificate>;
+            _stream: StreamId,
+            _genesis: &journal_history::kernel::Genesis,
+            _entries: &[Entry<Record<bytes::Bytes>>],
+        ) -> Vec<Certificate> {
+            Vec::new()
+        }
     }
 
     #[derive(Clone)]
@@ -617,7 +641,7 @@ mod kernel_path {
                 }),
                 0,
             );
-            let mut cache = HashMap::new();
+            let mut cache = Cache::default();
             if !lost.is_empty() {
                 let plan = plan_round(
                     &mut images,
@@ -626,7 +650,15 @@ mod kernel_path {
                     round_input(&config, 0, 0),
                     |_, _| unreachable!(),
                 )?;
-                execute_plan(&mut storage, &ledger, plan, &*outputs, &mut cache).await?;
+                execute_plan(
+                    &mut storage,
+                    &ledger,
+                    plan,
+                    config.keeper,
+                    &*outputs,
+                    &mut cache,
+                )
+                .await?;
             }
             let (work, incoming) = mpsc::channel(WORK_QUEUE);
             let engine = Runtime {
@@ -671,7 +703,12 @@ mod kernel_path {
         }
     }
 
-    type Cache = HashMap<StreamId, (usize, Vec<Certificate>)>;
+    #[derive(Default)]
+    pub(super) struct Cache {
+        shares: HashMap<StreamId, Shares>,
+        #[cfg(feature = "testing")]
+        test_heads: HashMap<StreamId, (usize, Vec<Certificate>)>,
+    }
 
     struct Runtime {
         config: KernelKeeperConfig,
@@ -802,7 +839,9 @@ mod kernel_path {
                     &mut self.activity,
                     losses.into_iter().chain(batch.drain(..)),
                     round_input(&self.config, now, free),
-                    |images, request| dispatch(images, request, Arc::clone(&self.outputs)),
+                    |images, request| {
+                        dispatch(images, request, Arc::clone(&self.outputs), &self.cache)
+                    },
                 ) {
                     Ok(plan) => plan,
                     Err(error) => return self.storage.fail(error).await,
@@ -811,6 +850,7 @@ mod kernel_path {
                     &mut self.storage,
                     &self.ledger,
                     plan,
+                    self.config.keeper,
                     &*self.outputs,
                     &mut self.cache,
                 )
@@ -878,6 +918,7 @@ mod kernel_path {
         storage: &mut Engine,
         ledger: &Ledger06,
         plan: KernelPlan,
+        keeper: KeeperId,
         outputs: &dyn Outputs,
         cache: &mut Cache,
     ) -> io::Result<()> {
@@ -895,35 +936,26 @@ mod kernel_path {
         }
         storage
             .run_round(plan.round, |deliveries| {
+                if let Some(keys) = outputs.history_keys() {
+                    return sign_round(keeper, &keys.0, plan.sign, deliveries, cache);
+                }
+                #[cfg(feature = "testing")]
                 for job in plan.sign {
-                    let (stream, image, delivery) = match job {
-                        AfterSync::Observe {
-                            delivery,
-                            stream,
-                            image,
-                        } => (stream, image, Some(delivery)),
-                        AfterSync::Committed { stream, image } => (stream, image, None),
-                    };
+                    let (stream, image, delivery) = signing_view(job);
                     let entries = image.committed();
                     let cut = entries.len();
                     let Some(genesis) = image.genesis() else {
                         continue;
                     };
                     let entry = cache
+                        .test_heads
                         .entry(stream)
                         .or_insert_with(|| (cut, outputs.sign(stream, genesis, entries)));
                     if entry.0 != cut {
                         *entry = (cut, outputs.sign(stream, genesis, entries));
                     }
                     if let Some(index) = delivery {
-                        let Some(delivery) = deliveries[index].as_mut() else {
-                            return Err(invalid("missing LKKEEP06 attestation delivery"));
-                        };
-                        let Output::Reply(Reply::Kernel { shares, .. }) = &mut delivery.output
-                        else {
-                            return Err(invalid("LKKEEP06 attestation delivery is not an Observe"));
-                        };
-                        shares.clone_from(&entry.1);
+                        attach_observed(deliveries, index, entry.1.clone())?;
                     }
                 }
                 Ok(())
@@ -931,10 +963,110 @@ mod kernel_path {
             .await
     }
 
+    fn signing_view(job: AfterSync) -> (StreamId, Image, Option<usize>) {
+        match job {
+            AfterSync::Observe {
+                delivery,
+                stream,
+                image,
+            } => (stream, image, Some(delivery)),
+            AfterSync::Committed { stream, image } => (stream, image, None),
+        }
+    }
+
+    pub(super) fn sign_round(
+        keeper: KeeperId,
+        keys: &HistoryKeyring,
+        jobs: Vec<AfterSync>,
+        deliveries: &mut [Option<Delivery<Reply>>],
+        cache: &mut Cache,
+    ) -> io::Result<()> {
+        let mut items = Vec::new();
+        let mut views = Vec::new();
+        for job in jobs {
+            let (stream, image, delivery) = signing_view(job);
+            let Some(genesis) = image.genesis() else {
+                continue;
+            };
+            let (head, cutting_link) = image.committed_cut();
+            let links = image.committed().iter().filter_map(|entry| match entry {
+                Entry::Link(link) => Some(link),
+                Entry::Record(_) => None,
+            });
+            let chain = Chain::new(genesis, links, head, cutting_link).map_err(io::Error::other)?;
+            let cached = cache.shares.entry(stream).or_default();
+            let signed = cached.signed_through(&chain, keeper, keys);
+            let want_head = cached.observed(&chain).is_empty();
+            if want_head || signed < cutting_link {
+                let mut frontier = Frontier::default();
+                let mut roots = HashMap::new();
+                for entry in image.committed() {
+                    match entry {
+                        Entry::Record(record) => frontier.push(
+                            Leaf {
+                                payload_sha256: record_leaf(record),
+                            }
+                            .hash(),
+                        ),
+                        Entry::Link(_) => {
+                            roots
+                                .entry(frontier.size())
+                                .or_insert_with(|| frontier.root());
+                        }
+                    }
+                }
+                roots.entry(head.0).or_insert_with(|| frontier.root());
+                let root_at = |lsn: Lsn| Ok(roots.get(&lsn.0).copied());
+                items.extend(attest::statements(
+                    &chain, keeper, keys, signed, want_head, root_at,
+                )?);
+            }
+            views.push((chain, delivery));
+        }
+        let signed = attest::sign_round(keeper, keys, &items);
+        for (chain, delivery) in views {
+            let cached = cache.shares.entry(chain.stream).or_default();
+            cached.keep(
+                &chain,
+                signed
+                    .iter()
+                    .filter(|share| share.certificate.statement.stream == chain.stream)
+                    .map(|share| RoundShare {
+                        certificate: share.certificate.clone(),
+                        governs: share.governs,
+                    }),
+            );
+            if let Some(index) = delivery {
+                attach_observed(deliveries, index, cached.observed(&chain))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_observed(
+        deliveries: &mut [Option<Delivery<Reply>>],
+        index: usize,
+        signed: Vec<Certificate>,
+    ) -> io::Result<()> {
+        let Some(delivery) = deliveries.get_mut(index).and_then(Option::as_mut) else {
+            return Err(invalid("missing LKKEEP06 attestation delivery"));
+        };
+        let Output::Reply(Reply::Kernel {
+            kernel: KReply::Observed { .. },
+            shares,
+        }) = &mut delivery.output
+        else {
+            return Err(invalid("LKKEEP06 attestation delivery is not an Observe"));
+        };
+        *shares = signed;
+        Ok(())
+    }
+
     pub(super) fn dispatch(
         images: &Images,
         request: Request,
         outputs: Arc<dyn Outputs>,
+        cache: &Cache,
     ) -> io::Result<Output<Reply>> {
         let reply = match request {
             Request::Stamp { challenge } => {
@@ -968,7 +1100,7 @@ mod kernel_path {
                 let Some(genesis) = image.genesis() else {
                     return Ok(Output::Reply(Reply::Refused(Refusal::NotFound)));
                 };
-                let (links, certified) =
+                let (mut links, certified) =
                     image
                         .store
                         .certified
@@ -978,12 +1110,15 @@ mod kernel_path {
                                 attached
                                     .links
                                     .iter()
-                                    .skip(usize::try_from(from.0).unwrap_or(usize::MAX))
+                                    .filter(|link| link.link.index > from)
                                     .cloned()
                                     .collect(),
                                 Some(attached.head.clone()),
                             )
                         });
+                if let Some(shares) = cache.shares.get(&stream) {
+                    links.extend(shares.links(&StoreImage::default(), from));
+                }
                 Reply::Chain {
                     genesis: genesis.clone(),
                     links,
@@ -1164,9 +1299,6 @@ mod kernel_tests {
         fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
             None
         }
-        fn sign(&self, _: StreamId, _: &Genesis, _: &[StoredEntry]) -> Vec<Certificate> {
-            Vec::new()
-        }
     }
 
     fn config() -> KernelKeeperConfig {
@@ -1209,6 +1341,112 @@ mod kernel_tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn one_history_signature_covers_the_committed_cuts_of_multiple_streams() -> io::Result<()> {
+        use journal_history::{LinkIndex, Signer, attest::Leaf, merkle::Frontier};
+        use tokio::sync::oneshot;
+
+        use super::kernel_path::{Cache, dispatch, sign_round};
+        use crate::stream::keeper::{
+            attest::HistoryKeyring,
+            kernel::Sigma,
+            plan::AfterSync,
+            sigma::Images,
+            wal::{Delivery, Output},
+        };
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("history.pk8");
+        let (signer, key) = Signer::generate();
+        std::fs::write(&path, key)?;
+        let keys = HistoryKeyring::open(&[path], &[0; 32])?;
+        let seal = Link {
+            epoch: 1,
+            at: Lsn(0),
+            kind: LinkKind::Seal {
+                proposal: 1,
+                tenure: Tenure::Writer,
+            },
+        };
+        let mut jobs = Vec::new();
+        let mut images = Images::default();
+        let mut deliveries = Vec::new();
+        let mut streams = Vec::new();
+        for nonce in [42, 43] {
+            let mut genesis = genesis();
+            genesis.nonce = nonce;
+            genesis.members[0].0.key = signer.public_key();
+            let stream = genesis.stream_id().unwrap();
+            let image = Image {
+                meta: Life::Live(Sigma {
+                    genesis,
+                    promised: None,
+                    synced: None,
+                    cut: 2,
+                    floor: Lsn(1),
+                }),
+                entries: vec![
+                    Entry::Link(seal.clone()),
+                    Entry::Record(Record::Payload(Bytes::from_static(b"committed"))),
+                ],
+                ..Image::default()
+            };
+            jobs.push(AfterSync::Observe {
+                delivery: deliveries.len(),
+                stream,
+                image: image.clone(),
+            });
+            images.insert(stream, image);
+            streams.push(stream);
+            deliveries.push(Some(Delivery {
+                done: oneshot::channel().0,
+                output: Output::Reply(Reply::kernel(KReply::Observed {
+                    len: 2,
+                    cut: 2,
+                    floor: Lsn(1),
+                    promised: None,
+                    synced: None,
+                    ended: false,
+                    retained_bytes: 9,
+                    idle_ms: 0,
+                    links: vec![seal.clone()],
+                })),
+            }));
+        }
+
+        let mut cache = Cache::default();
+        sign_round(KeeperId(1), &keys, jobs, &mut deliveries, &mut cache)?;
+        let mut signature = None;
+        let mut indices = std::collections::BTreeSet::new();
+        for (stream, delivery) in streams.into_iter().zip(deliveries) {
+            let Output::Reply(Reply::Kernel { shares, .. }) = delivery.unwrap().output else {
+                panic!("expected a held Observe");
+            };
+            assert_eq!(shares.len(), 1);
+            assert_eq!(shares[0].statement.stream, stream);
+            assert_eq!(shares[0].statement.root, Leaf::new(b"committed").hash());
+            assert_eq!(shares[0].statement.size, 1);
+            let share = &shares[0].shares[0];
+            assert_eq!(share.round_size, 4);
+            assert_eq!(*signature.get_or_insert(share.signature), share.signature);
+            assert!(indices.insert(share.index));
+            let request = Request::Chain {
+                stream,
+                from: LinkIndex(0),
+            };
+            let Output::Reply(Reply::Chain { links, .. }) =
+                dispatch(&images, request, Arc::new(NoOutputs), &cache)?
+            else {
+                panic!("expected a Chain reply");
+            };
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].root, Frontier::default().root());
+            assert_eq!(links[0].shares[0].signature, share.signature);
+            assert!(indices.insert(links[0].shares[0].index));
+        }
+        Ok(())
     }
 
     async fn call(
@@ -1422,7 +1660,7 @@ mod kernel_tests {
 
     #[test]
     fn page_checks_pack_after_an_earlier_publication_in_the_round() -> io::Result<()> {
-        use super::kernel_path::dispatch;
+        use super::kernel_path::{Cache, dispatch};
         use crate::stream::{
             keeper::{
                 checkpoint::{load_images, snapshot_images},
@@ -1516,7 +1754,7 @@ mod kernel_tests {
                 keeper: KeeperId(1),
                 key: [1; 32],
             },
-            |images, request| dispatch(images, request, Arc::new(NoOutputs)),
+            |images, request| dispatch(images, request, Arc::new(NoOutputs), &Cache::default()),
         )?;
         let held = |index: usize| &plan.round.deliveries[index].as_ref().unwrap().output;
         assert!(matches!(
