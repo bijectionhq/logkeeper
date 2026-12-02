@@ -26,7 +26,7 @@ def Delivery.step {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 /-- Single-stream state. The trace of deliveries and elected seeds is ghost
 evidence. The request network can drop messages even after durable delivery. -/
 structure System (Payload : Type) where
-  keepers : Member → Life Payload
+  images : KeeperId → Life Payload
   retired : KeeperId → Prop
   seed : Ballot → Option (List (Entry Payload))
   issued : Ballot → List (Entry Payload)
@@ -37,6 +37,10 @@ namespace System
 
 variable {Payload : Type}
 
+/-- All history keys of a keeper share one durable promise and log. -/
+def keepers (s : System Payload) (member : Member) : Life Payload :=
+  s.images member.keeper
+
 def initial : System Payload :=
   ⟨fun _ => .absent, fun _ => False, fun _ => none, fun _ => [], [], []⟩
 
@@ -44,17 +48,25 @@ def replace {Key Value : Type} [DecidableEq Key] (table : Key → Value) (key : 
     Key → Value :=
   fun found => if found = key then value else table found
 
-def DeliveryVote (d : Delivery Payload) (member : Member) (ballot : Ballot)
+def DeliveryVoteAt (d : Delivery Payload) (keeper : KeeperId) (ballot : Ballot)
     (log : List (Entry Payload)) : Prop :=
-  d.message.context.member = member ∧
+  d.message.context.keeper = keeper ∧
   ∃ start entries cut floor len state,
     d.message.request = .accept ballot start entries cut floor ∧
     d.answer = .accepted len ∧ d.after = .live state ∧
     state.synced = some ballot ∧ state.log = log
 
-def Votes (s : System Payload) (member : Member) (ballot : Ballot)
+abbrev DeliveryVote (d : Delivery Payload) (member : Member) (ballot : Ballot)
     (log : List (Entry Payload)) : Prop :=
-  ∃ d ∈ s.delivered, DeliveryVote d member ballot log
+  DeliveryVoteAt d member.keeper ballot log
+
+def VotesAt (s : System Payload) (keeper : KeeperId) (ballot : Ballot)
+    (log : List (Entry Payload)) : Prop :=
+  ∃ d ∈ s.delivered, DeliveryVoteAt d keeper ballot log
+
+abbrev Votes (s : System Payload) (member : Member) (ballot : Ballot)
+    (log : List (Entry Payload)) : Prop :=
+  s.VotesAt member.keeper ballot log
 
 def Holds (s : System Payload) (ballot : Ballot) (member : Member) (history : List (Entry Payload)) :
     Prop :=
@@ -78,16 +90,20 @@ def Committed (g : Genesis) (s : System Payload) (history : List (Entry Payload)
 
 /-- An accepted storage acknowledgement for the specified ballot. Catch-up
 acknowledgements can precede installation of the ballot's own seal. -/
-def DeliveryAcceptance (d : Delivery Payload) (member : Member) (ballot : Ballot)
+def DeliveryAcceptanceAt (d : Delivery Payload) (keeper : KeeperId) (ballot : Ballot)
     (history : List (Entry Payload)) : Prop :=
-  d.message.context.member = member ∧
+  d.message.context.keeper = keeper ∧
   ∃ start entries cut floor len state,
     d.message.request = .accept ballot start entries cut floor ∧
     d.answer = .accepted len ∧ d.after = .live state ∧ history <+: state.log
 
-def AcceptedCopy (s : System Payload) (member : Member) (ballot : Ballot)
+def AcceptedAt (s : System Payload) (keeper : KeeperId) (ballot : Ballot)
     (history : List (Entry Payload)) : Prop :=
-  ∃ d ∈ s.delivered, DeliveryAcceptance d member ballot history
+  ∃ d ∈ s.delivered, DeliveryAcceptanceAt d keeper ballot history
+
+abbrev AcceptedCopy (s : System Payload) (member : Member) (ballot : Ballot)
+    (history : List (Entry Payload)) : Prop :=
+  s.AcceptedAt member.keeper ballot history
 
 def PromisedCopy (s : System Payload) (ballot : Ballot) (d : Delivery Payload)
     (state : Sigma Payload) : Prop :=
@@ -123,7 +139,7 @@ structure SealRound (g : Genesis) (s : System Payload) (b : Ballot) where
   quorate : ∀ ensemble ∈ namedEnsembles g (links known)
       (promises.map fun d => (replyLinks d).drop (links known).length),
     Quorum (members ensemble) (fun member =>
-      ∃ d ∈ promises, d.message.context.member = member)
+      ∃ d ∈ promises, d.message.context.keeper = member.keeper)
   winnerSource : ∀ state, winner = some state →
     ∃ d ∈ promises, d.before = .live state ∧ state.synced.isSome
   winnerFresh : ∀ state, winner = some state → (links state.log).any (Link.isSeal b) = false
@@ -178,16 +194,16 @@ def drop [DecidableEq Payload] (s : System Payload) (message : Message Payload) 
 
 def deliver [DecidableEq Payload] [PayloadSize Payload] (s : System Payload)
     (message : Message Payload) : System Payload :=
-  let member := message.context.member
-  let d := Delivery.step message (s.keepers member)
-  {s.drop message with keepers := replace s.keepers member d.after, delivered := d :: s.delivered}
+  let keeper := message.context.keeper
+  let d := Delivery.step message (s.images keeper)
+  {s.drop message with images := replace s.images keeper d.after, delivered := d :: s.delivered}
 
 def lose (s : System Payload) (member : Member) : System Payload :=
-  {s with keepers := replace s.keepers member .gone}
+  {s with images := replace s.images member.keeper .gone}
 
 def wipe (s : System Payload) (keeper : KeeperId) : System Payload :=
   {s with
-    keepers := fun member => if member.keeper = keeper then .gone else s.keepers member
+    images := fun found => if found = keeper then .gone else s.images found
     retired := fun id => id = keeper ∨ s.retired id}
 
 def finishSeal (s : System Payload) (b : Ballot) (history : List (Entry Payload)) :

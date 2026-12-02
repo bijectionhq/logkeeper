@@ -90,13 +90,13 @@ open _root_.Logkeeper.Kernel.System DurableAcceptor
 /-- The projections that a real execution supplies: stable acceptor evidence,
 a single issued history per ballot, and a selected durable promise round. -/
 structure Rules (g : Genesis) (s : System Payload) where
-  acceptor : Member → DurableAcceptor.State Payload
+  acceptor : KeeperId → DurableAcceptor.State Payload
   sound : ∀ member, DurableAcceptor.Sound (acceptor member)
-  votes : ∀ member vote, s.Votes member vote.ballot vote.log → (acceptor member).votes vote
+  votes : ∀ member vote, s.Votes member vote.ballot vote.log → (acceptor member.keeper).votes vote
   replies : ∀ b delivery state, s.PromisedCopy b delivery state →
-    (acceptor delivery.message.context.member).replies b
+    (acceptor delivery.message.context.keeper).replies b
       (state.synced.map fun vote => ⟨vote, state.log⟩)
-  issued : ∀ member vote, (acceptor member).votes vote →
+  issued : ∀ keeper vote, (acceptor keeper).votes vote →
     ∃ seed, s.seed vote.ballot = some seed ∧ seed <+: vote.log ∧ vote.log <+: s.issued vote.ballot
   rounds : ∀ b seed, s.seed b = some seed →
     ∃ round : SealRound g s b, seed = round.history
@@ -105,7 +105,7 @@ variable {g : Genesis} {s : System Payload} (rules : Rules g s)
 
 private def prepared (round : SealRound g s b) (ensemble : Ensemble) : Prop :=
   Quorum (members ensemble) (fun member =>
-    ∃ d ∈ round.promises, d.message.context.member = member)
+    ∃ d ∈ round.promises, d.message.context.keeper = member.keeper)
 
 private theorem known_prepared {b : Ballot} (round : SealRound g s b) :
     prepared round (gov g round.known round.known.length) := by
@@ -128,24 +128,24 @@ private theorem winner_of_overlap {b earlier : Ballot} (round : SealRound g s b)
     (older : earlier.epoch < b.epoch)
     (held : Quorum (members ensemble) (fun member => s.Holds earlier member history))
     (promised : prepared round ensemble) :
-    ∃ state vote member oldLog,
+    ∃ state vote, ∃ member : Member, ∃ oldLog,
       round.winner = some state ∧
       state.synced = some vote ∧
       vote.epoch < b.epoch ∧
-      (rules.acceptor member).votes ⟨vote, state.log⟩ ∧
+      (rules.acceptor member.keeper).votes ⟨vote, state.log⟩ ∧
       history <+: oldLog ∧
       oldLog <+: s.issued earlier ∧
       Vote.RankLE (⟨earlier, oldLog⟩ : Vote Payload) ⟨vote, state.log⟩ := by
   obtain ⟨member, _, ⟨oldLog, durable, included⟩, d, marked, exactMember⟩ :=
     quorum_overlap held promised
   obtain ⟨seen, wasPromised⟩ := round.granted d marked
-  have observed : (rules.acceptor member).replies b
+  have observed : (rules.acceptor member.keeper).replies b
       (seen.synced.map fun vote => (⟨vote, seen.log⟩ : Vote Payload)) := by
     rw [← exactMember]
     exact rules.replies b d seen wasPromised
   have oldVote := rules.votes member ⟨earlier, oldLog⟩ durable
   obtain ⟨seenVote, someSeen, covers⟩ :=
-    (rules.sound member).replyCovers b _ ⟨earlier, oldLog⟩ observed oldVote older
+    (rules.sound member.keeper).replyCovers b _ ⟨earlier, oldLog⟩ observed oldVote older
   have seenIsSome : seen.synced.isSome := by
     cases selected : seen.synced <;> simp [selected] at someSeen ⊢
   obtain ⟨best, selected, maximum⟩ := round.rankMax d marked seen wasPromised.2.2.1 seenIsSome
@@ -158,7 +158,7 @@ private theorem winner_of_overlap {b earlier : Ballot} (round : SealRound g s b)
   have winnerReply := rules.replies b winner best promisedWinner
   have winnerVote := ((rules.sound _).replyFaithful b _ ⟨bestVote, best.log⟩ winnerReply
     (by simp [bestSome])).1
-  obtain ⟨_, _, _, originalIssue⟩ := rules.issued member ⟨earlier, oldLog⟩ oldVote
+  obtain ⟨_, _, _, originalIssue⟩ := rules.issued member.keeper ⟨earlier, oldLog⟩ oldVote
   refine ⟨best, bestVote, winner.message.context.member, oldLog, selected, bestSome, age,
     winnerVote, included, originalIssue, Vote.rank_trans covers ?_⟩
   obtain ⟨firstVote, firstSome⟩ := Option.isSome_iff_exists.mp seenIsSome
@@ -183,7 +183,7 @@ private theorem choice_source {b : Ballot} {history : List (Entry Payload)}
       history <+: log ∧ log <+: s.issued b := by
   have quorum := final_quorum choice nonempty
   obtain ⟨member, _, ⟨log, vote, included⟩, _⟩ := quorum_overlap quorum quorum
-  obtain ⟨seed, installed, lower, upper⟩ := rules.issued member ⟨b, log⟩
+  obtain ⟨seed, installed, lower, upper⟩ := rules.issued member.keeper ⟨b, log⟩
     (rules.votes member ⟨b, log⟩ vote)
   exact ⟨seed, log, installed, lower, included, upper⟩
 
@@ -230,7 +230,7 @@ private theorem recovered_history {b q : Ballot} (round : SealRound g s b)
     winner_of_overlap rules round earlier held promised
   have adopted : round.adopted = state.log := by simp [SealRound.adopted, selected]
   rw [adopted]
-  obtain ⟨vSeed, vInstalled, vIn, vIssued⟩ := rules.issued member ⟨v, state.log⟩ stored
+  obtain ⟨vSeed, vInstalled, vIn, vIssued⟩ := rules.issued member.keeper ⟨v, state.log⟩ stored
   by_cases tie : q.epoch = v.epoch
   · by_cases empty : history = []
     · exact empty ▸ List.nil_prefix
@@ -312,7 +312,7 @@ private theorem same_promise_epoch {b c : Ballot} (left : SealRound g s b)
   have proofR := rules.replies c r beforeR promisedR
   rw [memberL] at proofL
   rw [memberR] at proofR
-  exact (rules.sound member).repliesAgree b c _ _ proofL proofR tie
+  exact (rules.sound member.keeper).repliesAgree b c _ _ proofL proofR tie
 
 include rules in
 private theorem rounds_agree {b c : Ballot} (left : SealRound g s b) (right : SealRound g s c)

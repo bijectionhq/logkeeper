@@ -606,19 +606,19 @@ set_option warningAsError true
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
-private abbrev WasAccepted (s : System Payload) (member : Member) (ballot : Ballot) : Prop :=
-  s.AcceptedCopy member ballot []
+private abbrev WasAccepted (s : System Payload) (member : KeeperId) (ballot : Ballot) : Prop :=
+  s.AcceptedAt member ballot []
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
-private theorem AcceptedCopy.any_accept {s : System Payload} {member : Member} {b : Ballot}
-    {history : List (Entry Payload)} (held : s.AcceptedCopy member b history) :
+private theorem AcceptedAt.any_accept {s : System Payload} {member : KeeperId} {b : Ballot}
+    {history : List (Entry Payload)} (held : s.AcceptedAt member b history) :
     WasAccepted s member b := by
   obtain ⟨d, recorded, destination, start, entries, cut, floor, len, state, sent,
     accepted, copied, _⟩ := held
   exact ⟨d, recorded, destination, start, entries, cut, floor, len, state, sent,
     accepted, copied, List.nil_prefix⟩
 
-private structure LiveEvidence (g : Genesis) (s : System Payload) (k : Member)
+private structure LiveEvidence (g : Genesis) (s : System Payload) (k : KeeperId)
     (image : Sigma Payload) : Prop where
   cutFits : image.cut ≤ image.log.length
   cutCommitted : Committed g s (committedLog image)
@@ -628,37 +628,38 @@ private structure LiveEvidence (g : Genesis) (s : System Payload) (k : Member)
   issuerAnchor : ∀ b, image.promised = some b → WasAccepted s k b → image.log <+: s.issued b
 
 private def CopiesAgree (g : Genesis) (s : System Payload) : Prop :=
-  ∀ k, match s.keepers k with
+  ∀ k, match s.images k with
   | .live image => LiveEvidence g s k image
   | .absent => ∀ b, ¬WasAccepted s k b
   | _ => True
 
 private theorem snapshot_before {s : System Payload} (m : Message Payload) :
-    (Delivery.step m (s.keepers m.context.member)).before = s.keepers m.context.member := rfl
+    (Delivery.step m (s.images m.context.keeper)).before = s.images m.context.keeper := rfl
 
 private theorem delivered_copy_cases {s : System Payload} {m : Message Payload}
-    {k : Member} {b : Ballot} {history : List (Entry Payload)}
-    (ack : (s.deliver m).AcceptedCopy k b history) :
-    s.AcceptedCopy k b history ∨
-      DeliveryAcceptance (Delivery.step m (s.keepers m.context.member)) k b history := by
+    {k : KeeperId} {b : Ballot} {history : List (Entry Payload)}
+    (ack : (s.deliver m).AcceptedAt k b history) :
+    s.AcceptedAt k b history ∨
+      DeliveryAcceptanceAt (Delivery.step m (s.images m.context.keeper)) k b history := by
   obtain ⟨d, stored, copied⟩ := ack
   rcases List.mem_cons.mp stored with rfl | earlier
   · exact Or.inr copied
   · exact Or.inl ⟨d, earlier, copied⟩
 
 private theorem existing_copy_after {s : System Payload} {m : Message Payload}
-    {k : Member} {b : Ballot} (seen : WasAccepted s k b) :
-    WasAccepted (s.deliver m) k b :=
-  accepted_copy_preserved seen (List.subset_cons_self _ _)
+    {k : KeeperId} {b : Ballot} (seen : WasAccepted s k b) :
+    WasAccepted (s.deliver m) k b := by
+  obtain ⟨d, stored, witness⟩ := seen
+  exact ⟨d, List.mem_cons_of_mem _ stored, witness⟩
 
 private theorem delivery_payload_anchors {g : Genesis} {s : System Payload} {m : Message Payload}
     {image : Sigma Payload} {b : Ballot} {start cut floor len : Nat} {entries : List (Entry Payload)}
-    (admission : CanSend g s m) (live : s.keepers m.context.member = .live image)
+    (admission : CanSend g s m) (live : s.images m.context.keeper = .live image)
     (request : m.request = .accept b start entries cut floor)
-    (answer : (Delivery.step m (s.keepers m.context.member)).answer = .accepted len)
-    (evidence : LiveEvidence g s m.context.member image) :
+    (answer : (Delivery.step m (s.images m.context.keeper)).answer = .accepted len)
+    (evidence : LiveEvidence g s m.context.keeper image) :
     ∃ plan, Keeper.planAccept image b start entries = some plan ∧ image.promised = some b ∧
-      (Delivery.step m (s.keepers m.context.member)).after =
+      (Delivery.step m (s.images m.context.keeper)).after =
         .live (Keeper.install image b plan cut floor) ∧
       (Keeper.install image b plan cut floor).log <+: s.issued b := by
   unfold CanSend at admission
@@ -671,7 +672,7 @@ private theorem delivery_payload_anchors {g : Genesis} {s : System Payload} {m :
     Keeper.accepted_plan image b start entries cut floor len m.context replied
   refine ⟨plan, installed, promise, ?_, ?_⟩
   · simp [Delivery.step, live, request, exactStep]
-  · have prior (shared : start ≠ 0 ∨ image.synced = some b) : WasAccepted s m.context.member b := by
+  · have prior (shared : start ≠ 0 ∨ image.synced = some b) : WasAccepted s m.context.keeper b := by
       rcases shared with nonzero | already
       · exact (anchor.resolve_left nonzero).any_accept
       · exact evidence.syncedEvidence b already
@@ -689,7 +690,7 @@ private theorem install_committed {g : Genesis} {s : System Payload} {m : Messag
     {image : Sigma Payload} {b : Ballot} {start cut floor : Nat} {entries : List (Entry Payload)}
     {plan : AcceptPlan Payload} (request : m.request = .accept b start entries cut floor)
     (installed : planAccept image b start entries = some plan)
-    (admitted : CanSend g s m) (evidence : LiveEvidence g s m.context.member image)
+    (admitted : CanSend g s m) (evidence : LiveEvidence g s m.context.keeper image)
     (fromIssue : plan.log <+: s.issued b) :
     Committed g s (committedLog (install image b plan cut floor)) := by
   have saved := Keeper.plan_preserves_cut evidence.cutFits installed
@@ -708,17 +709,17 @@ private theorem install_committed {g : Genesis} {s : System Payload} {m : Messag
 
 private theorem accept_evidence {g : Genesis} {s : System Payload} {m : Message Payload}
     {image : Sigma Payload} {b : Ballot}
-    (admission : CanSend g s m) (live : s.keepers m.context.member = .live image)
-    (evidence : LiveEvidence g s m.context.member image)
-    (copied : DeliveryAcceptance (Delivery.step m (s.keepers m.context.member)) m.context.member b []) :
-    match (s.deliver m).keepers m.context.member with
-    | .live after => LiveEvidence g (s.deliver m) m.context.member after
-    | .absent => ∀ b, ¬WasAccepted (s.deliver m) m.context.member b
+    (admission : CanSend g s m) (live : s.images m.context.keeper = .live image)
+    (evidence : LiveEvidence g s m.context.keeper image)
+    (copied : DeliveryAcceptanceAt (Delivery.step m (s.images m.context.keeper)) m.context.keeper b []) :
+    match (s.deliver m).images m.context.keeper with
+    | .live after => LiveEvidence g (s.deliver m) m.context.keeper after
+    | .absent => ∀ b, ¬WasAccepted (s.deliver m) m.context.keeper b
     | _ => True := by
   obtain ⟨_, start, entries, cut, floor, len, _, request, answer, _, _⟩ := copied
   obtain ⟨plan, installed, promise, after, issued⟩ :=
     delivery_payload_anchors admission live request answer evidence
-  have rewritten : (s.deliver m).keepers m.context.member =
+  have rewritten : (s.deliver m).images m.context.keeper =
       .live (install image b plan cut floor) := by
     simp [System.deliver, System.replace, after]
   rw [rewritten]
@@ -743,7 +744,7 @@ private theorem accept_evidence {g : Genesis} {s : System Payload} {m : Message 
     split at synced
     · have same := Option.some.inj synced
       subst ballot
-      exact ⟨Delivery.step m (s.keepers m.context.member), List.mem_cons_self, rfl,
+      exact ⟨Delivery.step m (s.images m.context.keeper), List.mem_cons_self, rfl,
         start, entries, cut, floor, len, install image b plan cut floor, request, answer, after,
         List.nil_prefix⟩
     · contradiction
@@ -756,11 +757,11 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
     (admission : CanSend g s m) (prior : CopiesAgree g s) :
     CopiesAgree g (s.deliver m) := by
   intro member
-  let target := m.context.member
+  let target := m.context.keeper
   by_cases same : member = target
   · subst member
     have old := prior target
-    cases was : s.keepers target with
+    cases was : s.images target with
     | absent =>
         simp only [was] at old
         have noNew (b : Ballot) (ack : WasAccepted (s.deliver m) target b) : False := by
@@ -768,30 +769,30 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
           · exact old b seen
           · obtain ⟨_, start, es, cut, floor, len, _, request, response, _, _⟩ := copied
             change m.request = .accept b start es cut floor at request
-            simp [Delivery.step, show s.keepers m.context.member = .absent from was, request,
+            simp [Delivery.step, show s.images m.context.keeper = .absent from was, request,
               Keeper.step, Keeper.stepWithGuard, Keeper.reply] at response
         rcases Keeper.step_absent m.request m.context with stayed | ⟨genesis, created, role, request⟩
-        · have after : (s.deliver m).keepers target = .absent := by
+        · have after : (s.deliver m).images target = .absent := by
             simp [System.deliver, System.replace, target, Delivery.step, was, stayed]
           rw [after]
           exact noNew
-        · have after : (s.deliver m).keepers target = .live {genesis := genesis} := by
+        · have after : (s.deliver m).images target = .live {genesis := genesis} := by
             simp [System.deliver, System.replace, target, Delivery.step, was, created]
           rw [after]
           exact ⟨Nat.le_refl _, initial_cut rfl, fun b seen => (noNew b seen).elim,
             fun _ impossible => by contradiction, fun b _ seen => (noNew b seen).elim⟩
     | gone =>
-        have after : (s.deliver m).keepers target = .gone := by
+        have after : (s.deliver m).images target = .gone := by
           simp [System.deliver, System.replace, target, Delivery.step, was, Keeper.step_gone]
         simp [after]
     | departed chain =>
-        have after : (s.deliver m).keepers target = .departed chain := by
+        have after : (s.deliver m).images target = .departed chain := by
           simp [System.deliver, System.replace, target, Delivery.step, was, Keeper.step_departed]
         simp [after]
     | live image =>
         simp only [was] at old
-        by_cases arrived : ∃ b, DeliveryAcceptance
-            (Delivery.step m (s.keepers target)) target b []
+        by_cases arrived : ∃ b, DeliveryAcceptanceAt
+            (Delivery.step m (s.images target)) target b []
         · obtain ⟨b, receipt⟩ := arrived
           exact accept_evidence admission was old receipt
         · have noNew (b : Ballot) (accepted : WasAccepted (s.deliver m) target b) :
@@ -801,7 +802,7 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
             obtain ⟨b, vote⟩ := old.cutCommitted
             exact ⟨b, chosen_of_deliveries (List.subset_cons_self _ _) vote⟩
           have changed := Keeper.step_changes image m.request m.context
-          have after : (s.deliver m).keepers target = (Keeper.step (.live image) m.request m.context).1 := by
+          have after : (s.deliver m).images target = (Keeper.step (.live image) m.request m.context).1 := by
             simp [System.deliver, System.replace, target, Delivery.step, was]
           rw [after]
           generalize traced : (Keeper.step (.live image) m.request m.context).1 = result
@@ -834,9 +835,9 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
                   (Keeper.step (.live image) (.accept b start entries cut floor) m.context).2.1 ≠
                     .accepted len := by
                 intro answered
-                have response : (Delivery.step m (s.keepers target)).answer = .accepted len := by
+                have response : (Delivery.step m (s.images target)).answer = .accepted len := by
                   simp [Delivery.step, was, requestEq, answered]
-                have copied : (Delivery.step m (s.keepers target)).after =
+                have copied : (Delivery.step m (s.images target)).after =
                     .live (install image b plan cut floor) := by
                   simp [Delivery.step, was, requestEq, traced]
                 exact arrived ⟨b, rfl, start, entries, cut, floor, len, _,
@@ -853,12 +854,12 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
                 fun b held seen => old.issuerAnchor b held (noNew b seen)⟩
           | discard => trivial
   · have old := prior member
-    have unaffected : (s.deliver m).keepers member = s.keepers member := by
+    have unaffected : (s.deliver m).images member = s.images member := by
       simp [System.deliver, System.replace, target, same]
     have noNew (b : Ballot) (ack : WasAccepted (s.deliver m) member b) : WasAccepted s member b :=
       (delivered_copy_cases ack).resolve_right (fun copied => same copied.1.symm)
     rw [unaffected]
-    cases was : s.keepers member with
+    cases was : s.images member with
     | live image =>
         simp only [was] at old
         have liftCut : Committed g (s.deliver m) (committedLog image) := by
@@ -876,15 +877,15 @@ private theorem deliver_evidence {g : Genesis} {s : System Payload} {m : Message
 private theorem carry_image_evidence {g : Genesis} {s t : System Payload}
     (prior : CopiesAgree g s) (edge : Next g s t) (ready : IssuedOnlyAfterSeal s)
     (received : t.delivered = s.delivered)
-    (images : ∀ member, t.keepers member = s.keepers member ∨ t.keepers member = .gone) :
+    (images : ∀ member, t.images member = s.images member ∨ t.images member = .gone) :
     CopiesAgree g t := by
   intro member
   rcases images member with kept | gone
   · have old := prior member
     have same (b : Ballot) : WasAccepted t member b ↔ WasAccepted s member b := by
-      simp only [WasAccepted, AcceptedCopy, received]
+      simp only [WasAccepted, AcceptedAt, received]
     rw [kept]
-    cases was : s.keepers member with
+    cases was : s.images member with
     | absent => exact fun b seen => (was ▸ old) b ((same b).mp seen)
     | gone | departed => trivial
     | live image =>
@@ -902,7 +903,7 @@ private theorem reach_copies_agree {g : Genesis} {s : System Payload}
     (reached : Reachable g s) : CopiesAgree g s := by
   obtain ⟨formed, trail⟩ := reached
   induction trail with
-  | refl => intro member ballot; simp [initial, WasAccepted, AcceptedCopy]
+  | refl => intro member ballot; simp [initial, WasAccepted, AcceptedAt]
   | next previous edge ih =>
       have reached := And.intro formed previous
       have ready := issued_only_after_seal reached
@@ -911,13 +912,13 @@ private theorem reach_copies_agree {g : Genesis} {s : System Payload}
       | lose member =>
           apply carry_image_evidence ih (.lose member) ready rfl
           intro other
-          by_cases same : other = member
+          by_cases same : other = member.keeper
           · exact Or.inr (by simp [lose, replace, same])
           · exact Or.inl (by simp [lose, replace, same])
       | wipe keeper =>
           apply carry_image_evidence ih (.wipe keeper) ready rfl
           intro other
-          by_cases same : other.keeper = keeper
+          by_cases same : other = keeper
           · exact Or.inr (by simp [wipe, same])
           · exact Or.inl (by simp [wipe, same])
       | send m admitted => exact carry_image_evidence ih (.send m admitted) ready rfl (fun _ => Or.inl rfl)
@@ -933,8 +934,8 @@ private theorem reach_copies_agree {g : Genesis} {s : System Payload}
 theorem keeper_cut_committed {g : Genesis} {s : System Payload} {member : Member}
     {image : Sigma Payload} (reached : Reachable g s) (live : s.keepers member = .live image) :
     Committed g s (committedLog image) := by
-  have invariant := reach_copies_agree reached member
-  rw [live] at invariant
+  have invariant := reach_copies_agree reached member.keeper
+  rw [show s.images member.keeper = .live image from live] at invariant
   exact invariant.cutCommitted
 
 /-- KL23, identity part. A whole-disk wipe can never rejoin under a retired keeper id. -/
@@ -949,19 +950,20 @@ theorem retired_keeper_gone {g : Genesis} {s : System Payload} {member : Member}
       cases edge with
       | wipe keeper =>
           by_cases wiped : member.keeper = keeper
-          · simp [wipe, wiped]
-          · simp only [wipe, wiped, ite_false, false_or] at retired ⊢
+          · simp [System.keepers, wipe, wiped]
+          · simp only [System.keepers, wipe, wiped, ite_false, false_or] at retired ⊢
             exact ih retired
       | lose affected =>
-          by_cases same : member = affected
-          · simp [lose, replace, same]
-          · simpa [lose, replace, same] using ih retired
+          by_cases same : member.keeper = affected.keeper
+          · simp [System.keepers, lose, replace, same]
+          · simpa [System.keepers, lose, replace, same] using ih retired
       | deliver message pending =>
           have old := ih retired
-          by_cases same : member = message.context.member
-          · subst member
-            simp [System.deliver, System.replace, Delivery.step, old, Keeper.step_gone]
-          · simpa [System.deliver, System.replace, same] using old
+          by_cases same : member.keeper = message.context.keeper
+          · simp only [System.keepers, same] at old
+            simp [System.keepers, System.deliver, System.replace, same, Delivery.step, old,
+              Keeper.step_gone]
+          · simpa [System.keepers, System.deliver, System.replace, same] using old
       | _ => exact ih retired
 
 
@@ -996,10 +998,10 @@ private theorem recent_vote_follows_issuer {g : Genesis} {s : System Payload} {m
   obtain ⟨destination, start, entries, cut, floor, length, nextImage, request, answer, after,
     synced, rfl⟩ := accepted
   change message.request = .accept b start entries cut floor at request
-  have planned := reach_copies_agree reached message.context.member
+  have planned := reach_copies_agree reached message.context.keeper
   cases live : s.keepers message.context.member with
   | live prior =>
-      rw [live] at planned
+      rw [show s.images message.context.keeper = .live prior from live] at planned
       obtain ⟨plan, installed, _, saved, fromIssue⟩ :=
         delivery_payload_anchors admission live request answer planned
       have actualState := Life.live.inj (after.symm.trans saved)
@@ -1284,18 +1286,18 @@ private theorem project_step (m : Message Payload) (life : Life Payload)
 
 
 private structure RecordedAcceptors (s : System Payload) where
-  acceptor : Member → DurableAcceptor.State Payload
+  acceptor : KeeperId → DurableAcceptor.State Payload
   reachable : ∀ member, DurableAcceptor.Reachable (acceptor member)
   active : ∀ member, (acceptor member).live = true
-  image : ∀ member, MatchesImage (acceptor member) (s.keepers member)
+  image : ∀ member, MatchesImage (acceptor member) (s.images member)
   votes : ∀ member (vote : Vote Payload),
-    (acceptor member).votes vote ↔ s.Votes member vote.ballot vote.log
+    (acceptor member).votes vote ↔ s.VotesAt member vote.ballot vote.log
   replies : ∀ b delivery state, s.PromisedCopy b delivery state →
-    (acceptor delivery.message.context.member).replies b (sigmaVote state)
+    (acceptor delivery.message.context.keeper).replies b (sigmaVote state)
 
 private def RecordedAcceptors.carry {s t : System Payload} (prior : RecordedAcceptors s)
     (received : t.delivered = s.delivered)
-    (images : ∀ member, t.keepers member = s.keepers member ∨ t.keepers member = .gone) :
+    (images : ∀ member, t.images member = s.images member ∨ t.images member = .gone) :
     RecordedAcceptors t where
   acceptor := prior.acceptor
   reachable := prior.reachable
@@ -1307,20 +1309,20 @@ private def RecordedAcceptors.carry {s t : System Payload} (prior : RecordedAcce
     · rw [gone]; trivial
   votes := by
     intro member vote
-    simpa [Votes, received] using prior.votes member vote
+    simpa [VotesAt, received] using prior.votes member vote
   replies := by
     intro b delivery state observed
     exact prior.replies b delivery state (by simpa [PromisedCopy, received] using observed)
 
 private theorem projected_delivery {s : System Payload} (prior : RecordedAcceptors s)
     (message : Message Payload) : Nonempty (RecordedAcceptors (s.deliver message)) := by
-  let member := message.context.member
-  let d := Delivery.step message (s.keepers member)
-  obtain ⟨next, proof⟩ := project_step message (s.keepers member) (prior.reachable member)
+  let member := message.context.keeper
+  let d := Delivery.step message (s.images member)
+  obtain ⟨next, proof⟩ := project_step message (s.images member) (prior.reachable member)
     (prior.active member) (prior.image member)
-  have both {k : Member} {v : Vote Payload} :
-      (s.deliver message).Votes k v.ballot v.log ↔
-        s.Votes k v.ballot v.log ∨ DeliveryVote d k v.ballot v.log := by
+  have both {k : KeeperId} {v : Vote Payload} :
+      (s.deliver message).VotesAt k v.ballot v.log ↔
+        s.VotesAt k v.ballot v.log ∨ DeliveryVoteAt d k v.ballot v.log := by
     constructor
     · intro ⟨delivery, seen, vote⟩
       rcases List.mem_cons.mp seen with rfl | earlier
@@ -1364,7 +1366,7 @@ private theorem projected_delivery {s : System Payload} (prior : RecordedAccepto
     · change (replace prior.acceptor member next member).replies b (sigmaVote state)
       simpa [replace] using proof.captured b state sent previous answer
     · have older := prior.replies b delivery state ⟨stored, sent, previous, answer⟩
-      by_cases same : delivery.message.context.member = member
+      by_cases same : delivery.message.context.keeper = member
       · rw [same] at older
         simpa [replace, same] using proof.pastReplies b (sigmaVote state) older
       · simpa [replace, same] using older
@@ -1383,7 +1385,7 @@ private theorem reachable_acceptors {g : Genesis} {s : System Payload}
         votes := ?_
         replies := ?_ }⟩
       · intro member vote
-        simp [DurableAcceptor.initial, Votes, System.initial]
+        simp [DurableAcceptor.initial, VotesAt, System.initial]
       · intro b delivery state observed
         exact False.elim (List.not_mem_nil observed.1)
   | next _ edge ih =>
@@ -1393,13 +1395,13 @@ private theorem reachable_acceptors {g : Genesis} {s : System Payload}
       | lose member =>
           refine ⟨prior.carry rfl ?_⟩
           intro other
-          by_cases same : other = member
+          by_cases same : other = member.keeper
           · exact Or.inr (by simp [lose, replace, same])
           · exact Or.inl (by simp [lose, replace, same])
       | wipe keeper =>
           refine ⟨prior.carry rfl ?_⟩
           intro other
-          by_cases same : other.keeper = keeper
+          by_cases same : other = keeper
           · exact Or.inr (by simp [wipe, same])
           · exact Or.inl (by simp [wipe, same])
       | _ => exact ⟨prior.carry rfl (fun _ => Or.inl rfl)⟩
@@ -1409,10 +1411,11 @@ theorem prefix_rules {g : Genesis} {s : System Payload} (reached : Reachable g s
   obtain ⟨recorded⟩ := reachable_acceptors reached
   exact ⟨{
     acceptor := recorded.acceptor
-    sound := fun member => DurableAcceptor.reachable_sound (recorded.reachable member)
-    votes := fun member vote => (recorded.votes member vote).mpr
+    sound := fun keeper => DurableAcceptor.reachable_sound (recorded.reachable keeper)
+    votes := fun member vote => (recorded.votes member.keeper vote).mpr
     replies := recorded.replies
-    issued := fun member vote h => votes_follow_issuer reached ((recorded.votes member vote).mp h)
+    issued := fun keeper vote h => votes_follow_issuer (member := ⟨keeper, 0⟩)
+      reached ((recorded.votes keeper vote).mp h)
     rounds := seed_has_round reached }⟩
 
 /-- KL1. Every pair of committed histories is ordered by the prefix relation. -/
@@ -1513,9 +1516,9 @@ theorem seed_issued {g : Genesis} {s : System Payload} {b : Ballot} {seed : List
       obtain ⟨rules⟩ := prefix_rules reached
       have verified := rules.replies b d image promised
       obtain ⟨persisted, _⟩ :=
-        (rules.sound d.message.context.member).replyFaithful b _ ⟨q, image.log⟩ verified
+        (rules.sound d.message.context.keeper).replyFaithful b _ ⟨q, image.log⟩ verified
           (by simp [synced])
-      obtain ⟨_, _, _, original⟩ := rules.issued d.message.context.member ⟨q, image.log⟩ persisted
+      obtain ⟨_, _, _, original⟩ := rules.issued d.message.context.keeper ⟨q, image.log⟩ persisted
       exact Or.inr ⟨q, round.olderSnapshots d enrolled image q current synced,
         by simpa [SealRound.adopted, selected] using original⟩
 
@@ -1548,7 +1551,7 @@ theorem seal_needs_majorities {g : Genesis} {s : System Payload} {b : Ballot}
       ∀ ensemble ∈ namedEnsembles g (links round.known)
           (round.promises.map fun d => (replyLinks d).drop (links round.known).length),
         Quorum (members ensemble) (fun member =>
-          ∃ d ∈ round.promises, d.message.context.member = member ∧
+          ∃ d ∈ round.promises, d.message.context.keeper = member.keeper ∧
             ∃ image, PromisedCopy s b d image) := by
   obtain ⟨round, seed⟩ := seed_has_round reached b history installed
   refine ⟨round, seed, fun ensemble named => (round.quorate ensemble named).mono ?_⟩
@@ -1563,11 +1566,11 @@ private theorem surviving_voter_holds {g : Genesis} {s : System Payload} {member
     history <+: image.log := by
   obtain ⟨recorded⟩ := reachable_acceptors reached
   obtain ⟨old, hasVote, included⟩ := held
-  have knownVote := (recorded.votes member ⟨b, old⟩).mpr hasVote
-  have faithful := DurableAcceptor.reachable_sound (recorded.reachable member)
+  have knownVote := (recorded.votes member.keeper ⟨b, old⟩).mpr hasVote
+  have faithful := DurableAcceptor.reachable_sound (recorded.reachable member.keeper)
   obtain ⟨v, latest, rank⟩ := faithful.dominates ⟨b, old⟩ knownVote
-  have imageState := recorded.image member
-  rw [alive] at imageState
+  have imageState := recorded.image member.keeper
+  rw [show s.images member.keeper = .live image from alive] at imageState
   have votingImage : sigmaVote image = some v := imageState.2.symm.trans latest
   have logExact : v.log = image.log := by
     cases saved : image.synced with
@@ -1579,7 +1582,7 @@ private theorem surviving_voter_holds {g : Genesis} {s : System Payload} {member
   have nowVote := (faithful.latestRecorded v latest).1
   obtain ⟨oldSeed, wasInstalled, _, oldIssue⟩ := votes_follow_issuer reached hasVote
   obtain ⟨nowSeed, installed, seedLog, newIssue⟩ :=
-    votes_follow_issuer reached ((recorded.votes member v).mp nowVote)
+    votes_follow_issuer reached ((recorded.votes member.keeper v).mp nowVote)
   rw [← logExact]
   by_cases tie : b.epoch = v.ballot.epoch
   · have fullBallot := one_owner_per_epoch reached wasInstalled installed tie
@@ -1671,7 +1674,7 @@ private theorem accept_keeps_prefix {image : Sigma Payload} {b : Ballot} {start 
     · contradiction
 
 private def CopiesValid (g : Genesis) (s : System Payload) : Prop :=
-  (∀ member image, s.keepers member = .live image →
+  (∀ member image, s.images member = .live image →
     image.genesis = g ∧ ValidHistory g image.log) ∧
   (∀ delivery ∈ s.delivered, ∀ image, delivery.after = .live image →
     image.genesis = g ∧ ValidHistory g image.log)
@@ -1699,7 +1702,7 @@ private theorem next_live_valid {g : Genesis} {s : System Payload} {m : Message 
       rw [was, Keeper.step_departed] at exactStep
       contradiction
   | live before =>
-      have valid := prior.1 m.context.member before was
+      have valid := prior.1 m.context.keeper before was
       rw [was] at exactStep
       have effect := Keeper.step_changes before m.request m.context
       rw [exactStep] at effect
@@ -1722,9 +1725,9 @@ private theorem reach_copies_valid {g : Genesis} {s : System Payload}
           have allowed := pending_admitted (And.intro formed previous) message pending
           constructor
           · intro member image alive
-            by_cases same : member = message.context.member
+            by_cases same : member = message.context.keeper
             · subst member
-              exact next_live_valid allowed ih (by simpa [System.deliver, System.replace] using alive)
+              exact next_live_valid allowed ih (by simpa [System.deliver, System.replace, System.keepers, Ctx.member] using alive)
             · exact ih.1 member image (by simpa [System.deliver, System.replace, same] using alive)
           · intro d seen image installed
             rcases List.mem_cons.mp seen with rfl | earlier
@@ -1733,13 +1736,13 @@ private theorem reach_copies_valid {g : Genesis} {s : System Payload}
       | lose member =>
           refine ⟨?_, ih.2⟩
           intro other image live
-          by_cases same : other = member
+          by_cases same : other = member.keeper
           · simp [lose, replace, same] at live
           · exact ih.1 other image (by simpa [lose, replace, same] using live)
       | wipe keeper =>
           refine ⟨?_, ih.2⟩
           intro other image live
-          by_cases same : other.keeper = keeper
+          by_cases same : other = keeper
           · simp [wipe, same] at live
           · exact ih.1 other image (by simpa [wipe, same] using live)
       | _ => exact ih
