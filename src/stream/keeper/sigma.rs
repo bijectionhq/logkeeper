@@ -51,10 +51,6 @@ impl ActivityImage {
             *touched = activity_next(*touched, now, activity);
         }
     }
-
-    pub fn remove(&mut self, stream: StreamId) {
-        self.0.remove(&stream);
-    }
 }
 
 #[cfg(test)]

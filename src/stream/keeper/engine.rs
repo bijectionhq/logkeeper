@@ -1477,6 +1477,7 @@ mod kernel_tests {
         file.write_all(&[last[0] ^ 1])?;
 
         let mut activity = ActivityImage::recovered([stream], 0);
+        activity.record(stream, 7, true);
         let (publish, _) = oneshot::channel();
         let (page, _) = oneshot::channel();
         let plan = plan_round(
@@ -1509,7 +1510,7 @@ mod kernel_tests {
                 },
             ],
             RoundInput {
-                now: 0,
+                now: 10,
                 free: 0,
                 reserve: 1,
                 keeper: KeeperId(1),
@@ -1530,6 +1531,7 @@ mod kernel_tests {
             Output::Reply(Reply::Refused(Refusal::NotFound))
         ));
         assert!(matches!(images[&stream].meta, Life::Gone));
+        assert_eq!(activity.idle_ms(stream, 10), 3);
         assert_eq!(plan.round.entries.len(), 2);
         let (route, bytes) = plan.round.entries.back().unwrap();
         assert_eq!(*route, stream);

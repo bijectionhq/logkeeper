@@ -182,7 +182,7 @@ mod keeper_kernel {
                 let Work::Lose(stream) = next else {
                     unreachable!()
                 };
-                free = free.saturating_sub(lose(images, activity, &mut plan.round, stream));
+                free = free.saturating_sub(lose(images, &mut plan.round, stream));
                 continue;
             };
             let Request::Kernel {
@@ -201,7 +201,7 @@ mod keeper_kernel {
                         let Some(stream) = read_stream.filter(|_| material_damaged(&error)) else {
                             return Err(error);
                         };
-                        free = free.saturating_sub(lose(images, activity, &mut plan.round, stream));
+                        free = free.saturating_sub(lose(images, &mut plan.round, stream));
                         dispatch(images, request)?
                     }
                 };
@@ -234,7 +234,7 @@ mod keeper_kernel {
                     continue;
                 }
                 Err(PlanError::Storage(error)) if material_damaged(&error) => {
-                    free = free.saturating_sub(lose(images, activity, &mut plan.round, stream));
+                    free = free.saturating_sub(lose(images, &mut plan.round, stream));
                     plan.round
                         .hold(response, Output::Reply(Reply::kernel(KReply::Gone)));
                     continue;
@@ -255,9 +255,6 @@ mod keeper_kernel {
                 let image = images.entry(stream).or_default();
                 let old_cut = image.committed().len();
                 image.apply(delta, certified);
-                if matches!(image.meta, Life::Departed(_)) {
-                    activity.remove(stream);
-                }
                 if image.committed().len() > old_cut {
                     plan.sign.push(AfterSync::Committed {
                         stream,
@@ -290,18 +287,12 @@ mod keeper_kernel {
         )
     }
 
-    fn lose(
-        images: &mut Images,
-        activity: &mut ActivityImage,
-        plan: &mut RoundPlan<Reply>,
-        stream: StreamId,
-    ) -> u64 {
+    fn lose(images: &mut Images, plan: &mut RoundPlan<Reply>, stream: StreamId) -> u64 {
         let image = images.entry(stream).or_default();
         if matches!(image.meta, Life::Gone) {
             return 0;
         }
         image.lose();
-        activity.remove(stream);
         let entry = Entry06::encode_lose();
         let charge = wal_charge(entry.len());
         plan.entries.push_back((stream, entry));
