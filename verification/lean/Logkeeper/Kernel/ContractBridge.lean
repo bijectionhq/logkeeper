@@ -517,6 +517,40 @@ theorem projected_divergent_append_ordinary (x : Logkeeper.Contract.Observed)
     (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
     (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+open Logkeeper.Contract in
+/-- A confirmed head justifies an exact Conflict for a nonempty append
+starting at zero or leaving a gap. -/
+theorem projected_append_gap_ordinary (x : Observed) (frame : KernelFrame)
+    (live : Live) (epoch first : Nat) (batch : List Bytes)
+    (projection : frame.before.state.stream = .live live) (nonempty : batch ≠ [])
+    (invalid : live.head + 1 < first ∨ first = 0)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err (.conflict live.head))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have stopped : (Spec.scan x.limits frame.work.call.session epoch first (.live live) batch).2 ≠ [] := by
+    cases batch with
+    | nil => exact False.elim (nonempty rfl)
+    | cons bytes rest =>
+      intro completed
+      obtain ⟨_, _, admitted⟩ := scan_first completed
+      obtain ⟨_, positive, within⟩ := (put_facts admitted).bounds
+      exact invalid.elim (fun gap => Nat.not_le_of_lt gap within) (Nat.ne_of_gt positive)
+  have included : .exact (.conflict live.head) ∈ Spec.appendStateRefusals x.limits live first epoch batch := by
+    dsimp only [Spec.appendStateRefusals]
+    apply List.mem_append_left
+    apply List.mem_append_left
+    simp [Spec.rejectWhen, Spec.forbid]
+    exact invalid.elim Or.inl (Or.inr ∘ Or.inl)
+  have reason : .exact (.conflict live.head) ∈ (Spec.decide x.limits frame.before.state.stream
+      frame.work.call.session (.append epoch first batch)).refusals := by
+    simp [projection, Spec.decide, Spec.decideAppend, Spec.decideWith, List.isEmpty_eq_false_iff.mpr stopped,
+      Spec.appendRefusals, included]
+  exact projected_append_refusal_ordinary x frame epoch first batch (.conflict live.head) (.exact (.conflict live.head))
+    reason (by simp [Refusal.matches]) op returned rfl
+    (by simp [fenceHint, returned]) whole inert outsideAdoption
+
 /-- Confirming a completely published Holder's entry cut and floor selects
 the same records, authority and retention state used in its preflight. -/
 theorem confirmed_holder_projection_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
