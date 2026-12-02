@@ -334,14 +334,14 @@ impl Writer {
 
     async fn seal_stream_as(&self, stream: &Arc<Stream>, epoch: Epoch, close: Option<CloseSelection>, stabilize: bool) -> Result<Lsn> {
         let mut recovery = stream.mutation.lock().await;
-        if !stabilize && stream.known_links().iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. })) {
+        if close.is_none() && !stabilize && stream.known_links().iter().any(|link| matches!(link.kind, LinkKind::Stabilize { .. })) {
             return Err(JournalError::Unavailable);
         }
         let active = stream.active.lock().clone();
         let newer = match &active {
             Some(active) if active.epoch > epoch => Some(active.epoch),
             Some(active) if active.epoch == epoch => {
-                if stabilize != active.grant.lock().is_some() {
+                if close.is_none() && stabilize != active.grant.lock().is_some() {
                     return Err(JournalError::Unavailable);
                 }
                 if let Some(close) = close {
@@ -472,7 +472,6 @@ impl Writer {
             if attempt == CLOSE_ATTEMPTS {
                 break;
             }
-            let managed = tip.grant.is_some();
             let sealed = self
                 .following(stream, |stream| async move {
                     let current = self.promised(&stream).await?;
@@ -480,7 +479,7 @@ impl Writer {
                     if let Some(policy) = &self.seal_policy {
                         policy.authorize(stream.id, epoch, self.io.transport.identity())?;
                     }
-                    self.seal_stream_as(&stream, epoch, Some(close), managed).await
+                    self.seal_stream_as(&stream, epoch, Some(close), false).await
                 })
                 .await;
             if !matches!(

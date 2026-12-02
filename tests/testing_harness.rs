@@ -108,6 +108,83 @@ async fn historical_cut_reads_two_voters_after_an_abandoned_promise() {
     assert_eq!(observer.historical_published_cut(stream).await.err(), Some(JournalError::Unavailable));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permanent_close_adopts_a_managed_transition_that_was_never_published() {
+    let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let governing = writer.ensemble(stream).await.unwrap();
+    for keeper in governing {
+        cluster.hold_publication(APP, keeper, stream, Lsn(0));
+    }
+    let changing = tokio::spawn(async move { writer.stabilize(stream).await });
+    let transport = cluster.transport(OTHER).unwrap();
+    within(async {
+        loop {
+            let mut matching = 0;
+            for keeper in governing {
+                let check = Request::Check { stream, epoch: Epoch(0) };
+                if matches!(transport.call(keeper, check).await, Ok(Reply::Checked(view))
+                    if view.chain_head == LinkIndex(1) && view.chain_tail == LinkIndex(2))
+                {
+                    matching += 1;
+                }
+            }
+            if matching >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    changing.abort();
+
+    let closer = cluster.journal(OTHER).unwrap();
+    let destination = [17; 32];
+    assert_eq!(closer.verified_grant(stream).await.unwrap(), None);
+    assert_eq!(closer.close_for(stream, None, destination).await, Ok(Lsn(1)));
+    let (authority, _) = closer.verified_authority(stream).await.unwrap();
+    let tip = authority.verify(closer.anchor(), stream).unwrap().checkpoint();
+    assert_eq!(tip.epoch, E1);
+    assert_eq!(tip.grant.unwrap().holder, None);
+    assert_eq!(tip.closed_floor, Some(Lsn(1)));
+    assert_eq!(tip.close_destination, Some(destination));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn historical_reads_keep_the_published_prefix_below_an_accepted_tail() {
+    let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
+    let writer = cluster.journal(APP).unwrap();
+    let stream = stream_with(&writer, 1).await;
+    let governing = writer.ensemble(stream).await.unwrap();
+    for keeper in governing {
+        cluster.hold_publication(APP, keeper, stream, Lsn(1));
+    }
+    let pending = tokio::spawn(async move {
+        writer.append(stream, E1, Lsn(2), vec![record("unpublished")]).await
+    });
+    within(async {
+        loop {
+            let mut matching = 0;
+            for keeper in governing {
+                if cluster.keeper_frontiers(keeper, stream).await.is_ok_and(|frontiers| frontiers == (Lsn(2), Lsn(1))) {
+                    matching += 1;
+                }
+            }
+            if matching >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+
+    let reader = cluster.journal(OTHER).unwrap();
+    assert_eq!(reader.historical_published_cut(stream).await.err(), Some(JournalError::Unavailable));
+    let cut = reader.historical_read_cut(stream).await.unwrap();
+    assert_eq!(cut.prefix.through, Lsn(1));
+    assert_eq!(cut.prefix.first_retained, Lsn(1));
+    assert_eq!(cut.prefix.retained_bytes, None);
+    let (payload, _) = reader.read_historical_record(&cut.proof, Lsn(1)).await.unwrap();
+    assert_eq!(payload, record("record 1"));
+    assert!(matches!(reader.read_historical_record(&cut.proof, Lsn(2)).await, Err(JournalError::Conflict { head: Lsn(1) })));
+    pending.abort();
+}
+
 // H1
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h1_tls_cluster_serves_a_named_url_an_anchor_and_journals() {

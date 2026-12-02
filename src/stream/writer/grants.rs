@@ -154,9 +154,6 @@ impl Writer {
             .clone()
             .ok_or(JournalError::Unavailable)?;
         let _placement = active.reconfiguring.write().await;
-        if active.recovery.is_closed() {
-            return Err(JournalError::Conflict { head: active.head() });
-        }
         let command = GrantTransition {
             operation,
             actor: self.grant_actor(),
@@ -185,6 +182,9 @@ impl Writer {
                 WriterGrant::from_links(active.chain().iter().take(prior.index.0 as usize))
                     .ok_or(JournalError::Corrupted)?;
             return Ok(GrantOutcome::Applied(applied));
+        }
+        if active.recovery.is_closed() {
+            return Err(JournalError::Conflict { head: active.head() });
         }
         let Some(next) = cut.grant.apply(command, cut.prefix.through) else {
             return Ok(GrantOutcome::Changed);
