@@ -472,6 +472,54 @@ theorem projected_empty_append_ordinary (x : Logkeeper.Contract.Observed)
     whole inert outsideAdoption
 
 omit [PayloadSize Logkeeper.Contract.Bytes] in
+open Logkeeper.Contract in
+/-- A request exceeding the position range may report Conflict with the
+confirmed head, independently of its overlap with the committed log. -/
+theorem projected_append_overflow_ordinary (x : Observed) (frame : KernelFrame)
+    (epoch first : Nat) (batch : List Bytes) (overflow : maxLsn ≤ first + batch.length - 1)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err (.conflict frame.before.state.stream.head))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have reason : .positionOverflow ∈ Spec.argRefusals x.limits first batch := by
+    simp [Spec.argRefusals, Spec.forbid, overflow]
+  exact projected_append_refusal_ordinary x frame epoch first batch (.conflict frame.before.state.stream.head)
+    .positionOverflow (List.mem_append_left _ reason) (by simp [Refusal.matches]) op returned rfl
+    (by simp [fenceHint, returned]) whole inert outsideAdoption
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+open Logkeeper.Contract in
+/-- The projected session's write authority suffices to place a definite
+Unauthorized append at its ordinary cut. -/
+theorem projected_unauthorized_append_ordinary (x : Observed) (frame : KernelFrame)
+    (epoch first : Nat) (batch : List Bytes) (denied : frame.work.call.session.mayWrite = false)
+    (op : frame.work.call.op = .mut (.append epoch first batch))
+    (returned : frame.work.call.result = .err .unauthorized)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  let state := frame.before.state.stream
+  let session := frame.work.call.session
+  let stopped := (Spec.scan x.limits session epoch first state batch).2
+  have rejects : (batch.isEmpty || !stopped.isEmpty) = true := by
+    cases batch with
+    | nil => rfl
+    | cons bytes rest =>
+      have refused : (Spec.scan x.limits session epoch first state (bytes :: rest)).2 ≠ [] := by
+        intro scanned
+        obtain ⟨_, _, admitted⟩ := scan_first scanned
+        exact Bool.noConfusion (denied.symm.trans (put_facts admitted).authorized)
+      simp [stopped, List.isEmpty_eq_false_iff.mpr refused]
+  have reason : .exact .unauthorized ∈ (Spec.decide x.limits state session (.append epoch first batch)).refusals := by
+    dsimp only [stopped] at rejects
+    simp only [Spec.decide, Spec.decideAppend, rejects, ite_true, Spec.decideWith]
+    apply List.mem_append_right
+    apply List.mem_append_left
+    cases state <;> simp [Spec.appendRefusals, Spec.absentRefusals, Spec.writerRefusals,
+      Spec.rejectWhen, Spec.forbid, session, denied]
+  exact projected_append_refusal_ordinary x frame epoch first batch .unauthorized (.exact .unauthorized)
+    reason (by simp [Refusal.matches]) op returned rfl (by simp [fenceHint, returned]) whole inert outsideAdoption
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
 /-- A confirmed floor justifies Trimmed for a nonempty append starting
 below it. The exact floor in the reply is the projected current floor. -/
 theorem projected_trimmed_append_ordinary (x : Logkeeper.Contract.Observed)
