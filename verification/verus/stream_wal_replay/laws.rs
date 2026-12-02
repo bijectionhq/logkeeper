@@ -40,3 +40,30 @@ verus! {
         assert(own && !foreign && !foreign_identity && contiguous && !later && !terminal);
     }
 }
+
+
+verus! {
+    fn replay_segment_invariant(pending: bool, flags: u8) {
+        let kind = super::production::data_fragment(flags);
+        let last = matches!(kind, Some(super::production::Fragment::Last));
+        let complete = super::production::entry_complete(pending, last);
+        assert(complete <==> pending && flags == 2);
+    }
+
+    fn recover_is_life_fold(initially_gone: bool, lost: &[bool]) -> (gone: bool)
+        ensures gone == (initially_gone || exists|i: int| 0 <= i < lost@.len() && lost@[i]),
+    {
+        let mut gone = initially_gone;
+        let mut i = 0;
+        while i < lost.len()
+            invariant
+                i <= lost@.len(),
+                gone == (initially_gone || exists|j: int| 0 <= j < i && lost@[j]),
+            decreases lost@.len() - i,
+        {
+            gone = super::production::gone_after(gone, lost[i]);
+            i += 1;
+        }
+        gone
+    }
+}

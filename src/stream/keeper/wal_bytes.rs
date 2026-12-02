@@ -624,3 +624,127 @@ pub(super) fn encode_entry(identity: &[u8], request: &[u8]) -> Option<Vec<u8>> {
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[path = "wal_fuzz.rs"]
 mod fuzz;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if complete && header_ok && body_ok { 1u8 }
+        else if complete && header_ok && !body_ok { 2u8 } else { 0u8 },
+))]
+pub(super) fn classify_data_frame(complete: bool, header_ok: bool, body_ok: bool) -> u8 {
+    if !complete || !header_ok {
+        0
+    } else if body_ok {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) enum Frame06<'a> {
+    Continued,
+    Intact {
+        stream: u128,
+        flags: u8,
+        payload: &'a [u8],
+    },
+    Lost(u128),
+    Refused,
+}
+
+/// Classify a frame with its declared length already bounded by the segment.
+/// The independently checked data header is the only authority for routing a
+/// body-damaged frame to a stream.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn classify06(len: u32, crc: u32, body: &[u8]) -> Frame06<'_> {
+    let body_ok = decode_frame_body(len, crc, body);
+    if body_ok && decode_fragment(body) == Some((0, 4, &[0])) {
+        return Frame06::Continued;
+    }
+    let Some((id, rest)) = take::<16>(body) else {
+        return Frame06::Refused;
+    };
+    let Some(([flags], rest)) = take::<1>(rest) else {
+        return Frame06::Refused;
+    };
+    let Some((check, payload)) = take::<4>(rest) else {
+        return Frame06::Refused;
+    };
+    let stream = decode_u128(id);
+    let header_ok = flags <= 3
+        && !payload.is_empty()
+        && decode_u32(check) == checksum(&encode_u32(len), &body[..FRAGMENT_PREFIX_BYTES]);
+    match classify_data_frame(body.len() == len as usize, header_ok, body_ok) {
+        1 => Frame06::Intact {
+            stream,
+            flags,
+            payload,
+        },
+        2 => Frame06::Lost(stream),
+        _ => Frame06::Refused,
+    }
+}
+
+#[cfg(test)]
+mod keeper06_tests {
+    use super::*;
+
+    fn frame() -> (u32, u32, Vec<u8>) {
+        let len = 22;
+        let mut body = encode_fragment_prefix(100, 3).to_vec();
+        body.extend_from_slice(&encode_u32(checksum(&encode_u32(len), &body)));
+        body.push(0);
+        (len, checksum(&[], &body), body)
+    }
+
+    #[test]
+    fn v6_data_stream_zero_is_distinct_from_a_continuation() {
+        let (_, _, mut body) = frame();
+        body[..16].fill(0);
+        let len = body.len() as u32;
+        let check = encode_u32(checksum(&encode_u32(len), &body[..17]));
+        body[17..21].copy_from_slice(&check);
+        let crc = checksum(&[], &body);
+        assert!(matches!(
+            classify06(len, crc, &body),
+            Frame06::Intact { stream: 0, .. }
+        ));
+        body[21] ^= 0x80;
+        assert!(matches!(classify06(len, crc, &body), Frame06::Lost(0)));
+    }
+
+    #[test]
+    fn control_nd7() {
+        let (len, crc, mut body) = frame();
+        assert!(matches!(
+            classify06(len, crc, &body),
+            Frame06::Intact { stream: 100, .. }
+        ));
+        body[21] ^= 0x80;
+        assert!(matches!(classify06(len, crc, &body), Frame06::Lost(100)));
+        body[15] ^= 0x80;
+        assert!(matches!(classify06(len, crc, &body), Frame06::Refused));
+        assert!(matches!(classify06(len + 1, crc, &body), Frame06::Refused));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Abstract only the three byte encoders in the durable marker. The link
+    /// quantifies over those same encoders in Lean.
+    pub(super) open spec fn durable_end_layout(
+        word64: spec_fn(u64) -> Seq<u8>, word32: spec_fn(u32) -> Seq<u8>,
+        crc: spec_fn(Seq<u8>) -> u32, sequence: u64, end: u64,
+    ) -> Seq<u8> {
+        let prefix = seq![76u8, 75u8, 87u8, 69u8, 78u8, 68u8, 48u8, 49u8];
+        let body = prefix + word64(sequence) + word64(end);
+        body + word32(crc(body))
+    }
+
+    proof fn durable_end_layout_is_the_marker(sequence: u64, end: u64)
+        ensures durable_end_wire(sequence, end) == durable_end_layout(
+            |word| be64(word), |word| be32(word), |body| crc32(body), sequence, end,
+        ),
+    {
+        assert(DURABLE_END_MAGIC@ =~= seq![76u8, 75u8, 87u8, 69u8, 78u8, 68u8, 48u8, 49u8]);
+    }
+}

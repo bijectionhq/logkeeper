@@ -563,3 +563,30 @@ pub(super) fn decode_stream_index<'a>(bytes: &'a [u8]) -> Option<StreamIndex<'a>
     }
     Some(index)
 }
+
+/// Row tags for Live, Departed and Gone. Absent has no row.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if tag <= 2 { Some(tag) } else { None },
+))]
+pub(super) fn life_row_tag(tag: u8) -> Option<u8> {
+    if tag <= 2 { Some(tag) } else { None }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if stage != event { None }
+        else if stage == 0 { Some(1u8) }
+        else if stage == 1 { Some(2u8) }
+        else if stage == 2 { Some(3u8) }
+        else if stage == 3 { Some(4u8) }
+        else if stage == 4 { Some(5u8) }
+        else if stage == 5 { Some(0u8) } else { None },
+))]
+pub(super) fn checkpoint_step(stage: u8, event: u8) -> Option<u8> {
+    if stage != event || stage > 5 {
+        None
+    } else if stage == 5 {
+        Some(0)
+    } else {
+        Some(stage + 1)
+    }
+}

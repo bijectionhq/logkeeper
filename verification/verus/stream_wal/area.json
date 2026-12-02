@@ -422,6 +422,24 @@
         }
       ],
       "min_verified_functions": 90
+    },
+    "control_nd7": {
+      "defect": "classify data frame",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "find": "    if !complete || !header_ok {",
+          "replace": "    if !complete {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_bytes.rs",
+          "function": "classify_data_frame",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 90
     }
   }
 }

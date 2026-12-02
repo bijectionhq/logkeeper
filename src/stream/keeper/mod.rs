@@ -5,11 +5,18 @@ mod chain;
 mod checkpoint;
 mod checkpoint_bytes;
 pub mod durability;
+#[cfg(not(feature = "testing"))]
+pub(crate) mod engine;
+#[cfg(feature = "testing")]
+pub mod engine;
+mod gate;
 pub mod kernel;
 mod ledger;
+mod life;
 mod membership;
 #[cfg(feature = "stream")]
 pub mod offline;
+mod plan;
 #[cfg(test)]
 pub(super) mod memory;
 pub(crate) mod metrics;
@@ -18,7 +25,9 @@ mod restore;
 mod round;
 mod rules;
 mod scrub;
+mod sigma;
 mod state;
+mod store_id;
 mod timed;
 
 mod wal;

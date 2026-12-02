@@ -942,3 +942,164 @@ mod tests {
         assert_eq!(RECORD_BYTES, 133);
     }
 }
+
+/// A v6 floor may pass only records whose leaves already survive a crash.
+pub(super) fn may_discard(through: u64, leaves_durable: u64) -> bool {
+    super::plan::leaves_cover(through, leaves_durable)
+}
+pub(super) use keeper06::{LEAF_WORD, LeafFill, Ledger06};
+
+mod keeper06 {
+    use std::{
+        fs::{File, OpenOptions},
+        io::{self, Read, Seek, SeekFrom, Write},
+        path::{Path, PathBuf},
+    };
+
+    use crate::stream::{
+        codec::invalid,
+        keeper::wal_bytes::{checksum, encode_u32},
+        wire::StreamId,
+    };
+
+    pub(in crate::stream::keeper) const LEAF_WORD: u64 = 36;
+
+    pub(in crate::stream::keeper) struct LeafFill {
+        pub stream: StreamId,
+        /// The number of leaves the earlier image already retains.
+        pub previous: u64,
+        pub values: Vec<[u8; 32]>,
+    }
+
+    pub(in crate::stream::keeper) struct Ledger06 {
+        root: PathBuf,
+    }
+
+    impl Ledger06 {
+        pub fn open(data: &Path) -> io::Result<Self> {
+            let root = data.join("leaves-v6");
+            super::super::wal::directories06(&root)?;
+            Ok(Self { root })
+        }
+
+        fn path(&self, stream: StreamId) -> PathBuf {
+            self.root.join(format!("{:032x}.leaf", stream.0))
+        }
+
+        /// The old published image reads only `previous` words. A suffix from
+        /// an abandoned floor change is replaced before publishing a new one.
+        pub fn fill(&self, fill: &LeafFill) -> io::Result<u64> {
+            if fill.values.is_empty() {
+                return Ok(fill.previous);
+            }
+            let start = offset(fill.previous)?;
+            let mut file = OpenOptions::new()
+                .create(fill.previous == 0)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(self.path(fill.stream))?;
+            if file.metadata()?.len() < start {
+                return Err(invalid("LKKEEP06 leaf ledger has a gap"));
+            }
+            file.set_len(start)?;
+            file.seek(SeekFrom::Start(start))?;
+            let mut position = fill.previous;
+            for leaf in &fill.values {
+                position = position
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("LKKEEP06 leaf ledger exhausted"))?;
+                file.write_all(&encode_leaf_word(fill.stream, position, leaf))?;
+            }
+            super::super::durability::sync_full(&file)?;
+            if fill.previous == 0 {
+                super::super::durability::sync_full_directory(&self.root)?;
+            }
+            Ok(position)
+        }
+
+        pub fn compare(
+            &self,
+            stream: StreamId,
+            leaves: impl IntoIterator<Item = [u8; 32]>,
+        ) -> io::Result<bool> {
+            let mut leaves = leaves.into_iter().peekable();
+            if leaves.peek().is_none() {
+                return Ok(true);
+            }
+            let mut file = match File::open(self.path(stream)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            for (position, leaf) in (1..).zip(leaves) {
+                let mut word = [0; LEAF_WORD as usize];
+                match file.read_exact(&mut word) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                    Err(error) => return Err(error),
+                }
+                if word != encode_leaf_word(stream, position, &leaf) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    fn offset(position: u64) -> io::Result<u64> {
+        position
+            .checked_mul(LEAF_WORD)
+            .ok_or_else(|| invalid("LKKEEP06 leaf ledger too large"))
+    }
+
+    fn encode_leaf_word(
+        stream: StreamId,
+        position: u64,
+        leaf: &[u8; 32],
+    ) -> [u8; LEAF_WORD as usize] {
+        let mut word = [0; LEAF_WORD as usize];
+        let mut identity = [0; 24];
+        identity[..16].copy_from_slice(&stream.0.to_be_bytes());
+        identity[16..].copy_from_slice(&position.to_be_bytes());
+        word[..32].copy_from_slice(leaf);
+        word[32..].copy_from_slice(&encode_u32(checksum(&identity, leaf)));
+        word
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keeps_the_published_prefix_and_replaces_the_unpublished_suffix() -> io::Result<()> {
+            let scratch = tempfile::tempdir()?;
+            let ledger = Ledger06::open(scratch.path())?;
+            let stream = StreamId(2);
+            let a = [1; 32];
+            let b = [2; 32];
+            let c = [3; 32];
+            assert_eq!(
+                ledger.fill(&LeafFill {
+                    stream,
+                    previous: 0,
+                    values: vec![a, b]
+                })?,
+                2
+            );
+            assert_eq!(
+                ledger.fill(&LeafFill {
+                    stream,
+                    previous: 1,
+                    values: vec![c]
+                })?,
+                2
+            );
+            assert!(ledger.compare(stream, [a, c])?);
+            assert!(!ledger.compare(stream, [a, b])?);
+            assert!(!ledger.compare(StreamId(3), [a, c])?);
+            assert!(!ledger.compare(stream, [a, c, a])?);
+            Ok(())
+        }
+    }
+}

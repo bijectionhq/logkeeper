@@ -162,6 +162,24 @@
         }
       ],
       "min_verified_functions": 12
+    },
+    "control_nd8": {
+      "defect": "gone after",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "find": "    already_gone || lose",
+          "replace": "    lose"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/wal_replay.rs",
+          "function": "gone_after",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 12
     }
   }
 }

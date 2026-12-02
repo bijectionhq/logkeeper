@@ -726,3 +726,185 @@ impl PackReader<'_> {
             .collect()
     }
 }
+
+/// The publication sequence for a v6 checkpoint. The engine can run the write
+/// and sync steps in the background. Retirement requires directory publication.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CheckpointMachine {
+    #[default]
+    Idle,
+    Writing,
+    Syncing,
+    Renaming,
+    Publishing,
+    Retiring,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckpointEvent {
+    Start,
+    Written,
+    Synced,
+    Renamed,
+    Published,
+    Retired,
+}
+
+impl CheckpointMachine {
+    pub fn advance(&mut self, event: CheckpointEvent) -> io::Result<Self> {
+        let next = match checkpoint_bytes::checkpoint_step(*self as u8, event as u8) {
+            Some(0) => Self::Idle,
+            Some(1) => Self::Writing,
+            Some(2) => Self::Syncing,
+            Some(3) => Self::Renaming,
+            Some(4) => Self::Publishing,
+            Some(5) => Self::Retiring,
+            _ => return Err(invalid("out-of-order keeper checkpoint effect")),
+        };
+        *self = next;
+        Ok(next)
+    }
+}
+
+const KERNEL_INDEX_MAGIC: &[u8; 8] = b"LKIDX006";
+const KERNEL_INDEX_BYTES: usize = KERNEL_INDEX_MAGIC.len() + FRAME_HEADER_BYTES + 16;
+
+fn checkpoint_rows_path(root: &Path, sequence: u64) -> PathBuf {
+    root.join(format!("rows-{sequence:016x}.v6"))
+}
+
+/// The exact WAL segment at which a completed v6 checkpoint resumes replay.
+/// Missing INDEX means that recovery must start at segment zero.
+pub(super) fn open_checkpoint06(root: &Path) -> io::Result<Option<(u64, File)>> {
+    let mut index = match File::open(root.join("INDEX")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = [0; KERNEL_INDEX_BYTES];
+    index.read_exact(&mut bytes)?;
+    if index.read(&mut [0])? != 0 || !bytes.starts_with(KERNEL_INDEX_MAGIC) {
+        return Err(invalid("invalid LKKEEP06 checkpoint index"));
+    }
+    let (body, extra) = super::wal_bytes::decode_frame(&bytes[8..], 16)
+        .ok_or_else(|| invalid("invalid LKKEEP06 checkpoint index checksum"))?;
+    if body.len() != 16 || !extra.is_empty() {
+        return Err(invalid("invalid LKKEEP06 checkpoint index length"));
+    }
+    let sequence = u64::from_be_bytes(body[..8].try_into().expect("eight-byte sequence"));
+    let rows_len = u64::from_be_bytes(body[8..].try_into().expect("eight-byte row file length"));
+    let rows = File::open(checkpoint_rows_path(root, sequence))?;
+    if rows.metadata()?.len() != rows_len {
+        return Err(invalid(
+            "LKKEEP06 checkpoint row file length differs from INDEX",
+        ));
+    }
+    Ok(Some((sequence, rows)))
+}
+
+/// Publish a checkpoint at the start of `sequence`. The caller supplies the
+/// immutable snapshot at that boundary, and may retire old files only through
+/// the retirement callback.
+pub(super) async fn publish_checkpoint06(
+    root: &Path,
+    sequence: u64,
+    write_rows: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    retire_wal: impl FnOnce() -> io::Result<()>,
+    #[cfg(feature = "testing")] schedule: Option<&super::wal::ScheduledIo>,
+) -> io::Result<()> {
+    use CheckpointEvent::*;
+
+    let mut machine = CheckpointMachine::default();
+    machine.advance(Start)?;
+    let rows_path = checkpoint_rows_path(root, sequence);
+    let mut rows = BufWriter::new(
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(rows_path)?,
+    );
+    write_rows(&mut rows)?;
+    rows.flush()?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.rows_written").await?;
+    machine.advance(Written)?;
+    super::durability::sync_full(rows.get_ref())?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.rows_synced").await?;
+    // The row file's name must survive before INDEX can refer to it.
+    super::durability::sync_full_directory(root)?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.rows_published").await?;
+    machine.advance(Synced)?;
+    let pending = root.join("INDEX.tmp");
+    let mut index = open_index_temporary06(&pending, sequence, rows.get_ref().metadata()?.len())?;
+    index.flush()?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.index_written").await?;
+    super::durability::sync_full(index.get_ref())?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.index_synced").await?;
+    fs::rename(pending, root.join("INDEX"))?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.index_renamed").await?;
+    machine.advance(Renamed)?;
+    super::durability::sync_full_directory(root)?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.index_published").await?;
+    let stage = machine.advance(Published)?;
+    if stage != CheckpointMachine::Retiring {
+        return Err(invalid("LKKEEP06 checkpoint was not published"));
+    }
+    retire_wal()?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let older = file_name.to_str().and_then(|name| {
+            let sequence = name.strip_prefix("rows-")?.strip_suffix(".v6")?;
+            u64::from_str_radix(sequence, 16).ok()
+        });
+        if older.is_some_and(|older| older < sequence) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    super::durability::sync_full_directory(root)?;
+    #[cfg(feature = "testing")]
+    checkpoint_effect(schedule, "checkpoint.retired").await?;
+    machine.advance(Retired)?;
+    Ok(())
+}
+
+fn open_index_temporary06(
+    path: &Path,
+    sequence: u64,
+    rows_len: u64,
+) -> io::Result<BufWriter<File>> {
+    let mut file = BufWriter::new(
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?,
+    );
+    let mut body = [0; 16];
+    body[..8].copy_from_slice(&sequence.to_be_bytes());
+    body[8..].copy_from_slice(&rows_len.to_be_bytes());
+    let header = super::wal_bytes::encode_frame(&[], &body).expect("fixed checkpoint index");
+    file.write_all(KERNEL_INDEX_MAGIC)?;
+    file.write_all(&header)?;
+    file.write_all(&body)?;
+    Ok(file)
+}
+
+#[cfg(feature = "testing")]
+async fn checkpoint_effect(
+    schedule: Option<&super::wal::ScheduledIo>,
+    point: &str,
+) -> io::Result<()> {
+    match schedule {
+        Some(schedule) => schedule.wait(point).await,
+        None => Ok(()),
+    }
+}
