@@ -6,7 +6,7 @@ use journal_history::{
     grant_identity,
 };
 
-use super::{ObservedHead, Writer, head, reconfigure};
+use super::{ObservedHead, SealIntent, Writer, head, reconfigure};
 use crate::stream::{proposer::driver::RPC_TIMEOUT, wire::Transport};
 
 /// The settled application cut observed under the coordinator's current ballot.
@@ -85,7 +85,7 @@ impl Writer {
             if let Some(policy) = &self.seal_policy {
                 policy.authorize(id, ballot, self.io.transport.identity())?;
             }
-            match self.seal_stream_as(&stream, ballot, None, true).await {
+            match self.seal_stream_as(&stream, ballot, SealIntent::Managed).await {
                 Ok(_) => match self.grant_cut(id).await {
                     Err(JournalError::Unavailable | JournalError::Fenced { .. }) => (),
                     result => return result,

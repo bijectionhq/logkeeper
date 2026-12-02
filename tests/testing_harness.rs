@@ -110,6 +110,15 @@ async fn historical_cut_reads_two_voters_after_an_abandoned_promise() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permanent_close_adopts_a_managed_transition_that_was_never_published() {
+    assert_recovery_adopts_an_unpublished_management_change(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settlement_adopts_a_managed_transition_that_was_never_published() {
+    assert_recovery_adopts_an_unpublished_management_change(false).await;
+}
+
+async fn assert_recovery_adopts_an_unpublished_management_change(close: bool) {
     let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
     let writer = cluster.journal(APP).unwrap();
     let stream = stream_with(&writer, 1).await;
@@ -139,13 +148,17 @@ async fn permanent_close_adopts_a_managed_transition_that_was_never_published() 
     let closer = cluster.journal(OTHER).unwrap();
     let destination = [17; 32];
     assert_eq!(closer.verified_grant(stream).await.unwrap(), None);
-    assert_eq!(closer.close_for(stream, None, destination).await, Ok(Lsn(1)));
+    if close {
+        assert_eq!(closer.close_for(stream, None, destination).await, Ok(Lsn(1)));
+    } else {
+        assert_eq!(closer.settle(stream).await, Ok(Lsn(1)));
+    }
     let (authority, _) = closer.verified_authority(stream).await.unwrap();
     let tip = authority.verify(closer.anchor(), stream).unwrap().checkpoint();
     assert_eq!(tip.epoch, E1);
-    assert_eq!(tip.grant.unwrap().holder, None);
-    assert_eq!(tip.closed_floor, Some(Lsn(1)));
-    assert_eq!(tip.close_destination, Some(destination));
+    assert_eq!(tip.grant.unwrap().holder.is_some(), !close);
+    assert_eq!(tip.closed_floor, close.then_some(Lsn(1)));
+    assert_eq!(tip.close_destination, close.then_some(destination));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
