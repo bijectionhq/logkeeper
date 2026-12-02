@@ -4,3 +4,7 @@ defaultTargets = ["Logkeeper"]
 [[lean_lib]]
 name = "Logkeeper"
 globs = ["Logkeeper", "Logkeeper.+"]
+
+[[lean_exe]]
+name = "contract-check"
+root = "contract_check"
