@@ -590,7 +590,8 @@ mod machine {
                     ended,
                 }));
             } else if self.active && !holder.has_pending_send() {
-                output.extend(self.refuse(Failure::Unavailable));
+                let failure = holder.installation_refusal();
+                output.extend(self.refuse(failure));
             }
             output
         }
@@ -753,16 +754,33 @@ pub(crate) mod machine_tests {
     fn open_with_missing(missing: Option<KeeperId>) -> (Keepers, Holder<Payload>) {
         let genesis = genesis();
         let mut keepers = Keepers::create(&genesis);
-        let ballot = ballot(1);
-        let mut seal = Seal::new(
+        let holder = install(
+            &mut keepers,
             Known {
                 genesis,
                 links: Vec::new(),
             },
-            ballot,
-            Guard::None,
-            |bytes: &Payload| [bytes[0]; 32],
+            ballot(1),
+            missing,
         );
+        assert_eq!(
+            (
+                holder.published_head(),
+                holder.floor(),
+                holder.committed_end()
+            ),
+            (Lsn(0), Lsn(1), None)
+        );
+        (keepers, holder)
+    }
+
+    fn install(
+        keepers: &mut Keepers,
+        known: Known,
+        ballot: Ballot,
+        missing: Option<KeeperId>,
+    ) -> Holder<Payload> {
+        let mut seal = Seal::new(known, ballot, Guard::None, |bytes: &Payload| [bytes[0]; 32]);
         let mut outbound = VecDeque::new();
         let mut installed = None;
         let mut effects = seal.advance(RoundEvent::Start);
@@ -776,9 +794,17 @@ pub(crate) mod machine_tests {
                         head,
                         floor,
                         ended,
-                        ..
+                        ensemble,
                     }) => {
-                        assert_eq!((head, floor, ended), (Lsn(0), Lsn(1), None));
+                        assert_eq!(
+                            (head, floor, ended),
+                            (
+                                holder.published_head(),
+                                holder.floor(),
+                                holder.committed_end()
+                            )
+                        );
+                        assert_eq!(&ensemble, holder.ensemble());
                         installed = Some(holder);
                     }
                     _ => panic!("seal should install"),
@@ -810,7 +836,7 @@ pub(crate) mod machine_tests {
                 }
             }
         }
-        (keepers, holder)
+        holder
     }
 
     #[test]
@@ -1111,6 +1137,132 @@ pub(crate) mod machine_tests {
             [Effects::Resolve(HolderOutcome {
                 ticket: 19,
                 result: Err(Failure::Unavailable)
+            })]
+        ));
+    }
+
+    #[test]
+    fn a_fencing_majority_after_installation_started_is_unavailable() {
+        let known = Known {
+            genesis: genesis(),
+            links: Vec::new(),
+        };
+        let mut seal = Seal::new(known, ballot(1), Guard::None, |_: &Payload| [0; 32]);
+        let promised = KReply::Promised {
+            synced: None,
+            len: 0,
+            cut: 0,
+            floor: Lsn(1),
+        };
+        seal.advance(RoundEvent::Start);
+        for keeper in [1, 2] {
+            assert!(
+                seal.advance(RoundEvent::Reply(KeeperId(keeper), promised.clone()))
+                    .is_empty()
+            );
+        }
+        let initial = seal.advance(RoundEvent::Reply(KeeperId(3), promised));
+        assert!(
+            matches!(initial.as_slice(), [Effects::Send(batch)] if batch.iter().all(|(_, req)| matches!(req, KRequest::Accept { .. })))
+        );
+        let refused = KReply::Fenced {
+            promised: Some(ballot(2)),
+        };
+        for keeper in [1, 2] {
+            assert!(
+                seal.advance(RoundEvent::Reply(KeeperId(keeper), refused.clone()))
+                    .is_empty()
+            );
+        }
+        assert!(matches!(
+            seal.advance(RoundEvent::Reply(KeeperId(3), refused))
+                .as_slice(),
+            [Effects::Resolve(SealOutcome::Refused(Failure::Unavailable))]
+        ));
+    }
+
+    #[test]
+    fn end_becomes_definite_at_publication_and_survives_the_next_seal() {
+        let (mut keepers, mut holder) = opened();
+        let mut effects = holder.advance(HolderEvent::End {
+            ticket: 24,
+            size: Lsn(0),
+        });
+        let submit = |ticket| HolderEvent::Submit {
+            ticket,
+            at: Lsn(1),
+            records: vec![vec![37]],
+        };
+        assert!(matches!(
+            holder.advance(submit(25)).as_slice(),
+            [Effects::Resolve(HolderOutcome {
+                result: Err(Failure::Unavailable),
+                ..
+            })]
+        ));
+        let mut pending = VecDeque::new();
+        let mut ended = false;
+        for _ in 0..50 {
+            for effect in effects.drain(..) {
+                match effect {
+                    Effects::Send(batch) => pending.extend(batch),
+                    Effects::Resolve(HolderOutcome {
+                        ticket: 24,
+                        result: Ok(Success::Ended),
+                    }) => ended = true,
+                    _ => panic!("expected a committed End"),
+                }
+            }
+            let Some((keeper, request)) = pending.pop_front() else {
+                break;
+            };
+            effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(
+                keeper,
+                keepers.reply(keeper, request),
+            )));
+        }
+        assert!(ended);
+        assert!(matches!(
+            holder.advance(submit(26)).as_slice(),
+            [Effects::Resolve(HolderOutcome {
+                result: Err(Failure::Ended { size: Lsn(0) }),
+                ..
+            })]
+        ));
+        let links = holder
+            .published_entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Link(link) => Some(link.clone()),
+                Entry::Record(_) => None,
+            })
+            .collect();
+        let successor = install(
+            &mut keepers,
+            Known {
+                genesis: genesis(),
+                links,
+            },
+            ballot(2),
+            None,
+        );
+        assert_eq!(successor.published_head(), Lsn(0));
+        assert_eq!(successor.committed_end(), Some(Lsn(0)));
+        assert!(
+            holder
+                .advance(HolderEvent::Retire {
+                    committed: successor.published_entries().to_vec(),
+                    by: successor.ballot(),
+                })
+                .is_empty()
+        );
+        assert!(matches!(
+            holder
+                .advance(HolderEvent::Publish { ticket: 27 })
+                .as_slice(),
+            [Effects::Resolve(HolderOutcome {
+                result: Err(Failure::Unavailable),
+                ..
             })]
         ));
     }

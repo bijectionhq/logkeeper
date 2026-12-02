@@ -447,6 +447,17 @@ mod machine {
             self.lanes.values().any(|lane| lane.flight.is_some())
         }
 
+        pub(in crate::stream::proposer) fn installation_refusal(&self) -> Failure {
+            blocked(
+                &self.prefix.ensemble,
+                self.ballot,
+                |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
+                false,
+                false,
+                false,
+            )
+        }
+
         fn len(&self) -> u64 {
             self.issued.len() as u64
         }

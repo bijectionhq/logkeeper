@@ -65,7 +65,7 @@
         {
           "file": "src/stream/proposer/holder.rs",
           "find": "    through <= chosen && through <= published\n",
-          "replace": "    through.saturating_sub(1) <= chosen && through <= published\n"
+          "replace": "    through.saturating_sub(1) <= chosen && through.saturating_sub(1) <= published\n"
         }
       ],
       "expect": [
