@@ -1,0 +1,16 @@
+[
+  {
+    "name": "verus-checkpoint-retirement-before-publication",
+    "theorem": "link_checkpoint_step",
+    "file": "src/stream/keeper/checkpoint_bytes.rs",
+    "find": "else if stage == 3 { Some(4u8) }",
+    "replace": "else if stage == 3 { Some(5u8) }"
+  },
+  {
+    "name": "lean-checkpoint-publish-before-index-rename",
+    "theorem": "link_checkpoint_step",
+    "file": "verification/link/areas/stream_checkpoint/Reference.lean",
+    "find": "indexRenamed := decide (stage = 4)",
+    "replace": "indexRenamed := decide (stage = 4 \u2228 stage = 3)"
+  }
+]

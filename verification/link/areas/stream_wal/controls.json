@@ -257,5 +257,33 @@
     "theorem": "link_append_wal_writer",
     "find": "Ok((EntryBody::Records(records), size))",
     "replace": "Ok((EntryBody::Records(&[]), size))"
+  },
+  {
+    "name": "verus-durable-end-swaps-offset-and-sequence",
+    "theorem": "link_durable_end_wire",
+    "file": "src/stream/keeper/wal_bytes.rs",
+    "find": "prefix + word64(sequence) + word64(end)",
+    "replace": "prefix + word64(end) + word64(sequence)"
+  },
+  {
+    "name": "lean-durable-end-advances-encoded-word",
+    "theorem": "link_durable_end_wire",
+    "file": "verification/link/areas/stream_wal/KernelLayout.lean",
+    "find": "StreamWAL.encode64 word value",
+    "replace": "StreamWAL.encode64 word (value + 1)"
+  },
+  {
+    "name": "verus-classifier-trusts-damaged-route",
+    "theorem": "link_classify",
+    "file": "src/stream/keeper/wal_bytes.rs",
+    "find": "else if complete && header_ok && !body_ok { 2u8 }",
+    "replace": "else if complete && !body_ok { 2u8 }"
+  },
+  {
+    "name": "lean-classifier-trusts-damaged-route",
+    "theorem": "link_classify",
+    "file": "verification/link/areas/stream_wal/KernelLayout.lean",
+    "find": "(valid : Bool) : Bool := valid",
+    "replace": "(_valid : Bool) : Bool := true"
   }
 ]

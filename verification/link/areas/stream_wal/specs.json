@@ -13,7 +13,15 @@
   "src/stream/keeper/wal_bytes.rs": {
     "frame_wire": "Logkeeper.Legacy.StreamWAL.FrameWire",
     "fragment_wire": "Logkeeper.Legacy.StreamWAL.FragmentWire",
-    "frame_decode_wire": "Logkeeper.Legacy.StreamWAL.FrameDecodeWire"
+    "frame_decode_wire": "Logkeeper.Legacy.StreamWAL.FrameDecodeWire",
+    "durable_end_layout": {
+      "reference": "Logkeeper.StreamWAL.DurableEndWire",
+      "theorem": "link_durable_end_wire"
+    },
+    "classify_data_frame": {
+      "reference": "Logkeeper.StreamWAL.classifyDataFrame",
+      "theorem": "link_classify"
+    }
   },
   "src/stream/keeper/checkpoint_bytes.rs": {
     "extent_wire": "Logkeeper.Legacy.StreamWAL.ExtentWire",

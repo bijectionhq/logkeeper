@@ -1,4 +1,5 @@
 import Logkeeper.Generated.Verus
+import Logkeeper.Generated.Areas.stream_wal.KernelLayout
 import Logkeeper.Legacy.StreamWAL
 
 set_option warningAsError true
@@ -11,7 +12,7 @@ open Logkeeper.Legacy
 
 namespace stream_wal
 
-open StreamWAL
+open _root_.Logkeeper.Legacy.StreamWAL
 
 theorem link_publication : PublicationOrder publication := by decide
 
@@ -122,6 +123,19 @@ theorem link_place_extent (offset len : Nat) :
     have endBound : offset + len < 2 ^ 64 := by omega
     rw [clipUnsigned_nat 32 len lenBound, ← Int.natCast_add, clipUnsigned_nat 64 _ endBound]
   · simp [place_extent, PlaceExtent, fits, mt same.mp fits]
+
+
+theorem link_durable_end_wire (word : Logkeeper.StreamWAL.WordCodec)
+    (crc : Logkeeper.StreamWAL.Bytes → Nat) (sequence ending : Nat) :
+    durable_end_layout (Logkeeper.WalLink.markerWord64 word) word.encode crc sequence ending =
+      Logkeeper.StreamWAL.DurableEndWire word crc sequence ending := by
+  rfl
+
+theorem link_classify (complete headerOk bodyOk : Bool) :
+    (classify_data_frame complete headerOk bodyOk).toNat =
+      Logkeeper.StreamWAL.classifyDataFrame complete (Logkeeper.WalLink.checkedDataHeader headerOk) bodyOk := by
+  cases complete <;> cases headerOk <;> cases bodyOk <;>
+    simp [classify_data_frame, Logkeeper.StreamWAL.classifyDataFrame]
 
 end stream_wal
 
