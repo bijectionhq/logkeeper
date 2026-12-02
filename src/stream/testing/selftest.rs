@@ -173,7 +173,8 @@ async fn h3_restart_and_wipe_change_identity_and_moves_report_tenure() {
         .append(stream, E1, Lsn(2), vec![Bytes::from_static(b"fenced")])
         .await;
     assert!(
-        matches!(fenced, Err(NextError::Fenced { current, tenure: Tenure::Writer }) if current >= mover)
+        matches!(fenced, Err(NextError::Fenced { current, tenure: Tenure::Writer }) if current >= mover),
+        "expected a fence from {mover:?}, got {fenced:?}"
     );
 
     let started = tokio::time::Instant::now();

@@ -383,19 +383,35 @@ impl Writer {
         if let Some(holder) = holder
             && holder.ballot() == ballot
         {
+            let first = match &command {
+                Command::Append { at, records } if !records.is_empty() => Some(*at),
+                _ => None,
+            };
             return match holder.invoke(command).await {
                 Ok(success) => {
                     holder.certify();
                     Ok(success)
                 }
-                Err(ProposedRefusal { failure, published })
-                    if access::requires_confirmation(failure) =>
-                {
+                Err(ProposedRefusal { failure, published }) => {
+                    let unresolved_append_at = if failure == Failure::Unavailable {
+                        first
+                    } else {
+                        None
+                    };
+                    if !access::requires_confirmation(failure) && unresolved_append_at.is_none() {
+                        return Err(contract_error(failure));
+                    }
                     Err(self
-                        .confirm_refusal(stream, &state, ballot, failure, published)
+                        .confirm_refusal(
+                            stream,
+                            &state,
+                            ballot,
+                            failure,
+                            published,
+                            unresolved_append_at,
+                        )
                         .await)
                 }
-                Err(proposal) => Err(contract_error(proposal.failure)),
             };
         }
         {
@@ -418,7 +434,7 @@ impl Writer {
             return Err(contract_error(failure));
         }
         Err(self
-            .confirm_refusal(stream, &state, ballot, failure, None)
+            .confirm_refusal(stream, &state, ballot, failure, None, None)
             .await)
     }
 
@@ -429,10 +445,13 @@ impl Writer {
         ballot: Ballot,
         failure: Failure,
         published: Option<access::PublishedCut>,
+        unresolved_append_at: Option<Lsn>,
     ) -> JournalError {
         let confirmation = self.observe(stream, state, Mode::Linearizable, Some(ballot));
         match tokio::time::timeout(RPC_TIMEOUT, confirmation).await {
-            Ok(Ok(observed)) => access::confirm_refusal(ballot, failure, published, &observed),
+            Ok(Ok(observed)) => {
+                access::confirm_refusal(ballot, failure, published, unresolved_append_at, &observed)
+            }
             _ => JournalError::Unavailable,
         }
     }

@@ -37,11 +37,14 @@ pub(in crate::stream) fn confirm_refusal(
     requested: Ballot,
     proposed: Failure,
     published: Option<PublishedCut>,
+    unresolved_append_at: Option<Lsn>,
     observed: &ObservedView,
 ) -> JournalError {
-    // Observe confirmed the published seal with the requested caller ballot.
+    // A published successor excludes the older ballot. For an unresolved
+    // append, its committed head must also exclude the whole requested span.
     if let Some((epoch, tenure)) = observed.epoch.zip(observed.tenure)
         && (epoch > requested.epoch || (epoch == requested.epoch && !observed.mine))
+        && unresolved_append_at.is_none_or(|first| observed.head < first)
     {
         return JournalError::Fenced {
             current: Epoch(epoch),

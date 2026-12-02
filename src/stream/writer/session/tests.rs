@@ -9,12 +9,88 @@ use crate::stream::{
     keeper::kernel::{KReply, KRequest},
     kwire::{Reply, Request},
     proposer::driver::RPC_TIMEOUT,
-    testing::next::{Cluster, HARNESS_REPAIRER, Options},
+    testing::next::{Cluster, HARNESS_REPAIRER, HARNESS_WRITER, Options},
 };
 
 const PRINCIPAL: &str = "urn:logkeeper:client:kernel-session";
 const FIRST: Epoch = Epoch(1);
 const SECOND: Epoch = Epoch(2);
+
+#[test]
+fn a_successor_fences_an_unresolved_append_when_its_prefix_excludes_it() {
+    use super::{Failure, ObservedView, access};
+
+    let requested = Ballot {
+        epoch: FIRST.0,
+        identity: [0; 32],
+        proposal: 1,
+        tenure: Tenure::Writer,
+    };
+    let mut observed = ObservedView {
+        cut: 3,
+        head: Lsn(1),
+        floor: Lsn(1),
+        epoch: Some(SECOND.0),
+        tenure: Some(Tenure::Writer),
+        mine: false,
+        ended: false,
+        retained_bytes: 1,
+    };
+    let refusal = |observed: &ObservedView| {
+        access::confirm_refusal(
+            requested,
+            Failure::Unavailable,
+            None,
+            Some(Lsn(2)),
+            observed,
+        )
+    };
+    assert_eq!(
+        refusal(&observed),
+        JournalError::Fenced {
+            current: SECOND,
+            tenure: Tenure::Writer
+        }
+    );
+    observed.cut += 1;
+    observed.head = Lsn(2);
+    assert_eq!(refusal(&observed), JournalError::Unavailable);
+}
+
+#[tokio::test]
+async fn a_writer_seal_fences_an_append_with_an_unreachable_old_voter() {
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(127))
+        .await
+        .unwrap();
+    let old = cluster.journal(PRINCIPAL).unwrap();
+    let successor = cluster.journal(HARNESS_WRITER).unwrap();
+    let stream = old.create(cluster.genesis(127)).await.unwrap();
+    let [first, _, third] = cluster.keepers()[..] else {
+        panic!("expected three voters");
+    };
+
+    // The first keeper installed the old ballot. The successor publishes
+    // without it, then the old append cannot get a reply from that keeper.
+    cluster.partition(PRINCIPAL, third);
+    assert_eq!(old.seal(stream, FIRST, Guard::None).await, Ok(Lsn(0)));
+    cluster.heal();
+    successor.verified_chain(stream).await.unwrap();
+    cluster.partition(HARNESS_WRITER, first);
+    assert_eq!(
+        successor.seal(stream, SECOND, Guard::None).await,
+        Ok(Lsn(0))
+    );
+    cluster.partition(PRINCIPAL, first);
+    assert_eq!(
+        old.append(stream, FIRST, Lsn(1), vec![Bytes::from_static(b"x")])
+            .await,
+        Err(JournalError::Fenced {
+            current: SECOND,
+            tenure: Tenure::Writer
+        })
+    );
+    cluster.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn a_mutation_refusal_confirms_the_latest_published_seal() {
