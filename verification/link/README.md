@@ -13,6 +13,49 @@ the Lean package's pinned toolchain via `~/.elan/bin/lake`. Pass `--lake PATH`
 to select another Lake executable or `--emit` to inspect the generated Lean
 definitions.
 
+## Vendor the runner
+
+Pin `run.py`, `translate.py`, `mappings.py`, `Bridge.lean`, and `selftest.py`
+at the same Logkeeper commit. Place the runner below `verification/` in
+the consuming checkout and put its per-area registries beside it. Registry
+source paths are relative to the checkout root.
+
+```sh
+python3 verification/rtdb/link/run.py \
+  --package verification/rtdb \
+  --namespace RTDB.Link \
+  --root-import Std \
+  --generators none
+```
+
+`--package` selects the Lake package. The runner builds a disposable sibling
+copy so paths to relative Lake dependencies resolve as they do in the
+original package. `--namespace` names the generated Lean module prefix. For
+example, `RTDB.Link` generates `RTDB.Link.Verus` and expects the area theorems
+under `RTDB.Link.<area>`. `--root-import` adds an import to the generated
+bridge. Use direct model imports in the area proofs to isolate mutations.
+
+`--generators PATH` optionally loads a trusted local Python adapter. Its
+`generate(read)` function can return Lean definitions inside the selected
+namespace and uses the supplied `read` function for checkout-relative input
+files. An adapter may also export `IMPORTS` and `LINKS`. Each `LINKS` entry gives
+a theorem and generated definition relative to `--namespace`, followed by the
+fully qualified Lean reference. `AUXILIARY_CHECKS` uses the same format for
+supporting theorems audited alongside the equivalences. The stock invocation
+uses [the Logkeeper adapter](legacy_generators.py) for the existing WAL and
+Append projections. Use `--generators none` for a registry of translated specs
+only.
+
+For host-specific representations, the adapter may provide `SHAPES` and
+`ENUMS` using the stock mapping format. `AREA_SHAPES` and `AREA_ENUMS` map an
+area name to overrides for that area. This lets a host keep its mappings with
+its model and pin the shared engine byte for byte.
+
+Run `python3 verification/link/run.py --selftest` to check the vendorable
+toolchain in a standalone fixture. It uses a different module namespace,
+custom bridge and generator imports, a relative Lake dependency, and three
+mutations. `--lake` also applies to the self-test.
+
 ## Coverage and maintenance
 
 The runner discovers link registries under [areas](areas). An area owns its
