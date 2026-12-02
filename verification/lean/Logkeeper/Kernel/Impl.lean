@@ -1950,6 +1950,69 @@ open _root_.Logkeeper.Kernel.System
 
 variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
 
+def ImplState.observeReply (state : ImplState Payload) (actor : Nat) (reader : Observe.State)
+    (reply : TaggedReply Payload) : ImplState Payload :=
+  let event := Observe.Event.reply reply.tag.ticket reply.delivery.message.context.keeper reply.delivery.answer
+  let next := (Observe.advance reader event).1
+  { state with
+    observers := System.replace state.observers actor (some next)
+    transport := state.transport.spend reply }
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+def ImplState.observeEvaluate (state : ImplState Payload) (actor : Nat) (reader : Observe.State) :
+    ImplState Payload :=
+  let next := (Observe.advance (Payload := Payload) reader .evaluate).1
+  {state with observers := System.replace state.observers actor (some next)}
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+def ImplState.observeExhaust (state : ImplState Payload) (actor : Nat) (reader : Observe.State) :
+    ImplState Payload :=
+  let next := (Observe.advance (Payload := Payload) reader .exhaust).1
+  {state with observers := System.replace state.observers actor (some next)}
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+def ImplState.observeExpire (state : ImplState Payload) (actor : Nat) (reader : Observe.State)
+    (rpc : Nat) (keeper : KeeperId) : ImplState Payload :=
+  let next := (Observe.advance (Payload := Payload) reader (.expired rpc keeper)).1
+  {state with observers := System.replace state.observers actor (some next)}
+
+theorem impl_observe_reply_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (actor : Nat) (reader : Observe.State) (reply : TaggedReply Payload) :
+    Inv g (state.observeReply actor reader reply) ∧
+      Steps g (abs state) (abs (state.observeReply actor reader reply)) :=
+  ⟨⟨safe.reachable, safe.transport.spend reply, safe.holders, safe.writers⟩, .refl _⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+/-- An Observe parser retains all fields needed for one atomic cut.
+Discovery may restart the read phase and keeps the accepted links. -/
+theorem observe_reply_keeps_sample (reader : Observe.State) (rpc : Nat) (keeper : KeeperId)
+    (sample : Observe.Sample) (idle : Nat) (active : reader.phase ≠ .done)
+    (pending : reader.slots keeper = some (.pending rpc)) :
+    let event := Observe.Event.reply (Payload := Payload) rpc keeper (sample.onWire idle)
+    Observe.samples (Observe.advance reader event).1 keeper = some sample := by
+  dsimp only [Observe.advance]
+  rw [ite_eq_right active]
+  change Observe.samples
+    (if reader.slots keeper ≠ some (.pending rpc) then _ else _) keeper = _
+  rw [ite_eq_right (not_not_intro pending)]
+  let accepted := {reader with slots := Outcome.put reader.slots keeper (some (.answered (.observed sample)))}
+  let names := namedEnsembles reader.genesis reader.known [sample.links]
+  change Observe.samples
+    (if names.any (fun ensemble => !(Observe.required reader).contains ensemble) then
+      {accepted with phase := .sampling, discovered := sample.links :: reader.discovered} else accepted)
+    keeper = some sample
+  split <;> simp [Observe.samples, accepted, Outcome.put]
+
+end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+set_option warningAsError true
+
+open _root_.Logkeeper.Kernel.System
+
+variable {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+
 omit [DecidableEq Payload] [PayloadSize Payload] in
 def ImplState.beginObserve (state : ImplState Payload) (actor : Nat) (genesis : Genesis)
     (known : List Link) (mode : Observe.Mode) (retries : Nat) : ImplState Payload :=
@@ -1975,6 +2038,19 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
   | observeContact {state} (actor : Nat) (ctx : Ctx) (reader : Observe.State)
       (active : state.observers actor = some reader) :
       ImplNext g state (state.observeContact actor ctx reader)
+  | observeReply {state} (actor : Nat) (reader : Observe.State)
+      (active : state.observers actor = some reader) (reply : TaggedReply Payload)
+      (received : reply ∈ state.transport.replies) (recipient : reply.tag.actor = actor) :
+      ImplNext g state (state.observeReply actor reader reply)
+  | observeEvaluate {state} (actor : Nat) (reader : Observe.State)
+      (active : state.observers actor = some reader) :
+      ImplNext g state (state.observeEvaluate actor reader)
+  | observeExhaust {state} (actor : Nat) (reader : Observe.State)
+      (active : state.observers actor = some reader) :
+      ImplNext g state (state.observeExhaust actor reader)
+  | observeExpire {state} (actor : Nat) (reader : Observe.State)
+      (active : state.observers actor = some reader) (rpc : Nat) (keeper : KeeperId) :
+      ImplNext g state (state.observeExpire actor reader rpc keeper)
   | sealContact {state} (actor : Nat) (ctx : Ctx) (machine : Seal.State Payload)
       (active : state.elections actor = some machine) (recovering : machine.phase = .recovering) :
       ImplNext g state (state.sealContact actor ctx machine)
@@ -2015,6 +2091,10 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
   | beginSeal _ _ _ _ _ _ _ discipline =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, discipline⟩, .refl _⟩
   | observeContact actor ctx reader _ => exact impl_observe_contact_refines safe actor ctx reader
+  | observeReply actor reader _ reply _ _ =>
+      exact impl_observe_reply_refines safe actor reader reply
+  | observeEvaluate | observeExhaust | observeExpire =>
+      exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | sealContact actor ctx machine _ recovering => exact impl_seal_contact_refines safe actor ctx machine recovering
   | election actor machine recovery _ _ receipts selected fresh floor inherited =>
       exact impl_seal_election_refines safe actor machine recovery receipts selected fresh floor inherited

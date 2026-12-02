@@ -2411,7 +2411,7 @@ private def observeSnapshot (image : Sigma Payload) (afterLink : Nat) : Observe.
     (Keeper.committedEnd image).isSome, Keeper.retainedBytes (Keeper.committedLog image) image.floor,
     (links image.log).drop afterLink⟩
 
-private def Observe.Sample.onWire (sample : Observe.Sample) (idleMs : Nat) : KReply Payload :=
+def Observe.Sample.onWire (sample : Observe.Sample) (idleMs : Nat) : KReply Payload :=
   .observed sample.len sample.cut sample.floor sample.promised sample.synced sample.ended
     sample.retainedBytes idleMs sample.links
 
