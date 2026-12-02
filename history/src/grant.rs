@@ -216,6 +216,7 @@ impl WriterGrant {
                 ..self
             },
             GrantChange::SetRoster(roster) if incumbent && self.expires.is_some() && roster.contains(transition.actor)
+                && roster.authority != authority
                 && self.roster.is_none_or(|previous| previous.authority == roster.authority) => {
                 Self { roster: Some(roster), ..self }
             }
@@ -242,7 +243,7 @@ impl WriterGrant {
                 handoff,
             } if self.holder != Some(transition.actor)
                 && self.pause.is_none()
-                && self.roster.is_none_or(|roster| roster.contains(transition.actor))
+                && self.roster.is_none_or(|roster| roster.authority != authority && roster.contains(transition.actor))
                 && expires > elapsed
                 && match self.release {
                     Some(release) if release.recipient != [0; 32] => {

@@ -1164,6 +1164,35 @@ async fn ordered_roster_allows_only_the_two_enrolled_proposers_to_take_over() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_funding_authority_cannot_hold_an_application_grant() {
+    use journal_history::{GrantChange, WriterRoster};
+    use logkeeper::stream::writer::GrantOutcome;
+
+    let cluster = Cluster::start(Options::new([APP, OTHER])).await.unwrap();
+    let primary = cluster.journal(APP).unwrap();
+    let administrator = cluster.journal(OTHER).unwrap();
+    let stream = stream_with(&primary, 1).await;
+    let cut = primary.stabilize(stream).await.unwrap();
+    let renew = GrantChange::Renew { expires: 100 };
+    assert!(matches!(primary.change_grant(&cut, 1, renew).await, Ok(GrantOutcome::Applied(_))));
+    let cut = primary.grant_cut(stream).await.unwrap();
+    let self_administered = WriterRoster::new(
+        primary.grant_actor(), administrator.grant_actor(), [7; 32], primary.funding_authority(),
+    ).unwrap();
+    assert_eq!(primary.change_grant(&cut, 2, GrantChange::SetRoster(self_administered)).await, Ok(GrantOutcome::Changed));
+    let delegated = WriterRoster::new(
+        primary.grant_actor(), administrator.grant_actor(), [8; 32], administrator.funding_authority(),
+    ).unwrap();
+    assert!(matches!(primary.change_grant(&cut, 3, GrantChange::SetRoster(delegated)).await, Ok(GrantOutcome::Applied(_))));
+    let cut = administrator.stabilize(stream).await.unwrap();
+    let claim = GrantChange::Acquire { elapsed: 101, expires: 200, handoff: None };
+    assert_eq!(administrator.change_grant(&cut, 4, claim).await, Ok(GrantOutcome::Changed));
+    assert_eq!(administrator.append(stream, Epoch(2), Lsn(2), vec![record("administrator")]).await,
+        Err(JournalError::Unavailable));
+    assert_eq!(administrator.head(stream).await.unwrap(), Lsn(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_registered_funding_authority_can_replace_all_expired_candidates() {
     use journal_history::{GrantChange, WriterRoster, funding_identity};
     use logkeeper::stream::writer::GrantOutcome;
