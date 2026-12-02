@@ -509,3 +509,40 @@ theorem seed_shape [DecidableEq Payload] [PayloadSize Payload] {g : Genesis}
 
 end System
 end Logkeeper.Kernel
+
+namespace Logkeeper.Kernel
+
+/-- Stable identities of the writer session and holder instance that emitted
+an authority event. A restart can create a new instance. -/
+inductive WriterEvent (Session HolderInstance : Type) where
+  | open (session : Session) (ballot : Ballot)
+  | issue (session : Session) (holder : HolderInstance) (ballot : Ballot)
+
+namespace WriterEvent
+
+def sessionBallot {Session HolderInstance : Type} :
+    WriterEvent Session HolderInstance → Session × Ballot
+  | .open session ballot | .issue session _ ballot => (session, ballot)
+
+end WriterEvent
+
+/-- The protocol-following part of A-writers, over events attributed by the
+caller. The transport's role and identity checks still happen at the keeper. -/
+structure WriterDiscipline {Session HolderInstance : Type}
+    (events : List (WriterEvent Session HolderInstance)) : Prop where
+  fresh : ∀ a ∈ events, ∀ b ∈ events,
+    a.sessionBallot.2.identity = b.sessionBallot.2.identity →
+    a.sessionBallot.2.proposal = b.sessionBallot.2.proposal →
+    a.sessionBallot.1 = b.sessionBallot.1
+  oneIssuer : ∀ {a b : Session} {ha hb : HolderInstance} {ballot : Ballot},
+    .issue a ha ballot ∈ events → .issue b hb ballot ∈ events → a = b ∧ ha = hb
+
+theorem WriterDiscipline.of_subtrace {Session HolderInstance : Type}
+    {events subtrace : List (WriterEvent Session HolderInstance)}
+    (discipline : WriterDiscipline events) (included : subtrace ⊆ events) :
+    WriterDiscipline subtrace :=
+  ⟨fun a before b after identity proposal =>
+    discipline.fresh a (included before) b (included after) identity proposal,
+    fun before after => discipline.oneIssuer (included before) (included after)⟩
+
+end Logkeeper.Kernel
