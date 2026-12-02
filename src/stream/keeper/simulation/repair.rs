@@ -395,3 +395,563 @@ fn seeded_keeper_loss_repair() {
     }
     eprintln!("repair seeds {first}..{}: {coverage:?}", first + count);
 }
+
+pub(super) mod takeover {
+    use bytes::Bytes;
+    use journal_history::{
+        JournalId, KeeperId, LinkIndex, Lsn, Signer,
+        kernel::{Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, Tenure},
+    };
+
+    use crate::stream::{
+        keeper::kernel::{
+            self, Ctx, Delta, IdentityClass, JoinRole, KReply, KRequest, Life, Record,
+        },
+        repair::decide::{
+            Decision, MemberStatus, Observation, Probe, ProbeView, SealResult, decide,
+        },
+    };
+
+    pub(in crate::stream::keeper::simulation) const QUIET: u64 = 10_000;
+    const LANE: u64 = 3_000;
+
+    pub(in crate::stream::keeper::simulation) fn ballot(
+        epoch: u64,
+        id: u8,
+        tenure: Tenure,
+    ) -> Ballot {
+        Ballot {
+            epoch,
+            identity: [id; 32],
+            proposal: u128::from(id),
+            tenure,
+        }
+    }
+
+    pub(in crate::stream::keeper::simulation) fn genesis() -> Genesis {
+        Genesis {
+            journal: JournalId(1),
+            creator: [1; 32],
+            nonce: 15,
+            roster_at: Lsn(0),
+            params: Params {
+                n: 3,
+                quiet_ms: QUIET,
+                quota_bytes: 4096,
+                max_record_bytes: 256,
+                max_batch_bytes: 1024,
+            },
+            members: (1u8..=3)
+                .map(|i| {
+                    (
+                        Member {
+                            keeper: KeeperId(u128::from(i)),
+                            key: Signer::from_seed(&[i; 32]).public_key(),
+                        },
+                        i.to_string(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub(in crate::stream::keeper::simulation) struct Copy {
+        pub(in crate::stream::keeper::simulation) life: Life,
+        pub(in crate::stream::keeper::simulation) log: Vec<Entry<Record<Bytes>>>,
+        id: u8,
+        pub(in crate::stream::keeper::simulation) key: [u8; 32],
+        pub(in crate::stream::keeper::simulation) touched: u64,
+    }
+
+    impl Copy {
+        pub(in crate::stream::keeper::simulation) fn empty(id: u8) -> Self {
+            Self {
+                life: Life::Absent,
+                log: Vec::new(),
+                id,
+                key: Signer::from_seed(&[id; 32]).public_key(),
+                touched: 0,
+            }
+        }
+
+        pub(in crate::stream::keeper::simulation) fn writer_copy(
+            id: u8,
+            writer: Ballot,
+            now: u64,
+        ) -> Self {
+            let mut copy = Self::empty(id);
+            assert_eq!(
+                copy.step(
+                    now,
+                    writer,
+                    KRequest::Join {
+                        genesis: genesis(),
+                        role: JoinRole::Create,
+                    }
+                ),
+                KReply::Joined
+            );
+            assert!(matches!(
+                copy.step(
+                    now,
+                    writer,
+                    KRequest::Promise {
+                        b: writer,
+                        guard: Guard::None
+                    }
+                ),
+                KReply::Promised { .. }
+            ));
+            assert_eq!(
+                copy.step(
+                    now,
+                    writer,
+                    KRequest::Accept {
+                        b: writer,
+                        start: 0,
+                        entries: vec![seal(writer, Lsn(0))],
+                        cut: 1,
+                        floor: Lsn(1),
+                    }
+                ),
+                KReply::Accepted { len: 1 }
+            );
+            copy
+        }
+
+        pub(in crate::stream::keeper::simulation) fn step(
+            &mut self,
+            now: u64,
+            caller: Ballot,
+            request: KRequest<Bytes>,
+        ) -> KReply<Bytes> {
+            let ctx = Ctx {
+                identity: caller.identity,
+                class: match caller.tenure {
+                    Tenure::Writer => IdentityClass::Writer,
+                    Tenure::Custody => IdentityClass::Repairer,
+                },
+                keeper: KeeperId(u128::from(self.id)),
+                key: self.key,
+                idle_ms: now - self.touched,
+                below_reserve: false,
+            };
+            let (delta, reply, activity) =
+                kernel::step(&self.life, self.log.as_slice(), request, ctx);
+            match delta {
+                Delta::None => {}
+                Delta::Join(sigma) => self.life = Life::Live(sigma),
+                Delta::Promise(ballot) => self.sigma().promised = Some(ballot),
+                Delta::Accept {
+                    start,
+                    entries,
+                    synced,
+                    cut,
+                    floor,
+                } => {
+                    self.log.truncate(start as usize);
+                    self.log.extend(entries);
+                    let sigma = self.sigma();
+                    sigma.synced = synced;
+                    sigma.cut = cut;
+                    sigma.floor = floor;
+                }
+                Delta::Trim { floor } => self.sigma().floor = floor,
+                Delta::Depart { chain, .. } => self.life = Life::Departed(chain),
+            }
+            if activity {
+                self.touched = now;
+            }
+            reply
+        }
+
+        fn sigma(&mut self) -> &mut kernel::Sigma {
+            match &mut self.life {
+                Life::Live(sigma) => sigma,
+                _ => panic!("a live transition requires a live copy"),
+            }
+        }
+
+        fn probe(&mut self, now: u64, caller: Ballot) -> Probe {
+            let reply = self.step(
+                now,
+                caller,
+                KRequest::Observe {
+                    b: None,
+                    after_link: LinkIndex(0),
+                },
+            );
+            let KReply::Observed {
+                promised, idle_ms, ..
+            } = reply
+            else {
+                panic!("unexpected probe reply {reply:?}");
+            };
+            Probe {
+                member: true,
+                view: Some(ProbeView {
+                    promised_epoch: promised.map(|b| b.epoch),
+                    idle_ms,
+                }),
+            }
+        }
+
+        pub(in crate::stream::keeper::simulation) fn append(&mut self, now: u64, writer: Ballot) {
+            let start = self.log.len() as u64;
+            assert_eq!(
+                self.step(
+                    now,
+                    writer,
+                    KRequest::Accept {
+                        b: writer,
+                        start,
+                        entries: vec![Entry::Record(Record::Payload(Bytes::from_static(
+                            b"record"
+                        )))],
+                        cut: start + 1,
+                        floor: Lsn(1),
+                    }
+                ),
+                KReply::Accepted { len: start + 1 }
+            );
+        }
+
+        fn confirm(&mut self, now: u64, writer: Ballot) {
+            assert!(matches!(
+                self.step(
+                    now,
+                    writer,
+                    KRequest::Observe {
+                        b: Some(writer),
+                        after_link: LinkIndex(0),
+                    }
+                ),
+                KReply::Observed { .. }
+            ));
+        }
+    }
+
+    pub(in crate::stream::keeper::simulation) fn seal(
+        ballot: Ballot,
+        at: Lsn,
+    ) -> Entry<Record<Bytes>> {
+        Entry::Link(Link {
+            epoch: ballot.epoch,
+            at,
+            kind: LinkKind::Seal {
+                proposal: ballot.proposal,
+                tenure: ballot.tenure,
+            },
+        })
+    }
+
+    fn impaired(copies: &mut [Copy; 2], now: u64, observer: Ballot) -> Observation<KeeperId> {
+        Observation {
+            status: vec![
+                MemberStatus::Healthy,
+                MemberStatus::Healthy,
+                MemberStatus::NotFound,
+            ],
+            probes: copies
+                .iter_mut()
+                .map(|copy| copy.probe(now, observer))
+                .collect(),
+            destination: Some(KeeperId(4)),
+            discard: Vec::new(),
+            quiet_ms: QUIET,
+        }
+    }
+
+    #[test]
+    fn writer_commit_after_probe_blocks_custody() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let b = ballot(2, 2, Tenure::Custody);
+        for seed in 0..256 {
+            let mut copies = [Copy::writer_copy(1, w, seed), Copy::writer_copy(2, w, seed)];
+            let now = seed + QUIET;
+            let obs = impaired(&mut copies, now, b);
+            assert_eq!(
+                decide(&obs, LANE, None, false, 1),
+                Decision::Seal { epoch: b.epoch }
+            );
+            for copy in &mut copies {
+                copy.append(now + 1, w);
+                assert_eq!(
+                    copy.step(
+                        now + 2,
+                        b,
+                        KRequest::Promise {
+                            b,
+                            guard: Guard::None
+                        }
+                    ),
+                    KReply::Active { quiet_ms: QUIET }
+                );
+                copy.confirm(now + 3, w);
+            }
+            assert_eq!(
+                decide(&obs, LANE, Some(SealResult::Active), true, 1),
+                Decision::Active
+            );
+        }
+    }
+
+    #[test]
+    fn racing_writer_prevents_custodian_from_opening_a_second_epoch() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let repair = ballot(2, 2, Tenure::Custody);
+        let newer = ballot(3, 3, Tenure::Writer);
+        let writer_quiet = QUIET / 2;
+        let guard = Guard::Quiet { ms: writer_quiet };
+        let mut copies = [Copy::writer_copy(1, w, 0), Copy::writer_copy(2, w, 0)];
+        let obs = impaired(&mut copies, QUIET, repair);
+        assert_eq!(
+            decide(&obs, LANE, None, false, 2),
+            Decision::Seal {
+                epoch: repair.epoch
+            }
+        );
+        let writer_activity_at = QUIET + 1;
+        let writer_ready_at = writer_activity_at + writer_quiet;
+        for copy in &mut copies {
+            copy.confirm(writer_activity_at, w);
+            assert_eq!(
+                copy.step(
+                    writer_ready_at - 1,
+                    newer,
+                    KRequest::Promise { b: newer, guard }
+                ),
+                KReply::Busy
+            );
+            assert!(matches!(
+                copy.step(
+                    writer_ready_at,
+                    newer,
+                    KRequest::Promise { b: newer, guard }
+                ),
+                KReply::Promised { .. }
+            ));
+            assert_eq!(
+                copy.step(
+                    writer_ready_at + 1,
+                    repair,
+                    KRequest::Promise {
+                        b: repair,
+                        guard: Guard::None
+                    }
+                ),
+                KReply::Fenced {
+                    promised: Some(newer)
+                }
+            );
+        }
+        let fenced = SealResult::Fenced { custody: false };
+        assert_eq!(decide(&obs, LANE, Some(fenced), true, 2), Decision::Active);
+    }
+
+    #[test]
+    fn two_custodians_are_separated_by_the_keeper_quiet_period() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let first = ballot(2, 2, Tenure::Custody);
+        let second = ballot(3, 3, Tenure::Custody);
+        let mut copies = [Copy::writer_copy(1, w, 0), Copy::writer_copy(2, w, 0)];
+        for copy in &mut copies {
+            assert!(matches!(
+                copy.step(
+                    QUIET,
+                    first,
+                    KRequest::Promise {
+                        b: first,
+                        guard: Guard::None
+                    }
+                ),
+                KReply::Promised { .. }
+            ));
+            assert_eq!(
+                copy.step(
+                    2 * QUIET - 1,
+                    second,
+                    KRequest::Promise {
+                        b: second,
+                        guard: Guard::None
+                    }
+                ),
+                KReply::Active { quiet_ms: QUIET }
+            );
+            assert!(matches!(
+                copy.step(
+                    2 * QUIET,
+                    second,
+                    KRequest::Promise {
+                        b: second,
+                        guard: Guard::None
+                    }
+                ),
+                KReply::Promised { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn writer_commit_gap_sweep() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let b = ballot(2, 2, Tenure::Custody);
+        for gap in [QUIET / 4, QUIET / 2, 2 * QUIET] {
+            let mut copies = [Copy::writer_copy(1, w, 0), Copy::writer_copy(2, w, 0)];
+            let mut now = 0;
+            while now < 2 * QUIET {
+                now += gap;
+                for copy in &mut copies {
+                    let granted = matches!(
+                        copy.step(
+                            now,
+                            b,
+                            KRequest::Promise {
+                                b,
+                                guard: Guard::None
+                            }
+                        ),
+                        KReply::Promised { .. }
+                    );
+                    assert_eq!(granted, gap >= QUIET);
+                    if !granted {
+                        copy.append(now, w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_holder_confirmation_protects_the_writer_without_appending() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let b = ballot(2, 2, Tenure::Custody);
+        let mut copies = [Copy::writer_copy(1, w, 0), Copy::writer_copy(2, w, 0)];
+        for index in 1..=8 {
+            let now = index * QUIET / 4;
+            for copy in &mut copies {
+                assert_eq!(
+                    copy.step(
+                        now,
+                        b,
+                        KRequest::Promise {
+                            b,
+                            guard: Guard::None
+                        }
+                    ),
+                    KReply::Active { quiet_ms: QUIET }
+                );
+                copy.confirm(now, w);
+                assert_eq!(copy.log.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn loss_without_a_spare_keeps_the_authority_unchanged() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let b = ballot(2, 2, Tenure::Custody);
+        let mut copies = [Copy::writer_copy(1, w, 0), Copy::writer_copy(2, w, 0)];
+        for pass in 1..=10 {
+            let mut obs = impaired(&mut copies, QUIET * pass, b);
+            obs.destination = None;
+            assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Degraded);
+        }
+        assert!(copies.iter().all(|copy| copy.log.len() == 1));
+    }
+
+    #[test]
+    fn restart_restarts_the_local_quiet_period() {
+        let w = ballot(1, 1, Tenure::Writer);
+        let b = ballot(2, 2, Tenure::Custody);
+        let mut copy = Copy::writer_copy(1, w, 0);
+        copy.append(1, w);
+        // Replay restores only the durable copy. The restart starts a new
+        // monotonic period at the current clock value.
+        let now = 2 * QUIET;
+        let stream = journal_history::StreamId(15);
+        let activity = crate::stream::keeper::sigma::ActivityImage::recovered([stream], now);
+        assert_eq!(activity.idle_ms(stream, now + QUIET), QUIET);
+        let mut reopened = Copy {
+            life: copy.life,
+            log: copy.log,
+            id: copy.id,
+            key: copy.key,
+            touched: now + 1 - activity.idle_ms(stream, now + 1),
+        };
+        assert_eq!(
+            reopened.step(
+                now + 1,
+                b,
+                KRequest::Promise {
+                    b,
+                    guard: Guard::None
+                }
+            ),
+            KReply::Active { quiet_ms: QUIET }
+        );
+    }
+
+    #[test]
+    fn custody_cannot_append_trim_or_end() {
+        let writer = ballot(1, 1, Tenure::Writer);
+        let b = ballot(2, 9, Tenure::Custody);
+        let mut copy = Copy::writer_copy(1, writer, 0);
+        copy.append(1, writer);
+        let now = QUIET + 1;
+        assert!(matches!(
+            copy.step(
+                now,
+                b,
+                KRequest::Promise {
+                    b,
+                    guard: Guard::None
+                }
+            ),
+            KReply::Promised { .. }
+        ));
+        assert_eq!(
+            copy.step(
+                now,
+                b,
+                KRequest::Accept {
+                    b,
+                    start: 2,
+                    entries: vec![seal(b, Lsn(1))],
+                    cut: 3,
+                    floor: Lsn(1),
+                }
+            ),
+            KReply::Accepted { len: 3 }
+        );
+
+        for entry in [
+            Entry::Record(Record::Payload(Bytes::from_static(b"custody payload"))),
+            Entry::Link(Link {
+                epoch: b.epoch,
+                at: Lsn(1),
+                kind: LinkKind::End,
+            }),
+        ] {
+            assert_eq!(
+                copy.step(
+                    now,
+                    b,
+                    KRequest::Accept {
+                        b,
+                        start: 3,
+                        entries: vec![entry],
+                        cut: 4,
+                        floor: Lsn(1),
+                    }
+                ),
+                KReply::InvalidLink
+            );
+        }
+        assert_eq!(
+            copy.step(now, b, KRequest::Trim { b, through: Lsn(1) }),
+            KReply::Unauthorized
+        );
+        assert_eq!(copy.log.len(), 3);
+    }
+}

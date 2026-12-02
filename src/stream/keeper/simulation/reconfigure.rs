@@ -536,3 +536,579 @@ fn seeded_reconfiguration() {
         first + count
     );
 }
+
+mod custody {
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use journal_contract::next::{BoxFuture, Result as JournalResult};
+    use journal_history::kernel::Ballot;
+    use journal_history::{
+        KeeperId, LinkIndex, Lsn, Signer, StreamId,
+        attest::{
+            Anchor, Authority, Certificate, CertifiedCut, CertifiedLink, JournalProof, Leaf,
+            Link as SignedLink, RosterEntry, RosterRecord,
+            merkle::{Hasher, Sha256Tree},
+            sign_round,
+        },
+        kernel::{Entry, Guard, IdentityId, Link, LinkKind, Member, Tenure},
+    };
+    use parking_lot::Mutex;
+
+    use crate::stream::{
+        keeper::kernel::{KReply, KRequest, Life},
+        kwire::{CopyStatus, ListedStream, Reply, Request, Transport, TransportError},
+        proposer::{
+            driver::next::{KernelCalls, RoundStop, drive_round},
+            holder::{HolderEvent, Success},
+            outcome::Failure,
+            seal::{Seal, SealOutcome},
+        },
+        repair::{
+            authority::Basis,
+            pass::{Repairer, Result as RepairResult},
+        },
+        writer::session::AuthoritySource,
+    };
+
+    use super::super::{
+        random,
+        repair::takeover::{Copy, QUIET, ballot, genesis},
+        simulation_runtime,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Control {
+        None,
+        RejectRepairerJoin,
+        RejectFreshLearnerPromise,
+        LoseFirstInstallReply,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Impairment {
+        Quarantined,
+        Retired,
+        Rekeyed,
+        NoSpare,
+    }
+
+    struct World {
+        now: u64,
+        seed: u64,
+        control: Control,
+        copies: BTreeMap<KeeperId, Copy>,
+        install_calls: BTreeMap<KeeperId, (Ballot, usize)>,
+    }
+
+    impl World {
+        fn reply(
+            &mut self,
+            keeper: KeeperId,
+            b: Ballot,
+            request: KRequest<Bytes>,
+        ) -> KReply<Bytes> {
+            let copy = self
+                .copies
+                .get_mut(&keeper)
+                .expect("known simulated endpoint");
+            if b.tenure == Tenure::Custody {
+                match (self.control, &request) {
+                    (Control::RejectRepairerJoin, KRequest::Join { .. }) => {
+                        return KReply::Unauthorized;
+                    }
+                    (Control::RejectFreshLearnerPromise, KRequest::Promise { .. }) if matches!(&copy.life, Life::Live(sigma) if sigma.promised.is_none()) =>
+                    {
+                        return KReply::Active { quiet_ms: QUIET };
+                    }
+                    _ => {}
+                }
+            }
+            copy.step(self.now, b, request)
+        }
+    }
+
+    struct Environment {
+        world: Mutex<World>,
+        known: Basis,
+        anchor: Arc<Anchor>,
+        authority: Authority,
+    }
+
+    struct Endpoint {
+        environment: Arc<Environment>,
+        caller: Ballot,
+    }
+
+    impl Environment {
+        fn new(seed: u64, control: Control, impairment: Impairment) -> Self {
+            let genesis = genesis();
+            let issuer = ballot(1, 1, Tenure::Writer);
+            let now = QUIET + 10;
+            let mut copies = BTreeMap::new();
+            for id in 1..=5 {
+                let mut copy = if id <= 3 {
+                    let mut copy = Copy::writer_copy(id, issuer, 0);
+                    copy.append(1, issuer);
+                    copy
+                } else {
+                    let mut copy = Copy::empty(id);
+                    copy.touched = now;
+                    copy
+                };
+                if id == 3 {
+                    match impairment {
+                        Impairment::Quarantined | Impairment::NoSpare => {
+                            copy.life = Life::Gone;
+                            copy.log.clear();
+                        }
+                        Impairment::Rekeyed => copy.key = Signer::from_seed(&[33; 32]).public_key(),
+                        Impairment::Retired => {}
+                    }
+                }
+                if id > 3 && matches!(impairment, Impairment::NoSpare) {
+                    copy.life = Life::Gone;
+                }
+                copies.insert(KeeperId(u128::from(id)), copy);
+            }
+            let mut initial: Vec<_> = genesis
+                .members
+                .iter()
+                .map(|(member, zone)| RosterEntry {
+                    member: *member,
+                    zone: zone.clone(),
+                    attestation: None,
+                })
+                .collect();
+            initial.extend([
+                RosterEntry {
+                    member: Member {
+                        keeper: KeeperId(4),
+                        key: Signer::from_seed(&[4; 32]).public_key(),
+                    },
+                    zone: "3".into(),
+                    attestation: None,
+                },
+                RosterEntry {
+                    member: Member {
+                        keeper: KeeperId(5),
+                        key: Signer::from_seed(&[5; 32]).public_key(),
+                    },
+                    zone: "5".into(),
+                    attestation: None,
+                },
+            ]);
+            let params = journal_history::kernel::Params {
+                n: 5,
+                ..genesis.params
+            };
+            let anchor = Anchor::new(genesis.journal, params, initial).unwrap();
+            let journal = match impairment {
+                Impairment::Quarantined | Impairment::NoSpare => JournalProof::default(),
+                Impairment::Retired => roster_record(&anchor, RosterRecord::Retire(KeeperId(3))),
+                Impairment::Rekeyed => {
+                    let third = RosterEntry {
+                        member: Member {
+                            keeper: KeeperId(3),
+                            key: copies[&KeeperId(3)].key,
+                        },
+                        ..anchor.initial()[2].clone()
+                    };
+                    roster_record(&anchor, RosterRecord::Rotate(third))
+                }
+            };
+            let authority = Authority {
+                genesis: genesis.clone(),
+                journal,
+                links: Vec::new(),
+            };
+            let known =
+                Basis::verify(&anchor, genesis.stream_id().unwrap(), authority.clone()).unwrap();
+            Self {
+                world: Mutex::new(World {
+                    now,
+                    seed,
+                    control,
+                    copies,
+                    install_calls: BTreeMap::new(),
+                }),
+                known,
+                anchor: Arc::new(anchor),
+                authority,
+            }
+        }
+    }
+
+    fn roster_record(anchor: &Anchor, record: RosterRecord) -> JournalProof {
+        let ballots = |statement| {
+            (1u8..=3)
+                .flat_map(|id| {
+                    sign_round(
+                        &Signer::from_seed(&[id; 32]),
+                        KeeperId(u128::from(id)),
+                        &[statement],
+                    )
+                })
+                .collect()
+        };
+        let mut link = CertifiedLink {
+            link: SignedLink {
+                stream: anchor.stream(),
+                index: LinkIndex(1),
+                previous: anchor.genesis().digest().unwrap(),
+                entry: Link {
+                    epoch: 1,
+                    at: Lsn(0),
+                    kind: LinkKind::Seal {
+                        proposal: 100,
+                        tenure: Tenure::Writer,
+                    },
+                },
+            },
+            root: Sha256Tree::empty(),
+            shares: Vec::new(),
+        };
+        let mut statement = link.statement().unwrap();
+        link.shares = ballots(statement);
+        let leaf = Leaf::new(&record.bytes().unwrap());
+        statement.size = 1;
+        statement.root = leaf.hash();
+        JournalProof {
+            links: vec![link],
+            cut: Some(CertifiedCut {
+                head: Certificate {
+                    statement,
+                    shares: ballots(statement),
+                },
+                end: Lsn(1),
+                root: leaf.hash(),
+                path: Vec::new(),
+            }),
+            roster_records: vec![record],
+        }
+    }
+
+    impl AuthoritySource for Environment {
+        fn locate(&self, stream: StreamId) -> BoxFuture<'_, JournalResult<Authority>> {
+            Box::pin(async move {
+                assert_eq!(stream, self.known.chain().stream());
+                Ok(self.authority.clone())
+            })
+        }
+
+        fn roster(&self) -> BoxFuture<'_, JournalResult<JournalProof>> {
+            Box::pin(async { Ok(self.authority.journal.clone()) })
+        }
+    }
+
+    impl Transport for Endpoint {
+        fn identity_id(&self) -> IdentityId {
+            self.caller.identity
+        }
+
+        fn call(
+            &self,
+            keeper: KeeperId,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            Box::pin(async move {
+                let environment = &self.environment;
+                let delay = random(&mut environment.world.lock().seed) % 4;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let mut world = environment.world.lock();
+                let stream = environment.known.chain().stream();
+                match request {
+                    Request::List { cursor, member, .. } => {
+                        assert_eq!(member, KeeperId(0));
+                        let copy = &world.copies[&keeper];
+                        let status = match copy.life {
+                            Life::Live(_) => Some(CopyStatus::Live),
+                            Life::Departed(_) => Some(CopyStatus::Departed),
+                            Life::Gone => Some(CopyStatus::Gone),
+                            Life::Absent => None,
+                        };
+                        let stream_row =
+                            status
+                                .filter(|_| cursor.is_none())
+                                .map(|status| ListedStream {
+                                    stream,
+                                    status,
+                                    ensemble: Vec::new(),
+                                });
+                        Ok(Reply::Listed(stream_row.into_iter().collect()))
+                    }
+                    Request::Kernel {
+                        stream: target,
+                        kernel,
+                        ..
+                    } => {
+                        assert_eq!(target, stream);
+                        let install = match (world.control, &kernel) {
+                            (Control::LoseFirstInstallReply, KRequest::Accept { b, .. })
+                                if keeper == KeeperId(1) || keeper == KeeperId(2) =>
+                            {
+                                Some(*b)
+                            }
+                            _ => None,
+                        };
+                        let reply = world.reply(keeper, self.caller, kernel);
+                        if let Some(b) = install {
+                            let (first_ballot, count) =
+                                world.install_calls.entry(keeper).or_insert((b, 0));
+                            assert_eq!(*first_ballot, b);
+                            *count += 1;
+                            if *count == 1 {
+                                assert!(matches!(reply, KReply::Accepted { .. }));
+                                return Err(TransportError::TimedOut);
+                            }
+                        }
+                        Ok(Reply::kernel(reply))
+                    }
+                    _ => panic!("unexpected custody RPC"),
+                }
+            })
+        }
+    }
+
+    fn custody_pass(environment: &Arc<Environment>) -> Repairer {
+        let all: Vec<_> = environment.world.lock().copies.keys().copied().collect();
+        let endpoint = Endpoint {
+            environment: environment.clone(),
+            caller: ballot(0, 9, Tenure::Custody),
+        };
+        Repairer::for_transport(
+            Arc::new(endpoint),
+            environment.anchor.clone(),
+            environment.clone(),
+            all,
+            Duration::from_secs(3),
+            1,
+        )
+    }
+
+    async fn restore_for(seed: u64, control: Control, impairment: Impairment) -> RepairResult {
+        let env = Arc::new(Environment::new(seed, control, impairment));
+        let repairer = custody_pass(&env);
+        let report = repairer.pass().await;
+        assert!(report.incomplete_listings.is_empty());
+        let [(stream, result)] = report.results.try_into().expect("one parked stream");
+        assert_eq!(stream, env.known.chain().stream());
+        if matches!(result, RepairResult::Restored { .. }) {
+            let world = env.world.lock();
+            let target = match impairment {
+                Impairment::Rekeyed => KeeperId(3),
+                _ => KeeperId(4),
+            };
+            let spare = &world.copies[&target];
+            let Life::Live(image) = &spare.life else {
+                panic!("spare must be live after the holder's barrier");
+            };
+            assert!(
+                image.cut >= 3,
+                "the spare still needs the old writer's prefix"
+            );
+            assert!(spare.log.iter().any(|e| matches!(e, Entry::Record(_))));
+            assert!(
+                spare.log.iter().any(|entry| matches!(entry,
+                    Entry::Link(Link { kind: LinkKind::Reconfigure { member, .. }, .. })
+                        if member.keeper == target && member.key == spare.key
+                )),
+                "the restored copy must hold the link that grants it a vote"
+            );
+        }
+        result
+    }
+
+    #[test]
+    fn custodian_restores_an_idle_stream() {
+        for seed in 0..256 {
+            let result = simulation_runtime(seed).block_on(restore_for(
+                seed,
+                Control::None,
+                Impairment::Quarantined,
+            ));
+            assert_eq!(
+                result,
+                RepairResult::Restored {
+                    epoch: 2,
+                    discarded: 0
+                },
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_nk10() {
+        let result = simulation_runtime(7).block_on(restore_for(
+            7,
+            Control::RejectRepairerJoin,
+            Impairment::Quarantined,
+        ));
+        assert_eq!(
+            result,
+            RepairResult::Unknown,
+            "rejecting the repairer Join must stall restoration"
+        );
+    }
+
+    #[test]
+    fn control_nk13() {
+        let result = simulation_runtime(7).block_on(restore_for(
+            7,
+            Control::RejectFreshLearnerPromise,
+            Impairment::Quarantined,
+        ));
+        assert_eq!(
+            result,
+            RepairResult::Unknown,
+            "guarding a fresh learner must stall restoration"
+        );
+    }
+
+    #[test]
+    fn custody_retries_lost_install_replies_under_the_same_ballot() {
+        let seed = 8;
+        simulation_runtime(seed).block_on(async {
+            let env = Arc::new(Environment::new(
+                seed,
+                Control::LoseFirstInstallReply,
+                Impairment::Quarantined,
+            ));
+            assert_eq!(
+                custody_pass(&env).pass().await.results,
+                [(
+                    env.known.chain().stream(),
+                    RepairResult::Restored {
+                        epoch: 2,
+                        discarded: 0,
+                    },
+                )]
+            );
+            let world = env.world.lock();
+            assert_eq!(world.install_calls.len(), 2);
+            assert!(world.install_calls.values().all(|(_, count)| *count > 1));
+        });
+    }
+
+    #[test]
+    fn writer_retakes_custody_immediately_and_finishes_the_move() {
+        let seed = 41;
+        simulation_runtime(seed).block_on(async {
+            let env = Arc::new(Environment::new(
+                seed,
+                Control::None,
+                Impairment::Quarantined,
+            ));
+            let stream = env.known.chain().stream();
+            let driver = |caller| -> Arc<dyn Transport> {
+                Arc::new(Endpoint {
+                    environment: env.clone(),
+                    caller,
+                })
+            };
+            for b in [ballot(2, 9, Tenure::Custody), ballot(3, 10, Tenure::Writer)] {
+                if b.tenure == Tenure::Writer {
+                    let mut guarded_calls = KernelCalls::new(driver(b), stream);
+                    let mut guarded = Seal::new(
+                        env.known.known(),
+                        b,
+                        Guard::Quiet { ms: QUIET / 2 },
+                        |bytes: &Bytes| Leaf::new(bytes).payload_sha256,
+                    );
+                    assert!(matches!(
+                        drive_round(&mut guarded_calls, |event| guarded.advance(event)).await,
+                        RoundStop::Resolved(SealOutcome::Refused(Failure::Unavailable))
+                    ));
+                }
+                let mut calls = KernelCalls::new(driver(b), stream);
+                let mut machine = Seal::new(env.known.known(), b, Guard::None, |bytes: &Bytes| {
+                    Leaf::new(bytes).payload_sha256
+                });
+                let RoundStop::Resolved(SealOutcome::Sealed { mut holder, .. }) =
+                    drive_round(&mut calls, |event| machine.advance(event)).await
+                else {
+                    panic!("custody and direct writer seals must complete");
+                };
+                if b.tenure == Tenure::Writer {
+                    let mut move_request = Some(HolderEvent::StartMove {
+                        ticket: 1,
+                        slot: 2,
+                        replacement: (
+                            Member {
+                                keeper: KeeperId(4),
+                                key: Signer::from_seed(&[4; 32]).public_key(),
+                            },
+                            "3".into(),
+                        ),
+                        roster_at: Lsn(0),
+                    });
+                    let move_result = drive_round(&mut calls, |event| {
+                        let mut effects = holder.advance(HolderEvent::Round(event));
+                        if let Some(request) = move_request.take_if(|_| !holder.has_pending_send())
+                        {
+                            effects.extend(holder.advance(request));
+                        }
+                        effects
+                    })
+                    .await;
+                    let RoundStop::Resolved(result) = move_result else {
+                        panic!("the retaking writer should finish the move");
+                    };
+                    assert!(matches!(result.result, Ok(Success::Moved(_))));
+                    assert_eq!(holder.ballot(), b);
+                    assert_eq!(holder.published_head(), Lsn(1));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn unavailable_copy_rows_are_never_reused_as_spares() {
+        let seed = 5;
+        simulation_runtime(seed).block_on(async {
+            let env = Arc::new(Environment::new(seed, Control::None, Impairment::NoSpare));
+            let repairer = custody_pass(&env);
+            for _ in 0..10 {
+                assert_eq!(
+                    repairer.pass().await.results,
+                    [(env.known.chain().stream(), RepairResult::Degraded)]
+                );
+            }
+            let world = env.world.lock();
+            assert!(
+                world
+                    .copies
+                    .values()
+                    .filter(|copy| matches!(copy.life, Life::Live(_)))
+                    .all(|copy| copy.log.len() == 2)
+            );
+        });
+    }
+
+    #[test]
+    fn custodian_moves_retired_and_rekeyed_members_without_losing_the_prefix() {
+        for seed in 0..256 {
+            simulation_runtime(seed).block_on(async {
+                let retired = restore_for(seed, Control::None, Impairment::Retired).await;
+                assert_eq!(
+                    retired,
+                    RepairResult::Restored {
+                        epoch: 2,
+                        discarded: 1
+                    },
+                    "retired seed {seed}"
+                );
+                let rekeyed = restore_for(seed, Control::None, Impairment::Rekeyed).await;
+                assert_eq!(
+                    rekeyed,
+                    RepairResult::Restored {
+                        epoch: 2,
+                        discarded: 0
+                    },
+                    "rekeyed seed {seed}"
+                );
+            });
+        }
+    }
+}
