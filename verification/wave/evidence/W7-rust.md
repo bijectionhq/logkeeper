@@ -43,8 +43,4 @@ The archived `15.log` is the retired size check from the original runner invocat
 
 ## Production timestamp bound recheck
 
-- Commit: `076363e30a4703eea251199fd1e9b9048cb19960`
-- Worktree changes: none
-- Command: `python3 verification/verus/run.py --verus "$LK_TOOLS/verus" time_stamp` under the wave semaphore
-
-The area and both controls landed in `17a2e7c6`. The harness imports `history/src/stamp.rs` and verifies the shipped `accept_bound` with its existing `verus_spec` contracts. The clean recheck verified eight functions. `NT1-accept-f-stamps` failed at the outer loop's entry invariant, and `NT1-count-duplicate-keeper` failed at the loop's preservation invariant. Both diagnostics refer to `accept_bound` in the production file.
+The standalone [time_stamp gate](W7-time-stamp.md) records the clean post-landing run for `history/src/stamp.rs::accept_bound` and the two NT1 controls.
