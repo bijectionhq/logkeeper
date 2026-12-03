@@ -530,7 +530,7 @@ impl Segments {
                 }
                 let start = from.max(live.genesis.base).max(Lsn(live.floor.0 + 1));
                 let records = (start.0..=live.accepted.0)
-                    .take(max as usize)
+                    .take(max.min(super::wire::MAX_RECORDS) as usize)
                     .filter_map(|at| live.record(Lsn(at)).map(|r| (Lsn(at), r.clone())))
                     .collect();
                 (
@@ -674,6 +674,45 @@ mod tests {
 
     fn rec(b: &'static [u8]) -> Record {
         Record::plain(Bytes::from_static(b))
+    }
+
+    #[test]
+    fn a_read_larger_than_one_wire_page_leaves_the_suffix_for_the_next_read() {
+        use super::super::wire::{MAX_RECORDS, decode_reply, encode_reply};
+
+        let mut keeper = Segments::new(KeeperId(1), "a", 1000, 16);
+        let genesis = genesis(1);
+        let segment = genesis.id();
+        let writer = caller(1);
+        assert_eq!(
+            keeper.step(&writer, 0, SegRequest::Genesis { genesis }).0,
+            SegReply::Created
+        );
+        let last = u64::from(MAX_RECORDS) + 1;
+        let mut next = 1;
+        while next <= last {
+            let count = (last - next + 1).min(journal_contract::MAX_APPEND_RECORDS as u64);
+            let accepted = Lsn(next + count - 1);
+            let request = SegRequest::Append {
+                segment,
+                at: Lsn(next),
+                records: vec![rec(b"r"); count as usize],
+                commit: Lsn(0),
+            };
+            assert_eq!(keeper.step(&writer, 0, request).0, SegReply::Accepted { accepted });
+            next = accepted.0 + 1;
+        }
+
+        let read = |from| SegRequest::Read { segment, from, max: MAX_RECORDS + 1 };
+        let page = keeper.step(&writer, 0, read(Lsn(1))).0;
+        assert_eq!(decode_reply(&encode_reply(&page)), Some(page.clone()));
+        let SegReply::Records { records, .. } = page else { panic!("expected a read page") };
+        assert_eq!(records.len(), MAX_RECORDS as usize);
+        assert_eq!(records.last().map(|(at, _)| *at), Some(Lsn(u64::from(MAX_RECORDS))));
+
+        let tail = keeper.step(&writer, 0, read(Lsn(last))).0;
+        let SegReply::Records { records, .. } = tail else { panic!("expected the remaining record") };
+        assert_eq!(records, vec![(Lsn(last), rec(b"r"))]);
     }
 
     #[test]

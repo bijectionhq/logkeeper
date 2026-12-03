@@ -1210,7 +1210,8 @@ impl Log {
                 sealed,
             });
         }
-        let want = (committed.0 - from.0 + 1).min(max as u64);
+        let page_max = max.min(wire::MAX_RECORDS as usize);
+        let want = (committed.0 - from.0 + 1).min(page_max as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();
         let mut trimmed = None;
         for member in &segment.genesis.members {
@@ -1220,7 +1221,7 @@ impl Log {
                     SegRequest::Read {
                         segment: segment.id,
                         from,
-                        max: u32::try_from(want).unwrap_or(u32::MAX),
+                        max: want,
                     },
                 )
                 .await
@@ -1235,7 +1236,7 @@ impl Log {
                     if records.len() > best.len() {
                         best = records;
                     }
-                    if best.len() as u64 == want {
+                    if best.len() == want as usize {
                         break;
                     }
                 }
