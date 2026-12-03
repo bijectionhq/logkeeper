@@ -1,0 +1,121 @@
+# The Logkeeper ↔ RTDB contract after the cutover
+
+2026-12-03. This is the interface the RTDB adapter (`rtdb-journal-logkeeper`) codes against. It is `journal_contract::next` (`contract/src/next/mod.rs`) with the changes below. It is a hard cutover with no backward compatibility: the legacy `journal_contract::Journal` (`contract/src/lib.rs:202`) and its types are deleted.
+
+This file belongs with `SPEC.md`, which governs it. Each change cites the section of `SPEC.md` that forces it.
+
+## 1. What stays exactly as it is
+
+- **Types:** `StreamId`, `Epoch`, `Lsn`, `Page`, `Mode::{Linearizable, Acknowledged}`, `Tenure::{Writer, Custody}`, `Guard::{None, Quiet{ms}}`.
+- **Operations:** `Reader::head`, `Reader::read`, `Journal::create`, `seal`, `append`, `trim`, `end`, with the semantics documented in `contract/src/next/mod.rs:120-176`.
+- **Refusal classes:** `Fenced{current, tenure}`, `Active{quiet_ms}`, `Conflict{head}`, `Trimmed{floor}`, `TooLarge{max}`, `Full`, `NotFound`, `Ended{size}`, `Unavailable` (maybe took effect), `Corrupted`.
+
+## 2. A stream is a virtual log
+
+- **`StreamId` names the virtual log.** It is the stream id of the first segment's genesis, and it never changes (SPEC §5.1).
+- **Positions are virtual.** `Lsn`s run on across segments. RTDB never sees segment boundaries: `head`, `read`, `append`, `trim` and `end` all take virtual positions.
+- **Logkeeper moves segments by itself.** Keeper loss, drain, overload, and (for idle streams) custody all extend the log without any RTDB call (SPEC §5.3, §5.6). An extend run by the holder's session is invisible to RTDB, apart from a brief write pause.
+- **RTDB calls extend only to change placement** (§4).
+
+## 3. Genesis becomes structured
+
+`Genesis(Bytes)` is replaced by a typed builder. RTDB no longer encodes genesis bytes.
+
+```rust
+pub struct Scope { pub cell: CellId, pub pool: PoolId }         // CellId, PoolId: short strings
+
+pub struct GenesisSpec {
+    pub nonce: u128,                 // unique per incarnation; makes the StreamId unforgeable
+    pub writer_scope: Scope,         // who may seal Writer tenures and append (SPEC §10.3)
+    pub reader_scope: Scope,         // who may read
+    pub quota_bytes: u64,            // must satisfy K·U + overhead ≤ quota_bytes (SPEC §11.1)
+    pub quiet_ms: u64,               // the q_W guard for this stream
+    pub max_record_bytes: u32,
+    pub max_batch_bytes: u32,
+    pub durability: Durability,      // §6
+}
+
+pub enum Durability { Quorum, Archived }
+
+impl Genesis { pub fn new(journal: JournalId, spec: GenesisSpec) -> Genesis; pub fn stream_id(&self) -> StreamId; }
+```
+
+Logkeeper fills in what RTDB must not choose:
+- the ensemble: three voters for data journals (SPEC §5.4);
+- `roster_at` and `base = 0`.
+
+`create(genesis)` stays idempotent until the stream ends.
+
+## 4. New operation: `extend`, for placement changes only
+
+```rust
+pub struct Placement { pub journal: JournalId, pub writer_scope: Scope, pub reader_scope: Scope }
+
+/// Under the caller's Writer seal: seal the tail segment, then continue the
+/// virtual log on `to`. Positions, StreamId and history are preserved.
+fn extend(&self, stream: StreamId, epoch: Epoch, to: Placement) -> BoxFuture<'_, Result<Lsn>>;
+```
+
+**Uses:**
+- a cross-cell move (a new journal and a new cell scope, SPEC §13);
+- a pool move (a new pool scope, SPEC §5.3).
+
+The call returns the head at the boundary. A caller outside the new `writer_scope` can't seal the extended log, so a mover extends, then releases, then the target claims.
+
+**New refusals:**
+- `Unauthorized` if `to` names a journal or scope the caller may not create on;
+- `Ended`;
+- `Fenced`.
+
+## 5. Identity and authorization (OD-SP1)
+
+**A handle belongs to one node.**
+- The caller is the node: a handle opens mutually authenticated TLS connections with the node's certificate, which names `{node, cell, pool, role}`.
+- There is no per-database credential and no token.
+- Construct the handle with `Keepers::connect(journal, NodeIdentity)`. `NodeIdentity` wraps the certificate chain and the private key.
+
+**Who may do what.**
+- `seal(.., Tenure::Writer)` is admitted only for a certificate inside the stream's `writer_scope`. The keepers record the caller's key digest in the tenure (the ballot identity).
+- `append`, `trim`, `end` and `extend` are admitted only from that same key, for the sealed epoch.
+- `read` and `head` are admitted for `writer_scope` ∪ `reader_scope`.
+
+**`Unauthorized` is definite.** It is returned only when no keeper of the round may have accepted. Otherwise the error is `Unavailable`.
+
+**A certificate error never ends a tenure.** An expired certificate makes keepers refuse new connections. The holder should release before expiry (SPEC §10.2).
+
+**View gains:**
+
+```rust
+pub struct View {
+    /* existing fields */
+    pub writer: Option<KeyDigest>,   // the key that sealed the current tenure
+    pub archived: Lsn,               // §6
+}
+```
+
+## 6. Archive cut and `ack_after_archive`
+
+- **`View.archived`** is the highest virtual position whose slice is confirmed on object storage. It is monotone.
+- **Streams created with `Durability::Archived`:**
+  - `append` returns only once `archived ≥` the batch's last position;
+  - a timeout returns `Unavailable` (maybe committed), as today.
+- **`Durability::Quorum`** (the default) acknowledges at a keeper quorum.
+- **Reads below the keeper floor still return `Trimmed{floor}`.** The archive is Logkeeper's cold tier, used for repair, restore and forgetting. It is not a read path for RTDB.
+
+## 7. Trim, end and drop
+
+- **`trim(through)`:** RTDB passes its own trim bound, which is the older of its two newest `Announce` positions (SPEC §5.5). Logkeeper trims and forgets whole segments behind it by itself.
+- **`end(size)` is how an incarnation dies.** After `End`, every `seal`, `append` and `extend` refuses `Ended{size}`, and `head` reports `ended: true`.
+  - Drop and restore fence the old incarnation this way (SPEC §10.4).
+  - To end a stream whose holder is gone, claim it with a guarded `seal` first, then `end`.
+
+## 8. Fresh reads
+
+`head(stream, Mode::Linearizable)` is `head_lin` (SPEC §6.6). Called after admission, it gives the cut for a fresh read. Because it reflects `End`, a reader never serves a dropped incarnation as current.
+
+## 9. Removed from the contract
+
+- the legacy `journal_contract::Journal`, `Identity`, `Genesis(Bytes)` construction by callers;
+- the `Reconfigure`, `StartMove` and `Operator::reconfigure` family;
+- every roster or move operation;
+- any operation that names a database or a route.
