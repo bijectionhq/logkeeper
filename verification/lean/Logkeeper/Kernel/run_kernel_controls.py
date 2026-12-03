@@ -148,6 +148,9 @@ CONTROLS = (
     Control("WRITER_GUARD", "U3", "Keeper",
             "| .writer, .quiet ms => ms ≤ idleMs",
             "| .writer, .quiet ms => min ms quietMs ≤ idleMs", "competing_writer_promise_requires_idle"),
+    Control("WRITER_ACTIVE", "J16", "Keeper",
+            "| .writer, .quiet ms => .active ms",
+            "| .writer, .quiet _ => .busy", "writer_promise_active_iff"),
 )
 
 DECLARATION = re.compile(r"^(?:(?:private|protected) )?(?:theorem|def|abbrev|structure|inductive)\s+(\S+)")

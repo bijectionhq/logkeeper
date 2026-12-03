@@ -159,15 +159,18 @@ def join (life : Life Payload) (genesis : Genesis) (role : JoinRole) (ctx : Ctx)
         else
           reply life .notMember
 
-def guardRefusal (b : Ballot) (quietMs : Nat) : KReply Payload :=
-  if b.tenure = .writer then .busy else .active quietMs
+def guardRefusal (b : Ballot) (guard : Guard) (quietMs : Nat) : KReply Payload :=
+  match b.tenure, guard with
+  | .writer, .quiet ms => .active ms
+  | .writer, .none => .busy
+  | .custody, _ => .active quietMs
 
 def promise (guarded : Bool) (state : Sigma Payload) (b : Ballot) (guard : Guard)
     (ctx : Ctx) : Result Payload :=
   if ¬Authorized ctx b then reply (.live state) .unauthorized
   else if ¬FenceAdmits state.promised b then reply (.live state) (.fenced state.promised)
   else if guarded && !decide (GuardAdmits state.promised b guard ctx.idleMs state.params.quietMs) then
-    reply (.live state) (guardRefusal b state.params.quietMs)
+    reply (.live state) (guardRefusal b guard state.params.quietMs)
   else
     (.live {state with promised := some b},
       .promised state.synced state.log.length state.cut state.floor, true)

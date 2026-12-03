@@ -26,7 +26,7 @@ theorem promise_refusal_order (s : Sigma Payload) (b : Ballot) (guard : Guard) (
       step (.live s) (.promise b guard) ctx = reply (.live s) (.fenced s.promised)) ∧
     (Authorized ctx b → FenceAdmits s.promised b →
       ¬GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs →
-      step (.live s) (.promise b guard) ctx = reply (.live s) (guardRefusal b s.params.quietMs)) := by
+      step (.live s) (.promise b guard) ctx = reply (.live s) (guardRefusal b guard s.params.quietMs)) := by
   constructor
   · intro auth
     simp [step, stepWithGuard, promise, auth]
@@ -365,13 +365,13 @@ theorem identical_retry_unguarded {promised : Option Ballot} {b : Ballot} {guard
 /-- KK13. The guard adds only a stuttering refusal. -/
 theorem guard_erasure (life : Life Payload) (request : KRequest Payload) (ctx : Ctx) :
     step life request ctx = stepWithGuard false life request ctx ∨
-      ∃ b quiet, step life request ctx = reply life (guardRefusal b quiet) := by
+      ∃ b guard quiet, step life request ctx = reply life (guardRefusal b guard quiet) := by
   cases life <;> cases request <;> try exact Or.inl rfl
   rename_i state b guard
   by_cases auth : Authorized ctx b <;> by_cases fence : FenceAdmits state.promised b <;>
     by_cases quiet : GuardAdmits state.promised b guard ctx.idleMs state.params.quietMs <;>
     simp [step, stepWithGuard, promise, auth, fence, quiet]
-  exact Or.inr ⟨b, state.params.quietMs, rfl⟩
+  exact Or.inr ⟨b, guard, state.params.quietMs, rfl⟩
 
 /-- KK14. The same local triple gives the same result. -/
 theorem step_deterministic_local {life : Life Payload} {request : KRequest Payload} {ctx : Ctx}
@@ -583,9 +583,9 @@ theorem promised_grant (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : C
   · by_cases fence : FenceAdmits s.promised b
     · by_cases quiet : GuardAdmits s.promised b guard ctx.idleMs s.params.quietMs
       · exact ⟨fence, promise_eq_grant s b guard ctx auth fence quiet⟩
-      · by_cases writer : b.tenure = .writer <;>
-          simp [(promise_refusal_order s b guard ctx).2.2 auth fence quiet, reply, guardRefusal,
-            writer] at answer
+      · rw [(promise_refusal_order s b guard ctx).2.2 auth fence quiet] at answer
+        unfold guardRefusal at answer
+        split at answer <;> contradiction
     · simp [(promise_refusal_order s b guard ctx).2.1 auth fence, reply] at answer
   · simp [(promise_refusal_order s b guard ctx).1 auth, reply] at answer
 
@@ -601,23 +601,26 @@ theorem competing_writer_promise_requires_idle (s : Sigma Payload) (b old : Ball
   have admitted := ((promise_admits s b (.quiet ms) ctx).mp active).2.2
   simpa [GuardAdmits, prior, competing, writer] using admitted
 
-/-- Busy on a matched competing Writer Promise identifies a quiet refusal.
+/-- Active on a guarded Writer Promise carries the requested quiet interval.
 It preserves the keeper image and leaves activity untouched. -/
-theorem competing_writer_promise_busy_iff (s : Sigma Payload) (b old : Ballot) (ms : Nat) (ctx : Ctx)
-    (prior : s.promised = some old) (competing : old ≠ b) (writer : b.tenure = .writer) :
-    step (.live s) (.promise b (.quiet ms)) ctx = (.live s, .busy, false) ↔
-      Authorized ctx b ∧ FenceAdmits s.promised b ∧ ctx.idleMs < ms := by
-  have quietBound : GuardAdmits s.promised b (.quiet ms) ctx.idleMs s.params.quietMs ↔ ms ≤ ctx.idleMs := by
-    simp [GuardAdmits, prior, competing, writer]
+theorem writer_promise_active_iff (s : Sigma Payload) (b : Ballot) (ms : Nat) (ctx : Ctx)
+    (writer : b.tenure = .writer) {reported : Nat} :
+    let result := step (.live s) (.promise b (.quiet ms)) ctx
+    result.2.1 = .active reported ↔ reported = ms ∧ Authorized ctx b ∧ FenceAdmits s.promised b ∧
+      s.promised ≠ none ∧ s.promised ≠ some b ∧ ctx.idleMs < ms ∧ result.1 = .live s ∧ result.2.2 = false := by
+  dsimp only
+  have refusedBound : ¬GuardAdmits s.promised b (.quiet ms) ctx.idleMs s.params.quietMs ↔
+      s.promised ≠ none ∧ s.promised ≠ some b ∧ ctx.idleMs < ms := by
+    simp [GuardAdmits, writer, not_or]
   have refusals := promise_refusal_order s b (.quiet ms) ctx
   by_cases authorized : Authorized ctx b
   · by_cases fence : FenceAdmits s.promised b
     · by_cases quiet : GuardAdmits s.promised b (.quiet ms) ctx.idleMs s.params.quietMs
       · rw [promise_eq_grant s b (.quiet ms) ctx authorized fence quiet]
-        simp [Nat.not_lt_of_ge (quietBound.mp quiet)]
+        simp
       · rw [refusals.2.2 authorized fence quiet]
-        have early : ctx.idleMs < ms := Nat.lt_of_not_ge (fun enough => quiet (quietBound.mpr enough))
-        simp [reply, guardRefusal, writer, authorized, fence, early]
+        obtain ⟨prior, distinct, recent⟩ := refusedBound.mp quiet
+        simp [reply, guardRefusal, writer, authorized, fence, prior, distinct, recent, eq_comm]
     · rw [refusals.2.1 authorized fence]
       simp [reply, fence]
   · rw [refusals.1 authorized]
@@ -2377,6 +2380,34 @@ theorem competing_writer_delivery_requires_idle {g : Genesis} {s : System Payloa
   rw [← observedBefore, live, requested] at observedReply
   exact Keeper.competing_writer_promise_requires_idle state b old ms d.message.context prior competing writer
     (observedReply.symm.trans granted)
+
+/-- A durable Writer Activity reply records the full guard interval and no
+keeper or activity update. Only a competing Promise can produce it. -/
+theorem writer_active_delivery {g : Genesis} {s : System Payload} {d : Delivery Payload}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered) {b : Ballot} {ms reported : Nat}
+    (writer : b.tenure = .writer) (sent : d.message.request = .promise b (.quiet ms))
+    (answered : d.answer = .active reported) :
+    reported = ms ∧ d.message.context.idleMs < ms ∧ d.after = d.before ∧ d.activity = false := by
+  obtain ⟨before, _, _, delivered, _⟩ := delivery_origin reached recorded
+  let life := before.images d.message.context.keeper
+  have ran : d = Delivery.step d.message life := delivered
+  have active : (Keeper.step life (.promise b (.quiet ms)) d.message.context).2.1 = .active reported := by
+    rw [← sent]
+    exact (congrArg Delivery.answer ran).symm.trans answered
+  cases live : life with
+  | absent | gone | departed => simp [live, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at active
+  | live image =>
+      rw [live] at active
+      obtain ⟨quiet, _, _, _, _, idle, kept, inactive⟩ :=
+        (Keeper.writer_promise_active_iff image b ms d.message.context writer).mp active
+      refine ⟨quiet, idle, ?_, ?_⟩
+      · have result : d.after = (Keeper.step life d.message.request d.message.context).1 :=
+          congrArg Delivery.after ran
+        rw [result, congrArg Delivery.before ran, live, sent]
+        exact kept
+      · have result : d.activity = (Keeper.step life d.message.request d.message.context).2.2 :=
+          congrArg Delivery.activity ran
+        rwa [result, live, sent]
 
 /-- KL10, kernel origin. The promise existed at the replying keeper at
 delivery, even if that keeper is now gone or has since promised again. -/
