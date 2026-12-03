@@ -37,7 +37,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 7;
+pub const LOG_FORMAT: u16 = 8;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -155,7 +155,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v11\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v12\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -300,6 +300,13 @@ impl SegmentGenesis {
     }
 
     pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Self::read_at(input, 0)
+    }
+
+    /// [`SegmentGenesis::read`] nested `depth` bases deep (a genesis inside
+    /// a [`RootBasis::Lost`]): a `Predecessor::Root` basis reads one deeper,
+    /// so decoding stops at [`MAX_REROOT_DEPTH`].
+    pub(crate) fn read_at(input: &mut Cursor<'_>, depth: usize) -> Option<Self> {
         Some(Self {
             format: input.u16()?,
             db: input.db()?,
@@ -313,7 +320,7 @@ impl SegmentGenesis {
                     digest: input.array()?,
                     through: Lsn(input.u64()?),
                     chain: input.array()?,
-                    basis: RootBasis::read(input, 0)?,
+                    basis: RootBasis::read(input, depth)?,
                 },
                 2 => Predecessor::Segment {
                     id: SegmentId(input.u128()?),
@@ -811,6 +818,7 @@ pub const MAX_REROOT_DEPTH: usize = 256;
 /// against the root's `through` and `chain` before it acts on the root,
 /// because the register's CAS cannot inspect values. A head stripped of its
 /// basis therefore fails.
+#[allow(clippy::large_enum_variant)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RootBasis {
@@ -832,17 +840,27 @@ pub enum RootBasis {
         certificate: FenceCertificate,
     },
     /// A declared loss (`End{lost: true}`, and a successor `adopt`ing it):
-    /// the segment, a **minority** fence certificate of it, and the
-    /// operator's [`LossEvidence`], which must cover a lost quorum of its
-    /// members. Nothing is recovered: `through = base − 1` with the
-    /// segment's base chain. The only place a minority certificate is
-    /// admissible.
+    /// the lost segment's genesis, a **minority** fence certificate of it,
+    /// the operator's [`LossEvidence`], which must cover a lost quorum of
+    /// its members, and the newest durable flush root of the segment, if
+    /// any. The only place a minority certificate is admissible.
+    ///
+    /// Nothing is recovered from keepers. With `durable`, the root's
+    /// `through` is `durable.through` and its chain `durable.chain`, proved
+    /// by the segment writer's [`BatchSeal`] under the genesis's
+    /// `segment_key` ([`DurableRoot`]): no surviving keeper is needed.
+    /// Without it, `through = base − 1` with the segment's base chain.
+    /// Acknowledged writes above the newest durable root are lost.
+    ///
+    /// The genesis is carried (unlike `Segment`'s id, base and members) so
+    /// the seal's key is bound to the segment id by any reader of the
+    /// basis alone. It nests at most its own predecessor's basis (a
+    /// `Predecessor::Root`), decoded under [`MAX_REROOT_DEPTH`].
     Lost {
-        segment: SegmentId,
-        base: Lsn,
-        members: Vec<Member>,
+        genesis: Box<SegmentGenesis>,
         certificate: FenceCertificate,
         evidence: LossEvidence,
+        durable: Option<DurableRoot>,
     },
     /// A `Cold → Cold` re-root (a catalog-only fold, a cold restore) of the
     /// previous root `R`, folding at least one leaf.
@@ -952,8 +970,12 @@ impl RootBasis {
     /// - `Segment`: a quorum certificate admits `end` and `chain`, and
     ///   `through = end` (`InvalidFence`); never the loss rule;
     /// - `Lost`: the evidence covers a lost quorum of the members
-    ///   (`UnprovenLoss`), the certificate is a valid minority's, and
-    ///   `through = base − 1` with the base chain (`InvalidFence`);
+    ///   (`UnprovenLoss`), the certificate is a valid minority's
+    ///   (`InvalidFence`), and either `durable` is absent and `through =
+    ///   base − 1` with the base chain (`InvalidFence`), or `through` and
+    ///   `chain` are `durable`'s and [`DurableRoot::verifies`] under the
+    ///   genesis (`InvalidBasis`), and no certificate reply at exactly
+    ///   `through` holds another chain (`InvalidFence`);
     /// - `Reroot`: `prev` checks on its own basis, at least one leaf, and
     ///   `through`, `chain` are `prev`'s with the leaves folded on;
     /// - `Fork`: the same with any number of leaves (`InvalidBasis`).
@@ -992,19 +1014,47 @@ impl RootBasis {
                 )
             }
             RootBasis::Lost {
-                segment,
-                base,
-                members,
+                genesis,
                 certificate,
                 evidence,
+                durable,
             } => {
+                let members = &genesis.members;
                 if !evidence.covers(members) {
                     return Err(LogError::UnprovenLoss);
                 }
-                if base.0 == 0 || through.0 != base.0 - 1 {
+                if genesis.base.0 == 0 {
                     return Err(LogError::InvalidFence);
                 }
-                certificate.admits_for(*segment, through, members, through, chain, true, verifier)
+                let (segment, floor) = (genesis.id(), genesis.floor());
+                let Some(durable) = durable else {
+                    if through != floor {
+                        return Err(LogError::InvalidFence);
+                    }
+                    return certificate
+                        .admits_for(segment, floor, members, floor, chain, true, verifier);
+                };
+                if through != durable.through
+                    || *chain != durable.chain
+                    || !durable.verifies(genesis)
+                {
+                    return Err(LogError::InvalidBasis);
+                }
+                // Still a minority's: a loss is declared only when no
+                // quorum answered.
+                let (_, _, quorum) = certificate.check_for(segment, floor, members, verifier)?;
+                // A reply carries its keeper's chain at its own `accepted`
+                // only: one at exactly `through` must agree with the
+                // writer's seal. Replies above or below `through` carry no
+                // chain at `through` and cannot be cross-checked.
+                let disagrees = certificate
+                    .replies
+                    .iter()
+                    .any(|r| r.accepted == through && r.chain != *chain);
+                if quorum || disagrees {
+                    return Err(LogError::InvalidFence);
+                }
+                Ok(())
             }
             RootBasis::Reroot { prev } => {
                 if prev.leaves.is_empty() {
@@ -1033,8 +1083,9 @@ impl RootBasis {
         }
     }
 
-    /// Whether a `Segment` or `Lost` basis names `genesis` (its id, base
-    /// and members). `false` for other bases.
+    /// Whether a `Segment` or `Lost` basis names `genesis`: a `Segment`'s
+    /// id, base and members, a `Lost` one's whole genesis. `false` for
+    /// other bases.
     pub fn names(&self, genesis: &SegmentGenesis) -> bool {
         match self {
             RootBasis::Segment {
@@ -1042,30 +1093,50 @@ impl RootBasis {
                 base,
                 members,
                 ..
-            }
-            | RootBasis::Lost {
-                segment,
-                base,
-                members,
-                ..
             } => *segment == genesis.id() && *base == genesis.base && *members == genesis.members,
+            RootBasis::Lost { genesis: lost, .. } => **lost == *genesis,
             _ => false,
         }
     }
 
-    /// The basis of a declared loss of `segment`: a minority `certificate`
-    /// and the operator's `evidence`.
+    /// The basis of a declared loss of `segment`: a minority `certificate`,
+    /// the operator's `evidence` and the newest durable root, if any.
     pub fn lost(
         segment: &SegmentRef,
         certificate: FenceCertificate,
         evidence: LossEvidence,
+        durable: Option<DurableRoot>,
     ) -> Self {
         RootBasis::Lost {
-            segment: segment.id,
-            base: segment.genesis.base,
-            members: segment.genesis.members.clone(),
+            genesis: Box::new(segment.genesis.clone()),
             certificate,
             evidence,
+            durable,
+        }
+    }
+
+    /// The segment a `Segment` or `Lost` basis sealed, and the end it
+    /// recorded there: a `Segment`'s `end`; a `Lost` one's durable
+    /// `through`, or `base − 1` without a durable root.
+    pub fn sealed_at(&self) -> Option<(SegmentId, Lsn)> {
+        match self {
+            RootBasis::Segment { segment, end, .. } => Some((*segment, *end)),
+            RootBasis::Lost {
+                genesis, durable, ..
+            } => Some((
+                genesis.id(),
+                durable.as_ref().map_or(genesis.floor(), |d| d.through),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The members of the segment a `Segment` or `Lost` basis sealed.
+    pub fn sealed_members(&self) -> Option<&[Member]> {
+        match self {
+            RootBasis::Segment { members, .. } => Some(members),
+            RootBasis::Lost { genesis, .. } => Some(&genesis.members),
+            _ => None,
         }
     }
 
@@ -1127,9 +1198,10 @@ impl RootBasis {
 
     /// Canonical bytes: u8 0 `Empty`; 1 `Segment`: segment u128, base u64,
     /// members (as in a genesis), end u64, the fence certificate; 2
-    /// `Reroot`: a previous root; 3 `Lost`: segment u128, base u64,
-    /// members, the fence certificate, the evidence (u8 count of keepers
-    /// u128, statement u32-length-prefixed); 4 `Fork`: the parent db (as
+    /// `Reroot`: a previous root; 3 `Lost`: the genesis (u32 length,
+    /// [`SegmentGenesis::bytes`]), the fence certificate, the evidence (u8
+    /// count of keepers u128, statement u32-length-prefixed), the durable
+    /// root (u8 0, or 1 and [`DurableRoot::put`]); 4 `Fork`: the parent db (as
     /// in a genesis), a previous root. A previous root is the root digest
     /// 32 bytes, through u64, chain 32 bytes, its basis (recursively),
     /// leaves (u32 count, 32 bytes each).
@@ -1155,22 +1227,26 @@ impl RootBasis {
                 prev.put(out);
             }
             RootBasis::Lost {
-                segment,
-                base,
-                members,
+                genesis,
                 certificate,
                 evidence,
+                durable,
             } => {
                 out.push(3);
-                out.extend_from_slice(&segment.0.to_be_bytes());
-                out.extend_from_slice(&base.0.to_be_bytes());
-                put_members(out, members);
+                put_bytes(out, &genesis.bytes());
                 certificate.put(out);
                 out.push(u8::try_from(evidence.keepers.len()).unwrap_or(u8::MAX));
                 for keeper in evidence.keepers.iter().take(usize::from(u8::MAX)) {
                     out.extend_from_slice(&keeper.0.to_be_bytes());
                 }
                 put_bytes(out, &evidence.statement);
+                match durable {
+                    None => out.push(0),
+                    Some(durable) => {
+                        out.push(1);
+                        durable.put(out);
+                    }
+                }
             }
             RootBasis::Fork { parent, prev } => {
                 out.push(4);
@@ -1193,10 +1269,16 @@ impl RootBasis {
             2 if depth < MAX_REROOT_DEPTH => Some(RootBasis::Reroot {
                 prev: Box::new(RootPrev::read(input, depth)?),
             }),
-            3 => Some(RootBasis::Lost {
-                segment: SegmentId(input.u128()?),
-                base: Lsn(input.u64()?),
-                members: input.members()?,
+            3 if depth < MAX_REROOT_DEPTH => Some(RootBasis::Lost {
+                genesis: {
+                    let len = input.u32()? as usize;
+                    let mut inner = Cursor(input.take(len)?);
+                    let genesis = SegmentGenesis::read_at(&mut inner, depth + 1)?;
+                    if !inner.0.is_empty() {
+                        return None;
+                    }
+                    Box::new(genesis)
+                },
                 certificate: FenceCertificate::read(input)?,
                 evidence: {
                     let count = usize::from(input.u8()?);
@@ -1208,6 +1290,11 @@ impl RootBasis {
                         keepers,
                         statement: Bytes::copy_from_slice(input.take(len)?),
                     }
+                },
+                durable: match input.u8()? {
+                    0 => None,
+                    1 => Some(DurableRoot::read(input)?),
+                    _ => return None,
                 },
             }),
             4 if depth < MAX_REROOT_DEPTH => Some(RootBasis::Fork {
@@ -1231,6 +1318,76 @@ impl RootBasis {
         let mut input = Cursor(bytes);
         let basis = Self::read(&mut input, 0)?;
         Some((basis, input.0))
+    }
+}
+
+/// The newest durable flush root of a segment declared lost
+/// ([`RootBasis::Lost`], [`Next::End`]): the root's [`root_digest`], its
+/// `through` and chain there, and the segment writer's [`BatchSeal`] of the
+/// batch that ends exactly at `through`. The seal proves the chain and that
+/// `through` was committed (`commit ≥ through`) without any keeper; the
+/// root object itself is RTDB's. `last_masking` is the root's own (RTDB's
+/// `RootRef.last_masking`): the declared `End` records it, as a park
+/// records the parker's.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DurableRoot {
+    /// [`root_digest`] of the root's reference bytes.
+    pub root: [u8; 32],
+    pub through: Lsn,
+    pub chain: Digest32,
+    /// The writer's seal with `last = through`, `chain = chain` and
+    /// `commit ≥ through`.
+    pub seal: BatchSeal,
+    /// The history's `last_masking` at `through`.
+    pub last_masking: Lsn,
+}
+
+impl DurableRoot {
+    /// Whether this root is a committed batch end of the segment
+    /// `genesis`: `base ≤ through` (a root at `base − 1` is no durable
+    /// root of this segment: the loss without one records exactly that),
+    /// `seal.last = through`, `seal.chain = chain`, `seal.commit ≥
+    /// through`, the seal verifies under `genesis.segment_key`, and
+    /// `masking_base ≤ last_masking ≤ through`.
+    pub fn verifies(&self, genesis: &SegmentGenesis) -> bool {
+        let seal = &self.seal;
+        genesis.base <= self.through
+            && genesis.masking_base <= self.last_masking
+            && self.last_masking <= self.through
+            && seal.last == self.through
+            && seal.chain == self.chain
+            && seal.commit >= self.through
+            && keys::verify_signature(
+                &genesis.segment_key,
+                &BatchSeal::message(genesis.id(), seal.last, &seal.chain, seal.commit),
+                &seal.signature.0,
+            )
+    }
+
+    /// Whether `root` (a root reference's bytes) is this one.
+    pub fn names(&self, root: &[u8]) -> bool {
+        root_digest(root) == self.root
+    }
+
+    /// Canonical bytes: root digest 32, through u64, chain 32, the seal
+    /// ([`BatchSeal::put`]), last_masking u64.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.root);
+        out.extend_from_slice(&self.through.0.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        self.seal.put(out);
+        out.extend_from_slice(&self.last_masking.0.to_be_bytes());
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Some(Self {
+            root: input.array()?,
+            through: Lsn(input.u64()?),
+            chain: input.array()?,
+            seal: BatchSeal::read(input)?,
+            last_masking: Lsn(input.u64()?),
+        })
     }
 }
 
@@ -1285,8 +1442,8 @@ pub enum Head {
     /// the exact-cut fast path survives the move.
     ///
     /// `chain` is the history's chain digest at `end` (the recovered
-    /// segment's, the parked root's, or the segment's base chain on a
-    /// declared loss). History proofs anchor on it only when `root` is
+    /// segment's, the parked root's, or on a declared loss the durable
+    /// root's chain, else the segment's base chain). History proofs anchor on it only when `root` is
     /// present.
     ///
     /// `basis` is the segment the seal fenced, with its certificate (a
@@ -1323,35 +1480,50 @@ impl Head {
     /// Whether a head value read back may be acted on: a `Cold` or `End`
     /// root's basis admits its `through` (or `end`) and `chain`
     /// ([`RootBasis::check`]), and an `End` is `lost` exactly when its
-    /// basis is a declared loss's (`UnprovenLoss` otherwise). `Hot` heads
-    /// pass (their genesis is checked by keepers and walkers).
+    /// basis is a declared loss's (`UnprovenLoss` otherwise). A declared
+    /// loss with a durable root names that root: the head's root bytes
+    /// digest to `durable.root` (`InvalidBasis` otherwise, or when the head
+    /// has no root). `Hot` heads pass (their genesis is checked by keepers
+    /// and walkers).
     pub fn check_basis(&self, verifier: &dyn IdentityVerifier) -> LogResult<()> {
-        match self {
-            Head::Hot { .. } => Ok(()),
+        let (through, chain, basis, root) = match self {
+            Head::Hot { .. } => return Ok(()),
             Head::Cold {
                 through,
                 chain,
                 basis,
+                root,
                 ..
-            } => basis.check(*through, chain, verifier),
+            } => (*through, chain, basis, Some(root)),
             Head::End {
                 end,
                 chain,
                 basis,
                 lost,
+                root,
                 ..
             } => {
                 if *lost != basis.is_lost() {
                     return Err(LogError::UnprovenLoss);
                 }
-                basis.check(*end, chain, verifier)
+                (*end, chain, basis, root.as_ref())
             }
+        };
+        if let RootBasis::Lost {
+            durable: Some(durable),
+            ..
+        } = basis
+            && !root.is_some_and(|root| durable.names(root))
+        {
+            return Err(LogError::InvalidBasis);
         }
+        basis.check(through, chain, verifier)
     }
 
     /// The position the history has reached as far as this value records:
-    /// `through` when cold, `end` when ended, the segment's `base − 1` when
-    /// hot.
+    /// `through` when cold, `end` when ended (a declared loss's durable
+    /// root's `through`, or its segment's `base − 1` without one), the
+    /// segment's `base − 1` when hot.
     pub fn recorded(&self) -> Lsn {
         match self {
             Head::Hot { genesis, .. } => genesis.floor(),
@@ -1383,7 +1555,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v7\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v8\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -1534,6 +1706,7 @@ pub struct Versioned<T> {
 }
 
 /// What a seal installs.
+#[allow(clippy::large_enum_variant)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Next {
@@ -1577,14 +1750,24 @@ pub enum Next {
     /// `lost: true` is a declared loss and needs `evidence`; `lost: false`
     /// takes none. The seal still tries the quorum fence first; only when
     /// that reaches a minority, and the evidence names at least
-    /// `MEMBERS − QUORUM + 1` distinct members of the segment, does it
-    /// record `end = base − 1` and CAS without one (the one exception to
-    /// S2). Every other seal from Hot fences a quorum or refuses.
+    /// `MEMBERS − QUORUM + 1` distinct members of the segment, does it CAS
+    /// without one (the one exception to S2), recording `end = base − 1`,
+    /// or, with `durable`, the declarer's newest durable flush root of the
+    /// segment: `end = durable.through` and its chain, which
+    /// [`DurableRoot::verifies`] under the segment's genesis, and `root`
+    /// must be that root's reference bytes (`InvalidBasis` otherwise).
+    /// Acknowledged writes above the newest durable root are lost. Every
+    /// other seal from Hot fences a quorum or refuses. `durable` comes only
+    /// with `lost` (`InvalidBasis`).
+    ///
+    /// The `End`'s `last_masking` is `durable.last_masking` (the root's
+    /// own), or the segment's `masking_base` without a durable root.
     End {
         root: Option<Bytes>,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
         evidence: Option<LossEvidence>,
+        durable: Option<DurableRoot>,
     },
 }
 
@@ -1974,6 +2157,18 @@ pub trait LogApi: Send + Sync {
     /// member fenced or expired it, or (in Logkeeper) lost it.
     fn needs_reseal(&self, segment: SegmentId) -> bool;
 
+    /// Writer only: its seal of the committed batch ending exactly at
+    /// `through` (`commit ≥ through`), for a flush root there to keep as
+    /// [`DurableRoot::seal`]. `NotWriter` unless this handle writes
+    /// `segment`, `NotFound` if `through` is no batch end it holds,
+    /// `Unavailable` while uncommitted. The default refuses (`NotWriter`):
+    /// an implementation that never declares a loss with a durable root
+    /// (the reference, whose fence always reaches a quorum) signs nothing.
+    fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+        let _ = (segment, through);
+        Err(LogError::NotWriter)
+    }
+
     /// Hygiene: members drop a sealed segment to a tombstone. Refused
     /// (nothing dropped) unless [`drop_admitted`] holds: the segment is
     /// fenced (`NotFenced`), and the database no longer needs it
@@ -2235,6 +2430,18 @@ mod tests {
                         keepers: vec![KeeperId(5), KeeperId(6)],
                         statement: Bytes::from_static(b"ticket"),
                     },
+                    Some(DurableRoot {
+                        root: root_digest(b"r"),
+                        through: Lsn(9),
+                        chain: [4; 32],
+                        seal: BatchSeal {
+                            last: Lsn(9),
+                            chain: [4; 32],
+                            commit: Lsn(9),
+                            signature: Signature([3; 64]),
+                        },
+                        last_masking: Lsn(7),
+                    }),
                 ),
                 successor: Some((PoolId::new("q").unwrap(), DbId(3))),
                 lost: true,
@@ -2442,7 +2649,7 @@ mod tests {
             keepers: vec![KeeperId(5), KeeperId(6)],
             statement: Bytes::from_static(b"ticket"),
         };
-        let lost = RootBasis::lost(&segment, minority.clone(), evidence.clone());
+        let lost = RootBasis::lost(&segment, minority.clone(), evidence.clone(), None);
         assert_eq!(lost.check(floor, &base, ids()), Ok(()));
         assert_eq!(lost.check(Lsn(12), &[9; 32], ids()), Err(LogError::InvalidFence));
         let thin = LossEvidence {
@@ -2450,12 +2657,12 @@ mod tests {
             statement: Bytes::new(),
         };
         assert_eq!(
-            RootBasis::lost(&segment, minority.clone(), thin).check(floor, &base, ids()),
+            RootBasis::lost(&segment, minority.clone(), thin, None).check(floor, &base, ids()),
             Err(LogError::UnprovenLoss)
         );
         let quorum = certificate(segment.id, &[(4, 10, base), (5, 10, base)]);
         assert_eq!(
-            RootBasis::lost(&segment, quorum, evidence.clone()).check(floor, &base, ids()),
+            RootBasis::lost(&segment, quorum, evidence.clone(), None).check(floor, &base, ids()),
             Err(LogError::InvalidFence),
             "a quorum answered: no loss"
         );
@@ -2482,6 +2689,141 @@ mod tests {
             end(false, parked).check_basis(ids()),
             Err(LogError::InvalidFence)
         );
+    }
+
+    /// A declared loss keeps its newest durable root: the basis records the
+    /// root's `through` and chain, proved by the writer's seal alone. A
+    /// forged entry is refused; without one, `through = base − 1`.
+    #[test]
+    fn a_declared_loss_keeps_a_durable_root_the_writer_sealed() {
+        let writer = Signer::from_seed(&[42; 32]);
+        let mut g = genesis();
+        g.segment_key = writer.public_key();
+        let segment = SegmentRef::new(g);
+        let (floor, base) = (segment.genesis.floor(), chain_base(segment.id));
+        // Records at 11..=13; the flush root is at 13.
+        let r = Lsn(13);
+        let chain = chain_fold_leaves(base, &[[1; 32], [2; 32], [3; 32]]);
+        let sign = |signer: &Signer, last: Lsn, chain: Digest32, commit: Lsn| BatchSeal {
+            last,
+            chain,
+            commit,
+            signature: Signature(signer.sign(&BatchSeal::message(segment.id, last, &chain, commit))),
+        };
+        let durable = DurableRoot {
+            root: root_digest(b"root@13"),
+            through: r,
+            chain,
+            seal: sign(&writer, r, chain, r),
+            last_masking: Lsn(12),
+        };
+        let evidence = LossEvidence {
+            keepers: vec![KeeperId(5), KeeperId(6)],
+            statement: Bytes::from_static(b"ticket"),
+        };
+        // The survivor holds 14: above `through`, no chain there to compare.
+        let minority = certificate(segment.id, &[(4, 14, [9; 32])]);
+        let basis = |durable| RootBasis::lost(&segment, minority.clone(), evidence.clone(), durable);
+        let kept = basis(Some(durable));
+        assert_eq!(kept.check(r, &chain, ids()), Ok(()));
+        assert_eq!(kept.sealed_at(), Some((segment.id, r)));
+        assert_eq!(
+            kept.check(floor, &base, ids()),
+            Err(LogError::InvalidBasis),
+            "the root is at the durable through"
+        );
+        assert_eq!(RootBasis::decode(&{
+            let mut out = Vec::new();
+            kept.put(&mut out);
+            out
+        }), Some(kept.clone()));
+        let end = |root: Option<&'static [u8]>, basis: RootBasis, end, chain| Head::End {
+            end,
+            root: root.map(Bytes::from_static),
+            chain,
+            basis,
+            successor: None,
+            lost: true,
+            last_masking: Lsn(12),
+        };
+        let ended = end(Some(b"root@13"), kept.clone(), r, chain);
+        assert_eq!(ended.check_basis(ids()), Ok(()));
+        assert_eq!(ended.recorded(), r);
+        assert_eq!(
+            end(Some(b"other"), kept.clone(), r, chain).check_basis(ids()),
+            Err(LogError::InvalidBasis),
+            "the head's root is the durable one"
+        );
+        assert_eq!(
+            end(None, kept.clone(), r, chain).check_basis(ids()),
+            Err(LogError::InvalidBasis)
+        );
+        // Forged entries.
+        let forged = |d: DurableRoot| basis(Some(d)).check(d.through, &d.chain, ids());
+        let wrong_chain = DurableRoot {
+            chain: [8; 32],
+            seal: sign(&writer, r, [8; 32], r),
+            ..durable
+        };
+        assert_eq!(
+            basis(Some(wrong_chain)).check(r, &chain, ids()),
+            Err(LogError::InvalidBasis),
+            "not the root's chain"
+        );
+        let stranger = Signer::from_seed(&[43; 32]);
+        assert_eq!(
+            forged(DurableRoot {
+                seal: sign(&stranger, r, chain, r),
+                ..durable
+            }),
+            Err(LogError::InvalidBasis),
+            "a seal from another key"
+        );
+        assert_eq!(
+            forged(DurableRoot {
+                seal: sign(&writer, r, chain, Lsn(12)),
+                ..durable
+            }),
+            Err(LogError::InvalidBasis),
+            "commit < through"
+        );
+        let mid = chain_fold_leaves(base, &[[1; 32], [2; 32]]);
+        assert_eq!(
+            forged(DurableRoot {
+                through: Lsn(12),
+                chain: mid,
+                seal: sign(&writer, r, chain, r),
+                last_masking: Lsn(12),
+                ..durable
+            }),
+            Err(LogError::InvalidBasis),
+            "through is not the seal's batch end"
+        );
+        assert_eq!(
+            forged(DurableRoot {
+                through: floor,
+                chain: base,
+                seal: sign(&writer, floor, base, floor),
+                last_masking: Lsn(0),
+                ..durable
+            }),
+            Err(LogError::InvalidBasis),
+            "a durable root at base − 1 is the loss without one"
+        );
+        // A survivor at exactly `through` must hold the seal's chain.
+        let agreeing = certificate(segment.id, &[(4, 13, chain)]);
+        let disagreeing = certificate(segment.id, &[(4, 13, [9; 32])]);
+        let with = |certificate| RootBasis::lost(&segment, certificate, evidence.clone(), Some(durable));
+        assert_eq!(with(agreeing).check(r, &chain, ids()), Ok(()));
+        assert_eq!(with(disagreeing).check(r, &chain, ids()), Err(LogError::InvalidFence));
+        // Still a minority's certificate.
+        let quorum = certificate(segment.id, &[(4, 13, chain), (5, 13, chain)]);
+        assert_eq!(with(quorum).check(r, &chain, ids()), Err(LogError::InvalidFence));
+        // No durable root: as before.
+        let none = basis(None);
+        assert_eq!(none.check(floor, &base, ids()), Ok(()));
+        assert_eq!(none.sealed_at(), Some((segment.id, floor)));
+        assert_eq!(none.check(r, &chain, ids()), Err(LogError::InvalidFence));
     }
 
     #[test]

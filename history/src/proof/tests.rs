@@ -341,6 +341,97 @@ fn records_below_a_root_verify_by_the_root_chain() {
     assert_eq!(proof.verify(&db(), &bare, ids()), Err(ProofError::NoAnchor));
 }
 
+/// A declared loss that keeps its newest durable root: the `End` anchors
+/// proofs at the root's `through`, its chain proved by S2's writer seal.
+/// Records above it (acknowledged, then lost with two keepers) do not
+/// verify, and a successor woken from the root reaches it by its walk.
+#[test]
+fn a_lost_end_with_a_durable_root_anchors_proofs_at_its_through() {
+    use journal_contract::next::log::{DurableRoot, LossEvidence};
+    let (s1, mut s2) = failover();
+    // S2 flushed a root at 5, then acknowledged 6 and 7.
+    s2.records.extend([rec(b"f"), rec(b"g")]);
+    let chain = s2.chain(5);
+    let durable = DurableRoot {
+        root: root_digest(b"root@5"),
+        through: Lsn(5),
+        chain,
+        seal: s2.seal(5),
+        last_masking: Lsn(2),
+    };
+    let m = &s2.genesis.members;
+    let survivor = SignedFenced::sign(&ids().issue(m[2].keeper), s2.id(), Lsn(7), s2.chain(7), 1_000)
+        .unwrap();
+    let basis = RootBasis::lost(
+        &SegmentRef::new(s2.genesis.clone()),
+        FenceCertificate {
+            replies: vec![survivor],
+        },
+        LossEvidence {
+            keepers: vec![m[0].keeper, m[1].keeper],
+            statement: Bytes::from_static(b"terminated"),
+        },
+        Some(durable),
+    );
+    let end = Head::End {
+        end: Lsn(5),
+        root: Some(Bytes::from_static(b"root@5")),
+        chain,
+        basis: basis.clone(),
+        successor: None,
+        lost: true,
+        last_masking: Lsn(2),
+    };
+    // In S2 below the root, and in S1 across into S2.
+    let proof = s2.proof(4, 5, vec![], Anchor::Root);
+    assert!(proof.verify(&db(), &end, ids()).is_ok());
+    let mut across = s1.proof(2, 3, vec![], Anchor::Root);
+    across
+        .steps
+        .push(Step::Genesis(Box::new(s2.genesis.clone())));
+    across.steps.extend(leaf_steps(&s2.records[..2]));
+    assert!(across.verify(&db(), &end, ids()).is_ok());
+    // Above the durable root: lost.
+    let mut above = s2.proof(6, 7, vec![], Anchor::Root);
+    above.steps.clear();
+    above.seal = s2.seal(6);
+    assert_eq!(above.verify(&db(), &end, ids()), Err(ProofError::Chain));
+    // A forged durable entry (a seal by another key) is refused.
+    let forged = Head::End {
+        end: Lsn(5),
+        root: Some(Bytes::from_static(b"root@5")),
+        chain,
+        successor: None,
+        lost: true,
+        last_masking: Lsn(2),
+        basis: RootBasis::lost(
+            &SegmentRef::new(s2.genesis.clone()),
+            FenceCertificate { replies: vec![] },
+            LossEvidence {
+                keepers: vec![m[0].keeper, m[1].keeper],
+                statement: Bytes::new(),
+            },
+            Some(DurableRoot {
+                seal: s2.seal_with(&Signer::from_seed(&[99; 32]), 5),
+                ..durable
+            }),
+        ),
+    };
+    assert_eq!(proof.verify(&db(), &forged, ids()), Err(ProofError::Basis));
+    // A successor woken from the root reaches it through its genesis.
+    let s3 = Seg::new(
+        3,
+        6,
+        Predecessor::Root {
+            digest: root_digest(b"root@5"),
+            through: Lsn(5),
+            chain,
+            basis,
+        },
+    );
+    assert!(across.verify(&db(), &Head::hot(s3.genesis.clone()), ids()).is_ok());
+}
+
 #[test]
 fn a_forged_seal_is_refused() {
     let (s1, s2) = failover();

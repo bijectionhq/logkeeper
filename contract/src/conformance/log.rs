@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::next::log::{
-    HeadVersion,
+    BatchSeal, DurableRoot, HeadVersion, Signature, root_digest,
     DbRef, Digest32, EMPTY_CHAIN, Feed, Fresh, Head, LogApi, LogError, LogResult, LossEvidence,
     Lsn, Next, Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
     chain_fold_leaves, leaf_digest,
@@ -220,6 +220,7 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             },
         )
         .await
@@ -422,6 +423,7 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             },
         )
         .await
@@ -700,6 +702,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             },
         )
         .await
@@ -876,6 +879,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             },
         )
         .await
@@ -948,6 +952,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             },
         )
         .await
@@ -1057,6 +1062,7 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
         successor: None,
         lost,
         evidence,
+        durable: None,
     };
     for next in [
         end(true, None),
@@ -1068,6 +1074,34 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             Err(LogError::UnprovenLoss)
         );
     }
+    // A durable root comes only with a declared loss.
+    let durable = DurableRoot {
+        root: root_digest(b"r"),
+        through: hot(&woke).genesis.base,
+        chain: [1; 32],
+        seal: BatchSeal {
+            last: hot(&woke).genesis.base,
+            chain: [1; 32],
+            commit: hot(&woke).genesis.base,
+            signature: Signature([0; 64]),
+        },
+        last_masking: Lsn(0),
+    };
+    assert_eq!(
+        log.seal(
+            &db,
+            woke.version,
+            Next::End {
+                root: Some(Bytes::from_static(b"r")),
+                successor: None,
+                lost: false,
+                evidence: None,
+                durable: Some(durable),
+            }
+        )
+        .await,
+        Err(LogError::InvalidBasis)
+    );
     // A quorum still answers here: nothing is lost. The declaration is
     // refused (`NotLost`) and nothing is written; the head stays `Hot`.
     assert_eq!(

@@ -83,7 +83,7 @@ is no compatibility path.
 | `head(db)` | anyone in scope | A strongly consistent register read. `None` if never created. |
 | `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0}`. `Exists` otherwise. |
 | `adopt(db, root, through, chain, basis, last_masking, after)` | anyone in scope | Create-only `Cold{root, through, chain, basis, last_masking}` at version `after + 1` (the old `End`'s version for a pool move, `HeadVersion(0)` for a fork). Used for a pool move's successor (from the old `End`: its `end`, `chain` and `basis`) or a fork (`RootBasis::Fork{parent, prev}`). A basis that does not admit `through` and `chain` is refused (`InvalidBasis`, `InvalidFence`, `UnprovenLoss`). |
-| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, chain, leaves, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise), `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise) and `leaves` empty; from Cold (a re-root `R → R′`), `leaves` are the leaf digests of the records folded on top of `R`: `through = R.through + leaves.len()` (`StaleRoot` if not forward, `InvalidBasis` on a count mismatch) and `chain = chain_fold_leaves(R.chain, leaves)` (`ChainMismatch` otherwise). `Next::End{root, successor, lost, evidence}`: terminal; a loss is declared of a Hot head only, and `lost` requires `LossEvidence` covering a lost quorum. A declared loss whose fence reaches a quorum lost nothing: it is refused with `NotLost` (wire code `not-lost`, "quorum reachable") and writes nothing; the segment is fenced, and the caller runs a normal seal or failover of the same database (no `D′`, no rebind, no loss). The seal fills in `basis` and `End.chain`. |
+| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, chain, leaves, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise), `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise) and `leaves` empty; from Cold (a re-root `R → R′`), `leaves` are the leaf digests of the records folded on top of `R`: `through = R.through + leaves.len()` (`StaleRoot` if not forward, `InvalidBasis` on a count mismatch) and `chain = chain_fold_leaves(R.chain, leaves)` (`ChainMismatch` otherwise). `Next::End{root, successor, lost, evidence, durable}`: terminal; a loss is declared of a Hot head only, and `lost` requires `LossEvidence` covering a lost quorum. `durable: Option<DurableRoot>` comes only with `lost` (`InvalidBasis`): the declarer's newest durable flush root of the segment, `DurableRoot{root: root_digest, through, chain, seal: BatchSeal, last_masking}`. It is checked before anything is fenced: `base ≤ through`, `seal.last = through`, `seal.chain = chain`, `seal.commit ≥ through`, the seal verifies under the segment's `segment_key`, `masking_base ≤ last_masking ≤ through`, and `root` is the root's reference bytes (`root_digest(root) = durable.root`); `InvalidBasis` otherwise. The declared `End` then records `end = through`, its `chain` and `last_masking`, and `root`; without `durable`, `end = base − 1` with the base chain. Acknowledged writes above the newest durable root are lost. The root object itself is RTDB's: Logkeeper checks its reference bytes' digest, not its content. A declared loss whose fence reaches a quorum lost nothing: it is refused with `NotLost` (wire code `not-lost`, "quorum reachable") and writes nothing; the segment is fenced, and the caller runs a normal seal or failover of the same database (no `D′`, no rebind, no loss). The seal fills in `basis` and `End.chain`. |
 | `append(segment, at, records)` | the segment's writer, after its own CAS | Returns `Appended{end, witnessed}` once a quorum holds the batch. Refusals: `Gap{accepted}` if `at` is not next; `Fenced`; `Expired`. |
 | `query(segment)` | anyone in scope | `Query{fenced, target, commit, last_masking}`, from all three members, preferring an all-unfenced quorum. |
 | `fresh(db)` | anyone in scope | The fresh-read loop (§4). |
@@ -91,8 +91,9 @@ is no compatibility path.
 | `predecessor(segment)`, `genesis(id, members)` | anyone in scope | Walk older segments. `None` after a root. |
 | `fence(segment)` | anyone in scope | Fence a quorum, recover `E`, re-replicate it to a quorum. Returns the quorum's `FenceCertificate`; `E` is its `end()`. A non-writer gets `NotSilent{remaining_ms}` until the writer has been silent for `q` at a keeper. |
 | `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. Called only once the Announce naming that root is committed: the trim carries the writer's `TrimSeal` (segment key, over `"logkeeper/trim/v1\0" ‖ segment ‖ last batch end ≤ through ‖ chain there`), which attests it. The root also covers every predecessor whose recorded end is at or below `through`: once, the writer sends each predecessor in its walk without a signed floor a successor floor (`TrimSeal` message under its own segment key, co-signed by its node's CA identity under `"logkeeper/trim-successor/v1\0"`, with the walk from its genesis down to that predecessor). A writer that parks (or ends with a root) signs its own floor at `E` right after its CAS. |
-| `seal_floor(db) -> LogResult<()>` | anyone in scope | For a writer that died between its parking CAS and its own floor: if the head is `Cold` (or `End` with a root or a declared loss) and its `RootBasis` checks and names a segment (`Segment{segment, end, ..}`, or `Lost` at `base − 1`), signs with the node's CA identity under `"logkeeper/trim-node/v1\0"` a floor of that segment at exactly that end, with the basis, and sends it to its members. Idempotent. The trait's default does nothing (an implementation without keeper-held epochs has nothing to attest). RTDB's `awake/<db>` timer calls it. |
+| `seal_floor(db) -> LogResult<()>` | anyone in scope | For a writer that died between its parking CAS and its own floor: if the head is `Cold` (or `End` with a root or a declared loss) and its `RootBasis` checks and names a segment (`Segment{segment, end, ..}`, or `Lost` at `base − 1`), signs with the node's CA identity under `"logkeeper/trim-node/v1\0"` a floor of that segment at exactly that end (a `Lost` basis's end is its durable root's `through` when it has one), with the basis, and sends it to its members. Idempotent. The trait's default does nothing (an implementation without keeper-held epochs has nothing to attest). RTDB's `awake/<db>` timer calls it. |
 | `reseal(db)`, `needs_reseal(segment)` | writer | Self-seal onto a fresh segment when a member fenced, expired or lost the old one. |
+| `durable_seal(segment, through) -> LogResult<BatchSeal>` | writer | The writer's seal of the committed batch ending exactly at `through`, with its current commit index: what a flush root at `through` keeps as `DurableRoot.seal`, so a later declared loss keeps the root with no keeper. Call it once the root is durable and before the trim through it. `NotWriter` unless this handle writes the segment, `NotFound` if `through` is no batch end it holds, `Unavailable` while uncommitted. The trait's default refuses (`NotWriter`); the reference, whose fence always reaches a quorum, never needs one. |
 | `drop_segment(segment)` | anyone in scope | Hygiene. Refused (`NotFenced`, `Needed{through}`) unless `drop_admitted` holds (§5). |
 | `feed(db, from, max)` | anyone in scope | A change feed's next step (default `feed_via`): `Feed::Records{records, committed}` from the segment chain, or `Feed::History{floor}`: positions at or below `floor` are no longer on keepers; read them from the write-batch history (RTDB's roots). |
 
@@ -150,7 +151,8 @@ is no compatibility path.
     (`CaIdentityVerifier`); a keeper without one takes no certificate.
   - A minority certificate (fewer than a quorum) is admissible **only** in
     a declared loss's `RootBasis::Lost`, with its `LossEvidence`, at
-    `E = base − 1` and the base chain. Every other checker requires a
+    `E = base − 1` and the base chain, or at its durable root's `through`
+    and chain (proved by the writer's seal, not by the certificate). Every other checker requires a
     quorum, even for an empty segment. A quorum certificate never admits a
     loss.
 - **Root bases.** Every root names a `RootBasis`; there is no absent
@@ -160,24 +162,36 @@ is no compatibility path.
   enum RootBasis {
       Empty,                                   // create only: through 0, EMPTY_CHAIN
       Segment { segment, base, members, end, certificate }, // park/end from Hot: a quorum certificate, through = end
-      Lost { segment, base, members, certificate, evidence }, // declared loss: minority certificate + LossEvidence, through = base − 1
+      Lost { genesis: Box<SegmentGenesis>, certificate, evidence, durable: Option<DurableRoot> }, // declared loss: minority certificate + LossEvidence; through = durable.through, else base − 1
       Reroot { prev: RootPrev },               // Cold → Cold: ≥ 1 leaf folded on prev
       Fork { parent: DbRef, prev: RootPrev },  // a fork child: prev is a parent root, leaves to the cut
   }
   struct RootPrev { root: [u8; 32] /* root_digest(R) */, through, chain, basis: RootBasis, leaves: Vec<Digest32> }
+  struct DurableRoot { root: [u8; 32] /* root_digest */, through: Lsn, chain: Digest32, seal: BatchSeal, last_masking: Lsn }
   ```
 
   `RootBasis::check(through, chain)` holds iff: `Empty` at 0 with
   `EMPTY_CHAIN`; `Segment` with `through = end` under a quorum
   certificate; `Lost` with evidence covering a lost quorum and a minority
-  certificate at `base − 1`; `Reroot`/`Fork` when `prev` checks on its
+  certificate, at `base − 1` with the base chain, or, with `durable`, at
+  `durable.through` with `durable.chain` where `DurableRoot::verifies`
+  under the carried genesis (`base ≤ through`, the seal at exactly
+  `through` with that chain and `commit ≥ through`, signed under the
+  genesis's `segment_key`, `masking_base ≤ last_masking ≤ through`) and a
+  certificate reply at exactly `through` holds the same chain (a reply at
+  another `accepted` carries no chain at `through`, so it cannot be
+  cross-checked); `Reroot`/`Fork` when `prev` checks on its
   own basis and `through`, `chain` are `prev`'s with the leaves folded on
   (`Reroot` needs a leaf). `Head::check_basis` adds that an `End` is
-  `lost` exactly when its basis is `Lost`. `seal` (from Cold), `adopt`,
+  `lost` exactly when its basis is `Lost`, and that a `Lost` basis with a
+  durable root names the head's root bytes (`InvalidBasis`). `seal` (from Cold), `adopt`,
   the wake path and proof verifiers all check it. An `End` inherits its
   predecessor's basis (a Cold head's, or the one its fence built). A
-  `Segment`/`Lost` basis names the segment by id, base and members only;
-  a reader holding the genesis checks them against it.
+  `Segment` basis names the segment by id, base and members only; a
+  reader holding the genesis checks them against it. A `Lost` basis
+  carries the whole genesis, so the durable seal's key is bound to the
+  segment id by the basis alone (it nests at most that genesis's own
+  `Predecessor::Root` basis).
   - There is no separate fence key: no `fence.key`, no `fence_key` in a
     hint or a node's configuration. A key a hint might advertise would be
     trusted only as far as the hint; the certificate chain is checked
@@ -324,7 +338,7 @@ effect), `Corrupted`.
   with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
-  JSONL (header `{"version":8}`, one `Call` per line), and checks it
+  JSONL (header `{"version":9}`, one `Call` per line), and checks it
   (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
   `contract/replay` (`contract-check`) checks an export from stdin.
 
@@ -341,7 +355,10 @@ ProofError>`.
 - `Cold`: the root's `chain` at `through`, once its basis checks
   (`Head::check_basis`);
 - `End` with a root: `chain` at `end`, once its basis checks. An `End`
-  without a root anchors nothing (`NoAnchor`).
+  without a root anchors nothing (`NoAnchor`). A declared loss with a
+  durable root anchors at the durable root's `through` and chain, proved
+  by the lost segment's writer seal: records at or below it verify, those
+  above it (lost) do not (`Chain`).
 
 A `Predecessor::Root` on the walk anchors only when its basis checks, and
 a `Segment`/`Lost` basis there must name the segment it sealed. A root

@@ -298,11 +298,22 @@ impl LogApi for MemoryLog {
                 ),
                 Head::Hot { genesis, .. } => {
                     let segment = &SegmentRef::new(genesis.clone());
-                    if let Next::End { lost, evidence, .. } = &next {
+                    if let Next::End {
+                        lost,
+                        evidence,
+                        durable,
+                        ..
+                    } = &next
+                    {
                         match (lost, evidence) {
                             (false, None) => {}
                             (true, Some(e)) if e.covers(&segment.genesis.members) => {}
                             _ => return Err(LogError::UnprovenLoss),
+                        }
+                        // A durable root comes only with a declared loss;
+                        // refused before anything is fenced.
+                        if durable.is_some() && !lost {
+                            return Err(LogError::InvalidBasis);
                         }
                     }
                     let (end, masking, chain, certificate) =
@@ -404,9 +415,14 @@ impl LogApi for MemoryLog {
                     successor,
                     lost,
                     evidence,
+                    durable,
                 } => {
                     if lost != evidence.is_some() {
                         return Err(LogError::UnprovenLoss);
+                    }
+                    // A durable root comes only with a declared loss.
+                    if durable.is_some() && !lost {
+                        return Err(LogError::InvalidBasis);
                     }
                     // The reference's fence always reaches a quorum, so a
                     // declared loss loses nothing: it is refused and

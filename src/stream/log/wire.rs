@@ -18,10 +18,12 @@ use super::keeper::{
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF9 for the
-/// floor-seal format (`Floor` carries a [`FloorSeal`] from a successor's
-/// writer or an in-scope node, and `Trimmed` the [`FloorSeal`] kept).
-/// 0xF8 (the linked-base format: a genesis's `Predecessor::Segment` names
+/// The first byte of every segment wire body and WAL event: 0xFA for the
+/// durable-loss format (a `RootBasis::Lost`, in a genesis's
+/// `Predecessor::Root` or a floor, carries the lost segment's genesis and
+/// its optional `DurableRoot`). 0xF9 (the floor-seal format: `Floor`
+/// carries a [`FloorSeal`] from a successor's writer or an in-scope node,
+/// and `Trimmed` the [`FloorSeal`] kept), 0xF8 (the linked-base format: a genesis's `Predecessor::Segment` names
 /// the old segment's `base`), 0xF7 (the identity-fence format: a fence
 /// reply carries `at_ms` and the keeper's CA-bound identity signature;
 /// members carry no key), 0xF6 (the
@@ -32,7 +34,7 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xF9;
+pub const VERSION: u8 = 0xFA;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;

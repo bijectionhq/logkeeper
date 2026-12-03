@@ -275,13 +275,10 @@ impl FloorSeal {
     }
 
     /// The segment a root's basis sealed and the end it recorded there:
-    /// a `Segment` basis's `end`, or a `Lost` one's `base − 1`.
+    /// a `Segment` basis's `end`, or a `Lost` one's durable root's
+    /// `through` (`base − 1` without one).
     pub fn sealed_by(basis: &RootBasis) -> Option<(SegmentId, Lsn)> {
-        match basis {
-            RootBasis::Segment { segment, end, .. } => Some((*segment, *end)),
-            RootBasis::Lost { segment, base, .. } => Some((*segment, Lsn(base.0.saturating_sub(1)))),
-            _ => None,
-        }
+        basis.sealed_at()
     }
 
     /// An in-scope node's seal of the segment a parked head's `basis`

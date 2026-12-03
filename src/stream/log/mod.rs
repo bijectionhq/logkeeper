@@ -178,10 +178,7 @@ type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
 
 /// The members of the segment a root basis sealed.
 fn basis_members(basis: &RootBasis) -> Option<&[Member]> {
-    match basis {
-        RootBasis::Segment { members, .. } | RootBasis::Lost { members, .. } => Some(members),
-        _ => None,
-    }
+    basis.sealed_members()
 }
 
 /// Signs one batch seal with a segment key.
@@ -623,7 +620,14 @@ impl Log {
         // A declared loss needs evidence that a quorum of the segment's
         // members is gone; evidence comes only with `lost`.
         // A loss is declared of a hot segment only.
-        if let Next::End { lost, evidence, .. } = &next {
+        if let Next::End {
+            lost,
+            evidence,
+            durable,
+            root,
+            ..
+        } = &next
+        {
             let covered = match (&current.head, evidence) {
                 (Head::Hot { genesis, .. }, Some(evidence)) => evidence.covers(&genesis.members),
                 (_, _) => false,
@@ -631,15 +635,28 @@ impl Log {
             if *lost != evidence.is_some() || (*lost && !covered) {
                 return Err(LogError::UnprovenLoss);
             }
+            // A durable root comes only with a declared loss, is a
+            // committed batch end its segment's writer signed, and is the
+            // root the End records. Checked before anything is fenced.
+            if let Some(durable) = durable {
+                let named = match &current.head {
+                    Head::Hot { genesis, .. } => durable.verifies(genesis),
+                    _ => false,
+                };
+                if !*lost || !named || !root.as_deref().is_some_and(|r| durable.names(r)) {
+                    return Err(LogError::InvalidBasis);
+                }
+            }
         }
         // S1 to S4: fence and recover.
-        let loss_evidence = match &next {
+        let (loss_evidence, durable) = match &next {
             Next::End {
                 lost: true,
                 evidence: Some(evidence),
+                durable,
                 ..
-            } => Some(evidence.clone()),
-            _ => None,
+            } => (Some(evidence.clone()), *durable),
+            _ => (None, None),
         };
         let declared_loss = loss_evidence.is_some();
         let mut recovered = true;
@@ -706,14 +723,24 @@ impl Log {
                     Err(LogError::Unavailable) if declared_loss => {
                         recovered = false;
                         let certificate = self.fence_minority(segment).await;
-                        let (end, chain) = (segment.genesis.floor(), chain_base(segment.id));
-                        certificate.admits(segment, end, &chain, true, self.verifier())?;
+                        // The newest durable root, when declared, is what
+                        // survives; else nothing of the segment does.
+                        let (end, chain, masking) = match &durable {
+                            Some(d) => (d.through, d.chain, d.last_masking),
+                            None => (
+                                segment.genesis.floor(),
+                                chain_base(segment.id),
+                                segment.genesis.masking_base,
+                            ),
+                        };
                         let evidence = loss_evidence.clone().ok_or(LogError::UnprovenLoss)?;
+                        let basis = RootBasis::lost(segment, certificate, evidence, durable);
+                        basis.check(end, &chain, self.verifier())?;
                         (
                             end,
-                            segment.genesis.masking_base,
+                            masking,
                             chain,
-                            RootBasis::lost(segment, certificate, evidence),
+                            basis,
                             Predecessor::Empty,
                             Some(segment.clone()),
                         )
@@ -787,6 +814,7 @@ impl Log {
                 successor,
                 lost: _,
                 evidence: _,
+                durable: _,
             } => Head::End {
                 end,
                 root: given.or_else(|| match &current.head {
@@ -907,6 +935,36 @@ impl Log {
                 w.degraded.load(Ordering::Relaxed),
             )
         })
+    }
+
+    /// The writer's seal of the committed batch that ends exactly at
+    /// `through`, with its current commit index: what a flush root at
+    /// `through` keeps as [`journal_contract::next::log::DurableRoot::seal`],
+    /// so a later declared loss can keep the root with no keeper. Call it
+    /// once the root is durable and before the trim through it (a trim
+    /// keeps only the newest batch end at or below `through`).
+    /// `NotWriter` unless this process writes `segment`; `NotFound` if
+    /// `through` is not a batch end it still holds; `Unavailable` while
+    /// `through` is not yet committed.
+    pub fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+        let writer = self
+            .inner
+            .writers
+            .lock()
+            .get(&segment.id)
+            .cloned()
+            .ok_or(LogError::NotWriter)?;
+        let state = writer.state.lock();
+        let (last, chain) = state
+            .ends
+            .iter()
+            .find(|(last, _)| *last == through)
+            .copied()
+            .ok_or(LogError::NotFound)?;
+        if state.commit < last {
+            return Err(LogError::Unavailable);
+        }
+        Ok(sign_seal(&writer.signer, segment.id, last, chain, state.commit))
     }
 
     /// A loser fences its own prepared segment: hygiene, never safety (its
@@ -2179,6 +2237,10 @@ impl LogApi for Log {
 
     fn needs_reseal(&self, segment: SegmentId) -> bool {
         Log::needs_reseal(self, segment)
+    }
+
+    fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+        Log::durable_seal(self, segment, through)
     }
 
     fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>> {

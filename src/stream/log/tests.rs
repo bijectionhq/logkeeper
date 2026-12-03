@@ -274,6 +274,7 @@ async fn losing_two_keepers_is_a_declared_loss() {
                     successor: None,
                     lost: false,
                     evidence: None,
+                    durable: None,
                 }
             )
             .await,
@@ -285,6 +286,7 @@ async fn losing_two_keepers_is_a_declared_loss() {
         successor: Some((pool(), DbId(3))),
         lost: true,
         evidence,
+        durable: None,
     };
     let named = |keepers: &[KeeperId]| LossEvidence {
         keepers: keepers.to_vec(),
@@ -345,6 +347,154 @@ async fn losing_two_keepers_is_a_declared_loss() {
             .await,
         Err(LogError::InvalidFence)
     );
+}
+
+/// A declared loss keeps the newest durable flush root: D flushes at r,
+/// the writer's seal covers r, two keepers are lost, and the declaration
+/// names r. The End records `through = r` with the root's chain, proved by
+/// the seal alone; acknowledged writes above r are lost. Forged durable
+/// entries are refused before anything is fenced.
+#[tokio::test(start_paused = true)]
+async fn a_declared_loss_keeps_the_newest_durable_root() {
+    use journal_contract::next::log::{DurableRoot, root_digest};
+    let world = World::new(Q);
+    let db = world.db(2);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    let records = [rec(b"a"), rec(b"b"), rec(b"c"), rec(b"d")];
+    writer
+        .append(&segment, Lsn(1), records[..2].to_vec())
+        .await
+        .unwrap();
+    writer
+        .append(&segment, Lsn(3), records[2..3].to_vec())
+        .await
+        .unwrap();
+    // The flush root at r = 3, durable, with the writer's seal there.
+    let r = Lsn(3);
+    let chain = chain_fold(chain_base(segment.id), &records[..3]);
+    let seal = writer.durable_seal(&segment, r).unwrap();
+    assert_eq!((seal.last, seal.chain), (r, chain));
+    assert!(seal.commit >= r);
+    assert_eq!(
+        writer.durable_seal(&segment, Lsn(1)),
+        Err(LogError::NotFound),
+        "1 is no batch end"
+    );
+    let root = Bytes::from_static(b"root@3");
+    let durable = DurableRoot {
+        root: root_digest(&root),
+        through: r,
+        chain,
+        seal,
+        last_masking: Lsn(0),
+    };
+    // Acknowledged above the root, then two keepers are lost.
+    writer
+        .append(&segment, Lsn(4), records[3..].to_vec())
+        .await
+        .unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[0]);
+    world.keepers.stop(m[1]);
+    let evidence = Some(LossEvidence {
+        keepers: m[..2].to_vec(),
+        statement: Bytes::from_static(b"terminated"),
+    });
+    let declare = |durable: Option<DurableRoot>, root: Option<Bytes>, lost: bool| Next::End {
+        root,
+        successor: Some((pool(), DbId(3))),
+        lost,
+        evidence: if lost { evidence.clone() } else { None },
+        durable,
+    };
+    // Forged entries: wrong chain, another key's seal, commit < through,
+    // through not at a batch end, another root, and durable without loss.
+    let other = super::sign_seal(
+        &journal_contract::next::log::Signer::from_seed(&[9; 32]),
+        segment.id,
+        r,
+        chain,
+        r,
+    );
+    let mut low = seal;
+    low.commit = Lsn(2);
+    let forged = [
+        DurableRoot {
+            chain: [7; 32],
+            ..durable
+        },
+        DurableRoot {
+            seal: other,
+            ..durable
+        },
+        DurableRoot { seal: low, ..durable },
+        DurableRoot {
+            through: Lsn(2),
+            chain: chain_fold(chain_base(segment.id), &records[..2]),
+            ..durable
+        },
+    ];
+    for entry in forged {
+        assert_eq!(
+            writer
+                .seal(&db, head.version, declare(Some(entry), Some(root.clone()), true))
+                .await,
+            Err(LogError::InvalidBasis),
+            "{entry:?}"
+        );
+    }
+    assert_eq!(
+        writer
+            .seal(
+                &db,
+                head.version,
+                declare(Some(durable), Some(Bytes::from_static(b"other")), true)
+            )
+            .await,
+        Err(LogError::InvalidBasis),
+        "the End's root is the durable one"
+    );
+    assert_eq!(
+        writer
+            .seal(&db, head.version, declare(Some(durable), Some(root.clone()), false))
+            .await,
+        Err(LogError::InvalidBasis),
+        "a durable root comes only with a declared loss"
+    );
+    let ended = writer
+        .seal(&db, head.version, declare(Some(durable), Some(root.clone()), true))
+        .await
+        .unwrap();
+    let Head::End {
+        lost: true,
+        end,
+        chain: ended_chain,
+        basis,
+        root: Some(ended_root),
+        ..
+    } = ended.value.clone()
+    else {
+        panic!("expected a declared loss, got {:?}", ended.value)
+    };
+    assert_eq!((end, ended_chain, ended_root), (r, chain, root.clone()));
+    assert_eq!(basis.sealed_at(), Some((segment.id, r)));
+    assert_eq!(ended.value.recorded(), r);
+    assert_eq!(ended.value.check_basis(&*world.keepers.identities()), Ok(()));
+    // The successor adopts the durable root.
+    writer
+        .adopt(
+            &world.db(3),
+            root,
+            r,
+            chain,
+            basis,
+            Lsn(0),
+            journal_contract::next::log::HeadVersion(0),
+        )
+        .await
+        .unwrap();
 }
 
 /// Every reader of a stored head checks its root basis: a Cold stripped
@@ -766,6 +916,7 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             }
         )
         .await,
@@ -784,6 +935,7 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
                 successor: None,
                 lost: false,
                 evidence: None,
+                durable: None,
             },
         )
         .await
