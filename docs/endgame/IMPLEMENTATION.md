@@ -264,11 +264,11 @@ and the caller follows `Observe`'s links.
 
 ### 2.1 Root genesis (`journal_contract::Genesis::bytes`, implemented)
 
-`"logkeeper/log-genesis/v3\0"`, journal u128, nonce u128, writer scope,
+`"logkeeper/log-genesis/v4\0"`, journal u128, nonce u128, writer scope,
 reader scope (each as cell then pool, each a u8 length plus UTF-8), quota
 u64, quiet u64, share u128, read fanout u16, max record u32, max batch u32,
 durability u8 (0 Quorum, 1 Archived), fork (u8 0, or 1 then parent u128,
-at u64, image 32 bytes). Big-endian. `decode` accepts exactly these bytes.
+at u64, image 32 bytes, cap: u8 0, or 1 then i64 two's complement). Big-endian. `decode` accepts exactly these bytes.
 See §8.4 for the fork basis.
 
 ### 2.2 Segment genesis (`history/src/attest/{encoding,fields}.rs`, lane E)
@@ -280,7 +280,7 @@ version). Body, in order:
 ```text
 journal u128 | nonce u128 | roster_at u64 | params (n u8, quiet u64, quota u64, max_record u32, max_batch u32)
 | base u64 | members (u8 count = n; member, zone) | prev: u8 0 | 1 then
-  (log u128, stream u128, base u64, epoch_floor u64, ensemble (u8 count; member, zone), writer_scope)
+  (log u128, stream u128, base u64, epoch_floor u64, masking_base u64, ensemble (u8 count; member, zone), writer_scope)
 | writer_scope | reader_scope | durability u8
 scope = cell (u8 len, UTF-8) , pool (u8 len, UTF-8)
 ```
@@ -891,15 +891,17 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
 
 ### 8.4 Fork basis in genesis (SPEC §5.7, CONTRACT §3)
 
-- `journal_contract::ForkBasis{parent: StreamId, at: Lsn, image: [u8; 32]}`
-  (`image` is the parent's top-page, catalog-root, digest at `at`) and
-  `GenesisSpec.fork: Option<ForkBasis>`. Root bytes are tag
-  `log-genesis/v3` with the fork field last (§2.1), so the basis is part
+- `journal_contract::ForkBasis{parent: StreamId, at: Lsn, image: [u8; 32], cap: Option<i64>}`
+  (`image` is the parent's top-page, catalog-root, digest at `at`; `cap`
+  a system-time cap in microseconds, `None` uncapped, any value admitted)
+  and `GenesisSpec.fork: Option<ForkBasis>`. Root bytes are tag
+  `log-genesis/v4` with the fork field last (§2.1), so the basis is part
   of the log id.
 - Kernel `Genesis.fork: Option<ForkBasis>`: the root's on `s₀`
   (`first_segment`, `Genesis::root` round-trips it), copied unchanged by
-  `successor_genesis` and `placed`. Segment genesis tag `genesis/v4`: the
-  fork field (same layout as the root's) follows `config` (§2.2).
+  `successor_genesis` and `placed`. Segment genesis tag `genesis/v6`: the
+  fork field (same layout as the root's) follows `config` (§2.2), and
+  `prev` carries `masking_base` (CONTRACT §5a; v5 added it, v6 the cap).
 - `authority::fork_ok` (shape only: `parent != 0 ∧ at ≥ 1`) is part of
   `genesis_ok`, so keepers refuse a malformed basis at `Join` and never
   read the parent. `extend_ok_in` adds `next.fork == g.fork` for every

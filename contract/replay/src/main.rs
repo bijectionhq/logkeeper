@@ -63,6 +63,8 @@ struct WireFork {
     parent: u128,
     at: u64,
     image: [u8; 32],
+    /// Microseconds; `null` is uncapped.
+    cap: Option<i64>,
 }
 
 impl From<WireFork> for ForkBasis {
@@ -71,6 +73,7 @@ impl From<WireFork> for ForkBasis {
             parent: StreamId(fork.parent),
             at: Lsn(fork.at),
             image: fork.image,
+            cap: fork.cap,
         }
     }
 }

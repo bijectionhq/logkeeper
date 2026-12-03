@@ -110,6 +110,7 @@ impl Genesis {
                 parent: fork.parent,
                 at: fork.at,
                 image: fork.image,
+                cap: fork.cap,
             }),
         };
         let mut out = GENESIS.to_vec();
@@ -164,6 +165,7 @@ impl Genesis {
                 parent: fork.parent,
                 at: fork.at,
                 image: fork.image,
+                cap: fork.cap,
             }),
         })
     }

@@ -70,7 +70,13 @@ fn genesis() -> Genesis {
         reader_scope: scope("r"),
         durability: Durability::Quorum,
         config: config(),
-        fork: None,
+        // A fork basis with a negative cap: carried as is (shape only).
+        fork: Some(journal_contract::ForkBasis {
+            parent: StreamId(0x66),
+            at: Lsn(3),
+            image: [4; 32],
+            cap: Some(-9),
+        }),
     }
 }
 

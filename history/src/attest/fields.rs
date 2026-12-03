@@ -431,10 +431,12 @@ pub(super) struct ForkBody {
     pub parent: StreamId,
     pub at: Lsn,
     pub image: Digest,
+    pub cap: Option<i64>,
 }
 
-/// u8 0, or 1 then parent u128, at u64, image 32 bytes: the same field as
-/// the root genesis (`journal_contract::put_fork`).
+/// u8 0, or 1 then parent u128, at u64, image 32 bytes, then the cap (u8 0,
+/// or 1 then i64 big-endian): the same field as the root genesis
+/// (`journal_contract::put_fork`).
 fn put_optional_fork(out: &mut Vec<u8>, fork: Option<ForkBody>) {
     match fork {
         None => put_u8(out, 0),
@@ -443,6 +445,13 @@ fn put_optional_fork(out: &mut Vec<u8>, fork: Option<ForkBody>) {
             put_u128(out, fork.parent.0);
             put_u64(out, fork.at.0);
             append(out, &fork.image);
+            match fork.cap {
+                None => put_u8(out, 0),
+                Some(cap) => {
+                    put_u8(out, 1);
+                    put_u64(out, cap as u64);
+                }
+            }
         }
     }
 }
@@ -454,6 +463,11 @@ fn take_optional_fork(input: &mut Body<'_>) -> Option<Option<ForkBody>> {
             parent: StreamId(input.u128()?),
             at: Lsn(input.u64()?),
             image: input.array()?,
+            cap: match input.u8()? {
+                0 => None,
+                1 => Some(input.u64()? as i64),
+                _ => return None,
+            },
         })),
         _ => None,
     }

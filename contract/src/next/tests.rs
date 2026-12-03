@@ -54,6 +54,62 @@ fn genesis() -> Genesis {
     })
 }
 
+fn forked(cap: Option<i64>, at: u64) -> Genesis {
+    let base = genesis();
+    let mut spec = base.spec().clone();
+    spec.fork = Some(ForkBasis {
+        parent: StreamId(7),
+        at: Lsn(at),
+        image: [3; 32],
+        cap,
+    });
+    Genesis::new(base.journal(), spec)
+}
+
+/// The fork cap is in the root bytes after the image (u8 0, or 1 then the
+/// i64 big-endian two's complement), so it is part of the log id; any value
+/// is well formed, with any `at`.
+#[test]
+fn fork_cap_is_in_the_log_id_and_only_its_shape_is_checked() {
+    let uncapped = forked(None, 1);
+    let bytes = uncapped.bytes();
+    assert!(bytes.starts_with(b"logkeeper/log-genesis/v4\0"));
+    assert_eq!(&bytes[bytes.len() - 33..], &[[3u8; 32].as_slice(), &[0]].concat()[..]);
+    let negative = forked(Some(-2), 1);
+    let bytes = negative.bytes();
+    assert_eq!(
+        &bytes[bytes.len() - 9..],
+        &[1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]
+    );
+    let mut ids = std::collections::HashSet::new();
+    for cap in [None, Some(0), Some(-2), Some(i64::MIN), Some(i64::MAX)] {
+        for at in [1, u64::MAX] {
+            let genesis = forked(cap, at);
+            assert!(fork_well_formed(&genesis.spec().fork));
+            assert_eq!(Genesis::decode(&genesis.bytes()), Some(genesis.clone()));
+            assert!(ids.insert(genesis.stream_id()));
+        }
+    }
+    assert_eq!(Genesis::decode(&[&negative.bytes()[..], &[0]].concat()), None);
+    let mut bad = negative.bytes();
+    let flag = bad.len() - 9;
+    bad[flag] = 2;
+    assert_eq!(Genesis::decode(&bad), None);
+}
+
+#[test]
+fn view_reports_the_fork_cap() {
+    block_on(async {
+        let journal = MemoryJournal::default();
+        let writer = journal.handle(node());
+        let genesis = forked(Some(-1_700_000_000_000_000), 4);
+        let stream = writer.create(genesis.clone()).await.unwrap();
+        let view = writer.head(stream, Mode::Acknowledged).await.unwrap();
+        assert_eq!(view.fork, genesis.spec().fork);
+        assert_eq!(view.fork.unwrap().cap, Some(-1_700_000_000_000_000));
+    });
+}
+
 #[test]
 fn same_identity_opens_an_independent_session() {
     block_on(async {

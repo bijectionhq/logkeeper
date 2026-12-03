@@ -178,7 +178,7 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
                         basis.parent.0, basis.at.0
                     )?;
                     bytes(out, &basis.image);
-                    out.push('}');
+                    write!(out, ",\"cap\":{}}}", Optional(basis.cap))?;
                 }
                 None => out.push_str("null"),
             }

@@ -147,6 +147,10 @@ pub struct ForkBasis {
     pub at: Lsn,
     /// The parent's top-page (catalog root) digest at `at`.
     pub image: [u8; 32],
+    /// A system-time cap in microseconds (RTDB's `Timestamp(i64)`); `None`
+    /// is uncapped. Logkeeper only carries it: any value is well formed,
+    /// with any `at`, and storage enforces what it means.
+    pub cap: Option<i64>,
 }
 
 impl ForkBasis {
@@ -202,7 +206,7 @@ pub struct Genesis {
 }
 
 /// Domain tag of the canonical root bytes.
-const GENESIS_TAG: &[u8] = b"logkeeper/log-genesis/v3\0";
+const GENESIS_TAG: &[u8] = b"logkeeper/log-genesis/v4\0";
 
 fn put_name(out: &mut Vec<u8>, name: &str) {
     out.push(u8::try_from(name.len()).expect("scope names are at most 255 bytes"));
@@ -215,7 +219,8 @@ fn put_scope(out: &mut Vec<u8>, scope: &Scope) {
 }
 
 /// The canonical fork field shared by the root and segment encodings:
-/// u8 0, or 1 then parent u128, at u64, image 32 bytes.
+/// u8 0, or 1 then parent u128, at u64, image 32 bytes, and the cap: u8 0,
+/// or 1 then the i64 big-endian (two's complement).
 pub fn put_fork(out: &mut Vec<u8>, fork: &Option<ForkBasis>) {
     match fork {
         None => out.push(0),
@@ -224,6 +229,13 @@ pub fn put_fork(out: &mut Vec<u8>, fork: &Option<ForkBasis>) {
             out.extend_from_slice(&basis.parent.0.to_be_bytes());
             out.extend_from_slice(&basis.at.0.to_be_bytes());
             out.extend_from_slice(&basis.image);
+            match basis.cap {
+                None => out.push(0),
+                Some(cap) => {
+                    out.push(1);
+                    out.extend_from_slice(&cap.to_be_bytes());
+                }
+            }
         }
     }
 }
@@ -274,6 +286,11 @@ impl<'a> Input<'a> {
                 parent: StreamId(self.u128()?),
                 at: Lsn(self.u64()?),
                 image: self.array()?,
+                cap: match self.u8()? {
+                    0 => None,
+                    1 => Some(i64::from_be_bytes(self.array()?)),
+                    _ => return None,
+                },
             })),
             _ => None,
         }
@@ -306,8 +323,8 @@ impl Genesis {
     /// reader scope (each cell and pool as a u8 length and UTF-8 bytes),
     /// quota (u64), quiet (u64), share (u128), read fanout (u16), max record
     /// (u32), max batch (u32), durability (u8: 0 Quorum, 1 Archived), fork
-    /// (u8 0, or 1 then parent u128, at u64, image 32 bytes). Integers are
-    /// big-endian.
+    /// (u8 0, or 1 then parent u128, at u64, image 32 bytes and the cap: u8
+    /// 0, or 1 then an i64 in two's complement). Integers are big-endian.
     pub fn bytes(&self) -> Vec<u8> {
         let spec = &self.spec;
         let mut out = GENESIS_TAG.to_vec();
