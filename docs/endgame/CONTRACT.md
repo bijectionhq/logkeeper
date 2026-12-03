@@ -1,6 +1,7 @@
 # The Logkeeper ↔ RTDB contract (r4)
 
-2026-12-03, revision 4 (phase 4: epoch keys, keeper hints, paced reseal). It follows `SPEC-r4-authority.md` (SPEC r4), which
+2026-12-03, revision 5 (the history-proof anchor and fence certificates;
+revision 4: epoch keys, keeper hints, paced reseal). It follows `SPEC-r4-authority.md` (SPEC r4), which
 governs it. This is the interface the RTDB adapter codes against:
 `journal_contract::next::log` (`contract/src/next/log/mod.rs`). Logkeeper
 implements it as `logkeeper::stream::log::Log`. The contract crate
@@ -17,15 +18,21 @@ is no compatibility path.
   (`If-Match`/`If-None-Match`). Its value is a `Versioned<Head>`.
   - `Head::Hot{segment, writer, genesis}`: awake. One segment, one
     writer.
-  - `Head::Cold{root, through, last_masking}`: parked. No keeper holds
-    anything. `root` is opaque bytes (RTDB's `RootRef`/`ForkRoot`, which
-    carry the fork basis and its cap). The image is exact at `through`.
-  - `Head::End{end, root, successor, lost, last_masking}`: terminal.
+  - `Head::Cold{root, through, chain, sealed, last_masking}`: parked. No
+    keeper holds anything. `root` is opaque bytes (RTDB's
+    `RootRef`/`ForkRoot`, which carry the fork basis and its cap). The image
+    is exact at `through`. `chain` is the history's chain digest at
+    `through` (§5). `sealed` is the segment a park from Hot fenced, with its
+    fence certificate (§5); `None` after `create`, a cold re-root, or an
+    `adopt` without one.
+  - `Head::End{end, root, chain, sealed, successor, lost, last_masking}`:
+    terminal. `chain` is the chain digest at `end`.
 - A **segment** has a fixed writer key, a fresh Ed25519 `segment_key`, and
-  `MEMBERS = 3` keepers, one per zone. `QUORUM = 2`. Its `SegmentGenesis`
-  names `base`, `predecessor` (`Empty`, `Root{digest, through}`, or
-  `Segment{id, end, members, chain, seal}`) and `masking_base`. The id is
-  the digest of the genesis.
+  `MEMBERS = 3` keepers, one per zone. `QUORUM = 2`. Each `Member{keeper,
+  zone, key}` names the keeper's Ed25519 fence key. Its `SegmentGenesis`
+  names `base`, `predecessor` (`Empty`, `Root{digest, through, chain}`, or
+  `Segment{id, end, members, chain, seal, fence}`) and `masking_base`. The
+  id is the digest of the genesis.
 - **Positions** (`Lsn`) run on across segments: `base = E + 1` of the
   predecessor.
 - **The only authority act is `seal`.** If the head is Hot, `seal`:
@@ -42,8 +49,8 @@ is no compatibility path.
   it in clear, binds it into the leaf digest, and never learns what it
   means.
 - The leaf digest is
-  `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖ bytes)`. It equals
-  `journal_history::attest::record_digest`.
+  `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖ bytes)`
+  (`next::log::leaf_digest`, `journal_history::record_digest`).
 - `last_masking` is the highest masking position at or below a cut. It is
   reported by:
   - `Query.last_masking`;
@@ -55,18 +62,19 @@ is no compatibility path.
 | Call | Who | Meaning |
 | --- | --- | --- |
 | `head(db)` | anyone in scope | A strongly consistent register read. `None` if never created. |
-| `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, last_masking: 0}`. `Exists` otherwise. |
-| `adopt(db, root, through, last_masking)` | anyone in scope | Create-only `Cold{root, through, last_masking}`. Used for a pool move's successor (from the old `End`) or a fork. |
-| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise); from Cold, it must move strictly forward (`StaleRoot`). `Next::End{root, successor, lost, evidence}`: terminal; `lost` requires `LossEvidence` covering a lost quorum. |
+| `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, chain: EMPTY_CHAIN, sealed: None, last_masking: 0}`. `Exists` otherwise. |
+| `adopt(db, root, through, chain, sealed, last_masking)` | anyone in scope | Create-only `Cold{root, through, chain, sealed, last_masking}`. Used for a pool move's successor (from the old `End`: its `end`, `chain` and `sealed`) or a fork (`sealed: None`). A `sealed` certificate that does not admit `through` and `chain` is refused (`InvalidFence`). |
+| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, chain, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise) and `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise); from Cold, it must move strictly forward (`StaleRoot`) and `chain` is the caller's. `Next::End{root, successor, lost, evidence}`: terminal; `lost` requires `LossEvidence` covering a lost quorum. The seal fills in `sealed` and `End.chain`. |
 | `append(segment, at, records)` | the segment's writer, after its own CAS | Returns `Appended{end, witnessed}` once a quorum holds the batch. Refusals: `Gap{accepted}` if `at` is not next; `Fenced`; `Expired`. |
 | `query(segment)` | anyone in scope | `Query{fenced, target, commit, last_masking}`, from all three members, preferring an all-unfenced quorum. |
 | `fresh(db)` | anyone in scope | The fresh-read loop (§4). |
 | `read(segment, from, max)` | anyone in scope | `Page{records, committed, sealed}`. Only committed records. `Trimmed{floor}` below the trim floor. |
 | `predecessor(segment)`, `genesis(id, members)` | anyone in scope | Walk older segments. `None` after a root. |
-| `fence(segment)` | anyone in scope | Fence a quorum, recover `E`, re-replicate it to a quorum. A non-writer gets `NotSilent{remaining_ms}` until the writer has been silent for `q` at a keeper. |
+| `fence(segment)` | anyone in scope | Fence a quorum, recover `E`, re-replicate it to a quorum. Returns the quorum's `FenceCertificate`; `E` is its `end()`. A non-writer gets `NotSilent{remaining_ms}` until the writer has been silent for `q` at a keeper. |
 | `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. |
 | `reseal(db)`, `needs_reseal(segment)` | writer | Self-seal onto a fresh segment when a member fenced, expired or lost the old one. |
 | `drop_segment(segment)` | anyone in scope | Hygiene. Refused (`NotFenced`, `Needed{through}`) unless `drop_admitted` holds (§5). |
+| `feed(db, from, max)` | anyone in scope | A change feed's next step (default `feed_via`): `Feed::Records{records, committed}` from the segment chain, or `Feed::History{floor}`: positions at or below `floor` are no longer on keepers; read them from the write-batch history (RTDB's roots). |
 
 ## 4. Fresh reads (T2, SPEC r4 §4)
 
@@ -94,13 +102,40 @@ is no compatibility path.
   - A successor's `Predecessor::Segment` binds `E` to the old writer's
     seal and chain at `E`. The new writer refuses (`Corrupted`) a
     genesis whose `E` is below a signed commit it can read from a quorum.
+- **Fence certificates** (SPEC r4 §7.1 step 6). Batch seals do not
+  protect `E` on their own. Each keeper signs its `Fenced` reply with its
+  fence key: `SignedFenced{keeper, accepted, chain, signature}` over
+  `"logkeeper/fenced/v1\0" ‖ segment ‖ keeper ‖ accepted ‖ chain`, where
+  `chain` is its chain digest at `accepted`. A `FenceCertificate{replies}`
+  from a quorum fixes `E = max accepted` and the chain there.
+  - Every next value carries it: `Predecessor::Segment.fence`, and
+    `sealed: SealedEnd{genesis, certificate}` in `Head::Cold`, `Head::End`
+    and `adopt`.
+  - A seal refuses to record any other `E` or chain. The successor
+    writer, a waker of a Cold head, the pool-move receiver (`adopt`) and
+    history-proof verifiers check it: distinct members, signatures under
+    their `Member.key`, a quorum, `E` and chain equal to the max reply's.
+    Otherwise `InvalidFence`.
+  - A declared loss carries the answering minority's certificate (fewer
+    than a quorum) with `E = base − 1` and the base chain. A quorum
+    certificate never admits a loss.
+  - Keepers load their fence key from `Config.fence_key` (PKCS#8 Ed25519;
+    default `<data>/fence.key`, created at first start), print the public
+    half, and advertise it in `KeeperHint.fence_key`. A configured keeper
+    names it as `fence_key` (64 hex digits).
+- **Chain digests at roots.** `Head::Cold.chain` is the history's chain
+  digest at `through`; `End.chain` at `end`; a wake copies it into
+  `Predecessor::Root.chain`. A segment's chain starts at
+  `chain_base(id)`, and the id commits to its predecessor's chain, so the
+  chain runs on through the whole history. `chain_fold(start, records)`
+  computes it.
 - **Keeper-witnessed time.** `Appended.witnessed` is a
   `TimeWitness{lo, hi, acks: Vec<(KeeperId, i64)>}`: each acking keeper's
   wall clock, in µs since the Unix epoch, when it accepted the batch.
   `lo`/`hi` are the minimum and maximum. It is a witness only. Keepers never
   refuse, reorder or delay on it. An empty batch has no witness.
-- **`End` carries `last_masking`**, so a pool move's successor adopts it
-  (`adopt(…, end, last_masking)`).
+- **`End` carries `last_masking`**, `chain` and `sealed`, so a pool move's
+  successor adopts them (`adopt(…, end, chain, sealed, last_masking)`).
 - **Keeper expiry.** A segment with zero records and no append since
   genesis for the expiry period (default 6 h, at least 60 × `q`) is dropped
   by its keepers to a tombstone `{fenced, accepted: base − 1}`.
@@ -122,7 +157,9 @@ is no compatibility path.
 `Fenced`, `NotWriter`, `NotSilent{remaining_ms}`, `NotInScope`,
 `Gap{accepted}`, `Full`, `NotFound`, `Exists`, `FormatUnsupported`,
 `Moved{current}`, `Ended`, `TailBeyondRoot{end}`, `RootBeyondTail{end}`,
-`UnprovenLoss`, `StaleRoot{through}`, `Trimmed{floor}`, `NotFenced`,
+`UnprovenLoss`, `StaleRoot{through}`, `ChainMismatch{chain}` (a park's
+chain is not the recovered one, `chain`), `InvalidFence` (a fence
+certificate does not admit the recorded end), `Trimmed{floor}`, `NotFenced`,
 `Needed{through}`, `Expired`, `TooLarge{max}`, `Punctured` (every member
 that answered holds those records only under a forgotten epoch key: read
 them from the roots), `Busy` (throttled; retry),
@@ -131,14 +168,10 @@ effect), `Corrupted`.
 
 ## 7. Logkeeper-only surface
 
-- `Log::feed(db, from, max) -> Feed`:
-  - `Records{records, committed}` from the segment chain;
-  - `History{floor}`: positions at or below `floor` are no longer on
-    keepers. Read them from the write-batch history (RTDB's roots).
 - `NodeConfig` is the node's configuration. Its fields: cell, pool,
   `registers` (`s3://bucket`), `quiet_ms`, `beacon_interval_ms`,
   `delay_bound_ms` (beacons ≤ (q − d_max)/2), `keepers` (configured: id,
-  zone, address), `keeper_hints`, certificate, key and CA.
+  zone, address, fence_key), `keeper_hints`, certificate, key and CA.
   `NodeConfig::connect()` gives a `Log` and, with `keeper_hints`, a
   `KeeperDirectory` whose `refresh(&log)` the node runs periodically.
 - **Keeper selection** (SPEC r4 §5.4). Keepers advertise
@@ -170,7 +203,7 @@ effect), `Corrupted`.
   forgotten key is usable for at most one `L_key` in all. `day` is
   days since the Unix epoch by the keeper's clock. `forget_epoch` deletes
   the key for every keeper of the scope; Logkeeper calls it only once every
-  live keeper hint of the cell reports the day gone (§8).
+  live keeper hint of the cell reports the day gone (§9).
   The keeper is served with `transport::Config::serve_with_keys(…, keys)`.
 - **Q20.** `Log::oldest_epoch_held(segment)` is the oldest epoch of a
   record this writer appended and has not trimmed. A writer whose answer is
@@ -182,11 +215,71 @@ effect), `Corrupted`.
   with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
-  JSONL (header `{"version":4}`, one `Call` per line), and checks it
+  JSONL (header `{"version":5}`, one `Call` per line), and checks it
   (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
   `contract/replay` (`contract-check`) checks an export from stdin.
 
-## 8. Known gaps
+## 8. History proofs (r4)
+
+`journal_history::proof::InclusionProof` shows that a record is in a
+database's history. It is checked against the current head, read by a
+strongly consistent GET: `proof.verify(&db, &head) -> Result<Verified,
+ProofError>`.
+
+**The anchor** is the head value:
+
+- `Hot`: its genesis, and through it the walk;
+- `Cold`: the root's `chain` at `through` (and its `sealed` certificate,
+  when present);
+- `End` with a root: `chain` at `end` (and `sealed`). An `End` without a
+  root anchors nothing (`NoAnchor`).
+
+**The walk.** Each genesis carries its predecessor: `Segment{id, end,
+chain, seal, fence}` or `Root{digest, through, chain}`. A segment id is the
+digest of its genesis, so the head's genesis authenticates every older
+genesis the proof supplies. Each `Segment` link must satisfy its fence
+certificate against the older genesis (`ProofError::Fence`).
+
+**A proof of record `p` in segment `S` is valid iff:**
+
+- (a) `S`'s writer sealed it: the steps from `p` reach a `BatchSeal` of
+  `S` with that seal's `last` and `chain`, and the seal verifies under
+  `S`'s genesis `segment_key` (the key `genesis.writer` made for `S`);
+  and
+- (b) either
+  - `Anchor::Segment`: the walk from the head reaches `S`, and `p ≤ E(S)`
+    when `S` is not the head's own segment; or
+  - `Anchor::Root`: the walk reaches a root (the head's own `Cold`/`End`
+    root, or a `Predecessor::Root` on the walk), `p ≤ through`, and the
+    chain from `p` reaches the root's `chain` at `through`. Only a root the
+    head reaches counts: a root no head names (a losing parker's, or one
+    abandoned before its CAS) vouches for nothing.
+
+**Format** (`logkeeper/proof/v1`, big-endian):
+
+| Field | Bytes |
+| --- | --- |
+| tag | `"logkeeper/proof/v1\0"` |
+| `position` | u64 |
+| `record` | masking u8, then u32 length and bytes |
+| `segment` | `S`'s genesis, u32 length and canonical bytes |
+| `before` | 32: `S`'s chain digest at `p − 1` |
+| `seal` | 112: `S`'s writer's `BatchSeal` with `last ≥ p` |
+| `steps` | u32 count; each u8 0 and a 32-byte leaf digest, or u8 1 and a genesis (u32 length and bytes): the next segment, whose predecessor ends at the current position with the current chain |
+| `walk` | u32 count; each a genesis (u32 length and bytes): the geneses below the head's, newest first |
+| `anchor` | u8: 0 `Segment`, 1 `Root` |
+
+Leaf digests are the masking-bound record digests (§2), so a flipped
+masking bit breaks the chain. A root-anchored proof of a record in an
+older segment crosses segments by `Step::Genesis` hops. Its size grows
+with the distance from `p` to `through`.
+
+**Errors** (`ProofError`): `Encoding`, `Genesis` (another database, or
+malformed), `Seal` (a forged seal, or another writer's), `Chain` (the steps
+reach neither the seal's nor the root's chain), `Unreachable` (the head's
+walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Fence`, `NoAnchor`.
+
+## 9. Known gaps
 
 - **U18 key retirement is covered by epoch keys** (phase 4, SPEC r4
   §2.9). Keepers seal every stored record under the daily epoch key of its
@@ -199,6 +292,11 @@ effect), `Corrupted`.
   expired (dead or partitioned) does not block; records it still holds of
   that day are root-covered if their writer kept Q20, and are otherwise
   lost with that keeper, as with any member loss.
-- The history proofs (`journal-history::attest`) verify archived rev-3
-  histories under a roster anchor. r4 has no roster, so they have no r4
-  trust anchor yet (IMPLEMENTATION §5).
+- **History proofs over a cold re-root.** A cold re-root (`Cold → Cold`,
+  a catalog-only fold) moves `through` with no fence. Its `chain` is the
+  caller's statement, and `sealed` is `None`. Proofs anchored on such a
+  root trust RTDB's chain.
+- **Proofs of the hot segment's tail.** A record a writer sealed but that
+  reached only a minority verifies under `Anchor::Segment` while its
+  segment is the head's. After a failover records `E < p`, it no longer
+  verifies. A verifier that needs permanence waits for `p ≤ seal.commit`.
