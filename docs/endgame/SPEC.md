@@ -192,7 +192,8 @@ Revision is not a filter. An optional weight by the utilization in the member it
 | `name#<name>` | Table | `{inc, state, pool, cell, lineage}`; state ∈ `Creating(inc)`, `Live(inc)`, `Dropping(inc)`, `Restoring{from, to, cut, lost?}`, `Moving{inc, from_pool, to_pool}`, `Dropped` | Lifecycle operations | Version, plus the transitions of T7 | **Authority for names** (T7) |
 | `ledger` of `<inc>` | Register object under `data/<domain>/`, keyed by `<inc>` | Grants (signed by the tenure key), settlements, roots: sessions, `Hold`s, `Fork` edges, own `foreign_refs` (`A3:395-445`) | The holder for grants and its own `foreign_refs`; readers, workers and caches for their sessions | Provider version | **Safety state for collection** (T4) |
 | `route#<pool>#<inc>` | Table | `{epoch, node, zone, state: Awake \| Parked, quarantine?}` | The node holding the newest epoch of `inc` | `epoch ≥ stored.epoch` | Hint |
-| `member#<pool>#<node-id>` | Table | `{zone, addr, revision, formats, state: Serving \| Draining, utilization, expires_at}`, TTL | That node | Its own key | Hint |
+| `member#<pool>#<node-id>` | Table | `{role: node \| worker, zone, addr, revision, formats, state: Serving \| Draining, utilization, expires_at}`, TTL | That node | Its own key | Hint |
+| `worker#<domain>#<node-id>` | Table | The worker's member item, TTL. Lets a domain's collector be elected by rank across all its worker pools | That worker | Its own key | Hint (election is a load hint; `collect` is duplicate-safe) |
 | `due#<domain>#<bucket>#<inc>#<kind>` | Table | `{obligation, due_at}` | The holder that arms it, or the lifecycle handler that writes the intent | Create; delete on clear | Hint (timeliness only, EA15) |
 | archive `hint` | Register object (`A2:274`) | Newest witnessed segment's genesis and base | Keepers | Provider version | Hint |
 
