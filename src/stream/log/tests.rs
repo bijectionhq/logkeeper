@@ -8,7 +8,7 @@ use bytes::Bytes;
 use journal_contract::conformance::log::{LogHarness, run};
 use journal_contract::next::log::{
     Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, LossEvidence, Lsn, Next, NodeId, PoolId,
-    Predecessor, Record, SegmentRef, Versioned,
+    Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
 use super::keeper::{SegReply, SegRequest};
@@ -530,9 +530,11 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     );
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
+    let chain = chain_fold(chain_base(segment.id), &[rec(b"a"), rec(b"timed-out")]);
     let park = |through| Next::Cold {
         root: Bytes::from_static(b"root@1"),
         through: Lsn(through),
+        chain,
         last_masking: Lsn(0),
     };
     assert_eq!(
@@ -919,6 +921,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
             Next::Cold {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
+                chain: chain_fold(chain_base(s2.id), &[rec(b"c")]),
                 last_masking: Lsn(0),
             },
         )
@@ -984,6 +987,7 @@ async fn an_exported_history_replays_and_checks() {
             Next::Cold {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
+                chain: chain_fold(chain_base(s2.id), &[rec(b"c")]),
                 last_masking: Lsn(0),
             },
         )

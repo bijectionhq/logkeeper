@@ -18,7 +18,7 @@ use bytes::Bytes;
 use super::{
     Appended, BoxFuture, Fresh, drop_admitted, TimeWitness, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
     LogResult, Lsn, Member, Next, NodeId, Page, PoolId, Predecessor, Query, Record, SegmentGenesis,
-    SegmentId, SegmentRef, Versioned, root_digest,
+    SegmentId, SegmentRef, Versioned, root_digest, Digest32, EMPTY_CHAIN,
 };
 
 struct Segment {
@@ -37,12 +37,8 @@ impl Segment {
     }
 
     /// The chain digest at the end.
-    fn chain(&self, id: SegmentId) -> super::Digest32 {
-        self.records
-            .iter()
-            .fold(super::chain_base(id), |chain, record| {
-                super::chain_step(&chain, record)
-            })
+    fn chain(&self, id: SegmentId) -> Digest32 {
+        super::chain_fold(super::chain_base(id), &self.records)
     }
 
     fn last_masking(&self, through: Lsn) -> Lsn {
@@ -170,7 +166,7 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        self.adopt(db, root, Lsn(0), Lsn(0))
+        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, Lsn(0))
     }
 
     fn adopt<'a>(
@@ -178,6 +174,7 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         root: Bytes,
         through: Lsn,
+        chain: Digest32,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
         Box::pin(async move {
@@ -189,6 +186,7 @@ impl LogApi for MemoryLog {
             let value = Head::Cold {
                 root,
                 through,
+                chain,
                 last_masking: last_masking.min(through),
             };
             world.heads.insert(db.clone(), (value.clone(), 1));
@@ -218,18 +216,21 @@ impl LogApi for MemoryLog {
                 });
             }
             // 1. Fence and recover.
-            let (end, masking, previous) = match &current {
+            let (end, masking, recovered, previous) = match &current {
                 Head::End { .. } => return Err(LogError::Ended),
                 Head::Cold {
                     through,
                     last_masking,
                     root,
+                    chain,
                 } => (
                     *through,
                     *last_masking,
+                    *chain,
                     Predecessor::Root {
                         digest: root_digest(root),
                         through: *through,
+                        chain: *chain,
                     },
                 ),
                 Head::Hot { genesis, .. } => {
@@ -250,6 +251,7 @@ impl LogApi for MemoryLog {
                     (
                         end,
                         masking,
+                        chain,
                         // The reference does not sign: its writer is
                         // trusted by construction.
                         Predecessor::Segment {
@@ -302,6 +304,7 @@ impl LogApi for MemoryLog {
                 Next::Cold {
                     root,
                     through,
+                    chain,
                     last_masking,
                 } => {
                     if matches!(current, Head::Hot { .. }) {
@@ -311,12 +314,16 @@ impl LogApi for MemoryLog {
                         if through > end {
                             return Err(LogError::RootBeyondTail { end });
                         }
+                        if chain != recovered {
+                            return Err(LogError::ChainMismatch { chain: recovered });
+                        }
                     } else if through <= end {
                         return Err(LogError::StaleRoot { through: end });
                     }
                     Head::Cold {
                         root,
                         through,
+                        chain,
                         last_masking: last_masking.max(masking).min(through),
                     }
                 }
@@ -335,6 +342,7 @@ impl LogApi for MemoryLog {
                             Head::Cold { root, .. } => Some(root.clone()),
                             _ => None,
                         }),
+                        chain: recovered,
                         successor,
                         lost,
                         last_masking: masking,

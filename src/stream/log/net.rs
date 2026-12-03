@@ -208,6 +208,13 @@ mod tests {
                 Next::Cold {
                     root: Bytes::from_static(b"r@2"),
                     through: Lsn(2),
+                    chain: journal_contract::next::log::chain_fold(
+                        journal_contract::next::log::chain_base(segment.id),
+                        &[
+                            Record::plain(Bytes::from_static(b"a")),
+                            Record::masking(Bytes::from_static(b"m")),
+                        ],
+                    ),
                     last_masking: Lsn(2),
                 },
             )

@@ -11,8 +11,8 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::next::log::{
-    DbRef, Fresh, Head, LogApi, LogError, LossEvidence, Lsn, Next, Predecessor, Record, SegmentRef,
-    Versioned,
+    DbRef, Digest32, EMPTY_CHAIN, Fresh, Head, LogApi, LogError, LossEvidence, Lsn, Next,
+    Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
 /// A source of handles for one world.
@@ -55,6 +55,11 @@ fn record(bytes: &'static [u8]) -> Record {
     Record::plain(Bytes::from_static(bytes))
 }
 
+/// The chain digest of `segment` after `records`, its records from `base`.
+fn chain_of(segment: &SegmentRef, records: &[Record]) -> Digest32 {
+    chain_fold(chain_base(segment.id), records)
+}
+
 fn hot(head: &Versioned<Head>) -> SegmentRef {
     match &head.value {
         Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
@@ -71,6 +76,7 @@ pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
         &created.value,
         Head::Cold {
             through: Lsn(0),
+            chain: EMPTY_CHAIN,
             last_masking: Lsn(0),
             ..
         }
@@ -109,6 +115,7 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
         segment.genesis.predecessor,
         Predecessor::Root {
             through: Lsn(0),
+            chain: EMPTY_CHAIN,
             ..
         }
     ));
@@ -277,12 +284,15 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     let segment = hot(&head);
-    log.append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
+    let records = [record(b"a"), record(b"b")];
+    log.append(&segment, Lsn(1), records.to_vec())
         .await
         .unwrap();
+    let chain = chain_of(&segment, &records);
     let park = |through| Next::Cold {
         root: Bytes::from_static(b"r1"),
         through: Lsn(through),
+        chain,
         last_masking: Lsn(0),
     };
     assert_eq!(
@@ -296,13 +306,30 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         log.seal(&db, head.version, park(3)).await,
         Err(LogError::RootBeyondTail { end: Lsn(2) })
     );
+    // The chain at `through` must be the recovered chain at `E`.
+    let wrong = chain_of(&segment, &records[..1]);
+    assert_eq!(
+        log.seal(
+            &db,
+            head.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r1"),
+                through: Lsn(2),
+                chain: wrong,
+                last_masking: Lsn(0),
+            },
+        )
+        .await,
+        Err(LogError::ChainMismatch { chain })
+    );
     let parked = log.seal(&db, head.version, park(2)).await.unwrap();
     assert!(matches!(
         parked.value,
         Head::Cold {
             through: Lsn(2),
+            chain: c,
             ..
-        }
+        } if c == chain
     ));
     // Wake again: positions continue at 3.
     let woke = log
@@ -316,6 +343,11 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     assert_eq!(hot(&woke).genesis.base, Lsn(3));
+    // The wake carries the root's chain into the genesis.
+    assert!(matches!(
+        hot(&woke).genesis.predecessor,
+        Predecessor::Root { through: Lsn(2), chain: c, .. } if c == chain
+    ));
 }
 
 /// T2's premise: after a fence, a query reports fenced and appends refuse.
@@ -451,17 +483,14 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     let segment = hot(&head);
-    log.append(
-        &segment,
-        Lsn(1),
-        vec![
-            record(b"a"),
-            Record::masking(Bytes::from_static(b"erase")),
-            record(b"c"),
-        ],
-    )
-    .await
-    .unwrap();
+    let records = vec![
+        record(b"a"),
+        Record::masking(Bytes::from_static(b"erase")),
+        record(b"c"),
+    ];
+    log.append(&segment, Lsn(1), records.clone())
+        .await
+        .unwrap();
     assert_eq!(log.query(&segment).await.unwrap().last_masking, Lsn(2));
     let parked = log
         .seal(
@@ -470,6 +499,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
             Next::Cold {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(3),
+                chain: chain_of(&segment, &records),
                 last_masking: Lsn(0),
             },
         )
@@ -511,7 +541,8 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    log.append(&hot(&woke), Lsn(1), vec![record(b"a"), record(b"b")])
+    let records = [record(b"a"), record(b"b")];
+    log.append(&hot(&woke), Lsn(1), records.to_vec())
         .await
         .unwrap();
     let parked = log
@@ -521,14 +552,17 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
             Next::Cold {
                 root: Bytes::from_static(b"r@2"),
                 through: Lsn(2),
+                chain: chain_of(&hot(&woke), &records),
                 last_masking: Lsn(0),
             },
         )
         .await
         .unwrap();
+    // From Cold the chain is the caller's to state (the root is opaque).
     let reroot = |through| Next::Cold {
         root: Bytes::from_static(b"restored"),
         through: Lsn(through),
+        chain: [9; 32],
         last_masking: Lsn(through),
     };
     for stale in [1, 2] {
@@ -563,6 +597,7 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
         segment.genesis.predecessor,
         Predecessor::Root {
             through: Lsn(3),
+            chain: [9, ..],
             ..
         }
     ));
@@ -584,12 +619,9 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
+    let records = [Record::masking(Bytes::from_static(b"a"))];
     let appended = log
-        .append(
-            &hot(&woke),
-            Lsn(1),
-            vec![Record::masking(Bytes::from_static(b"a"))],
-        )
+        .append(&hot(&woke), Lsn(1), records.to_vec())
         .await
         .unwrap();
     assert_eq!(appended.end, Lsn(1));
@@ -608,16 +640,18 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    let (root, end, last_masking) = match moved.value {
+    let (root, end, chain, last_masking) = match moved.value {
         Head::End {
             root: Some(root),
             end,
+            chain,
             last_masking,
             ..
-        } => (root, end, last_masking),
+        } => (root, end, chain, last_masking),
         other => panic!("expected End with a root, got {other:?}"),
     };
     assert_eq!(end, Lsn(1));
+    assert_eq!(chain, chain_of(&hot(&woke), &records), "End carries the chain at E");
     assert_eq!(
         last_masking,
         Lsn(1),
@@ -625,19 +659,20 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
     );
     let target = harness.db(211);
     let adopted = log
-        .adopt(&target, root.clone(), end, last_masking)
+        .adopt(&target, root.clone(), end, chain, last_masking)
         .await
         .unwrap();
     assert!(matches!(
         adopted.value,
         Head::Cold {
             through: Lsn(1),
+            chain: c,
             last_masking: Lsn(1),
             ..
-        }
+        } if c == chain
     ));
     assert_eq!(
-        log.adopt(&target, root, end, last_masking).await,
+        log.adopt(&target, root, end, chain, last_masking).await,
         Err(LogError::Exists)
     );
     // A cold drop records the current root.
@@ -658,10 +693,13 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    assert!(matches!(dropped.value, Head::End { root: Some(ref r), .. } if r.as_ref() == b"keep"));
+    assert!(matches!(
+        dropped.value,
+        Head::End { root: Some(ref r), chain: EMPTY_CHAIN, .. } if r.as_ref() == b"keep"
+    ));
     // From Cold, End carries the root's last_masking.
     let parked = log
-        .adopt(&harness.db(213), Bytes::from_static(b"m"), Lsn(5), Lsn(3))
+        .adopt(&harness.db(213), Bytes::from_static(b"m"), Lsn(5), [8; 32], Lsn(3))
         .await
         .unwrap();
     let ended = log
@@ -681,6 +719,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         ended.value,
         Head::End {
             end: Lsn(5),
+            chain: [8, ..],
             last_masking: Lsn(3),
             ..
         }
@@ -865,6 +904,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
             Next::Cold {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
+                chain: chain_of(&s2, &[record(b"c")]),
                 last_masking: Lsn(0),
             },
         )
@@ -922,6 +962,7 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
         Next::Cold {
             root: Bytes::from_static(b"r2"),
             through: Lsn(2),
+            chain: chain_of(&s2, &[record(b"b")]),
             last_masking: Lsn(0),
         },
     )

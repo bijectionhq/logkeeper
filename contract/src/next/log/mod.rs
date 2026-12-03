@@ -33,7 +33,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 2;
+pub const LOG_FORMAT: u16 = 3;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -69,7 +69,7 @@ pub struct Member {
     pub zone: String,
 }
 
-/// A segment's id: `SHA-256("logkeeper/segment/v6" ‖ canonical genesis)`,
+/// A segment's id: `SHA-256("logkeeper/segment/v7" ‖ canonical genesis)`,
 /// first 16 bytes. It commits to every field of the genesis.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,8 +88,14 @@ pub enum Predecessor {
     /// The first segment of a database woken from `Cold{empty}`.
     Empty,
     /// A parked root: `base = through + 1`. `digest` is SHA-256 of the root
-    /// reference bytes.
-    Root { digest: [u8; 32], through: Lsn },
+    /// reference bytes, and `chain` the history's chain digest at `through`
+    /// (the root's, from `Head::Cold.chain`), so the chain runs on through
+    /// every wake.
+    Root {
+        digest: [u8; 32],
+        through: Lsn,
+        chain: Digest32,
+    },
     /// A sealed segment with its recorded end: `base = end + 1`. Its members
     /// let a reader of the old segment find it. `chain` is the predecessor's
     /// chain digest at `end`, and `seal` the predecessor writer's signature
@@ -132,7 +138,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v6\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v7\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -210,7 +216,8 @@ pub fn put_db(out: &mut Vec<u8>, db: &DbRef) {
 impl SegmentGenesis {
     /// Canonical bytes (big-endian): format u16, db, writer 32 bytes,
     /// writer node u128, segment key 32 bytes, base u64, predecessor (u8 0
-    /// Empty | 1 digest 32 bytes, through u64 | 2 id u128, end u64, members,
+    /// Empty | 1 digest 32 bytes, through u64, chain 32 bytes | 2 id u128,
+    /// end u64, members,
     /// chain 32 bytes, seal u8 0 | 1 and its 112 bytes), members (u8 count;
     /// keeper u128, zone u8 length and UTF-8), masking base u64, nonce u128.
     pub fn bytes(&self) -> Vec<u8> {
@@ -223,10 +230,15 @@ impl SegmentGenesis {
         out.extend_from_slice(&self.base.0.to_be_bytes());
         match &self.predecessor {
             Predecessor::Empty => out.push(0),
-            Predecessor::Root { digest, through } => {
+            Predecessor::Root {
+                digest,
+                through,
+                chain,
+            } => {
                 out.push(1);
                 out.extend_from_slice(digest);
                 out.extend_from_slice(&through.0.to_be_bytes());
+                out.extend_from_slice(chain);
             }
             Predecessor::Segment {
                 id,
@@ -275,6 +287,7 @@ impl SegmentGenesis {
                 1 => Predecessor::Root {
                     digest: input.array()?,
                     through: Lsn(input.u64()?),
+                    chain: input.array()?,
                 },
                 2 => Predecessor::Segment {
                     id: SegmentId(input.u128()?),
@@ -439,6 +452,17 @@ pub fn chain_base(segment: SegmentId) -> Digest32 {
     hasher.finalize().into()
 }
 
+/// The chain digest of the empty history (`Head::Cold.chain` after
+/// `create`, `through = 0`). No chain step yields it.
+pub const EMPTY_CHAIN: Digest32 = [0; 32];
+
+/// The chain digest after `records`, laid in order after `start`.
+pub fn chain_fold<'a>(start: Digest32, records: impl IntoIterator<Item = &'a Record>) -> Digest32 {
+    records
+        .into_iter()
+        .fold(start, |chain, record| chain_step(&chain, record))
+}
+
 /// The chain digest at `p` from the one at `p − 1` and the record at `p`:
 /// `SHA-256(chain(p − 1) ‖ leaf_digest(record))`.
 pub fn chain_step(previous: &Digest32, record: &Record) -> Digest32 {
@@ -528,9 +552,14 @@ pub enum Head {
     /// opaque root reference (RTDB's `RootRef` or `ForkRoot`, which carries
     /// a fork's `ForkBasis` and its cap); the image is exact at `through`,
     /// and `last_masking` is the history's at `through` (Q17).
+    ///
+    /// `chain` is the history's chain digest at `through`: the trust anchor
+    /// of history proofs below the root (CONTRACT §8). A park from `Hot`
+    /// checks it against the recovered chain at `E`.
     Cold {
         root: Bytes,
         through: Lsn,
+        chain: Digest32,
         last_masking: Lsn,
     },
     /// Terminal. `end` is the recorded end of the history. `root`, when
@@ -543,9 +572,15 @@ pub enum Head {
     /// `last_masking` is the history's at `end` (the recovered segment's,
     /// or the parked root's), so a pool move's successor `adopt`s it and
     /// the exact-cut fast path survives the move.
+    ///
+    /// `chain` is the history's chain digest at `end` (the recovered
+    /// segment's, the parked root's, or the segment's base chain on a
+    /// declared loss). History proofs anchor on it only when `root` is
+    /// present.
     End {
         end: Lsn,
         root: Option<Bytes>,
+        chain: Digest32,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
         last_masking: Lsn,
@@ -600,7 +635,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v2\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v3\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -610,9 +645,9 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 impl HeadRecord {
     /// Tag, format u16, db, version u64, nonce u128, then the value: u8 1
     /// Hot (genesis u32-length-prefixed, writer 32 bytes), 2 Cold (root
-    /// u32-length-prefixed, through u64, last masking u64), 3 End (end u64,
-    /// root u8 0 | 1 u32-length-prefixed, successor u8 0 | 1 pool and db u128, lost u8,
-    /// last masking u64).
+    /// u32-length-prefixed, through u64, chain 32 bytes, last masking u64),
+    /// 3 End (end u64, root u8 0 | 1 u32-length-prefixed, chain 32 bytes,
+    /// successor u8 0 | 1 pool and db u128, lost u8, last masking u64).
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = HEAD_TAG.to_vec();
         out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
@@ -630,16 +665,19 @@ impl HeadRecord {
             Head::Cold {
                 root,
                 through,
+                chain,
                 last_masking,
             } => {
                 out.push(2);
                 put_bytes(&mut out, root);
                 out.extend_from_slice(&through.0.to_be_bytes());
+                out.extend_from_slice(chain);
                 out.extend_from_slice(&last_masking.0.to_be_bytes());
             }
             Head::End {
                 end,
                 root,
+                chain,
                 successor,
                 lost,
                 last_masking,
@@ -653,6 +691,7 @@ impl HeadRecord {
                         put_bytes(&mut out, root);
                     }
                 }
+                out.extend_from_slice(chain);
                 match successor {
                     None => out.push(0),
                     Some((pool, db)) => {
@@ -693,6 +732,7 @@ impl HeadRecord {
                 Head::Cold {
                     root: Bytes::copy_from_slice(input.take(len)?),
                     through: Lsn(input.u64()?),
+                    chain: input.array()?,
                     last_masking: Lsn(input.u64()?),
                 }
             }
@@ -706,6 +746,7 @@ impl HeadRecord {
                     }
                     _ => return None,
                 },
+                chain: input.array()?,
                 successor: match input.u8()? {
                     0 => None,
                     1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
@@ -758,9 +799,15 @@ pub enum Next {
     ///
     /// `last_masking` is the history's at `through`; the register keeps the
     /// larger of it and what recovery found (Q17).
+    ///
+    /// `chain` is the history's chain digest at `through`. From `Hot` it
+    /// must equal the recovered chain at `E` (`ChainMismatch{chain}`
+    /// otherwise, carrying the recovered one); from `Cold` the root bytes
+    /// are opaque, so it is the caller's to state.
     Cold {
         root: Bytes,
         through: Lsn,
+        chain: Digest32,
         last_masking: Lsn,
     },
     /// Terminal, with `end = E`. `root`, when given, must be the image
@@ -958,6 +1005,11 @@ pub enum LogError {
     StaleRoot {
         through: Lsn,
     },
+    /// Park from `Hot`: `Next::Cold.chain` is not the recovered chain digest
+    /// at `E`, which is `chain`.
+    ChainMismatch {
+        chain: Digest32,
+    },
     /// Below the segment's trim floor. `floor` is the highest trimmed
     /// position: the first readable one is `floor + 1`.
     Trimmed {
@@ -1019,7 +1071,8 @@ pub trait LogApi: Send + Sync {
     /// The head, by a strongly consistent read. `None` if never created.
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>>;
 
-    /// Creates the head as `Cold{root, through: 0, last_masking: 0}`,
+    /// Creates the head as `Cold{root, through: 0, chain: EMPTY_CHAIN,
+    /// last_masking: 0}`,
     /// create-only (`If-None-Match: *`). `Exists` if any head exists.
     fn create<'a>(
         &'a self,
@@ -1027,7 +1080,9 @@ pub trait LogApi: Send + Sync {
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
-    /// Creates the head as `Cold{root, through, last_masking}`, create-only:
+    /// Creates the head as `Cold{root, through, chain, last_masking}`,
+    /// create-only (`chain` is the history's chain digest at `through`, as
+    /// the old `End.chain` or the fork's parent cut records it):
     /// a pool move's successor rebuilt from the old pool's `End{root, end}`
     /// (`through = end`), or a fork (`root` is a `ForkRoot` covering its
     /// cut). `Exists` if a head is there, which a repair forward treats as
@@ -1037,6 +1092,7 @@ pub trait LogApi: Send + Sync {
         db: &'a DbRef,
         root: Bytes,
         through: Lsn,
+        chain: Digest32,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
@@ -1244,11 +1300,13 @@ mod tests {
             Head::Cold {
                 root: Bytes::from_static(b"root"),
                 through: Lsn(9),
+                chain: [3; 32],
                 last_masking: Lsn(4),
             },
             Head::End {
                 end: Lsn(9),
                 root: Some(Bytes::from_static(b"r")),
+                chain: [4; 32],
                 successor: Some((PoolId::new("q").unwrap(), DbId(3))),
                 lost: true,
                 last_masking: Lsn(7),
@@ -1256,6 +1314,7 @@ mod tests {
             Head::End {
                 end: Lsn(0),
                 root: None,
+                chain: EMPTY_CHAIN,
                 successor: None,
                 lost: false,
                 last_masking: Lsn(0),

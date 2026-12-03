@@ -39,7 +39,7 @@ use journal_contract::next::log::{
     Appended, BatchSeal, drop_admitted, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
     LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM,
     Query, Record, SegmentGenesis, SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base,
-    chain_step, root_digest,
+    chain_step, root_digest, EMPTY_CHAIN,
 };
 use journal_history::Signer;
 
@@ -467,7 +467,7 @@ impl Log {
 
     /// Creates `head = Cold{root, through: 0}` create-only.
     pub async fn create(&self, db: &DbRef, root: Bytes) -> LogResult<Versioned<Head>> {
-        self.adopt(db, root, Lsn(0), Lsn(0)).await
+        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, Lsn(0)).await
     }
 
     /// Creates `head = Cold{root, through, last_masking}` create-only: a pool
@@ -478,6 +478,7 @@ impl Log {
         db: &DbRef,
         root: Bytes,
         through: Lsn,
+        chain: Digest32,
         last_masking: Lsn,
     ) -> LogResult<Versioned<Head>> {
         self.scoped(db)?;
@@ -488,6 +489,7 @@ impl Log {
             head: Head::Cold {
                 root,
                 through,
+                chain,
                 last_masking: last_masking.min(through),
             },
         };
@@ -542,18 +544,21 @@ impl Log {
         // S1 to S4: fence and recover.
         let declared_loss = matches!(next, Next::End { lost: true, .. });
         let mut recovered = true;
-        let (end, masking, predecessor, hot) = match &current.head {
+        let (end, masking, recovered_chain, predecessor, hot) = match &current.head {
             Head::End { .. } => return Err(LogError::Ended),
             Head::Cold {
                 root,
                 through,
+                chain,
                 last_masking,
             } => (
                 *through,
                 *last_masking,
+                *chain,
                 Predecessor::Root {
                     digest: root_digest(root),
                     through: *through,
+                    chain: *chain,
                 },
                 None,
             ),
@@ -571,6 +576,7 @@ impl Log {
                     }) => (
                         end,
                         masking,
+                        chain,
                         Predecessor::Segment {
                             id: segment.id,
                             end,
@@ -586,6 +592,7 @@ impl Log {
                         (
                             segment.genesis.floor(),
                             segment.genesis.masking_base,
+                            chain_base(segment.id),
                             Predecessor::Empty,
                             Some(segment.clone()),
                         )
@@ -618,6 +625,7 @@ impl Log {
             Next::Cold {
                 root,
                 through,
+                chain,
                 last_masking,
             } => {
                 // S6, split: exact from Hot; strictly forward from Cold.
@@ -628,12 +636,20 @@ impl Log {
                     if through > end {
                         return Err(LogError::RootBeyondTail { end });
                     }
+                    // The root's chain is the recovered chain at `E`: the
+                    // anchor of history proofs below the root.
+                    if chain != recovered_chain {
+                        return Err(LogError::ChainMismatch {
+                            chain: recovered_chain,
+                        });
+                    }
                 } else if through <= end {
                     return Err(LogError::StaleRoot { through: end });
                 }
                 Head::Cold {
                     root,
                     through,
+                    chain,
                     last_masking: last_masking.max(masking).min(through),
                 }
             }
@@ -648,6 +664,7 @@ impl Log {
                     Head::Cold { root, .. } => Some(root.clone()),
                     _ => None,
                 }),
+                chain: recovered_chain,
                 successor,
                 lost,
                 // The recovered segment's, or the parked root's (`masking`
@@ -1689,9 +1706,10 @@ impl LogApi for Log {
         db: &'a DbRef,
         root: Bytes,
         through: Lsn,
+        chain: Digest32,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        Box::pin(Log::adopt(self, db, root, through, last_masking))
+        Box::pin(Log::adopt(self, db, root, through, chain, last_masking))
     }
 
     fn seal<'a>(
