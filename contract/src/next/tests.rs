@@ -1,4 +1,4 @@
-use super::{reference::REFERENCE_QUIET_MS, *};
+use super::*;
 use crate::test_support::{Scratch, block_on};
 use std::io::Write;
 
@@ -168,7 +168,7 @@ fn end_releases_a_waiting_reader_and_disables_new_waits() {
 
 #[test]
 fn guarded_writer_waits_for_recent_activity() {
-    for (requested_ms, early_ms) in [(1_000, 500), (20_000, REFERENCE_QUIET_MS)] {
+    for (requested_ms, admitted_ms) in [(1_000, 1_000), (20_000, crate::spec::REFERENCE_QUIET_MS)] {
         block_on(async move {
             let journal = MemoryJournal::default();
             let writer = journal.handle(identity());
@@ -191,9 +191,7 @@ fn guarded_writer_waits_for_recent_activity() {
                 writer.head(stream, Mode::Linearizable).await.unwrap().mine,
                 "a quiet refusal cannot fence the holder"
             );
-            tokio::time::advance(Duration::from_millis(early_ms)).await;
-            assert_eq!(next.seal(stream, Epoch(2), quiet).await, active);
-            tokio::time::advance(Duration::from_millis(requested_ms - early_ms - 1)).await;
+            tokio::time::advance(Duration::from_millis(admitted_ms - 1)).await;
             assert_eq!(next.seal(stream, Epoch(2), quiet).await, active);
             tokio::time::advance(Duration::from_millis(1)).await;
             assert_eq!(next.seal(stream, Epoch(2), quiet).await, Ok(Lsn(1)));

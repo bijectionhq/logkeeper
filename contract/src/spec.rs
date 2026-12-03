@@ -95,13 +95,18 @@ pub fn decide_seal(sealed: Option<(u64, u128)>, epoch: u64, proposal: u128) -> S
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == match guard_ms {
-        Some(ms) if competing && idle_ms < ms => Some(ms),
+        Some(ms) if competing && idle_ms < ms && idle_ms < genesis_quiet_ms => Some(ms),
         _ => None,
     }
 ))]
-pub(crate) fn guard_refusal(competing: bool, guard_ms: Option<u64>, idle_ms: u64) -> Option<u64> {
+pub(crate) fn guard_refusal(
+    competing: bool,
+    guard_ms: Option<u64>,
+    idle_ms: u64,
+    genesis_quiet_ms: u64,
+) -> Option<u64> {
     match guard_ms {
-        Some(ms) if competing && idle_ms < ms => Some(ms),
+        Some(ms) if competing && idle_ms < ms && idle_ms < genesis_quiet_ms => Some(ms),
         _ => None,
     }
 }
@@ -644,6 +649,9 @@ mod model {
     };
     use bytes::Bytes;
 
+    // The reference fixtures use opaque genesis bytes and one quiet period.
+    pub(crate) const REFERENCE_QUIET_MS: u64 = 10_000;
+
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Session {
@@ -843,7 +851,9 @@ mod model {
             return Err(refusal.unwrap_or(JournalError::Unavailable));
         };
         let competing = sealed.is_some() && matches!(change, Some(Delta::Sealed(..)));
-        if let Some(quiet_ms) = guard_refusal(competing, seal_guard(mutation), idle_ms) {
+        if let Some(quiet_ms) =
+            guard_refusal(competing, seal_guard(mutation), idle_ms, REFERENCE_QUIET_MS)
+        {
             return Err(JournalError::Active { quiet_ms });
         }
         Ok((value, change))
@@ -854,7 +864,7 @@ mod model {
     #[cfg(feature = "conformance")]
     pub(crate) fn permits_active(mutation: &Mut, decision: &Decision, quiet_ms: u64) -> bool {
         let installs = matches!(decision.success, Some((_, Some(Delta::Sealed(..)))));
-        guard_refusal(installs, seal_guard(mutation), 0) == Some(quiet_ms)
+        guard_refusal(installs, seal_guard(mutation), 0, u64::MAX) == Some(quiet_ms)
     }
 
     pub(crate) fn read_start(stream: &Stream, from: Lsn) -> Result<&Live> {

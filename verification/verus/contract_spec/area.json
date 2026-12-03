@@ -176,8 +176,8 @@
       "mutate": [
         {
           "file": "contract/src/spec.rs",
-          "find": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms => Some(ms),",
-          "replace": "    match guard_ms {\n        Some(ms) if competing && idle_ms <= ms => Some(ms),"
+          "find": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms && idle_ms < genesis_quiet_ms => Some(ms),",
+          "replace": "    match guard_ms {\n        Some(ms) if competing && idle_ms <= ms && idle_ms < genesis_quiet_ms => Some(ms),"
         }
       ],
       "expect": [
@@ -189,12 +189,12 @@
       ],
       "min_verified_functions": 0
     },
-    "guard-admits-at-default-quiet": {
+    "guard-ignores-genesis-quiet": {
       "mutate": [
         {
           "file": "contract/src/spec.rs",
-          "find": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms => Some(ms),",
-          "replace": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms && idle_ms < 10_000 => Some(ms),"
+          "find": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms && idle_ms < genesis_quiet_ms => Some(ms),",
+          "replace": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms => Some(ms),"
         }
       ],
       "expect": [
