@@ -1991,6 +1991,13 @@ def resolveConfirmedWriterActivity (epoch quietMs : Nat) (confirmation : Option 
     if view.epoch.all (fun current => current < epoch) then .err (.active quietMs)
     else .err .unavailable
 
+private theorem resolved_writer_activity_eligible {epoch quietMs : Nat} {view : Observe.View}
+    (resolved : resolveConfirmedWriterActivity epoch quietMs (some view) = .err (.active quietMs)) :
+    view.epoch.all (fun current => decide (current < epoch)) = true := by
+  by_cases eligible : view.epoch.all (fun current => decide (current < epoch)) = true
+  · exact eligible
+  · simp [resolveConfirmedWriterActivity, eligible] at resolved
+
 theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live)
     (epoch quietMs : Nat) (view : Observe.View)
@@ -2002,10 +2009,7 @@ theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Obs
     (returned : frame.work.call.result = .err (.active quietMs))
     (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
-  have eligible : view.epoch.all (fun current => decide (current < epoch)) = true := by
-    by_cases stillEligible : view.epoch.all (fun current => decide (current < epoch)) = true
-    · exact stillEligible
-    · simp [resolveConfirmedWriterActivity, stillEligible] at resolved
+  have eligible := resolved_writer_activity_eligible resolved
   have later : live.sealed.all (fun current => decide (current.1 < epoch)) = true := by
     rw [authority, Option.all_map] at eligible
     exact eligible
@@ -2016,6 +2020,36 @@ theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Obs
   simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Response.unknown,
     Logkeeper.Contract.Mut.epoch, Logkeeper.Contract.fenceHint, Logkeeper.Contract.guarded, inert,
     projection, guard]
+
+/-- The selected publication reply witnesses the confirmed activity's
+eligible epoch within the same invocation and response window. -/
+theorem confirmed_activity_authority_at_driver_cut [PayloadSize Logkeeper.Contract.Bytes] {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {sampling reader : Observe.State}
+    (samplingMatched : timeline.ReadMatches invocation response sampling)
+    (matched : timeline.ReadMatches invocation response reader)
+    {known : List (Entry Logkeeper.Contract.Bytes)} (knows : reader.known = links known)
+    (knownCommitted : Committed g (abs (timeline.state invocation)) known)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (pinned : Observe.sampleTarget sampling = some target)
+    (answered : Observe.confirmed reader caller target = some (keeper, view)) {epoch quietMs : Nat}
+    (resolved : resolveConfirmedWriterActivity epoch quietMs (some view) = .err (.active quietMs)) :
+    ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
+      let state := abs (timeline.state position)
+      let history := Keeper.committedLog image
+      invocation ≤ position ∧ position < response ∧ state.images keeper = .live image ∧
+      Committed g state history ∧ view.epoch = (projectLive state history image.floor).sealed.map Prod.fst ∧
+      ((projectLive state history image.floor).sealed.all fun current => current.1 < epoch) = true := by
+  obtain ⟨position, image, started, returned, live, committed, _, _, _, metadata, _⟩ :=
+    timeline.confirmed_at bounded samplingMatched matched knows knownCommitted pinned answered
+  have reached := impl_laws (timeline.reached (Nat.le_trans (Nat.le_of_lt returned) bounded))
+  have sealEpochs := (projected_seal_metadata reached committed).1
+  have authority : view.epoch =
+      (projectLive (abs (timeline.state position)) (Keeper.committedLog image) image.floor).sealed.map Prod.fst :=
+    metadata.1.trans sealEpochs.symm
+  have eligible := resolved_writer_activity_eligible resolved
+  rw [authority, Option.all_map] at eligible
+  exact ⟨position, image, started, returned, live, committed, authority, eligible⟩
 
 /-- The reported interval is taken from a real keeper vote. Confirmation
 determines whether the guarded Writer may expose that refusal at this cut. -/
@@ -2043,6 +2077,50 @@ theorem projected_reported_writer_activity_ordinary [PayloadSize Logkeeper.Contr
   exact projected_confirmed_writer_activity_ordinary x frame live machine.ballot.epoch requested view
     projection authorized (Nat.lt_of_le_of_lt (Nat.zero_le _) idle) authority op resolved returned whole inert
     outsideAdoption
+
+/-- A majority's proposed refusal can be placed at the actual delivered
+confirmation with the requested interval and the authority observed there. -/
+theorem reported_writer_activity_at_driver_cut [PayloadSize Logkeeper.Contract.Bytes] {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) (x : Logkeeper.Contract.Observed)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {sampling reader : Observe.State}
+    (samplingMatched : timeline.ReadMatches invocation response sampling)
+    (matched : timeline.ReadMatches invocation response reader)
+    {known : List (Entry Logkeeper.Contract.Bytes)} (knows : reader.known = links known)
+    (knownCommitted : Committed g (abs (timeline.state invocation)) known)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (mode : reader.mode = .linearizable caller)
+    (phase : (reader = sampling ∧ reader.phase = .sampling) ∨ reader.phase = .confirming target)
+    (pinned : Observe.sampleTarget sampling = some target)
+    (completed : (Observe.advance (Payload := Logkeeper.Contract.Bytes) reader .evaluate).2 =
+      [.complete (.ok keeper view)])
+    {machine : Seal.State Logkeeper.Contract.Bytes} {requested quietMs : Nat}
+    (writer : machine.ballot.tenure = .writer) (policy : machine.guard = .quiet requested)
+    (reported : Seal.report machine = some (.active quietMs))
+    (receipts : ∀ source, Seal.votes machine source = some (.active quietMs) →
+      ∃ d ∈ (abs (timeline.state response)).delivered, d.message.context.keeper = source ∧
+        d.message.request = .promise machine.ballot machine.guard ∧ d.answer = .active quietMs)
+    (resolved : resolveConfirmedWriterActivity machine.ballot.epoch quietMs (some view) = .err (.active quietMs)) :
+    ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
+      let state := abs (timeline.state position)
+      let history := Keeper.committedLog image
+      let live := projectLive state history image.floor
+      invocation ≤ position ∧ position < response ∧ state.images keeper = .live image ∧
+      Committed g state history ∧
+      ∀ frame : Logkeeper.Contract.KernelFrame, frame.before.state.stream = .live live →
+        frame.work.call.session.mayWrite = true →
+        frame.work.call.op = .mut (.seal machine.ballot.epoch (.quiet requested)) →
+        frame.work.call.result = .err (.active quietMs) → frame.atom = .whole →
+        frame.after.state = frame.before.state → frame.before.state.adoptingBefore = none →
+        frame.Ordinary x := by
+  have answered := observe_completion_confirms mode phase pinned completed
+  obtain ⟨position, image, started, returned, live, committed, authority, _⟩ :=
+    confirmed_activity_authority_at_driver_cut timeline bounded samplingMatched matched knows knownCommitted
+      pinned answered resolved
+  refine ⟨position, image, started, returned, live, committed, ?_⟩
+  intro frame projected authorized op responseResult whole inert outsideAdoption
+  exact projected_reported_writer_activity_ordinary (impl_laws (timeline.reached bounded)) x frame
+    (projectLive (abs (timeline.state position)) (Keeper.committedLog image) image.floor) requested quietMs view
+    writer policy reported receipts projected authorized authority op resolved responseResult whole inert outsideAdoption
 
 private theorem projected_trim_success (limits : Logkeeper.Contract.Limits) (session : Logkeeper.Contract.Session)
     (live : Logkeeper.Contract.Live) (ballot : Ballot) (through : Lsn)
