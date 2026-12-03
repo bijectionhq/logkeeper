@@ -596,14 +596,22 @@ pub(crate) fn permits_trimmed(from: u64, witnessed: u64, committed: u64) -> bool
     from < witnessed && witnessed <= committed
 }
 
+#[path = "spec/delta.rs"]
+mod delta;
+
+#[path = "spec/decision.rs"]
+mod decision;
+#[path = "spec/effects.rs"]
+mod effects_core;
+#[path = "spec/observation.rs"]
+mod observation;
+
 #[cfg(not(verus_keep_ghost))]
 mod model {
     use super::{
-        CommittedLog, CreateDecision, EndDecision, Holder, SealDecision, TrimDecision,
-        advances_floor, append_last, append_state_refusals, arg_ok, committed, decide_create,
-        decide_end, decide_seal, decide_trim, finish_success, holds, identical, install_seal,
-        matches_page, overlap_count, page_count, permits_linear_view, permits_retained,
-        permits_trimmed, quota_admits, same_bytes, shadow_bounds, witnessed_seal,
+        Holder, advances_floor, append_last, arg_ok, committed, decision,
+        delta::{self, LiveDelta, LiveState},
+        effects_core, identical, observation, overlap_count, same_bytes,
     };
     use crate::next::{
         Epoch, Guard, JournalError, Lsn, MAX_APPEND_RECORDS, Mode, Page, Result, StreamId, Tenure,
@@ -699,47 +707,44 @@ mod model {
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Live {
-        log: CommittedLog<(Epoch, Bytes)>,
-        floor: Lsn,
-        seals: Vec<(u64, Holder)>,
-        ended: Option<Lsn>,
-        retained: u64,
+        pub(super) state: LiveState<Bytes>,
     }
 
     impl Live {
         pub fn head(&self) -> Lsn {
-            Lsn(committed::records(&self.log).len() as u64)
+            Lsn(committed::records(&self.state.log).len() as u64)
         }
 
         pub fn floor(&self) -> Lsn {
-            self.floor
+            Lsn(self.state.floor)
         }
 
         pub fn ended(&self) -> Option<Lsn> {
-            self.ended
+            self.state.ended.map(Lsn)
         }
 
         pub fn sealed(&self) -> Option<(Epoch, Holder)> {
-            self.seals
+            self.state
+                .seals
                 .last()
                 .map(|&(epoch, holder)| (Epoch(epoch), holder))
         }
 
         #[cfg(feature = "conformance")]
         pub(crate) fn was_sealed(&self, epoch: Epoch, holder: Holder) -> bool {
-            self.seals.contains(&(epoch.0, holder))
+            self.state.seals.contains(&(epoch.0, holder))
         }
 
         pub fn page(&self, from: Lsn, max: usize) -> Page {
-            let records = committed::slice(&self.log, from.0.saturating_sub(1), max)
+            let records = committed::slice(&self.state.log, from.0.saturating_sub(1), max)
                 .iter()
                 .enumerate()
                 .map(|(offset, (_, bytes))| (Lsn(from.0 + offset as u64), bytes.clone()))
                 .collect();
             Page {
-                floor: self.floor,
+                floor: self.floor(),
                 head: self.head(),
-                ended: self.ended.is_some(),
+                ended: self.state.ended.is_some(),
                 records,
             }
         }
@@ -776,12 +781,6 @@ mod model {
                 self.refusals.push(error);
             }
         }
-
-        fn finish(mut self, value: Value, delta: impl FnOnce() -> Option<Delta>) -> Self {
-            self.success = finish_success(self.refusals.len(), (value, delta))
-                .map(|(value, delta)| (value, delta()));
-            self
-        }
     }
 
     pub(crate) fn unknown(error: &JournalError) -> bool {
@@ -802,299 +801,213 @@ mod model {
         mutation: &Mut,
         adopted: Option<Epoch>,
     ) -> Decision {
+        let plan = decision::decide(
+            plan_limits(limits),
+            stream.live().map(plan_state),
+            plan_caller(caller, adopted),
+            plan_mutation(limits, stream, holder, mutation),
+        );
         let mut decision = Decision {
             refusals: Vec::new(),
-            success: None,
+            success: plan.success.map(|success| {
+                let value = match success.value {
+                    decision::Value::Unit => Value::Unit,
+                    decision::Value::Stream(id) => Value::Stream(StreamId(id)),
+                    decision::Value::Position(position) => Value::Position(Lsn(position)),
+                };
+                (
+                    value,
+                    success
+                        .change
+                        .map(|change| delta_from_plan(mutation, change)),
+                )
+            }),
         };
-        if !caller.may_write {
-            decision.add(JournalError::Unauthorized);
+        for error in plan.refusals {
+            use decision::Refusal;
+            let error = match error {
+                Refusal::Unauthorized => JournalError::Unauthorized,
+                Refusal::NotFound => JournalError::NotFound,
+                Refusal::Fenced { epoch, custody } => JournalError::Fenced {
+                    current: Epoch(epoch),
+                    tenure: if custody {
+                        Tenure::Custody
+                    } else {
+                        Tenure::Writer
+                    },
+                },
+                Refusal::Ended(size) => JournalError::Ended { size: Lsn(size) },
+                Refusal::Full => JournalError::Full,
+                Refusal::Trimmed(floor) => JournalError::Trimmed { floor: Lsn(floor) },
+                Refusal::Conflict(head) => JournalError::Conflict { head: Lsn(head) },
+                Refusal::RecordCount => JournalError::TooLarge {
+                    max: MAX_APPEND_RECORDS,
+                },
+                Refusal::RecordBytes => JournalError::TooLarge {
+                    max: limits.max_record_bytes,
+                },
+                Refusal::BatchBytes => JournalError::TooLarge {
+                    max: limits.max_append_bytes,
+                },
+            };
+            decision.add(error);
         }
-        let live = stream.live();
-        if let Mut::Create(stream_id) = mutation {
-            let ended = live.and_then(Live::ended);
-            // Access and terminal-state refusals are independently permitted.
-            if let CreateDecision::Ended(size) =
-                decide_create(true, live.is_some(), ended.map(|n| n.0))
-            {
-                decision.add(JournalError::Ended { size: Lsn(size) });
-            }
-            return decision.finish(Value::Stream(*stream_id), || {
-                live.is_none().then_some(Delta::Created)
-            });
+        decision
+    }
+
+    fn plan_limits(limits: &Limits) -> decision::Limits {
+        decision::Limits {
+            max_batch: limits.max_append_bytes,
+            quota: limits.quota_bytes,
         }
+    }
 
-        let head = live.map_or(Lsn(0), Live::head);
-        let mut last = None;
-        if let Mut::Append(_, at, records) = mutation {
-            let arguments = append_arguments(limits, *at, records);
-            last = arguments.last;
-            if arguments.empty || last.is_none() {
-                decision.add(JournalError::Conflict { head });
-            }
-            for max in arguments.too_large.into_iter().flatten() {
-                decision.add(JournalError::TooLarge { max });
-            }
+    fn plan_caller(session: Session, adopted: Option<Epoch>) -> decision::Caller {
+        decision::Caller {
+            authorized: session.may_write,
+            proposal: session.proposal,
+            adopted: adopted.map(|epoch| epoch.0),
         }
+    }
 
-        let Some(live) = live else {
-            decision.add(JournalError::NotFound);
-            return decision;
-        };
-        let epoch = mutation
-            .epoch()
-            .expect("non-create mutations have an epoch");
-        let sealed = live.sealed();
-        let writer_ballot = sealed.and_then(|(e, h)| match h {
-            Holder::Session(p) => Some((e.0, p)),
-            Holder::Custody(_) => None,
-        });
-        let held = adopted == Some(epoch) || holds(writer_ballot, epoch.0, caller.proposal);
-        let current = sealed.filter(|(e, _)| *e >= epoch);
-        let fenced = JournalError::Fenced {
-            current: current.map_or(epoch, |(e, _)| e),
-            tenure: current.map_or(Tenure::Writer, |(_, h)| h.tenure()),
-        };
+    fn plan_state(live: &Live) -> decision::State {
+        decision::State {
+            head: live.head().0,
+            floor: live.state.floor,
+            sealed: live.state.seals.last().copied(),
+            ended: live.state.ended,
+            retained: live.state.retained,
+        }
+    }
 
+    fn plan_mutation(
+        limits: &Limits,
+        stream: &Stream,
+        holder: Holder,
+        mutation: &Mut,
+    ) -> decision::Mutation {
+        use decision::Mutation;
         match mutation {
-            Mut::Create(_) => unreachable!(),
-            Mut::Seal(..) => {
-                // The scalar compares opaque holder keys. Only equality is relevant.
-                let comparable = sealed.map(|(e, h)| (e.0, u128::from(h == holder)));
-                let delta = match decide_seal(comparable, epoch.0, 1) {
-                    SealDecision::Fenced => {
-                        decision.add(fenced);
-                        None
+            Mut::Create(id) => Mutation::Create(id.0),
+            Mut::Seal(epoch, _) => Mutation::Seal {
+                epoch: epoch.0,
+                holder,
+            },
+            Mut::Append(epoch, at, records) => {
+                let (matches, skip) = match stream.live() {
+                    Some(live) => {
+                        let head = live.head().0;
+                        let skip = overlap_count(head, at.0, records.len());
+                        let original =
+                            committed::slice(&live.state.log, at.0.saturating_sub(1), skip);
+                        let matches = records[..skip].iter().zip(original).all(
+                            |(record, (old_epoch, old))| {
+                                identical(*old_epoch, epoch.0, same_bytes(record, old))
+                            },
+                        );
+                        (matches, skip)
                     }
-                    SealDecision::Same => None,
-                    SealDecision::Install => Some(Delta::Sealed(epoch, holder)),
+                    None => (true, 0),
                 };
-                decision.finish(Value::Position(head), || delta)
+                Mutation::Append {
+                    epoch: epoch.0,
+                    at: at.0,
+                    count: records.len(),
+                    any_record_too_large: records.iter().any(|r| r.len() > limits.max_record_bytes),
+                    total_bytes: records.iter().map(|r| r.len() as u128).sum(),
+                    matching: matches,
+                    added_bytes: records[skip..].iter().map(|r| r.len() as u128).sum(),
+                }
             }
-            Mut::Append(_, at, records) => {
-                let overlap = overlap_count(head.0, at.0, records.len());
-                let matching = records[..overlap]
-                    .iter()
-                    .zip(committed::slice(&live.log, at.0.saturating_sub(1), overlap))
-                    .all(|(record, (stored_epoch, stored))| {
-                        identical(stored_epoch.0, epoch.0, same_bytes(record, stored))
-                    });
-                let added = &records[overlap..];
-                let added_bytes = added.iter().map(|record| record.len() as u128).sum();
-                let room = quota_admits(live.retained, added_bytes, limits.quota_bytes);
-                let put = append_state_refusals(
-                    held,
-                    live.ended.is_some(),
-                    at.0,
-                    live.floor.0,
-                    head.0,
-                    matching,
-                    !added.is_empty(),
-                    room,
-                );
-                if put.fenced {
-                    decision.add(fenced);
-                }
-                if put.ended {
-                    decision.add(JournalError::Ended { size: head });
-                }
-                if put.full {
-                    decision.add(JournalError::Full);
-                }
-                if put.trimmed {
-                    decision.add(JournalError::Trimmed { floor: live.floor });
-                }
-                if put.conflict {
-                    decision.add(JournalError::Conflict { head });
-                }
-                decision.finish(Value::Position(last.unwrap_or(head)), || {
-                    (!added.is_empty()).then(|| {
-                        Delta::Appended(
-                            Lsn(head.0 + 1),
-                            added.iter().cloned().map(|bytes| (epoch, bytes)).collect(),
-                        )
-                    })
-                })
-            }
-            Mut::Trim(_, through) => {
-                if !held {
-                    decision.add(fenced);
-                }
-                let delta = match decide_trim(true, through.0, live.floor.0, head.0) {
-                    TrimDecision::Conflict => {
-                        decision.add(JournalError::Conflict { head });
-                        None
-                    }
-                    TrimDecision::Advance(floor) if Lsn(floor) > live.floor => {
-                        Some(Delta::Floor(Lsn(floor)))
-                    }
-                    _ => None,
+            Mut::Trim(epoch, through) => Mutation::Trim {
+                epoch: epoch.0,
+                through: through.0,
+            },
+            Mut::End(epoch, size) => Mutation::End {
+                epoch: epoch.0,
+                size: size.0,
+            },
+        }
+    }
+
+    fn delta_from_plan(mutation: &Mut, change: decision::Change) -> Delta {
+        use decision::Change;
+        match change {
+            Change::Create => Delta::Created,
+            Change::Seal(epoch, holder) => Delta::Sealed(Epoch(epoch), holder),
+            Change::Append { from, skip, epoch } => {
+                let Mut::Append(_, _, records) = mutation else {
+                    unreachable!()
                 };
-                decision.finish(Value::Unit, || delta)
+                Delta::Appended(
+                    Lsn(from),
+                    records[skip..]
+                        .iter()
+                        .cloned()
+                        .map(|bytes| (Epoch(epoch), bytes))
+                        .collect(),
+                )
             }
-            Mut::End(_, size) => {
-                if !held {
-                    decision.add(fenced);
-                }
-                let delta = match decide_end(true, live.ended.map(|n| n.0), size.0, head.0) {
-                    EndDecision::Conflict => {
-                        decision.add(JournalError::Conflict { head });
-                        None
-                    }
-                    EndDecision::Ended(size) => {
-                        decision.add(JournalError::Ended { size: Lsn(size) });
-                        None
-                    }
-                    EndDecision::Install => Some(Delta::Ended(*size)),
-                    _ => None,
-                };
-                decision.finish(Value::Unit, || delta)
-            }
+            Change::Trim(floor) => Delta::Floor(Lsn(floor)),
+            Change::End(size) => Delta::Ended(Lsn(size)),
         }
     }
 
     /// Applies a committed delta. Returns false for a delta inconsistent with the prefix.
     pub fn apply(stream: &mut Stream, delta: Delta) -> bool {
-        if delta == Delta::Created && matches!(stream, Stream::Absent) {
+        if let Stream::Absent = stream {
+            if !matches!(delta, Delta::Created) {
+                return false;
+            }
             *stream = Stream::Live(Live {
-                log: committed::empty(),
-                floor: Lsn(1),
-                seals: Vec::new(),
-                ended: None,
-                retained: 0,
+                state: delta::create(),
             });
             return true;
         }
+
         let Stream::Live(live) = stream else {
-            return false;
+            unreachable!()
         };
-        match delta {
-            Delta::Sealed(epoch, holder) => return install_seal(&mut live.seals, epoch.0, holder),
-            Delta::Appended(at, records) => {
-                if !records.iter().all(|(epoch, _)| {
-                    live.seals
-                        .binary_search_by_key(&epoch.0, |(e, _)| *e)
-                        .is_ok_and(|index| live.seals[index].1.tenure() == Tenure::Writer)
-                }) {
-                    return false;
+        let change = match delta {
+            Delta::Created => return false,
+            Delta::Sealed(epoch, holder) => LiveDelta::Seal(epoch.0, holder),
+            Delta::Appended(at, entries) => {
+                let bytes = entries.iter().map(|(_, record)| record.len() as u128).sum();
+                let entries = entries
+                    .into_iter()
+                    .map(|(epoch, record)| (epoch.0, record))
+                    .collect();
+                LiveDelta::Append {
+                    at: at.0,
+                    entries,
+                    bytes,
                 }
-                let bytes: u128 = records.iter().map(|(_, record)| record.len() as u128).sum();
-                let Ok(retained) = u64::try_from(live.retained as u128 + bytes) else {
-                    return false;
-                };
-                if !committed::append(&mut live.log, live.ended.map(|size| size.0), at.0, records) {
-                    return false;
-                }
-                live.retained = retained;
             }
-            Delta::Floor(floor) if advances_floor(live.floor.0, floor.0, live.head().0) => {
-                let removed: u64 = committed::records(&live.log)
-                    [(live.floor.0 - 1) as usize..(floor.0 - 1) as usize]
+            Delta::Floor(floor) => {
+                if !advances_floor(live.state.floor, floor.0, live.head().0) {
+                    return false;
+                }
+                let removed = committed::records(&live.state.log)
+                    [(live.state.floor - 1) as usize..(floor.0 - 1) as usize]
                     .iter()
                     .map(|(_, record)| record.len() as u64)
                     .sum();
-                live.retained -= removed;
-                live.floor = floor;
+                LiveDelta::Trim {
+                    floor: floor.0,
+                    removed,
+                }
             }
-            Delta::Ended(size)
-                if matches!(
-                    decide_end(true, live.ended.map(|size| size.0), size.0, live.head().0),
-                    EndDecision::Install
-                ) =>
-            {
-                live.ended = Some(size);
-            }
-            _ => return false,
-        }
-        true
+            Delta::Ended(size) => LiveDelta::End(size.0),
+        };
+        delta::apply(&mut live.state, change)
     }
 
     pub fn view(stream: &Stream, caller: &Session) -> Option<View> {
-        let live = stream.live()?;
-        let seal = live.sealed();
-        Some(View {
-            head: live.head(),
-            floor: live.floor,
-            epoch: seal.map(|(epoch, _)| epoch),
-            tenure: seal.map(|(_, holder)| holder.tenure()),
-            mine: caller.may_write && seal.is_some_and(|(_, holder)| holder == caller.holder()),
-            ended: live.ended.is_some(),
-            retained_bytes: Some(live.retained),
-        })
+        observation::projected::view(stream, caller)
     }
 
     pub fn permits(stream: &Stream, caller: &Session, obs: &Obs, reply: &Result<Value>) -> bool {
-        if reply.as_ref().is_err_and(unknown) {
-            return true;
-        }
-        let Some(live) = stream.live() else {
-            return *reply == Err(JournalError::NotFound);
-        };
-        let shadow = |head: Lsn, floor: Lsn, ended: bool| {
-            shadow_bounds(
-                live.head().0,
-                live.floor.0,
-                live.ended.map(|size| size.0),
-                head.0,
-                floor.0,
-                ended,
-            )
-        };
-        match (obs, reply) {
-            (Obs::Head(Mode::Linearizable), Ok(Value::View(reported))) => {
-                let mut expected = view(stream, caller).expect("live stream has a view");
-                expected.retained_bytes = reported.retained_bytes;
-                permits_linear_view(
-                    *reported == expected,
-                    expected.mine,
-                    reported.retained_bytes,
-                    live.retained,
-                )
-            }
-            (Obs::Head(Mode::Acknowledged), Ok(Value::View(reported))) => {
-                if reported.mine || !shadow(reported.head, reported.floor, reported.ended) {
-                    return false;
-                }
-                if caller.may_write
-                    && live
-                        .sealed()
-                        .is_some_and(|(_, holder)| holder == caller.holder())
-                {
-                    let count = page_count(reported.head.0, reported.floor.0, usize::MAX);
-                    let retained: u128 = committed::slice(&live.log, reported.floor.0 - 1, count)
-                        .iter()
-                        .map(|(_, record)| record.len() as u128)
-                        .sum();
-                    if !permits_retained(reported.retained_bytes, retained) {
-                        return false;
-                    }
-                }
-                witnessed_seal(
-                    &live.seals,
-                    reported.epoch.map(|epoch| epoch.0),
-                    reported.tenure.map(|tenure| tenure == Tenure::Custody),
-                )
-            }
-            (Obs::Read(from, _), Err(JournalError::Trimmed { floor })) => {
-                permits_trimmed(from.0, floor.0, live.floor.0)
-            }
-            (Obs::Read(from, max), Ok(Value::Page(page))) => {
-                if !shadow(page.head, page.floor, page.ended) || *from < page.floor {
-                    return false;
-                }
-                let count = page_count(page.head.0, from.0, *max);
-                let expected: Vec<_> = committed::slice(&live.log, from.0 - 1, count)
-                    .iter()
-                    .map(|(_, bytes)| bytes.as_ref())
-                    .collect();
-                let reported: Vec<_> = page
-                    .records
-                    .iter()
-                    .map(|(position, bytes)| (position.0, bytes.as_ref()))
-                    .collect();
-                matches_page(from.0, &expected, &reported)
-            }
-            _ => false,
-        }
+        observation::projected::permits(stream, caller, obs, reply)
     }
 
     struct AppendArguments {
@@ -1137,26 +1050,53 @@ mod model {
         caller: &Session,
         mutation: &Mut,
     ) -> Vec<Delta> {
-        let mut next = stream.clone();
-        let mut deltas = Vec::new();
-        if let Mut::Append(epoch, at, records) = mutation {
-            if valid_batch(limits, *at, records).is_none() {
-                return deltas;
-            }
-            for (offset, record) in records.iter().enumerate() {
-                let step = Mut::Append(*epoch, Lsn(at.0 + offset as u64), vec![record.clone()]);
-                let decision = decide(limits, &next, caller, &step);
-                let Some((_, delta)) = decision.success else {
-                    break;
-                };
-                if let Some(delta) = delta {
-                    assert!(apply(&mut next, delta.clone()));
-                    deltas.push(delta);
+        let live = stream.live();
+        let state = live.map(plan_state);
+        let projected = plan_caller(*caller, None);
+        let Mut::Append(epoch, at, records) = mutation else {
+            return effects_core::single(
+                plan_limits(limits),
+                state,
+                projected,
+                plan_mutation(limits, stream, caller.holder(), mutation),
+            )
+            .map(|change| delta_from_plan(mutation, change))
+            .into_iter()
+            .collect();
+        };
+        let Some(live) = live else { return Vec::new() };
+        let skip = overlap_count(live.head().0, at.0, records.len());
+        let original = committed::slice(&live.state.log, at.0.saturating_sub(1), skip);
+        let facts: Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                let matches_original = original.get(index).is_none_or(|(old_epoch, bytes)| {
+                    identical(*old_epoch, epoch.0, same_bytes(bytes, record))
+                });
+                effects_core::Record {
+                    bytes: record.len() as u64,
+                    matches_original,
                 }
-            }
-        } else if let Some((_, Some(delta))) = decide(limits, stream, caller, mutation).success {
-            deltas.push(delta);
-        }
-        deltas
+            })
+            .collect();
+        let batch = effects_core::Batch {
+            epoch: epoch.0,
+            at: at.0,
+            records: &facts,
+            any_record_too_large: facts
+                .iter()
+                .any(|r| r.bytes > limits.max_record_bytes as u64),
+            total: facts.iter().map(|r| r.bytes as u128).sum(),
+        };
+        effects_core::append(plan_limits(limits), state, projected, batch)
+            .into_iter()
+            .map(|index| {
+                Delta::Appended(
+                    Lsn(at.0 + index as u64),
+                    vec![(*epoch, records[index].clone())],
+                )
+            })
+            .collect()
     }
 }

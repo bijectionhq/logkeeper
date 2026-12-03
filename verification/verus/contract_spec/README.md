@@ -1,8 +1,24 @@
 # Contract decisions
 
-The harness imports the executable decision functions and committed log
-from `contract/src/spec.rs`. Both reference journals and the Rust history
-checker use those functions.
+The harness imports the shipped contract decisions, committed delta dispatch,
+observation checks and uncertain append fold from `contract/src/spec.rs`
+and its kernel modules. The memory reference, file reference and Rust
+history checker share these operations.
+
+- `decision.rs` returns the ordered refusals and the optional successful
+  change. Its inputs describe the committed state, overlap and record sizes.
+- `delta.rs` checks the resulting update against the exact projected next
+  state. It preserves the committed prefix and the strict seal order.
+- `observation.rs` checks the reported cut, seal, retained byte count and
+  borrowed page records for each observation mode.
+- `effects.rs` computes the successive admissible append positions by folding
+  the same one-record decisions. A refusal terminates the fold.
+
+The Rust adapter forms these inputs from `Bytes` and the public contract types.
+It borrows full record bytes for content equality and materializes each
+approved change from the original records. The seven scalar equivalences
+link to `Logkeeper.Contract.Spec.Scalar`. The whole definitions use explicit
+representations for byte projections and journal deltas.
 
 The laws cover same-epoch ownership, byte equality with the original epoch,
 single-record limits, termination, the monotone floor and genesis reuse.

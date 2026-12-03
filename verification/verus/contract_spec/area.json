@@ -7,6 +7,14 @@
     "--verify-module",
     "production::committed",
     "--verify-module",
+    "production::delta",
+    "--verify-module",
+    "production::decision",
+    "--verify-module",
+    "production::effects_core",
+    "--verify-module",
+    "production::observation",
+    "--verify-module",
     "laws"
   ],
   "min_verified_functions": 0,
@@ -109,6 +117,74 @@
           "file": "contract/src/spec.rs",
           "function": "may_commit",
           "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "decision-drops-seal-change": {
+      "mutate": [
+        {
+          "file": "contract/src/spec/decision.rs",
+          "find": "SealDecision::Install => Some(Change::Seal(epoch, holder)),",
+          "replace": "SealDecision::Install => None,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec/decision.rs",
+          "function": "decide",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "delta-forgets-end": {
+      "mutate": [
+        {
+          "file": "contract/src/spec/delta.rs",
+          "find": "            state.ended = Some(size);",
+          "replace": "            state.ended = None;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec/delta.rs",
+          "function": "apply",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "linearizable-view-admits-past-head": {
+      "mutate": [
+        {
+          "file": "contract/src/spec/observation.rs",
+          "find": "            let header_matches = reported.cut.head == expected.cut.head",
+          "replace": "            let header_matches = reported.cut.head <= expected.cut.head"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec/observation.rs",
+          "function": "permits",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "effect-fold-repeats-the-first-record": {
+      "mutate": [
+        {
+          "file": "contract/src/spec/effects.rs",
+          "find": "                        placed.push(index);",
+          "replace": "                        placed.push(0);"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec/effects.rs",
+          "function": "append",
+          "category": "assertion failed"
         }
       ],
       "min_verified_functions": 0

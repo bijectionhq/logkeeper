@@ -12,6 +12,17 @@
 | `contract/src/spec.rs` | `matches_page` | — | Verus law |
 | `contract/src/spec.rs` | `witnessed_seal` | — | Verus law |
 | `contract/src/spec.rs` | `install_seal` | — | Verus law |
+| `contract/src/spec/decision.rs` | `spec_decide` | — | Verus specification |
+| `contract/src/spec/decision.rs` | `decide` | — | Verus law |
+| `contract/src/spec/delta.rs` | `spec_apply` | — | Verus specification |
+| `contract/src/spec/delta.rs` | `apply` | — | Verus law |
+| `contract/src/spec/effects.rs` | `spec_effects` | — | Verus specification |
+| `contract/src/spec/effects.rs` | `append` | — | Verus law |
+| `contract/src/spec/effects.rs` | `single` | — | Verus law |
+| `contract/src/spec/observation.rs` | `spec_view` | — | Verus specification |
+| `contract/src/spec/observation.rs` | `spec_permits` | — | Verus specification |
+| `contract/src/spec/observation.rs` | `view` | — | Verus law |
+| `contract/src/spec/observation.rs` | `permits` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `seal_does_not_transfer_an_epoch` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `reseal_retains_the_ballot` | — | Verus law |
 | `verification/verus/contract_spec/laws.rs` | `retry_requires_original_epoch` | — | Verus law |
