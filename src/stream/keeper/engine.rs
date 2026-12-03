@@ -1352,6 +1352,36 @@ mod kernel_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_refuses_a_data_mount_that_cannot_full_sync() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let identity = root.path().join("identity");
+        let data = root.path().join("data");
+        let (keeper, run) =
+            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
+        drop(keeper);
+        run.await.unwrap()?;
+
+        // Keep the enrolled store and WAL intact. The descriptor on the
+        // data mount now models a device that refuses the full flush.
+        let lock = data.join("LOCK");
+        std::fs::remove_file(&lock)?;
+        std::os::unix::fs::symlink("/dev/null", &lock)?;
+        let error =
+            match KernelKeeper::reopen(&identity, &data, config(), Arc::new(NoOutputs)).await {
+                Err(error) => error,
+                Ok(_) => panic!("keeper opened without a working full sync on its data mount"),
+            };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("full sync probe failed for {}", data.display())),
+            "{error}"
+        );
+        Ok(())
+    }
+
     fn caller() -> Caller {
         Caller {
             identity: [7; 32],

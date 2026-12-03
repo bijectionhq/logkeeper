@@ -1221,7 +1221,9 @@ mod keeper06 {
         FRAME_OVERHEAD, Round, SEGMENT_BYTES, durable_end_path, read_durable_end,
         replayable_prefix, round_end, segment_files, segment_path, wal_bytes,
     };
-    use crate::stream::keeper::durability::{sync_full, sync_full_directory as sync_directory};
+    use crate::stream::keeper::durability::{
+        probe_full_sync, sync_full, sync_full_directory as sync_directory,
+    };
     use crate::stream::{
         codec::invalid,
         keeper::{
@@ -1281,9 +1283,7 @@ mod keeper06 {
                     "LKKEEP06 WAL segment is shorter than its published end",
                 ));
             }
-            sync_full(&file)?;
-            sync_directory(root)?;
-            sync_directory(&segments)?;
+            probe_full_sync(&segments, &file)?;
             Ok(Self {
                 _identity: identity,
                 root: root.into(),

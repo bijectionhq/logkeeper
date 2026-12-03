@@ -170,6 +170,21 @@ pub fn sync_full_directory(path: &Path) -> std::io::Result<()> {
     sync_full(&open_for_sync(path)?)
 }
 
+/// Qualify startup I/O on the mounted directory and a file opened on it.
+pub(super) fn probe_full_sync(directory: &Path, file: &File) -> std::io::Result<()> {
+    sync_full(file)
+        .and_then(|()| sync_full_directory(directory))
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "full sync probe failed for {}: {error}",
+                    directory.display()
+                ),
+            )
+        })
+}
+
 fn open_for_sync(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {

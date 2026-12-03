@@ -8,7 +8,10 @@ use std::{
 
 use crate::stream::{codec::invalid, wire::KeeperId};
 
-use super::wal::{atomic_file06, directories06};
+use super::{
+    durability::probe_full_sync,
+    wal::{atomic_file06, directories06},
+};
 
 const MAGIC: &[u8; 8] = b"LKKEEP06";
 const OLD_MAGIC: &[u8; 8] = b"LKKEEP05";
@@ -46,6 +49,7 @@ impl StoreIdentity {
         }
         let identity_lock = lock(identity)?;
         let data_lock = lock(data)?;
+        probe_full_sync(data, &data_lock)?;
         if data.join("KEEPER").try_exists()? {
             return Err(invalid(
                 "unsupported keeper storage format: LKKEEP06 requires fresh data",

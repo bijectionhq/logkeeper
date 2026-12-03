@@ -43,8 +43,9 @@ or as the TLS key.
 
 Use the production build and a storage stack that passed the
 [power-cut qualification](../deploy/README.md#qualify-fsync). The kernel production keeper
-uses Full sync and requires the filesystem and device to honor it. A mount that refuses
-the required sync cannot serve.
+uses Full sync and requires the filesystem and device to honor it. Before recovery,
+startup probes both file and directory flushes on the data root and WAL directory.
+A failed probe prevents startup and names the directory in the error.
 
 Size the disk so `reserve_bytes` remains free under normal peak load. If admitting an
 accept that adds records would leave less than the reserve, the keeper replies `Busy`.
