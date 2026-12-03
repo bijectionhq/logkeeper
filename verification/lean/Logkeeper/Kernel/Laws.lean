@@ -601,6 +601,28 @@ theorem competing_writer_promise_requires_idle (s : Sigma Payload) (b old : Ball
   have admitted := ((promise_admits s b (.quiet ms) ctx).mp active).2.2
   simpa [GuardAdmits, prior, competing, writer] using admitted
 
+/-- Busy on a matched competing Writer Promise identifies a quiet refusal.
+It preserves the keeper image and leaves activity untouched. -/
+theorem competing_writer_promise_busy_iff (s : Sigma Payload) (b old : Ballot) (ms : Nat) (ctx : Ctx)
+    (prior : s.promised = some old) (competing : old ≠ b) (writer : b.tenure = .writer) :
+    step (.live s) (.promise b (.quiet ms)) ctx = (.live s, .busy, false) ↔
+      Authorized ctx b ∧ FenceAdmits s.promised b ∧ ctx.idleMs < ms := by
+  have quietBound : GuardAdmits s.promised b (.quiet ms) ctx.idleMs s.params.quietMs ↔ ms ≤ ctx.idleMs := by
+    simp [GuardAdmits, prior, competing, writer]
+  have refusals := promise_refusal_order s b (.quiet ms) ctx
+  by_cases authorized : Authorized ctx b
+  · by_cases fence : FenceAdmits s.promised b
+    · by_cases quiet : GuardAdmits s.promised b (.quiet ms) ctx.idleMs s.params.quietMs
+      · rw [promise_eq_grant s b (.quiet ms) ctx authorized fence quiet]
+        simp [Nat.not_lt_of_ge (quietBound.mp quiet)]
+      · rw [refusals.2.2 authorized fence quiet]
+        have early : ctx.idleMs < ms := Nat.lt_of_not_ge (fun enough => quiet (quietBound.mpr enough))
+        simp [reply, guardRefusal, writer, authorized, fence, early]
+    · rw [refusals.2.1 authorized fence]
+      simp [reply, fence]
+  · rw [refusals.1 authorized]
+    simp [reply, authorized]
+
 theorem step_gone (request : KRequest Payload) (ctx : Ctx) :
     (step .gone request ctx).1 = .gone := by
   cases request <;> try rfl
