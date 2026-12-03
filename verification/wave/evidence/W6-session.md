@@ -22,3 +22,12 @@
 Workspace Cargo passed 679 tests with 1 ignored. The three scoped Cargo commands ran after the disk wait on the same landed commit. They started with `Worktree changes: none` while `origin/main` was `ff2b1f278c40b7d1a0c3cea84427b4ed555a1c94`. All 14 session tests, 12 self-tests, both explicit conformance transports and 100 exported histories passed.
 
 This evidence covers the landed writer and harness, including Head attribution and positive certificate recovery after majority loss. H9’s certificate-store suppression and persisted-forgery cases await the keeper hooks. The raw logs are archived under `~/code/lk-kernel-wave/reports/w6-session-head-frontier-landed-*`.
+
+### X26 storage follow-up
+
+- Commit: `648cba8e081922f9b1874fd65c41f2f1cb92222b`
+- Observed `origin/main` at gate start: `648cba8e081922f9b1874fd65c41f2f1cb92222b`
+- Worktree changes: none
+- Result: four registered checks passed. The disk floor deferred five checks.
+
+The registered `W6 session` run at this landed SHA passed workspace Cargo (680 passed, one ignored), Lake, the axiom audit and D.2. The workspace passed `snapshot_preserves_link_evidence_and_accept_keeps_the_highest_stored_head` and H9 recovery after majority loss. Verus, the linker and the three scoped test commands were deferred below 30 GiB free. The local raw logs are `~/code/lk-kernel-wave/reports/w6-session-x26-landed-{gate,01..09}.log`.
