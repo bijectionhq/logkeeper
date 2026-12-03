@@ -130,7 +130,7 @@ RTDB's fast read path must know whether any record below the head changes answer
 
 ```rust
 pub struct Record { pub bytes: Bytes, pub masking: bool }   // `masking` is in clear in the frame header
-fn append(&self, stream: StreamId, epoch: Epoch, records: Vec<Record>) -> BoxFuture<'_, Result<Lsn>>;
+fn append(&self, stream: StreamId, epoch: Epoch, at: Lsn, records: Vec<Record>) -> BoxFuture<'_, Result<Lsn>>;
 
 pub struct View { /* … */ pub last_masking: Lsn }           // highest position ≤ head whose record has `masking`; Lsn(0) if none
 ```
