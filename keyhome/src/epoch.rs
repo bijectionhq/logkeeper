@@ -231,8 +231,10 @@ mod tests {
         assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key);
         assert_eq!(kms.1.load(Ordering::SeqCst), 4);
 
+        // The forget returns at L_KEY, the instant `other` took its lease: the latest lease that can still hold the key.
         keys.forget_epoch("cell-1", "p", 7).await.unwrap();
         keys.forget_epoch("cell-1", "p", 7).await.unwrap();
+        let forgotten_at = clock.now();
         assert!(matches!(keys.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)), "a forgotten epoch is never re-created");
         // Another cell of the domain, with the same pool name, keeps its own key: neither shared nor forgotten.
         let neighbour = keys.epoch_key("cell-2", "p", 7).await.unwrap();
@@ -240,13 +242,17 @@ mod tests {
         assert_eq!(a.paths(), ["keys/d/logkeeper/cell-1/p/epoch/7", "keys/d/logkeeper/cell-2/p/epoch/7"],
             "the forgotten key's tombstone and the other cell's key");
 
-        // A lease taken before the forget may still serve the key until it lapses, and no longer.
-        *clock.0.lock() = 2 * L_KEY - Duration::from_nanos(1);
-        assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key, "a live lease serves the forgotten key");
-        assert_eq!(kms.1.load(Ordering::SeqCst), 5, "from its cache (the fifth unwrap was cell-2's)");
-        *clock.0.lock() = 2 * L_KEY;
+        // The erasure bound: a forgotten key is unusable everywhere at most one L_KEY after `forget_epoch` returns. A
+        // lease taken before the forget may serve it until that lease lapses, which is within L_KEY of the forget, and
+        // its remaining `valid_for` never reaches past it; no lease is issued or extended after the forget.
+        *clock.0.lock() = forgotten_at + L_KEY - Duration::from_nanos(1);
+        let (served, valid_for) = other.leased_epoch_key("cell-1", "p", 7).await.unwrap();
+        assert_eq!(served, key, "a lease taken before the forget serves the key until it lapses");
+        assert_eq!(valid_for, Duration::from_nanos(1), "and reports no use past forgotten_at + L_KEY");
+        assert_eq!(kms.1.load(Ordering::SeqCst), 5, "from its cache, not a renewal (the fifth unwrap was cell-2's)");
+        *clock.0.lock() = forgotten_at + L_KEY;
         assert!(matches!(other.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)),
-            "the forget is complete once every lease that could hold the key has lapsed");
+            "one L_KEY after the forget returned, no process holds the key");
 
         assert_eq!(keys.epoch_key("cell-2", "p", 7).await.unwrap(), neighbour);
         assert!(matches!(keys.epoch_key("../x", "p", 7).await, Err(Error::Invalid(_))));
