@@ -3447,22 +3447,9 @@ theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
     ∃ sample, Observe.samples state keeper = some sample ∧ view = Observe.view state.known caller sample ∧
       Observe.confirmable state target sample = true ∧
       Observe.publicationMajority state target.ballot sample = true := by
-  unfold Observe.confirmed at confirmed
-  split at confirmed
-  · contradiction
-  · let eligible := fun s => Observe.confirmable state target s &&
-      Observe.publicationMajority state target.ballot s && Observe.coversObservedFrontier state s
-    let candidates := observedCandidates state eligible
-    let ranked := fun (a b : KeeperId × Observe.Sample) =>
-      a.2.floor < b.2.floor || (a.2.floor == b.2.floor && a.2.cut < b.2.cut)
-    change (Outcome.bestBy ranked candidates).bind (fun (source, sample) =>
-      some (source, Observe.view state.known caller sample)) = some (keeper, view) at confirmed
-    obtain ⟨⟨source, sample⟩, selected, returned⟩ := Option.bind_eq_some_iff.mp confirmed
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
-    have picked := Outcome.bestBy_mem selected
-    obtain ⟨fromSample, admitted, _⟩ := candidate_sample picked
-    have confirms := Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp admitted).1
-    exact ⟨sample, fromSample, rfl, confirms.1, confirms.2⟩
+  obtain ⟨_, sample, received, returned, eligible, published, _⟩ :=
+    Observe.confirmed_sample state caller target keeper view confirmed
+  exact ⟨sample, received, returned, eligible, published⟩
 
 /-- The machine emits a successful result only from the active observation
 mode and round whose samples produced it. -/

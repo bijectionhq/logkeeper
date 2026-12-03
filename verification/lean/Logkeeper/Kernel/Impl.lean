@@ -3106,6 +3106,11 @@ def ImplState.beginObserve (state : ImplState Payload) (actor : Nat) (genesis : 
   {state with observers := System.replace state.observers actor (some (Observe.start genesis known mode retries))}
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
+def ImplState.relocateObserve (state : ImplState Payload) (actor : Nat) (reader : Observe.State)
+    (known : List Link) (retries : Nat) : ImplState Payload :=
+  {state with observers := System.replace state.observers actor (some (Observe.restart reader known retries))}
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
 def ImplState.beginSeal (state : ImplState Payload) (actor session : Nat) (genesis : Genesis)
     (known : List Link) (ballot : Ballot) (guard : Guard) (limit : Nat) : ImplState Payload :=
   { state with
@@ -3776,6 +3781,11 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
   | observeEvaluate {state} (actor : Nat) (reader : Observe.State)
       (active : state.observers actor = some reader) :
       ImplNext g state (state.observeEvaluate actor reader)
+  | observeRelocate {state} (actor : Nat) (reader : Observe.State) (known : List Link) (retries : Nat)
+      (active : state.observers actor = some reader)
+      (locating : (Observe.advance (Payload := Payload) reader .evaluate).2 = [.complete .locate])
+      (verified : KnownChain g state.kernel known) :
+      ImplNext g state (state.relocateObserve actor reader known retries)
   | observeExhaust {state} (actor : Nat) (reader : Observe.State)
       (active : state.observers actor = some reader) :
       ImplNext g state (state.observeExhaust actor reader)
@@ -3910,7 +3920,7 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
   | observeContact actor ctx reader _ => exact impl_observe_contact_refines safe actor ctx reader
   | observeReply actor reader _ reply _ _ =>
       exact impl_observe_reply_refines safe actor reader reply
-  | observeEvaluate | observeExhaust | observeExpire =>
+  | observeEvaluate | observeRelocate | observeExhaust | observeExpire =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | sealContact actor ctx machine _ recovering => exact impl_seal_contact_refines safe actor ctx machine recovering
   | sealReply actor machine _ recovering reply _ _ =>

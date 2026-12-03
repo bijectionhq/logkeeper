@@ -873,6 +873,16 @@ theorem confirmation_waits_for_head_and_floor :
       some (2, ⟨3, 2, 2, some 1, some .writer, false, false, 1⟩) := by
   exact ⟨rfl, rfl⟩
 
+/-- Discovering another route retains evidence received before Locate. A
+reconstructed reader can finish when the jointly published bounds arrive. -/
+theorem locate_retains_head_and_floor :
+    let sampled := readBy laterTrim [1] floorWaiting
+    let rebuilt := Observe.restart sampled [] 1
+    Observe.result (readBy firstHead [0, 1] rebuilt) = none ∧
+      Observe.result (readBy combinedFrontier [1, 2] rebuilt) =
+        some (2, ⟨3, 2, 2, some 1, some .writer, false, false, 1⟩) := by
+  exact ⟨rfl, rfl⟩
+
 end Logkeeper.Kernel.TraceCheck.Adoption
 
 namespace Logkeeper.Kernel.TraceCheck.Adoption

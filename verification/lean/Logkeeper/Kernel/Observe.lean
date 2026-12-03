@@ -95,6 +95,21 @@ def start (genesis : Genesis) (known : List Link) (mode : Mode) (retries : Nat) 
   { genesis, known, mode, retries,
     observedCut := (known.getLast?.map (fun link => link.at + known.length)).getD 0 }
 
+/-- Locate can replace the verified chain during one observation. Receipt
+tickets and the sampled committed bounds span the whole call. -/
+def restart (previous : State) (known : List Link) (retries : Nat) : State :=
+  let next := start previous.genesis known previous.mode retries
+  { next with
+    observedCut := max previous.observedCut next.observedCut
+    observedFloor := previous.observedFloor
+    nextRpc := previous.nextRpc }
+
+theorem restart_retains_frontier (previous : State) (known : List Link) (retries : Nat) :
+    previous.observedCut ≤ (restart previous known retries).observedCut ∧
+    (restart previous known retries).observedFloor = previous.observedFloor ∧
+    (restart previous known retries).nextRpc = previous.nextRpc :=
+  ⟨Nat.le_max_left _ _, rfl, rfl⟩
+
 def required (state : State) : List Ensemble :=
   namedEnsembles state.genesis state.known state.discovered
 
@@ -348,11 +363,11 @@ theorem acknowledged_origin (state : State) (keeper : KeeperId) (answer : View)
       obtain ⟨rfl, rfl⟩ := observed
       exact ⟨sample, found.2.1, rfl⟩
 
-theorem confirmation_needs_publication (state : State) (caller : Option Ballot) (target : Target)
+theorem confirmed_sample (state : State) (caller : Option Ballot) (target : Target)
     (keeper : KeeperId) (answer : View) (observed : confirmed state caller target = some (keeper, answer)) :
     observedQuorums state = true ∧ ∃ sample, samples state keeper = some sample ∧
-      target.cut ≤ sample.cut ∧ target.floor ≤ sample.floor ∧
-      publicationMajority state target.ballot sample = true := by
+      answer = view state.known caller sample ∧ confirmable state target sample = true ∧
+      publicationMajority state target.ballot sample = true ∧ coversObservedFrontier state sample = true := by
   unfold confirmed at observed
   split at observed
   · contradiction
@@ -370,8 +385,25 @@ theorem confirmation_needs_publication (state : State) (caller : Option Ballot) 
       simp at observed
       obtain ⟨rfl, rfl⟩ := observed
       have published := found.2.2
-      simp only [publishable, confirmable, Bool.and_eq_true, decide_eq_true_eq] at published
-      exact ⟨quorate, sample, found.2.1, published.1.1.1.2, published.1.1.2, published.1.2⟩
+      simp only [publishable, Bool.and_eq_true] at published
+      exact ⟨quorate, sample, found.2.1, rfl, published.1.1, published.1.2, published.2⟩
+
+theorem confirmation_needs_publication (state : State) (caller : Option Ballot) (target : Target)
+    (keeper : KeeperId) (answer : View) (observed : confirmed state caller target = some (keeper, answer)) :
+    observedQuorums state = true ∧ ∃ sample, samples state keeper = some sample ∧
+      target.cut ≤ sample.cut ∧ target.floor ≤ sample.floor ∧
+      publicationMajority state target.ballot sample = true := by
+  obtain ⟨quorate, sample, received, _, eligible, published, _⟩ :=
+    confirmed_sample state caller target keeper answer observed
+  simp only [confirmable, Bool.and_eq_true, decide_eq_true_eq] at eligible
+  exact ⟨quorate, sample, received, eligible.1.2, eligible.2, published⟩
+
+theorem confirmed_retains_observed_frontier {state : State} {caller : Option Ballot} {target : Target}
+    {keeper : KeeperId} {answer : View} (observed : confirmed state caller target = some (keeper, answer)) :
+    state.observedCut ≤ answer.cut ∧ state.observedFloor ≤ answer.floor := by
+  obtain ⟨_, sample, _, rfl, _, _, frontier⟩ := confirmed_sample state caller target keeper answer observed
+  change state.observedCut ≤ sample.cut ∧ state.observedFloor ≤ sample.floor
+  simpa only [coversObservedFrontier, Bool.and_eq_true, decide_eq_true_eq] using frontier
 
 theorem contact_is_read_only (state : State) (keeper target : KeeperId) (rpc : Nat)
     (request : KRequest Payload) (send : Effect.send rpc target request ∈ (contact state keeper).2) :

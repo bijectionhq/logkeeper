@@ -154,6 +154,11 @@ CONTROLS = (
     Control("JOINT_HEAD", "KL21", "Observe",
             "    coversObservedFrontier state sample", "    true",
             "overlapping_heads_wait_for_joint_frontier"),
+    Control("LOCATE_HEAD", "KL21", "Observe",
+            "observedCut := max previous.observedCut next.observedCut\n"
+            "    observedFloor := previous.observedFloor",
+            "observedCut := next.observedCut\n    observedFloor := next.observedFloor",
+            "locate_retains_head_and_floor"),
     Control("MOVE_TRIM_FLOOR", "KL19", "Holder",
             "dispatchedTrimFloor := max state.dispatchedTrimFloor (through + 1)",
             "dispatchedTrimFloor := max state.dispatchedTrimFloor (min 1 (through + 1))",
