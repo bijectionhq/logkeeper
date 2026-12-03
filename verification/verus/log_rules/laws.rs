@@ -185,21 +185,26 @@ fn k7_commit_seen_is_monotone(seen: u64, a: u64, b: u64) {
 
 /// K8: a day is forgotten only when some hint exists, every keeper born by
 /// then published its manifest of the day or is retired through it, and
-/// every manifest entry is covered by a writer-signed trim through its
-/// highest held position. One unaccounted keeper or one uncovered entry
-/// forbids it.
+/// every manifest entry is covered: by a verified floor through its
+/// highest held position, or, above it, by a floor that proves the
+/// segment sealed (T1(c): nothing above a sealed end was committed). An
+/// ordinary writer trim covers nothing above its `through`. One
+/// unaccounted keeper or one uncovered entry forbids it.
 fn k8_forget_needs_full_coverage(
     born: u32,
     day: u32,
     published: bool,
     retired: bool,
     floor: Option<u64>,
+    sealed: bool,
     held: u64,
 ) {
     let accounted = keeper_accounted(born, day, published, retired);
-    let covered = entry_covered(floor, held);
+    let covered = entry_covered(floor, sealed, held);
     assert(born <= day && !published && !retired ==> !accounted);
-    assert((floor is None || floor.unwrap() < held) ==> !covered);
+    assert(floor is None ==> !covered);
+    assert((floor is Some && floor.unwrap() < held && !sealed) ==> !covered);
+    assert((floor is Some && sealed) ==> covered);
     assert(forget_admitted(true, accounted, covered) ==> accounted && covered);
     assert(!forget_admitted(false, true, true));
 }

@@ -840,20 +840,25 @@ impl Log {
                 // A writer that parks signs its own floor at `E` right
                 // after its CAS: the root covers it exactly. If it dies
                 // first, any in-scope node attests it (`seal_floor`).
-                let parked = match &record.head {
-                    Head::Cold { .. } => true,
-                    Head::End { root, lost, .. } => root.is_some() && !lost,
-                    Head::Hot { .. } => false,
+                // The floor carries the head's basis: it proves the seal,
+                // so it covers the members' copies above `E` too.
+                let basis = match &record.head {
+                    Head::Cold { basis, .. } => Some(basis),
+                    Head::End {
+                        root, lost, basis, ..
+                    } if root.is_some() && !lost => Some(basis),
+                    _ => None,
                 };
-                if parked && recovered {
-                    let seal = TrimSeal::sign(&writer.signer, old.id, end, recovered_chain);
+                if let Some(basis) = basis
+                    && recovered
+                {
+                    let seal = FloorSeal::parked(&writer.signer, old.id, end, recovered_chain, basis.clone());
                     let _ = futures::future::join_all(old.genesis.members.iter().map(|m| {
                         self.call(
                             m.keeper,
-                            SegRequest::Trim {
+                            SegRequest::Floor {
                                 segment: old.id,
-                                through: end,
-                                seal: Some(seal),
+                                seal: seal.clone(),
                             },
                         )
                     }))

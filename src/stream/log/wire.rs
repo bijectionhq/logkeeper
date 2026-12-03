@@ -943,6 +943,17 @@ mod tests {
                 segment: s,
                 seal: node.clone(),
             },
+            SegRequest::Floor {
+                segment: s,
+                seal: FloorSeal {
+                    through: Lsn(2),
+                    chain: [6; 32],
+                    proof: FloorProof::Parked {
+                        signature: Signature([4; 64]),
+                        basis: journal_contract::next::log::RootBasis::Empty,
+                    },
+                },
+            },
         ] {
             assert_eq!(decode_request(&encode_request(&request)), Some(request));
         }

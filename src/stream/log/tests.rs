@@ -1973,7 +1973,9 @@ mod dead_writers {
             .unwrap();
         let floors = floors_of(&world, segment.id, &members(&segment));
         assert_eq!(floors.len(), 3);
-        assert!(floors.iter().all(|f| f.through == Lsn(1) && matches!(f.proof, FloorProof::Writer(_))));
+        assert!(floors.iter().all(|f| f.through == Lsn(1)
+            && matches!(f.proof, FloorProof::Parked { .. })
+            && f.seals()));
 
         // One that died after its CAS left none.
         let (db, segment, end, day) = parked(&world, 4).await;
@@ -2067,5 +2069,67 @@ mod dead_writers {
         // At exactly E, with it: taken.
         let exact = FloorSeal::node(&identity, &basis, end, chain, 9).unwrap();
         assert!(matches!(send(exact).await, SegReply::State(_)));
+    }
+
+    /// A minority member holds position 3 of S, which no quorum accepted:
+    /// the fence recovers E = 2. A writer's ordinary trim at 2 covers only
+    /// up to 2 (the writer could still append); the successor's floor
+    /// proves S sealed at 2, so it covers 3 too (T1(c)).
+    #[tokio::test(start_paused = true)]
+    async fn a_sealing_floor_covers_a_minority_copy_above_e_and_a_trim_does_not() {
+        let (world, identities) = world();
+        let db = world.db(7);
+        let writer = world.log(1);
+        let head = wake(&writer, &db, 1).await;
+        let segment = hot(&head);
+        let m = members(&segment);
+        writer
+            .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+            .await
+            .unwrap();
+        // Position 3 reaches m2 only.
+        world.keepers.cut(key(1), m[0], true);
+        world.keepers.cut(key(1), m[1], true);
+        assert!(writer.append(&segment, Lsn(3), vec![rec(b"c")]).await.is_err());
+        assert_eq!(world.keepers.state(m[2], segment.id).unwrap().accepted, Lsn(3));
+        world.keepers.cut(key(1), m[0], false);
+        world.keepers.cut(key(1), m[1], false);
+        // The writer trims through 2 (its root covers 2), then dies.
+        writer.trim(&segment, Lsn(2)).await.unwrap();
+        let on_m2 = floors_of(&world, segment.id, &[m[2]]);
+        assert!(on_m2.len() == 1 && !on_m2[0].seals() && on_m2[0].through == Lsn(2));
+        drop(writer);
+        let closed = manifests(&world, &identities, DAY);
+        let held_by_m2 = closed
+            .iter()
+            .find(|manifest| manifest.keeper == m[2])
+            .and_then(|manifest| manifest.entries.iter().find(|e| e.segment == segment.id))
+            .map(|e| e.held);
+        assert_eq!(held_by_m2, Some(Lsn(3)));
+        assert!(
+            !forgettable(&world, &identities, &closed, DAY),
+            "an ordinary trim at 2 does not cover m2's 3"
+        );
+        // The fence leaves m2 out, so E = 2.
+        tokio::time::sleep(Q * 2).await;
+        world.keepers.stop(m[2]);
+        let next = log(&world, &identities, 2);
+        let moved = next
+            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .await
+            .unwrap();
+        world.keepers.restart(m[2]);
+        let successor = hot(&moved);
+        assert!(matches!(
+            successor.genesis.predecessor,
+            journal_contract::next::log::Predecessor::Segment { end: Lsn(2), .. }
+        ));
+        next.trim(&successor, Lsn(2)).await.unwrap();
+        let floors = floors_of(&world, segment.id, &m);
+        assert!(floors.iter().all(|f| f.seals() && f.through == Lsn(2)), "{floors:?}");
+        assert!(
+            forgettable(&world, &identities, &closed, DAY),
+            "the sealing floor covers m2's copy above E"
+        );
     }
 }

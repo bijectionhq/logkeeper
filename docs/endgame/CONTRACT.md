@@ -277,7 +277,14 @@ effect), `Corrupted`.
      predecessor walk reaches the segment at exactly that end with a
      valid quorum fence certificate on every link); or an in-scope
      node's, at exactly the end a parked head's `RootBasis` recorded,
-     with that basis;
+     with that basis; or the parking writer's own, signed under its
+     segment key right after its CAS, with that basis. Every floor but the
+     writer's ordinary trim proves the segment **sealed** at its `through`,
+     and by T1(c) nothing of a sealed segment above its end was committed:
+     such a floor covers the segment's entries above `through` too (a
+     minority member's uncommitted copies). An ordinary trim never does,
+     even at the segment's current end, since the writer may still
+     append;
   3. the forgetting keeper holds none of the day and the day is at least
      two days old.
 

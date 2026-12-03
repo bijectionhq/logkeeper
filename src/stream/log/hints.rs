@@ -805,13 +805,16 @@ pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> b
     if !all_accounted {
         return rules::forget_admitted(some_hint, all_accounted, false);
     }
-    let mut trimmed: HashMap<SegmentId, Lsn> = HashMap::new();
+    // Per segment: the highest verified floor, and whether any verified
+    // floor proves the segment sealed (`FloorSeal::seals`).
+    let mut trimmed: HashMap<SegmentId, (Lsn, bool)> = HashMap::new();
     for floors in view.floors {
         for (genesis, seal) in &floors.floors {
             let segment = genesis.id();
             if seal.verifies(genesis, view.verifier) {
-                let floor = trimmed.entry(segment).or_insert(seal.through);
-                *floor = (*floor).max(seal.through);
+                let floor = trimmed.entry(segment).or_insert((seal.through, false));
+                floor.0 = floor.0.max(seal.through);
+                floor.1 |= seal.seals();
             }
         }
     }
@@ -821,7 +824,8 @@ pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> b
         .flat_map(|manifest| &manifest.entries)
         .filter(|entry| entry.pool == scope.pool)
         .all(|entry| {
-            rules::entry_covered(trimmed.get(&entry.segment).map(|floor| floor.0), entry.held.0)
+            let floor = trimmed.get(&entry.segment);
+            rules::entry_covered(floor.map(|f| f.0.0), floor.is_some_and(|f| f.1), entry.held.0)
         });
     rules::forget_admitted(some_hint, all_accounted, all_covered)
 }

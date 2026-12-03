@@ -240,8 +240,25 @@
       "mutate": [
         {
           "file": "src/stream/log/rules.rs",
-          "find": "            Some(floor) => floor >= held,",
-          "replace": "            Some(floor) => floor + 1 >= held,"
+          "find": "            Some(floor) => floor >= held || sealed,",
+          "replace": "            Some(floor) => floor + 1 >= held || sealed,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "entry_covered",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "an-ordinary-trim-proves-a-seal": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "            Some(floor) => floor >= held || sealed,",
+          "replace": "            Some(floor) => floor >= held || sealed || floor + 1 == held,"
         }
       ],
       "expect": [

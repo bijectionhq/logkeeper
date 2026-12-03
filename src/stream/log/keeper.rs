@@ -120,12 +120,21 @@ pub const TRIM_NODE_CONTEXT: &[u8] = b"logkeeper/trim-node/v1\0";
 /// [`FloorProof::Successor`].
 pub const TRIM_SUCCESSOR_CONTEXT: &[u8] = b"logkeeper/trim-successor/v1\0";
 
+/// The tag of a [`FloorProof::Parked`] signature's message.
+const TRIM_PARKED_TAG: &[u8] = b"logkeeper/trim-parked/v1\0";
+
 /// Most successor geneses a [`FloorProof::Successor`] walk may carry.
 pub const MAX_WALK: usize = 16;
 
 /// A coverage fact (SPEC r4 §2.9): every record of the segment at or below
 /// `through`, whose chain digest is `chain`, is durable in a root, as
 /// `proof` attests. No keeper can make one up.
+///
+/// Every proof but [`FloorProof::Writer`] also proves the segment
+/// **sealed** at exactly `through` ([`FloorSeal::seals`]): nothing above
+/// it was committed (T1(c)), so the floor covers a keeper's copies above
+/// `through` too. A writer's own trim never does, even at the segment's
+/// current end: the writer may still append.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FloorSeal {
     pub through: Lsn,
@@ -172,6 +181,13 @@ pub enum FloorProof {
         basis: RootBasis,
         signature: IdentitySignature,
     },
+    /// The segment's own writer right after its parking CAS: `signature`
+    /// under its segment key over [`FloorSeal::parked_message`], and
+    /// `basis` the parked head's, checked as for [`FloorProof::Node`].
+    Parked {
+        signature: Signature,
+        basis: RootBasis,
+    },
 }
 
 impl From<TrimSeal> for FloorSeal {
@@ -185,6 +201,44 @@ impl From<TrimSeal> for FloorSeal {
 }
 
 impl FloorSeal {
+    /// Whether this floor proves the segment sealed at exactly `through`
+    /// (every proof but the writer's ordinary trim), so it covers every
+    /// position of the segment, above `through` included.
+    pub fn seals(&self) -> bool {
+        !matches!(self.proof, FloorProof::Writer(_))
+    }
+
+    /// What a parking writer signs: `"logkeeper/trim-parked/v1\0" ‖
+    /// segment u128 ‖ through u64 ‖ chain 32 bytes`.
+    pub fn parked_message(segment: SegmentId, through: Lsn, chain: &Digest32) -> Vec<u8> {
+        let mut out = TRIM_PARKED_TAG.to_vec();
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&through.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out
+    }
+
+    /// A parking writer's seal of its segment at the end `basis` (its
+    /// winning head's) recorded.
+    pub fn parked(signer: &Signer, segment: SegmentId, through: Lsn, chain: Digest32, basis: RootBasis) -> Self {
+        Self {
+            through,
+            chain,
+            proof: FloorProof::Parked {
+                signature: Signature(signer.sign(&Self::parked_message(segment, through, &chain))),
+                basis,
+            },
+        }
+    }
+
+    /// Whether `basis` names `genesis` and records exactly `through` with
+    /// `chain` there, its certificate (and loss evidence) checking.
+    fn basis_seals(&self, basis: &RootBasis, genesis: &SegmentGenesis, verifier: &dyn IdentityVerifier) -> bool {
+        Self::sealed_by(basis) == Some((genesis.id(), self.through))
+            && basis.names(genesis)
+            && basis.check(self.through, &self.chain, verifier).is_ok()
+    }
+
     /// What a node signs: segment u128, through u64, chain 32 bytes,
     /// signed_at_ms u64.
     pub fn node_message(segment: SegmentId, through: Lsn, chain: &Digest32, signed_at_ms: u64) -> Vec<u8> {
@@ -290,9 +344,7 @@ impl FloorSeal {
                 signature,
             } => {
                 // Exactly the end the basis recorded, on this very segment.
-                Self::sealed_by(basis) == Some((segment, self.through))
-                    && basis.names(genesis)
-                    && basis.check(self.through, &self.chain, verifier).is_ok()
+                self.basis_seals(basis, genesis, verifier)
                     && verifier.verify_node(
                         *node,
                         &genesis.db.cell,
@@ -303,6 +355,13 @@ impl FloorSeal {
                         signature,
                     )
             }
+            FloorProof::Parked { signature, basis } => {
+                verify_signature(
+                    &genesis.segment_key,
+                    &Self::parked_message(segment, self.through, &self.chain),
+                    &signature.0,
+                ) && self.basis_seals(basis, genesis, verifier)
+            }
         }
     }
 
@@ -312,7 +371,8 @@ impl FloorSeal {
     /// (`IdentitySignature::put`), a u8 count and each walk genesis (u32
     /// length, `SegmentGenesis::bytes`); 2 node u128, signed_at_ms u64,
     /// the root basis (`RootBasis::put`) and the identity signature
-    /// (`IdentitySignature::put`).
+    /// (`IdentitySignature::put`); 3 the parking writer's signature (64
+    /// bytes) and the root basis.
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.through.0.to_be_bytes());
         out.extend_from_slice(&self.chain);
@@ -349,6 +409,11 @@ impl FloorSeal {
                 out.extend_from_slice(&signed_at_ms.to_be_bytes());
                 basis.put(out);
                 signature.put(out);
+            }
+            FloorProof::Parked { signature, basis } => {
+                out.push(3);
+                out.extend_from_slice(&signature.0);
+                basis.put(out);
             }
         }
     }
@@ -403,6 +468,12 @@ impl FloorSeal {
                     signature,
                 };
                 (proof, rest)
+            }
+            3 => {
+                let (signature, rest) = split::<64>(rest)?;
+                let (basis, rest) = RootBasis::decode_prefix(rest)?;
+                let signature = Signature(signature);
+                (FloorProof::Parked { signature, basis }, rest)
             }
             _ => return None,
         };
@@ -826,9 +897,13 @@ impl Live {
         self.seals.retain(|last, _| *last > floor);
     }
 
-    /// Whether `seal` is newer than the floor seal held.
+    /// Whether `seal` should replace the floor seal held: one that proves
+    /// the seal replaces one that does not; otherwise a higher one of the
+    /// same kind. A sealing floor is never replaced: it covers everything.
     fn newer(&self, seal: &FloorSeal) -> bool {
-        self.trim_seal.as_ref().is_none_or(|held| seal.through > held.through)
+        self.trim_seal.as_ref().is_none_or(|held| {
+            !held.seals() && (seal.seals() || seal.through > held.through)
+        })
     }
 
     /// Keeps `seal` if it is newer than the floor seal held.

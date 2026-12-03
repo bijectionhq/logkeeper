@@ -247,15 +247,19 @@ pub fn keeper_accounted(born: u32, day: u32, published: bool, retired: bool) -> 
     born > day || published || retired
 }
 
-/// K8: a manifest entry `(S, held)` is covered: some keeper published the
-/// writer's signed trim of `S` through `floor ≥ held` (`floor` is the
-/// highest whose seal verifies; a drop covers nothing).
+/// K8: a manifest entry `(S, held)` is covered: some keeper published a
+/// verified floor of `S` (`floor` is the highest), and either `floor ≥
+/// held`, or `sealed`: some verified floor of `S` proves `S` sealed at its
+/// `through` (a successor's, a node's from the parked head's basis, or the
+/// parking writer's), and by T1(c) nothing of a sealed segment above its
+/// end was committed. An ordinary writer trim never proves a seal, even at
+/// the segment's current end. A drop covers nothing.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (match floor { Some(f) => f >= held, None => false }),
+    out == (match floor { Some(f) => f >= held || sealed, None => false }),
 ))]
-pub fn entry_covered(floor: Option<u64>, held: u64) -> bool {
+pub fn entry_covered(floor: Option<u64>, sealed: bool, held: u64) -> bool {
     match floor {
-        Some(floor) => floor >= held,
+        Some(floor) => floor >= held || sealed,
         None => false,
     }
 }
@@ -639,7 +643,12 @@ mod tests {
             assert_eq!(accounted, born > day || published || retired);
             let held = g.below(10);
             let floor = g.bool().then(|| g.below(10));
-            assert_eq!(entry_covered(floor, held), floor.is_some_and(|f| f >= held));
+            let sealed = g.bool();
+            assert_eq!(
+                entry_covered(floor, sealed, held),
+                floor.is_some_and(|f| f >= held || sealed)
+            );
+            assert!(!entry_covered(floor, false, held) || floor.is_some_and(|f| f >= held));
         }
         for bits in 0..8 {
             let (h, a, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
