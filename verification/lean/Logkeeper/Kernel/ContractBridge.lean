@@ -2131,6 +2131,59 @@ theorem projected_acknowledged_view_permitted {g : Genesis} {s : System Logkeepe
       some view.retainedBytes == some (Logkeeper.Contract.Spec.retained live.log view.floor view.head))) = true
   rw [shadowBounds, authority.1, readOnly, authority.2, exactBytes] <;> simp
 
+private def pageAt (history : List (Entry Logkeeper.Contract.Bytes)) (floor start maxEntries : Lsn) :
+    Logkeeper.Contract.Page :=
+  ⟨(records history).length, floor, (endSize (links history)).isSome,
+    ((((records history).drop (start - 1)).take maxEntries).zipIdx start).map Prod.swap⟩
+
+/-- A shadow page reads a committed prefix. Its physical floor may be exposed
+when the current publication covers that floor. -/
+theorem projected_shadow_page_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    {shadow history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
+    (committed : Committed g s history) (ordered : shadow <+: history)
+    (session : Logkeeper.Contract.Session) (installed : List (Nat × Logkeeper.Contract.Holder))
+    (publishedFloor localFloor start maxEntries : Lsn)
+    (positive : 0 < localFloor) (floorFits : localFloor ≤ (records shadow).length + 1)
+    (supported : localFloor ≤ publishedFloor) (available : localFloor ≤ start) :
+    Logkeeper.Contract.Spec.permits (.live (projectLive s history publishedFloor)) installed session
+      (.read start maxEntries) (.ok (.page (pageAt shadow localFloor start maxEntries))) = true := by
+  let live := projectLive s history publishedFloor
+  let head := (records shadow).length
+  have within : head ≤ live.head := by
+    simpa [head, live, projectLive, Logkeeper.Contract.Live.head, records_projection_length] using
+      (records_prefix ordered).length_le
+  have terminal : (endSize (links shadow)).isSome = true → live.ended = some head := by
+    intro ended
+    cases last : endSize (links shadow) with
+    | none => simp [last] at ended
+    | some size =>
+      obtain ⟨suffix, exactHistory⟩ := ordered
+      have sizeAtCut := (committed_end_head reached (committed.prefix ⟨suffix, exactHistory⟩) last).symm
+      change endSize (links history) = some (records shadow).length
+      rw [← exactHistory, links_append, endSize_append, last, sizeAtCut]
+      rfl
+  have exactPrefix : (projectRecords 0 history).take head = projectRecords 0 shadow := by
+    change (projectRecords 0 history).take (records shadow).length = projectRecords 0 shadow
+    rw [← records_projection_length shadow 0]
+    exact (take_of_prefix (records_projection_prefix ordered 0) (Nat.le_refl _)).symm.trans List.take_length
+  have exactBytes : Logkeeper.Contract.Spec.pageRecords live.log head start maxEntries =
+      (pageAt shadow localFloor start maxEntries).records := by
+    have nonzero := Nat.ne_of_gt (Nat.lt_of_lt_of_le positive available)
+    simp only [live, projectLive, Logkeeper.Contract.Spec.pageRecords, nonzero, ite_false, exactPrefix]
+    simpa only [pageAt, Logkeeper.Contract.Spec.pageRecords, nonzero, ite_false,
+      ← records_projection_length shadow 0, List.take_length] using
+      page_projection_exact shadow 0 start maxEntries (Nat.pos_of_ne_zero nonzero)
+  have supportedCopy : localFloor ≤ min live.floor (head + 1) := Nat.le_min.mpr ⟨supported, floorFits⟩
+  have bounds : Logkeeper.Contract.Spec.shadowBounds live head localFloor (endSize (links shadow)).isSome = true := by
+    have positiveFloor : 1 ≤ localFloor := positive
+    by_cases closed : (endSize (links shadow)).isSome = true
+    · simp [Logkeeper.Contract.Spec.shadowBounds, within, positiveFloor, supportedCopy, closed, terminal closed]
+    · simp [Logkeeper.Contract.Spec.shadowBounds, within, positiveFloor, supportedCopy, Bool.eq_false_iff.mpr closed]
+  change (Logkeeper.Contract.Spec.shadowBounds live head localFloor (endSize (links shadow)).isSome &&
+    Nat.ble localFloor start && decide ((pageAt shadow localFloor start maxEntries).records =
+      Logkeeper.Contract.Spec.pageRecords live.log head start maxEntries)) = true
+  simp [bounds, available, exactBytes]
+
 /-- A page of a committed cut admits the exact requested byte slice, including
 the terminal size when the cut contains End. -/
 theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
@@ -2142,17 +2195,52 @@ theorem projected_page_permitted {g : Genesis} {s : System Logkeeper.Contract.By
     let ended := (endSize (links history)).isSome
     let page := ((((records history).drop (start - 1)).take maxEntries).zipIdx start).map Prod.swap
     Logkeeper.Contract.Spec.permits (.live (projectLive s history floor)) installed session (.read start maxEntries)
-      (.ok (.page ⟨head, floor, ended, page⟩)) = true := by
-  have terminal : endSize (links history) = none ∨
-      endSize (links history) = some (records history).length := by
-    cases ended : endSize (links history) with
-    | none => exact .inl rfl
-    | some size => exact .inr (congrArg some (committed_end_head reached committed ended).symm)
-  have floorPositive : 1 ≤ floor := positive
-  have content := page_projection_exact history 0 start maxEntries (Nat.lt_of_lt_of_le positive available)
-  simp [Logkeeper.Contract.Spec.permits, Logkeeper.Contract.Spec.shadowBounds, projectLive,
-    Logkeeper.Contract.Live.head, records_projection_length, Nat.ble_eq, floorPositive, floorFits, available,
-    terminal, content]
+      (.ok (.page ⟨head, floor, ended, page⟩)) = true :=
+  projected_shadow_page_permitted reached committed List.prefix_rfl session installed floor floor start maxEntries
+    positive floorFits (Nat.le_refl _) available
+
+/-- A keeper can discard records before a quorum has published the new
+floor. A public response may expose only the supported floor. -/
+def publishKeeperRead (supportedFloor : Lsn) (candidate : Except Lsn Logkeeper.Contract.Page) :
+    Logkeeper.Contract.Response :=
+  match candidate with
+  | .error floor =>
+      if floor ≤ supportedFloor then .err (.trimmed floor) else .err .unavailable
+  | .ok page =>
+      if page.floor ≤ supportedFloor then .ok (.page page) else .err .unavailable
+
+theorem projected_keeper_page_at_tip {g : Genesis} {s : System Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) {member : Member} {image : Sigma Logkeeper.Contract.Bytes}
+    (live : s.keepers member = .live image) (session : Logkeeper.Contract.Session)
+    (installed : List (Nat × Logkeeper.Contract.Holder)) (floor supportedFloor start maxEntries : Lsn)
+    (confirmed : supportedFloor ≤ floor) (available : image.floor ≤ start) :
+    Logkeeper.Contract.Spec.permits (.live (projectLive s (committedTip reached) floor)) installed session
+      (.read start maxEntries)
+      (publishKeeperRead supportedFloor (.ok (pageAt (Keeper.committedLog image) image.floor start maxEntries))) = true := by
+  unfold publishKeeperRead
+  change Logkeeper.Contract.Spec.permits _ _ _ _
+    (if image.floor ≤ supportedFloor then _ else _) = true
+  split
+  · rename_i supported
+    obtain ⟨positive, fits⟩ := keeper_floor_fits reached (show s.images member.keeper = .live image from live)
+    obtain ⟨committed, longest⟩ := committed_tip_spec reached
+    exact projected_shadow_page_permitted reached committed (longest _ (keeper_cut_committed reached live))
+      session installed floor image.floor start maxEntries positive fits (Nat.le_trans supported confirmed) available
+  · rfl
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+theorem published_trimmed_read_permitted (live : Logkeeper.Contract.Live)
+    (session : Logkeeper.Contract.Session) (installed : List (Nat × Logkeeper.Contract.Holder))
+    (floor supportedFloor start maxEntries : Lsn) (confirmed : supportedFloor ≤ live.floor)
+    (below : start < floor) :
+    Logkeeper.Contract.Spec.permits (.live live) installed session (.read start maxEntries)
+      (publishKeeperRead supportedFloor (.error floor)) = true := by
+  change Logkeeper.Contract.Spec.permits _ _ _ _
+    (if floor ≤ supportedFloor then .err (.trimmed floor) else .err .unavailable) = true
+  split
+  · rename_i supported
+    simp [Logkeeper.Contract.Spec.permits, below, Nat.le_trans supported confirmed]
+  · rfl
 
 end SealProjection
 
@@ -3284,7 +3372,7 @@ theorem single_keeper_trimmed_page_is_not_linearizable :
   rfl
 
 theorem uncertain_single_keeper_trimmed_page_is_linearizable :
-    Linearizable testLimits (partialTrimHistory (.err .unavailable) 1) := by
+    Linearizable testLimits (partialTrimHistory (publishKeeperRead 1 (.error 2)) 1) := by
   let node := initial testLimits (partialTrimHistory (.err .unavailable) 1)
   exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
 
