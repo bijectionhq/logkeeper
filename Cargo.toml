@@ -1,5 +1,7 @@
 [workspace]
 members = [".", "contract", "history"]
+# cargo-fuzz targets: their own workspace, built only by `cargo fuzz`.
+exclude = ["fuzz"]
 
 [package]
 name = "logkeeper"
@@ -16,6 +18,9 @@ stream = ["s3", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-par
 s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 # Kept for consumers that enable it: the conformance suite of the contract.
 testing = ["stream", "journal-contract/conformance"]
+# The keeper request-path fuzz harness (`stream::log::fuzzing`), for the
+# cargo-fuzz target in `fuzz/`. Not part of a normal build.
+fuzzing = []
 
 [dependencies]
 aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }

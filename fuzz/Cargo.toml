@@ -1,0 +1,37 @@
+# cargo-fuzz targets. Not a member of the logkeeper workspace (the root
+# excludes `fuzz`), so normal builds never compile them.
+#
+#   cargo +nightly fuzz run segment_request
+#
+# Seed the corpus first with the harness's valid calls:
+#
+#   cargo run --manifest-path fuzz/Cargo.toml --bin seed-corpus
+[package]
+name = "logkeeper-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+logkeeper = { path = "..", features = ["fuzzing"] }
+
+[[bin]]
+name = "segment_request"
+path = "fuzz_targets/segment_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seed-corpus"
+path = "seed_corpus.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

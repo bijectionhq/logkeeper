@@ -16,6 +16,8 @@
 
 pub mod admission;
 pub mod epoch;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod hints;
 pub mod identity;
 pub mod keeper;
