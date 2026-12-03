@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use super::keeper::DEFAULT_EXPIRY_MS;
 use super::keeper::{Caller, SegReply, SegRequest, Segments};
+use crate::stream::durability;
 use super::wire;
 
 /// Largest frame body accepted on replay.
@@ -51,6 +52,7 @@ impl SegmentStore {
     ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("segments.wal");
+        let created = !path.exists();
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -63,7 +65,10 @@ impl SegmentStore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if bytes.is_empty() {
             file.write_all(MAGIC)?;
-            file.sync_all()?;
+            durability::sync_file(&file)?;
+            if created {
+                durability::sync_directory(dir)?;
+            }
             bytes.extend_from_slice(MAGIC);
         }
         if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
@@ -94,7 +99,7 @@ impl SegmentStore {
         }
         if at < bytes.len() {
             file.set_len(at as u64)?;
-            file.sync_all()?;
+            durability::sync_file(&file)?;
         }
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
@@ -121,7 +126,7 @@ impl SegmentStore {
                 out.extend_from_slice(&body);
             }
             state.file.write_all(&out)?;
-            state.file.sync_data()?;
+            durability::sync_data(&state.file)?;
         }
         Ok(reply)
     }

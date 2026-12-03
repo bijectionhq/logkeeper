@@ -1,4 +1,4 @@
-//! How the keeper's durable writes reach stable storage: the process's
+//! How a keeper's durable writes reach stable storage: the process's
 //! [`SyncMode`] and the file, data and directory flushes every storage layer
 //! uses.
 

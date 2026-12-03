@@ -77,7 +77,7 @@ use super::{
     },
 };
 
-pub use super::keeper::durability::SyncMode;
+pub use super::durability::SyncMode;
 
 /// The port every keeper serves the kernel wire on.
 pub const KEEPER_PORT: u16 = 5448;

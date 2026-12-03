@@ -25,7 +25,7 @@ pub(crate) mod attest;
 mod chain;
 mod checkpoint;
 mod checkpoint_bytes;
-pub mod durability;
+pub use super::durability;
 pub mod engine;
 mod gate;
 pub mod kernel;

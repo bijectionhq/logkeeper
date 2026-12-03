@@ -7,6 +7,7 @@
 pub type Body = journal_contract::Record;
 
 pub mod archive;
+pub mod durability;
 pub mod keeper;
 pub mod kwire;
 pub mod log;
