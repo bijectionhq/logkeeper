@@ -205,47 +205,6 @@ pub(crate) struct SegmentStatus {
     pub(crate) silent_after_ms: u64,
 }
 
-impl SegmentStatus {
-    /// Statuses for `tail` from the current roster and keeper-wide facts.
-    /// `observed(keeper)` is `Some(true)` for a live copy, `Some(false)` for
-    /// an answer without one, `None` for no answer.
-    pub(crate) fn assess<'a>(
-        tail: &Genesis,
-        roster: impl IntoIterator<Item = &'a RosterEntry>,
-        observed: impl Fn(KeeperId) -> Option<bool>,
-        silent_for_ms: impl Fn(KeeperId) -> u64,
-        overloaded: &BTreeSet<KeeperId>,
-        silent_after_ms: u64,
-    ) -> Self {
-        let current: BTreeMap<KeeperId, [u8; 32]> = roster
-            .into_iter()
-            .map(|entry| (entry.member.keeper, entry.member.key))
-            .collect();
-        let members = tail
-            .members
-            .iter()
-            .map(|(member, _)| {
-                let keeper = member.keeper;
-                match (current.get(&keeper), observed(keeper)) {
-                    (None, _) => MemberStatus::Retired,
-                    (_, Some(false)) => MemberStatus::NotFound,
-                    (_, None) => MemberStatus::Silent {
-                        for_ms: silent_for_ms(keeper),
-                    },
-                    (Some(key), Some(true)) if *key != member.key => MemberStatus::Rekeyed,
-                    (Some(_), Some(true)) if overloaded.contains(&keeper) => {
-                        MemberStatus::Overloaded
-                    }
-                    (Some(_), Some(true)) => MemberStatus::Healthy,
-                }
-            })
-            .collect();
-        Self {
-            members,
-            silent_after_ms,
-        }
-    }
-}
 
 /// Why a segment must be extended away from one of its members.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -311,40 +270,4 @@ pub(crate) fn dues(tail: &Genesis, status: &SegmentStatus) -> Vec<Due> {
 /// `StartExtend` onto [`next_ensemble`].
 pub(crate) fn due(tail: &Genesis, status: &SegmentStatus) -> Option<Due> {
     dues(tail, status).first().copied()
-}
-
-/// Whether a segment whose members are `status` can still commit: a
-/// majority of its members are neither lost nor retired-and-unreachable.
-/// Without it no extend can be chosen and the segment waits for keepers to
-/// return (or for `recover`).
-pub(crate) fn can_extend(n: u8, status: &SegmentStatus) -> bool {
-    let usable = status
-        .members
-        .iter()
-        .filter(|member| match member {
-            MemberStatus::NotFound => false,
-            MemberStatus::Silent { for_ms } => *for_ms < status.silent_after_ms,
-            _ => true,
-        })
-        .count();
-    journal_history::kernel::authority::majority(n, usable)
-}
-
-/// One copy a draining keeper still lists.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HostedState {
-    /// The copy is `Gone`: it may answer, but never votes again.
-    Gone,
-    /// A live copy. `forgettable` is the keeper's own verdict on
-    /// `forget_segment_admits` (a `Forget` answered `segment: true`).
-    Live { forgettable: bool },
-}
-
-/// A keeper is drained when no copy it holds can still vote: each copy it
-/// lists is gone or admissible for forgetting (absent copies are not listed). Only then may it be terminated.
-pub(crate) fn drained(hosted: impl IntoIterator<Item = HostedState>) -> bool {
-    hosted.into_iter().all(|state| match state {
-        HostedState::Gone => true,
-        HostedState::Live { forgettable } => forgettable,
-    })
 }

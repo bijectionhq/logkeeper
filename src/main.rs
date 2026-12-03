@@ -27,11 +27,6 @@ async fn main() -> ExitCode {
         println!("{USAGE}");
         println!("       logkeeper --build-revision");
         #[cfg(feature = "stream")]
-        println!(
-            "       {}",
-            &logkeeper::stream::repair::USAGE["Usage: ".len()..]
-        );
-        #[cfg(feature = "stream")]
         for line in journal_kernel::USAGE["Usage: ".len()..].lines() {
             println!("       {}", line.trim_start());
         }
@@ -61,21 +56,6 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "journal") {
         return journal_command(&args[1..]).await;
-    }
-    #[cfg(feature = "stream")]
-    if args.first().is_some_and(|arg| arg == "reconcile") {
-        let stop = CancellationToken::new();
-        let reconciling = logkeeper::stream::repair::command(&args[1..], stop.clone());
-        tokio::pin!(reconciling);
-        tokio::select! {
-            result = &mut reconciling => result?,
-            signal = shutdown_signal() => {
-                stop.cancel();
-                reconciling.await?;
-                signal?;
-            }
-        }
-        return Ok(());
     }
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "keeper") {

@@ -15,7 +15,6 @@ pub mod log;
 mod placement;
 #[cfg(feature = "stream")]
 mod proposer;
-pub mod repair;
 #[cfg(feature = "testing")]
 pub mod testing;
 #[cfg(feature = "stream")]
