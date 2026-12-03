@@ -35,6 +35,15 @@ pub(crate) fn reports_active(
     quorum > 0 && active_or_fenced >= quorum && active && !grant_pending
 }
 
+/// Writer activity needs a majority of explicit activity replies. Custody
+/// can also count fence witnesses toward its refusal majority.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if custody { active_or_fenced } else { active }
+))]
+fn activity_votes(custody: bool, active: usize, active_or_fenced: usize) -> usize {
+    if custody { active_or_fenced } else { active }
+}
+
 /// Fold a reply into the fence hint, preserving the tenure of the selected epoch.
 /// Equal epochs retain the first witness. Each pair is `(epoch, custody)`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -123,7 +132,7 @@ mod replies {
 
     use crate::stream::keeper::kernel::KReply;
 
-    use super::{Decision, classify, fenced_current};
+    use super::{Decision, activity_votes, classify, fenced_current};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Vote {
@@ -240,7 +249,7 @@ mod replies {
             quorum,
             fenced,
             unauthorized,
-            active + fenced,
+            activity_votes(requested.tenure == Tenure::Custody, active, active + fenced),
             active != 0,
             pending,
             held,
@@ -257,6 +266,16 @@ mod replies {
 
 #[cfg(test)]
 mod tests {
+    use journal_history::{
+        KeeperId,
+        kernel::{Ballot, Tenure},
+    };
+
+    use crate::stream::{
+        keeper::kernel::KReply,
+        proposer::seal::machine_tests::{ballot, genesis},
+    };
+
     use super::*;
 
     #[test]
@@ -289,6 +308,45 @@ mod tests {
         assert_eq!(
             classify(false, false, 3, 0, 3, 0, false, false, false, false),
             Decision::Unauthorized,
+        );
+        for (held, in_flight) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                classify(false, false, 3, 0, 3, 0, false, false, held, in_flight),
+                Decision::Unavailable,
+            );
+        }
+    }
+
+    #[test]
+    fn writer_activity_requires_a_majority_of_explicit_votes() {
+        let ensemble = genesis().members;
+        let writer = ballot(1);
+        let custody = Ballot {
+            tenure: Tenure::Custody,
+            ..writer
+        };
+        let activity = Vote::refusal(&KReply::<()>::Active { quiet_ms: 14_000 });
+        let busy = Vote::refusal(&KReply::<()>::Busy);
+        let classify_votes = |requested, votes: [Option<Vote>; 3]| {
+            blocked(
+                &ensemble,
+                requested,
+                |KeeperId(id)| votes[id as usize - 1],
+                false,
+                false,
+                false,
+            )
+        };
+
+        let mixed = [Some(activity), Some(Vote::Fenced(ballot(2))), Some(busy)];
+        assert_eq!(classify_votes(writer, mixed), Failure::Unavailable);
+        assert_eq!(classify_votes(custody, mixed), Failure::Active);
+
+        let active = [Some(activity), Some(activity), Some(busy)];
+        assert_eq!(classify_votes(writer, active), Failure::Active);
+        assert_eq!(
+            classify_votes(writer, [active[0], active[1], None]),
+            Failure::Unavailable
         );
     }
 }
