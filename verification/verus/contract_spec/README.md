@@ -35,8 +35,9 @@ python3 verification/verus/run.py --verus "$LK_TOOLS/verus" contract_spec
 ```
 
 Run `python3 verification/verus/contract_spec/reference_controls.py` from a
-committed snapshot to apply the same source mutations in a scratch checkout.
-Each mutation must reach and fail the named reference test.
+committed snapshot to apply R1–R6 in a scratch checkout. Each of these
+mutations must reach and fail the named reference test. The additional
+composed-path controls must fail their declared Verus obligation.
 
 The gate requires a successful Verus baseline and the declared diagnostic
 for each source mutation. The runner schema still requires a proof-count

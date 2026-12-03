@@ -16,6 +16,14 @@ ROOT = AREA.parents[2]
 HEAVY = Path.home() / "code" / "lk-kernel-wave" / "heavy.sh"
 SLOT = "LOGKEEPER_CONTRACT_REFERENCE_SLOT"
 TEST = "conformance::next::tests::memory_reference_next_conforms"
+REFERENCE_CONTROLS = (
+    "R1-strict-seal-order",
+    "R2-retry-ignores-epoch",
+    "R3-lone-record-uses-batch-limit",
+    "R4-trim-ignores-head",
+    "R5-append-ignores-end",
+    "R6-refused-mutation-commits",
+)
 
 
 def main():
@@ -37,7 +45,8 @@ def main():
         root = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(archive)) as files:
             files.extractall(root, filter="data")
-        for name, control in config["controls"].items():
+        for name in REFERENCE_CONTROLS:
+            control = config["controls"][name]
             originals = {}
             try:
                 for mutation in control["mutate"]:
