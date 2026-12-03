@@ -123,7 +123,7 @@ impl std::fmt::Display for ProofError {
             Self::NoAnchor => "the head has no anchor for this proof",
             Self::ForkParent => "a fork's parent checkpoint does not match or exceeds D_FORK",
             Self::RootUnavailable => "a checkpoint's root object is unavailable",
-            Self::HistoryWindow => "the record is below the caller's read floor",
+            Self::HistoryWindow => "the record is below the caller's minimum position",
             Self::Masking => "the record's masking bit is not its sealed bytes' leading byte",
         })
     }
@@ -343,7 +343,7 @@ fn descend_forks(
 }
 
 impl InclusionProof {
-    /// Checks the proof against `head` with `NoRoots` and floor `0`.
+    /// Checks the proof against `head` with `NoRoots` and minimum position `0`.
     pub fn verify(
         &self,
         db: &DbRef,
@@ -354,16 +354,16 @@ impl InclusionProof {
     }
 
     /// Checks the proof against `head`, fetching checkpoint roots through
-    /// `roots` and refusing any record below `floor` (`HistoryWindow`).
+    /// `roots` and refusing any record below `min_position` (`HistoryWindow`).
     pub fn verify_with(
         &self,
         db: &DbRef,
         head: &Head,
         verifier: &dyn IdentityVerifier,
         roots: &dyn RootFetch,
-        floor: Lsn,
+        min_position: Lsn,
     ) -> Result<Verified, ProofError> {
-        if self.position < floor {
+        if self.position < min_position {
             return Err(ProofError::HistoryWindow);
         }
         // The leaf binds the masking bit only as the sealed bytes' leading byte.

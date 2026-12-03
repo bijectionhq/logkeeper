@@ -335,7 +335,7 @@ fn refusal_error(refusal: SegRefusal) -> LogError {
         SegRefusal::Full => LogError::Full,
         SegRefusal::NotFound => LogError::NotFound,
         SegRefusal::FormatUnsupported => LogError::FormatUnsupported,
-        SegRefusal::Trimmed { floor } => LogError::Trimmed { floor },
+        SegRefusal::Trimmed { base } => LogError::Trimmed { base },
         SegRefusal::Forged => LogError::Corrupted,
         SegRefusal::Expired => LogError::Expired,
         SegRefusal::NotMember
@@ -1224,26 +1224,26 @@ impl Log {
         let head = self.head(db).await?.ok_or(LogError::NotFound)?;
         let Head::Hot { genesis, .. } = head.value else {
             return Err(LogError::Needed {
-                through: orphan.genesis.floor(),
+                through: orphan.genesis.predecessor_end(),
             });
         };
         let current = SegmentRef::new(genesis);
         if orphan.genesis.base > current.genesis.base {
             return Err(LogError::Needed {
-                through: orphan.genesis.floor(),
+                through: orphan.genesis.predecessor_end(),
             });
         }
         let mut cursor = current;
         loop {
             if cursor.id == orphan.id {
                 return Err(LogError::Needed {
-                    through: orphan.genesis.floor(),
+                    through: orphan.genesis.predecessor_end(),
                 });
             }
             match &cursor.genesis.predecessor {
                 Predecessor::Segment { id, .. } if *id == orphan.id => {
                     return Err(LogError::Needed {
-                        through: orphan.genesis.floor(),
+                        through: orphan.genesis.predecessor_end(),
                     });
                 }
                 Predecessor::Segment { .. } => match self.predecessor(&cursor).await {
@@ -1278,7 +1278,7 @@ impl Log {
         }
         fence.admits(old, *end, chain, false, self.verifier())?;
         let bound = match seal {
-            None => *end == old.genesis.floor() && *chain == chain_base(old.id),
+            None => *end == old.genesis.predecessor_end() && *chain == chain_base(old.id),
             Some(seal) => {
                 seal.last == *end
                     && seal.chain == *chain
@@ -1412,7 +1412,7 @@ impl Log {
                 tx
             })
             .collect();
-        let floor = segment.genesis.floor();
+        let pred_end = segment.genesis.predecessor_end();
         let now = Instant::now();
         let writer = Arc::new(Writer {
             segment: segment.clone(),
@@ -1422,9 +1422,9 @@ impl Log {
             state: Mutex::new(WriterState {
                 next: segment.genesis.base,
                 chain: chain_base(segment.id),
-                commit: floor,
+                commit: pred_end,
                 broken: None,
-                beaconed: floor,
+                beaconed: pred_end,
                 last_activity: now,
                 ends: std::collections::VecDeque::new(),
                 encryptions: 0,
@@ -1481,7 +1481,7 @@ impl Log {
             .iter()
             .map(|(_, s)| s.accepted)
             .max()
-            .unwrap_or(segment.genesis.floor());
+            .unwrap_or(segment.genesis.predecessor_end());
         let masking = fenced
             .iter()
             .map(|(_, s)| s.last_masking)
@@ -1493,7 +1493,7 @@ impl Log {
             .find(|(_, s)| s.accepted == end)
             .map(|(k, s)| (*k, s.tip))
             .expect("the max is held by some responder");
-        let (chain, seal) = if end == segment.genesis.floor() {
+        let (chain, seal) = if end == segment.genesis.predecessor_end() {
             (chain_base(segment.id), None)
         } else {
             match tip {
@@ -2030,13 +2030,13 @@ impl Log {
                         break;
                     }
                 }
-                Ok(SegReply::Refused(SegRefusal::Trimmed { floor })) => trimmed = Some(floor),
+                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => trimmed = Some(base),
                 _ => {}
             }
         }
         if best.is_empty() {
             return Err(match trimmed {
-                Some(floor) => LogError::Trimmed { floor },
+                Some(base) => LogError::Trimmed { base },
                 None => LogError::Unavailable,
             });
         }
@@ -2072,12 +2072,20 @@ impl Log {
         feed_via(self, db, from, max).await
     }
 
-    /// Writer only: keepers may release ciphertext bytes at or below `through`
-    /// (local hygiene).
-    pub async fn trim(&self, segment: &SegmentRef, through: Lsn) -> LogResult<()> {
+    /// Writer only: reclaims a prefix of `segment` covered by a verified
+    /// [`Checkpoint`], advancing the keepers' lowest retained position `base`
+    /// up to `min(coverage.through, accepted) + 1`.
+    pub async fn trim(&self, segment: &SegmentRef, coverage: &Checkpoint) -> LogResult<()> {
+        self.scoped(segment.db())?;
         if segment.genesis.writer != self.key() {
             return Err(LogError::NotWriter);
         }
+        if coverage.db != *segment.db() {
+            return Err(LogError::InvalidBasis);
+        }
+        let roots = self.roots();
+        coverage.verify(self.verifier(), roots.as_ref())?;
+        let through = coverage.through;
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
@@ -2310,8 +2318,12 @@ impl LogApi for Log {
         Box::pin(Log::fence(self, segment))
     }
 
-    fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>> {
-        Box::pin(Log::trim(self, segment, through))
+    fn trim<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(Log::trim(self, segment, coverage))
     }
 
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {

@@ -116,7 +116,7 @@ fn shape(state: &SegState) -> (bool, Lsn, Lsn, Lsn) {
         state.fenced,
         state.accepted,
         state.last_masking,
-        state.floor,
+        state.base,
     )
 }
 

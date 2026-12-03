@@ -33,7 +33,8 @@ struct Segment {
     /// The last position of every appended batch.
     batch_ends: Vec<Lsn>,
     fenced: bool,
-    floor: Lsn,
+    /// Lowest retained position (initialized to `genesis.base`; advances on `trim`).
+    base: Lsn,
     last_heard: Instant,
     created_at: Instant,
     /// Total AES-256-GCM record encryptions performed under `K_S`.
@@ -435,6 +436,7 @@ impl LogApi for MemoryLog {
                         let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
                         created_key = Some((db.pool.clone(), segment.id, data_key));
                         let now = Instant::now();
+                        let base = genesis.base;
                         world.segments.insert(
                             segment.id,
                             Segment {
@@ -443,7 +445,7 @@ impl LogApi for MemoryLog {
                                 records: Vec::new(),
                                 batch_ends: Vec::new(),
                                 fenced: false,
-                                floor: Lsn(0),
+                                base,
                                 last_heard: now,
                                 created_at: now,
                                 encryptions: 0,
@@ -718,8 +720,8 @@ impl LogApi for MemoryLog {
                     .ok_or(LogError::NotFound)?;
                 let recorded = world.ends.get(&segment.id).copied();
                 let committed = recorded.unwrap_or_else(|| state.end());
-                if from <= state.floor {
-                    return Err(LogError::Trimmed { floor: state.floor });
+                if from < state.base {
+                    return Err(LogError::Trimmed { base: state.base });
                 }
                 let base = state.genesis.base.0;
                 let start = from.0.max(base);
@@ -784,17 +786,29 @@ impl LogApi for MemoryLog {
         })
     }
 
-    fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>> {
+    fn trim<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, LogResult<()>> {
         Box::pin(async move {
+            self.scoped(segment.db())?;
             if segment.genesis.writer != self.key {
                 return Err(LogError::NotWriter);
             }
+            if coverage.db != *segment.db() {
+                return Err(LogError::InvalidBasis);
+            }
+            let verifier = self.lock().identities.clone();
+            let roots = self.roots();
+            coverage.verify(verifier.as_ref(), roots.as_ref())?;
             let mut world = self.lock();
             let state = world
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(LogError::NotFound)?;
-            state.floor = state.floor.max(through.min(state.end()));
+            let covered = coverage.through.min(state.end());
+            state.base = state.base.max(Lsn(covered.0.saturating_add(1)));
             Ok(())
         })
     }

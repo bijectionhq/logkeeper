@@ -149,7 +149,7 @@ fn tamper(g: &mut Gen, record: &Record) -> Record {
 /// `accepted`, so the caller can tell the runs exercised something.
 /// The scalars a keeper reports for a segment.
 fn scalars(s: &SegState) -> [Lsn; 4] {
-    [s.accepted, s.commit, s.last_masking, s.floor]
+    [s.accepted, s.commit, s.last_masking, s.base]
 }
 
 #[derive(Default)]
@@ -187,8 +187,8 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     let mut before = keeper.state(id).unwrap();
     let mut dropped = false;
     let mut moved = 0;
-    // The floor the highest trim asked for allows (K6a).
-    let mut trimmed_to = base - 1;
+    // The lowest retained position `base` the highest trim asked for allows (K6a).
+    let mut retained_base = base;
     for step in 0..120 {
         now += g.below(QUIET * 3);
         if g.one_in(40) {
@@ -350,7 +350,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
                 now,
                 SegRequest::Read {
                     segment: id,
-                    from: Lsn(after.floor.0 + 1),
+                    from: after.base,
                     max: 1 << 16,
                 },
             )
@@ -358,7 +358,8 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         let SegReply::Records { records, .. } = read else {
             panic!("expected records, got {read:?}");
         };
-        assert_eq!(records.len() as u64, after.accepted.0 - after.floor.0);
+        let expected_len = after.accepted.0.saturating_add(1).saturating_sub(after.base.0);
+        assert_eq!(records.len() as u64, expected_len);
         for (at, record) in &records {
             assert_eq!(record, written.at(base, at.0), "position {at:?} changed");
         }
@@ -371,11 +372,11 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         assert_eq!(after.last_masking.0, expect);
         assert!(after.last_masking >= before.last_masking);
 
-        // K6(a): trim never passes the floor it was given.
+        // K6(a): trim never advances `base` past `min(through, accepted) + 1`.
         if let Some(through) = trim {
-            trimmed_to = trimmed_to.max(through.min(before.accepted.0));
+            retained_base = retained_base.max(through.min(before.accepted.0).saturating_add(1));
         }
-        assert_eq!(after.floor.0, trimmed_to, "floor");
+        assert_eq!(after.base.0, retained_base, "base");
 
         // K7: commit_seen is monotone.
         assert!(after.commit >= before.commit);
@@ -399,7 +400,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         restarted.replay(event, 0);
     }
     let (a, b) = (restarted.state(id).unwrap(), keeper.state(id).unwrap());
-    let shape = |s: &SegState| (s.fenced, s.accepted, s.last_masking, s.floor);
+    let shape = |s: &SegState| (s.fenced, s.accepted, s.last_masking, s.base);
     assert_eq!(shape(&a), shape(&b));
     if let Some(commit) = replayed_commit {
         assert!(a.commit >= commit, "restarted below a replayed seal");

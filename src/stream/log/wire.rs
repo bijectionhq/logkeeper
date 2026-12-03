@@ -85,7 +85,7 @@ impl Out {
         self.lsn(s.accepted);
         self.lsn(s.commit);
         self.lsn(s.last_masking);
-        self.lsn(s.floor);
+        self.lsn(s.base);
         self.option_seal(&s.tip);
         self.option_seal(&s.signed);
         match &s.fence {
@@ -186,7 +186,7 @@ impl<'a> In<'a> {
             accepted: self.lsn()?,
             commit: self.lsn()?,
             last_masking: self.lsn()?,
-            floor: self.lsn()?,
+            base: self.lsn()?,
             tip: self.option_seal()?,
             signed: self.option_seal()?,
             fence: match self.u8()? {
@@ -349,9 +349,9 @@ fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
         SegRefusal::NotFenced => out.u8(10),
         SegRefusal::Full => out.u8(11),
         SegRefusal::NotFound => out.u8(12),
-        SegRefusal::Trimmed { floor } => {
+        SegRefusal::Trimmed { base } => {
             out.u8(13);
-            out.lsn(floor);
+            out.lsn(base);
         }
         SegRefusal::Forged => out.u8(14),
         SegRefusal::Expired => out.u8(15),
@@ -377,7 +377,7 @@ fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
         11 => SegRefusal::Full,
         12 => SegRefusal::NotFound,
         13 => SegRefusal::Trimmed {
-            floor: input.lsn()?,
+            base: input.lsn()?,
         },
         14 => SegRefusal::Forged,
         15 => SegRefusal::Expired,
@@ -648,7 +648,7 @@ mod tests {
             accepted: Lsn(2),
             commit: Lsn(2),
             last_masking: Lsn(2),
-            floor: Lsn(0),
+            base: Lsn(1),
             tip: Some(seal(2)),
             signed: Some(seal(2)),
             fence: Some(SignedFenced {
@@ -682,7 +682,7 @@ mod tests {
             SegReply::Refused(SegRefusal::NotSilent { remaining_ms: 500 }),
             SegReply::Refused(SegRefusal::Gap { accepted: Lsn(1) }),
             SegReply::Refused(SegRefusal::Conflict { at: Lsn(1) }),
-            SegReply::Refused(SegRefusal::Trimmed { floor: Lsn(1) }),
+            SegReply::Refused(SegRefusal::Trimmed { base: Lsn(2) }),
             SegReply::Refused(SegRefusal::Forged),
             SegReply::Refused(SegRefusal::Expired),
         ];

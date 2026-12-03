@@ -888,7 +888,7 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
 
     let mut thin = s2.fence_at(3);
     thin.replies.truncate(1);
-    let floor_cp = Checkpoint::sealed(
+    let bad_end_cp = Checkpoint::sealed(
         &SegmentRef::new(s2.genesis.clone()),
         Lsn(3),
         chain_base(s2.id()),
@@ -896,11 +896,11 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
         Lsn(0),
         thin,
     );
-    let floor_end = Head::End {
+    let bad_end = Head::End {
         end: Lsn(3),
         root: Some(Bytes::from_static(b"r")),
         chain: chain_base(s2.id()),
-        basis: RootBasis::Checkpoint(Box::new(floor_cp)),
+        basis: RootBasis::Checkpoint(Box::new(bad_end_cp)),
         successor: None,
         lost: false,
         last_masking: Lsn(0),
@@ -909,7 +909,7 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
     early
         .steps
         .push(Step::Genesis(Box::new(s2.genesis.clone())));
-    assert_eq!(early.verify(&db(), &floor_end, ids()), Err(ProofError::Fence));
+    assert_eq!(early.verify(&db(), &bad_end, ids()), Err(ProofError::Fence));
 }
 
 #[test]
@@ -1185,7 +1185,7 @@ fn inherited_records_verify_directly_through_parent_checkpoint_up_to_d_fork() {
 }
 
 /// A fork from an awake parent's `Committed` checkpoint (flush root `F`) works
-/// identically to a `Sealed` checkpoint, and respects the caller's read floor.
+/// identically to a `Sealed` checkpoint, and respects the caller's minimum position.
 #[test]
 fn a_fork_from_an_awake_parents_committed_checkpoint() {
     let (s1, mut s2) = failover();

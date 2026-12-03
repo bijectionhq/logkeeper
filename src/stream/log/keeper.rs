@@ -20,7 +20,8 @@
 //!   [`SignedFenced`] under the keeper's CA-bound identity (`SignKind::Fenced`).
 //! - **Repair**: only on a fenced segment, continuing this keeper's prefix up
 //!   to a verified writer `BatchSeal`.
-//! - **Trim & Drop**: `Trim` advances `floor` up to `through`; `Drop` drops a
+//! - **Trim & Drop**: `Trim` reclaims a checkpoint-covered prefix up to
+//!   `through`, advancing the lowest retained position `base`; `Drop` drops a
 //!   fenced segment to a tombstone (the dropper deletes `K_S` first after
 //!   verifying a covering `Checkpoint`).
 
@@ -134,7 +135,8 @@ pub struct SegState {
     pub accepted: Lsn,
     pub commit: Lsn,
     pub last_masking: Lsn,
-    pub floor: Lsn,
+    /// Lowest retained position (`genesis.base` initially; advances on `Trim`).
+    pub base: Lsn,
     /// The writer's seal of the batch ending at `accepted` (`None` while empty).
     pub tip: Option<BatchSeal>,
     /// The writer-signed seal with the highest commit index seen here.
@@ -193,7 +195,8 @@ pub enum SegRefusal {
     NotFenced,
     Full,
     NotFound,
-    Trimmed { floor: Lsn },
+    /// The requested read position is below the lowest retained position `base`.
+    Trimmed { base: Lsn },
     Forged,
     Expired,
 }
@@ -229,17 +232,18 @@ pub enum Event {
 struct Live {
     id: SegmentId,
     genesis: SegmentGenesis,
-    /// Ciphertext records `(floor, accepted]`.
+    /// Ciphertext records `[base, accepted]`.
     records: VecDeque<Record>,
     /// The chain digest at each held position, beside `records`.
     chains: VecDeque<Digest32>,
-    /// The chain digest at `floor`.
-    floor_chain: Digest32,
-    /// Writer seals of batches ending in `(floor, accepted]`.
+    /// The chain digest at `base - 1`.
+    base_chain: Digest32,
+    /// Writer seals of batches ending in `[base, accepted]`.
     seals: BTreeMap<Lsn, BatchSeal>,
     tip: Option<BatchSeal>,
     signed: Option<BatchSeal>,
-    floor: Lsn,
+    /// Lowest retained position (initialized to `genesis.base`; advances on `Trim`).
+    base: Lsn,
     accepted: Lsn,
     commit: Lsn,
     fenced: bool,
@@ -255,7 +259,7 @@ impl Live {
             accepted: self.accepted,
             commit: self.commit,
             last_masking: self.last_masking,
-            floor: self.floor,
+            base: self.base,
             tip: self.tip,
             signed: self.signed,
             fence: None,
@@ -263,13 +267,13 @@ impl Live {
     }
 
     fn chain_at(&self, at: Lsn) -> Option<Digest32> {
-        if at == self.floor {
-            return Some(self.floor_chain);
+        if at.0 + 1 == self.base.0 {
+            return Some(self.base_chain);
         }
-        if at < self.floor || at > self.accepted {
+        if at < self.base || at > self.accepted {
             return None;
         }
-        self.chains.get((at.0 - self.floor.0 - 1) as usize).copied()
+        self.chains.get((at.0 - self.base.0) as usize).copied()
     }
 
     fn verifies(&self, seal: &BatchSeal) -> bool {
@@ -297,21 +301,21 @@ impl Live {
     }
 
     fn trim(&mut self, through: Lsn) {
-        let through = through.min(self.accepted);
-        while self.floor < through {
+        let new_base = Lsn(through.min(self.accepted).0.saturating_add(1));
+        while self.base < new_base {
             self.records.pop_front().expect("a record per position");
-            self.floor_chain = self.chains.pop_front().expect("a chain per record");
-            self.floor = Lsn(self.floor.0 + 1);
+            self.base_chain = self.chains.pop_front().expect("a chain per record");
+            self.base = Lsn(self.base.0 + 1);
         }
-        let floor = self.floor;
-        self.seals.retain(|last, _| *last > floor);
+        let base = self.base;
+        self.seals.retain(|last, _| *last >= base);
     }
 
     fn held(&self, at: Lsn) -> Option<&Record> {
-        if at <= self.floor || at > self.accepted {
+        if at < self.base || at > self.accepted {
             return None;
         }
-        self.records.get((at.0 - self.floor.0 - 1) as usize)
+        self.records.get((at.0 - self.base.0) as usize)
     }
 
     fn extension(&self, at: Lsn, records: &[Record]) -> Result<usize, SegRefusal> {
@@ -353,7 +357,7 @@ impl Live {
             self.chains.push_back(chain);
         }
         for seal in seals {
-            if seal.last > self.floor && seal.last <= self.accepted {
+            if seal.last >= self.base && seal.last <= self.accepted {
                 self.seals.insert(seal.last, *seal);
             }
             self.note(seal);
@@ -410,7 +414,7 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
         Predecessor::Empty => true,
         Predecessor::Checkpoint(cp) => {
             cp.db == genesis.db
-                && cp.through == genesis.floor()
+                && cp.through == genesis.predecessor_end()
                 && cp.last_masking == genesis.masking_base
                 && cp.verify_evidence(verifier).is_ok()
         }
@@ -466,7 +470,7 @@ fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
         accepted,
         commit,
         last_masking,
-        floor: accepted,
+        base: Lsn(accepted.0.saturating_add(1)),
         tip: None,
         signed: None,
         fence: None,
@@ -546,7 +550,7 @@ impl Segments {
                     self.expiry_ms,
                     live.created == created,
                     live.accepted.0,
-                    live.genesis.floor().0,
+                    live.genesis.predecessor_end().0,
                 )
             {
                 let accepted = live.accepted;
@@ -622,11 +626,11 @@ impl Segments {
                         genesis,
                         records: VecDeque::new(),
                         chains: VecDeque::new(),
-                        floor_chain: chain_base(id),
+                        base_chain: chain_base(id),
                         seals: BTreeMap::new(),
                         tip: None,
                         signed: None,
-                        floor: Lsn(base.0 - 1),
+                        base,
                         accepted: Lsn(base.0 - 1),
                         commit: Lsn(base.0 - 1),
                         fenced: false,
@@ -637,7 +641,7 @@ impl Segments {
                 });
                 if let Some(Slot::Live(live)) = self.slots.get(&id)
                     && live.created == now_ms
-                    && live.accepted == live.genesis.floor()
+                    && live.accepted == live.genesis.predecessor_end()
                 {
                     self.young.push_back((now_ms, id));
                 }
@@ -913,10 +917,10 @@ impl Segments {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
                 }
-                if from <= live.floor && from >= live.genesis.base {
-                    return refused(SegRefusal::Trimmed { floor: live.floor });
+                if from < live.base {
+                    return refused(SegRefusal::Trimmed { base: live.base });
                 }
-                let start = from.max(live.genesis.base).max(Lsn(live.floor.0 + 1));
+                let start = from.max(live.base);
                 let mut records: Vec<(Lsn, Record)> = Vec::new();
                 for at in
                     (start.0..=live.accepted.0).take(max.min(super::wire::MAX_RECORDS) as usize)
@@ -930,7 +934,9 @@ impl Segments {
                 let chain = live
                     .chain_at(Lsn(start.0 - 1))
                     .unwrap_or_default();
-                let end = records.last().map_or(live.floor, |(at, _)| *at);
+                let end = records
+                    .last()
+                    .map_or(Lsn(live.base.0.saturating_sub(1)), |(at, _)| *at);
                 let seals = if start <= end {
                     live.seals.range(start..=end).map(|(_, s)| *s).collect()
                 } else {
@@ -961,17 +967,18 @@ impl Segments {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                let Some(through) =
-                    rules::trim_floor(live.floor.0, live.accepted.0, through.0).map(Lsn)
+                let Some(new_base) =
+                    rules::trim_base(live.base.0, live.accepted.0, through.0)
                 else {
                     return (SegReply::State(live.state()), Vec::new());
                 };
-                live.trim(through);
+                let covered = Lsn(new_base - 1);
+                live.trim(covered);
                 (
                     SegReply::State(live.state()),
                     vec![Event::Trimmed {
                         segment: id,
-                        through,
+                        through: covered,
                     }],
                 )
             }
@@ -1068,7 +1075,7 @@ impl TestWriter {
             signer: logkeeper_contract::next::log::Signer::from_seed(&[seed; 32]),
             segment,
             chain: chain_base(segment),
-            last: genesis.floor(),
+            last: genesis.predecessor_end(),
         }
     }
 

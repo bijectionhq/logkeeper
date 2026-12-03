@@ -310,7 +310,7 @@ impl SegmentHeader {
     }
 
     /// Highest position a fence can find on an empty segment (`base - 1`).
-    pub fn floor(&self) -> Lsn {
+    pub fn predecessor_end(&self) -> Lsn {
         Lsn(self.base.0 - 1)
     }
 
@@ -500,7 +500,7 @@ impl Checkpoint {
             } => fence_certificate
                 .admits_for(
                     genesis.id(),
-                    genesis.floor(),
+                    genesis.predecessor_end(),
                     &genesis.members,
                     self.through,
                     &self.chain,
@@ -863,7 +863,8 @@ impl SegmentGenesis {
         self.header().well_formed() && continues
     }
 
-    pub fn floor(&self) -> Lsn {
+    /// The highest position before this segment (`base - 1`).
+    pub fn predecessor_end(&self) -> Lsn {
         Lsn(self.base.0 - 1)
     }
 
@@ -1135,7 +1136,7 @@ impl FenceCertificate {
     ) -> LogResult<(Lsn, Digest32, bool)> {
         self.check_for(
             segment.id,
-            segment.genesis.floor(),
+            segment.genesis.predecessor_end(),
             &segment.genesis.members,
             verifier,
         )
@@ -1144,18 +1145,18 @@ impl FenceCertificate {
     pub fn check_for(
         &self,
         id: SegmentId,
-        floor: Lsn,
+        predecessor_end: Lsn,
         members: &[Member],
         verifier: &dyn IdentityVerifier,
     ) -> LogResult<(Lsn, Digest32, bool)> {
         let base_chain = chain_base(id);
         let mut seen = std::collections::BTreeSet::new();
-        let mut end = (floor, base_chain);
+        let mut end = (predecessor_end, base_chain);
         for reply in &self.replies {
             if !members.iter().any(|m| m.keeper == reply.keeper)
                 || !seen.insert(reply.keeper)
-                || reply.accepted < floor
-                || (reply.accepted == floor && reply.chain != base_chain)
+                || reply.accepted < predecessor_end
+                || (reply.accepted == predecessor_end && reply.chain != base_chain)
                 || !reply.verifies(id, verifier)
             {
                 return Err(LogError::InvalidFence);
@@ -1184,7 +1185,7 @@ impl FenceCertificate {
     ) -> LogResult<()> {
         self.admits_for(
             segment.id,
-            segment.genesis.floor(),
+            segment.genesis.predecessor_end(),
             &segment.genesis.members,
             end,
             chain,
@@ -1197,16 +1198,16 @@ impl FenceCertificate {
     pub fn admits_for(
         &self,
         id: SegmentId,
-        floor: Lsn,
+        predecessor_end: Lsn,
         members: &[Member],
         end: Lsn,
         chain: &Digest32,
         lost: bool,
         verifier: &dyn IdentityVerifier,
     ) -> LogResult<()> {
-        let (max, at, quorum) = self.check_for(id, floor, members, verifier)?;
+        let (max, at, quorum) = self.check_for(id, predecessor_end, members, verifier)?;
         let ok = if lost {
-            !quorum && end == floor && *chain == chain_base(id)
+            !quorum && end == predecessor_end && *chain == chain_base(id)
         } else {
             quorum && end == max && *chain == at
         };
@@ -1715,7 +1716,7 @@ impl Head {
 
     pub fn recorded(&self) -> Lsn {
         match self {
-            Head::Hot { genesis, .. } => genesis.floor(),
+            Head::Hot { genesis, .. } => genesis.predecessor_end(),
             Head::Cold { through, .. } => *through,
             Head::End { end, .. } => *end,
         }
@@ -2043,7 +2044,8 @@ pub enum LogError {
     InvalidBasis,
     ForkParent,
     RootUnavailable,
-    Trimmed { floor: Lsn },
+    /// The requested position is below the segment's lowest retained position `base`.
+    Trimmed { base: Lsn },
     NotFenced,
     Needed { through: Lsn },
     Expired,
@@ -2135,7 +2137,14 @@ pub trait LogApi: Send + Sync {
 
     fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<FenceCertificate>>;
 
-    fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>>;
+    /// Reclaims a prefix of `segment` covered by a verified [`Checkpoint`]
+    /// (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing the
+    /// keepers' lowest retained position `base` up to `min(coverage.through, accepted) + 1`.
+    fn trim<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, LogResult<()>>;
 
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>>;
 
@@ -2192,7 +2201,8 @@ pub enum Feed {
         committed: Lsn,
     },
     History {
-        floor: Lsn,
+        /// Records at or below `through` live in immutable history.
+        through: Lsn,
     },
 }
 
@@ -2207,7 +2217,7 @@ pub async fn feed_via<L: LogApi + ?Sized>(
         Head::Hot { genesis, .. } => SegmentRef::new(genesis),
         Head::Cold { through, .. } | Head::End { end: through, .. } => {
             return Ok(if from <= through {
-                Feed::History { floor: through }
+                Feed::History { through }
             } else {
                 Feed::Records {
                     records: Vec::new(),
@@ -2221,7 +2231,7 @@ pub async fn feed_via<L: LogApi + ?Sized>(
             Some(older) => segment = older,
             None => {
                 return Ok(Feed::History {
-                    floor: segment.genesis.floor(),
+                    through: segment.genesis.predecessor_end(),
                 });
             }
         }
@@ -2231,9 +2241,11 @@ pub async fn feed_via<L: LogApi + ?Sized>(
             records: page.records,
             committed: page.committed,
         }),
-        Err(LogError::Trimmed { floor }) => Ok(Feed::History { floor }),
+        Err(LogError::Trimmed { base }) => Ok(Feed::History {
+            through: Lsn(base.0.saturating_sub(1)),
+        }),
         Err(LogError::Punctured) => Ok(Feed::History {
-            floor: segment.genesis.floor(),
+            through: segment.genesis.predecessor_end(),
         }),
         Err(error) => Err(error),
     }

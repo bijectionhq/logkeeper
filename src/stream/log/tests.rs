@@ -786,7 +786,7 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
         .seal(&db, current.version, Next::Hot { writer: key(2), checkpoint: None })
         .await
         .unwrap();
-    let recorded = hot(&moved).genesis.floor();
+    let recorded = hot(&moved).genesis.predecessor_end();
     assert!(
         recorded == Lsn(1) || recorded == Lsn(2),
         "E covers the commit: {recorded:?}"
@@ -1420,10 +1420,21 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
     let writer = world.log(1);
     let head = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    writer
+    let a2 = writer
         .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
+    let root2 = Bytes::from_static(b"r2");
+    let cp2 = writer
+        .checkpoint(&s1, Lsn(2), root_digest(&root2), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root2,
+        db.clone(),
+        Lsn(2),
+        a2.chain,
+        RootBasis::Checkpoint(Box::new(cp2.clone())),
+    );
     let moved = writer.reseal(&db, None).await.unwrap();
     let s2 = hot(&moved);
     let a3 = writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
@@ -1445,11 +1456,15 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
         records(reader.feed(&db, Lsn(3), 16).await.unwrap()),
         vec![(3, rec(b"c"))]
     );
-    // The first segment trimmed through 2, as after a root at 2.
-    writer.trim(&s1, Lsn(2)).await.unwrap();
+    // The first segment trimmed through 2 under a verified checkpoint -> base = 3.
+    writer.trim(&s1, &cp2).await.unwrap();
+    assert_eq!(
+        reader.read(&s1, Lsn(2), 16).await,
+        Err(LogError::Trimmed { base: Lsn(3) })
+    );
     assert_eq!(
         reader.feed(&db, Lsn(1), 16).await.unwrap(),
-        Feed::History { floor: Lsn(2) }
+        Feed::History { through: Lsn(2) }
     );
     // A parked database is all history.
     let parked = writer
@@ -1469,7 +1484,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
     assert!(matches!(parked.value, Head::Cold { .. }));
     assert_eq!(
         reader.feed(&db, Lsn(2), 16).await.unwrap(),
-        Feed::History { floor: Lsn(3) }
+        Feed::History { through: Lsn(3) }
     );
 }
 
@@ -1563,7 +1578,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     tokio::time::sleep(EXPIRY + Q).await;
     for keeper in members(&segment) {
         let state = world.keepers.state(keeper, segment.id).unwrap();
-        assert!(state.fenced && state.accepted == segment.genesis.floor());
+        assert!(state.fenced && state.accepted == segment.genesis.predecessor_end());
     }
     assert_eq!(
         writer.append(&segment, Lsn(1), vec![rec(b"a")]).await,
@@ -1794,7 +1809,7 @@ async fn no_append_before_the_writers_own_cas() {
     );
     for keeper in members(&segment) {
         let state = world.keepers.state(keeper, segment.id).unwrap();
-        assert_eq!(state.accepted, segment.genesis.floor());
+        assert_eq!(state.accepted, segment.genesis.predecessor_end());
     }
     assert_eq!(
         winner
@@ -1811,7 +1826,7 @@ async fn no_append_before_the_writers_own_cas() {
 #[tokio::test(start_paused = true)]
 async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     use super::keeper::SegState;
-    let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.floor];
+    let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.base];
     let no_decrease = |before: &SegState, after: &SegState| {
         assert!(after.fenced);
         for (b, a) in scalars(before).iter().zip(scalars(after)) {

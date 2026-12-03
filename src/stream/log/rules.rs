@@ -14,7 +14,7 @@
 //! | K3 write-once | [`held_prefix`] (new records start at `accepted + 1`) |
 //! | K4 masking | [`masking_step`] |
 //! | K5 repair | [`seal_covers`], [`repair_keeps`] |
-//! | K6 trim, expiry | [`trim_floor`], [`expires`] |
+//! | K6 trim, expiry | [`trim_base`], [`expires`] |
 //! | K7 commit | [`commit_after`] |
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
@@ -178,31 +178,32 @@ pub fn repair_keeps(
 
 // ---- K6: trim and expiry -------------------------------------------------
 
-/// K6(a): the floor a `trim(through)` moves to, if it moves: never above
-/// `through` (nor above `accepted`), and only upward.
+/// K6(a): the lowest retained position `base` a `trim(through)` moves to, if
+/// it moves: reclaims positions `<= through` (capped at `accepted`), so
+/// `new_base = min(through, accepted) + 1`, only upward.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     match out {
-        Some(to) => floor < to && to <= through && to <= accepted
-            && (to == through || to == accepted),
-        None => through <= floor || accepted <= floor,
+        Some(to) => base < to && to <= through + 1 && to <= accepted + 1,
+        None => (if through < accepted { through } else { accepted }) + 1 <= base,
     }
 ))]
-pub fn trim_floor(floor: u64, accepted: u64, through: u64) -> Option<u64> {
-    let to = if through < accepted {
+pub fn trim_base(base: u64, accepted: u64, through: u64) -> Option<u64> {
+    let covered = if through < accepted {
         through
     } else {
         accepted
     };
-    if to <= floor { None } else { Some(to) }
+    let to = covered.saturating_add(1);
+    if to <= base { None } else { Some(to) }
 }
 
 /// K6(b): keeper expiry drops a segment only if it is still the one created
-/// then, has never been appended to (`accepted` is still its genesis floor,
+/// then, has never been appended to (`accepted` is still `predecessor_end`,
 /// and `accepted` never decreases), and is at least `expiry_ms` old.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (same_creation && accepted == genesis_floor
+    out == (same_creation && accepted == predecessor_end
         && now_ms >= created_ms && now_ms - created_ms >= expiry_ms),
-    out ==> accepted == genesis_floor,
+    out ==> accepted == predecessor_end,
 ))]
 pub fn expires(
     now_ms: u64,
@@ -210,10 +211,10 @@ pub fn expires(
     expiry_ms: u64,
     same_creation: bool,
     accepted: u64,
-    genesis_floor: u64,
+    predecessor_end: u64,
 ) -> bool {
     same_creation
-        && accepted == genesis_floor
+        && accepted == predecessor_end
         && now_ms >= created_ms
         && now_ms - created_ms >= expiry_ms
 }
@@ -563,10 +564,10 @@ mod tests {
     fn k6_trim_never_passes_through_and_expiry_needs_an_old_empty_segment() {
         let mut g = Gen::new(6);
         for _ in 0..20_000 {
-            let (floor, accepted, through) = (g.pos(), g.pos(), g.pos());
-            match trim_floor(floor, accepted, through) {
-                Some(to) => assert!(floor < to && to <= through && to <= accepted),
-                None => assert!(through.min(accepted) <= floor),
+            let (base, accepted, through) = (g.pos().max(1), g.pos(), g.pos());
+            match trim_base(base, accepted, through) {
+                Some(to) => assert!(base < to && to <= through.saturating_add(1) && to <= accepted.saturating_add(1)),
+                None => assert!(through.min(accepted).saturating_add(1) <= base),
             }
             let (now, created, expiry) = (g.pos(), g.pos(), g.pos());
             let (same, acc, gf) = (g.bool(), g.below(3), g.below(3));

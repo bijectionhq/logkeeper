@@ -1420,9 +1420,25 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     let s1 = hot(&first);
-    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
+    let app2 = log
+        .append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
         .await
         .unwrap();
+    let root2 = Bytes::from_static(b"r2");
+    let cp2 = log
+        .checkpoint(&s1, Lsn(2), root_digest(&root2), Lsn(0))
+        .unwrap();
+    let roots = Arc::new(Roots::default());
+    log.set_root_fetch(roots.clone());
+    // Refused before root is fetchable (checkpoint-gated trim).
+    assert_eq!(log.trim(&s1, &cp2).await, Err(LogError::RootUnavailable));
+    roots.put(FetchedRoot {
+        bytes: root2,
+        db: db.clone(),
+        through: Lsn(2),
+        chain: app2.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp2.clone())),
+    });
     let second = log.reseal(&db, None).await.unwrap();
     let s2 = hot(&second);
     let app3 = log.append(&s2, Lsn(3), vec![record(b"c")]).await.unwrap();
@@ -1438,10 +1454,19 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
         records(reader.feed(&db, Lsn(3), 16).await),
         vec![(Lsn(3), record(b"c"))]
     );
-    log.trim(&s1, Lsn(2)).await.unwrap();
+    // Wrong-db checkpoint is refused on trim.
+    let mut wrong_db = cp2.clone();
+    wrong_db.db = harness.db(99);
+    assert_eq!(log.trim(&s1, &wrong_db).await, Err(LogError::InvalidBasis));
+    // Verified checkpoint trims prefix <= 2 (lowest retained position base = 3).
+    log.trim(&s1, &cp2).await.unwrap();
+    assert_eq!(
+        reader.read(&s1, Lsn(2), 16).await,
+        Err(LogError::Trimmed { base: Lsn(3) })
+    );
     assert_eq!(
         reader.feed(&db, Lsn(1), 16).await,
-        Ok(Feed::History { floor: Lsn(2) })
+        Ok(Feed::History { through: Lsn(2) })
     );
     log.seal(
         &db,
@@ -1458,7 +1483,7 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     .unwrap();
     assert_eq!(
         reader.feed(&db, Lsn(2), 16).await,
-        Ok(Feed::History { floor: Lsn(3) })
+        Ok(Feed::History { through: Lsn(3) })
     );
 }
 
