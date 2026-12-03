@@ -3,15 +3,16 @@
 
 use super::{
     wal_bytes::{
-        append_bytes, checksum, decode_field, decode_u32, decode_u64, decode_u128, encode_field,
-        encode_u32, encode_u64, encode_u128, take,
+        FRAME_HEADER_BYTES, append_bytes, checksum, decode_field, decode_u32, decode_u64,
+        decode_u128, encode_field, encode_frame, encode_u32, encode_u64, encode_u128, take,
     },
     wal_layout::{checksum_matches, place_extent, stored_length},
 };
 
 #[cfg(verus_keep_ghost)]
 use super::wal_bytes::{
-    be32, be32_inverse, be64, be64_inverse, be128, be128_inverse, crc32, read_be32,
+    be32, be32_inverse, be64, be64_inverse, be128, be128_inverse, crc32, frame_header_spec,
+    read_be32,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -631,6 +632,17 @@ pub(super) fn decode_snapshot_metadata(bytes: &[u8]) -> Option<SnapshotMetadata>
         assert(bytes@ =~= snapshot_metadata(row));
     }
     Some(row)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Some(header) => body@.len() <= u32::MAX
+            && header@ == frame_header_spec(body@.len() as u32, crc32(body@)),
+        None => body@.len() > u32::MAX,
+    }
+))]
+pub(super) fn snapshot_frame_header(body: &[u8]) -> Option<[u8; FRAME_HEADER_BYTES]> {
+    encode_frame(&[], body)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures

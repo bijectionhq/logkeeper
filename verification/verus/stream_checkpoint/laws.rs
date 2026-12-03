@@ -1,8 +1,8 @@
 use super::{
     checkpoint_bytes::{SnapshotMetadata, checkpoint_step, decode_snapshot_metadata,
-        encode_snapshot_metadata},
-    wal_bytes::{be32_inverse, be64_inverse, be128_inverse, crc32, decode_frame_body,
-        decode_frame_header, encode_frame},
+        encode_snapshot_metadata, snapshot_frame_header},
+    wal_bytes::{append_bytes, be32_inverse, be64_inverse, be128_inverse, crc32, decode_frame,
+        frame_bytes},
 };
 use vstd::prelude::*;
 
@@ -13,8 +13,8 @@ verus! {
         assert(next == Some(0u8) <==> stage == 5 && event == 5);
     }
 
-    fn snapshot_load_identity<'a>(row: SnapshotMetadata, content: &'a [u8])
-        -> (restored: (SnapshotMetadata, &'a [u8]))
+    fn snapshot_load_identity(row: SnapshotMetadata, content: &[u8])
+        -> (restored: (SnapshotMetadata, Vec<u8>))
         requires row.tag <= 2, content@.len() <= u32::MAX,
         ensures restored.0.tag == row.tag, restored.0.stream == row.stream,
             restored.0.count == row.count, restored.0.cut == row.cut, restored.0.floor == row.floor,
@@ -42,23 +42,31 @@ verus! {
 
     // Genesis, ballots, attachments, links, leaves, and payloads all use this
     // frame. The load returns its exact body, even when it contains zero bytes.
-    fn snapshot_content_round_trip(content: &[u8]) -> (loaded: &[u8])
+    fn snapshot_content_round_trip(content: &[u8]) -> (loaded: Vec<u8>)
         requires content@.len() <= u32::MAX,
         ensures loaded@ == content@,
     {
-        let header = encode_frame(&[], content).unwrap();
+        let header = snapshot_frame_header(content).unwrap();
+        let mut frame = Vec::new();
+        append_bytes(&mut frame, header.as_slice());
+        append_bytes(&mut frame, content);
+        let bytes = frame.as_slice();
         proof {
-            be32_inverse(content@.len() as u32, header@.take(4));
-            be32_inverse(crc32(content@), header@.subrange(4, 8));
+            assert(bytes@ =~= frame_bytes(content@));
+            be32_inverse(content@.len() as u32, bytes@.take(4));
+            be32_inverse(crc32(content@), bytes@.subrange(4, 8));
+            assert(bytes@.skip(8) =~= content@);
         }
-        let (len, crc) = decode_frame_header(header.as_slice(), 8u64 + content.len() as u64,
-            u32::MAX as usize).unwrap();
+        let (body, rest) = decode_frame(bytes, u32::MAX as usize).unwrap();
         proof {
-            be32_inverse(len, header@.take(4));
-            be32_inverse(crc, header@.subrange(4, 8));
+            assert(bytes@.take(4) =~= frame_bytes(body@).take(4));
+            be32_inverse(body@.len() as u32, bytes@.take(4));
+            assert(body@.len() == content@.len());
+            assert(rest@.len() == 0);
+            assert(body@ =~= content@);
         }
-        let valid = decode_frame_body(len, crc, content);
-        assert(valid);
-        content
+        let mut loaded = Vec::new();
+        append_bytes(&mut loaded, body);
+        loaded
     }
 }

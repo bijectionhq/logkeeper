@@ -1,5 +1,5 @@
 {
-  "summary": "Verify shipped checkpoint row tags and publication transitions.",
+  "summary": "Verify shipped checkpoint metadata, body frames, and publication transitions.",
   "flags": [
     "--crate-type=lib",
     "--no-external-by-default",
@@ -41,6 +41,24 @@
         {
           "file": "src/stream/keeper/checkpoint_bytes.rs",
           "function": "life_row_tag",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "snapshot-corrupts-frame-checksum": {
+      "defect": "flip a checksum bit in the serialized frame header",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/checkpoint_bytes.rs",
+          "find": "    encode_frame(&[], body)\n}",
+          "replace": "    let mut header = encode_frame(&[], body)?;\n    header[7] ^= 1;\n    Some(header)\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/checkpoint_bytes.rs",
+          "function": "snapshot_frame_header",
           "category": "postcondition not satisfied"
         }
       ],

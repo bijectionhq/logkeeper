@@ -931,11 +931,12 @@ mod keeper_kernel_rows {
         keeper::{
             checkpoint_bytes::{
                 SnapshotMetadata, decode_snapshot_metadata, encode_snapshot_metadata,
+                snapshot_frame_header,
             },
             kernel::{DepartedChain, JoinRole, KRequest, Life, Record, Sigma},
             life::Image,
             sigma::{Images, StoredEntry},
-            wal_bytes::{decode_frame_body, decode_frame_header, encode_frame},
+            wal_bytes::{decode_frame_body, decode_frame_header},
         },
         kwire::{Certified, codec},
     };
@@ -1259,8 +1260,8 @@ mod keeper_kernel_rows {
     }
 
     fn write_frame(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
-        let header =
-            encode_frame(&[], body).ok_or_else(|| invalid("LKKEEP06 snapshot row is too large"))?;
+        let header = snapshot_frame_header(body)
+            .ok_or_else(|| invalid("LKKEEP06 snapshot row is too large"))?;
         writer.write_all(&header)?;
         writer.write_all(body)
     }
@@ -1283,6 +1284,22 @@ mod keeper_kernel_rows {
         }
         *left -= EXTENT as u64 + u64::from(len);
         Ok(Bytes::from(body))
+    }
+
+    #[test]
+    fn snapshot_frame_rejects_a_corrupted_checksum() -> io::Result<()> {
+        let body = b"\0checkpoint body\0";
+        let mut frame = Vec::new();
+        write_frame(&mut frame, body)?;
+        let mut left = frame.len() as u64;
+        assert_eq!(read_frame(&mut frame.as_slice(), &mut left)?.as_ref(), body);
+        assert_eq!(left, 0);
+
+        frame[EXTENT - 1] ^= 1;
+        let mut left = frame.len() as u64;
+        let error = read_frame(&mut frame.as_slice(), &mut left).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        Ok(())
     }
 
     fn read_request(
