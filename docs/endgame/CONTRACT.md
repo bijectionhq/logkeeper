@@ -131,7 +131,8 @@ pub struct View {
   - `append` returns only once `archived ≥` the batch's last position;
   - a timeout returns `Unavailable` (maybe committed), as today.
 - **`Durability::Quorum`** (the default) acknowledges at a keeper quorum.
-- **Reads below the keeper floor still return `Trimmed{floor}`.** The archive is Logkeeper's cold tier, used for repair, restore and forgetting. It is not a read path for RTDB.
+- **`read(range)` below the keeper floor falls through to the archive** (SPEC P1: keepers, then archive) for positions within the archive's retention. This is how a point-in-time restore replays history (SPEC §5.9, O7).
+- **`Trimmed{floor}` is returned only below the archive's floor.** Logkeeper never forgets the archive of a live log younger than `W_max` (35 days) plus a margin, and an ended log's archive is kept at least `H_arch ≥ W_max`.
 
 ## 7. Trim, end and drop
 
