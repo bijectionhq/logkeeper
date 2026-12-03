@@ -9,9 +9,9 @@ listed in [`../formal-inventory.md`](../formal-inventory.md#lean-abstract-0-mode
 | --- | --- |
 | `Logkeeper.Ideal.Quorum` | Quorums over any member list (`n < 2·|Q|`), quorum intersection |
 | `Logkeeper.Ideal.Chain` | The hash chain, the premise `ChainInjective` (H-inj), agreement and extension lemmas |
-| `Logkeeper.Ideal.System` | The state, the steps (genesis, write, accept, beacon, commit, fence, seal, wake, drop, fresh-read steps), checkpoints and `Checkpoint.Verified` |
+| `Logkeeper.Ideal.System` | The state, the steps (genesis, write, accept, beacon, commit, fence, repair, restart, empty restart, seal, wake, adopt, declared loss, drop, fresh-read steps), checkpoints and `Checkpoint.Verified` |
 | `Logkeeper.Ideal.Invariant` | The inductive invariant and its preservation by every step |
-| `Logkeeper.Ideal.Theorems` | T1(a), T1(b), T1(c), T2(i), T2(iii), drop safety, P1 |
+| `Logkeeper.Ideal.Theorems` | T1(a), T1(b), T1(c), T2(i), T2(iii), drop safety, P1, repair, declared loss and its RPO, empty restarts |
 | `Logkeeper.Ideal.Example` | A concrete reachable run (non-vacuity witness) |
 
 The model is abstract: it is not linked to the shipped Rust code. The rev-3 models

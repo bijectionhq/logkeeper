@@ -31,46 +31,6 @@ def AckedAt (s : Sys K W R) (S p t : Nat) : Prop :=
 
 def Acked (s : Sys K W R) (S p : Nat) : Prop := ∃ t, AckedAt s S p t
 
-theorem Inv.fact_committed {s : Sys K W R} (h : Inv s) {f : Fact K} (hf : f ∈ s.facts) :
-    Committed s f.seg f.pos := by
-  obtain ⟨g, _, hg, _, _, _, hq, hpos, _⟩ := h.facts_ok f hf
-  exact ⟨g, hg, f.A, hq, hpos⟩
-
-theorem Inv.committed_le_E {s : Sys K W R} (h : Inv s) {S p : Nat} {sr : SealRec K}
-    (hs : s.sealed S = some sr) (hc : Committed s S p) : p ≤ sr.E := by
-  obtain ⟨g, hg, A, hA, hp⟩ := hc
-  exact h.quorum_le_E hs hg hA hp
-
-/-- An installed segment is the current `Hot` one or sealed. -/
-theorem Inv.current_or_sealed {s : Sys K W R} (h : Inv s) {S t : Nat}
-    (ht : s.installed S = some t) : s.head = .hot S ∨ ∃ sr, s.sealed S = some sr := by
-  have h9 := h.head_ok
-  unfold HeadOk at h9
-  cases hh : s.head with
-  | hot S0 =>
-    by_cases e : S = S0
-    · subst e; exact Or.inl rfl
-    · exact Or.inr (h.others_sealed hh ht e)
-  | cold th root => rw [hh] at h9; exact Or.inr (h9.2.2 S t ht)
-  | done => rw [hh] at h9; exact Or.inr (h9 S t ht)
-
-/-- A sealed segment's log is the history up to its recorded `E`. -/
-theorem Inv.history_agree {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K}
-    (hs : s.sealed S = some sr) : Agree (history s) (s.log S) sr.E ∧ sr.E ≤ s.frontier := by
-  obtain ⟨t, ht, _⟩ := h.sealed_inst S sr hs
-  obtain ⟨g, hg⟩ := h.inst_gen S t ht
-  obtain ⟨_, _, hfr, hag⟩ := h.sealed_shape S sr g hs hg
-  refine ⟨?_, hfr⟩
-  have h9 := h.head_ok
-  unfold HeadOk at h9
-  unfold history
-  cases hh : s.head with
-  | hot S0 =>
-    rw [hh] at h9
-    exact (h9.2.2.2.mono hfr).trans hag.symm
-  | cold _ _ => exact hag.symm
-  | done => exact hag.symm
-
 /-! ## T1: one writer at a time -/
 
 /-- **T1(c).** Every record committed on a sealed segment `S` (held by a quorum of its members,
@@ -90,20 +50,23 @@ theorem t1a_acked_le_end (hinj : ChainInjective H) {s : Sys K W R}
   obtain ⟨_, f, hf, _, rfl, rfl, _⟩ := hack
   exact h.committed_le_E hsr (h.fact_committed hf)
 
-/-- **T1(a), in history form.** An acknowledged record is the history's record at its position,
-and that position is sealed history or on the current segment. -/
+/-- **T1(a), in history form.** An acknowledged record of a segment that was not declared lost
+is the history's record at its position, and that position is sealed history or on the current
+segment. -/
 theorem t1a_acked_in_history (hinj : ChainInjective H) {s : Sys K W R}
-    (hs : Reachable H d0 s) {S p : Nat} (hack : Acked s S p) (hp : 0 < p) :
+    (hs : Reachable H d0 s) {S p : Nat} (hack : Acked s S p) (hnl : s.lost S = none)
+    (hp : 0 < p) :
     history s p = s.log S p ∧ (p ≤ s.frontier ∨ s.head = .hot S) := by
   have h := reachable_inv hinj hs
   obtain ⟨_, f, hf, _, rfl, rfl, _⟩ := hack
   obtain ⟨_, t, _, ht, _⟩ := h.facts_ok f hf
-  rcases h.current_or_sealed ht with hh | ⟨sr, hsr⟩
+  rcases h.current_or_sealed ht with hh | ⟨sr, hsr⟩ | ⟨L, hL⟩
   · refine ⟨?_, Or.inr hh⟩
     unfold history; rw [hh]
   · have hle := h.committed_le_E hsr (h.fact_committed hf)
     obtain ⟨hag, hfr⟩ := h.history_agree hsr
     exact ⟨hag f.pos hp hle, Or.inl (Nat.le_trans hle hfr)⟩
+  · rw [hnl] at hL; cases hL
 
 /-- **T1(b).** Acknowledged appends of different segments of one database never share a
 position. -/
@@ -165,33 +128,6 @@ theorem t2iii_fresh_reads_monotone (hinj : ChainInjective H) {s : Sys K W R}
 
 /-! ## Checkpoints: drop safety and P1 -/
 
-/-- A verified checkpoint's `chain` is the history's chain at `through`, and `through` is
-within sealed history or committed on the current segment. -/
-theorem Inv.verified_history {s : Sys K W R} (h : Inv s) {c : Checkpoint D R}
-    (hv : c.Verified H d0 s) :
-    chainTo H d0 (history s) c.through = c.chain ∧
-    (c.through ≤ s.frontier ∨ ∃ S, s.head = .hot S ∧ Committed s S c.through) := by
-  obtain ⟨_, hev⟩ := hv
-  cases he : c.evidence with
-  | committed S =>
-    rw [he] at hev
-    obtain ⟨⟨f, hf, hseg, _, hle⟩, hch⟩ := hev
-    obtain ⟨g, t, hg, ht, _, _, hq, hpos, _⟩ := h.facts_ok f hf
-    rw [hseg] at hg ht hpos
-    rcases h.current_or_sealed ht with hh | ⟨sr, hsr⟩
-    · refine ⟨?_, Or.inr ⟨S, hh, g, hg, f.A, hq, fun k hk hA => Nat.le_trans hle (hpos k hk hA)⟩⟩
-      unfold history; rw [hh]; exact hch
-    · have hE := h.quorum_le_E hsr hg hq hpos
-      obtain ⟨hag, hfr⟩ := h.history_agree hsr
-      refine ⟨?_, Or.inl (by omega)⟩
-      rw [chainTo_congr H d0 (hag.mono (Nat.le_trans hle hE))]; exact hch
-  | sealed S =>
-    rw [he] at hev
-    obtain ⟨sr, hsr, hE, hch⟩ := hev
-    obtain ⟨hag, hfr⟩ := h.history_agree hsr
-    refine ⟨?_, Or.inl (by omega)⟩
-    rw [chainTo_congr H d0 (hag.mono (Nat.le_of_eq hE.symm))]; exact hch
-
 /-- **Drop safety.** If `S` is dropped with a verified checkpoint whose `through ≥ E(S)` (the
 `Step.drop` guard), every record committed on `S` is covered by the checkpoint's root. -/
 theorem drop_safe (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
@@ -240,5 +176,118 @@ theorem p1_proof_walk_sound (hinj : ChainInjective H) {s : Sys K W R} (hs : Reac
   rcases hext with hle | ⟨S, hh, g, hg, A, hA, hpos⟩
   · exact Or.inl (by omega)
   · exact Or.inr ⟨S, hh, g, hg, A, hA, fun k hk hAk => Nat.le_trans hp (hpos k hk hAk)⟩
+
+
+/-! ## Repair and re-replication -/
+
+/-- **T1(c), first clause.** Once a keeper is fenced for `S`, no step changes what it admitted
+by `append`, so nothing it receives afterwards (a `repair` included) counts toward a commit. -/
+theorem t1c_no_count_after_fence {s s' : Sys K W R} (hstep : Step H d0 s s') {k : K} {S : Nat}
+    {g : Genesis K W} (hg : s.gen S = some g) (hf : s.fenced k S = true) :
+    s'.fenced k S = true ∧ s'.aacc k S = s.aacc k S := by
+  cases hstep with
+  | genesis S' g' pre hfresh _ =>
+    have : S ≠ S' := by intro e; subst e; rw [hg] at hfresh; cases hfresh
+    simp [this, hf]
+  | accept k' S' _ pos _ _ _ _ _ _ hf' _ _ _ =>
+    by_cases e : k = k' ∧ S = S'
+    · obtain ⟨rfl, rfl⟩ := e; rw [hf] at hf'; cases hf'
+    · constructor <;> simp_all
+  | fence k' S' _ _ _ _ => simp only; split <;> simp_all
+  | _ => exact ⟨hf, rfl⟩
+
+/-- Every keeper holds a prefix of its segment's writer log: `repair` copies only records some
+member already holds (K5), so a keeper's chain is the writer's chain cut at `accepted`. -/
+theorem keeper_holds_writer_prefix (hinj : ChainInjective H) {s : Sys K W R}
+    (hs : Reachable H d0 s) {S : Nat} {g : Genesis K W} (hg : s.gen S = some g) (k : K) :
+    s.aacc k S ≤ s.acc k S ∧ s.acc k S ≤ s.wlen S :=
+  let h := (reachable_inv hinj hs).acc_bounds S g k hg
+  ⟨h.2.1, h.2.2.1⟩
+
+/-! ## Declared loss -/
+
+/-- **No commit after a declared loss.** Under `LossEvidence` (every member gone for good or
+fenced), what each member admitted by `append` is frozen at the declaration. -/
+theorem loss_freezes_appends (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+    {S : Nat} {L : LostRec K R} (hL : s.lost S = some L) (k : K) : s.aacc k S = L.snap k :=
+  ((reachable_inv hinj hs).lost_ok S L hL).2.2.2.2.1 k
+
+/-- **No commit after a declared loss**, as commits: a position is committed on a lost segment
+now iff it was committed at the declaration. -/
+theorem loss_no_commit_after (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+    {S p : Nat} {L : LostRec K R} (hL : s.lost S = some L) :
+    Committed s S p ↔
+      ∃ g, s.gen S = some g ∧ ∃ A, Quorum g.members A ∧ ∀ k ∈ g.members, A k = true → p ≤ L.snap k := by
+  have hfz := loss_freezes_appends hinj hs hL
+  constructor
+  · rintro ⟨g, hg, A, hA, hp⟩; exact ⟨g, hg, A, hA, fun k hk hAk => hfz k ▸ hp k hk hAk⟩
+  · rintro ⟨g, hg, A, hA, hp⟩; exact ⟨g, hg, A, hA, fun k hk hAk => (hfz k).symm ▸ hp k hk hAk⟩
+
+/-- **The RPO of a declared loss is exactly the records above the durable checkpoint.** After
+`End{lost}` the history ends at the durable checkpoint's `through`; up to it, the history is
+both the checkpoint's root and the lost segment's log; and every acknowledged record of every
+other segment is at or below it, so only the lost segment's records above `through` are lost. -/
+theorem loss_rpo (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+    {S : Nat} {L : LostRec K R} (hL : s.lost S = some L) :
+    s.head = .done ∧ s.frontier = L.through ∧
+    (∀ p, 0 < p → p ≤ L.through → history s p = L.root p ∧ history s p = s.log S p) ∧
+    (∀ T p, Acked s T p → T ≠ S → p ≤ L.through) := by
+  have h := reachable_inv hinj hs
+  obtain ⟨hd, _, _, _, _, hfr, hagS, hagR, _⟩ := h.lost_ok S L hL
+  have hhist : history s = s.hist := by unfold history; rw [hd]
+  refine ⟨hd, hfr, fun p hp0 hp => ⟨?_, ?_⟩, ?_⟩
+  · rw [hhist]; exact (hagR p hp0 hp).symm
+  · rw [hhist]; exact (hagS p hp0 hp).symm
+  · intro T p hack hne
+    obtain ⟨_, f, hf, _, rfl, rfl, _⟩ := hack
+    obtain ⟨_, t, _, ht, _⟩ := h.facts_ok f hf
+    rcases h.current_or_sealed ht with hh | ⟨sr, hsr⟩ | ⟨L', hL'⟩
+    · rw [hd] at hh; cases hh
+    · have := h.committed_le_E hsr (h.fact_committed hf)
+      have := (h.history_agree hsr).2
+      omega
+    · exact absurd (h.lost_unique _ _ _ _ hL' hL) hne
+
+/-! ## Keeper restarts -/
+
+/-- **An empty restart reports nothing it cannot vouch for.** Once a keeper restarted empty for
+`S`, no step lets it accept, be repaired, fence or answer a query for `S` again. (T1 and T2 are
+proved above over runs that include these restarts.) -/
+theorem empty_restart_silent (hinj : ChainInjective H) {s s' : Sys K W R}
+    (hs : Reachable H d0 s) (hstep : Step H d0 s s') {k : K} {S : Nat}
+    (hgone : s.gone k S = true) :
+    s'.gone k S = true ∧ s'.acc k S = s.acc k S ∧ s'.aacc k S = s.aacc k S ∧
+    s'.fenced k S = s.fenced k S ∧
+    ∀ r sn, s'.resp r k = some sn → sn.seg = S → s.resp r k = some sn := by
+  have hgen := (reachable_inv hinj hs).gone_gen k S hgone
+  cases hstep with
+  | genesis S' g' pre hfresh _ =>
+    obtain ⟨g, hg⟩ := hgen
+    have : S ≠ S' := by intro e; subst e; rw [hg] at hfresh; cases hfresh
+    refine ⟨?_, ?_, ?_, ?_, fun _ _ x _ => x⟩ <;> simp [this, hgone]
+  | accept k' S' _ pos _ _ _ _ _ hg' _ _ _ _ =>
+    by_cases e : k = k' ∧ S = S'
+    · obtain ⟨rfl, rfl⟩ := e; rw [hgone] at hg'; cases hg'
+    · refine ⟨?_, ?_, ?_, ?_, fun _ _ x _ => x⟩ <;> simp_all
+  | fence k' S' _ _ _ hg' =>
+    by_cases e : k = k' ∧ S = S'
+    · obtain ⟨rfl, rfl⟩ := e; rw [hgone] at hg'; cases hg'
+    · refine ⟨?_, ?_, ?_, ?_, fun _ _ x _ => x⟩ <;> simp_all
+  | repair k' _ S' n _ _ _ hg' _ _ _ =>
+    by_cases e : k = k' ∧ S = S'
+    · obtain ⟨rfl, rfl⟩ := e; rw [hgone] at hg'; cases hg'
+    · refine ⟨?_, ?_, ?_, ?_, fun _ _ x _ => x⟩ <;> simp_all
+  | wipe k' S' _ _ =>
+    refine ⟨?_, rfl, rfl, rfl, fun _ _ x _ => x⟩
+    simp only; split <;> simp_all
+  | respond r' k' S' _ _ _ _ _ hg' =>
+    refine ⟨hgone, rfl, rfl, rfl, ?_⟩
+    intro r sn hr hseg
+    simp only at hr
+    split at hr
+    · rename_i e; obtain ⟨rfl, rfl⟩ := e
+      cases hr; simp only at hseg; subst hseg; rw [hgone] at hg'; cases hg'
+    · exact hr
+  | _ => exact ⟨hgone, rfl, rfl, rfl, fun _ _ x _ => x⟩
 
 end Logkeeper.Ideal

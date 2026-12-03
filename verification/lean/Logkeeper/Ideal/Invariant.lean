@@ -20,7 +20,9 @@ def HeadOk (s : Sys K W R) : Prop :=
       (∃ g, s.gen S = some g ∧ g.base = s.frontier + 1) ∧ Agree (s.log S) s.hist s.frontier
   | .cold th root => th = s.frontier ∧ Agree root s.hist th ∧
       ∀ S t, s.installed S = some t → ∃ sr, s.sealed S = some sr
-  | .done => ∀ S t, s.installed S = some t → ∃ sr, s.sealed S = some sr
+  | .done => ∀ S t, s.installed S = some t → (∃ sr, s.sealed S = some sr) ∨ ∃ L, s.lost S = some L
+  | .moved S E _ => E = s.frontier ∧ (∃ sr, s.sealed S = some sr ∧ sr.E = E) ∧
+      ∀ T t, s.installed T = some t → ∃ sr, s.sealed T = some sr
 
 structure Inv (s : Sys K W R) : Prop where
   inst_gen : ∀ S t, s.installed S = some t → ∃ g, s.gen S = some g
@@ -28,24 +30,26 @@ structure Inv (s : Sys K W R) : Prop where
   inst_inj : ∀ S1 S2 t, s.installed S1 = some t → s.installed S2 = some t → S1 = S2
   sealed_inst : ∀ S sr, s.sealed S = some sr →
     ∃ t, s.installed S = some t ∧ t < sr.time ∧ sr.time < s.now
-  acc_bounds : ∀ S g k, s.gen S = some g → g.base - 1 ≤ s.acc k S ∧ s.acc k S ≤ s.wlen S
+  acc_bounds : ∀ S g k, s.gen S = some g → g.base - 1 ≤ s.aacc k S ∧ s.aacc k S ≤ s.acc k S ∧
+    s.acc k S ≤ s.wlen S ∧ (s.fenced k S = false → s.acc k S = s.aacc k S)
   cert : ∀ S sr g, s.sealed S = some sr → s.gen S = some g →
-    Quorum g.members sr.F ∧ ∀ k ∈ g.members, sr.F k = true → s.fenced k S = true ∧ s.acc k S ≤ sr.E
+    Quorum g.members sr.F ∧ ∀ k ∈ g.members, sr.F k = true → s.fenced k S = true ∧ s.aacc k S ≤ sr.E
   sealed_shape : ∀ S sr g, s.sealed S = some sr → s.gen S = some g →
     g.base ≤ sr.E + 1 ∧ sr.E ≤ s.wlen S ∧ sr.E ≤ s.frontier ∧ Agree (s.log S) s.hist sr.E
   order : ∀ S1 S2 t1 t2, s.installed S1 = some t1 → s.installed S2 = some t2 → t1 < t2 →
     ∃ sr g2, s.sealed S1 = some sr ∧ sr.time ≤ t2 ∧ s.gen S2 = some g2 ∧ sr.E < g2.base
   head_ok : HeadOk s
-  frontier_src : s.frontier = 0 ∨ ∃ S sr, s.sealed S = some sr ∧ sr.E = s.frontier ∧ sr.time < s.now
+  frontier_src : s.frontier = 0 ∨ (∃ S sr, s.sealed S = some sr ∧ sr.E = s.frontier ∧ sr.time < s.now) ∨
+    s.head = .done
   facts_ok : ∀ f ∈ s.facts, ∃ g t, s.gen f.seg = some g ∧ s.installed f.seg = some t ∧
     t < f.time ∧ f.time < s.now ∧ Quorum g.members f.A ∧
-    (∀ k ∈ g.members, f.A k = true → f.pos ≤ s.acc k f.seg) ∧ (f.src = .writer → g.base ≤ f.pos)
+    (∀ k ∈ g.members, f.A k = true → f.pos ≤ s.aacc k f.seg) ∧ (f.src = .writer → g.base ≤ f.pos)
   cseen_le : ∀ k S, s.cseen k S ≤ s.wcommit S
   wcommit_src : ∀ S, s.wcommit S = 0 ∨ ∃ f ∈ s.facts, f.seg = S ∧ f.pos = s.wcommit S
   inv_time : ∀ r t0, s.inv r = some t0 → t0 < s.now
   resp_ok : ∀ r k sn, s.resp r k = some sn → ∃ g t0, s.gen sn.seg = some g ∧
     s.inv r = some t0 ∧ sn.acc ≤ s.acc k sn.seg ∧ g.base - 1 ≤ sn.acc ∧
-    sn.cseen ≤ s.wcommit sn.seg ∧
+    sn.cseen ≤ s.wcommit sn.seg ∧ (sn.fenced = false → sn.acc ≤ s.aacc k sn.seg) ∧
     (∀ f ∈ s.facts, f.seg = sn.seg → f.time < t0 → f.A k = true → f.pos ≤ sn.acc) ∧
     (∀ sr, s.sealed sn.seg = some sr → sr.time < t0 → sr.F k = true → sn.fenced = true)
   ans_ok : ∀ r x t1, s.ans r = some (x, t1) → ∃ t0, s.inv r = some t0 ∧ t0 < t1 ∧ t1 < s.now ∧
@@ -54,10 +58,17 @@ structure Inv (s : Sys K W R) : Prop where
     (x = 0 ∨ (∃ f ∈ s.facts, f.time ≤ t1 ∧ x ≤ f.pos) ∨
       (∃ S sr, s.sealed S = some sr ∧ sr.time ≤ t1 ∧ x ≤ sr.E))
   wlen_base : ∀ S g, s.gen S = some g → g.base - 1 ≤ s.wlen S
+  gone_gen : ∀ k S, s.gone k S = true → ∃ g, s.gen S = some g
+  lost_ok : ∀ S L, s.lost S = some L → s.head = .done ∧
+    (∃ t, s.installed S = some t ∧ t < L.time ∧ L.time < s.now) ∧ s.sealed S = none ∧
+    (∃ g, s.gen S = some g ∧ ∀ k ∈ g.members, s.gone k S = true ∨ s.fenced k S = true) ∧
+    (∀ k, s.aacc k S = L.snap k) ∧ s.frontier = L.through ∧
+    Agree (s.log S) s.hist L.through ∧ Agree L.root s.hist L.through ∧ L.through ≤ s.wlen S
+  lost_unique : ∀ S1 S2 L1 L2, s.lost S1 = some L1 → s.lost S2 = some L2 → S1 = S2
 
 theorem inv_init (root : Nat → R) (log0 : Nat → Nat → R) :
     Inv (Sys.init (K := K) (W := W) root log0) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [Sys.init, HeadOk, Agree]
 
 theorem inv_beacon {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
@@ -66,32 +77,60 @@ theorem inv_beacon {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K 
         cseen := fun k' T => if k' = k ∧ T = S then max (s.cseen k S) (s.wcommit S)
           else s.cseen k' T,
         now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, ?_, h13, ?_, ?_, ?_, ?_⟩
-  all_goals grind
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
 
 theorem inv_fence {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
-      (hg : s.gen S = some g) (hk : k ∈ g.members) :
+      (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false) :
     Inv { s with
         fenced := fun k' T => if k' = k ∧ T = S then true else s.fenced k' T,
         now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, ?_, h7, h8, h9, ?_, ?_, h12, h13, ?_, ?_, ?_, ?_⟩
-  all_goals grind
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
 
 theorem inv_drop {s : Sys K W R} (h : Inv s) (S : Nat) :
     Inv { s with dropped := upd s.dropped S true, now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, ?_, ?_, ?_⟩
-  all_goals grind
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
+
+theorem inv_repair {s : Sys K W R} (h : Inv s) (k src : K) (S n : Nat) (g : Genesis K W)
+      (hg : s.gen S = some g) (hk : k ∈ g.members)
+      (hf : s.fenced k S = true) (hle : s.acc k S ≤ n) (hsrc : n ≤ s.acc src S) :
+    Inv { s with
+        acc := fun k' T => if k' = k ∧ T = S then n else s.acc k' T,
+        now := s.now + 1 } := by
+  have hsw := (h.acc_bounds S g src hg).2.2.1
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
+
+theorem inv_restart {s : Sys K W R} (h : Inv s) (k : K) (S c : Nat) (hc : c ≤ s.cseen k S) :
+    Inv { s with
+        cseen := fun k' T => if k' = k ∧ T = S then c else s.cseen k' T,
+        now := s.now + 1 } := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
+
+theorem inv_wipe {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
+      (hg : s.gen S = some g) :
+    Inv { s with
+        gone := fun k' T => if k' = k ∧ T = S then true else s.gone k' T,
+        now := s.now + 1 } := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
 
 theorem inv_write {s : Sys K W R} (h : Inv s) (S : Nat) (r : R) (g : Genesis K W) (t : Nat)
       (hg : s.gen S = some g) (hinst : s.installed S = some t) :
     Inv { s with
         log := fun T p => if T = S ∧ p = s.wlen S + 1 then r else s.log T p,
         wlen := upd s.wlen S (s.wlen S + 1), now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, ?_, h6, ?_, h8, ?hd, ?_, ?_, h12, h13, ?_, ?_, ?_, ?_⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?hd, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   case hd =>
     revert h9; unfold HeadOk; simp only
     cases s.head with
@@ -107,31 +146,32 @@ theorem inv_write {s : Sys K W R} (h : Inv s) (S : Nat) (r : R) (g : Genesis K W
       · simp [hS, ha p hp0 hp]
     | cold th root => simp only; grind
     | done => simp only; grind
-  all_goals simp only [upd_apply, Agree] at *
-  all_goals grind
+    | moved S0 E root => simp only; grind
+  all_goals first | assumption | (simp only [upd_apply, Agree] at *; grind)
 
 theorem inv_accept {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (pos : Nat) (g : Genesis K W)
-      (hg : s.gen S = some g) (hk : k ∈ g.members)
+      (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false)
       (hf : s.fenced k S = false) (hpos : pos = s.acc k S + 1) (hlen : pos ≤ s.wlen S) :
     Inv { s with
         acc := fun k' T => if k' = k ∧ T = S then pos else s.acc k' T,
+        aacc := fun k' T => if k' = k ∧ T = S then pos else s.aacc k' T,
         cseen := fun k' T => if k' = k ∧ T = S then max (s.cseen k S) (s.wcommit S)
           else s.cseen k' T,
         now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, ?_, ?_, h7, h8, h9, ?_, ?_, ?_, h13, ?_, ?_, ?_, h17⟩
-  all_goals grind
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
 
 theorem inv_commit {s : Sys K W R} (h : Inv s) (S c : Nat) (A : K → Bool) (g : Genesis K W)
       (t : Nat) (hg : s.gen S = some g) (hinst : s.installed S = some t)
       (hq : Quorum g.members A)
-      (hacc : ∀ k ∈ g.members, A k = true → c ≤ s.acc k S) (hbase : g.base ≤ c)
+      (hacc : ∀ k ∈ g.members, A k = true → c ≤ s.aacc k S) (hbase : g.base ≤ c)
       (hmono : s.wcommit S ≤ c) :
     Inv { s with
         wcommit := upd s.wcommit S c,
         facts := ⟨S, c, A, s.now, .writer⟩ :: s.facts, now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, ?_, ?wc, ?_, ?_, ?_, h17⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, ?_, ?wc, ?_, ?_, ?_, h17, ?_, ?_, ?_⟩
   case wc =>
     intro T
     by_cases hT : T = S
@@ -143,14 +183,15 @@ theorem inv_commit {s : Sys K W R} (h : Inv s) (S c : Nat) (A : K → Bool) (g :
   all_goals grind
 
 theorem inv_respond {s : Sys K W R} (h : Inv s) (r : Nat) (k : K) (S : Nat) (g : Genesis K W)
-      (t0 : Nat) (hr : s.inv r = some t0) (hg : s.gen S = some g) (hk : k ∈ g.members) :
+      (t0 : Nat) (hr : s.inv r = some t0) (hg : s.gen S = some g) (hk : k ∈ g.members)
+      (hgone : s.gone k S = false) :
     Inv { s with
         resp := fun r' k' => if r' = r ∧ k' = k
           then some ⟨S, s.acc k S, s.cseen k S, s.fenced k S⟩ else s.resp r' k',
         now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, ?_, ?_, h17⟩
-  all_goals grind
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
 
 theorem inv_genesis {s : Sys K W R} (h : Inv s) (S : Nat) (g : Genesis K W) (pre : Nat → R)
       (hfresh : s.gen S = none) (hbase : 1 ≤ g.base) :
@@ -158,19 +199,20 @@ theorem inv_genesis {s : Sys K W R} (h : Inv s) (S : Nat) (g : Genesis K W) (pre
         gen := upd s.gen S (some g), log := upd s.log S pre,
         wlen := upd s.wlen S (g.base - 1), wcommit := upd s.wcommit S 0,
         acc := fun k T => if T = S then g.base - 1 else s.acc k T,
+        aacc := fun k T => if T = S then g.base - 1 else s.aacc k T,
         fenced := fun k T => if T = S then false else s.fenced k T,
         cseen := fun k T => if T = S then 0 else s.cseen k T,
         now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨?_, ?_, h3, ?_, ?_, ?_, ?_, ?_, ?hd, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?hd, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   case hd =>
     revert h9; unfold HeadOk; simp only
     cases s.head with
     | hot S0 => simp only [upd_apply, Agree]; grind
     | cold th root => simp only; grind
     | done => simp only; grind
-  all_goals simp only [upd_apply, Agree] at *
-  all_goals grind
+    | moved S0 E root => simp only; grind
+  all_goals first | assumption | (simp only [upd_apply, Agree] at *; grind)
 
 theorem Inv.others_sealed {s : Sys K W R} (h : Inv s) {S : Nat} (hh : s.head = .hot S)
     {T t : Nat} (hT : s.installed T = some t) (hne : T ≠ S) : ∃ sr, s.sealed T = some sr := by
@@ -188,7 +230,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       (S : Nat) (F : K → Bool) (E : Nat) (nx : Next R)
       (hh : s.head = .hot S) (hcert : Cert s S F E) (hnext : NextOk H d0 s S E nx) :
     Inv { s with
-        head := nx.toHead E, ver := s.ver + 1,
+        head := nx.toHead S E, ver := s.ver + 1,
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
         hist := s.log S, frontier := E, now := s.now + 1 } := by
@@ -199,15 +241,19 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
   obtain ⟨g', hg', hq, hF, k0, hk0, hFk0, hk0E⟩ := hcert
   rw [hg] at hg'; cases hg'
   have hb0 := (h.acc_bounds S g k0 hg)
+  have hnolost : ∀ T L, s.lost T = some L → False := by
+    intro T L hL; have := (h.lost_ok T L hL).1; rw [hh] at this; cases this
   have hfE : s.frontier ≤ E := by omega
   have hEw : E ≤ s.wlen S := by omega
   have htS' := h.inst_time S tS htS
   -- The nx-independent fields.
   have f_cert : ∀ T sr g, upd s.sealed S (some ⟨E, F, s.now⟩) T = some sr → s.gen T = some g →
-      Quorum g.members sr.F ∧ ∀ k ∈ g.members, sr.F k = true → s.fenced k T = true ∧ s.acc k T ≤ sr.E := by
+      Quorum g.members sr.F ∧ ∀ k ∈ g.members, sr.F k = true → s.fenced k T = true ∧ s.aacc k T ≤ sr.E := by
     intro T sr g0 hT hg0
     by_cases e : T = S
-    · subst e; simp at hT; subst hT; rw [hg] at hg0; cases hg0; exact ⟨hq, hF⟩
+    · subst e; simp at hT; subst hT; rw [hg] at hg0; cases hg0
+      refine ⟨hq, fun k hk hFk => ⟨(hF k hk hFk).1, ?_⟩⟩
+      have := (h.acc_bounds _ _ k hg).2.1; have := (hF k hk hFk).2; simp; omega
     · simp only [upd_apply, e, ite_false] at hT; exact h.cert T sr g0 hT hg0
   have f_shape : ∀ T sr g, upd s.sealed S (some ⟨E, F, s.now⟩) T = some sr → s.gen T = some g →
       g.base ≤ sr.E + 1 ∧ sr.E ≤ s.wlen T ∧ sr.E ≤ E ∧ Agree (s.log T) (s.log S) sr.E := by
@@ -228,17 +274,19 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
     by_cases e : T = S
     · subst e; simp at hT; exact Or.inr ⟨rfl, hT.symm⟩
     · simp only [upd_apply, e, ite_false] at hT; exact Or.inl hT
-  have f_src : E = 0 ∨ ∃ T sr, upd s.sealed S (some ⟨E, F, s.now⟩) T = some sr ∧ sr.E = E ∧
-      sr.time < s.now + 1 := Or.inr ⟨S, ⟨E, F, s.now⟩, by simp, rfl, by simp⟩
+  have f_src : ∀ hd : Head R, E = 0 ∨ (∃ T sr, upd s.sealed S (some ⟨E, F, s.now⟩) T = some sr ∧
+      sr.E = E ∧ sr.time < s.now + 1) ∨ hd = .done :=
+    fun _ => Or.inr (Or.inl ⟨S, ⟨E, F, s.now⟩, by simp, rfl, by simp⟩)
+  have f_lost : ∀ T L, s.lost T = some L → False := hnolost
   have f_resp : ∀ r k sn, s.resp r k = some sn → ∃ g t0, s.gen sn.seg = some g ∧
       s.inv r = some t0 ∧ sn.acc ≤ s.acc k sn.seg ∧ g.base - 1 ≤ sn.acc ∧
-      sn.cseen ≤ s.wcommit sn.seg ∧
+      sn.cseen ≤ s.wcommit sn.seg ∧ (sn.fenced = false → sn.acc ≤ s.aacc k sn.seg) ∧
       (∀ f ∈ s.facts, f.seg = sn.seg → f.time < t0 → f.A k = true → f.pos ≤ sn.acc) ∧
       (∀ sr, upd s.sealed S (some ⟨E, F, s.now⟩) sn.seg = some sr → sr.time < t0 →
         sr.F k = true → sn.fenced = true) := by
     intro r k sn hr
-    obtain ⟨g0, t0, a, b, c, d, e, f, i⟩ := h.resp_ok r k sn hr
-    refine ⟨g0, t0, a, b, c, d, e, f, ?_⟩
+    obtain ⟨g0, t0, a, b, c, d, e, e', f, i⟩ := h.resp_ok r k sn hr
+    refine ⟨g0, t0, a, b, c, d, e, e', f, ?_⟩
     intro sr hsr ht hk
     rcases f_new _ _ hsr with hsr | ⟨_, rfl⟩
     · exact i sr hsr ht hk
@@ -278,7 +326,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       (∀ T t, s.installed T = some t → inst T = some t) →
       ∀ f ∈ s.facts, ∃ g t, s.gen f.seg = some g ∧ inst f.seg = some t ∧
         t < f.time ∧ f.time < s.now + 1 ∧ Quorum g.members f.A ∧
-        (∀ k ∈ g.members, f.A k = true → f.pos ≤ s.acc k f.seg) ∧
+        (∀ k ∈ g.members, f.A k = true → f.pos ≤ s.aacc k f.seg) ∧
         (f.src = .writer → g.base ≤ f.pos) := by
     intro inst hinst f hf
     obtain ⟨g0, t, a, b, c, d, e, i, j⟩ := h.facts_ok f hf
@@ -309,8 +357,9 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       · cases hT; exact Or.inr ⟨by assumption, rfl⟩
       · exact Or.inl hT
     simp only [Next.install, Next.toHead]
-    refine ⟨?_, ?_, ?_, f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, ?_, ?_, f_src,
-      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base⟩
+    refine ⟨?_, ?_, ?_, f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, ?_, ?_, f_src _,
+      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base, h.gone_gen,
+      fun T L hL => (hnolost T L hL).elim, h.lost_unique⟩
     · intro T t hT
       rcases hinst' T t hT with hT | ⟨rfl, rfl⟩
       · exact h.inst_gen T t hT
@@ -354,18 +403,29 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
     have hold : ∀ T t, s.installed T = some t → s.installed T = some t := fun _ _ x => x
     simp only [Next.install, Next.toHead]
     refine ⟨h.inst_gen, fun T t hT => Nat.lt_succ_of_lt (h.inst_time T t hT), h.inst_inj,
-      f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, f_order_old, ?_, f_src,
-      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base⟩
+      f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, f_order_old, ?_, f_src _,
+      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base, h.gone_gen,
+      fun T L hL => (hnolost T L hL).elim, h.lost_unique⟩
     unfold HeadOk
     exact ⟨rfl, hag', f_all_sealed⟩
   | done =>
     have hold : ∀ T t, s.installed T = some t → s.installed T = some t := fun _ _ x => x
     simp only [Next.install, Next.toHead]
     refine ⟨h.inst_gen, fun T t hT => Nat.lt_succ_of_lt (h.inst_time T t hT), h.inst_inj,
-      f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, f_order_old, ?_, f_src,
-      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base⟩
+      f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, f_order_old, ?_, f_src _,
+      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base, h.gone_gen,
+      fun T L hL => (hnolost T L hL).elim, h.lost_unique⟩
     unfold HeadOk
-    exact f_all_sealed
+    exact fun T t hT => Or.inl (f_all_sealed T t hT)
+  | moved root =>
+    have hold : ∀ T t, s.installed T = some t → s.installed T = some t := fun _ _ x => x
+    simp only [Next.install, Next.toHead]
+    refine ⟨h.inst_gen, fun T t hT => Nat.lt_succ_of_lt (h.inst_time T t hT), h.inst_inj,
+      f_sealed_inst _ hold, h.acc_bounds, f_cert, f_shape, f_order_old, ?_, f_src _,
+      f_facts _ hold, h.cseen_le, h.wcommit_src, f_inv_time, f_resp, f_ans, h.wlen_base, h.gone_gen,
+      fun T L hL => (hnolost T L hL).elim, h.lost_unique⟩
+    unfold HeadOk
+    exact ⟨rfl, ⟨⟨E, F, s.now⟩, by simp, rfl⟩, f_all_sealed⟩
 
 theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R} (h : Inv s)
       (S' th : Nat) (root : Nat → R) (g' : Genesis K W)
@@ -392,7 +452,7 @@ theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
     · simp only [upd_apply, e, ite_false] at hT; exact Or.inl hT
   refine ⟨?_, ?_, ?_, ?_, h.acc_bounds, h.cert, h.sealed_shape, ?_, ?_, ?_, ?_, h.cseen_le,
     h.wcommit_src, fun r t0 hr => Nat.lt_succ_of_lt (h.inv_time r t0 hr), h.resp_ok, ?_,
-    h.wlen_base⟩
+    h.wlen_base, h.gone_gen, ?_, h.lost_unique⟩
   · intro T t hT
     rcases hinst' T t hT with hT | ⟨rfl, rfl⟩
     · exact h.inst_gen T t hT
@@ -428,9 +488,10 @@ theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
     | some sr =>
       obtain ⟨t, ht, _⟩ := h.sealed_inst _ _ e
       rw [hi'] at ht; cases ht
-  · rcases h.frontier_src with h0 | ⟨T, sr, a, b, c⟩
+  · rcases h.frontier_src with h0 | ⟨T, sr, a, b, c⟩ | hd
     · exact Or.inl h0
-    · exact Or.inr ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩
+    · exact Or.inr (Or.inl ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩)
+    · rw [hh] at hd; cases hd
   · intro f hf
     obtain ⟨g0, t, a, b, c, d, e, i, j⟩ := h.facts_ok f hf
     exact ⟨g0, t, a, hold _ _ b, c, Nat.lt_succ_of_lt d, e, i, j⟩
@@ -438,11 +499,14 @@ theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
     obtain ⟨t0, a, b, c, d, e, i⟩ := h.ans_ok r x t1 ha
     exact ⟨t0, a, b, Nat.lt_succ_of_lt c, d, e, i⟩
 
+  · intro T L hL
+    have := (h.lost_ok T L hL).1; rw [hh] at this; cases this
+
 /-- **T1(c)** at the level of the invariant: a quorum holding `p` on a sealed segment meets the
 fence certificate, whose frozen `accepted` values are at most `E`. -/
 theorem Inv.quorum_le_E {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K} {g : Genesis K W}
     (hs : s.sealed S = some sr) (hg : s.gen S = some g) {A : K → Bool} {p : Nat}
-    (hA : Quorum g.members A) (hp : ∀ k ∈ g.members, A k = true → p ≤ s.acc k S) : p ≤ sr.E := by
+    (hA : Quorum g.members A) (hp : ∀ k ∈ g.members, A k = true → p ≤ s.aacc k S) : p ≤ sr.E := by
   obtain ⟨hF, hFk⟩ := h.cert S sr g hs hg
   obtain ⟨k, hk, hAk, hFk'⟩ := quorum_intersect hA hF
   exact Nat.le_trans (hp k hk hAk) (hFk k hk hFk').2
@@ -471,7 +535,7 @@ theorem Inv.hot_answer {s : Sys K W R} (h : Inv s) {r t0 S t : Nat} {g : Genesis
     obtain ⟨hF, _⟩ := h.cert S sr g hs hg
     obtain ⟨k, hk, hQk, hFk⟩ := quorum_intersect hq hF
     obtain ⟨sn, hsn, hseg, hfen, _⟩ := hresp k hk hQk
-    obtain ⟨g0, t0', _, hr', _, _, _, _, hfenced⟩ := h.resp_ok r k sn hsn
+    obtain ⟨g0, t0', _, hr', _, _, _, _, _, hfenced⟩ := h.resp_ok r k sn hsn
     rw [hr] at hr'; cases hr'
     rw [hseg] at hfenced
     rw [hfenced sr hs ht hFk] at hfen; cases hfen
@@ -493,7 +557,7 @@ theorem Inv.hot_answer {s : Sys K W R} (h : Inv s) {r t0 S t : Nat} {g : Genesis
     · rw [e, hg] at hgw; cases hgw
       obtain ⟨k, hk, hAk, hQk⟩ := quorum_intersect hqA hq
       obtain ⟨sn, hsn, hseg, _, hle⟩ := hresp k hk hQk
-      obtain ⟨_, t0', _, hr', _, _, _, hfacts, _⟩ := h.resp_ok r k sn hsn
+      obtain ⟨_, t0', _, hr', _, _, _, _, hfacts, _⟩ := h.resp_ok r k sn hsn
       rw [hr] at hr'; cases hr'
       exact Nat.le_trans (hfacts f hf (by rw [hseg, e]) ht hAk) hle
     · obtain ⟨_, sr, g2, hs, hg2, hlt⟩ := hbefore _ _ htw (by omega) e
@@ -530,22 +594,24 @@ theorem inv_answerQuorum {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
   obtain ⟨hfacts, hseals⟩ := h.hot_answer hr hinst hg hq hresp' htarget
   have ht0 := h.inv_time r t0 hr
   have htnow := h.inst_time S t hinst
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, ?_, ?_, ?_, ?_, h17⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, ?_, ?_, ?_, ?_, h17, ?_, ?_, ?_⟩
   · intro S t hS; exact Nat.lt_succ_of_lt (h2 S t hS)
   · intro S sr hS
     obtain ⟨t, a, b, c⟩ := h4 S sr hS
     exact ⟨t, a, b, Nat.lt_succ_of_lt c⟩
-  · rcases h10 with h0 | ⟨T, sr, a, b, c⟩
+  · rcases h10 with h0 | ⟨T, sr, a, b, c⟩ | hd
     · exact Or.inl h0
-    · exact Or.inr ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩
+    · exact Or.inr (Or.inl ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩)
+    · exact Or.inr (Or.inr hd)
   · intro f hf
     rcases List.mem_cons.mp hf with rfl | hf
     · refine ⟨g, t, hg, hinst, htnow, Nat.lt_succ_self _, hq, ?_, by simp⟩
       intro k hk hQk
-      obtain ⟨sn, a, b, _, d⟩ := hresp k hk hQk
-      obtain ⟨_, _, _, _, hle, _⟩ := h15 r k sn a
-      rw [b] at hle; simp only; omega
+      obtain ⟨sn, a, b, hfen, d⟩ := hresp k hk hQk
+      obtain ⟨_, _, _, _, _, _, _, hle, _⟩ := h15 r k sn a
+      have := hle hfen
+      rw [b] at this; simp only; omega
     · obtain ⟨g0, t, a, b, c, d, e, i, j⟩ := h11 f hf
       exact ⟨g0, t, a, b, c, Nat.lt_succ_of_lt d, e, i, j⟩
   · intro T
@@ -554,8 +620,8 @@ theorem inv_answerQuorum {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
     · exact Or.inr ⟨f, List.mem_cons_of_mem _ hf, a, b⟩
   · intro r' t0' hr'; exact Nat.lt_succ_of_lt (h14 r' t0' hr')
   · intro r' k sn hsn
-    obtain ⟨g0, t0', a, b, c, d, e, i, j⟩ := h15 r' k sn hsn
-    refine ⟨g0, t0', a, b, c, d, e, ?_, j⟩
+    obtain ⟨g0, t0', a, b, c, d, e, e', i, j⟩ := h15 r' k sn hsn
+    refine ⟨g0, t0', a, b, c, d, e, e', ?_, j⟩
     intro f hf
     rcases List.mem_cons.mp hf with rfl | hf
     · intro _ ht; have := h14 r' t0' b; simp at ht; omega
@@ -582,6 +648,7 @@ theorem inv_answerQuorum {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
         · exact Or.inl i
         · exact Or.inr (Or.inl ⟨f, List.mem_cons_of_mem _ hf, j⟩)
         · exact Or.inr (Or.inr i)
+  all_goals first | assumption | grind
 
 theorem inv_answerBeacon {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genesis K W)
       (Q : K → Bool) (x : Nat)
@@ -606,15 +673,16 @@ theorem inv_answerBeacon {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
     · right
       obtain ⟨_, _, _, _, _, hft, _⟩ := h.facts_ok f hf
       exact ⟨f, hf, Nat.le_of_lt hft, by omega⟩
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, h15, ?_, h17⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, h15, ?_, h17, ?_, ?_, ?_⟩
   · intro S t hS; exact Nat.lt_succ_of_lt (h2 S t hS)
   · intro S sr hS
     obtain ⟨t, a, b, c⟩ := h4 S sr hS
     exact ⟨t, a, b, Nat.lt_succ_of_lt c⟩
-  · rcases h10 with h0 | ⟨T, sr, a, b, c⟩
+  · rcases h10 with h0 | ⟨T, sr, a, b, c⟩ | hd
     · exact Or.inl h0
-    · exact Or.inr ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩
+    · exact Or.inr (Or.inl ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩)
+    · exact Or.inr (Or.inr hd)
   · intro f hf
     obtain ⟨g0, t, a, b, c, d, e, i, j⟩ := h11 f hf
     exact ⟨g0, t, a, b, c, Nat.lt_succ_of_lt d, e, i, j⟩
@@ -631,6 +699,7 @@ theorem inv_answerBeacon {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
     · simp only [upd_apply, e, ite_false] at ha'
       obtain ⟨t0', a, b, c, d, e', i⟩ := h16 r' x' t1 ha'
       exact ⟨t0', a, b, Nat.lt_succ_of_lt c, d, e', i⟩
+  all_goals first | assumption | grind
 
 theorem inv_answerCold {s : Sys K W R} (h : Inv s) (r t0 th : Nat) (root : Nat → R)
       (hr : s.inv r = some t0) (ha : s.ans r = none) (hh : s.head = .cold th root) :
@@ -651,15 +720,16 @@ theorem inv_answerCold {s : Sys K W R} (h : Inv s) (r t0 th : Nat) (root : Nat �
     obtain ⟨sr, hs⟩ := hall _ _ ht
     exact Nat.le_trans (h.quorum_le_E hs hg hq hpos) (hseals _ _ hs)
   have hest := h.frontier_src
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, h15, ?_, h17⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, h15, ?_, h17, ?_, ?_, ?_⟩
   · intro S t hS; exact Nat.lt_succ_of_lt (h2 S t hS)
   · intro S sr hS
     obtain ⟨t, a, b, c⟩ := h4 S sr hS
     exact ⟨t, a, b, Nat.lt_succ_of_lt c⟩
-  · rcases h10 with h0 | ⟨T, sr, a, b, c⟩
+  · rcases h10 with h0 | ⟨T, sr, a, b, c⟩ | hd
     · exact Or.inl h0
-    · exact Or.inr ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩
+    · exact Or.inr (Or.inl ⟨T, sr, a, b, Nat.lt_succ_of_lt c⟩)
+    · exact Or.inr (Or.inr hd)
   · intro f hf
     obtain ⟨g0, t, a, b, c, d, e, i, j⟩ := h11 f hf
     exact ⟨g0, t, a, b, c, Nat.lt_succ_of_lt d, e, i, j⟩
@@ -671,19 +741,178 @@ theorem inv_answerCold {s : Sys K W R} (h : Inv s) (r t0 th : Nat) (root : Nat �
       obtain ⟨rfl, rfl⟩ := ha'
       refine ⟨t0, hr, ht0, Nat.lt_succ_self _, fun f hf _ => hfacts f hf,
         fun T sr hs _ => hseals T sr hs, ?_⟩
-      rcases hest with i | ⟨T, sr, a, b, c⟩
+      rcases hest with i | ⟨T, sr, a, b, c⟩ | hd
       · exact Or.inl i
       · exact Or.inr (Or.inr ⟨T, sr, a, Nat.le_of_lt c, Nat.le_of_eq b.symm⟩)
+      · rw [hh] at hd; cases hd
     · simp only [upd_apply, e, ite_false] at ha'
       obtain ⟨t0', a, b, c, d, e', i⟩ := h16 r' x' t1 ha'
       exact ⟨t0', a, b, Nat.lt_succ_of_lt c, d, e', i⟩
+  all_goals first | assumption | grind
+
+theorem Inv.fact_committed {s : Sys K W R} (h : Inv s) {f : Fact K} (hf : f ∈ s.facts) :
+    Committed s f.seg f.pos := by
+  obtain ⟨g, _, hg, _, _, _, hq, hpos, _⟩ := h.facts_ok f hf
+  exact ⟨g, hg, f.A, hq, hpos⟩
+
+theorem Inv.committed_le_E {s : Sys K W R} (h : Inv s) {S p : Nat} {sr : SealRec K}
+    (hs : s.sealed S = some sr) (hc : Committed s S p) : p ≤ sr.E := by
+  obtain ⟨g, hg, A, hA, hp⟩ := hc
+  exact h.quorum_le_E hs hg hA hp
+
+/-- An installed segment is the current `Hot` one, sealed, or declared lost. -/
+theorem Inv.current_or_sealed {s : Sys K W R} (h : Inv s) {S t : Nat}
+    (ht : s.installed S = some t) :
+    s.head = .hot S ∨ (∃ sr, s.sealed S = some sr) ∨ ∃ L, s.lost S = some L := by
+  have h9 := h.head_ok
+  unfold HeadOk at h9
+  cases hh : s.head with
+  | hot S0 =>
+    by_cases e : S = S0
+    · subst e; exact Or.inl rfl
+    · exact Or.inr (Or.inl (h.others_sealed hh ht e))
+  | cold th root => rw [hh] at h9; exact Or.inr (Or.inl (h9.2.2 S t ht))
+  | done => rw [hh] at h9; exact Or.inr (h9 S t ht)
+  | moved _ _ _ => rw [hh] at h9; exact Or.inr (Or.inl (h9.2.2 S t ht))
+
+/-- A sealed segment's log is the history up to its recorded `E`. -/
+theorem Inv.history_agree {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K}
+    (hs : s.sealed S = some sr) : Agree (history s) (s.log S) sr.E ∧ sr.E ≤ s.frontier := by
+  obtain ⟨t, ht, _⟩ := h.sealed_inst S sr hs
+  obtain ⟨g, hg⟩ := h.inst_gen S t ht
+  obtain ⟨_, _, hfr, hag⟩ := h.sealed_shape S sr g hs hg
+  refine ⟨?_, hfr⟩
+  have h9 := h.head_ok
+  unfold HeadOk at h9
+  unfold history
+  cases hh : s.head with
+  | hot S0 =>
+    rw [hh] at h9
+    exact (h9.2.2.2.mono hfr).trans hag.symm
+  | cold _ _ => exact hag.symm
+  | done => exact hag.symm
+  | moved _ _ _ => exact hag.symm
+
+/-- A verified checkpoint's `chain` is the history's chain at `through`, and `through` is
+within sealed history or committed on the current segment. -/
+theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R} (h : Inv s)
+    {c : Checkpoint D R} (hv : c.Verified H d0 s) :
+    chainTo H d0 (history s) c.through = c.chain ∧
+    (c.through ≤ s.frontier ∨ ∃ S, s.head = .hot S ∧ Committed s S c.through) := by
+  obtain ⟨_, hev⟩ := hv
+  cases he : c.evidence with
+  | committed S =>
+    rw [he] at hev
+    obtain ⟨⟨f, hf, hseg, _, hle⟩, hch, hlost⟩ := hev
+    obtain ⟨g, t, hg, ht, _, _, hq, hpos, _⟩ := h.facts_ok f hf
+    rw [hseg] at hg ht hpos
+    rcases h.current_or_sealed ht with hh | ⟨sr, hsr⟩ | ⟨L, hL⟩
+    · refine ⟨?_, Or.inr ⟨S, hh, g, hg, f.A, hq, fun k hk hA => Nat.le_trans hle (hpos k hk hA)⟩⟩
+      unfold history; rw [hh]; exact hch
+    · have hE := h.quorum_le_E hsr hg hq hpos
+      obtain ⟨hag, hfr⟩ := h.history_agree hsr
+      refine ⟨?_, Or.inl (by omega)⟩
+      rw [chainTo_congr H d0 (hag.mono (Nat.le_trans hle hE))]; exact hch
+    · obtain ⟨hd, _, _, _, _, hfr, hagL, _⟩ := h.lost_ok S L hL
+      have hl := hlost L hL
+      refine ⟨?_, Or.inl (by omega)⟩
+      unfold history; rw [hd]
+      rw [chainTo_congr H d0 (hagL.mono hl).symm]; exact hch
+  | sealed S =>
+    rw [he] at hev
+    obtain ⟨sr, hsr, hE, hch⟩ := hev
+    obtain ⟨hag, hfr⟩ := h.history_agree hsr
+    refine ⟨?_, Or.inl (by omega)⟩
+    rw [chainTo_congr H d0 (hag.mono (Nat.le_of_eq hE.symm))]; exact hch
+
+theorem inv_adopt {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R}
+    (h : Inv s) (S E : Nat) (root : Nat → R) (hh : s.head = .moved S E root)
+    (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
+    Inv { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 } := by
+  have h9 := h.head_ok
+  unfold HeadOk at h9; rw [hh] at h9
+  obtain ⟨hE, ⟨sr, hsr, hsrE⟩, hall⟩ := h9
+  obtain ⟨t, ht, _⟩ := h.sealed_inst S sr hsr
+  obtain ⟨g, hg⟩ := h.inst_gen S t ht
+  obtain ⟨_, _, _, hag⟩ := h.sealed_shape S sr g hsr hg
+  rw [hsrE] at hag
+  have hroot : Agree root s.hist E := (agree_of_chainTo hinj d0 hc).trans hag
+  have hnolost : ∀ T L, s.lost T = some L → False := by
+    intro T L hL; have := (h.lost_ok T L hL).1; rw [hh] at this; cases this
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, _, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?hd, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  case hd => unfold HeadOk; exact ⟨hE, hE ▸ hroot, hall⟩
+  all_goals first | assumption | grind
+
+theorem inv_declareLoss {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R}
+    (h : Inv s) (S : Nat) (g : Genesis K W) (c : Checkpoint D R)
+    (hh : s.head = .hot S) (hg : s.gen S = some g)
+    (hev : ∀ k ∈ g.members, s.gone k S = true ∨ s.fenced k S = true)
+    (hv : c.Verified H d0 s) (hcov : s.frontier ≤ c.through) :
+    Inv { s with
+        head := .done, ver := s.ver + 1,
+        lost := upd s.lost S (some ⟨c.through, c.root, s.now, fun k => s.aacc k S⟩),
+        hist := s.log S, frontier := c.through, now := s.now + 1 } := by
+  have hos := fun T t hT hne => h.others_sealed hh (T := T) (t := t) hT hne
+  have h9 := h.head_ok
+  unfold HeadOk at h9; rw [hh] at h9
+  obtain ⟨⟨tS, htS⟩, hsS, ⟨g', hg', hgb⟩, hagS⟩ := h9
+  rw [hg] at hg'; cases hg'
+  have htS' := h.inst_time S tS htS
+  have hnolost : ∀ T L, s.lost T = some L → False := by
+    intro T L hL; have := (h.lost_ok T L hL).1; rw [hh] at this; cases this
+  obtain ⟨hch, hext⟩ := h.verified_history hv
+  have hhist : history s = s.log S := by unfold history; rw [hh]
+  rw [hhist] at hch
+  have hroot : Agree c.root (s.log S) c.through := agree_of_chainTo hinj d0 (hv.1.trans hch.symm)
+  have hwlen : c.through ≤ s.wlen S := by
+    have hw := h.wlen_base S g hg
+    rcases hext with hle | ⟨S0, hh0, g0, hg0, A, hA, hp⟩
+    · omega
+    · rw [hh] at hh0; cases hh0; rw [hg] at hg0; cases hg0
+      obtain ⟨k, hk, hAk⟩ := quorum_nonempty hA
+      have := hp k hk hAk
+      have := (h.acc_bounds S g k hg).2
+      omega
+  have hlost' : ∀ T L, upd s.lost S (some ⟨c.through, c.root, s.now, fun k => s.aacc k S⟩) T =
+      some L → T = S ∧ L = ⟨c.through, c.root, s.now, fun k => s.aacc k S⟩ := by
+    intro T L hT
+    by_cases e : T = S
+    · subst e; simp at hT; exact ⟨rfl, hT.symm⟩
+    · simp only [upd_apply, e, ite_false] at hT; exact (hnolost T L hT).elim
+  refine ⟨h.inst_gen, fun T t hT => Nat.lt_succ_of_lt (h.inst_time T t hT), h.inst_inj, ?_,
+    h.acc_bounds, h.cert, ?_, h.order, ?_, Or.inr (Or.inr rfl), ?_, h.cseen_le, h.wcommit_src,
+    fun r t0 hr => Nat.lt_succ_of_lt (h.inv_time r t0 hr), h.resp_ok, ?_, h.wlen_base,
+    h.gone_gen, ?_, ?_⟩
+  · intro T sr hT
+    obtain ⟨t, a, b, c⟩ := h.sealed_inst T sr hT
+    exact ⟨t, a, b, Nat.lt_succ_of_lt c⟩
+  · intro T sr g0 hT hg0
+    obtain ⟨a, b, c', d⟩ := h.sealed_shape T sr g0 hT hg0
+    exact ⟨a, b, Nat.le_trans c' hcov, d.trans (hagS.mono c').symm⟩
+  · unfold HeadOk
+    intro T t hT
+    by_cases e : T = S
+    · subst e; exact Or.inr ⟨⟨c.through, c.root, s.now, fun k => s.aacc k T⟩, by simp⟩
+    · exact Or.inl (hos T t hT e)
+  · intro f hf
+    obtain ⟨g0, t, a, b, c', d, e, i, j⟩ := h.facts_ok f hf
+    exact ⟨g0, t, a, b, c', Nat.lt_succ_of_lt d, e, i, j⟩
+  · intro r x t1 ha
+    obtain ⟨t0, a, b, c', d, e, i⟩ := h.ans_ok r x t1 ha
+    exact ⟨t0, a, b, Nat.lt_succ_of_lt c', d, e, i⟩
+  · intro T L hT
+    obtain ⟨rfl, rfl⟩ := hlost' T L hT
+    exact ⟨rfl, ⟨tS, htS, htS', Nat.lt_succ_self _⟩, hsS, ⟨g, hg, hev⟩, fun _ => rfl, rfl,
+      Agree.refl _ _, hroot, hwlen⟩
+  · intro S1 S2 L1 L2 h1 h2
+    rw [(hlost' _ _ h1).1, (hlost' _ _ h2).1]
 
 theorem inv_invoke {s : Sys K W R} (h : Inv s) (r : Nat) (hr : s.inv r = none) :
     Inv { s with inv := upd s.inv r (some s.now), now := s.now + 1 } := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
-  refine ⟨h1, ?_, h3, ?_, h5, h6, h7, h8, h9, ?_, ?_, h12, h13, ?_, ?_, ?_, h17⟩
-  all_goals simp only [upd_apply]
-  all_goals grind
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | (simp only [upd_apply]; grind)
 
 /-- Every step preserves the invariant. -/
 theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : Sys K W R}
@@ -691,17 +920,22 @@ theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : 
   cases hs with
   | genesis S g pre hfresh hbase => exact inv_genesis h S g pre hfresh hbase
   | write S r g t hg hinst => exact inv_write h S r g t hg hinst
-  | accept k S caller pos r g hg hk _ hf hpos hlen _ =>
-    exact inv_accept h k S pos g hg hk hf hpos hlen
-  | beacon k S g hg hk => exact inv_beacon h k S g hg hk
+  | accept k S caller pos r g hg hk _ hgone hf hpos hlen _ =>
+    exact inv_accept h k S pos g hg hk hgone hf hpos hlen
+  | beacon k S g hg hk _ => exact inv_beacon h k S g hg hk
   | commit S c A g t hg hinst hq hacc hbase hmono =>
     exact inv_commit h S c A g t hg hinst hq hacc hbase hmono
-  | fence k S g hg hk => exact inv_fence h k S g hg hk
-  | sealTo S F E nx hh hcert hnext => exact inv_seal hinj h S F E nx hh hcert hnext
+  | fence k S g hg hk hgone => exact inv_fence h k S g hg hk hgone
+  | repair k src S n g hg hk _ hf hle hsrc => exact inv_repair h k src S n g hg hk hf hle hsrc
+  | restart k S c hc => exact inv_restart h k S c hc
+  | wipe k S g hg => exact inv_wipe h k S g hg
+  | sealTo S F E nx hh hcert _ hnext => exact inv_seal hinj h S F E nx hh hcert hnext
+  | adopt S E root hh hc => exact inv_adopt hinj h S E root hh hc
+  | declareLoss S g c hh hg hev _ hv hcov => exact inv_declareLoss hinj h S g c hh hg hev hv hcov
   | wake S' th root g' hh hg hb hi hc => exact inv_wake hinj h S' th root g' hh hg hb hi hc
   | drop S c sr _ _ _ => exact inv_drop h S
   | invoke r hr => exact inv_invoke h r hr
-  | respond r k S g t0 hr hg hk => exact inv_respond h r k S g t0 hr hg hk
+  | respond r k S g t0 hr hg hk hgone => exact inv_respond h r k S g t0 hr hg hk hgone
   | answerQuorum r t0 S t g Q x hr ha hinst hg hq hresp =>
     exact inv_answerQuorum h r t0 S t g Q x hr ha hinst hg hq hresp
   | answerBeacon r t0 S t g Q x hr ha hinst hg hq hresp htarget hcommit =>

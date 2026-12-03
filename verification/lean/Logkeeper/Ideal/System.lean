@@ -17,18 +17,24 @@ the same fence certificate check, the same reader rule.
   positions `base .. wlen S` are the writer's own records. With one writer per segment, the
   keeper's chain is the writer's chain cut at the keeper's `accepted`, as in `Cert.tla`.
 * Per keeper and segment: `accepted` (`acc`), `fenced`, `commit_seen` (`cseen`). The keeper's
-  chain digest is `chainTo (log S) (acc k S)`.
-* The head register: `Hot S`, `Cold{through, root}` or `End`, with a version that every CAS
-  increments. The CAS is one atomic step (premise `A-obj-cas`).
+  chain digest is `chainTo (log S) (acc k S)`. `aacc` is the part of `accepted` the keeper
+  admitted by `append` (before its fence); `repair` raises `acc` only, so a repaired record
+  never counts toward a commit (T1(c), SPEC r4 §2.4 step 4). `gone` marks a keeper that
+  restarted empty for a segment: it answers nothing for it again (`NotFound`).
+* The head register: `Hot S`, `Cold{through, root}`, `End` (terminal, possibly a declared
+  loss) or `End{successor}` (`moved`, a pool move awaiting adopt), with a version that every
+  CAS increments. The CAS is one atomic step (premise `A-obj-cas`).
 * Ghost state: install and seal times, the recorded `E` and fence certificate `F` of each
   sealed segment, the sealed history `hist` up to `frontier`, the quorum facts (`facts`:
   writer acknowledgements and reader confirmations) and a global step clock `now`.
 
-**Not modelled.** Re-replication and `repair` (the successor reads `E` from the certificate's
-chain digest only); trim; restore, fork, re-root and pool moves; declared loss (`End{lost}`,
-the one CAS without a fence quorum: T1 is stated for runs without it, which is the exception
-SPEC r4 §7.2 names); keys and encryption (§0.1); time-outs and liveness. Signatures are
-modelled as facts only their signer's step can create, so they are unforgeable by
+**Modelled steps.** Genesis, write, accept, beacon, commit, fence, repair, seal (to `Hot`,
+`Cold`, `End` or a pool move), wake, adopt, declared loss, drop, keeper restart (durable) and
+empty restart, and the fresh-read steps.
+
+**Not modelled as steps.** Trim; cold restore, fork and re-root are stated at the level of
+their root bases (`Logkeeper.Ideal.Roots`); keys and encryption (§0.1); time-outs and
+liveness. Signatures are facts only their signer's step can create, so they are unforgeable by
 construction.
 -/
 
@@ -71,6 +77,14 @@ structure Fact (K : Type) where
   time : Nat
   src : Source
 
+/-- A declared loss of `S`: the durable checkpoint's `through` and root, the time of the CAS,
+and the append-accepted positions of the members at the declaration. -/
+structure LostRec (K R : Type) where
+  through : Nat
+  root : Nat → R
+  time : Nat
+  snap : K → Nat
+
 /-- One keeper's `query` response. -/
 structure Snap where
   seg : Nat
@@ -83,17 +97,21 @@ inductive Head (R : Type) where
   | hot (S : Nat)
   | cold (through : Nat) (root : Nat → R)
   | done
+  /-- `End{end, successor: {pool, root}}` of a pool move, sealing `S` at `E`. -/
+  | moved (S E : Nat) (root : Nat → R)
 
 /-- The value a seal installs. -/
 inductive Next (R : Type) where
   | hot (S' : Nat)
   | cold (root : Nat → R)
   | done
+  | moved (root : Nat → R)
 
-def Next.toHead {R : Type} (E : Nat) : Next R → Head R
+def Next.toHead {R : Type} (S E : Nat) : Next R → Head R
   | .hot S' => .hot S'
   | .cold root => .cold E root
   | .done => .done
+  | .moved root => .moved S E root
 
 structure Sys (K W R : Type) where
   gen : Nat → Option (Genesis K W)
@@ -101,12 +119,15 @@ structure Sys (K W R : Type) where
   wlen : Nat → Nat
   wcommit : Nat → Nat
   acc : K → Nat → Nat
+  aacc : K → Nat → Nat
+  gone : K → Nat → Bool
   fenced : K → Nat → Bool
   cseen : K → Nat → Nat
   head : Head R
   ver : Nat
   installed : Nat → Option Nat
   sealed : Nat → Option (SealRec K)
+  lost : Nat → Option (LostRec K R)
   hist : Nat → R
   frontier : Nat
   facts : List (Fact K)
@@ -125,12 +146,15 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R where
   wlen := fun _ => 0
   wcommit := fun _ => 0
   acc := fun _ _ => 0
+  aacc := fun _ _ => 0
+  gone := fun _ _ => false
   fenced := fun _ _ => false
   cseen := fun _ _ => 0
   head := .cold 0 root
   ver := 0
   installed := fun _ => none
   sealed := fun _ => none
+  lost := fun _ => none
   hist := root
   frontier := 0
   facts := []
@@ -140,9 +164,9 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R where
   dropped := fun _ => false
   now := 0
 
-/-- Segment `S` holds `p` committed: a quorum of its members has `accepted ≥ p`. -/
+/-- Segment `S` holds `p` committed: a quorum of its members admitted `p` by `append`. -/
 def Committed (s : Sys K W R) (S p : Nat) : Prop :=
-  ∃ g, s.gen S = some g ∧ ∃ A, Quorum g.members A ∧ ∀ k ∈ g.members, A k = true → p ≤ s.acc k S
+  ∃ g, s.gen S = some g ∧ ∃ A, Quorum g.members A ∧ ∀ k ∈ g.members, A k = true → p ≤ s.aacc k S
 
 /-- A fence certificate of `S` with recovered end `E` (SPEC r4 §2.4, §7.2 step 6): a quorum
 `F` of members, each fenced, and `E` the max `accepted` over `F`. A fenced keeper's
@@ -160,6 +184,8 @@ def NextOk (H : D → R → D) (d0 : D) (s : Sys K W R) (S E : Nat) : Next R →
       chainTo H d0 (s.log S') E = chainTo H d0 (s.log S) E
   | .cold root => chainTo H d0 root E = chainTo H d0 (s.log S) E
   | .done => True
+  -- The S3 CAS cannot check the successor root; the adopter does (`Step.adopt`).
+  | .moved _ => True
 
 def Next.install {R : Type} (now : Nat) (i : Nat → Option Nat) : Next R → Nat → Option Nat
   | .hot S' => upd i S' (some now)
@@ -186,7 +212,9 @@ def Checkpoint.Verified (H : D → R → D) (d0 : D) (s : Sys K W R) (c : Checkp
   chainTo H d0 c.root c.through = c.chain ∧
   match c.evidence with
   | .committed S => (∃ f ∈ s.facts, f.seg = S ∧ f.src = .writer ∧ c.through ≤ f.pos) ∧
-      chainTo H d0 (s.log S) c.through = c.chain
+      chainTo H d0 (s.log S) c.through = c.chain ∧
+      -- Reachable from the head: past a declared loss, only up to its durable point.
+      (∀ L, s.lost S = some L → c.through ≤ L.through)
   | .sealed S => ∃ sr, s.sealed S = some sr ∧ sr.E = c.through ∧
       chainTo H d0 (s.log S) c.through = c.chain
 
@@ -205,6 +233,7 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R → Sys K W R → Prop
         gen := upd s.gen S (some g), log := upd s.log S pre,
         wlen := upd s.wlen S (g.base - 1), wcommit := upd s.wcommit S 0,
         acc := fun k T => if T = S then g.base - 1 else s.acc k T,
+        aacc := fun k T => if T = S then g.base - 1 else s.aacc k T,
         fenced := fun k T => if T = S then false else s.fenced k T,
         cseen := fun k T => if T = S then 0 else s.cseen k T,
         now := s.now + 1 }
@@ -220,16 +249,17 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R → Sys K W R → Prop
   piggybacked commit index raises `commit_seen` (K7). -/
   | accept (s : Sys K W R) (k : K) (S : Nat) (caller : W) (pos : Nat) (r : R) (g : Genesis K W)
       (hg : s.gen S = some g) (hk : k ∈ g.members) (hw : caller = g.writer)
-      (hf : s.fenced k S = false) (hpos : pos = s.acc k S + 1) (hlen : pos ≤ s.wlen S)
+      (hgone : s.gone k S = false) (hf : s.fenced k S = false) (hpos : pos = s.acc k S + 1) (hlen : pos ≤ s.wlen S)
       (hr : r = s.log S pos) :
       Step H d0 s { s with
         acc := fun k' T => if k' = k ∧ T = S then pos else s.acc k' T,
+        aacc := fun k' T => if k' = k ∧ T = S then pos else s.aacc k' T,
         cseen := fun k' T => if k' = k ∧ T = S then max (s.cseen k S) (s.wcommit S)
           else s.cseen k' T,
         now := s.now + 1 }
   /-- A commit beacon (§2.3). -/
   | beacon (s : Sys K W R) (k : K) (S : Nat) (g : Genesis K W)
-      (hg : s.gen S = some g) (hk : k ∈ g.members) :
+      (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false) :
       Step H d0 s { s with
         cseen := fun k' T => if k' = k ∧ T = S then max (s.cseen k S) (s.wcommit S)
           else s.cseen k' T,
@@ -237,23 +267,47 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R → Sys K W R → Prop
   /-- The writer counts `c` committed once a quorum `A` has accepted it, and acknowledges. -/
   | commit (s : Sys K W R) (S c : Nat) (A : K → Bool) (g : Genesis K W) (t : Nat)
       (hg : s.gen S = some g) (hinst : s.installed S = some t) (hq : Quorum g.members A)
-      (hacc : ∀ k ∈ g.members, A k = true → c ≤ s.acc k S) (hbase : g.base ≤ c)
+      (hacc : ∀ k ∈ g.members, A k = true → c ≤ s.aacc k S) (hbase : g.base ≤ c)
       (hmono : s.wcommit S ≤ c) :
       Step H d0 s { s with
         wcommit := upd s.wcommit S c,
         facts := ⟨S, c, A, s.now, .writer⟩ :: s.facts, now := s.now + 1 }
   /-- A keeper sets `fenced` (permanent). Who may fence is liveness only (§2.6). -/
   | fence (s : Sys K W R) (k : K) (S : Nat) (g : Genesis K W)
-      (hg : s.gen S = some g) (hk : k ∈ g.members) :
+      (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false) :
       Step H d0 s { s with
         fenced := fun k' T => if k' = k ∧ T = S then true else s.fenced k' T,
+        now := s.now + 1 }
+  /-- Re-replication (§2.4 step 4, K5): a fencer copies records `(accepted .. n]` from member
+  `src` to a fenced member `k`. Only a continuation of the writer's own chain is accepted
+  (`n ≤ accepted` at the source, and every keeper holds a prefix of the writer's log). -/
+  | repair (s : Sys K W R) (k src : K) (S n : Nat) (g : Genesis K W)
+      (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false)
+      (hf : s.fenced k S = true) (hle : s.acc k S ≤ n) (hsrc : n ≤ s.acc src S) :
+      Step H d0 s { s with
+        acc := fun k' T => if k' = k ∧ T = S then n else s.acc k' T,
+        now := s.now + 1 }
+  /-- A keeper restarts with its durable state: the beacon-fed `commit_seen` may drop (K7). -/
+  | restart (s : Sys K W R) (k : K) (S c : Nat) (hc : c ≤ s.cseen k S) :
+      Step H d0 s { s with
+        cseen := fun k' T => if k' = k ∧ T = S then c else s.cseen k' T,
+        now := s.now + 1 }
+  /-- A keeper restarts empty (its disk is gone). It cannot vouch for anything it held for
+  `S`, so it answers nothing for `S` again (`NotFound`): every keeper step for `S` requires
+  `gone = false`. -/
+  | wipe (s : Sys K W R) (k : K) (S : Nat) (g : Genesis K W) (hg : s.gen S = some g) :
+      Step H d0 s { s with
+        gone := fun k' T => if k' = k ∧ T = S then true else s.gone k' T,
         now := s.now + 1 }
   /-- `seal(next)` from `Hot S`: a fence certificate `F` with `E` its max `accepted`, the next
   value prepared at `E`, then the CAS (S0 to S8). -/
   | sealTo (s : Sys K W R) (S : Nat) (F : K → Bool) (E : Nat) (nx : Next R)
-      (hh : s.head = .hot S) (hcert : Cert s S F E) (hnext : NextOk H d0 s S E nx) :
+      (hh : s.head = .hot S) (hcert : Cert s S F E)
+      (hrep : ∃ g A, s.gen S = some g ∧ Quorum g.members A ∧
+        ∀ k ∈ g.members, A k = true → s.gone k S = false ∧ E ≤ s.acc k S)
+      (hnext : NextOk H d0 s S E nx) :
       Step H d0 s { s with
-        head := nx.toHead E, ver := s.ver + 1,
+        head := nx.toHead S E, ver := s.ver + 1,
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
         hist := s.log S, frontier := E, now := s.now + 1 }
@@ -265,6 +319,26 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R → Sys K W R → Prop
       Step H d0 s { s with
         head := .hot S', ver := s.ver + 1,
         installed := upd s.installed S' (some s.now), now := s.now + 1 }
+  /-- Adopt a pool move: `End{successor: root}` becomes `Cold{root}` in the successor pool,
+  with version `+1`. The adopter checks that the root's basis is the certificate's `(S, E)`:
+  its chain at `E` is the certificate's chain (`Adopt.tla`). -/
+  | adopt (s : Sys K W R) (S E : Nat) (root : Nat → R)
+      (hh : s.head = .moved S E root)
+      (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
+      Step H d0 s { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 }
+  /-- **Declared loss** (`End{lost}`, SPEC r4 §3.3, operator only), the one CAS without a fence
+  quorum. `LossEvidence`: every member is gone for good (an empty restart, never undone) or
+  fenced (the surviving minority's certificate), and the survivors are not a quorum. The
+  durable checkpoint `c` (verified, at or above every sealed segment) becomes the history. -/
+  | declareLoss (s : Sys K W R) (S : Nat) (g : Genesis K W) (c : Checkpoint D R)
+      (hh : s.head = .hot S) (hg : s.gen S = some g)
+      (hev : ∀ k ∈ g.members, s.gone k S = true ∨ s.fenced k S = true)
+      (hminority : ¬ Quorum g.members (fun k => !s.gone k S))
+      (hv : c.Verified H d0 s) (hcov : s.frontier ≤ c.through) :
+      Step H d0 s { s with
+        head := .done, ver := s.ver + 1,
+        lost := upd s.lost S (some ⟨c.through, c.root, s.now, fun k => s.aacc k S⟩),
+        hist := s.log S, frontier := c.through, now := s.now + 1 }
   /-- Drop a sealed segment: only with a verified checkpoint whose `through ≥ E(S)`. -/
   | drop (s : Sys K W R) (S : Nat) (c : Checkpoint D R) (sr : SealRec K)
       (hs : s.sealed S = some sr) (hv : c.Verified H d0 s) (hcov : sr.E ≤ c.through) :
@@ -275,7 +349,8 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R → Sys K W R → Prop
   /-- A keeper answers read `r`'s `query(S)`. The reader sends queries only after it was
   invoked, so every response it holds was produced after invocation. -/
   | respond (s : Sys K W R) (r : Nat) (k : K) (S : Nat) (g : Genesis K W) (t0 : Nat)
-      (hr : s.inv r = some t0) (hg : s.gen S = some g) (hk : k ∈ g.members) :
+      (hr : s.inv r = some t0) (hg : s.gen S = some g) (hk : k ∈ g.members)
+      (hgone : s.gone k S = false) :
       Step H d0 s { s with
         resp := fun r' k' => if r' = r ∧ k' = k
           then some ⟨S, s.acc k S, s.cseen k S, s.fenced k S⟩ else s.resp r' k',

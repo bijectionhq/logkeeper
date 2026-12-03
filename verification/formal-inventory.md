@@ -77,11 +77,14 @@ Notes on the statements as shipped:
 
 `verification/lean/Logkeeper/Ideal` models one database under IDEAL §0 and SPEC r4 §2 to §4:
 keepers with per-segment `accepted`, `fenced`, `commit_seen` and a chain (the writer's chain
-cut at `accepted`); segments with a writer key and a member list of any length `n`, quorum
-`> n/2`; a head register `Hot`/`Cold`/`End` whose CAS is one atomic step and bumps the
+cut at `accepted`), with the part admitted by `append` kept apart from what `repair` adds;
+segments with a writer key and a member list of any length `n`, quorum
+`> n/2`; a head register `Hot`/`Cold`/`End`/`End{successor}` whose CAS is one atomic step and bumps the
 version; `seal` = fence certificate on a quorum, `E` = its max `accepted`, the next value
 prepared at `E` (a genesis with `base = E + 1` and the chain at `E`, or a root with
-`through = E`), then the CAS; appends admitted by K1/K2 and the writer rule; the fresh-read
+`through = E`), `(base .. E]` re-replicated on a quorum, then the CAS; `repair` (K5) of fenced
+members from records another member holds; declared loss with `LossEvidence`; keeper
+restarts with their durable state (K7: `commit_seen` may drop) and empty restarts; appends admitted by K1/K2 and the writer rule; the fresh-read
 rule; `Checkpoint { through, chain, root, evidence: Committed | Sealed }`; drop only with a
 verified checkpoint with `through ≥ E(S)`. `lake build` checks it and
 `verification/lean/audit_axioms.py` (CI, `proofs (lean)`) rejects `sorry`, `admit`, declared
@@ -97,6 +100,10 @@ axioms and dependencies beyond `propext`, `Classical.choice` and `Quot.sound`.
 | T2(iii) | `t2iii_fresh_reads_monotone` | A fresh read invoked after another returned answers at a cut at least as large | **Proved (Lean, abstract model)** |
 | Drop | `drop_safe`, `drop_requires_cover` | Dropping `S` happens only with a verified checkpoint whose `through ≥ E(S)`, and then every record committed on `S` is at or below `through` and equals the checkpoint root's record | **Proved (Lean, abstract model)** |
 | P1 | `p1_proof_walk_sound` | A record verified by chain extension from its position `p` to a verified checkpoint's `through` is the history's record at `p`, and `p` is sealed history or committed on the current segment | **Proved (Lean, abstract model)** |
+| Repair | `t1c_no_count_after_fence`, `keeper_holds_writer_prefix` | Once fenced, nothing a keeper receives (a `repair` included) changes what counts toward a commit; every keeper holds a prefix of the writer's log. T1 and T2 above hold with `repair` and re-replication in the model | **Proved (Lean, abstract model)** |
+| Loss | `loss_freezes_appends`, `loss_no_commit_after` | Under `LossEvidence` (every member gone for good or fenced), nothing new commits on a lost segment after the declaration | **Proved (Lean, abstract model)** |
+| Loss RPO | `loss_rpo` | After `End{lost}` the history ends at the durable checkpoint's `through`, equals its root and the lost segment's log up to it, and every acknowledged record of every other segment is at or below it: only the lost segment's records above `through` are lost | **Proved (Lean, abstract model)** |
+| Restart | `empty_restart_silent` | A keeper that restarted empty for `S` never again accepts, is repaired, fences or answers for `S`. T1 and T2 above hold with durable and empty restarts in the model | **Proved (Lean, abstract model)** |
 
 `Logkeeper.Ideal.Example.run` is a concrete reachable run (wake, write, commit on 2 of 3,
 acknowledge, fence, seal) showing the hypotheses are satisfiable.
@@ -105,14 +112,18 @@ acknowledge, fence, seal) showing the hypotheses are satisfiable.
 - It is an abstract transition system, **not linked to the shipped Rust code**: nothing
   checks that `Segments::step`, `Log` or the reader implement these steps. The Verus `log_rules`
   laws (K1 to K7, Q, W1, W2) are the bridge on the code side and are unverified.
-- Not modelled: re-replication and `repair` (the successor takes `E` and its chain from the
-  certificate), trim, restore, fork, re-root, pool moves and adopt (the reachability check is
-  `Adopt.tla`'s), keys and encryption (§0.1), liveness and timers, crashes and restarts
-  (`commit_seen` across a restart, K7). Fence replies and batch seals are facts only their
-  signer's step creates, so signatures are unforgeable by construction.
-- **Declared loss is not a step.** T1 is proved for runs without it, which is the exception
-  SPEC r4 §7.2 names. A `Sealed` checkpoint counts only with the certificate the winning CAS
-  recorded; a loser's certificate is not evidence here.
+- Not modelled: trim, keys and encryption (§0.1), liveness and timers. Fence replies and batch
+  seals are facts only their signer's step creates, so signatures are unforgeable by
+  construction.
+- **Declared loss** is a step (`Step.declareLoss`, operator only). T1(a) is stated for sealed
+  segments and `t1a_acked_in_history` excludes a lost segment: that is the exception SPEC r4
+  §7.2 names, and `loss_rpo` states exactly what is lost. A `Committed` checkpoint on a lost
+  segment counts only up to the durable point, and a `Sealed` checkpoint only with the
+  certificate the winning CAS recorded (reachability from the head).
+- **Restarts.** A durable restart keeps records and `fenced` and may lower `commit_seen` (K7;
+  the lower bound over replayed seals is liveness only). An empty restart answers `NotFound`
+  for the segment forever. A segment's genesis happens once: an emptied keeper is not re-seeded
+  with a segment it lost (a premise below).
 - The reader's quorum responses are snapshots taken after invocation (the reader sends its
   queries after it is invoked); the two answer steps together are `commit ≥ target` for
   `commit = max(min accepted, max commit_seen)`.
@@ -139,7 +150,11 @@ Premises of the Lean §0 model (each an explicit hypothesis or a modelling choic
 - **A-obj-cas**: the head CAS and the strongly consistent GET are atomic steps.
 - **Unforgeable signatures**: a fence reply or batch seal exists only if its signer's step
   produced it.
-- **No declared loss** in the runs the theorems cover.
+- **LossEvidence**: a member declared lost is gone for good (an empty restart is never undone
+  in the model; a partition is not a loss). Without it, `Loss_NoEvidence` in the TLA+ model
+  shows a commit after the declaration.
+- **Genesis once**: a segment's genesis is created once (`gen S = none`); a keeper that
+  restarted empty is never re-seeded with that segment.
 
 Premises of the shipped system:
 

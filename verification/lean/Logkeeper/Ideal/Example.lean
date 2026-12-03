@@ -25,16 +25,19 @@ theorem run :
   have r1 := r0.step (Step.genesis _ 1 g (fun _ => 0) rfl (by decide))
   have r2 := r1.step (Step.wake _ 1 0 (fun _ => 0) g rfl rfl rfl rfl rfl)
   have r3 := r2.step (Step.write _ 1 7 g 1 rfl rfl)
-  have r4 := r3.step (Step.accept _ 0 1 () 1 7 g rfl (by decide) rfl rfl rfl (by decide) rfl)
-  have r5 := r4.step (Step.accept _ 1 1 () 1 7 g rfl (by decide) rfl rfl rfl (by decide) rfl)
+  have r4 := r3.step (Step.accept _ 0 1 () 1 7 g rfl (by decide) rfl rfl rfl rfl (by decide) rfl)
+  have r5 := r4.step (Step.accept _ 1 1 () 1 7 g rfl (by decide) rfl rfl rfl rfl (by decide) rfl)
   have r6 := r5.step (Step.commit _ 1 1 two g 1 rfl rfl quorum_two
     (by intro k hk hA; simp [g] at hk; rcases hk with rfl | rfl | rfl <;> simp_all [two] <;> rfl) (by decide) (by decide))
-  have r7 := r6.step (Step.fence _ 0 1 g rfl (by decide))
-  have r8 := r7.step (Step.fence _ 1 1 g rfl (by decide))
+  have r7 := r6.step (Step.fence _ 0 1 g rfl (by decide) rfl)
+  have r8 := r7.step (Step.fence _ 1 1 g rfl (by decide) rfl)
   have r9 := r8.step (Step.sealTo _ 1 two 1 .done rfl
     ⟨g, rfl, quorum_two,
       by intro k hk hA; simp [g] at hk; rcases hk with rfl | rfl | rfl <;> simp_all [two] <;> decide,
-      0, by decide, by decide, rfl⟩ trivial)
+      0, by decide, by decide, rfl⟩
+    ⟨g, two, rfl, quorum_two,
+      by intro k hk hA; simp [g] at hk; rcases hk with rfl | rfl | rfl <;> simp_all [two] <;> decide⟩
+    trivial)
   exact ⟨_, r9, ⟨5, _, List.mem_cons_self, rfl, rfl, rfl, rfl⟩, _, rfl, rfl⟩
 
 end Logkeeper.Ideal.Example
