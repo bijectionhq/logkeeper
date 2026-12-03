@@ -1205,6 +1205,71 @@ theorem committed_entry_origin_at_horizon
   rw [Nat.add_sub_cancel, value] at attributed
   exact ⟨point, event.val.isLt, ordinal, coordinate, attributed⟩
 
+/-- A chosen record retains the precise original Append and byte offset,
+even when another ballot's install first commits it. -/
+theorem committed_record_input_at_cut {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) {horizon : Nat} (bounded : horizon ≤ timeline.stop)
+    (index : Fin (timeline.tipAt horizon bounded).length) (bytes : Logkeeper.Contract.Bytes)
+    (stored : (timeline.tipAt horizon bounded)[index.val] = .record bytes) :
+    let cut := committedEntryCut timeline bounded index
+    let basis := (timeline.tipAt horizon bounded).take index.val
+    ∃ (invoked : Nat) (owner : Ballot)
+      (issue : AppendIssueAt (timeline.state invoked) (timeline.state (invoked + 1)) owner basis.length bytes),
+      invoked < cut.1 ∧ (latestSeal basis).any (Link.isSeal owner) = true ∧
+      issue.batch[Holder.head issue.holder + 1 - issue.first + (basis.length - issue.holder.issued.length)]? =
+        some bytes := by
+  let cut := committedEntryCut timeline bounded index
+  let basis := (timeline.tipAt horizon bounded).take index.val
+  have origin : DriverEntryOrigin timeline cut.1 basis (.record bytes) := by
+    rw [← stored]
+    exact (committedEntryCut_has_origin timeline bounded index).2.2
+  cases origin with
+  | record owner invoked payload earlier issuer issue =>
+    refine ⟨invoked, owner, issue, earlier, issuer, ?_⟩
+    simpa only [List.getElem?_drop] using issue.input
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+open Logkeeper.Contract in
+private theorem split_append_put_at (limits : Limits) (call : Call)
+    {epoch first offset : Nat} {batch : List Bytes} {payload : Bytes}
+    (op : call.op = .mut (.append epoch first batch))
+    (kind : call.result.unknown = true ∨ call.acknowledges.isSome = true)
+    (valid : Spec.argOk limits first batch = true) (stored : batch[offset]? = some payload) :
+    (splitCall limits call)[offset]? = some (.put epoch (first + offset) payload) := by
+  let puts := (batch.zipIdx first).map (fun (bytes, position) => Atom.put epoch position bytes)
+  have exactPut : puts[offset]? = some (.put epoch (first + offset) payload) := by
+    simp [puts, List.getElem?_map, List.getElem?_zipIdx, stored]
+  have within : offset < puts.length := (List.getElem?_eq_some_iff.mp exactPut).1
+  cases unknown : call.result.unknown with
+  | true => simpa [splitCall, op, unknown, valid, puts] using exactPut
+  | false =>
+    have acknowledged := kind.resolve_left (by simp [unknown])
+    have trimmed : (puts ++ [.acknowledge])[offset]? = puts[offset]? := List.getElem?_append_left within
+    simpa [splitCall, op, unknown, acknowledged, valid, puts] using trimmed.trans exactPut
+
+open Logkeeper.Contract in
+/-- The selected commit cut identifies the original Append's corresponding
+contract put. Its shell attribution supplies the exact call and window. -/
+theorem committed_record_tracks_contract_atom {g : Genesis}
+    (timeline : DriverTimeline g Bytes) (x : Observed) {horizon : Nat} (bounded : horizon ≤ timeline.stop)
+    (index : Fin (timeline.tipAt horizon bounded).length) (bytes : Bytes)
+    (stored : (timeline.tipAt horizon bounded)[index.val] = .record bytes)
+    (recorded : ∀ invoked owner
+      (issue : AppendIssueAt (timeline.state invoked) (timeline.state (invoked + 1)) owner
+        ((timeline.tipAt horizon bounded).take index.val).length bytes),
+      ∃ call ∈ x.calls, call.invocation ≤ invoked ∧ call.session.holder = holder owner ∧
+        call.op = .mut (.append owner.epoch issue.first issue.batch) ∧
+        (call.result.unknown = true ∨ call.acknowledges.isSome = true) ∧
+        Spec.argOk x.limits issue.first issue.batch = true) :
+    let cut := committedEntryCut timeline bounded index
+    ∃ call ∈ x.calls, ∃ owner : Ballot, ∃ first offset : Nat,
+      call.invocation < cut.1 ∧ call.session.holder = holder owner ∧
+        (splitCall x.limits call)[offset]? = some (.put owner.epoch (first + offset) bytes) := by
+  obtain ⟨invoked, owner, issue, before, _, input⟩ := committed_record_input_at_cut timeline bounded index bytes stored
+  obtain ⟨call, present, started, authorized, operation, kind, valid⟩ := recorded invoked owner issue
+  exact ⟨call, present, owner, issue.first, _, Nat.lt_of_le_of_lt started before, authorized,
+    split_append_put_at x.limits call operation kind valid input⟩
+
 /-- A projected state at a driver event, placed against its original call. -/
 structure AttributedCut where
   point : Nat
@@ -1336,6 +1401,61 @@ theorem replay_attributed_counts_placed_atoms {node final : Node} {cuts : List A
     · have next : frame.after.remaining[index]? = some work := by
         rw [updated, List.getElem?_set_ne same, queued]
       simpa [List.countP_cons, same] using ih continued next
+
+omit [PayloadSize Bytes] in
+private theorem AttributedCut.frame_exists (cut : AttributedCut) (node : Node) {work : Work}
+    (queued : node.remaining[cut.callIndex]? = some work) (available : 0 < work.atoms.length) :
+    ∃ frame, cut.frame node = some frame := by
+  have atHead : (node.remaining.drop cut.callIndex)[0]? = some work := by
+    simpa only [List.getElem?_drop, Nat.add_zero] using queued
+  cases queues : node.remaining.drop cut.callIndex with
+  | nil => simp [queues] at atHead
+  | cons selected later =>
+    have same : selected = work := by simpa [queues] using atHead
+    subst selected
+    cases atoms : work.atoms with
+    | nil => simp [atoms] at available
+    | cons atom rest =>
+      simp [AttributedCut.frame, queues, atoms]
+
+omit [PayloadSize Bytes] in
+/-- A plan that references real call queues and never exceeds their atom
+counts has a replay. The calls themselves stay in their original slots. -/
+theorem replay_attributed_exists {node : Node} {cuts : List AttributedCut}
+    (indices : ∀ cut ∈ cuts, cut.callIndex < node.remaining.length)
+    (budget : ∀ index work, node.remaining[index]? = some work →
+      cuts.countP (fun cut => cut.callIndex == index) ≤ work.atoms.length) :
+    ∃ frames final, replayAttributed node cuts = some (frames, final) := by
+  induction cuts generalizing node with
+  | nil => exact ⟨[], node, rfl⟩
+  | cons cut rest ih =>
+    have present := indices cut List.mem_cons_self
+    let selected := node.remaining[cut.callIndex]
+    have queued : node.remaining[cut.callIndex]? = some selected := List.getElem?_eq_getElem present
+    have takesOne : rest.countP (fun next => next.callIndex == cut.callIndex) + 1 ≤ selected.atoms.length := by
+      simpa [List.countP_cons] using budget cut.callIndex selected queued
+    obtain ⟨frame, placed⟩ := cut.frame_exists node queued (by omega)
+    obtain ⟨original, updated⟩ := AttributedCut.frame_updates_original_queue placed
+    have workExact : frame.work = selected := Option.some.inj (original.symm.trans queued)
+    have previousCount : frame.work.atoms.length = frame.rest.length + 1 := by
+      rw [(AttributedCut.frame_structural placed).2.2.1, List.length_cons]
+    have remainingIndices : ∀ next ∈ rest, next.callIndex < frame.after.remaining.length := by
+      intro next member
+      rw [updated, List.length_set]
+      exact indices next (List.mem_cons_of_mem _ member)
+    have remainingBudget : ∀ index work, frame.after.remaining[index]? = some work →
+        rest.countP (fun next => next.callIndex == index) ≤ work.atoms.length := by
+      intro index work found
+      by_cases same : cut.callIndex = index
+      · subst index
+        rw [updated, List.getElem?_set_self present] at found
+        obtain rfl := Option.some.inj found
+        rw [← workExact, previousCount] at takesOne
+        exact Nat.le_of_add_le_add_right takesOne
+      · rw [updated, List.getElem?_set_ne same] at found
+        simpa [List.countP_cons, same] using budget index work found
+    obtain ⟨frames, final, continued⟩ := ih remainingIndices remainingBudget
+    exact ⟨frame :: frames, final, by simp [replayAttributed, placed, continued]⟩
 
 omit [PayloadSize Bytes] in
 theorem replay_attributed_covers_calls {node final : Node} {cuts : List AttributedCut}
@@ -1870,6 +1990,51 @@ theorem projected_record_put_ordinary (x : Logkeeper.Contract.Observed)
   have added := projected_record_put_success x.limits frame.work.call.session live ballot bytes position
     active writer requester authorized available atTail openStream room
   exact ⟨by simp [Logkeeper.Contract.ordinary, put, projection, added, after], by simp [outsideAdoption]⟩
+
+private theorem projected_matching_record_put_success (limits : Logkeeper.Contract.Limits)
+    (session : Logkeeper.Contract.Session) (live : Logkeeper.Contract.Live) (ballot : Ballot)
+    (bytes : Logkeeper.Contract.Bytes) (position : Lsn)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : session.holder = holder ballot) (authorized : session.authorized = true)
+    (positive : 0 < position) (available : live.floor ≤ position)
+    (existing : live.log[position - 1]? = some (ballot.epoch, bytes)) :
+    (Logkeeper.Contract.Spec.put limits (.live live) session ballot.epoch position bytes).success =
+      some (.position position, .live live) := by
+  have canWrite : session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed session ballot.epoch = true :=
+    Logkeeper.Contract.holds_iff.mpr ⟨by rw [requester, active], by simp [requester, holder, tenure, writer]⟩
+  have writerRefusals := Logkeeper.Contract.writerRefusals_nil.mpr ⟨canWrite, holds⟩
+  have indexFits := (List.getElem?_eq_some_iff.mp existing).1
+  have within : position ≤ live.head := by
+    change position ≤ live.log.length
+    have bound : position - 1 + 1 ≤ live.log.length := Nat.succ_le_of_lt indexFits
+    simpa only [Nat.sub_add_cancel positive] using bound
+  have noGap : ¬ live.head + 1 < position := Nat.not_lt_of_ge (Nat.le_trans within (Nat.le_succ _))
+  have beforeTail : position ≠ live.head + 1 := Nat.ne_of_lt (Nat.lt_of_le_of_lt within (Nat.lt_succ_self _))
+  simp [Logkeeper.Contract.Spec.put, Logkeeper.Contract.Spec.decidePut, Logkeeper.Contract.decideWith_success,
+    writerRefusals, Logkeeper.Contract.Spec.Scalar.belowFloor, Logkeeper.Contract.Spec.recordRefusals,
+    Logkeeper.Contract.Spec.Scalar.putGap, noGap, Nat.ne_of_gt positive, existing, beforeTail, Nat.not_lt_of_ge available,
+    Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.forbid]
+
+/-- An Append's matching overlap consumes a put atom at the observed cut
+without adding another committed record. -/
+theorem projected_matching_record_put_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot)
+    (bytes : Logkeeper.Contract.Bytes) (position : Lsn)
+    (projection : frame.before.state.stream = .live live)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (positive : 0 < position) (available : live.floor ≤ position)
+    (existing : live.log[position - 1]? = some (ballot.epoch, bytes))
+    (put : frame.atom = .put ballot.epoch position bytes) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have admitted := projected_matching_record_put_success x.limits frame.work.call.session live ballot bytes position
+    active writer requester authorized positive available existing
+  have unchanged : {frame.before.state with stream := .live live} = frame.before.state := by
+    rw [← projection]
+  exact ⟨by simp [Logkeeper.Contract.ordinary, put, projection, admitted, unchanged, inert], by simp [outsideAdoption]⟩
 
 private theorem can_adopt_issued_call (state : Logkeeper.Contract.State) (call : Logkeeper.Contract.Call)
     (ballot : Ballot) (requester : call.session.holder = holder ballot)
