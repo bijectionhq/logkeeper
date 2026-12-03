@@ -763,8 +763,8 @@ pub struct ArchiveSection {
     pub period_secs: Option<u64>,
     #[serde(default)]
     pub follower_delay_ms: Option<u64>,
-    /// `H_arch` in seconds. Refused below `ARCHIVE_RETENTION_FLOOR`
-    /// (`W_max` + 1 d, SPEC O7). Absent: the floor.
+    /// `H_arch` in seconds. Refused below one hour, a sanity floor only.
+    /// Absent: `archive::DEFAULT_HORIZON` (a week).
     #[serde(default)]
     pub horizon_secs: Option<u64>,
 }
@@ -914,14 +914,19 @@ impl Config {
                 archive_config.follower_delay = Duration::from_millis(ms);
             }
             if let Some(secs) = section.horizon_secs {
-                let horizon = Duration::from_secs(secs);
-                if horizon < crate::stream::archive::ARCHIVE_RETENTION_FLOOR {
+                // A sanity floor, not a retention guarantee: restore does not
+                // read the archive (RTDB restores by an as-of fork), so
+                // `H_arch` only has to outlast a slow collector pass, clock
+                // skew and a lagging archive reader. An hour also catches a
+                // value written in minutes or days by mistake.
+                const MIN_HORIZON_SECS: u64 = 60 * 60;
+                if secs < MIN_HORIZON_SECS {
                     return Err(invalid(format!(
-                        "[archive] horizon_secs = {secs} is below the archive retention floor \
-                         ({} s: W_max plus a day, SPEC O7)",
-                        crate::stream::archive::ARCHIVE_RETENTION_FLOOR.as_secs()
+                        "[archive] horizon_secs = {secs} is below the {MIN_HORIZON_SECS} s \
+                         sanity floor"
                     )));
                 }
+                let horizon = Duration::from_secs(secs);
                 archive_config.horizon = horizon;
             }
             let archive = Arc::new(Archive::keeper(store, id, archive_config));

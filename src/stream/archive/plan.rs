@@ -151,9 +151,9 @@ pub fn chosen_root(attempts: impl IntoIterator<Item = (u32, bool)>) -> Option<u3
 ///
 /// A records slice over `(from, to]` is reachable from the keepers iff it
 /// holds a position at or above the floor. Positions below it were trimmed:
-/// no RTDB root, install or salvage reaches them (T5). A restore's replay
-/// still may (SPEC §5.9, O7), so the collector also requires the slice to be
-/// older than `ARCHIVE_RETENTION_FLOOR` before it deletes it.
+/// no RTDB root, install or salvage reaches them (T5). The session's `read`
+/// still may until the slice goes (CONTRACT §6), so the collector also
+/// requires the slice object to be older than `H_arch` before it deletes it.
 pub fn records_reachable(to: Lsn, floor: Lsn) -> bool {
     to >= floor
 }

@@ -505,9 +505,10 @@ pub trait Reader: Send + Sync {
     fn head(&self, stream: StreamId, mode: Mode) -> BoxFuture<'_, Result<View>>;
 
     /// Reads a committed slice. A page may lag the head, and an ended page never waits for records.
-    /// Positions below the keeper floor fall through to the archive (CONTRACT §6, SPEC §5.9,
-    /// O7): such a page holds verified archived records and its `floor` is `from`. `Trimmed`
-    /// is returned only below the archive's own floor, or when the node has no archive store.
+    /// Positions below the keeper floor fall through to the archive (CONTRACT §6) while it
+    /// keeps them (`H_arch`): such a page holds verified archived records and its `floor` is
+    /// `from`. `Trimmed` is returned only below the archive's own floor, or when the node has
+    /// no archive store. Point-in-time restore does not use this path.
     fn read(
         &self,
         stream: StreamId,

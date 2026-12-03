@@ -798,8 +798,7 @@ with `verify_stamps_any`. The writer's placement watch maps
 <seg:032x>`, a max register written only by keepers (`advance_hint`).
 Records slices are log-wide `archive/<log>/records/<from>-<to>-<seg>-<h>`.
 `Archive::collect(&CommittedView) -> Collection` deletes trimmed slices
-past `H_arch` (`ArchiveConfig.horizon`, default 7 days; 36 days since §8.8),
-dominated hint
+past `H_arch` (`ArchiveConfig.horizon`, default 7 days), dominated hint
 versions, and on a matured `End{dispose: true}` the whole log (terminal
 last). `Archive::disposed(log)` feeds `ForgetFacts.disposed`.
 
@@ -869,7 +868,7 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
    `docs/endgame/README.md` and `verification/wave/**` still describe
    `pool`, the guard, single `root`/`hints/` objects and the custodian.
 8. **Config surface.** Resolved in §8.8: `[archive] horizon_secs` sets
-   `H_arch`, refused below `ARCHIVE_RETENTION_FLOOR` (36 days).
+   `H_arch` (default 7 days), refused below a one-hour sanity floor.
 9. **Cargo.lock** still lacks `aws-config`/`aws-sdk-s3` (§7.2 item 11).
 
 ### 8.3 Compile risks
@@ -1010,7 +1009,12 @@ the pointer needs none, and it is checked by reading the record it names.
   The bucket's writers are now keepers alone, which also ends root
   squatting by nodes (`deploy/README.md`, "Archive bucket access").
 
-### 8.8 Point-in-time restore: archive reads and retention (SPEC §5.9, O7, CONTRACT §6)
+### 8.8 Archive reads below the keeper floor, and retention (CONTRACT §6)
+
+Point-in-time restore does not depend on this. RTDB's storage keeps row
+versions for the history window in its current files, and a restore is an
+as-of fork there. The archive read-through serves repair, change feeds and
+`Durability::Archived`, and `H_arch` is not tied to any history window.
 
 - **Read falls through to the archive.** `Keepers::read_log` (the
   `Reader::read` path) first reads the keepers (`read_keepers`, the former
@@ -1038,22 +1042,20 @@ the pointer needs none, and it is checked by reading the record it names.
   `contract/src/next/mod.rs` no longer says "not a read path"; the
   reference model (`contract/src/spec.rs`, `read_start`) has no archive
   tier, so its floor stands for the archive's.
-- **Retention floor.** `archive::W_MAX` (35 d) and
-  `archive::ARCHIVE_RETENTION_FLOOR` (`W_max` + 1 d). `DEFAULT_HORIZON` is
-  now the floor, `Archive::keeper` clamps `ArchiveConfig.horizon` up to it,
-  and the keeper config refuses `[archive] horizon_secs` below it. So an
-  ended log's archive (`End{dispose: true}` grant age) is kept at least
-  36 days.
+- **Retention.** `H_arch` is `ArchiveConfig.horizon`, default
+  `DEFAULT_HORIZON` (7 days); `Archive::keeper` takes it as given. The
+  keeper config's `[archive] horizon_secs` sets it and refuses values below
+  one hour, a sanity floor only. An ended log's archive goes once its
+  `End{dispose: true}` grant is older than `H_arch`.
 - **Live logs.** The collector never forgot a live log's segments at trim:
   leaves, terminals and roots stay while the log lives, and a trimmed
-  `records` slice went only after a floor above it had been observed for
-  `H_arch` by this process. That bound is now 36 days, and the collector
-  also requires the slice object's own creation time (store clock, plus
-  `CLOCK_MARGIN`) to be older than `ARCHIVE_RETENTION_FLOOR`. The object is
-  uploaded after its records commit, so this is a lower bound on the
-  records' age that holds across restarts. A slice still too young holds
-  the collected mark at its start, so a later pass revisits it.
+  `records` slice goes only after a floor above it has been observed for
+  `H_arch` by this process. The collector also requires the slice object's
+  own creation time (store clock, plus `CLOCK_MARGIN`) to be older than
+  `H_arch`. The object is uploaded after its records commit, so this is a
+  lower bound on the records' age that holds across restarts. A slice
+  still too young holds the collected mark at its start, so a later pass
+  revisits it.
 - **Not done.** No build or test ran. The archive read starts from
   `latest_root`, not `chosen_root` (as §8.2 item 6). A page never spans
-  two archived segments. The restore orchestration itself (pick `r`,
-  replay `(r, p]`, re-apply later `Erase`s) is RTDB's half.
+  two archived segments.

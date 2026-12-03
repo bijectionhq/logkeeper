@@ -3,7 +3,7 @@
 //! write it, §8.7), the hint register, the verified archive cut, the
 //! verified-terminal walk, the AR5 hop check, the roster snapshot
 //! pointers (SPEC §5.11) and the verified archive read below the keeper
-//! floor (CONTRACT §6, SPEC §5.9, O7).
+//! floor (CONTRACT §6, O7).
 //! Every object name, format and check lives in `crate::stream::archive` and
 //! `journal_history::attest`; this is only the session's adapter onto
 //! [`Archive`] and [`Verifier`] and the walker's [`HintSource`].

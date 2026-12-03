@@ -19,8 +19,8 @@
 //!   object (SPEC P4, OD-SP21 pattern): create-only versions named by their
 //!   value, read as the greatest valid version, monotone per process. Keepers
 //!   are its only writer. Hints are inert (T2): the walker witnesses them.
-//! - **Reader** (`reader.rs`, for repair, restore, forgetting and the
-//!   session's archive cut). It trusts no archive byte: slices verify by
+//! - **Reader** (`reader.rs`, for repair, change feeds, forgetting, the
+//!   session's archive cut and its read below the keeper floor). It trusts no archive byte: slices verify by
 //!   content tag, link chaining, Merkle root and a `Committed` certificate
 //!   under the segment's members (AR1); terminals verify as AR5
 //!   (`VerifiedTerminal`, `locate_from_archive`).
@@ -33,10 +33,11 @@
 //!   `H_arch` has passed: trimmed `records` slices and dominated hint
 //!   versions of live logs, and the whole archive of a log whose
 //!   `End{dispose: true}` grant is older than `H_arch` (SPEC §5.8).
-//!   `H_arch ≥ ARCHIVE_RETENTION_FLOOR` (`W_max` + 1 d), so a restore's
-//!   replay (SPEC §5.9, O7) always finds the records of its window, and the
-//!   session's `read` falls through to them below the keeper floor
-//!   (`Archive::read_archived`, CONTRACT §6).
+//!   The session's `read` falls through to archived records below the
+//!   keeper floor (`Archive::read_archived`, CONTRACT §6) while they are
+//!   kept. Point-in-time restore does not read the archive: RTDB's storage
+//!   keeps row versions for its history window and restores by an as-of
+//!   fork, so `H_arch` is not tied to that window.
 
 mod collector;
 mod frontier;
@@ -80,20 +81,9 @@ use collector::Horizon;
 use reader::Cursor;
 use register::HintValue;
 
-/// `W_max`: the longest per-database `history_window` (SPEC O7, §7 limit
-/// 12). A restore replays the archived log over the window.
-pub const W_MAX: Duration = Duration::from_secs(35 * 24 * 60 * 60);
-
-/// The archive's retention floor (SPEC §7, O7): `W_max` plus a day of
-/// margin. The collector never forgets archived records of a live log
-/// younger than this, and `H_arch` (an ended log's archive) is never below
-/// it. [`Archive::keeper`] clamps a shorter `horizon` up to it.
-pub const ARCHIVE_RETENTION_FLOOR: Duration =
-    Duration::from_secs(W_MAX.as_secs() + 24 * 60 * 60);
-
-/// `H_arch`'s default: the retention floor. It must be at least RTDB's
-/// deletion and erasure horizon and at least `W_max` plus a margin (SPEC §7).
-pub const DEFAULT_HORIZON: Duration = ARCHIVE_RETENTION_FLOOR;
+/// `H_arch`'s default: a week. It must be at least RTDB's deletion and
+/// erasure horizon (SPEC §7).
+pub const DEFAULT_HORIZON: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Archive tuning. No value here affects what is confirmed; `horizon` only
 /// delays deletes.
@@ -106,8 +96,7 @@ pub struct ArchiveConfig {
     pub parallel: usize,
     /// `H_arch`: how long an object stays after it became unreachable, and
     /// how old an `End{dispose: true}` grant must be before the log's archive
-    /// goes (SPEC §5.8, §7). Never below [`ARCHIVE_RETENTION_FLOOR`]:
-    /// [`Archive::keeper`] clamps it.
+    /// goes (SPEC §5.8, §7).
     pub horizon: Duration,
 }
 
@@ -169,9 +158,7 @@ struct Upload {
 
 impl Archive {
     /// An archive run by keeper `keeper`: uploads, confirms and collects.
-    /// `config.horizon` is clamped up to [`ARCHIVE_RETENTION_FLOOR`] (O7).
-    pub fn keeper(store: Arc<dyn ObjectStore>, keeper: KeeperId, mut config: ArchiveConfig) -> Self {
-        config.horizon = config.horizon.max(ARCHIVE_RETENTION_FLOOR);
+    pub fn keeper(store: Arc<dyn ObjectStore>, keeper: KeeperId, config: ArchiveConfig) -> Self {
         Self {
             store,
             keeper: Some(keeper),
