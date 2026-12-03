@@ -12,7 +12,7 @@ use journal_history::attest::{
     differential_verdict, sign_round_with,
 };
 use journal_history::kernel::{Genesis, Link as EntryLink, LinkKind, Member, Params, Q_CELL_MS, Tenure};
-use journal_history::{Digest, JournalId, KeeperId, LinkIndex, Lsn, Share, Signer, StreamId};
+use journal_history::{CellId, PoolId, Scope, Digest, JournalId, KeeperId, LinkIndex, Lsn, Share, Signer, StreamId};
 
 struct Structural;
 
@@ -179,7 +179,15 @@ impl Fixture {
             max_record_bytes: 512,
             max_batch_bytes: 2048,
         };
-        let anchor = Anchor::new(JournalId(u128::from(seed) + 1), params, initial).unwrap();
+        let anchor = Anchor::new(
+            JournalId(u128::from(seed) + 1),
+            params,
+            Scope {
+                cell: CellId::new("cell").unwrap(),
+                pool: PoolId::new("pool").unwrap(),
+            },
+            initial,
+        ).unwrap();
         let mut fixture = Self {
             anchor,
             keys,

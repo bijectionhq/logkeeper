@@ -707,6 +707,7 @@ async fn size_and_quota(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
 }
 
 /// The history label of writer `index`'s session in the fixture scope.
+#[cfg(test)]
 pub(crate) fn session(index: usize) -> Session {
     session_in(index, &fixture_scope())
 }

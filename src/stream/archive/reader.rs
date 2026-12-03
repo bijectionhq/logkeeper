@@ -485,7 +485,8 @@ impl Archive {
         names.sort_by(|(a, _), (b, _)| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
         loop {
             let mut advanced = false;
-            for (name, key) in names.iter().filter(|(name, _)| name.from == cursor.through) {
+            let through = cursor.through;
+            for (name, key) in names.iter().filter(|(name, _)| name.from == through) {
                 let Some(bytes) = self.store.get(key).await? else {
                     continue;
                 };
@@ -547,7 +548,7 @@ fn verify_terminal(
             (Some((**next).clone()), false)
         }
         LinkKind::End { dispose } => (None, *dispose),
-        LinkKind::Seal { .. } => return None,
+        LinkKind::Seal { .. } | LinkKind::Release { .. } | LinkKind::Config { .. } => return None,
     };
     Some(VerifiedTerminal {
         segment,

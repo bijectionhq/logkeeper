@@ -148,7 +148,7 @@ pub(super) fn gone_after(already_gone: bool, lose: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use keeper06::{Entry06, recover};
+pub(super) use keeper06::{Entry06, KEEPER_STREAM, recover};
 
 #[cfg(not(verus_keep_ghost))]
 mod keeper06 {

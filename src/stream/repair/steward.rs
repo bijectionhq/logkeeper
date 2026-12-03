@@ -50,7 +50,7 @@ const JOURNAL_CLAIMS: usize = 8;
 const DRILL_RECORDS: usize = 16;
 /// How long a `Shed` mark asks a live writer to move a hot segment. The
 /// keeper keeps it in memory only; the next sweep renews what it still wants.
-const SHED_MS: u64 = 60_000;
+const SHED_MS: u32 = 60_000;
 
 /// What the custody path did to one log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -349,12 +349,11 @@ impl Steward {
         Err(io::Error::other(JournalError::Unavailable))
     }
 
-    // ---- custody and drill extends ------------------------------------------
+    // ---- custody extends ----------------------------------------------------
 
     /// Steward `claim(Custody)` on the log `candidate.segment` belongs to,
-    /// extend its tail away from every due member (or, for a drill, onto the
-    /// same members) with scopes, parameters and durability unchanged, then
-    /// `release(None)`.
+    /// extend its tail away from every due member with scopes, parameters
+    /// and durability unchanged, then `release(None)`.
     pub(crate) async fn custody(
         &self,
         candidate: &Candidate,
@@ -384,7 +383,7 @@ impl Steward {
                 .map(|&keeper| keepers::observe(transport, keeper, candidate.segment)),
         )
         .await;
-        let epoch = match plan::claim(genesis.params.n, &probes, quiet_ms, released, purpose) {
+        let epoch = match plan::claim(genesis.params.n, &probes, quiet_ms, released) {
             Claim::Terminal => return Outcome::Settled,
             Claim::Active => {
                 self.shed(candidate, purpose).await;
@@ -495,7 +494,7 @@ impl Steward {
             )
             .collect();
 
-        match plan::after_seal(roster, log, tail, sealed.ended, &status, &exclude, purpose) {
+        match plan::after_seal(roster, log, tail, sealed.ended, &status, &exclude) {
             Move::Ended | Move::Healthy => Outcome::Settled,
             Move::NoMajority => Outcome::Unreachable,
             Move::Degraded => Outcome::Degraded,

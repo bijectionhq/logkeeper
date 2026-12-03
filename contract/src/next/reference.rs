@@ -170,7 +170,7 @@ impl Engine {
     fn handle(self: &Arc<Self>, caller: Principal) -> Handle {
         let sequence = self
             .next_session
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("reference journal exhausted session IDs");
         let proposal = (u128::from(self.generation) << 64) | u128::from(sequence);
         Handle {

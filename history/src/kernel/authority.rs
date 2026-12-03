@@ -1007,7 +1007,7 @@ mod chain {
         use crate::{
             JournalId, KeeperId, LinkIndex, Lsn,
             kernel::{
-                CellId, Durability, Entry, Member, Params, PoolId, Prev, Q_CELL_MS, Scope,
+                CellId, Durability, Entry, Member, Params, PoolId, Q_CELL_MS, Scope,
                 ShareKey, StreamConfig, Tenure,
             },
         };

@@ -348,7 +348,7 @@ pub(crate) enum Claim {
 /// a node is that node's to take, so it counts as unreleased here, and like
 /// any other tenure it is claimable only after the genesis's `q_W` of quiet.
 /// The keepers decide either way.
-pub(crate) fn claim(n: u8, probes: &[Probe], quiet_ms: u64, released: bool, purpose: Purpose) -> Claim {
+pub(crate) fn claim(n: u8, probes: &[Probe], quiet_ms: u64, released: bool) -> Claim {
     let mut live = 0;
     let mut max_epoch = 0;
     for probe in probes {
@@ -401,7 +401,6 @@ pub(crate) fn after_seal<'a>(
     ended: bool,
     status: &SegmentStatus,
     exclude: &[KeeperId],
-    purpose: Purpose,
 ) -> Move {
     if ended {
         return Move::Ended;
@@ -488,7 +487,7 @@ pub(crate) struct ZoneCapacity {
 }
 
 /// The reconciler's observation for one tick.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct View {
     pub(crate) roster_end: Lsn,
     pub(crate) instances: Vec<Instance>,

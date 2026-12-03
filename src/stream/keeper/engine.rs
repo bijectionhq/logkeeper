@@ -220,6 +220,7 @@ mod tests {
             (life, Entry06::Lose) => life.lose(),
             (Life::Live(log), Entry06::Operation(bytes)) => log.push(bytes),
             (life, Entry06::Operation(bytes)) => life.apply(Life::Live(vec![bytes])),
+            (_, Entry06::Maintenance(_)) => return Err(invalid("fixture logs no maintenance")),
         }
         Ok(())
     }

@@ -240,6 +240,7 @@ pub trait Transport: Send + Sync {
     /// never change and no ballot, tenure or session notices. Calls in
     /// flight drain on their connections; new connections use the new
     /// chain. Transports without a certificate refuse it.
+    #[cfg(feature = "stream")]
     fn renew(&self, identity: crate::stream::transport::NodeIdentity) -> std::io::Result<()> {
         let _ = identity;
         Err(std::io::Error::new(

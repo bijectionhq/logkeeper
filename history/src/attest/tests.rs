@@ -207,6 +207,7 @@ fn inclusion_derives_epoch_and_salvage_checks_payloads() {
     let page = Page {
         floor: Lsn(2),
         head: Lsn(3),
+        ended: false,
         records: vec![(Lsn(2), "second".into()), (Lsn(3), "third".into())],
     };
     let checked = page_matches(&verified, &page).unwrap();
@@ -284,6 +285,7 @@ fn check_majority_loss(
                     let mut page = Page {
                         floor: Lsn(1),
                         head: end,
+                        ended: false,
                         records: records
                             .iter()
                             .map(|(at, bytes)| (*at, bytes.clone().into()))
@@ -311,6 +313,7 @@ fn check_majority_loss(
                     let past_cut = Page {
                         floor: Lsn(1),
                         head: end,
+                        ended: false,
                         records: vec![(*at, bytes.clone().into())],
                     };
                     assert!(matches!(
