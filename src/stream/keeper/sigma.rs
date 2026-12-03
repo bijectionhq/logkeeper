@@ -31,6 +31,7 @@ pub(super) fn record_material_present(at: u64, floor: u64, has_payload: bool) ->
 /// cached share is part of the durable image or of a snapshot row.
 #[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct ActivityImage(HashMap<StreamId, u64>);
 
 #[cfg(not(verus_keep_ghost))]

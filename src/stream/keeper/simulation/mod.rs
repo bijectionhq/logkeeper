@@ -1,6 +1,7 @@
 mod combined;
 mod crash;
 mod guards;
+mod idle;
 mod network;
 mod playback;
 mod reconfigure;

@@ -208,6 +208,8 @@ mod keeper_kernel {
         pub keeper: KeeperId,
         pub key: [u8; 32],
         pub learner_gaps: HashSet<StreamId>,
+        #[cfg(test)]
+        pub sample_idle_once_per_round: bool,
     }
 
     pub(in crate::stream::keeper) fn plan_round(
@@ -222,6 +224,8 @@ mod keeper_kernel {
             fills: Vec::new(),
             sign: Vec::new(),
         };
+        #[cfg(test)]
+        let round_start_activity = input.sample_idle_once_per_round.then(|| activity.clone());
         // A later record-free publication may write leaves for any pending
         // records in the current images. Hold that space before admitting more.
         let mut free = input.free.saturating_sub(pending_leaf_budget(images));
@@ -267,12 +271,15 @@ mod keeper_kernel {
                     .hold(response, Output::Reply(Reply::kernel(KReply::InvalidLink)));
                 continue;
             }
+            let decision_activity = &*activity;
+            #[cfg(test)]
+            let decision_activity = round_start_activity.as_ref().unwrap_or(decision_activity);
             let ctx = Ctx {
                 identity: caller.identity,
                 class: caller.class,
                 keeper: input.keeper,
                 key: input.key,
-                idle_ms: activity.idle_ms(stream, input.now),
+                idle_ms: decision_activity.idle_ms(stream, input.now),
                 below_reserve: false,
             };
             let vacant = Image::default();
@@ -634,7 +641,7 @@ mod keeper_kernel {
         }
 
         #[test]
-        fn control_nd21() -> io::Result<()> {
+        fn control_nd21_planner() -> io::Result<()> {
             use crate::stream::keeper::kernel::Sigma;
             use journal_history::{
                 JournalId,
@@ -746,6 +753,7 @@ mod keeper_kernel {
                     keeper,
                     key: [1; 32],
                     learner_gaps: HashSet::new(),
+                    sample_idle_once_per_round: false,
                 },
                 |_, _| unreachable!(),
             )?;

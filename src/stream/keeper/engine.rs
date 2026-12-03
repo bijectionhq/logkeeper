@@ -573,6 +573,12 @@ mod kernel_path {
             None
         }
 
+        /// Freeze the planner's activity view for the ND21 simulation.
+        #[cfg(test)]
+        fn sample_idle_once_per_round(&self) -> bool {
+            false
+        }
+
         /// Local test fixtures can inject a signer without mounting keys.
         #[cfg(feature = "testing")]
         fn sign(
@@ -846,6 +852,10 @@ mod kernel_path {
                 };
                 let mut input = round_input(&self.config, now, free);
                 input.learner_gaps = learner_gaps;
+                #[cfg(test)]
+                {
+                    input.sample_idle_once_per_round = self.outputs.sample_idle_once_per_round();
+                }
                 let plan = match plan_round(
                     &mut self.images,
                     &mut self.activity,
@@ -955,6 +965,8 @@ mod kernel_path {
             keeper: config.keeper,
             key: config.key,
             learner_gaps: HashSet::new(),
+            #[cfg(test)]
+            sample_idle_once_per_round: false,
         }
     }
 
@@ -1936,6 +1948,7 @@ mod kernel_tests {
                 keeper: KeeperId(1),
                 key: [1; 32],
                 learner_gaps: Default::default(),
+                sample_idle_once_per_round: false,
             },
             |images, request| dispatch(images, request, Arc::new(NoOutputs), &Cache::default()),
         )?;
