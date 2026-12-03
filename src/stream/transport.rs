@@ -1308,6 +1308,20 @@ fn render_metrics(segments: &SegmentStore) -> String {
         "Live segments this keeper holds.",
         segments.live() as u64,
     );
+    #[cfg(feature = "key-home")]
+    {
+        metrics::family(
+            &mut out,
+            keyhome::metrics::SECONDARY_REPAIR_STUCK_TOTAL,
+            "counter",
+            "Repairs of a corrupt secondary key-home copy the secondary bucket refused; each needs an operator.",
+        );
+        out.push_str(&format!(
+            "{} {}\n",
+            keyhome::metrics::SECONDARY_REPAIR_STUCK_TOTAL,
+            keyhome::metrics::secondary_repair_stuck()
+        ));
+    }
     out
 }
 

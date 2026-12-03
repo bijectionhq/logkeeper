@@ -49,6 +49,11 @@ changes of the move:
   path segment; any cell of the domain is accepted. Keys at the old paths
   are not read. RTDB's IAM grant `keys/<domain>/logkeeper/*/epoch/*` still
   matches.
+- `keyhome::metrics::secondary_repair_stuck()` reads a process-wide counter
+  of refused secondary repairs (`SECONDARY_REPAIR_STUCK_TOTAL`,
+  `keyhome_secondary_repair_stuck_total`) for a host to register in its own
+  registry; the `tracing` event stays, and `KeyHome::stuck_secondary_repairs`
+  still counts one home's. Logkeeper's keeper exports it on `/metrics`.
 
 **Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
 for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build

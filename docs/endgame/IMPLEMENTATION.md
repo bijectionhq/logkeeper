@@ -291,7 +291,10 @@ lane plan are in git history before `fe21f682`.
   before the key home is asked. `SealKey` is derived from
   the cell's scope. `deploy/.../keeper.sh` writes the `key_home` section
   from the deployment's `key_home` (the module's `key_home` variable) and
-  refuses to start without it.
+  refuses to start without it. With `key-home` the keeper's `/metrics`
+  exports `keyhome_secondary_repair_stuck_total`
+  (`keyhome::metrics::secondary_repair_stuck`): the repairs of a corrupt
+  secondary copy the secondary bucket refused.
 
 ## 3. Client (`Log`)
 
@@ -495,9 +498,6 @@ are not persisted).
   - **Key home KMS failover** covers unwraps only: while the primary
     region's KMS is unavailable a keeper reads existing epoch keys through
     the replica, but cannot create a new day's key.
-  - **Key home metrics.** `keyhome` reports a refused secondary repair
-    through `tracing` (`keyhome_secondary_repair_stuck_total`); the keeper
-    installs no `tracing` subscriber, so it is not exported.
 - **`deploy/`** still describes the rev-3 cluster. It describes:
   - the reconciler service and image (`deploy/reconcile`, `reconcile.tf`);
   - the journal and archive buckets;

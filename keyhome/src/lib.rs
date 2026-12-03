@@ -27,6 +27,7 @@ mod home;
 mod key;
 mod keyring;
 mod lineage;
+pub mod metrics;
 mod page;
 #[cfg(feature = "object-store")]
 mod object_store_bucket;

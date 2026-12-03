@@ -147,7 +147,8 @@ impl KeyHome {
                 Err(error) => {
                     if corrupt {
                         self.stuck_repairs.fetch_add(1, Ordering::Relaxed);
-                        tracing::error!(metric = "keyhome_secondary_repair_stuck_total", path, %error,
+                        crate::metrics::count_secondary_repair_stuck();
+                        tracing::error!(metric = crate::metrics::SECONDARY_REPAIR_STUCK_TOTAL, path, %error,
                             "The secondary key-home bucket refused the repair of its corrupt copy; an operator must replace it");
                     }
                     return Err(error);
@@ -235,8 +236,11 @@ mod tests {
         let secondary = Arc::new(NoOverwrite(MemoryKeyBucket::new("b")));
         secondary.0.put("keys/d/k", Bytes::from_static(b"garbage"), None).await.unwrap();
         let home = KeyHome::open("d", primary.clone(), secondary.clone()).await.unwrap();
+        let before = crate::metrics::secondary_repair_stuck();
         assert!(home.write("k", None, b"key").await.is_err(), "the write that finds the corrupt copy is not acknowledged");
         assert_eq!(home.stuck_secondary_repairs(), 1);
+        // Process-wide, so other tests may count too: at least this one.
+        assert!(crate::metrics::secondary_repair_stuck() > before, "the process-wide counter a host registers");
         let read = home.read("k").await.unwrap().expect("the primary took the write");
         assert_eq!(&read.payload[..], b"key", "a stuck repair never fails a read of the valid primary");
     }
