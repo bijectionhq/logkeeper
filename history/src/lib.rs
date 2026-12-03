@@ -1,17 +1,17 @@
-//! History proofs for r4 Logkeeper databases.
+//! History proofs for Logkeeper databases (`IDEAL.md` §0.2, `docs/endgame/CONTRACT.md`).
 //!
 //! A proof ([`proof::InclusionProof`]) shows a record is in a database's
-//! history. Its trust anchor is the database's head register, read by a
-//! strongly consistent GET: the hot segment's genesis, or the parked root's
-//! chain digest. The verifier walks predecessor links from the head, checks
-//! each link's fence certificate, and checks the writer's batch seal over
-//! the record's chain digest (`docs/endgame/CONTRACT.md` §8).
+//! history. Proofs anchor on the newest [`Checkpoint`] reachable from the head
+//! (or on a hot segment for uncommitted-to-root hot records) and extend the
+//! chain. Inherited records descend only across fork boundaries, bounded by
+//! [`D_FORK`], and are proved directly through the parent checkpoint with
+//! `p <= cap`.
 
 pub mod kernel;
 pub mod proof;
 
-pub use journal_contract::next::log::{Signer, verify_signature};
-pub use journal_contract::{KeyDigest, Lsn};
+pub use logkeeper_contract::next::log::{SignKind, Signer, verify_signature};
+pub use logkeeper_contract::{KeyDigest, Lsn};
 
 pub use proof::{
     Anchor, D_FORK, FetchedRoot, InclusionProof, NoRoots, ProofError, RootFetch, Step, Verified,

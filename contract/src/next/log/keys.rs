@@ -1,19 +1,66 @@
-//! Ed25519 keys. A writer's segment key signs its batch seals; a keeper's
-//! fence key signs its fence replies (`SignedFenced`).
+//! One signing operation (`IDEAL.md` §0.3 item 2): every signature takes a
+//! closed [`SignKind`] enum, and each kind maps to one domain-separated
+//! context string `"logkeeper/<kind>/v1\0"`.
+//!
+//! Two keys exist:
+//! - the segment writer key ([`Signer`], Ed25519), for [`SignKind::Batch`] and
+//!   [`SignKind::Checkpoint`];
+//! - the node/keeper CA identity key ([`super::identity::IdentitySigner`]),
+//!   for [`SignKind::Fenced`] and [`SignKind::Attestation`].
 
 use ring::{
     rand::SystemRandom,
     signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
 };
 
-/// Whether `signature` is `key`'s Ed25519 signature of `message`.
-pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+/// Closed enum of every signature kind in Logkeeper (`IDEAL.md` §0.3 item 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignKind {
+    /// Segment writer's batch or beacon seal (`BatchSeal`).
+    Batch,
+    /// Segment writer's checkpoint seal (`CheckpointEvidence::Committed`).
+    Checkpoint,
+    /// Keeper's CA-identity fence reply (`SignedFenced`).
+    Fenced,
+    /// Node's CA-identity attestation.
+    Attestation,
+}
+
+impl SignKind {
+    /// The unique NUL-terminated context prefix `"logkeeper/<kind>/v1\0"`.
+    pub const fn context(self) -> &'static [u8] {
+        match self {
+            Self::Batch => b"logkeeper/batch/v1\0",
+            Self::Checkpoint => b"logkeeper/checkpoint/v1\0",
+            Self::Fenced => b"logkeeper/fenced/v1\0",
+            Self::Attestation => b"logkeeper/attestation/v1\0",
+        }
+    }
+}
+
+/// `kind.context() ‖ bytes`: the exact byte sequence signed and verified.
+pub fn signed_bytes(kind: SignKind, bytes: &[u8]) -> Vec<u8> {
+    let context = kind.context();
+    let mut out = Vec::with_capacity(context.len() + bytes.len());
+    out.extend_from_slice(context);
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Whether `signature` is `key`'s Ed25519 signature of `(kind, bytes)`.
+pub fn verify_signature(
+    key: &[u8; 32],
+    kind: SignKind,
+    bytes: &[u8],
+    signature: &[u8; 64],
+) -> bool {
     UnparsedPublicKey::new(&ED25519, key)
-        .verify(message, signature)
+        .verify(&signed_bytes(kind, bytes), signature)
         .is_ok()
 }
 
-/// A private Ed25519 key: a writer's segment key, or a keeper's fence key.
+/// A private Ed25519 key: the segment writer key (`SignKind::Batch`,
+/// `SignKind::Checkpoint`).
 pub struct Signer(Ed25519KeyPair);
 
 impl Signer {
@@ -45,9 +92,10 @@ impl Signer {
             .expect("an Ed25519 public key is 32 bytes")
     }
 
-    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+    /// Signs `(kind, bytes)` under `kind.context()`.
+    pub fn sign(&self, kind: SignKind, bytes: &[u8]) -> [u8; 64] {
         self.0
-            .sign(message)
+            .sign(&signed_bytes(kind, bytes))
             .as_ref()
             .try_into()
             .expect("an Ed25519 signature is 64 bytes")
@@ -57,5 +105,34 @@ impl Signer {
 impl std::fmt::Debug for Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Signer").field(&self.public_key()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_kinds_have_distinct_contexts_and_never_cross_verify() {
+        let signer = Signer::from_seed(&[7; 32]);
+        let key = signer.public_key();
+        let kinds = [
+            SignKind::Batch,
+            SignKind::Checkpoint,
+            SignKind::Fenced,
+            SignKind::Attestation,
+        ];
+        for (i, &a) in kinds.iter().enumerate() {
+            assert!(a.context().starts_with(b"logkeeper/"));
+            assert!(a.context().ends_with(b"/v1\0"));
+            let sig = signer.sign(a, b"payload");
+            assert!(verify_signature(&key, a, b"payload", &sig));
+            for (j, &b) in kinds.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a.context(), b.context());
+                    assert!(!verify_signature(&key, b, b"payload", &sig));
+                }
+            }
+        }
     }
 }

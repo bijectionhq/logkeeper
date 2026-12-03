@@ -1,19 +1,18 @@
 [package]
-name = "journal-history"
+name = "logkeeper-history"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94.1"
 license = "MPL-2.0"
 publish = false
-description = "History proofs for Logkeeper databases: the r4 trust anchor, proof format and verifier"
+description = "History proofs for Logkeeper databases: one-checkpoint anchor, proof format and verifier"
 
 [features]
-serde = ["dep:serde", "journal-contract/serde", "bytes/serde"]
+serde = ["dep:serde", "logkeeper-contract/serde", "bytes/serde"]
 
 [dependencies]
 bytes = "1"
-journal-contract = { path = "../contract" }
+logkeeper-contract = { path = "../contract" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = "0.10"
-

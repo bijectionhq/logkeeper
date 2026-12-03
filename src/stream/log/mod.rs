@@ -1,21 +1,20 @@
-//! `log` (IDEAL draft 4 §13 module 1): keepers, segments, fence, query,
-//! the head register and `seal` (`docs/endgame/SPEC-r4-authority.md` §2
-//! to §4). The contract types live in `journal_contract::next::log`.
+//! `log` (`IDEAL.md` §0): keepers, per-segment keys, fence, query, the head
+//! register, `seal`, and one `Checkpoint`. The contract types live in
+//! `logkeeper_contract::next::log`.
 //!
-//! - [`keeper`]: the per-keeper segment state machine.
-//! - [`register`]: the head register on an object store (CAS by
-//!   conditional put).
-//! - [`port`]: how a [`Log`] reaches a keeper; [`memory`] provides
-//!   in-process keepers with scripted faults.
-//! - [`Log`]: one node's handle: `head`, `create`, `seal`, `append`,
-//!   `query`, `read`, `fence`, `trim`, plus [`Log::fresh`] (the fresh-read
-//!   loop of §4.1) and [`Log::reseal`] (the writer's self-seal, Q1(a)).
+//! - [`keeper`]: the per-keeper segment state machine (ciphertext only, zero keys).
+//! - [`register`]: the head register on an object store (CAS by conditional put).
+//! - [`port`]: how a [`Log`] reaches a keeper; [`memory`] provides in-process
+//!   keepers with scripted faults.
+//! - [`Log`]: one node's handle: `head`, `create`, `adopt`, `seal`, `append`,
+//!   `query`, `read`, `fence`, `trim`, `checkpoint`, `drop_segment`, plus
+//!   [`Log::fresh`] (one reader rule, §0.3) and [`Log::reseal`] (writer
+//!   self-seal / `D_seg` roll).
 //!
-//! **Safety needs no clock.** Silence (`q`), beacons and timeouts only
-//! decide how fast things happen.
+//! **Safety needs no clock.** Silence (`q`), beacons, `D_seg`, and timeouts
+//! only decide how fast things happen.
 
 pub mod admission;
-pub mod epoch;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod hints;
@@ -44,24 +43,24 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use journal_contract::BoxFuture;
-use journal_contract::next::log::{
-    Appended, BatchSeal, CellId, DbRef, Digest32, EMPTY_CHAIN, Feed, FenceCertificate, Head,
-    HeadRecord, HeadVersion, IdentityVerifier, KeeperId, RootFetch, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn,
-    Member, Next, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, SegmentGenesis,
-    SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base, chain_step,
-    drop_admitted, feed_via, root_digest,
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::{
+    Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
+    Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier, KeeperId, Key32,
+    KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS, Member, Next,
+    NoRoots, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch,
+    SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Signer, TimeWitness,
+    Versioned, admit_drop, chain_base, chain_step, feed_via, fork_chain, open_record_payload,
+    roll_due, root_digest, seal_record_payload,
 };
-use journal_history::Signer;
-
-pub use journal_contract::next::log::Fresh;
+pub use logkeeper_contract::next::log::Fresh;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use keeper::{FloorSeal, SegRefusal, SegReply, SegRequest, SegState, TrimSeal, seal_verifies};
+use keeper::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use port::{KeeperPort, PortError};
 use register::{Condition, RegisterError, RegisterStore, head_key};
 
@@ -71,16 +70,17 @@ const PAGE: u32 = 1024;
 /// Genesis rounds before a seal settles for two live members of three.
 const GENESIS_ATTEMPTS: usize = 4;
 
+/// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
+pub const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
+
 /// Timing of one [`Log`]. None of it decides safety.
 #[derive(Clone, Debug)]
 pub struct LogConfig {
-    /// `q`: writer silence before a non-writer fence. Must equal the
-    /// keepers' own `q`.
+    /// `q`: writer silence before a non-writer fence. Must equal keepers' `q`.
     pub quiet: Duration,
-    /// `d_max`: the network delay bound assumed for liveness.
+    /// `d_max`: network delay bound assumed for liveness.
     pub delay_bound: Duration,
-    /// An idle writer's beacon interval; at most `(q − d_max) / 2`, so one
-    /// lost beacon plus a delay never makes a live writer look silent.
+    /// An idle writer's beacon interval; at most `(q - d_max) / 2`.
     pub beacon_interval: Duration,
     /// β: a commit with no append after it within β is beaconed.
     pub beacon_delay: Duration,
@@ -90,10 +90,18 @@ pub struct LogConfig {
     pub retries: u32,
     /// How long [`Log::fresh`] keeps trying before `Unavailable`.
     pub fresh_deadline: Duration,
+    /// `D_seg`: maximum lifetime of a segment before the writer rolls onto a
+    /// fresh segment and fresh key `K_S` (default 24 h, `IDEAL.md` §0.1).
+    pub segment_lifetime: Duration,
+    /// Maximum records sealed under one segment key `K_S` before the writer
+    /// rolls onto a fresh segment (default `2^30`, AES-256-GCM random-nonce
+    /// safety bound).
+    pub max_segment_records: u64,
 }
 
 impl LogConfig {
-    /// Defaults for `q`: beacons every `q/3`, `d_max = q/10`.
+    /// Defaults for `q`: beacons every `q/3`, `d_max = q/10`, `D_seg = 24 h`,
+    /// `max_segment_records = 2^30`.
     pub fn new(quiet: Duration) -> Self {
         Self {
             quiet,
@@ -103,13 +111,22 @@ impl LogConfig {
             call_timeout: Duration::from_secs(2),
             retries: 3,
             fresh_deadline: Duration::from_secs(5),
+            segment_lifetime: DEFAULT_SEGMENT_LIFETIME,
+            max_segment_records: MAX_SEGMENT_RECORDS,
         }
     }
 
-    /// The beacon bound (Q9): `2 · interval + d_max ≤ q`.
+    /// The beacon bound (`2 * interval + d_max <= q`), positive `D_seg`, and
+    /// positive `max_segment_records`.
     pub fn validate(&self) -> Result<(), String> {
         if self.beacon_interval.is_zero() {
             return Err("beacon interval must be positive".into());
+        }
+        if self.segment_lifetime.is_zero() {
+            return Err("segment lifetime (D_seg) must be positive".into());
+        }
+        if self.max_segment_records == 0 {
+            return Err("max_segment_records must be positive".into());
         }
         if self.beacon_interval * 2 + self.delay_bound > self.quiet {
             return Err(format!(
@@ -121,9 +138,8 @@ impl LogConfig {
     }
 }
 
-/// The keepers a node may place segments on: the eligible keeper hints
-/// (`hints::keeper_set`), or a configured set. A segment takes one keeper
-/// in each of three zones by rendezvous on its nonce (SPEC r4 §5.4).
+/// The keepers a node may place segments on: eligible keeper hints
+/// (`hints::keeper_set`), or a configured set.
 #[derive(Clone, Debug)]
 pub struct KeeperSet {
     members: Vec<Member>,
@@ -162,26 +178,19 @@ impl KeeperSet {
     }
 }
 
-/// What a fence recovered: the end `E`, the history's `last_masking` at
-/// `E`, the chain digest at `E`, and the writer's seal of the batch ending
-/// at `E` (`None` when the segment is empty).
+/// What a fence recovered: `E`, `last_masking` at `E`, ciphertext chain digest
+/// at `E`, writer seal at `E`, and quorum [`FenceCertificate`].
 struct Recovered {
     end: Lsn,
     masking: Lsn,
     chain: Digest32,
     seal: Option<BatchSeal>,
-    /// The fence quorum's signed replies: `end` is their max `accepted`.
     certificate: FenceCertificate,
 }
 
 type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
 
-/// The members of the segment a root basis sealed.
-fn basis_members(basis: &RootBasis) -> Option<&[Member]> {
-    basis.sealed_members()
-}
-
-/// Signs one batch seal with a segment key.
+/// Signs one batch seal (`SignKind::Batch`) with a segment writer key.
 pub fn sign_seal(
     signer: &Signer,
     segment: SegmentId,
@@ -189,33 +198,22 @@ pub fn sign_seal(
     chain: Digest32,
     commit: Lsn,
 ) -> BatchSeal {
-    BatchSeal {
-        last,
-        chain,
-        commit,
-        signature: Signature(signer.sign(&BatchSeal::message(segment, last, &chain, commit))),
-    }
+    BatchSeal::sign_batch(signer, segment, last, chain, commit)
 }
 
-/// Signs one durable seal (a flush root's, [`Log::durable_seal`]) with a
-/// segment key, under the durable context.
-pub fn sign_durable_seal(
+/// Signs one checkpoint seal (`SignKind::Checkpoint`) with a segment writer key.
+pub fn sign_checkpoint_seal(
     signer: &Signer,
     segment: SegmentId,
     last: Lsn,
     chain: Digest32,
     commit: Lsn,
 ) -> BatchSeal {
-    BatchSeal {
-        last,
-        chain,
-        commit,
-        signature: Signature(signer.sign(&BatchSeal::durable_message(segment, last, &chain, commit))),
-    }
+    BatchSeal::sign_checkpoint(signer, segment, last, chain, commit)
 }
 
-/// The prefix of `records` (laid after `chain`) that a verified writer
-/// seal covers: readers check the same signature keepers do.
+/// The prefix of ciphertext `records` (laid after `chain`) that a verified
+/// writer batch seal covers.
 fn verified_prefix(
     segment: &SegmentRef,
     chain: Digest32,
@@ -244,35 +242,26 @@ fn verified_prefix(
 }
 
 struct WriterState {
-    /// The next position to append.
     next: Lsn,
-    /// The chain digest at `next − 1`.
+    /// Ciphertext chain digest at `next - 1`.
     chain: Digest32,
-    /// The highest position known committed.
     commit: Lsn,
-    /// Set once the writer must stop using the segment and self-seal.
     broken: Option<LogError>,
     beaconed: Lsn,
     last_activity: Instant,
-    /// Untrimmed appends by epoch: `(day, last position)` runs, oldest
-    /// first, the day from the earliest keeper witness of each batch.
-    epochs: std::collections::VecDeque<(u32, Lsn)>,
-    /// `(last, chain)` of every untrimmed batch this writer sealed, oldest
-    /// first (at most [`MAX_BATCH_ENDS`]): what a [`TrimSeal`] can name.
+    /// `(last, chain)` of every untrimmed batch this writer sealed, oldest first.
     ends: std::collections::VecDeque<(Lsn, Digest32)>,
-    /// Set once every predecessor in this segment's walk was sent its
-    /// successor-signed floor ([`Log::trim`]).
-    predecessors_sealed: bool,
 }
 
-/// Most batch ends a writer keeps for signing trims.
 const MAX_BATCH_ENDS: usize = 1 << 16;
 
 /// One segment this process writes: installed by its own winning CAS.
 struct Writer {
     segment: SegmentRef,
-    /// The segment key: its public half is `genesis.segment_key`.
     signer: Signer,
+    /// Per-segment data key `K_S` used to seal every payload before `append`.
+    data_key: Key32,
+    created_at: Instant,
     state: Mutex<WriterState>,
     lanes: Vec<mpsc::UnboundedSender<Job>>,
     notify: Notify,
@@ -288,7 +277,6 @@ impl Writer {
         }
     }
 
-    /// Queues `request` on every member's lane, in order.
     fn send(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
         self.lanes
             .iter()
@@ -304,19 +292,14 @@ impl Writer {
 struct Inner {
     port: Arc<dyn KeeperPort>,
     registers: Arc<dyn RegisterStore>,
+    segment_keys: Arc<dyn SegmentKeys>,
     keepers: Mutex<KeeperSet>,
     cell: CellId,
     pool: PoolId,
     config: LogConfig,
     writers: Mutex<HashMap<SegmentId, Arc<Writer>>>,
-    /// Recorded ends of sealed segments this process learned.
     ends: Mutex<HashMap<SegmentId, Lsn>>,
-    /// Checks keepers' fence replies: certificate chains to the cell CA.
     verifier: Arc<dyn IdentityVerifier>,
-    /// The node's CA-bound identity: it signs node-attested floors
-    /// ([`Log::seal_floor`]).
-    identity: Mutex<Option<Arc<dyn identity::IdentitySigner>>>,
-    /// Fetches a fork's parent root ([`Log::set_root_fetch`]).
     roots: Mutex<Option<Arc<dyn RootFetch>>>,
 }
 
@@ -328,8 +311,8 @@ impl Drop for Inner {
     }
 }
 
-/// One node's handle on the log tier: keepers through `port`, heads
-/// through `registers`.
+/// One node's handle on the log tier: keepers through `port`, heads through
+/// `registers`, and per-segment data keys through `segment_keys`.
 #[derive(Clone)]
 pub struct Log {
     inner: Arc<Inner>,
@@ -348,7 +331,6 @@ fn refusal_error(refusal: SegRefusal) -> LogError {
         SegRefusal::Trimmed { floor } => LogError::Trimmed { floor },
         SegRefusal::Forged => LogError::Corrupted,
         SegRefusal::Expired => LogError::Expired,
-        SegRefusal::Punctured { .. } => LogError::Punctured,
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
@@ -365,12 +347,22 @@ fn register_error(error: RegisterError) -> LogError {
     }
 }
 
+fn segment_key_error(error: SegmentKeyError) -> LogError {
+    match error {
+        SegmentKeyError::Punctured => LogError::Punctured,
+        SegmentKeyError::NotFound => LogError::NotFound,
+        SegmentKeyError::Busy(_) => LogError::Busy,
+        SegmentKeyError::Corrupt(_) => LogError::Corrupted,
+        SegmentKeyError::Conflict
+        | SegmentKeyError::Unavailable(_)
+        | SegmentKeyError::Invalid(_) => LogError::Unavailable,
+    }
+}
+
 fn random_nonce() -> u128 {
     uuid::Uuid::new_v4().as_u128()
 }
 
-/// Combines one quorum of query answers (SPEC r4 §2.5): a pure function
-/// of the answers ([`rules::answer`]); `fenced` if any responder is.
 fn combine(states: &[SegState]) -> Query {
     let answer = |s: &SegState| rules::Answer {
         fenced: s.fenced,
@@ -400,7 +392,6 @@ fn combine(states: &[SegState]) -> Query {
     }
 }
 
-/// What a member's reply to an append means to the writer.
 fn member_answer(
     reply: &Result<Result<SegReply, PortError>, oneshot::error::RecvError>,
     last: Lsn,
@@ -417,10 +408,13 @@ fn member_answer(
 }
 
 impl Log {
-    /// A handle for the node behind `port`, in `{cell, pool}`.
+    /// A handle for the node behind `port`, in `{cell, pool}`, sealing and
+    /// opening per-segment payloads via `segment_keys`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         port: Arc<dyn KeeperPort>,
         registers: Arc<dyn RegisterStore>,
+        segment_keys: Arc<dyn SegmentKeys>,
         keepers: KeeperSet,
         cell: CellId,
         pool: PoolId,
@@ -432,6 +426,7 @@ impl Log {
             inner: Arc::new(Inner {
                 port,
                 registers,
+                segment_keys,
                 keepers: Mutex::new(keepers),
                 cell,
                 pool,
@@ -439,38 +434,33 @@ impl Log {
                 writers: Mutex::default(),
                 ends: Mutex::default(),
                 verifier,
-                identity: Mutex::default(),
                 roots: Mutex::default(),
             }),
         })
     }
 
-    /// The verifier of keepers' CA-bound identities this log checks fence
-    /// certificates with.
     pub fn verifier(&self) -> &dyn IdentityVerifier {
         self.inner.verifier.as_ref()
     }
 
-    /// Sets the node identity [`Log::seal_floor`] signs with (its
-    /// certificate names the node role in this `{cell, pool}`).
-    pub fn set_identity(&self, identity: Arc<dyn identity::IdentitySigner>) {
-        *self.inner.identity.lock() = Some(identity);
+    pub fn segment_keys(&self) -> &Arc<dyn SegmentKeys> {
+        &self.inner.segment_keys
     }
 
-    /// Sets the hook that fetches a parent database's immutable root by
-    /// digest. `adopt` of a fork child and `seal` from a fork child's `Cold`
-    /// head check the parent root through it; while it is unset they
-    /// refuse with `RootUnavailable`.
+    /// Sets the hook that fetches immutable root objects by `(db, digest)` for
+    /// [`Checkpoint::verify`].
     pub fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
         *self.inner.roots.lock() = Some(roots);
     }
 
-    fn check_fork_parent(&self, basis: &RootBasis) -> LogResult<()> {
-        let roots = self.inner.roots.lock().clone();
-        journal_contract::next::log::check_fork_parent(basis, roots.as_deref())
+    fn roots(&self) -> Arc<dyn RootFetch> {
+        self.inner
+            .roots
+            .lock()
+            .clone()
+            .unwrap_or_else(|| Arc::new(NoRoots))
     }
 
-    /// This node's key digest.
     pub fn key(&self) -> KeyDigest {
         self.inner.port.key()
     }
@@ -479,9 +469,6 @@ impl Log {
         &self.inner.config
     }
 
-    /// Replaces the keepers new segments are placed on, from fresh hints
-    /// (`hints::keeper_set`). Hints are liveness only: segments already
-    /// placed keep their members.
     pub fn set_keepers(&self, keepers: KeeperSet) {
         *self.inner.keepers.lock() = keepers;
     }
@@ -526,8 +513,7 @@ impl Log {
         Ok(Some((record, tag)))
     }
 
-    /// The head, by a strongly consistent read. A cached `Cold` must never
-    /// serve a fresh read; this never caches.
+    /// The head, by a strongly consistent read. Never caches.
     pub async fn head(&self, db: &DbRef) -> LogResult<Option<Versioned<Head>>> {
         self.scoped(db)?;
         Ok(self.read_head(db).await?.map(|(record, _)| Versioned {
@@ -536,8 +522,6 @@ impl Log {
         }))
     }
 
-    /// Writes `record` with `condition`; settles an ambiguous put by
-    /// re-reading the nonce. `Ok(true)` won, `Ok(false)` lost.
     async fn put_head(&self, record: &HeadRecord, condition: Condition) -> LogResult<bool> {
         let key = head_key(&record.db);
         match self
@@ -557,7 +541,6 @@ impl Log {
                             } else if current.version >= record.version {
                                 Ok(false)
                             } else {
-                                // Unchanged: the put has not landed (yet).
                                 Err(LogError::Unavailable)
                             };
                         }
@@ -572,20 +555,22 @@ impl Log {
         }
     }
 
-    /// Creates `head = Cold{root, through: 0}` create-only.
+    /// Creates `head = Cold{root, through: 0, basis: Empty}` create-only.
     pub async fn create(&self, db: &DbRef, root: Bytes) -> LogResult<Versioned<Head>> {
-        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
-            .await
+        self.adopt(
+            db,
+            root,
+            Lsn(0),
+            EMPTY_CHAIN,
+            RootBasis::Empty,
+            Lsn(0),
+            HeadVersion(0),
+        )
+        .await
     }
 
     /// Creates `head = Cold{root, through, chain, basis, last_masking}`
-    /// create-only: a pool move's successor rebuilt from the old pool's
-    /// `End{root, end, chain, basis}`, or a fork's `ForkRoot` (which carries
-    /// the `ForkBasis` and its cap) on a `RootBasis::Fork{parent, prev, cap}`
-    /// with `through = cap`. The basis must
-    /// admit `through` and `chain` (`Head::check_basis`).
-    /// The head is written at `after + 1` (the old `End`'s version for a pool
-    /// move, `HeadVersion(0)` for a fork).
+    /// create-only (pool-move successor or fork child).
     #[allow(clippy::too_many_arguments)]
     pub async fn adopt(
         &self,
@@ -600,8 +585,6 @@ impl Log {
         self.scoped(db)?;
         let record = HeadRecord {
             db: db.clone(),
-            // `after + 1`: a pool move continues the old pool's versions,
-            // so the same database id never reuses one.
             version: HeadVersion(after.0.checked_add(1).ok_or(LogError::Corrupted)?),
             nonce: random_nonce(),
             head: Head::Cold {
@@ -612,14 +595,10 @@ impl Log {
                 last_masking: last_masking.min(through),
             },
         };
-        // The receiver checks the basis: the old end's fence certificate,
-        // a fork's parent root and leaves, or create's empty root.
-        record.head.check_basis(self.verifier())?;
-        // Fail early: a fork child's parent root is fetched and checked
-        // before the child exists.
-        if let Head::Cold { basis, .. } = &record.head {
-            self.check_fork_parent(basis)?;
-        }
+        let roots = self.roots();
+        record
+            .head
+            .check_basis(db, self.verifier(), Some(roots.as_ref()))?;
         if self.put_head(&record, Condition::Absent).await? {
             Ok(Versioned {
                 value: record.head,
@@ -630,10 +609,99 @@ impl Log {
         }
     }
 
+    /// Walks predecessors of a lost segment to determine its birth basis
+    /// (`Empty` or `Fork`, Ruling 5) when no flush checkpoint was supplied.
+    async fn birth_durable_point(&self, segment: &SegmentRef) -> LogResult<(DurablePoint, Lsn, Digest32, Lsn)> {
+        let mut cursor = segment.genesis.clone();
+        for _ in 0..64 {
+            match &cursor.predecessor {
+                Predecessor::Empty => {
+                    return Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)));
+                }
+                Predecessor::Checkpoint(cp) => {
+                    return Ok((
+                        DurablePoint::Checkpoint(cp.clone()),
+                        cp.through,
+                        cp.chain,
+                        cp.last_masking,
+                    ));
+                }
+                Predecessor::Root { basis, .. } => {
+                    return match basis {
+                        RootBasis::Empty => Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0))),
+                        RootBasis::Fork { parent, cap } => Ok((
+                            DurablePoint::Fork {
+                                parent: parent.clone(),
+                                cap: *cap,
+                            },
+                            *cap,
+                            fork_chain(parent, *cap),
+                            parent.last_masking.min(*cap),
+                        )),
+                        RootBasis::Checkpoint(cp) => Ok((
+                            DurablePoint::Checkpoint(cp.clone()),
+                            cp.through,
+                            cp.chain,
+                            cp.last_masking,
+                        )),
+                        RootBasis::Reroot { prev, .. } => Ok((
+                            DurablePoint::Checkpoint(prev.clone()),
+                            prev.through,
+                            prev.chain,
+                            prev.last_masking,
+                        )),
+                        RootBasis::Lost { durable, .. } => match durable {
+                            DurablePoint::Empty => {
+                                Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)))
+                            }
+                            DurablePoint::Fork { parent, cap } => Ok((
+                                DurablePoint::Fork {
+                                    parent: parent.clone(),
+                                    cap: *cap,
+                                },
+                                *cap,
+                                fork_chain(parent, *cap),
+                                parent.last_masking.min(*cap),
+                            )),
+                            DurablePoint::Checkpoint(cp) => Ok((
+                                DurablePoint::Checkpoint(cp.clone()),
+                                cp.through,
+                                cp.chain,
+                                cp.last_masking,
+                            )),
+                        },
+                    };
+                }
+                Predecessor::Segment {
+                    checkpoint: Some(cp),
+                    ..
+                } => {
+                    return Ok((
+                        DurablePoint::Checkpoint(cp.clone()),
+                        cp.through,
+                        cp.chain,
+                        cp.last_masking,
+                    ));
+                }
+                Predecessor::Segment { id, members, .. } => {
+                    match self.genesis(*id, members).await {
+                        Ok(older) => cursor = older.genesis,
+                        Err(_) => {
+                            // Unreachable older segment with no checkpoint provided:
+                            // declared loss is never refused for being unrooted (Ruling 5).
+                            return Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)))
+    }
+
     // ---- seal ---------------------------------------------------------
 
-    /// The only authority act (SPEC r4 §3.2): fence and recover the head's
-    /// segment, prepare `next`, CAS the head from `expected`.
+    /// The only authority act (`IDEAL.md` §0.2, Rulings 1-5): fence and
+    /// recover the head's segment, prepare `next`, CAS the head from `expected`.
     pub async fn seal(
         &self,
         db: &DbRef,
@@ -641,7 +709,7 @@ impl Log {
         next: Next,
     ) -> LogResult<Versioned<Head>> {
         self.scoped(db)?;
-        // S0: a strongly consistent read; the CAS is conditioned on it.
+        let roots = self.roots();
         let (current, tag) = self.read_head(db).await?.ok_or(LogError::NotFound)?;
         if current.version != expected {
             return Err(LogError::Moved {
@@ -656,19 +724,21 @@ impl Log {
         {
             return Err(LogError::NotWriter);
         }
-        // A checkpoint names a flush root of the Hot segment being sealed,
-        // checked before anything is fenced (and against `E` once
-        // recovered).
+        // Handover checkpoint (`Next::Hot.checkpoint`, Ruling 3): verified via
+        // `Checkpoint::verify` before fencing.
         let checkpoint = match (&next, &current.head) {
             (
                 Next::Hot {
-                    checkpoint: Some(root),
+                    checkpoint: Some(cp),
                     ..
                 },
-                Head::Hot { genesis, .. },
+                Head::Hot { .. },
             ) => {
-                root.check(genesis)?;
-                Some(Box::new(journal_contract::next::log::Checkpoint::of(*root, genesis)))
+                if cp.db != *db {
+                    return Err(LogError::InvalidBasis);
+                }
+                cp.verify(self.verifier(), roots.as_ref())?;
+                Some(Box::new(cp.clone()))
             }
             (
                 Next::Hot {
@@ -679,9 +749,7 @@ impl Log {
             ) => return Err(LogError::InvalidBasis),
             _ => None,
         };
-        // A declared loss needs evidence that a quorum of the segment's
-        // members is gone; evidence comes only with `lost`.
-        // A loss is declared of a hot segment only.
+        // Validate declared-loss inputs before fencing.
         if let Next::End {
             lost,
             evidence,
@@ -697,144 +765,137 @@ impl Log {
             if *lost != evidence.is_some() || (*lost && !covered) {
                 return Err(LogError::UnprovenLoss);
             }
-            // A durable root comes only with a declared loss, is a
-            // committed batch end its segment's writer signed, and is the
-            // root the End records. Checked before anything is fenced.
-            if let Some(durable) = durable {
-                let named = match &current.head {
-                    Head::Hot { genesis, .. } => durable.check(genesis).is_ok(),
-                    _ => false,
-                };
-                if !*lost || !named || !root.as_deref().is_some_and(|r| durable.names(r)) {
+            if let Some(cp) = durable {
+                if !*lost
+                    || cp.db != *db
+                    || !root.as_deref().is_some_and(|r| cp.names(r))
+                {
                     return Err(LogError::InvalidBasis);
                 }
+                cp.verify(self.verifier(), roots.as_ref())?;
             }
         }
-        // S1 to S4: fence and recover.
-        let (loss_evidence, durable) = match &next {
+        let (loss_evidence, durable_cp) = match &next {
             Next::End {
                 lost: true,
                 evidence: Some(evidence),
                 durable,
                 ..
-            } => (Some(evidence.clone()), *durable),
+            } => (Some(evidence.clone()), durable.clone()),
             _ => (None, None),
         };
         let declared_loss = loss_evidence.is_some();
         let mut recovered = true;
-        let (end, masking, recovered_chain, basis, predecessor, hot) = match &current.head {
-            Head::End { .. } => return Err(LogError::Ended),
-            Head::Cold {
-                root,
-                through,
-                chain,
-                basis,
-                last_masking,
-            } => {
-                // A cold head's basis must hold before anything continues
-                // from it: a stripped or orphan root is refused.
-                current.head.check_basis(self.verifier())?;
-                // A fork child's first move off `Cold` checks its parent
-                // root (fail closed without a hook).
-                self.check_fork_parent(basis)?;
-                (
-                    *through,
-                    *last_masking,
-                    *chain,
-                    basis.clone(),
-                    Predecessor::Root {
-                        digest: root_digest(root),
-                        through: *through,
-                        chain: *chain,
-                        basis: basis.clone(),
-                    },
-                    None,
-                )
-            }
-            Head::Hot { genesis, .. } => {
-                let segment = &SegmentRef::new(genesis.clone());
-                if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
-                    writer.mark(LogError::Fenced);
-                }
-                match self.fence_recover(segment).await {
-                    // A quorum answered: nothing is lost. The declaration
-                    // is refused and nothing is written; the caller seals
-                    // or fails over normally (same database).
-                    Ok(_) if declared_loss => return Err(LogError::NotLost),
-                    Ok(Recovered { end, .. })
-                        if checkpoint.as_ref().is_some_and(|c| c.root.through > end) =>
-                    {
-                        return Err(LogError::InvalidBasis);
-                    }
-                    Ok(Recovered {
-                        end,
-                        masking,
-                        chain,
-                        seal,
-                        certificate,
-                    }) => (
-                        end,
-                        masking,
-                        chain,
-                        RootBasis::sealed(segment, end, certificate.clone()),
-                        Predecessor::Segment {
-                            id: segment.id,
-                            base: segment.genesis.base,
-                            end,
-                            members: segment.genesis.members.clone(),
-                            chain,
-                            seal,
-                            fence: certificate,
-                            checkpoint,
+        let (end, masking, recovered_chain, recovered_cert, cold_basis, predecessor, hot) =
+            match &current.head {
+                Head::End { .. } => return Err(LogError::Ended),
+                Head::Cold {
+                    root,
+                    through,
+                    chain,
+                    basis,
+                    last_masking,
+                } => {
+                    current
+                        .head
+                        .check_basis(db, self.verifier(), Some(roots.as_ref()))?;
+                    let predecessor = match basis {
+                        RootBasis::Empty => Predecessor::Empty,
+                        RootBasis::Checkpoint(cp) => Predecessor::Checkpoint(cp.clone()),
+                        _ => Predecessor::Root {
+                            digest: root_digest(root),
+                            through: *through,
+                            chain: *chain,
+                            basis: basis.clone(),
                         },
-                        Some(segment.clone()),
-                    ),
-                    // The declared exception to S2: no quorum fence. The
-                    // minority that answered signs what it holds.
-                    Err(LogError::Unavailable) if declared_loss => {
-                        recovered = false;
-                        let certificate = self.fence_minority(segment).await;
-                        // The newest durable root, when declared, is what
-                        // survives; else nothing of the segment does.
-                        let (end, chain, masking) = match &durable {
-                            Some(d) => (d.through, d.chain, d.last_masking),
-                            None => (
-                                segment.genesis.floor(),
-                                chain_base(segment.id),
-                                segment.genesis.masking_base,
-                            ),
-                        };
-                        let evidence = loss_evidence.clone().ok_or(LogError::UnprovenLoss)?;
-                        let basis = RootBasis::lost(segment, certificate, evidence, durable);
-                        basis.check(end, &chain, self.verifier())?;
-                        (
+                    };
+                    (
+                        *through,
+                        *last_masking,
+                        *chain,
+                        None,
+                        Some(basis.clone()),
+                        predecessor,
+                        None,
+                    )
+                }
+                Head::Hot { genesis, .. } => {
+                    let segment = &SegmentRef::new(genesis.clone());
+                    if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+                        writer.mark(LogError::Fenced);
+                    }
+                    match self.fence_recover(segment).await {
+                        Ok(_) if declared_loss => return Err(LogError::NotLost),
+                        Ok(Recovered { end, .. })
+                            if checkpoint.as_ref().is_some_and(|c| c.through > end) =>
+                        {
+                            return Err(LogError::InvalidBasis);
+                        }
+                        Ok(Recovered {
                             end,
                             masking,
                             chain,
-                            basis,
-                            Predecessor::Empty,
+                            seal,
+                            certificate,
+                        }) => (
+                            end,
+                            masking,
+                            chain,
+                            Some(certificate.clone()),
+                            None,
+                            Predecessor::Segment {
+                                id: segment.id,
+                                base: segment.genesis.base,
+                                end,
+                                members: segment.genesis.members.clone(),
+                                chain,
+                                seal,
+                                fence: certificate,
+                                checkpoint,
+                            },
                             Some(segment.clone()),
-                        )
+                        ),
+                        // Declared loss exception (Ruling 5): quorum unreachable.
+                        Err(LogError::Unavailable) if declared_loss => {
+                            recovered = false;
+                            let evidence = loss_evidence.clone().ok_or(LogError::UnprovenLoss)?;
+                            let (durable, end, chain, masking) = match durable_cp {
+                                Some(cp) => {
+                                    let t = cp.through;
+                                    let c = cp.chain;
+                                    let m = cp.last_masking;
+                                    (DurablePoint::Checkpoint(Box::new(cp)), t, c, m)
+                                }
+                                None => self.birth_durable_point(segment).await?,
+                            };
+                            let basis = RootBasis::Lost { durable, evidence };
+                            (
+                                end,
+                                masking,
+                                chain,
+                                None,
+                                Some(basis),
+                                Predecessor::Empty,
+                                Some(segment.clone()),
+                            )
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
-            }
-        };
-        // S5 to S7: prepare.
+            };
+
         let mut prepared = None;
         let value = match next {
             Next::Hot { writer, .. } => {
-                let (segment, signer) = self.prepare(db, end, predecessor, masking).await?;
-                // Before its first append (here: before its CAS), the new
-                // writer checks the recorded end against what the old
-                // writer signed.
+                let (segment, signer, data_key) =
+                    self.prepare(db, end, predecessor, masking).await?;
                 if let Some(old) = &hot
                     && let Err(error) = self.admit(&segment.genesis, old).await
                 {
                     self.abandon(&segment).await;
                     return Err(error);
                 }
-                prepared = Some((segment.clone(), signer));
+                prepared = Some((segment.clone(), signer, data_key));
                 Head::Hot {
                     segment: segment.id,
                     writer,
@@ -848,10 +909,9 @@ impl Log {
                 leaves,
                 last_masking,
             } => {
-                // S6, split: exact from Hot; strictly forward from Cold, by
-                // the folded leaves on top of the parked root.
-                let basis = if let Head::Cold { root: prev, .. } = &current.head {
-                    RootBasis::fold(prev, end, recovered_chain, basis, through, chain, leaves)?
+                let final_masking = last_masking.max(masking).min(through);
+                let basis = if let Some(prev_basis) = cold_basis {
+                    RootBasis::fold(end, recovered_chain, &prev_basis, through, chain, leaves)?
                 } else {
                     if through < end {
                         return Err(LogError::TailBeyondRoot { end });
@@ -859,8 +919,6 @@ impl Log {
                     if through > end {
                         return Err(LogError::RootBeyondTail { end });
                     }
-                    // The root's chain is the recovered chain at `E`: the
-                    // anchor of history proofs below the root.
                     if chain != recovered_chain {
                         return Err(LogError::ChainMismatch {
                             chain: recovered_chain,
@@ -869,42 +927,71 @@ impl Log {
                     if !leaves.is_empty() {
                         return Err(LogError::InvalidBasis);
                     }
-                    // From Hot: the fenced segment and its certificate.
-                    basis
+                    let hot_seg = hot.as_ref().expect("hot segment");
+                    let cert = recovered_cert.expect("quorum fence certificate");
+                    let cp = Checkpoint::sealed(
+                        hot_seg,
+                        end,
+                        recovered_chain,
+                        root_digest(&root),
+                        final_masking,
+                        cert,
+                    );
+                    RootBasis::Checkpoint(Box::new(cp))
                 };
                 Head::Cold {
                     root,
                     through,
                     chain,
                     basis,
-                    last_masking: last_masking.max(masking).min(through),
+                    last_masking: final_masking,
                 }
             }
             Next::End {
                 root: given,
                 successor,
-                lost: _,
-                evidence: _,
-                durable: _,
-            } => Head::End {
-                end,
-                root: given.or_else(|| match &current.head {
+                ..
+            } => {
+                let resolved_root = given.or_else(|| match &current.head {
                     Head::Cold { root, .. } => Some(root.clone()),
                     _ => None,
-                }),
-                chain: recovered_chain,
-                // A loss is recorded only when no quorum answered: a
-                // declared loss whose fence reached a quorum lost nothing
-                // and records the recovered end.
-                lost: basis.is_lost(),
-                basis,
-                successor,
-                // The recovered segment's, or the parked root's (`masking`
-                // is the head's `last_masking` when cold).
-                last_masking: masking,
-            },
+                });
+                let basis = if let Some(basis) = cold_basis {
+                    if matches!(
+                        &basis,
+                        RootBasis::Lost {
+                            durable: DurablePoint::Checkpoint(cp),
+                            ..
+                        } if !resolved_root.as_deref().is_some_and(|r| cp.names(r))
+                    ) {
+                        return Err(LogError::InvalidBasis);
+                    }
+                    basis
+                } else {
+                    let hot_seg = hot.as_ref().expect("hot segment");
+                    let cert = recovered_cert.expect("quorum fence certificate");
+                    let cp = Checkpoint::sealed(
+                        hot_seg,
+                        end,
+                        recovered_chain,
+                        resolved_root.as_deref().map(root_digest).unwrap_or([0; 32]),
+                        masking,
+                        cert,
+                    );
+                    RootBasis::Checkpoint(Box::new(cp))
+                };
+                Head::End {
+                    end,
+                    root: resolved_root,
+                    chain: recovered_chain,
+                    lost: basis.is_lost(),
+                    basis,
+                    successor,
+                    last_masking: masking,
+                }
+            }
         };
-        // S8: the decision.
+
         let record = HeadRecord {
             db: db.clone(),
             version: HeadVersion(current.version.0 + 1),
@@ -914,14 +1001,14 @@ impl Log {
         let won = match self.put_head(&record, Condition::Matches(tag)).await {
             Ok(won) => won,
             Err(error) => {
-                if let Some((segment, _)) = &prepared {
+                if let Some((segment, _, _)) = &prepared {
                     self.abandon(segment).await;
                 }
                 return Err(error);
             }
         };
         if !won {
-            if let Some((segment, _)) = &prepared {
+            if let Some((segment, _, _)) = &prepared {
                 self.abandon(segment).await;
             }
             let now = match self.read_head(db).await {
@@ -939,44 +1026,14 @@ impl Log {
             if recovered {
                 self.inner.ends.lock().insert(old.id, end);
             }
-            let writer = self.inner.writers.lock().remove(&old.id);
-            if let Some(writer) = writer {
+            if let Some(writer) = self.inner.writers.lock().remove(&old.id) {
                 writer.stop.cancel();
-                // A writer that parks signs its own floor at `E` right
-                // after its CAS: the root covers it exactly. If it dies
-                // first, any in-scope node attests it (`seal_floor`).
-                // The floor carries the head's basis: it proves the seal,
-                // so it covers the members' copies above `E` too.
-                let basis = match &record.head {
-                    Head::Cold { basis, .. } => Some(basis),
-                    Head::End {
-                        root, lost, basis, ..
-                    } if root.is_some() && !lost => Some(basis),
-                    _ => None,
-                };
-                if let Some(basis) = basis
-                    && recovered
-                {
-                    let seal = FloorSeal::parked(&writer.signer, old.id, end, recovered_chain, basis.clone());
-                    let _ = futures::future::join_all(old.genesis.members.iter().map(|m| {
-                        self.call(
-                            m.keeper,
-                            SegRequest::Floor {
-                                segment: old.id,
-                                seal: seal.clone(),
-                            },
-                        )
-                    }))
-                    .await;
-                }
             }
         }
-        // W: a writer appends only to a segment it installed, and installs
-        // only after it observed its own CAS succeed.
-        if let Some((segment, signer)) = prepared
+        if let Some((segment, signer, data_key)) = prepared
             && rules::installs(true, won)
         {
-            self.install(segment, signer);
+            self.install(segment, signer, data_key);
         }
         Ok(Versioned {
             value: record.head,
@@ -984,41 +1041,61 @@ impl Log {
         })
     }
 
-    /// Q1(a): the writer's self-seal. If the head names a segment of this
-    /// key, seal it onto fresh members with this node as writer.
-    pub async fn reseal(&self, db: &DbRef) -> LogResult<Versioned<Head>> {
+    /// Writer self-seal (`IDEAL.md` §0.1 `D_seg` roll & hygiene, Ruling 3):
+    /// seals the head onto fresh members and a fresh key `K_S`, carrying an
+    /// optional handover [`Checkpoint`].
+    pub async fn reseal(
+        &self,
+        db: &DbRef,
+        checkpoint: Option<Checkpoint>,
+    ) -> LogResult<Versioned<Head>> {
         let head = self.head(db).await?.ok_or(LogError::NotFound)?;
         match &head.value {
             Head::Hot { writer, .. } if *writer == self.key() => {
-                self.seal(db, head.version, Next::Hot { writer: self.key(), checkpoint: None })
-                    .await
+                self.seal(
+                    db,
+                    head.version,
+                    Next::Hot {
+                        writer: self.key(),
+                        checkpoint,
+                    },
+                )
+                .await
             }
             _ => Err(LogError::NotWriter),
         }
     }
 
-    /// Whether the writer must self-seal its segment: a member fenced it or
-    /// was lost.
+    /// Whether the writer should self-seal its segment: a member fenced it,
+    /// was lost, `D_seg` (`segment_lifetime`) elapsed, or `max_segment_records`
+    /// (`2^30`) have been sealed under `K_S`.
     pub fn needs_reseal(&self, segment: SegmentId) -> bool {
         self.inner.writers.lock().get(&segment).is_some_and(|w| {
-            rules::needs_reseal(
-                w.state.lock().broken.is_some(),
-                w.degraded.load(Ordering::Relaxed),
-            )
+            let state = w.state.lock();
+            let written = state.next.0.saturating_sub(w.segment.genesis.base.0);
+            let expired = roll_due(
+                w.created_at.elapsed(),
+                written,
+                self.inner.config.segment_lifetime,
+                self.inner.config.max_segment_records,
+            );
+            expired
+                || rules::needs_reseal(
+                    state.broken.is_some(),
+                    w.degraded.load(Ordering::Relaxed),
+                )
         })
     }
 
-    /// The writer's seal of the committed batch that ends exactly at
-    /// `through`, with its current commit index, under the durable context
-    /// (never a batch seal): what a flush root at
-    /// `through` keeps as [`journal_contract::next::log::DurableRoot::seal`],
-    /// so a later declared loss can keep the root with no keeper. Call it
-    /// once the root is durable and before the trim through it (a trim
-    /// keeps only the newest batch end at or below `through`).
-    /// `NotWriter` unless this process writes `segment`; `NotFound` if
-    /// `through` is not a batch end it still holds; `Unavailable` while
-    /// `through` is not yet committed.
-    pub fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+    /// Produces a [`Checkpoint`] (`CheckpointEvidence::Committed`, signed under
+    /// `SignKind::Checkpoint`) for a committed batch end `through` of `segment`.
+    pub fn checkpoint(
+        &self,
+        segment: &SegmentRef,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> LogResult<Checkpoint> {
         let writer = self
             .inner
             .writers
@@ -1026,6 +1103,9 @@ impl Log {
             .get(&segment.id)
             .cloned()
             .ok_or(LogError::NotWriter)?;
+        if last_masking < segment.genesis.masking_base || last_masking > through {
+            return Err(LogError::InvalidBasis);
+        }
         let state = writer.state.lock();
         let (last, chain) = state
             .ends
@@ -1036,29 +1116,31 @@ impl Log {
         if state.commit < last {
             return Err(LogError::Unavailable);
         }
-        Ok(sign_durable_seal(&writer.signer, segment.id, last, chain, state.commit))
+        let seal = sign_checkpoint_seal(&writer.signer, segment.id, last, chain, state.commit);
+        Ok(Checkpoint::committed(
+            segment,
+            through,
+            chain,
+            root,
+            last_masking,
+            seal,
+        ))
     }
 
-    /// A loser fences its own prepared segment: hygiene, never safety (its
-    /// segment is empty by the writer rule).
+    /// A loser fences its unused prepared segment and deletes its unused `K_S`.
     async fn abandon(&self, segment: &SegmentRef) {
-        let calls = segment.genesis.members.iter().map(|m| {
+        let key_del = self.inner.segment_keys.delete(segment.id);
+        let calls = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
                 SegRequest::Fence {
                     segment: segment.id,
                 },
             )
-        });
-        futures::future::join_all(calls).await;
+        }));
+        let _ = tokio::join!(key_del, calls);
     }
 
-    /// The new writer's check of a successor genesis (phase 2 step 0):
-    /// the recorded end `E` must be what the predecessor's writer signed
-    /// (its chain digest and the seal of the batch ending at `E`), and no
-    /// lower than the highest commit index the predecessor's writer signed
-    /// that a quorum of its members reports. A buggy fencer then cannot
-    /// truncate acknowledged writes. `Corrupted` refuses.
     async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> LogResult<()> {
         let Predecessor::Segment {
             id,
@@ -1074,7 +1156,6 @@ impl Log {
         if *id != old.id {
             return Err(LogError::Corrupted);
         }
-        // `E` is the fence quorum's max `accepted`, with its chain.
         fence.admits(old, *end, chain, false, self.verifier())?;
         let bound = match seal {
             None => *end == old.genesis.floor() && *chain == chain_base(old.id),
@@ -1115,20 +1196,20 @@ impl Log {
         Ok(())
     }
 
-    /// Creates a genesis at three members, re-choosing a member that fails.
-    /// Returns the segment and its fresh segment key.
+    /// Generates a fresh segment writer key and data key `K_S`, and writes
+    /// `K_S` create-only to the key home **in parallel** with keeper genesis
+    /// (`IDEAL.md` §0.1).
     async fn prepare(
         &self,
         db: &DbRef,
         end: Lsn,
         predecessor: Predecessor,
         masking: Lsn,
-    ) -> LogResult<(SegmentRef, Signer)> {
+    ) -> LogResult<(SegmentRef, Signer, Key32)> {
         let (signer, _) = Signer::generate();
+        let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
         let mut exclude = HashSet::new();
         let mut last_error = LogError::Unavailable;
-        // One nonce: a member that fails is replaced by the next candidate
-        // of its zone, the other picks stay (SPEC r4 §5.4).
         let nonce = random_nonce();
         for attempt in 0..GENESIS_ATTEMPTS {
             let Some(members) = self.inner.keepers.lock().choose(nonce, &exclude) else {
@@ -1146,20 +1227,25 @@ impl Log {
                 masking_base: masking,
                 nonce,
             };
-            let replies = futures::future::join_all(members.iter().map(|m| {
+            let seg_id = genesis.id();
+            let key_fut = self.inner.segment_keys.create(&db.pool, seg_id, &data_key);
+            let keepers_fut = futures::future::join_all(members.iter().map(|m| {
                 self.call(
                     m.keeper,
                     SegRequest::Genesis {
                         genesis: genesis.clone(),
                     },
                 )
-            }))
-            .await;
+            }));
+            let (key_res, replies) = tokio::join!(key_fut, keepers_fut);
             let mut created = 0;
             for (member, reply) in members.iter().zip(replies) {
                 match reply {
                     Ok(SegReply::Created) => created += 1,
                     Ok(SegReply::Refused(SegRefusal::NotInScope)) => {
+                        if key_res.is_ok() {
+                            let _ = self.inner.segment_keys.delete(seg_id).await;
+                        }
                         return Err(LogError::NotInScope);
                     }
                     Ok(SegReply::Refused(refusal)) => {
@@ -1172,15 +1258,23 @@ impl Log {
                 }
             }
             if created == members.len() || (attempt + 1 == GENESIS_ATTEMPTS && created >= QUORUM) {
-                return Ok((SegmentRef::new(genesis), signer));
+                let seg_ref = SegmentRef::new(genesis);
+                match key_res {
+                    Ok(()) => return Ok((seg_ref, signer, data_key)),
+                    Err(err) => {
+                        self.abandon(&seg_ref).await;
+                        return Err(segment_key_error(err));
+                    }
+                }
+            }
+            if key_res.is_ok() {
+                let _ = self.inner.segment_keys.delete(seg_id).await;
             }
         }
         Err(last_error)
     }
 
-    /// Starts writing `segment`: one ordered lane per member and a beacon
-    /// task. Only after this process saw its own CAS succeed.
-    fn install(&self, segment: SegmentRef, signer: Signer) {
+    fn install(&self, segment: SegmentRef, signer: Signer, data_key: Key32) {
         let stop = CancellationToken::new();
         let lanes = segment
             .genesis
@@ -1199,19 +1293,20 @@ impl Log {
             })
             .collect();
         let floor = segment.genesis.floor();
+        let now = Instant::now();
         let writer = Arc::new(Writer {
             segment: segment.clone(),
             signer,
+            data_key,
+            created_at: now,
             state: Mutex::new(WriterState {
                 next: segment.genesis.base,
                 chain: chain_base(segment.id),
                 commit: floor,
                 broken: None,
                 beaconed: floor,
-                last_activity: Instant::now(),
-                epochs: std::collections::VecDeque::new(),
+                last_activity: now,
                 ends: std::collections::VecDeque::new(),
-                predecessors_sealed: false,
             }),
             lanes,
             notify: Notify::new(),
@@ -1224,9 +1319,6 @@ impl Log {
 
     // ---- fence --------------------------------------------------------
 
-    /// Fence at a quorum, recover `E` and the history's `last_masking` at
-    /// `E`, and re-replicate `(base .. E]` to a quorum (SPEC r4 §2.4). A
-    /// fence that reaches only a minority refuses and decides nothing.
     async fn fence_recover(&self, segment: &SegmentRef) -> LogResult<Recovered> {
         let members = &segment.genesis.members;
         let replies = futures::future::join_all(members.iter().map(|m| {
@@ -1254,7 +1346,6 @@ impl Log {
             }
         }
         if fenced.len() < QUORUM {
-            // A minority: refuse and decide nothing, whatever it said.
             return Err(if reached < QUORUM {
                 LogError::Unavailable
             } else if out_of_scope >= QUORUM {
@@ -1281,7 +1372,6 @@ impl Log {
             .find(|(_, s)| s.accepted == end)
             .map(|(k, s)| (*k, s.tip))
             .expect("the max is held by some responder");
-        // `E` is bound to the writer's seal of the batch ending there.
         let (chain, seal) = if end == segment.genesis.floor() {
             (chain_base(segment.id), None)
         } else {
@@ -1294,8 +1384,6 @@ impl Log {
                 _ => return Err(LogError::Corrupted),
             }
         };
-        // The fence certificate: the quorum's signed replies. `E` and its
-        // chain must be exactly the certificate's (SPEC r4 §7.1 step 6).
         let certificate = FenceCertificate {
             replies: fenced
                 .iter()
@@ -1315,7 +1403,6 @@ impl Log {
                 holding += 1;
             }
         }
-        // The third member, if the quorum still lacks the tail.
         if holding < QUORUM
             && let Some(third) = members
                 .iter()
@@ -1347,33 +1434,6 @@ impl Log {
         })
     }
 
-    /// A declared loss's certificate: the signed fence replies of whatever
-    /// members still answer (fewer than a quorum).
-    async fn fence_minority(&self, segment: &SegmentRef) -> FenceCertificate {
-        let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
-            self.call(
-                m.keeper,
-                SegRequest::Fence {
-                    segment: segment.id,
-                },
-            )
-        }))
-        .await;
-        FenceCertificate {
-            replies: segment
-                .genesis
-                .members
-                .iter()
-                .zip(replies)
-                .filter_map(|(member, reply)| match reply {
-                    Ok(SegReply::Fenced(state)) => state.signed_fenced(member.keeper),
-                    _ => None,
-                })
-                .collect(),
-        }
-    }
-
-    /// Copies `(from_accepted, end]` from `source` to the fenced `target`.
     async fn repair(
         &self,
         segment: SegmentId,
@@ -1383,8 +1443,6 @@ impl Log {
         end: Lsn,
     ) -> bool {
         while have < end {
-            // Gather pages until they reach a batch the writer sealed: the
-            // target accepts records only up to a seal.
             let mut records: Vec<Record> = Vec::new();
             let mut seals: Vec<BatchSeal> = Vec::new();
             let mut next = Lsn(have.0 + 1);
@@ -1436,8 +1494,6 @@ impl Log {
         true
     }
 
-    /// Fence `segment` and recover its end (for hygiene timers and tests;
-    /// a seal fences by itself).
     pub async fn fence(&self, segment: &SegmentRef) -> LogResult<FenceCertificate> {
         self.scoped(segment.db())?;
         if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
@@ -1448,10 +1504,9 @@ impl Log {
 
     // ---- append -------------------------------------------------------
 
-    /// Appends a batch at `at` (the next position). Only a segment this
-    /// process installed by its own CAS. Returns the last position once a
-    /// quorum accepted it. After a member refused `Fenced` or was lost, the
-    /// next append refuses and the writer self-seals ([`Log::reseal`]).
+    /// Seals every record payload under `K_S` (random nonce, AES-256-GCM) and
+    /// appends ciphertext to a quorum of keepers. Refuses `Expired` once
+    /// `D_seg` (`segment_lifetime`) has elapsed.
     pub async fn append(
         &self,
         segment: &SegmentRef,
@@ -1465,14 +1520,25 @@ impl Log {
             .get(&segment.id)
             .cloned()
             .ok_or(LogError::NotWriter)?;
-        if records.len() > journal_contract::MAX_APPEND_RECORDS {
+        if records.len() > logkeeper_contract::MAX_APPEND_RECORDS {
             return Err(LogError::TooLarge {
-                max: journal_contract::MAX_APPEND_RECORDS,
+                max: logkeeper_contract::MAX_APPEND_RECORDS,
             });
         }
-        let (last, receivers) = {
+        let (last, batch_chain, receivers) = {
             let mut state = writer.state.lock();
-            // W: only an installed writer (found above) that no member broke.
+            let written = state.next.0.saturating_sub(writer.segment.genesis.base.0);
+            if roll_due(
+                writer.created_at.elapsed(),
+                written,
+                self.inner.config.segment_lifetime,
+                self.inner.config.max_segment_records,
+            ) || written.saturating_add(records.len() as u64)
+                > self.inner.config.max_segment_records
+            {
+                state.broken = Some(LogError::Expired);
+                return Err(LogError::Expired);
+            }
             let degraded = writer.degraded.load(Ordering::Relaxed);
             if !rules::writer_may_append(true, state.broken.is_some(), degraded) {
                 return Err(state.broken.clone().unwrap_or(LogError::Unavailable));
@@ -1485,28 +1551,46 @@ impl Log {
             if records.is_empty() {
                 return Ok(Appended {
                     end: Lsn(at.0 - 1),
+                    chain: state.chain,
                     witnessed: TimeWitness::default(),
                 });
             }
-            let last = Lsn(at.0 + records.len() as u64 - 1);
-            state.chain = records
+            // Seal payloads under K_S with random nonces; keepers store ciphertext only.
+            let mut sealed_records = Vec::with_capacity(records.len());
+            for (i, record) in records.into_iter().enumerate() {
+                let pos = Lsn(at.0 + i as u64);
+                let ct = seal_record_payload(
+                    &writer.data_key,
+                    segment.id,
+                    pos,
+                    record.masking,
+                    &record.bytes,
+                )
+                .map_err(|_| LogError::Unavailable)?;
+                sealed_records.push(Record {
+                    bytes: ct.into(),
+                    masking: record.masking,
+                });
+            }
+            let last = Lsn(at.0 + sealed_records.len() as u64 - 1);
+            state.chain = sealed_records
                 .iter()
                 .fold(state.chain, |chain, record| chain_step(&chain, record));
+            let batch_chain = state.chain;
             state.next = Lsn(last.0 + 1);
             state.last_activity = Instant::now();
-            let seal = sign_seal(&writer.signer, segment.id, last, state.chain, state.commit);
+            let seal = sign_seal(&writer.signer, segment.id, last, batch_chain, state.commit);
             if state.ends.len() == MAX_BATCH_ENDS {
                 state.ends.pop_front();
             }
-            let chain = state.chain;
-            state.ends.push_back((last, chain));
+            state.ends.push_back((last, batch_chain));
             let request = SegRequest::Append {
                 segment: segment.id,
                 at,
-                records,
+                records: sealed_records,
                 seal,
             };
-            (last, writer.send(&request))
+            (last, batch_chain, writer.send(&request))
         };
         let mut pending: FuturesUnordered<_> = receivers
             .into_iter()
@@ -1524,8 +1608,6 @@ impl Log {
                     }
                 }
                 Some(rules::Break::Fenced) => fenced = true,
-                // An expired segment (`NotFound` or its tombstone): the
-                // writer self-seals as for a fence (SPEC r4 §5.5).
                 Some(rules::Break::Expired) => expired = true,
                 Some(rules::Break::Degraded) => writer.degraded.store(true, Ordering::Relaxed),
             }
@@ -1538,7 +1620,6 @@ impl Log {
             tokio::spawn(async move {
                 while let Some((_, reply)) = pending.next().await {
                     let Some(writer) = rest.upgrade() else { return };
-                    // A late answer: any `Accepted` counts as no break.
                     match rules::break_on(member_answer(&reply, Lsn(0))) {
                         None => {}
                         Some(rules::Break::Fenced) => writer.mark(LogError::Fenced),
@@ -1557,17 +1638,14 @@ impl Log {
         }
         if acks.len() >= QUORUM {
             let witnessed = TimeWitness::of(acks);
-            let mut state = writer.state.lock();
-            state.commit = state.commit.max(last);
-            let day = epoch::day_of(witnessed.lo);
-            match state.epochs.back_mut() {
-                Some((held, end)) if *held >= day => *end = (*end).max(last),
-                _ => state.epochs.push_back((day, last)),
+            {
+                let mut state = writer.state.lock();
+                state.commit = state.commit.max(last);
             }
-            drop(state);
             writer.notify.notify_one();
             Ok(Appended {
                 end: last,
+                chain: batch_chain,
                 witnessed,
             })
         } else {
@@ -1585,10 +1663,10 @@ impl Log {
 
     // ---- query and reads ----------------------------------------------
 
-    /// One fresh-read query (SPEC r4 §2.5, Q1(b)): asks all three members
-    /// and answers from an all-unfenced quorum if one answers; otherwise,
-    /// once every member has answered or failed, from all responders with
-    /// `fenced` if any is.
+    /// One fresh-read query (`IDEAL.md` §0.3 item 1, single reader rule):
+    /// asks all three members and answers from an all-unfenced quorum if one
+    /// answers; otherwise, once every member has answered or failed, from all
+    /// responders with `fenced` if any is.
     pub async fn query(&self, segment: &SegmentRef) -> LogResult<Query> {
         self.scoped(segment.db())?;
         let mut pending: FuturesUnordered<_> = segment
@@ -1619,7 +1697,6 @@ impl Log {
             }
         }
         if states.len() >= QUORUM {
-            // Fewer than a quorum is unfenced, so some responder is fenced.
             return Ok(combine(&states));
         }
         Err(if out_of_scope >= QUORUM {
@@ -1631,10 +1708,10 @@ impl Log {
         })
     }
 
-    /// The fresh-read loop (SPEC r4 §4.1): re-read the head (never a cached
-    /// `Cold`), query its segment, re-read on `fenced`, re-query until one
-    /// query from an all-unfenced quorum shows `commit ≥ target`. The
-    /// caller then applies records up to `target` and answers there.
+    /// The single reader rule (`IDEAL.md` §0.3 item 1): re-read the head (never
+    /// a cached `Cold`), query its segment, re-read on `fenced`, re-query
+    /// until one post-invocation response from an all-unfenced quorum shows
+    /// `commit >= target`.
     pub async fn fresh(&self, db: &DbRef) -> LogResult<Fresh> {
         let deadline = Instant::now() + self.inner.config.fresh_deadline;
         let mut pause = Duration::from_millis(1);
@@ -1655,7 +1732,6 @@ impl Log {
                         });
                     }
                     Ok(_) | Err(LogError::Unavailable) => {}
-                    // Dropped after a seal: the head has moved on.
                     Err(LogError::NotFound) => break,
                     Err(error) => return Err(error),
                 }
@@ -1676,9 +1752,6 @@ impl Log {
         }
     }
 
-    /// A segment's genesis as its members hold it (a convenience for walking
-    /// older predecessors: the head's own genesis is in `Head::Hot.segment`,
-    /// so a failover costs one GET). Checked against the segment id.
     pub async fn genesis(&self, segment: SegmentId, members: &[Member]) -> LogResult<SegmentRef> {
         let replies = futures::future::join_all(
             members
@@ -1686,8 +1759,6 @@ impl Log {
                 .map(|m| self.call(m.keeper, SegRequest::Describe { segment })),
         )
         .await;
-        // The id commits to every field, so any one copy that digests to
-        // it is the genesis.
         replies
             .into_iter()
             .find_map(|reply| match reply {
@@ -1699,7 +1770,6 @@ impl Log {
             .ok_or(LogError::NotFound)
     }
 
-    /// The segment `segment` continues, or `None` after a root.
     pub async fn predecessor(&self, segment: &SegmentRef) -> LogResult<Option<SegmentRef>> {
         self.scoped(segment.db())?;
         match &segment.genesis.predecessor {
@@ -1713,9 +1783,6 @@ impl Log {
         }
     }
 
-    /// The recorded end of a sealed segment, by walking back from the head
-    /// through predecessors (each genesis names its predecessor's end and
-    /// members).
     async fn recorded_end(&self, segment: &SegmentRef) -> LogResult<Option<Lsn>> {
         if let Some(end) = self.inner.ends.lock().get(&segment.id) {
             return Ok(Some(*end));
@@ -1757,9 +1824,9 @@ impl Log {
         Ok(None)
     }
 
-    /// Committed records of `segment` from `from`, at most `max`. Capped at
-    /// the recorded end once the segment is sealed, and otherwise at a
-    /// commit position this read confirmed.
+    /// Reads committed ciphertext records from keepers, verifies writer batch
+    /// seals, fetches `K_S` from the key home (cached <= `L_key`), opens
+    /// payloads, and returns plaintext records plus the ciphertext chain digest.
     pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> LogResult<Page> {
         self.scoped(segment.db())?;
         let (committed, sealed) = match self.recorded_end(segment).await? {
@@ -1767,9 +1834,6 @@ impl Log {
             None => {
                 let query = self.query(segment).await?;
                 if query.fenced {
-                    // Fenced but not (yet) named by a successor: only what a
-                    // quorum holds is certain, and the recorded end may be
-                    // lower if no successor ever names this fence.
                     match self.recorded_end(segment).await? {
                         Some(end) => (end, true),
                         None => return Err(LogError::Fenced),
@@ -1785,16 +1849,22 @@ impl Log {
                 records: Vec::new(),
                 committed,
                 sealed,
+                chain: chain_base(segment.id),
             });
         }
+        // Fetch K_S (cached <= L_key): if deleted, refuses Punctured immediately.
+        let seg_key = self
+            .inner
+            .segment_keys
+            .get(&segment.genesis.db.pool, segment.id)
+            .await
+            .map_err(segment_key_error)?;
         let page_max = max.min(wire::MAX_RECORDS as usize);
-        // A page is verified up to the last writer seal it holds; a batch is
-        // at most `MAX_APPEND_RECORDS`, so asking that many reaches one.
-        let ask = page_max.max(journal_contract::MAX_APPEND_RECORDS);
+        let ask = page_max.max(logkeeper_contract::MAX_APPEND_RECORDS);
         let want = (committed.0 - from.0 + 1).min(ask as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();
+        let mut best_base_chain = chain_base(segment.id);
         let mut trimmed = None;
-        let mut punctured = false;
         for member in &segment.genesis.members {
             match self
                 .call(
@@ -1821,71 +1891,66 @@ impl Log {
                     records.truncate(page_max);
                     if records.len() > best.len() {
                         best = records;
+                        best_base_chain = chain;
                     }
                     if best.len() == (want as usize).min(page_max) {
                         break;
                     }
                 }
                 Ok(SegReply::Refused(SegRefusal::Trimmed { floor })) => trimmed = Some(floor),
-                Ok(SegReply::Refused(SegRefusal::Punctured { .. })) => punctured = true,
                 _ => {}
             }
         }
         if best.is_empty() {
             return Err(match trimmed {
                 Some(floor) => LogError::Trimmed { floor },
-                None if punctured => LogError::Punctured,
                 None => LogError::Unavailable,
             });
         }
+        let mut end_chain = best_base_chain;
+        let mut opened = Vec::with_capacity(best.len());
+        for (pos, ct_record) in best {
+            end_chain = chain_step(&end_chain, &ct_record);
+            let plaintext = open_record_payload(
+                &seg_key.key,
+                segment.id,
+                pos,
+                ct_record.masking,
+                &ct_record.bytes,
+            )
+            .map_err(|_| LogError::Corrupted)?;
+            opened.push((
+                pos,
+                Record {
+                    bytes: plaintext.into(),
+                    masking: ct_record.masking,
+                },
+            ));
+        }
         Ok(Page {
-            records: best,
+            records: opened,
             committed,
             sealed,
+            chain: end_chain,
         })
     }
 
-    /// A change feed's next step from position `from`: [`feed_via`] over
-    /// this log.
     pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> LogResult<Feed> {
         feed_via(self, db, from, max).await
     }
 
-    /// Writer only: keepers may forget records at or below `through`.
-    ///
-    /// The caller trims only through a root whose Announce is committed.
-    /// The trim carries this writer's [`TrimSeal`] at the last batch end at
-    /// or below `through` (when this process still writes the segment):
-    /// the seal attests that root, and keepers publish it as the coverage
-    /// fact the cell-wide epoch forget needs (SPEC r4 §2.9).
-    ///
-    /// The root also covers every predecessor in the segment's walk whose
-    /// recorded end is at or below `through`: their writers may have died
-    /// before trimming. Once, this writer signs a successor floor
-    /// ([`FloorSeal::successor`]) for each and sends it to its members
-    /// ([`Log::seal_predecessors`]).
+    /// Writer only: keepers may release ciphertext bytes at or below `through`
+    /// (local hygiene).
     pub async fn trim(&self, segment: &SegmentRef, through: Lsn) -> LogResult<()> {
         if segment.genesis.writer != self.key() {
             return Err(LogError::NotWriter);
         }
-        let seal = self
-            .inner
-            .writers
-            .lock()
-            .get(&segment.id)
-            .cloned()
-            .and_then(|writer| {
-                let state = writer.state.lock();
-                let (last, chain) = state.ends.iter().rev().find(|(last, _)| *last <= through)?;
-                Some(TrimSeal::sign(&writer.signer, segment.id, *last, *chain))
-            });
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
                 SegRequest::Trim {
                     segment: segment.id,
                     through,
-                    seal,
                 },
             )
         }))
@@ -1893,206 +1958,34 @@ impl Log {
         if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
             if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
                 let mut state = writer.state.lock();
-                while state.epochs.front().is_some_and(|(_, end)| *end <= through) {
-                    state.epochs.pop_front();
-                }
-                // Keep the newest end at or below `through`: a later trim
-                // may name it again.
                 while state.ends.get(1).is_some_and(|(last, _)| *last <= through) {
                     state.ends.pop_front();
                 }
             }
-            self.seal_predecessors(segment, through).await;
             Ok(())
         } else {
             Err(LogError::Unavailable)
         }
     }
 
-    /// Sends a successor floor (co-signed by this node's identity,
-    /// [`Log::set_identity`]) for every predecessor in `segment`'s walk
-    /// that a root through `through` covers (recorded end at or below
-    /// `through`), newest first, until a root, the nearest link carrying a
-    /// checkpoint (its segment is the last one sent a floor), or
-    /// an empty predecessor, a predecessor no member holds any more, or
-    /// [`keeper::MAX_WALK`] links. Each floor carries the walk from
-    /// `segment` down to its predecessor, so its keepers check it against
-    /// the fence certificates in the geneses alone. Done once per writer
-    /// (keepers ignore a floor not newer than the one they hold); retried
-    /// on the next trim if a predecessor's members did not answer.
-    async fn seal_predecessors(&self, segment: &SegmentRef, through: Lsn) {
-        let Some(writer) = self.inner.writers.lock().get(&segment.id).cloned() else {
-            return;
-        };
-        if writer.state.lock().predecessors_sealed {
-            return;
-        }
-        // The floors are co-signed by this node's identity: without one
-        // there is nothing a keeper would take.
-        let Some(identity) = self.inner.identity.lock().clone() else {
-            return;
-        };
-        let now_ms = u64::try_from(store::wall_us() / 1000).unwrap_or(0);
-        let mut walk = vec![segment.genesis.clone()];
-        let mut done = true;
-        while walk.len() <= keeper::MAX_WALK {
-            let Some(Predecessor::Segment {
-                id,
-                end,
-                members,
-                chain,
-                checkpoint,
-                ..
-            }) = walk.last().map(|g| g.predecessor.clone())
-            else {
-                break;
-            };
-            let Ok(previous) = self.genesis(id, &members).await else {
-                break;
-            };
-            if end > through {
-                // Not yet covered (an older one may be): the next trim
-                // tries again.
-                done = false;
-                if checkpoint.is_some() {
-                    break;
-                }
-                walk.push(previous.genesis);
-                continue;
-            }
-            let Ok(seal) = FloorSeal::successor(
-                &writer.signer,
-                identity.as_ref(),
-                id,
-                end,
-                chain,
-                walk.clone(),
-                now_ms,
-            ) else {
-                return;
-            };
-            let replies = futures::future::join_all(members.iter().map(|m| {
-                self.call(
-                    m.keeper,
-                    SegRequest::Floor {
-                        segment: id,
-                        seal: seal.clone(),
-                    },
-                )
-            }))
-            .await;
-            if !replies.iter().any(|r| {
-                matches!(
-                    r,
-                    Ok(SegReply::State(_)) | Ok(SegReply::Refused(SegRefusal::Fenced))
-                )
-            }) {
-                done = false;
-            }
-            // The nearest checkpoint is a checked root: the segments below
-            // it were covered by its writer's own floors.
-            if checkpoint.is_some() {
-                break;
-            }
-            walk.push(previous.genesis);
-        }
-        if done {
-            writer.state.lock().predecessors_sealed = true;
-        }
-    }
-
-    /// Attests the floor of the segment a parked head sealed, for a writer
-    /// that died between its CAS and its own floor (SPEC r4 §2.9): reads
-    /// the head; if it is `Cold`, or `End` with a root or a declared loss,
-    /// and its [`RootBasis`] checks (`Head::check_basis`) and names a
-    /// segment (`Segment{segment, end, ..}`, or `Lost` at `base − 1`),
-    /// signs with this node's identity a floor at exactly that end, with
-    /// the basis, and sends it to the segment's members. Any in-scope node
-    /// may call it, any number of times (keepers ignore a floor not newer
-    /// than the one they hold).
-    ///
-    /// `Ok` when there is nothing to attest or a member took it (or no
-    /// longer holds the segment); `Unavailable` if no member answered or
-    /// this handle has no identity ([`Log::set_identity`]); the basis's
-    /// error (`InvalidFence`, `InvalidBasis`, `UnprovenLoss`) if it does
-    /// not check; `Corrupted` if a member refuses the floor as forged.
-    pub async fn seal_floor(&self, db: &DbRef) -> LogResult<()> {
-        self.scoped(db)?;
-        let Some((record, _)) = self.read_head(db).await? else {
-            return Err(LogError::NotFound);
-        };
-        let (through, chain, basis, members) = match &record.head {
-            Head::Cold {
-                through,
-                chain,
-                basis,
-                ..
-            } => (*through, *chain, basis, basis_members(basis)),
-            Head::End {
-                end,
-                chain,
-                basis,
-                root,
-                lost,
-                ..
-            } if root.is_some() || *lost => (*end, *chain, basis, basis_members(basis)),
-            _ => return Ok(()),
-        };
-        let (Some((segment, end)), Some(members)) = (FloorSeal::sealed_by(basis), members) else {
-            return Ok(());
-        };
-        record.head.check_basis(self.verifier())?;
-        if end != through {
-            return Err(LogError::InvalidBasis);
-        }
-        let identity = self.inner.identity.lock().clone().ok_or(LogError::Unavailable)?;
-        let now_ms = u64::try_from(store::wall_us() / 1000).unwrap_or(0);
-        let seal = FloorSeal::node(identity.as_ref(), basis, through, chain, now_ms)
-            .map_err(|_| LogError::Unavailable)?;
-        let replies = futures::future::join_all(members.iter().map(|m| {
-            self.call(
-                m.keeper,
-                SegRequest::Floor {
-                    segment,
-                    seal: seal.clone(),
-                },
-            )
-        }))
-        .await;
-        let mut answered = false;
-        for reply in replies {
-            match reply {
-                Ok(SegReply::State(_))
-                | Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound)) => {
-                    answered = true
-                }
-                Ok(SegReply::Refused(SegRefusal::Forged)) => return Err(LogError::Corrupted),
-                _ => {}
-            }
-        }
-        if answered { Ok(()) } else { Err(LogError::Unavailable) }
-    }
-
-    /// The oldest epoch (day since the Unix epoch, by the keepers' clocks)
-    /// of a record this writer appended to `segment` and has not trimmed
-    /// (Q20). Keepers cannot forget that day's key while it is held, so a
-    /// writer whose oldest epoch is before today flushes and trims: at
-    /// least once per epoch, even when idle. `None` when nothing untrimmed
-    /// was appended here (or this process does not write `segment`).
-    pub fn oldest_epoch_held(&self, segment: SegmentId) -> Option<u32> {
-        let writer = self.inner.writers.lock().get(&segment).cloned()?;
-        let state = writer.state.lock();
-        state.epochs.front().map(|(day, _)| *day)
-    }
-
-    /// Drops a fenced segment the database no longer needs, keeping
-    /// tombstones (hygiene, SPEC r4 §2.7). Refused, with nothing sent,
-    /// unless [`drop_admitted`] holds (`NotFenced`, `Needed`); then
-    /// `NotFenced` if a member refuses, `Unavailable` if no quorum
-    /// answers.
-    pub async fn drop_segment(&self, segment: &SegmentRef) -> LogResult<()> {
+    /// Drops a fenced segment (`IDEAL.md` §0.1, §0.2): verifies `coverage`
+    /// (`Checkpoint::verify` + `through >= E(S)` + fenced + not active head),
+    /// deletes `K_S` from the key home, then asks keepers to drop bytes.
+    pub async fn drop_segment(
+        &self,
+        segment: &SegmentRef,
+        coverage: &Checkpoint,
+    ) -> LogResult<()> {
         self.scoped(segment.db())?;
-        drop_admitted(self, segment).await?;
+        let roots = self.roots();
+        admit_drop(self, segment, coverage, self.verifier(), roots.as_ref()).await?;
+        // Cryptographic erasure first: delete K_S in the key home.
+        self.inner
+            .segment_keys
+            .delete(segment.id)
+            .await
+            .map_err(segment_key_error)?;
+        // Hygiene: ask keepers to drop ciphertext bytes.
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
@@ -2102,28 +1995,15 @@ impl Log {
             )
         }))
         .await;
-        let mut dropped = 0;
         for reply in replies {
-            match reply {
-                Ok(SegReply::Fenced(_)) | Ok(SegReply::Refused(SegRefusal::NotFound)) => {
-                    dropped += 1
-                }
-                Ok(SegReply::Refused(SegRefusal::NotFenced)) => return Err(LogError::NotFenced),
-                Ok(SegReply::Refused(refusal)) => return Err(refusal_error(refusal)),
-                _ => {}
+            if let Ok(SegReply::Refused(SegRefusal::NotFenced)) = reply {
+                return Err(LogError::NotFenced);
             }
         }
-        if dropped >= QUORUM {
-            Ok(())
-        } else {
-            Err(LogError::Unavailable)
-        }
+        Ok(())
     }
 }
 
-/// One member's ordered lane: requests reach the keeper in the order the
-/// writer issued them, so a member that accepted position `p` accepted
-/// every position before it.
 async fn lane(
     port: Arc<dyn KeeperPort>,
     config: LogConfig,
@@ -2147,7 +2027,6 @@ async fn lane(
                 };
             match &outcome {
                 Ok(_) => break,
-                // A dropped beacon is not retried: the next one follows.
                 Err(_) if matches!(request, SegRequest::Beacon { .. }) => break,
                 Err(_) if attempt < config.retries => {
                     tokio::time::sleep(Duration::from_millis(5 << attempt)).await;
@@ -2159,8 +2038,6 @@ async fn lane(
     }
 }
 
-/// Commit beacons (SPEC r4 §2.3, Q9): within β of a commit nothing else
-/// carried, and every `beacon_interval` while idle.
 async fn beacons(writer: Arc<Writer>, config: LogConfig) {
     loop {
         let idle_at = writer.state.lock().last_activity + config.beacon_interval;
@@ -2176,9 +2053,12 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
         let request = {
             let mut state = strong.state.lock();
             let now = Instant::now();
+            if strong.created_at.elapsed() >= config.segment_lifetime {
+                state.broken = Some(LogError::Expired);
+                return;
+            }
             let due = state.commit > state.beaconed
                 || now >= state.last_activity + config.beacon_interval;
-            // A broken writer self-seals; its segment needs no beacons.
             if state.broken.is_some() {
                 return;
             }
@@ -2301,10 +2181,6 @@ impl LogApi for Log {
         Box::pin(Log::trim(self, segment, through))
     }
 
-    fn seal_floor<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<()>> {
-        Box::pin(Log::seal_floor(self, db))
-    }
-
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {
         Box::pin(Log::fresh(self, db))
     }
@@ -2317,19 +2193,33 @@ impl LogApi for Log {
         Box::pin(Log::genesis(self, segment, members))
     }
 
-    fn reseal<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        Box::pin(Log::reseal(self, db))
+    fn reseal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        checkpoint: Option<Checkpoint>,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(Log::reseal(self, db, checkpoint))
     }
 
     fn needs_reseal(&self, segment: SegmentId) -> bool {
         Log::needs_reseal(self, segment)
     }
 
-    fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
-        Log::durable_seal(self, segment, through)
+    fn checkpoint(
+        &self,
+        segment: &SegmentRef,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> LogResult<Checkpoint> {
+        Log::checkpoint(self, segment, through, root, last_masking)
     }
 
-    fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>> {
-        Box::pin(Log::drop_segment(self, segment))
+    fn drop_segment<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(Log::drop_segment(self, segment, coverage))
     }
 }

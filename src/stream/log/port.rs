@@ -2,8 +2,8 @@
 //! keeper. The caller's identity (key, `{cell, pool}`) is the port's, taken
 //! by the keeper from the authenticated peer; no request carries it.
 
-use journal_contract::BoxFuture;
-use journal_contract::next::log::{KeeperId, KeyDigest, NodeId};
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
 
 use super::keeper::{SegReply, SegRequest};
 

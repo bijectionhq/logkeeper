@@ -1,28 +1,59 @@
-//! The r4 log over in-process keepers: the contract suite, then the faults
-//! only keepers can have (SPEC r4 §2.4, §4, §9 Q1, Q3, Q9).
+//! The log over in-process keepers (`IDEAL.md` §0): the contract conformance
+//! suite, per-segment keys, `D_seg` rolling, one `Checkpoint`, declared loss,
+//! and keeper faults.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use journal_contract::conformance::log::{LogHarness, run};
-use journal_contract::next::log::{
-    Answer, CellId, DbId, DbRef, FenceCertificate, Head, SignedFenced, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
-    Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
+use logkeeper_contract::conformance::log::{LogHarness, run};
+use logkeeper_contract::next::log::{
+    Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, Feed, FenceCertificate, FetchedRoot,
+    Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
+    Predecessor, Record, RootBasis, RootFetch, SegmentRef, SignedFenced, Versioned,
+    fork_chain, root_digest,
 };
+use logkeeper_contract::segment_keys::MemorySegmentKeys;
+use parking_lot::Mutex;
 
-use super::keeper::{SegReply, SegRequest};
+use super::keeper::{Event, SegReply, SegRequest};
 use super::memory::MemoryKeepers;
 use super::port::KeeperPort;
 use super::register::{MemoryRegisters, RegisterFaults};
 use super::{Fresh, KeeperSet, Log, LogConfig};
-use journal_contract::next::log::Feed;
 
 const Q: Duration = Duration::from_millis(1000);
+
+#[derive(Default)]
+struct TestRoots(Mutex<HashMap<(DbRef, [u8; 32]), FetchedRoot>>);
+
+impl TestRoots {
+    fn put(&self, bytes: Bytes, db: DbRef, through: Lsn, chain: [u8; 32], basis: RootBasis) {
+        self.0.lock().insert(
+            (db.clone(), root_digest(&bytes)),
+            FetchedRoot {
+                bytes,
+                db,
+                through,
+                chain,
+                basis,
+            },
+        );
+    }
+}
+
+impl RootFetch for TestRoots {
+    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        self.0.lock().get(&(parent.clone(), *digest)).cloned()
+    }
+}
 
 struct World {
     keepers: MemoryKeepers,
     registers: Arc<MemoryRegisters>,
+    segment_keys: Arc<MemorySegmentKeys>,
+    roots: Arc<TestRoots>,
     config: LogConfig,
 }
 
@@ -48,11 +79,12 @@ impl World {
         Self {
             keepers,
             registers: Arc::new(MemoryRegisters::new()),
+            segment_keys: Arc::new(MemorySegmentKeys::new()),
+            roots: Arc::new(TestRoots::default()),
             config,
         }
     }
 
-    /// Keepers that expire empty segments after `expiry`.
     fn with_expiry(quiet: Duration, expiry: Duration) -> Self {
         let mut world = Self::new(quiet);
         world.keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
@@ -62,17 +94,20 @@ impl World {
     }
 
     fn log_in(&self, n: u8, pool: PoolId) -> Log {
-        Log::new(
+        let log = Log::new(
             self.keepers
                 .port(key(n), NodeId(u128::from(n)), cell(), pool.clone()),
             self.registers.clone(),
+            self.segment_keys.clone(),
             KeeperSet::new(self.keepers.members()),
             cell(),
             pool,
             self.config.clone(),
             self.keepers.identities(),
         )
-        .unwrap()
+        .unwrap();
+        log.set_root_fetch(self.roots.clone());
+        log
     }
 
     fn log(&self, n: u8) -> Log {
@@ -105,7 +140,7 @@ impl LogHarness for World {
     fn key(&self, n: u8) -> [u8; 32] {
         key(n)
     }
-    fn verifier(&self) -> Arc<dyn journal_contract::next::log::IdentityVerifier> {
+    fn verifier(&self) -> Arc<dyn logkeeper_contract::next::log::IdentityVerifier> {
         self.keepers.identities()
     }
 }
@@ -313,10 +348,21 @@ async fn losing_two_keepers_is_a_declared_loss() {
     else {
         panic!("expected a declared loss, got {:?}", ended.value)
     };
-    // The loss carries its evidence and minority certificate, so any
-    // reader re-checks it: the successor adopts on it.
-    assert!(matches!(&basis, RootBasis::Lost { evidence, .. } if evidence.keepers == m[..2]));
-    assert_eq!(ended.value.check_basis(&*world.keepers.identities()), Ok(()));
+    // Design Partner Ruling 5: created database lost before any flush retains
+    // its birth basis (`DurablePoint::Empty`).
+    assert!(matches!(
+        &basis,
+        RootBasis::Lost {
+            durable: DurablePoint::Empty,
+            evidence,
+        } if evidence.keepers == m[..2]
+    ));
+    assert_eq!(
+        ended
+            .value
+            .check_basis(&db, &*world.keepers.identities(), Some(world.roots.as_ref())),
+        Ok(())
+    );
     let successor = world.db(3);
     writer
         .adopt(
@@ -324,72 +370,52 @@ async fn losing_two_keepers_is_a_declared_loss() {
             Bytes::from_static(b"r"),
             Lsn(0),
             chain,
-            basis.clone(),
+            basis,
             Lsn(0),
-            // `D′` is a new id: it starts at 1.
-            journal_contract::next::log::HeadVersion(0),
+            HeadVersion(0),
         )
         .await
         .unwrap();
-    // The same minority certificate as a plain park is refused.
-    let RootBasis::Lost { certificate, .. } = basis else { unreachable!() };
-    assert_eq!(
-        writer
-            .adopt(
-                &world.db(4),
-                Bytes::from_static(b"r"),
-                Lsn(0),
-                chain,
-                RootBasis::sealed(&segment, Lsn(0), certificate),
-                Lsn(0),
-                journal_contract::next::log::HeadVersion(0),
-            )
-            .await,
-        Err(LogError::InvalidFence)
-    );
 }
 
-/// A declared loss keeps the newest durable flush root: D flushes at r,
-/// the writer's seal covers r, two keepers are lost, and the declaration
-/// names r. The End records `through = r` with the root's chain, proved by
-/// the seal alone; acknowledged writes above r are lost. Forged durable
-/// entries are refused before anything is fenced.
+/// Design Partner Ruling 5: a declared loss keeps the newest durable flush
+/// checkpoint (`Checkpoint`), or—if never flushed—the database's birth basis
+/// (`Empty` or `Fork`). Forged checkpoints are refused before anything is fenced.
 #[tokio::test(start_paused = true)]
-async fn a_declared_loss_keeps_the_newest_durable_root() {
-    use journal_contract::next::log::{DurableRoot, root_digest};
+async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let world = World::new(Q);
     let db = world.db(2);
     let writer = world.log(1);
     let head = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     let records = [rec(b"a"), rec(b"b"), rec(b"c"), rec(b"d")];
-    writer
+    let a1 = writer
         .append(&segment, Lsn(1), records[..2].to_vec())
         .await
         .unwrap();
-    writer
+    let a2 = writer
         .append(&segment, Lsn(3), records[2..3].to_vec())
         .await
         .unwrap();
-    // The flush root at r = 3, durable, with the writer's seal there.
     let r = Lsn(3);
-    let chain = chain_fold(chain_base(segment.id), &records[..3]);
-    let seal = writer.durable_seal(&segment, r).unwrap();
-    assert_eq!((seal.last, seal.chain), (r, chain));
-    assert!(seal.commit >= r);
+    let chain = a2.chain;
+    let root = Bytes::from_static(b"root@3");
+    let cp = writer
+        .checkpoint(&segment, r, root_digest(&root), Lsn(0))
+        .unwrap();
+    assert_eq!((cp.through, cp.chain), (r, chain));
+    world.roots.put(
+        root.clone(),
+        db.clone(),
+        r,
+        chain,
+        RootBasis::Checkpoint(Box::new(cp.clone())),
+    );
     assert_eq!(
-        writer.durable_seal(&segment, Lsn(1)),
+        writer.checkpoint(&segment, Lsn(1), root_digest(&root), Lsn(0)),
         Err(LogError::NotFound),
         "1 is no batch end"
     );
-    let root = Bytes::from_static(b"root@3");
-    let durable = DurableRoot {
-        root: root_digest(&root),
-        through: r,
-        chain,
-        seal,
-        last_masking: Lsn(0),
-    };
     // Acknowledged above the root, then two keepers are lost.
     writer
         .append(&segment, Lsn(4), records[3..].to_vec())
@@ -402,47 +428,35 @@ async fn a_declared_loss_keeps_the_newest_durable_root() {
         keepers: m[..2].to_vec(),
         statement: Bytes::from_static(b"terminated"),
     });
-    let declare = |durable: Option<DurableRoot>, root: Option<Bytes>, lost: bool| Next::End {
+    let declare = |durable: Option<Checkpoint>, root: Option<Bytes>, lost: bool| Next::End {
         root,
         successor: Some((pool(), DbId(3))),
         lost,
         evidence: if lost { evidence.clone() } else { None },
         durable,
     };
-    // Forged entries: wrong chain, another key's seal, commit < through,
-    // through not at a batch end, another root, and durable without loss.
-    let other = super::sign_seal(
-        &journal_contract::next::log::Signer::from_seed(&[9; 32]),
-        segment.id,
-        r,
-        chain,
-        r,
-    );
-    let mut low = seal;
-    low.commit = Lsn(2);
-    let forged = [
-        DurableRoot {
-            chain: [7; 32],
-            ..durable
-        },
-        DurableRoot {
-            seal: other,
-            ..durable
-        },
-        DurableRoot { seal: low, ..durable },
-        DurableRoot {
-            through: Lsn(2),
-            chain: chain_fold(chain_base(segment.id), &records[..2]),
-            ..durable
-        },
-    ];
-    for entry in forged {
+    let mut bad_chain = cp.clone();
+    bad_chain.chain = [7; 32];
+    let mut wrong_key = cp.clone();
+    wrong_key.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
+        genesis: segment.genesis.header(),
+        batch_seal: super::sign_checkpoint_seal(
+            &logkeeper_contract::next::log::Signer::from_seed(&[9; 32]),
+            segment.id,
+            r,
+            chain,
+            r,
+        ),
+    };
+    let mut wrong_through = cp.clone();
+    wrong_through.through = Lsn(2);
+    wrong_through.chain = a1.chain;
+    for entry in [bad_chain, wrong_key, wrong_through] {
         assert_eq!(
             writer
                 .seal(&db, head.version, declare(Some(entry), Some(root.clone()), true))
                 .await,
-            Err(LogError::InvalidBasis),
-            "{entry:?}"
+            Err(LogError::InvalidBasis)
         );
     }
     assert_eq!(
@@ -450,21 +464,19 @@ async fn a_declared_loss_keeps_the_newest_durable_root() {
             .seal(
                 &db,
                 head.version,
-                declare(Some(durable), Some(Bytes::from_static(b"other")), true)
+                declare(Some(cp.clone()), Some(Bytes::from_static(b"other")), true)
             )
             .await,
-        Err(LogError::InvalidBasis),
-        "the End's root is the durable one"
+        Err(LogError::InvalidBasis)
     );
     assert_eq!(
         writer
-            .seal(&db, head.version, declare(Some(durable), Some(root.clone()), false))
+            .seal(&db, head.version, declare(Some(cp.clone()), Some(root.clone()), false))
             .await,
-        Err(LogError::InvalidBasis),
-        "a durable root comes only with a declared loss"
+        Err(LogError::InvalidBasis)
     );
     let ended = writer
-        .seal(&db, head.version, declare(Some(durable), Some(root.clone()), true))
+        .seal(&db, head.version, declare(Some(cp.clone()), Some(root.clone()), true))
         .await
         .unwrap();
     let Head::End {
@@ -479,32 +491,112 @@ async fn a_declared_loss_keeps_the_newest_durable_root() {
         panic!("expected a declared loss, got {:?}", ended.value)
     };
     assert_eq!((end, ended_chain, ended_root), (r, chain, root.clone()));
-    assert_eq!(basis.sealed_at(), Some((segment.id, r)));
     assert_eq!(ended.value.recorded(), r);
-    assert_eq!(ended.value.check_basis(&*world.keepers.identities()), Ok(()));
-    // The successor adopts the durable root.
-    writer
+    assert_eq!(
+        ended
+            .value
+            .check_basis(&db, &*world.keepers.identities(), Some(world.roots.as_ref())),
+        Ok(())
+    );
+    // The successor adopts the durable checkpoint root.
+    let mut succ_basis = basis;
+    if let RootBasis::Lost {
+        durable: DurablePoint::Checkpoint(ref mut inner),
+        ..
+    } = succ_basis
+    {
+        // Same-db adoption check: `check_basis` verifies `cp.db == db`; for a
+        // cross-db fork child test, adopt a fork child from `cp`, wake it, lose
+        // 2 keepers without flushing, and verify Ruling 5 keeps `DurablePoint::Fork`.
+        assert_eq!(inner.db, db);
+    }
+    let child_db = world.db(3);
+    let child_root = Bytes::from_static(b"child-fork-root");
+    let child_cold = writer
         .adopt(
-            &world.db(3),
-            root,
-            r,
-            chain,
-            basis,
+            &child_db,
+            child_root.clone(),
+            Lsn(2),
+            fork_chain(&cp, Lsn(2)),
+            RootBasis::Fork {
+                parent: Box::new(cp.clone()),
+                cap: Lsn(2),
+            },
             Lsn(0),
-            journal_contract::next::log::HeadVersion(0),
+            HeadVersion(0),
         )
         .await
         .unwrap();
+    // Restart stopped keepers so child can wake onto fresh members.
+    world.keepers.restart(m[0]);
+    world.keepers.restart(m[1]);
+    let child_hot = writer
+        .seal(
+            &child_db,
+            child_cold.version,
+            Next::Hot {
+                writer: key(1),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let child_seg = hot(&child_hot);
+    writer
+        .append(&child_seg, Lsn(3), vec![rec(b"unflushed")])
+        .await
+        .unwrap();
+    let cm = members(&child_seg);
+    world.keepers.stop(cm[0]);
+    world.keepers.stop(cm[1]);
+    let child_lost = writer
+        .seal(
+            &child_db,
+            child_hot.version,
+            Next::End {
+                root: Some(child_root),
+                successor: None,
+                lost: true,
+                evidence: Some(LossEvidence {
+                    keepers: cm[..2].to_vec(),
+                    statement: Bytes::from_static(b"two-az-loss"),
+                }),
+                durable: None,
+            },
+        )
+        .await
+        .unwrap();
+    let Head::End {
+        lost: true,
+        end: child_end,
+        basis: child_basis,
+        ..
+    } = child_lost.value.clone()
+    else {
+        panic!("expected lost fork child, got {:?}", child_lost.value);
+    };
+    assert_eq!(child_end, Lsn(2));
+    assert!(matches!(
+        child_basis,
+        RootBasis::Lost {
+            durable: DurablePoint::Fork { cap: Lsn(2), .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        child_lost.value.check_basis(
+            &child_db,
+            &*world.keepers.identities(),
+            Some(world.roots.as_ref())
+        ),
+        Ok(())
+    );
 }
 
-/// Every reader of a stored head checks its root basis: a Cold stripped
-/// of its basis, a non-lost End on a minority certificate, and an End
-/// whose `lost` disagrees with its basis are refused by the wake path,
-/// and the history walk does not take them as recorded ends.
 #[tokio::test]
 async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     use super::register::{Condition, RegisterStore, head_key};
-    use journal_contract::next::log::{HeadRecord, HeadVersion};
+    use logkeeper_contract::next::log::{CheckpointEvidence, HeadRecord, HeadVersion};
     let world = World::new(Q);
     let writer = world.log(1);
     let plant = |db: &DbRef, head: Head| {
@@ -517,17 +609,20 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         let registers = world.registers.clone();
         async move {
             registers
-                .put(&head_key(&record.db), Bytes::from(record.bytes()), Condition::Absent)
+                .put(
+                    &head_key(&record.db),
+                    Bytes::from(record.bytes()),
+                    Condition::Absent,
+                )
                 .await
                 .unwrap();
         }
     };
-    // A real park, to take a genuine chain and a minority of its fence.
     let db = world.db(40);
     let head = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
-    let chain = chain_fold(chain_base(segment.id), &[rec(b"a")]);
+    let a1 = writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let chain = a1.chain;
     let parked = writer
         .seal(
             &db,
@@ -542,10 +637,34 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         )
         .await
         .unwrap();
-    let Head::Cold { basis, .. } = parked.value.clone() else { panic!() };
-    let RootBasis::Segment { certificate, .. } = basis.clone() else { panic!() };
-    let mut minority = certificate.clone();
+    let Head::Cold { basis, .. } = parked.value.clone() else {
+        panic!()
+    };
+    let RootBasis::Checkpoint(ref cp) = basis else {
+        panic!()
+    };
+    let CheckpointEvidence::Sealed {
+        ref fence_certificate,
+        ..
+    } = cp.evidence
+    else {
+        panic!()
+    };
+    let mut minority = fence_certificate.clone();
     minority.replies.truncate(1);
+    let minority_cp = |target_db: &DbRef| {
+        let mut c = (**cp).clone();
+        c.db = target_db.clone();
+        if let CheckpointEvidence::Sealed {
+            genesis,
+            fence_certificate,
+        } = &mut c.evidence
+        {
+            genesis.db = target_db.clone();
+            *fence_certificate = minority.clone();
+        }
+        RootBasis::Checkpoint(Box::new(c))
+    };
     let cold = |basis| Head::Cold {
         root: Bytes::from_static(b"r@1"),
         through: Lsn(1),
@@ -553,23 +672,39 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         basis,
         last_masking: Lsn(0),
     };
-    let cases = [
-        (cold(RootBasis::Empty), LogError::InvalidBasis),
-        (cold(RootBasis::sealed(&segment, Lsn(1), minority.clone())), LogError::InvalidFence),
-    ];
-    for (n, (forged, error)) in cases.into_iter().enumerate() {
-        let target = world.db(41 + n as u128);
-        plant(&target, forged).await;
-        let current = writer.head(&target).await.unwrap().unwrap();
-        assert_eq!(
-            writer
-                .seal(&target, current.version, Next::Hot { writer: key(1), checkpoint: None })
-                .await,
-            Err(error)
-        );
-    }
-    // Ends: a minority certificate on a plain end, and `lost` without
-    // the loss's basis. Neither is admitted where a basis is read.
+    let target0 = world.db(41);
+    plant(&target0, cold(RootBasis::Empty)).await;
+    let cur0 = writer.head(&target0).await.unwrap().unwrap();
+    assert_eq!(
+        writer
+            .seal(
+                &target0,
+                cur0.version,
+                Next::Hot {
+                    writer: key(1),
+                    checkpoint: None
+                }
+            )
+            .await,
+        Err(LogError::InvalidBasis)
+    );
+    let target1 = world.db(42);
+    plant(&target1, cold(minority_cp(&target1))).await;
+    let cur1 = writer.head(&target1).await.unwrap().unwrap();
+    assert_eq!(
+        writer
+            .seal(
+                &target1,
+                cur1.version,
+                Next::Hot {
+                    writer: key(1),
+                    checkpoint: None
+                }
+            )
+            .await,
+        Err(LogError::InvalidFence)
+    );
+
     let end = |basis, lost| Head::End {
         end: Lsn(1),
         root: Some(Bytes::from_static(b"r@1")),
@@ -580,11 +715,17 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         last_masking: Lsn(0),
     };
     assert_eq!(
-        end(RootBasis::sealed(&segment, Lsn(1), minority), false).check_basis(&*world.keepers.identities()),
+        end(minority_cp(&db), false).check_basis(&db, &*world.keepers.identities(), None),
         Err(LogError::InvalidFence)
     );
-    assert_eq!(end(basis.clone(), true).check_basis(&*world.keepers.identities()), Err(LogError::UnprovenLoss));
-    assert_eq!(end(basis, false).check_basis(&*world.keepers.identities()), Ok(()));
+    assert_eq!(
+        end(basis.clone(), true).check_basis(&db, &*world.keepers.identities(), None),
+        Err(LogError::UnprovenLoss)
+    );
+    assert_eq!(
+        end(basis, false).check_basis(&db, &*world.keepers.identities(), None),
+        Ok(())
+    );
 }
 
 /// T2: a reader never answers a target that is not committed. A record
@@ -793,7 +934,7 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
         Err(LogError::Fenced)
     );
     // Self-seal: fence as writer, recover, new members, CAS.
-    let resealed = writer.reseal(&db).await.unwrap();
+    let resealed = writer.reseal(&db, None).await.unwrap();
     let successor = hot(&resealed);
     assert_eq!(successor.genesis.base, Lsn(3));
     assert_eq!(
@@ -837,7 +978,7 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     );
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
-    let chain = chain_fold(chain_base(segment.id), &[rec(b"a"), rec(b"timed-out")]);
+    let chain = world.keepers.state(m[0], segment.id).unwrap().tip.unwrap().chain;
     let park = |through| Next::Cold {
         root: Bytes::from_static(b"root@1"),
         through: Lsn(through),
@@ -1103,7 +1244,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     };
     let seal_at = |p: u64| *seals.iter().find(|s| s.last == Lsn(p)).unwrap();
     let with_fence = |end: u64,
-                      seal: journal_contract::next::log::BatchSeal,
+                      seal: logkeeper_contract::next::log::BatchSeal,
                       fence: FenceCertificate| {
         let mut genesis = hot(&head).genesis;
         genesis.base = Lsn(end + 1);
@@ -1196,8 +1337,8 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
 fn the_chain_leaf_is_the_history_record_digest() {
     for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"))] {
         assert_eq!(
-            journal_contract::next::log::leaf_digest(&record),
-            journal_history::record_digest(&record)
+            logkeeper_contract::next::log::leaf_digest(&record),
+            logkeeper_history::record_digest(&record)
         );
     }
 }
@@ -1259,9 +1400,9 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
         .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
-    let moved = writer.reseal(&db).await.unwrap();
+    let moved = writer.reseal(&db, None).await.unwrap();
     let s2 = hot(&moved);
-    writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let a3 = writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let reader = world.log(2);
@@ -1294,7 +1435,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
             Next::Cold {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
-                chain: chain_fold(chain_base(s2.id), &[rec(b"c")]),
+                chain: a3.chain,
                 leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
@@ -1314,7 +1455,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
 #[cfg(feature = "stream")]
 #[tokio::test(start_paused = true)]
 async fn an_exported_history_replays_and_checks() {
-    use journal_contract::conformance::log_history::{Call, Recorder, VERSION, check};
+    use logkeeper_contract::conformance::log_history::{Call, Recorder, VERSION, check};
 
     let world = World::new(Q);
     let db = world.db(44);
@@ -1349,7 +1490,7 @@ async fn an_exported_history_replays_and_checks() {
         .await
         .unwrap();
     let s2 = hot(&failed_over);
-    recorder
+    let a3 = recorder
         .append(&b, &s2, Lsn(3), vec![rec(b"c")])
         .await
         .unwrap();
@@ -1361,7 +1502,7 @@ async fn an_exported_history_replays_and_checks() {
             Next::Cold {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
-                chain: chain_fold(chain_base(s2.id), &[rec(b"c")]),
+                chain: a3.chain,
                 leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
@@ -1405,7 +1546,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
         Err(LogError::Expired)
     );
     assert!(writer.needs_reseal(segment.id));
-    let moved = writer.reseal(&db).await.unwrap();
+    let moved = writer.reseal(&db, None).await.unwrap();
     let fresh = hot(&moved);
     assert_ne!(fresh.id, segment.id);
     assert_eq!(fresh.genesis.base, Lsn(1));
@@ -1481,7 +1622,7 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
 #[tokio::test]
 async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     use super::hints::{HintState, KeeperHint, keeper_set};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
 
     let world = World::new(Q);
     let live = world.keepers.members();
@@ -1495,16 +1636,10 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         keeper,
         zone: zone.to_owned(),
         address: String::new(),
-        formats: vec![journal_contract::next::log::LOG_FORMAT],
+        formats: vec![logkeeper_contract::next::log::LOG_FORMAT],
         state: HintState::Serving,
         expires_at_ms: 2_000,
         free: 100,
-        day: 0,
-        epochs: BTreeMap::new(),
-        born: 0,
-        since: 0,
-        incarnation: 0,
-        forgotten: 0,
     };
     let mut hints: Vec<KeeperHint> = live.iter().map(|m| hint(m.keeper, &m.zone)).collect();
     // A dead keeper per zone whose hints have not expired yet.
@@ -1542,49 +1677,8 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
 }
 
-/// Q20: the writer learns the oldest epoch it still pins on keepers, so it
-/// flushes and trims at least once per epoch.
-#[tokio::test]
-async fn the_writer_reports_the_oldest_epoch_it_pins_until_trimmed() {
-    use super::epoch::{DAY_US, day_of};
-    let world = World::new(Q);
-    let log = world.log(1);
-    let db = world.db(1);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-    let hot = log
-        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
-        .await
-        .unwrap();
-    let segment = hot.value.segment().unwrap();
-    assert_eq!(log.oldest_epoch_held(segment.id), None);
-    let first = log.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
-    let day = day_of(first.witnessed.lo);
-    log.append(&segment, Lsn(2), vec![rec(b"b")]).await.unwrap();
-    for member in &segment.genesis.members {
-        world.keepers.skew(member.keeper, DAY_US);
-    }
-    let later = log.append(&segment, Lsn(3), vec![rec(b"c")]).await.unwrap();
-    assert_eq!(day_of(later.witnessed.lo), day + 1);
-    assert_eq!(log.oldest_epoch_held(segment.id), Some(day), "an idle day-old record pins its epoch");
-    log.trim(&segment, Lsn(2)).await.unwrap();
-    assert_eq!(log.oldest_epoch_held(segment.id), Some(day + 1));
-    // Each trim carries the writer's seal at its last batch end at or
-    // below `through`; every member keeps the newest, verified.
-    for member in &segment.genesis.members {
-        let floors = world.keepers.floors(member.keeper);
-        assert_eq!(floors.len(), 1);
-        assert_eq!(floors[0].seal.through, Lsn(2));
-        assert!(floors[0].seal.verifies(&segment.genesis, world.keepers.identities().as_ref()));
-    }
-    log.trim(&segment, Lsn(3)).await.unwrap();
-    assert_eq!(log.oldest_epoch_held(segment.id), None);
-    let floors = world.keepers.floors(segment.genesis.members[0].keeper);
-    assert_eq!(floors[0].seal.through, Lsn(3));
-}
-
-/// SPEC r4 §5.6, Q7: after a zone loss every affected writer self-seals
-/// onto the surviving zones, largest unflushed tail first, through
-/// admission.
+/// SPEC §5.6: after a zone loss every affected writer self-seals onto the
+/// surviving zones, largest unflushed tail first, through admission.
 #[tokio::test]
 async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
     use super::admission::Pacing;
@@ -1727,7 +1821,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
         .find_map(|k| world.keepers.state(k, s2.id)?.tip)
         .unwrap()
         .chain;
-    writer
+    let parked = writer
         .seal(
             &db,
             second.version,
@@ -1741,12 +1835,26 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
         )
         .await
         .unwrap();
+    let Head::Cold {
+        basis: RootBasis::Checkpoint(cp),
+        ..
+    } = parked.value
+    else {
+        panic!("expected Checkpoint basis");
+    };
+    world.roots.put(
+        Bytes::from_static(b"r5"),
+        db.clone(),
+        Lsn(5),
+        chain,
+        RootBasis::Checkpoint(cp.clone()),
+    );
     let before: Vec<_> = members(&s1)
         .into_iter()
         .map(|k| (k, world.keepers.state(k, s1.id).unwrap()))
         .collect();
     assert!(before.iter().any(|(_, s)| s.last_masking == Lsn(2) && s.commit >= Lsn(3)));
-    writer.drop_segment(&s1).await.unwrap();
+    writer.drop_segment(&s1, &cp).await.unwrap();
     for (keeper, live) in &before {
         let Ok(SegReply::Fenced(tomb)) = port.call(*keeper, query(s1.id)).await else {
             panic!("expected a tombstone");
@@ -1829,470 +1937,219 @@ async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
     }
 }
 
-// ---- floors a dead writer never signed (SPEC r4 §2.9) ------------------
+// ---- IDEAL §0.1 & §0.2 tests: per-segment keys, D_seg, drop checkpoint ----
 
-mod dead_writers {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    use bytes::Bytes;
-    use journal_contract::next::log::{
-        FenceCertificate, Head, KeeperId, LOG_FORMAT, LogError, Lsn, Next, NodeId, RootBasis,
-        SegmentId, Signer, chain_base, chain_fold,
-    };
-
-    use super::super::epoch::EpochScope;
-    use super::super::hints::{
-        DayManifest, ForgetView, HintState, KeeperHint, ManifestEntry, TrimFloors, forget_admitted,
-    };
-    use super::super::identity::{IdentitySigner, TestIdentities};
-    use super::super::keeper::{
-        FloorProof, FloorSeal, SegRefusal, SegReply, SegRequest, TRIM_NODE_CONTEXT,
-    };
-    use super::super::port::KeeperPort;
-    use super::{Q, World, cell, hot, key, members, pool, rec, wake};
-
-    /// The epoch in-process keepers label every record with (no store sets
-    /// their day).
-    const DAY: u32 = 0;
-
-    /// Six keepers, and the identities they check (which also hold every
-    /// keeper's manifest identity and the nodes').
-    fn world() -> (World, Arc<TestIdentities>) {
-        let world = World::new(Q);
-        let identities = world.keepers.identities();
-        (world, identities)
-    }
-
-    /// Node `n`'s log, with its identity (it co-signs successor floors and
-    /// signs node floors).
-    fn log(world: &World, identities: &TestIdentities, n: u8) -> super::super::Log {
-        let log = world.log(n);
-        log.set_identity(Arc::new(identities.issue_node(KeeperId(u128::from(n)), cell(), pool())));
-        log
-    }
-
-    /// The signed manifests of `day` every keeper would publish now.
-    fn manifests(world: &World, identities: &TestIdentities, day: u32) -> Vec<DayManifest> {
-        world
-            .keepers
-            .members()
-            .iter()
-            .map(|m| {
-                let entries = world
-                    .keepers
-                    .manifest(m.keeper, "cell", day)
-                    .into_iter()
-                    .map(|(pool, segment, held)| ManifestEntry { pool, segment, held })
-                    .collect();
-                DayManifest::sign(&identities.issue(m.keeper), "cell", day, entries, 0).unwrap()
-            })
-            .collect()
-    }
-
-    /// The forget gate of `day` over `manifests` and every keeper's floors
-    /// now, every keeper live and born by `day`.
-    fn forgettable(world: &World, identities: &TestIdentities, manifests: &[DayManifest], day: u32) -> bool {
-        let members = world.keepers.members();
-        let hints: Vec<KeeperHint> = members
-            .iter()
-            .map(|m| KeeperHint {
-                keeper: m.keeper,
-                zone: m.zone.clone(),
-                address: String::new(),
-                formats: vec![LOG_FORMAT],
-                state: HintState::Serving,
-                expires_at_ms: u64::MAX,
-                free: 1,
-                day,
-                epochs: BTreeMap::new(),
-                born: day,
-                since: day,
-                incarnation: 1,
-                forgotten: 0,
-            })
-            .collect();
-        let floors: Vec<TrimFloors> = members
-            .iter()
-            .map(|m| TrimFloors {
-                keeper: m.keeper,
-                floors: world
-                    .keepers
-                    .floors(m.keeper)
-                    .into_iter()
-                    .map(|f| (f.genesis, f.seal))
-                    .collect(),
-            })
-            .collect();
-        forget_admitted(
-            &ForgetView {
-                cell: "cell",
-                hints: &hints,
-                manifests,
-                floors: &floors,
-                retirements: &[],
-                verifier: identities,
-                now_ms: 0,
-            },
-            &EpochScope {
-                cell: "cell".into(),
-                pool: "pool".into(),
-            },
-            day,
+/// Keepers store ciphertext only, never see plaintext, and hold no keys;
+/// `Log::read` fetches `K_S` and opens payloads transparently.
+#[tokio::test(start_paused = true)]
+async fn keepers_store_ciphertext_only_and_never_see_plaintext() {
+    let world = World::new(Q);
+    let db = world.db(60);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    let secret = b"TOP-SECRET-CUSTOMER-PII-1234567890";
+    let a1 = writer
+        .append(
+            &segment,
+            Lsn(1),
+            vec![
+                Record::plain(Bytes::from_static(secret)),
+                Record::plain(Bytes::from_static(secret)),
+            ],
         )
-    }
-
-    /// The floor every member of `segment` holds for it.
-    fn floors_of(world: &World, segment: SegmentId, members: &[KeeperId]) -> Vec<FloorSeal> {
-        members
-            .iter()
-            .filter_map(|k| {
-                world
-                    .keepers
-                    .floors(*k)
-                    .into_iter()
-                    .find(|f| f.genesis.id() == segment)
-                    .map(|f| f.seal)
-            })
-            .collect()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_dead_writers_successor_signs_its_floor_and_the_day_is_forgotten() {
-        let (world, identities) = world();
-        let db = world.db(1);
-        let writer = world.log(1);
-        let head = wake(&writer, &db, 1).await;
-        let segment = hot(&head);
-        writer
-            .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
-            .await
-            .unwrap();
-        let day = DAY;
-        // Its Announce of a root through 2 committed, then it died before
-        // trimming: nobody holds a floor of S.
-        drop(writer);
-        tokio::time::sleep(Q * 2).await;
-        let closed = manifests(&world, &identities, day);
-        assert!(closed.iter().any(|m| m.entries.iter().any(|e| e.segment == segment.id)));
-        assert!(!forgettable(&world, &identities, &closed, day), "S is held untrimmed");
-        let next = log(&world, &identities, 2);
-        let moved = next
-            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
-            .await
-            .unwrap();
-        let successor = hot(&moved);
-        next.append(&successor, Lsn(3), vec![rec(b"c")]).await.unwrap();
-        assert!(!forgettable(&world, &identities, &closed, day));
-        // A successor made up under another key, by an identity the CA did
-        // not issue, is refused.
-        let forger = Signer::from_seed(&[9; 32]);
-        let mut fake = successor.genesis.clone();
-        fake.segment_key = forger.public_key();
-        let chain = chain_fold(chain_base(segment.id), &[rec(b"a"), rec(b"b")]);
-        let made_up = FloorSeal::successor(
-            &forger,
-            &TestIdentities::untrusted(KeeperId(2), 9),
-            segment.id,
-            Lsn(2),
-            chain,
-            vec![fake],
-            0,
-        )
+        .await
         .unwrap();
-        let port = world.keepers.port(key(9), NodeId(9), cell(), pool());
-        assert_eq!(
-            port.call(
-                members(&segment)[0],
-                SegRequest::Floor {
-                    segment: segment.id,
-                    seal: made_up,
-                },
-            )
-            .await
-            .unwrap(),
-            SegReply::Refused(SegRefusal::Forged)
-        );
-        // The successor's root through 2 (or later) is announced: its trim
-        // signs S's floor at E = 2, with the walk to S.
-        next.trim(&successor, Lsn(2)).await.unwrap();
-        let floors = floors_of(&world, segment.id, &members(&segment));
-        assert_eq!(floors.len(), 3, "every member of S took it");
-        for floor in &floors {
-            assert_eq!(floor.through, Lsn(2));
-            assert!(
-                matches!(&floor.proof, FloorProof::Successor { walk, .. } if walk.len() == 1 && walk[0] == successor.genesis)
-            );
-            assert!(floor.verifies(&segment.genesis, identities.as_ref()));
-            assert!(
-                !floor.verifies(&segment.genesis, &TestIdentities::new()),
-                "the identities are checked"
-            );
-        }
-        assert!(forgettable(&world, &identities, &closed, day), "the day is forgotten");
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn two_dead_writers_are_covered_by_the_third() {
-        let (world, identities) = world();
-        let db = world.db(2);
-        let first = world.log(1);
-        let head = wake(&first, &db, 1).await;
-        let s = hot(&head);
-        first.append(&s, Lsn(1), vec![rec(b"a")]).await.unwrap();
-        let day = DAY;
-        drop(first);
-        tokio::time::sleep(Q * 2).await;
-        let second = log(&world, &identities, 2);
-        let head = second
-            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
-            .await
-            .unwrap();
-        let s1 = hot(&head);
-        second.append(&s1, Lsn(2), vec![rec(b"b")]).await.unwrap();
-        drop(second);
-        tokio::time::sleep(Q * 2).await;
-        let closed = manifests(&world, &identities, day);
-        assert!(!forgettable(&world, &identities, &closed, day));
-        let third = log(&world, &identities, 3);
-        let head = third
-            .seal(&db, head.version, Next::Hot { writer: key(3), checkpoint: None })
-            .await
-            .unwrap();
-        let s2 = hot(&head);
-        third.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
-        // A root through 1 covers S only: S′ (E = 2) waits.
-        third.trim(&s2, Lsn(1)).await.unwrap();
-        assert_eq!(floors_of(&world, s.id, &members(&s)).len(), 3);
-        assert!(floors_of(&world, s1.id, &members(&s1)).is_empty());
-        assert!(!forgettable(&world, &identities, &closed, day), "S′ holds day 0 uncovered");
-        third.trim(&s2, Lsn(2)).await.unwrap();
-        let on_s1 = floors_of(&world, s1.id, &members(&s1));
-        let on_s = floors_of(&world, s.id, &members(&s));
-        assert_eq!((on_s1.len(), on_s.len()), (3, 3));
-        assert!(on_s1.iter().all(|f| f.through == Lsn(2)
-            && matches!(&f.proof, FloorProof::Successor { walk, .. } if walk.len() == 1)));
-        assert!(on_s.iter().all(|f| f.through == Lsn(1)
-            && matches!(&f.proof, FloorProof::Successor { walk, .. }
-                if *walk == vec![s2.genesis.clone(), s1.genesis.clone()])));
-        assert!(forgettable(&world, &identities, &closed, day));
-    }
-
-    /// The head `writer`'s park left: a writer that died after its CAS has
-    /// left the same (here another node parks the dead writer's segment,
-    /// so no writer-signed floor follows the CAS).
-    async fn parked(world: &World, n: u128) -> (journal_contract::next::log::DbRef, super::super::SegmentRef, Lsn, u32) {
-        let db = world.db(n);
-        let writer = world.log(1);
-        let head = wake(&writer, &db, 1).await;
-        let segment = hot(&head);
-        writer
-            .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
-            .await
-            .unwrap();
-        drop(writer);
-        tokio::time::sleep(Q * 2).await;
-        let parker = world.log(2);
-        let chain = chain_fold(chain_base(segment.id), &[rec(b"a"), rec(b"b")]);
-        parker
-            .seal(
-                &db,
-                head.version,
-                Next::Cold {
-                    root: Bytes::from_static(b"root@2"),
-                    through: Lsn(2),
-                    chain,
-                    leaves: Vec::new(),
-                    last_masking: Lsn(0),
-                },
-            )
-            .await
-            .unwrap();
-        (db, segment, Lsn(2), DAY)
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_parker_signs_its_own_floor_and_seal_floor_covers_one_that_died() {
-        let (world, identities) = world();
-        // A live writer that parks signs its floor at E right after its CAS.
-        let db = world.db(3);
-        let writer = world.log(1);
-        let head = wake(&writer, &db, 1).await;
-        let segment = hot(&head);
-        writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
-        writer
-            .seal(
-                &db,
-                head.version,
-                Next::Cold {
-                    root: Bytes::from_static(b"root@1"),
-                    through: Lsn(1),
-                    chain: chain_fold(chain_base(segment.id), &[rec(b"a")]),
-                    leaves: Vec::new(),
-                    last_masking: Lsn(0),
-                },
-            )
-            .await
-            .unwrap();
-        let floors = floors_of(&world, segment.id, &members(&segment));
-        assert_eq!(floors.len(), 3);
-        assert!(floors.iter().all(|f| f.through == Lsn(1)
-            && matches!(f.proof, FloorProof::Parked { .. })
-            && f.seals()));
-
-        // One that died after its CAS left none.
-        let (db, segment, end, day) = parked(&world, 4).await;
-        assert!(floors_of(&world, segment.id, &members(&segment)).is_empty());
-        let closed = manifests(&world, &identities, day);
-        assert!(!forgettable(&world, &identities, &closed, day));
-        // Any in-scope node attests it, with its identity.
-        let node = world.log(5);
-        assert_eq!(node.seal_floor(&db).await, Err(LogError::Unavailable), "no identity");
-        node.set_identity(Arc::new(identities.issue_node(KeeperId(105), cell(), pool())));
-        node.seal_floor(&db).await.unwrap();
-        let floors = floors_of(&world, segment.id, &members(&segment));
-        assert_eq!(floors.len(), 3);
-        assert!(floors.iter().all(|f| f.through == end
-            && matches!(f.proof, FloorProof::Node { node: KeeperId(105), .. })));
-        assert!(forgettable(&world, &identities, &closed, day), "the day is forgotten");
-        node.seal_floor(&db).await.unwrap();
-        // A node the cell's CA did not issue is refused.
-        let (db, segment, ..) = parked(&world, 5).await;
-        let forger = world.log(6);
-        forger.set_identity(Arc::new(TestIdentities::untrusted(KeeperId(106), 3)));
-        assert_eq!(forger.seal_floor(&db).await, Err(LogError::Corrupted));
-        assert!(floors_of(&world, segment.id, &members(&segment)).is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_node_floor_without_the_certificate_or_off_the_end_is_refused() {
-        let (world, identities) = world();
-        let (db, segment, end, _) = parked(&world, 6).await;
-        let Head::Cold { basis, chain, .. } = world.log(2).head(&db).await.unwrap().unwrap().value
-        else {
-            panic!("expected a parked head");
-        };
-        let identity = identities.issue_node(KeeperId(107), cell(), pool());
-        let port = world.keepers.port(key(7), NodeId(7), cell(), pool());
-        let send = |seal: FloorSeal| {
-            let port = port.clone();
-            let keeper = members(&segment)[0];
-            async move {
-                port.call(
-                    keeper,
-                    SegRequest::Floor {
-                        segment: segment.id,
-                        seal,
-                    },
-                )
-                .await
-                .unwrap()
+    // Check every keeper's WAL: plaintext must never appear, and two identical
+    // plaintexts must produce distinct ciphertexts (random nonce).
+    let mut seen_ciphertexts = Vec::new();
+    for keeper in members(&segment) {
+        for event in world.keepers.wal(keeper) {
+            if let Event::Accepted { records, .. } = event {
+                assert_eq!(records.len(), 2);
+                assert_ne!(
+                    records[0].bytes, records[1].bytes,
+                    "random nonces produce distinct ciphertexts"
+                );
+                for r in &records {
+                    assert!(
+                        !r.bytes.windows(secret.len()).any(|w| w == secret),
+                        "plaintext leaked into keeper WAL"
+                    );
+                }
+                seen_ciphertexts.push(records);
             }
-        };
-        // Without the certificate.
-        let RootBasis::Segment {
-            segment: id,
-            base,
-            members: named,
-            end: recorded,
-            ..
-        } = basis.clone()
-        else {
-            panic!("a park's basis names its segment");
-        };
-        let bare = RootBasis::Segment {
-            segment: id,
-            base,
-            members: named,
-            end: recorded,
-            certificate: FenceCertificate { replies: Vec::new() },
-        };
-        let bare = FloorSeal::node(&identity, &bare, end, chain, 9).unwrap();
-        assert_eq!(send(bare).await, SegReply::Refused(SegRefusal::Forged));
-        // Without the basis at all.
-        let message = FloorSeal::node_message(segment.id, end, &chain, 9);
-        let none = FloorSeal {
-            through: end,
-            chain,
-            proof: FloorProof::Node {
-                node: KeeperId(107),
-                signed_at_ms: 9,
-                basis: RootBasis::Empty,
-                signature: identity.sign_identity(TRIM_NODE_CONTEXT, &message).unwrap(),
-            },
-        };
-        assert_eq!(send(none).await, SegReply::Refused(SegRefusal::Forged));
-        // At E′ ≠ E, with the certificate of E.
-        let short = chain_fold(chain_base(segment.id), &[rec(b"a")]);
-        let off = FloorSeal::node(&identity, &basis, Lsn(end.0 - 1), short, 9).unwrap();
-        assert_eq!(send(off).await, SegReply::Refused(SegRefusal::Forged));
-        let beyond = FloorSeal::node(&identity, &basis, Lsn(end.0 + 1), chain, 9).unwrap();
-        assert_eq!(send(beyond).await, SegReply::Refused(SegRefusal::Forged));
-        assert!(floors_of(&world, segment.id, &members(&segment)).is_empty());
-        // At exactly E, with it: taken.
-        let exact = FloorSeal::node(&identity, &basis, end, chain, 9).unwrap();
-        assert!(matches!(send(exact).await, SegReply::State(_)));
+        }
     }
+    assert!(!seen_ciphertexts.is_empty());
 
-    /// A minority member holds position 3 of S, which no quorum accepted:
-    /// the fence recovers E = 2. A writer's ordinary trim at 2 covers only
-    /// up to 2 (the writer could still append); the successor's floor
-    /// proves S sealed at 2, so it covers 3 too (T1(c)).
-    #[tokio::test(start_paused = true)]
-    async fn a_sealing_floor_covers_a_minority_copy_above_e_and_a_trim_does_not() {
-        let (world, identities) = world();
-        let db = world.db(7);
-        let writer = world.log(1);
-        let head = wake(&writer, &db, 1).await;
-        let segment = hot(&head);
-        let m = members(&segment);
+    // Reader opens ciphertext transparently and gets the matching ciphertext chain.
+    let reader = world.log(2);
+    let page = reader.read(&segment, Lsn(1), 10).await.unwrap();
+    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.records[0].1.bytes.as_ref(), secret);
+    assert_eq!(page.records[1].1.bytes.as_ref(), secret);
+    assert_eq!(page.chain, a1.chain);
+}
+
+/// §0.1: a writer rolls onto a fresh segment and fresh key `K_S` at least
+/// every `D_seg` (`segment_lifetime`). Once `D_seg` elapses, `needs_reseal`
+/// becomes true, `append` refuses `Expired`, and `reseal` installs a fresh
+/// segment with a distinct `K_S`.
+#[tokio::test(start_paused = true)]
+async fn writer_rolls_segment_and_key_every_d_seg() {
+    let mut world = World::new(Q);
+    world.config.segment_lifetime = Duration::from_secs(3600);
+    let db = world.db(61);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+    writer.append(&s1, Lsn(1), vec![rec(b"before")]).await.unwrap();
+    assert!(!writer.needs_reseal(s1.id));
+
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(writer.needs_reseal(s1.id));
+    assert_eq!(
+        writer.append(&s1, Lsn(2), vec![rec(b"too-late")]).await,
+        Err(LogError::Expired)
+    );
+
+    let rolled = writer.reseal(&db, None).await.unwrap();
+    let s2 = hot(&rolled);
+    assert_ne!(s2.id, s1.id);
+    assert_eq!(s2.genesis.base, Lsn(2));
+    assert!(!writer.needs_reseal(s2.id));
+    let a2 = writer.append(&s2, Lsn(2), vec![rec(b"after")]).await.unwrap();
+    assert_eq!(a2.end, Lsn(2));
+}
+
+/// §0.1 & §0.2: dropping a segment requires a verified `Checkpoint` with
+/// `through >= E(S)` on a fenced segment, deletes `K_S` first, and then asks
+/// keepers to drop bytes. Any missing/forged/insufficient checkpoint refuses
+/// and leaves `K_S` intact; after a valid drop, reads return `Punctured` even
+/// if a minority keeper kept stray ciphertext bytes.
+#[tokio::test(start_paused = true)]
+async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
+    let world = World::new(Q);
+    let db = world.db(62);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+    let a1 = writer.append(&s1, Lsn(1), vec![rec(b"one")]).await.unwrap();
+    let _a2 = writer.append(&s1, Lsn(2), vec![rec(b"two")]).await.unwrap();
+
+    // Flush checkpoint at 1 (below E(s1) = 2).
+    let root1 = Bytes::from_static(b"root@1");
+    let cp1 = writer
+        .checkpoint(&s1, Lsn(1), root_digest(&root1), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root1,
+        db.clone(),
+        Lsn(1),
+        a1.chain,
+        RootBasis::Checkpoint(Box::new(cp1.clone())),
+    );
+    // Flush checkpoint at 2 (covers E(s1) = 2).
+    let root2 = Bytes::from_static(b"root@2");
+    let cp2 = writer
+        .checkpoint(&s1, Lsn(2), root_digest(&root2), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root2,
+        db.clone(),
+        Lsn(2),
+        _a2.chain,
+        RootBasis::Checkpoint(Box::new(cp2.clone())),
+    );
+
+    // Active unfenced head segment cannot be dropped, even with cp2.
+    assert!(matches!(
+        writer.drop_segment(&s1, &cp2).await,
+        Err(LogError::Needed { .. })
+    ));
+
+    // Roll onto s2 so s1 is fenced with E(s1) = 2.
+    let _moved = writer.reseal(&db, Some(cp2.clone())).await.unwrap();
+
+    // Checkpoint with through < E(s1) refuses Needed and keeps K_S alive.
+    assert!(matches!(
+        writer.drop_segment(&s1, &cp1).await,
+        Err(LogError::Needed { .. })
+    ));
+    // Forged checkpoint (tampered chain) refuses InvalidBasis and keeps K_S alive.
+    let mut forged = cp2.clone();
+    forged.chain[0] ^= 1;
+    assert_eq!(
+        writer.drop_segment(&s1, &forged).await,
+        Err(LogError::InvalidBasis)
+    );
+    // Wrong db refuses InvalidBasis.
+    let mut wrong_db = cp2.clone();
+    wrong_db.db = world.db(999);
+    assert_eq!(
+        writer.drop_segment(&s1, &wrong_db).await,
+        Err(LogError::InvalidBasis)
+    );
+    // Still readable because K_S was untouched by refused drops.
+    let reader = world.log(2);
+    assert_eq!(reader.read(&s1, Lsn(1), 10).await.unwrap().records.len(), 2);
+
+    // Stop one keeper before drop so it retains stray ciphertext bytes!
+    let m = members(&s1);
+    world.keepers.stop(m[2]);
+
+    // Valid covering checkpoint succeeds: K_S is deleted, live keepers drop bytes.
+    writer.drop_segment(&s1, &cp2).await.unwrap();
+    // Restart the offline keeper that still holds stray ciphertext bytes.
+    world.keepers.restart(m[2]);
+    // Reading s1 refuses Punctured because K_S is gone, even with stray bytes on m[2]!
+    assert_eq!(reader.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
+}
+
+/// Final Decision (1): the writer ALSO rolls `K_S` at `max_segment_records`
+/// (`2^30` by default, AES-256-GCM random-nonce safety bound), in addition to `D_seg`.
+#[tokio::test(start_paused = true)]
+async fn writer_rolls_segment_and_key_at_max_segment_records() {
+    let mut world = World::new(Q);
+    world.config.max_segment_records = 3;
+    let db = world.db(63);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+
+    assert!(!writer.needs_reseal(s1.id));
+    writer
+        .append(&s1, Lsn(1), vec![rec(b"r1"), rec(b"r2")])
+        .await
+        .unwrap();
+    assert!(!writer.needs_reseal(s1.id));
+    // A batch that would exceed max_segment_records is refused before sealing.
+    assert_eq!(
         writer
-            .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
-            .await
-            .unwrap();
-        // Position 3 reaches m2 only.
-        world.keepers.cut(key(1), m[0], true);
-        world.keepers.cut(key(1), m[1], true);
-        assert!(writer.append(&segment, Lsn(3), vec![rec(b"c")]).await.is_err());
-        assert_eq!(world.keepers.state(m[2], segment.id).unwrap().accepted, Lsn(3));
-        world.keepers.cut(key(1), m[0], false);
-        world.keepers.cut(key(1), m[1], false);
-        // The writer trims through 2 (its root covers 2), then dies.
-        writer.trim(&segment, Lsn(2)).await.unwrap();
-        let on_m2 = floors_of(&world, segment.id, &[m[2]]);
-        assert!(on_m2.len() == 1 && !on_m2[0].seals() && on_m2[0].through == Lsn(2));
-        drop(writer);
-        let closed = manifests(&world, &identities, DAY);
-        let held_by_m2 = closed
-            .iter()
-            .find(|manifest| manifest.keeper == m[2])
-            .and_then(|manifest| manifest.entries.iter().find(|e| e.segment == segment.id))
-            .map(|e| e.held);
-        assert_eq!(held_by_m2, Some(Lsn(3)));
-        assert!(
-            !forgettable(&world, &identities, &closed, DAY),
-            "an ordinary trim at 2 does not cover m2's 3"
-        );
-        // The fence leaves m2 out, so E = 2.
-        tokio::time::sleep(Q * 2).await;
-        world.keepers.stop(m[2]);
-        let next = log(&world, &identities, 2);
-        let moved = next
-            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
-            .await
-            .unwrap();
-        world.keepers.restart(m[2]);
-        let successor = hot(&moved);
-        assert!(matches!(
-            successor.genesis.predecessor,
-            journal_contract::next::log::Predecessor::Segment { end: Lsn(2), .. }
-        ));
-        next.trim(&successor, Lsn(2)).await.unwrap();
-        let floors = floors_of(&world, segment.id, &m);
-        assert!(floors.iter().all(|f| f.seals() && f.through == Lsn(2)), "{floors:?}");
-        assert!(
-            forgettable(&world, &identities, &closed, DAY),
-            "the sealing floor covers m2's copy above E"
-        );
-    }
+            .append(&s1, Lsn(3), vec![rec(b"r3"), rec(b"r4")])
+            .await,
+        Err(LogError::Expired)
+    );
+    assert!(writer.needs_reseal(s1.id));
+
+    // Resealing installs a fresh segment with a fresh K_S and accepts new records.
+    let rolled = writer.reseal(&db, None).await.unwrap();
+    let s2 = hot(&rolled);
+    assert_ne!(s1.id, s2.id);
+    assert!(!writer.needs_reseal(s2.id));
+    writer
+        .append(&s2, Lsn(3), vec![rec(b"r3"), rec(b"r4"), rec(b"r5")])
+        .await
+        .unwrap();
+    assert!(writer.needs_reseal(s2.id));
+    assert_eq!(
+        writer.append(&s2, Lsn(6), vec![rec(b"r6")]).await,
+        Err(LogError::Expired)
+    );
+    let page = writer.read(&s2, Lsn(3), 10).await.unwrap();
+    assert_eq!(page.records.len(), 3);
+    assert_eq!(page.records[0].1.bytes, Bytes::from_static(b"r3"));
+    assert_eq!(page.records[2].1.bytes, Bytes::from_static(b"r5"));
 }

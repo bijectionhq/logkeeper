@@ -1603,29 +1603,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "journal-contract"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ring",
- "serde",
- "sha2 0.10.9",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "journal-history"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "journal-contract",
- "ring",
- "serde",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1643,8 +1620,8 @@ dependencies = [
  "aws-sdk-kms",
  "bytes",
  "futures",
- "journal-contract",
  "libc",
+ "logkeeper-contract",
  "object_store",
  "parking_lot",
  "ring",
@@ -1702,10 +1679,10 @@ dependencies = [
  "crc32fast",
  "fs2",
  "futures",
- "journal-contract",
- "journal-history",
  "keyhome",
  "libc",
+ "logkeeper-contract",
+ "logkeeper-history",
  "object_store",
  "parking_lot",
  "prost",
@@ -1722,6 +1699,30 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "logkeeper-contract"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "ring",
+ "serde",
+ "sha2 0.10.9",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "logkeeper-history"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "logkeeper-contract",
+ "ring",
+ "serde",
+ "sha2 0.10.9",
 ]
 
 [[package]]

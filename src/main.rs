@@ -5,8 +5,7 @@ use tokio::net::TcpListener;
 #[cfg(feature = "stream")]
 use tokio_util::sync::CancellationToken;
 
-const USAGE: &str = "Usage: logkeeper keeper --config FILE
-       logkeeper retire --bucket s3://BUCKET --cell CELL --keeper UUID --through DAY|all --evidence TEXT";
+const USAGE: &str = "Usage: logkeeper keeper --config FILE";
 const BUILD_REVISION: Option<&str> = option_env!("LOGKEEPER_BUILD_REVISION");
 
 fn build_revision() -> Result<&'static str, &'static str> {
@@ -73,56 +72,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         }
         return Ok(());
     }
-    #[cfg(feature = "stream")]
-    if args.first().is_some_and(|arg| arg == "retire") {
-        return retire(&args[1..]).await;
-    }
     Err(USAGE.into())
-}
-
-/// The operator path for a keeper whose disk is gone (SPEC r4 §2.9):
-/// publishes its retirement at `retire/<cell>/<keeper>` (operator role only), so its missing
-/// day manifests through `--through` no longer block the cell's epoch
-/// forget. `--through` is the day before it restarted empty, or `all` for
-/// a keeper gone for good.
-#[cfg(feature = "stream")]
-async fn retire(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use logkeeper::stream::log::hints::{Retirement, S3Hints, retire};
-    let mut flags = std::collections::HashMap::new();
-    for pair in args.chunks(2) {
-        let [flag, value] = pair else {
-            return Err(USAGE.into());
-        };
-        if flags.insert(flag.as_str(), value.as_str()).is_some() {
-            return Err(USAGE.into());
-        }
-    }
-    let flag = |name: &str| flags.get(name).copied().ok_or(USAGE);
-    if flags.len() != 5 {
-        return Err(USAGE.into());
-    }
-    let bucket = flag("--bucket")?
-        .strip_prefix("s3://")
-        .filter(|b| !b.is_empty() && !b.contains('/'))
-        .ok_or("--bucket must be s3://<bucket>")?;
-    let keeper = uuid::Uuid::parse_str(flag("--keeper")?)?;
-    let through = match flag("--through")? {
-        "all" => u32::MAX,
-        day => day.parse()?,
-    };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as u64;
-    let record = Retirement {
-        keeper: journal_contract::next::log::KeeperId(keeper.as_u128()),
-        through,
-        at_ms: now_ms,
-        evidence: flag("--evidence")?.to_owned(),
-    };
-    let store = S3Hints::from_env(bucket).await;
-    retire(&store, flag("--cell")?, &record, now_ms).await?;
-    println!("retired keeper {keeper} through {through}");
-    Ok(())
 }
 
 

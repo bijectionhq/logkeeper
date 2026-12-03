@@ -1,11 +1,11 @@
 [package]
-name = "journal-contract"
+name = "logkeeper-contract"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94.1"
 license = "MPL-2.0"
 publish = false
-description = "The Logkeeper log contract (SPEC r4): the whole interface a consumer sees"
+description = "The Logkeeper log contract (IDEAL §0): the whole interface a consumer sees"
 
 [features]
 conformance = []
@@ -13,6 +13,7 @@ serde = ["dep:serde", "bytes/serde"]
 
 [dependencies]
 bytes = "1"
+parking_lot = "0.12"
 ring = "0.17"
 sha2 = "0.10"
 zeroize = "1"

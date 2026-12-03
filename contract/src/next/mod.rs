@@ -1,25 +1,20 @@
-//! Record and identity types, and the r4 log API ([`log`]).
+//! Record and identity types, and the IDEAL §0 log API ([`log`]).
 
 use bytes::Bytes;
 use std::fmt;
 
-pub use crate::{BoxFuture, Lsn, MAX_APPEND_RECORDS, StreamId};
+pub use crate::{BoxFuture, Lsn, MAX_APPEND_RECORDS};
+pub use log::DbId;
 
 pub mod log;
-
-/// A journal's identity: the journal a `steward` certificate names
-/// (`urn:logkeeper:journal:<032x>`).
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JournalId(pub u128);
 
 /// SHA-256 of a node certificate's SubjectPublicKeyInfo. The transport derives
 /// it from the authenticated peer; no message carries it as proof.
 pub type KeyDigest = [u8; 32];
 
 /// A node's id: the UUID its certificate names in the
-/// `urn:logkeeper:node:<uuid>` SAN. Keepers record the claimer's node id
-/// as the writer's node; it is a redirect hint and decides nothing.
+/// `urn:logkeeper:node:<uuid>` SAN. Keepers record the writer's node id as a
+/// redirect hint that decides nothing.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u128);
@@ -90,14 +85,14 @@ pub struct Scope {
     pub pool: PoolId,
 }
 
-/// Where a forked database starts (SPEC §5.7): the parent, the parent
+/// Where a forked database starts: the parent database id, the parent
 /// position it was forked at, and the digest of the parent's top page
 /// (catalog root) at that position. RTDB carries it inside its opaque Cold
 /// root (`ForkRoot`); Logkeeper does not interpret it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForkBasis {
-    pub parent: StreamId,
+    pub parent: DbId,
     pub at: Lsn,
     /// The parent's top-page (catalog root) digest at `at`.
     pub image: [u8; 32],
@@ -115,11 +110,10 @@ impl ForkBasis {
     }
 }
 
-/// One record of an append (CONTRACT §5a). `masking` is one opaque bit the
-/// writer sets on records that change answers at older cuts; Logkeeper
-/// carries it in clear in the record's frame header, never learns what it
-/// means, and reports the highest masking position as `Head::End.last_masking` and
-/// `Query.last_masking` (`log`).
+/// One record of an append. `masking` is one opaque bit the writer sets on
+/// records that change answers at older cuts; Logkeeper carries it in clear in
+/// the record header, binds it into the leaf digest and AEAD AAD, never learns
+/// what it means, and reports the highest masking position in `Head` and `Query`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Record {

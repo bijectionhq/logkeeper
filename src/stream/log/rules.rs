@@ -16,7 +16,6 @@
 //! | K5 repair | [`seal_covers`], [`repair_keeps`] |
 //! | K6 trim, expiry | [`trim_floor`], [`expires`] |
 //! | K7 commit | [`commit_after`] |
-//! | K8 epoch forget | [`keeper_accounted`], [`entry_covered`], [`forget_admitted`] |
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
 
@@ -221,7 +220,7 @@ pub fn expires(
 
 // ---- K7: commit ----------------------------------------------------------
 
-/// K7: within a keeper incarnation, `commit_seen` never decreases (a
+/// K7: within a keeper process, `commit_seen` never decreases (a
 /// tombstone keeps it); after a restart it restarts at ≥ the max commit
 /// over replayed seals, since replay notes every stored seal through this
 /// rule. Beacon commits are not persisted, so a restart may lower it.
@@ -232,48 +231,6 @@ pub fn expires(
 ))]
 pub fn commit_after(seen: u64, offered: u64) -> u64 {
     if offered > seen { offered } else { seen }
-}
-
-// ---- K8: epoch forget --------------------------------------------------
-
-/// K8: a keeper is accounted for in the forget of `day`: it was born after
-/// `day` (it cannot hold a record of it), it published its coverage
-/// manifest of `day`, or it is retired through `day`.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (born > day || published || retired),
-    out && born <= day ==> published || retired,
-))]
-pub fn keeper_accounted(born: u32, day: u32, published: bool, retired: bool) -> bool {
-    born > day || published || retired
-}
-
-/// K8: a manifest entry `(S, held)` is covered: some keeper published a
-/// verified floor of `S` (`floor` is the highest), and either `floor ≥
-/// held`, or `sealed`: some verified floor of `S` proves `S` sealed at its
-/// `through` (a successor's, a node's from the parked head's basis, or the
-/// parking writer's), and by T1(c) nothing of a sealed segment above its
-/// end was committed. An ordinary writer trim never proves a seal, even at
-/// the segment's current end. A drop covers nothing.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (match floor { Some(f) => f >= held || sealed, None => false }),
-))]
-pub fn entry_covered(floor: Option<u64>, sealed: bool, held: u64) -> bool {
-    match floor {
-        Some(floor) => floor >= held || sealed,
-        None => false,
-    }
-}
-
-/// K8: `forget_epoch(day)` is admitted only when some hint exists, every
-/// keeper is accounted for ([`keeper_accounted`] of each), and every entry
-/// of the manifests of keepers not retired through `day` is covered
-/// ([`entry_covered`] of each). `hints::forget_admitted` folds the
-/// per-keeper and per-entry answers into `all_accounted` and `all_covered`.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (some_hint && all_accounted && all_covered),
-))]
-pub fn forget_admitted(some_hint: bool, all_accounted: bool, all_covered: bool) -> bool {
-    some_hint && all_accounted && all_covered
 }
 
 // ---- Q: query ------------------------------------------------------------
@@ -633,30 +590,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn k8_a_day_is_forgotten_only_when_every_keeper_and_entry_is_covered() {
-        let mut g = Gen::new(9);
-        for _ in 0..10_000 {
-            let (born, day) = (g.below(5) as u32, g.below(5) as u32);
-            let (published, retired) = (g.bool(), g.bool());
-            let accounted = keeper_accounted(born, day, published, retired);
-            assert_eq!(accounted, born > day || published || retired);
-            let held = g.below(10);
-            let floor = g.bool().then(|| g.below(10));
-            let sealed = g.bool();
-            assert_eq!(
-                entry_covered(floor, sealed, held),
-                floor.is_some_and(|f| f >= held || sealed)
-            );
-            assert!(!entry_covered(floor, false, held) || floor.is_some_and(|f| f >= held));
-        }
-        for bits in 0..8 {
-            let (h, a, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-            assert_eq!(forget_admitted(h, a, c), h && a && c);
-        }
-    }
-
-    /// Q against the SPEC r4 §2.5 table, over every quorum of two or three.
+    /// Q against the SPEC table, over every quorum of two or three.
     #[test]
     fn q_combination_is_the_spec_table() {
         let mut g = Gen::new(8);

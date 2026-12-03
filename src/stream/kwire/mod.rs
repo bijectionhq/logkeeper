@@ -6,8 +6,8 @@
 //! caller (key digest, cell, pool, node) from the authenticated mTLS peer.
 
 use bytes::Bytes;
-use journal_contract::BoxFuture;
-use journal_history::{
+use logkeeper_contract::BoxFuture;
+use logkeeper_history::{
     KeeperId,
     kernel::{IdentityId, NodeId},
 };

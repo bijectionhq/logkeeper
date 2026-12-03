@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use journal_contract::BoxFuture;
-use journal_contract::next::log::DbRef;
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::DbRef;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
@@ -160,7 +160,7 @@ mod s3 {
     use aws_sdk_s3::error::SdkError;
     use aws_sdk_s3::primitives::ByteStream;
     use bytes::Bytes;
-    use journal_contract::BoxFuture;
+    use logkeeper_contract::BoxFuture;
 
     use super::{Condition, RegisterError, RegisterStore, Tag};
 
@@ -271,7 +271,7 @@ mod s3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use journal_contract::next::log::{CellId, DbId, PoolId};
+    use logkeeper_contract::next::log::{CellId, DbId, PoolId};
 
     #[test]
     fn head_keys_shard_under_the_pool() {

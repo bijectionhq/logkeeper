@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use journal_contract::BoxFuture;
-use journal_contract::next::log::{
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::{
     CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
     identity::TestIdentities,
 };
@@ -196,25 +196,6 @@ impl MemoryKeepers {
         self.0.keepers.get(&keeper)?.lock().segments.state(segment)
     }
 
-    /// One keeper's manifest entries of `day` in `cell`: `(pool, segment,
-    /// last position held)` (`Segments::manifest`).
-    pub fn manifest(&self, keeper: KeeperId, cell: &str, day: u32) -> Vec<(String, SegmentId, journal_contract::next::log::Lsn)> {
-        self.0
-            .keepers
-            .get(&keeper)
-            .map(|k| k.lock().segments.manifest(cell, day))
-            .unwrap_or_default()
-    }
-
-    /// One keeper's floor seals.
-    pub fn floors(&self, keeper: KeeperId) -> Vec<super::keeper::SignedFloor> {
-        self.0
-            .keepers
-            .get(&keeper)
-            .map(|cell| cell.lock().segments.floors())
-            .unwrap_or_default()
-    }
-
     /// Every `(keeper, segment, state)` held.
     pub fn all(&self) -> Vec<(KeeperId, SegmentId, SegState)> {
         let mut out = Vec::new();
@@ -225,6 +206,15 @@ impl MemoryKeepers {
         }
         out.sort_by_key(|(k, s, _)| (*k, *s));
         out
+    }
+
+    /// Raw persisted events of `keeper` (for asserting keepers hold ciphertext only).
+    pub fn wal(&self, keeper: KeeperId) -> Vec<Event> {
+        self.0
+            .keepers
+            .get(&keeper)
+            .map(|cell| cell.lock().wal.clone())
+            .unwrap_or_default()
     }
 
     /// The database a segment belongs to, from any member's genesis.

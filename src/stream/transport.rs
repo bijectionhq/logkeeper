@@ -1,24 +1,16 @@
 //! The kernel wire over mutually authenticated TLS (ALPN `logkeeper/kernel/2`).
 //!
-//! Every node (database node, steward, repairer, keeper) holds one
-//! certificate whose URI SANs name it (IMPLEMENTATION §2.5):
+//! Every node (database node, repairer, keeper) holds one certificate whose
+//! URI SANs name it:
 //!
 //! - `urn:logkeeper:node:<uuid>`
 //! - `urn:logkeeper:cell:<cell>` and `urn:logkeeper:pool:<pool>`
-//! - `urn:logkeeper:role:<node|steward|repairer|keeper>`
-//! - optionally, and for `steward` only, `urn:logkeeper:journal:<032x>`
-//!
-//! A `steward` is the cell's reconciler (OD-SP11): it may claim `Custody`
-//! tenures on segments whose genesis names its cell. A steward whose
-//! certificate names a journal also writes that journal's own log, raises
-//! its keepers' create floors and requests forgetting.
+//! - `urn:logkeeper:role:<node|repairer|keeper>`
 //!
 //! The keeper derives the request's [`Caller`] from the authenticated peer
 //! certificate alone (`caller`); no message carries an identity as proof.
-//! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo,
-//! which is also every ballot's identity (`Transport::identity_id`), and
-//! `Caller.node` is the certificate's node UUID, which every ballot must
-//! carry (`Ballot::node`) and keepers report as `holder_node`.
+//! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo
+//! (`Transport::identity_id`), and `Caller.node` is the certificate's node UUID.
 //!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
 //! DNS deployments) and check that the answering certificate names the
@@ -34,12 +26,11 @@ use std::{
 };
 
 use futures::{StreamExt, stream::FuturesOrdered};
-use journal_contract::BoxFuture;
-use journal_history::{
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::SignKind;
+use logkeeper_history::{
     KeeperId,
-    kernel::{
-        Caller, CellId, IdentityId, JournalId, KeyDigest, NodeId, PoolId, Role, Scope,
-    },
+    kernel::{Caller, CellId, IdentityId, KeyDigest, NodeId, PoolId, Role, Scope},
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
@@ -123,8 +114,6 @@ pub enum CallerError {
     Duplicate(&'static str),
     /// A Logkeeper URI SAN has an invalid value, or an unknown kind.
     Invalid(&'static str),
-    /// A `journal` SAN on a non-pool certificate, or none on a pool one.
-    Journal,
 }
 
 impl fmt::Display for CallerError {
@@ -134,7 +123,6 @@ impl fmt::Display for CallerError {
             Self::Missing(kind) => write!(formatter, "missing urn:logkeeper:{kind} SAN"),
             Self::Duplicate(kind) => write!(formatter, "duplicate urn:logkeeper:{kind} SAN"),
             Self::Invalid(kind) => write!(formatter, "invalid urn:logkeeper:{kind} SAN"),
-            Self::Journal => formatter.write_str("a journal SAN belongs to steward certificates only"),
         }
     }
 }
@@ -175,7 +163,6 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
     let mut cell = None;
     let mut pool = None;
     let mut role = None;
-    let mut journal = None;
     for name in &san.value.general_names {
         let GeneralName::URI(uri) = name else {
             continue;
@@ -200,7 +187,6 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
                 PoolId::new(value).ok_or(CallerError::Invalid("pool"))?,
             )?,
             "role" => set(&mut role, "role", parse_role(value)?)?,
-            "journal" => set(&mut journal, "journal", parse_journal(value)?)?,
             _ => return Err(CallerError::Invalid("kind")),
         }
     }
@@ -210,16 +196,12 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
         cell: cell.ok_or(CallerError::Missing("cell"))?,
         pool: pool.ok_or(CallerError::Missing("pool"))?,
     };
-    if journal.is_some() && !matches!(role, Role::Steward) {
-        return Err(CallerError::Journal);
-    }
     Ok(Named {
         node,
         caller: Caller {
             key,
             role,
             scope,
-            journal,
             node: NodeId(node.0),
         },
     })
@@ -243,21 +225,10 @@ fn parse_node(value: &str) -> Result<KeeperId, CallerError> {
 fn parse_role(value: &str) -> Result<Role, CallerError> {
     match value {
         "node" => Ok(Role::Node),
-        "steward" => Ok(Role::Steward),
         "repairer" => Ok(Role::Repairer),
         "keeper" => Ok(Role::Keeper),
         _ => Err(CallerError::Invalid("role")),
     }
-}
-
-fn parse_journal(value: &str) -> Result<JournalId, CallerError> {
-    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(CallerError::Invalid("journal"));
-    }
-    u128::from_str_radix(value, 16)
-        .map(JournalId)
-        .map_err(|_| CallerError::Invalid("journal"))
 }
 
 /// This node's certificate chain, private key and trust anchors.
@@ -396,16 +367,16 @@ impl NodeIdentity {
 }
 
 impl crate::stream::log::identity::IdentitySigner for NodeIdentity {
-    fn keeper(&self) -> journal_contract::next::log::KeeperId {
-        journal_contract::next::log::KeeperId(self.named.node.0)
+    fn keeper(&self) -> logkeeper_contract::next::log::KeeperId {
+        logkeeper_contract::next::log::KeeperId(self.named.node.0)
     }
 
-    /// Signs `context ‖ message` with the certificate's private key, under
+    /// Signs `kind.context() ‖ bytes` with the certificate's private key, under
     /// the first TLS 1.3 scheme the key supports.
-    fn sign_identity(
+    fn sign(
         &self,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
     ) -> io::Result<crate::stream::log::identity::IdentitySignature> {
         let key = Self::provider()
             .key_provider
@@ -420,7 +391,7 @@ impl crate::stream::log::identity::IdentitySigner for NodeIdentity {
             ])
             .ok_or_else(|| invalid("the identity key signs no TLS 1.3 scheme"))?;
         let signature = signer
-            .sign(&crate::stream::log::identity::signed_message(context, message))
+            .sign(&crate::stream::log::identity::signed_message(kind, bytes))
             .map_err(display_error)?;
         Ok(crate::stream::log::identity::IdentitySignature {
             chain: self.chain.iter().map(|c| c.as_ref().to_vec()).collect(),
@@ -463,8 +434,8 @@ impl CaIdentityVerifier {
     fn signed(
         &self,
         at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &crate::stream::log::identity::IdentitySignature,
     ) -> Option<Named> {
         let (leaf, intermediates) = signature.chain.split_first()?;
@@ -481,7 +452,7 @@ impl CaIdentityVerifier {
         let named = named(&leaf).ok()?;
         let end_entity = webpki::EndEntityCert::try_from(&leaf).ok()?;
         let scheme = SignatureScheme::from(signature.scheme);
-        let message = crate::stream::log::identity::signed_message(context, message);
+        let message = crate::stream::log::identity::signed_message(kind, bytes);
         algorithms
             .mapping
             .iter()
@@ -499,27 +470,27 @@ impl CaIdentityVerifier {
 impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
     fn verify_identity(
         &self,
-        keeper: journal_contract::next::log::KeeperId,
+        keeper: logkeeper_contract::next::log::KeeperId,
         at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &crate::stream::log::identity::IdentitySignature,
     ) -> bool {
-        self.signed(at_ms, context, message, signature)
+        self.signed(at_ms, kind, bytes, signature)
             .is_some_and(|n| n.node.0 == keeper.0 && matches!(n.caller.role, Role::Keeper))
     }
 
     fn verify_node(
         &self,
-        node: journal_contract::next::log::KeeperId,
-        cell: &journal_contract::next::log::CellId,
-        pool: &journal_contract::next::log::PoolId,
+        node: logkeeper_contract::next::log::KeeperId,
+        cell: &logkeeper_contract::next::log::CellId,
+        pool: &logkeeper_contract::next::log::PoolId,
         at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &crate::stream::log::identity::IdentitySignature,
     ) -> bool {
-        self.signed(at_ms, context, message, signature).is_some_and(|n| {
+        self.signed(at_ms, kind, bytes, signature).is_some_and(|n| {
             n.node.0 == node.0
                 && matches!(n.caller.role, Role::Node)
                 && n.caller.scope.cell == *cell
@@ -905,176 +876,13 @@ pub struct Config {
     /// Most live segments held (`Full` beyond).
     #[serde(default = "default_capacity")]
     pub capacity: usize,
-    /// Keeper expiry (SPEC r4 §5.5): an empty segment with no append for
-    /// this long is dropped to a tombstone. Hours; at least 60 × `q`.
+    /// Keeper expiry: an empty segment with no append for this long is dropped
+    /// to a tombstone. Hours; at least 60 × `q`.
     #[serde(default = "default_expiry_secs")]
     pub segment_expiry_secs: u64,
-    /// Where the at-rest epoch keys come from: the storage domain's key
-    /// home (`{"key_home": {...}}`), or, for development only and chosen
-    /// by name, a local directory (`{"local_dev": DIR}`). A keeper without
-    /// it refuses to start.
-    #[serde(default)]
-    pub epoch_keys: Option<EpochKeysConfig>,
-    /// Advertise this keeper under `keeper/<cell>/` (SPEC r4 §5.1, §5.4),
-    /// with its epoch report, day manifests and trim floors, and forget
-    /// epochs whose every record is covered (§2.9, `forget_admitted`).
-    /// With it the keeper stores no record before its first hint is
-    /// published. Without it the keeper is reachable only through static
-    /// node configuration, never forgets an epoch, and is invisible to the
-    /// forget of keepers that advertise: a cell's keepers all advertise or
-    /// none does.
+    /// Advertise this keeper under `keeper/<cell>/` (liveness hints only).
     #[serde(default)]
     pub hints: Option<HintConfig>,
-}
-
-/// Where a keeper's at-rest epoch keys come from.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub enum EpochKeysConfig {
-    /// The storage domain's key home (`keyhome`): production. Needs the
-    /// `key-home` feature.
-    KeyHome(KeyHomeConfig),
-    /// `epoch::LocalEpochKeys` in this directory, off the data mount:
-    /// development only. The keys sit on the keeper's host (not L6).
-    LocalDev(PathBuf),
-}
-
-/// The storage domain's key home, as the Terraform output
-/// `multi_logkeeper` names it: two unversioned key buckets, each beside a
-/// replica of the domain's multi-Region KMS key, holding the keepers' epoch
-/// keys at `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>`.
-///
-/// The key home is named by the domain and keeps each cell's keys under
-/// `keys/<domain>/logkeeper/<cell>/`. The keeper serves its own cell (its
-/// certificate's `urn:logkeeper:cell`) and refuses every other
-/// (`epoch::DomainEpochKeys`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyHomeConfig {
-    /// The storage domain (`key_home_domain`).
-    pub key_home_domain: String,
-    /// The primary key bucket, in `kms_key_arn`'s region.
-    pub primary_bucket_name: String,
-    /// The secondary key bucket, in `kms_replica_arn`'s region.
-    pub secondary_bucket_name: String,
-    /// Must be `keys/<key_home_domain>/logkeeper/`: the keepers' prefix,
-    /// checked so a mismatched domain is refused at start.
-    pub key_prefix: String,
-    /// The domain KMS key that wraps the epoch keys.
-    pub kms_key_arn: String,
-    /// Its replica in the secondary bucket's region, which unwraps while
-    /// the primary's region is unavailable.
-    pub kms_replica_arn: String,
-}
-
-/// A KMS key ARN, `arn:<partition>:kms:<region>:<account>:key/<id>`: its
-/// region and its `key/<id>`.
-fn kms_arn<'a>(arn: &'a str, field: &str) -> io::Result<(&'a str, &'a str)> {
-    match arn.splitn(6, ':').collect::<Vec<_>>().as_slice() {
-        ["arn", partition, "kms", region, account, resource]
-            if !partition.is_empty()
-                && !region.is_empty()
-                && !account.is_empty()
-                && resource.len() > "key/".len()
-                && resource.starts_with("key/") =>
-        {
-            Ok((region, resource))
-        }
-        _ => Err(invalid(format!(
-            "epoch_keys.key_home.{field} must be a KMS key ARN naming its region: \
-             arn:<partition>:kms:<region>:<account>:key/<id>"
-        ))),
-    }
-}
-
-impl KeyHomeConfig {
-    /// The regions of the primary and the secondary key buckets, once the
-    /// section is consistent.
-    pub fn regions(&self) -> io::Result<(&str, &str)> {
-        let domain = &self.key_home_domain;
-        let one_segment = !domain.is_empty()
-            && domain != "."
-            && domain != ".."
-            && domain
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        if !one_segment {
-            return Err(invalid("epoch_keys.key_home.key_home_domain must be one path segment"));
-        }
-        if self.key_prefix != format!("keys/{domain}/logkeeper/") {
-            return Err(invalid(format!(
-                "epoch_keys.key_home.key_prefix {:?} is not keys/{domain}/logkeeper/",
-                self.key_prefix
-            )));
-        }
-        if self.primary_bucket_name.is_empty()
-            || self.secondary_bucket_name.is_empty()
-            || self.primary_bucket_name == self.secondary_bucket_name
-        {
-            return Err(invalid("epoch_keys.key_home needs two distinct key buckets"));
-        }
-        let (primary, key) = kms_arn(&self.kms_key_arn, "kms_key_arn")?;
-        let (secondary, replica) = kms_arn(&self.kms_replica_arn, "kms_replica_arn")?;
-        if key != replica {
-            return Err(invalid(
-                "epoch_keys.key_home.kms_replica_arn must name a replica of kms_key_arn (the same key/<id>)",
-            ));
-        }
-        Ok((primary, secondary))
-    }
-
-    /// The key home's `EpochKeys` for the keeper of `cell`: `keyhome`'s
-    /// `KeyHomeEpochKeys` over the two buckets and `AwsKms` on the key and
-    /// its replica with the domain context, behind `DomainEpochKeys`.
-    #[cfg(feature = "key-home")]
-    pub async fn open(
-        &self,
-        cell: &str,
-    ) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
-        use keyhome::{AwsKms, KeyBucket, KeyHome, KeyHomeEpochKeys, ObjectStoreBucket, Versioning};
-
-        let (primary_region, secondary_region) = self.regions()?;
-        let bucket = |name: &str, region: &str| -> io::Result<Arc<dyn KeyBucket>> {
-            let client = object_store::aws::AmazonS3Builder::from_env()
-                .with_bucket_name(name)
-                .with_region(region)
-                .build()
-                .map_err(|error| invalid(format!("the key bucket {name} does not open: {error}")))?;
-            // Terraform keeps both key buckets unversioned; object_store
-            // cannot tell, so the deployment declares it.
-            Ok(Arc::new(ObjectStoreBucket::new(name, Arc::new(client), Versioning::Unknown)))
-        };
-        let primary = bucket(&self.primary_bucket_name, primary_region)?;
-        let secondary = bucket(&self.secondary_bucket_name, secondary_region)?;
-        let home = KeyHome::open(&self.key_home_domain, primary, secondary)
-            .await
-            .map_err(|error| invalid(format!("the key home does not open: {error}")))?;
-        let client = |region: &str| {
-            let region = aws_config::Region::new(region.to_owned());
-            async move {
-                let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                    .region(region)
-                    .load()
-                    .await;
-                aws_sdk_kms::Client::new(&aws)
-            }
-        };
-        // Wraps under the primary key; unwraps through the replica while
-        // the primary's region is unavailable.
-        let kms = AwsKms::with_replica(
-            client(primary_region).await,
-            self.kms_key_arn.clone(),
-            client(secondary_region).await,
-            self.kms_replica_arn.clone(),
-            self.key_home_domain.clone(),
-        );
-        let keys = KeyHomeEpochKeys::new(Arc::new(home), Arc::new(kms));
-        Ok(Arc::new(crate::stream::log::epoch::DomainEpochKeys::new(
-            cell,
-            self.key_home_domain.clone(),
-            Arc::new(keys),
-        )))
-    }
 }
 
 /// Where and how a keeper advertises itself.
@@ -1109,58 +917,9 @@ impl Config {
         serde_json::from_slice(&std::fs::read(path)?).map_err(display_error)
     }
 
-    /// Open the segment store and serve the segment wire on `listener`
-    /// until `stop`, with the configured `epoch_keys`.
+    /// Open the segment store (ciphertext only, zero keys) and serve the
+    /// segment wire on `listener` until `stop`.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        let keys = self.epoch_keys().await?;
-        self.serve_with_keys(listener, stop, keys).await
-    }
-
-    /// The configured epoch keys. A config without `epoch_keys` is refused:
-    /// the local directory is had only by naming `local_dev`.
-    pub async fn epoch_keys(&self) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
-        match &self.epoch_keys {
-            None => Err(invalid(
-                "a keeper needs epoch_keys: {\"key_home\": {...}} in production, \
-                 or {\"local_dev\": DIR} for development",
-            )),
-            Some(EpochKeysConfig::LocalDev(dir)) => {
-                if dir.starts_with(&self.data) {
-                    return Err(invalid("epoch_keys.local_dev must not be under the data mount"));
-                }
-                Ok(Arc::new(crate::stream::log::epoch::LocalEpochKeys::new(dir)))
-            }
-            Some(EpochKeysConfig::KeyHome(home)) => self.key_home(home).await,
-        }
-    }
-
-    #[cfg(feature = "key-home")]
-    async fn key_home(
-        &self,
-        home: &KeyHomeConfig,
-    ) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
-        // The cell is the certificate's, the one serve_with_keys checks.
-        let identity = NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
-        home.open(&identity.caller().scope.cell.to_string()).await
-    }
-
-    #[cfg(not(feature = "key-home"))]
-    async fn key_home(
-        &self,
-        home: &KeyHomeConfig,
-    ) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
-        home.regions()?;
-        Err(invalid("epoch_keys.key_home needs a keeper built with the key-home feature"))
-    }
-
-    /// [`Config::serve`] with the cell's key home for the epoch keys.
-    pub async fn serve_with_keys(
-        self,
-        listener: TcpListener,
-        stop: CancellationToken,
-        keys: Arc<dyn crate::stream::log::epoch::EpochKeys>,
-    ) -> io::Result<()> {
-        use crate::stream::log::epoch::EpochCache;
         use crate::stream::log::store::StoreSettings;
         self.sync_mode.install();
         let identity =
@@ -1172,33 +931,20 @@ impl Config {
         if self.zone.is_empty() || self.zone.len() > usize::from(u8::MAX) {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
-        if crate::stream::log::hints::RESERVED.contains(&self.zone.as_str()) {
-            return Err(invalid("a keeper zone may not be manifest or floors"));
-        }
         let acceptor = identity.acceptor()?;
-        let keeper = journal_contract::next::log::KeeperId(id.0);
-        let cache = Arc::new(EpochCache::new(keys, keeper));
-        let segments = Arc::new(
-            SegmentStore::open(
-                &self.data.join("segments"),
-                StoreSettings {
-                    keeper,
-                    zone: self.zone.clone(),
-                    quiet_ms: self.quiet_ms,
-                    capacity: self.capacity,
-                    expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
-                    // Fence replies are signed with the keeper's TLS
-                    // identity, whose certificate names it (SPEC r4 §7.1).
-                    identity: Some(Arc::new(identity.clone())),
-                    // A genesis's predecessor is checked against the cell
-                    // CA (SPEC r4 §3.2).
-                    verifier: Some(Arc::new(identity.identity_verifier())),
-                    announce_first: self.hints.is_some(),
-                },
-                Arc::clone(&cache),
-            )
-            .await?,
-        );
+        let keeper = logkeeper_contract::next::log::KeeperId(id.0);
+        let segments = Arc::new(SegmentStore::open(
+            &self.data.join("segments"),
+            StoreSettings {
+                keeper,
+                zone: self.zone.clone(),
+                quiet_ms: self.quiet_ms,
+                capacity: self.capacity,
+                expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
+                identity: Some(Arc::new(identity.clone())),
+                verifier: Some(Arc::new(identity.identity_verifier())),
+            },
+        )?);
 
         let mut background = JoinSet::new();
         if let Some(hints) = self.hints.clone() {
@@ -1211,8 +957,6 @@ impl Config {
                 .to_owned();
             let store = S3Hints::from_env(bucket).await;
             let advertiser = Advertiser {
-                identity: Arc::new(identity.clone()),
-                verifier: Arc::new(identity.identity_verifier()),
                 cell: hints.cell,
                 keeper,
                 zone: self.zone.clone(),
@@ -1227,28 +971,10 @@ impl Config {
                 let period = Duration::from_millis(advertiser.ttl_ms / 3);
                 loop {
                     let now_ms = u64::try_from(crate::stream::log::store::wall_us() / 1000).unwrap_or(0);
-                    // A failed round is retried next period: hints and
-                    // forgetting are liveness only.
                     let _ = advertiser.round(&store, &segments, now_ms).await;
                     tokio::select! {
                         () = stop.cancelled() => return Ok::<_, io::Error>(()),
                         () = tokio::time::sleep(period) => {}
-                    }
-                }
-            });
-        }
-        {
-            // Plaintext in memory lives no longer than the keys (IDEAL §10).
-            let segments = Arc::clone(&segments);
-            let stop = stop.clone();
-            let lease = cache.lease();
-            background.spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = stop.cancelled() => return Ok::<_, io::Error>(()),
-                        () = tokio::time::sleep(lease) => {
-                            segments.revalidate().await;
-                        }
                     }
                 }
             });
@@ -1308,20 +1034,6 @@ fn render_metrics(segments: &SegmentStore) -> String {
         "Live segments this keeper holds.",
         segments.live() as u64,
     );
-    #[cfg(feature = "key-home")]
-    {
-        metrics::family(
-            &mut out,
-            keyhome::metrics::SECONDARY_REPAIR_STUCK_TOTAL,
-            "counter",
-            "Repairs of a corrupt secondary key-home copy the secondary bucket refused; each needs an operator.",
-        );
-        out.push_str(&format!(
-            "{} {}\n",
-            keyhome::metrics::SECONDARY_REPAIR_STUCK_TOTAL,
-            keyhome::metrics::secondary_repair_stuck()
-        ));
-    }
     out
 }
 
@@ -1408,17 +1120,10 @@ pub(crate) async fn answer_segment(
         cell: caller.scope.cell.clone(),
         pool: caller.scope.pool.clone(),
     };
-    let sealer = match store.sealer(&request).await {
-        Ok(sealer) => sealer,
-        // No key, nothing stored: answer nothing; the writer retries.
-        Err(error) => return Err(TransportError::Protocol(error.to_string())),
-    };
-    match tokio::task::spawn_blocking(move || store.step_sealed(&caller, request, sealer)).await {
+    match tokio::task::spawn_blocking(move || store.step(&caller, request)).await {
         Ok(Ok(reply)) => Ok(Reply::Segment {
             body: wire::encode_reply(&reply).into(),
         }),
-        // Not known to be persisted: answer nothing (the connection
-        // closes); the caller sees an unknown outcome and retries.
         Ok(Err(error)) => Err(TransportError::Protocol(error.to_string())),
         Err(error) => Err(TransportError::Protocol(error.to_string())),
     }
@@ -1478,35 +1183,32 @@ mod identity_tests {
         let (issuer, roots) = ca();
         let one = keeper(&issuer, &roots, 1, "keeper");
         let verifier = one.identity_verifier();
-        let k1 = journal_contract::next::log::KeeperId(1);
-        let k2 = journal_contract::next::log::KeeperId(2);
+        let k1 = logkeeper_contract::next::log::KeeperId(1);
+        let k2 = logkeeper_contract::next::log::KeeperId(2);
         assert_eq!(IdentitySigner::keeper(&one), k1);
-        let signature = one.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
+        let signature = one.sign(SignKind::Fenced, b"m").unwrap();
         let now = now_ms();
-        assert!(verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &signature));
-        assert!(!verifier.verify_identity(k2, now, b"logkeeper/manifest/v1\0", b"m", &signature));
-        assert!(!verifier.verify_identity(k1, now, b"logkeeper/other/v1\0", b"m", &signature));
-        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"n", &signature));
+        assert!(verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &signature));
+        assert!(!verifier.verify_identity(k2, now, SignKind::Fenced, b"m", &signature));
+        assert!(!verifier.verify_identity(k1, now, SignKind::Attestation, b"m", &signature));
+        assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"n", &signature));
         let mut tampered = signature.clone();
         let last = tampered.signature.len() - 1;
         tampered.signature[last] ^= 1;
-        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &tampered));
+        assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &tampered));
         // Another CA's keeper, or a non-keeper role, does not count.
         let (other_issuer, other_roots) = ca();
         let stranger = keeper(&other_issuer, &other_roots, 1, "keeper");
-        let foreign = stranger.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
-        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &foreign));
+        let foreign = stranger.sign(SignKind::Fenced, b"m").unwrap();
+        assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &foreign));
         let node = keeper(&issuer, &roots, 1, "node");
-        let by_node = node.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
-        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &by_node));
+        let by_node = node.sign(SignKind::Fenced, b"m").unwrap();
+        assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &by_node));
     }
-    /// Fence replies are signed with the keeper's TLS identity and checked
-    /// against the cell CA at their signed time. After the keeper renews
-    /// its certificate under a new key, a certificate of replies signed
-    /// before still verifies, and so does a proof over it.
+
     #[test]
     fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
-        use journal_contract::next::log::{
+        use logkeeper_contract::next::log::{
             CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Lsn, Member, NodeId,
             PoolId, Predecessor, SegmentGenesis, SegmentRef, SignedFenced, chain_base,
         };
@@ -1568,130 +1270,5 @@ mod identity_tests {
             };
             assert!(forged.check(&segment, &verifier).is_err());
         }
-    }
-}
-
-#[cfg(test)]
-mod epoch_keys_config_tests {
-    use super::*;
-
-    fn config(epoch_keys: serde_json::Value) -> serde_json::Result<Config> {
-        let mut json = serde_json::json!({
-            "keeper": "00000000-0000-0000-0000-000000000001",
-            "listen": "127.0.0.1:0",
-            "data": "/var/lib/logkeeper/data",
-            "zone": "a",
-            "certificate": "/nonexistent/certificate.pem",
-            "private_key": "/nonexistent/private-key.pem",
-            "ca": "/nonexistent/ca.pem",
-            "quiet_ms": 1000,
-        });
-        if !epoch_keys.is_null() {
-            json["epoch_keys"] = epoch_keys;
-        }
-        serde_json::from_value(json)
-    }
-
-    /// As the Terraform output `multi_logkeeper` names them.
-    fn key_home() -> serde_json::Value {
-        serde_json::json!({ "key_home": {
-            "key_home_domain": "prod-eu",
-            "primary_bucket_name": "rtdb-keys-1-eu-west-1",
-            "secondary_bucket_name": "rtdb-keys-1-eu-central-1",
-            "key_prefix": "keys/prod-eu/logkeeper/",
-            "kms_key_arn": "arn:aws:kms:eu-west-1:111122223333:key/mrk-0123",
-            "kms_replica_arn": "arn:aws:kms:eu-central-1:111122223333:key/mrk-0123",
-        }})
-    }
-
-    fn section(edit: impl FnOnce(&mut serde_json::Value)) -> KeyHomeConfig {
-        let mut json = key_home();
-        edit(&mut json["key_home"]);
-        match config(json).unwrap().epoch_keys {
-            Some(EpochKeysConfig::KeyHome(home)) => home,
-            other => panic!("not a key home: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_key_home_section_reads_the_terraform_output_and_its_bucket_regions() {
-        let home = section(|_| {});
-        assert_eq!(home.regions().unwrap(), ("eu-west-1", "eu-central-1"));
-    }
-
-    #[test]
-    fn an_inconsistent_key_home_section_is_refused() {
-        let refused = [
-            section(|h| h["key_prefix"] = "keys/other/logkeeper/".into()),
-            section(|h| h["key_home_domain"] = "a/b".into()),
-            section(|h| {
-                h["key_home_domain"] = "".into();
-                h["key_prefix"] = "keys//logkeeper/".into();
-            }),
-            section(|h| h["secondary_bucket_name"] = "rtdb-keys-1-eu-west-1".into()),
-            section(|h| h["kms_key_arn"] = "mrk-0123".into()),
-            section(|h| {
-                h["kms_replica_arn"] = "arn:aws:kms:eu-central-1:111122223333:key/mrk-9999".into();
-            }),
-        ];
-        for home in refused {
-            assert!(home.regions().is_err(), "{home:?}");
-        }
-        let mut unknown = key_home();
-        unknown["key_home"]["bucket"] = "x".into();
-        assert!(config(unknown).is_err(), "unknown fields are refused");
-    }
-
-    #[test]
-    fn local_epoch_keys_are_chosen_by_name_only() {
-        assert_eq!(
-            config(serde_json::json!({ "local_dev": "/var/lib/logkeeper/epoch-keys" }))
-                .unwrap()
-                .epoch_keys,
-            Some(EpochKeysConfig::LocalDev("/var/lib/logkeeper/epoch-keys".into()))
-        );
-        assert!(
-            config(serde_json::json!("/var/lib/logkeeper/epoch-keys")).is_err(),
-            "a bare directory no longer reads as local keys"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_keeper_without_epoch_keys_or_with_local_keys_on_the_data_mount_refuses_to_start() {
-        let none = config(serde_json::Value::Null).unwrap();
-        assert!(none.epoch_keys().await.is_err());
-        let on_data = config(serde_json::json!({ "local_dev": "/var/lib/logkeeper/data/keys" })).unwrap();
-        assert!(on_data.epoch_keys().await.is_err());
-        let local = config(serde_json::json!({ "local_dev": "/var/lib/logkeeper/epoch-keys" })).unwrap();
-        assert!(local.epoch_keys().await.is_ok());
-    }
-
-    #[cfg(not(feature = "key-home"))]
-    #[tokio::test]
-    async fn a_key_home_without_the_feature_refuses_to_start() {
-        let home = config(key_home()).unwrap();
-        let error = home.epoch_keys().await.err().unwrap();
-        assert!(error.to_string().contains("key-home feature"), "{error}");
-    }
-
-    #[cfg(feature = "key-home")]
-    #[tokio::test]
-    async fn a_key_home_opens_only_with_the_keepers_certificate() {
-        // The cell comes from the certificate, which is missing here.
-        assert!(config(key_home()).unwrap().epoch_keys().await.is_err());
-    }
-
-    #[cfg(feature = "key-home")]
-    #[tokio::test]
-    async fn an_opened_key_home_refuses_a_scope_of_another_cell_before_any_request() {
-        use crate::stream::log::epoch::{EpochKeyError, EpochScope};
-        // Opening reaches neither S3 nor KMS: the buckets declare their
-        // versioning and the clients connect on first use.
-        let keys = section(|_| {}).open("c").await.unwrap();
-        let other = EpochScope {
-            cell: "prod-eu".into(),
-            pool: "p".into(),
-        };
-        assert!(matches!(keys.epoch_key(&other, 7).await, Err(EpochKeyError::Invalid(_))));
     }
 }

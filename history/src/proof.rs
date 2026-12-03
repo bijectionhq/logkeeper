@@ -1,74 +1,54 @@
-//! History proofs (r4): a record is in a database's history, checked
-//! against the current head (CONTRACT §8, "History proofs (r4)").
+//! History proofs (`IDEAL.md` §0.2, Design Partner Ruling 1): a record is in a
+//! database's history, checked against its current head.
 //!
-//! **The anchor** is the head register, read by a strongly consistent GET:
-//! - `Hot`: its genesis, and through it the predecessor links back;
-//! - `Cold`: the root, which carries the chain digest at `through`;
-//! - `End` with a root: `end` and the root's chain digest.
-//!
-//! **The walk.** Each genesis names its predecessor: `Segment{id, end, chain,
-//! seal, fence}` or `Root{through, chain}`. A segment id is the digest of
-//! its genesis, so a verifier holding the head's genesis authenticates every
-//! older genesis by walking these links. Each `Segment` link's `end` and
-//! `chain` must be its fence certificate's: a quorum of the old segment's
-//! members signed `accepted = end` at the max, with that chain. A `Cold` or
-//! `End` head's root basis ([`journal_contract::next::log::RootBasis`]) is
-//! checked against its `through` and `chain` (`Head::check_basis`), and so
-//! is every `Predecessor::Root` the proof relies on: a stripped or orphan
-//! root is refused.
-//!
-//! **A proof of the record at `p` in segment `S` is valid iff:**
-//! - (a) its chain digest is covered by a batch seal of `S`'s writer: the
-//!   chain steps from `p` reach the seal's `last` with the seal's `chain`,
-//!   and the seal verifies under `S`'s genesis `segment_key` (the key the
-//!   writer `genesis.writer` made for `S`); and
-//! - (b) either [`Anchor::Segment`]: the walk from the head reaches `S`, and
-//!   `p` is committed: `p ≤ E(S)` when `S` is not the head's own segment;
-//!   when it is, `p ≤ seal.commit` (the writer's commit index when it
-//!   signed), or `p ≤ E(S)` by a quorum fence certificate of `S` the proof
-//!   carries once `S` is fenced; or [`Anchor::Root`]:
-//!   the walk from the head reaches a root (the head's own `Cold`/`End`
-//!   root, or a `Predecessor::Root` on the walk), `p ≤ through`, and the
-//!   chain from `p` reaches the root's chain at `through`. A root the head
-//!   does not reach (a losing parker's, or one abandoned before its CAS)
-//!   vouches for nothing.
-//!
-//! The chain runs on across segments: a segment's chain starts at
-//! `chain_base(id)`, and the id commits to the predecessor's chain at its
-//! end. So a record below a root, in any older segment, reaches the root's
-//! chain through [`Step::Genesis`] hops.
+//! - **Anchor:** the newest [`Checkpoint`] reachable from the head (for
+//!   [`Anchor::Root`]), or a segment reachable along the head's predecessor
+//!   walk (for [`Anchor::Segment`]).
+//! - **Own records (`segment.db == db`):** the chain steps extend from
+//!   `position` through `seal` to the anchor's `(through, chain)` (crossing
+//!   segments of `db` via [`Step::Genesis`]).
+//! - **Inherited records (`segment.db != db`, Ruling 1):** a fork child starts
+//!   a fresh chain seeded by `fork_chain(parent, cap)`. The cap is only a read
+//!   filter, so inherited records are proved directly through the parent
+//!   checkpoint with `position <= cap`, descending only across fork boundaries
+//!   up to [`D_FORK`] = 8.
 
-use journal_contract::next::log::{
-    BatchSeal, DbRef, Digest32, FenceCertificate, ForkFrom, Head, IdentityVerifier, Lsn, Predecessor, Record, RootBasis,
-    SegmentGenesis, SegmentId, SegmentRef, chain_base, leaf_digest, root_digest,
+use logkeeper_contract::next::log::{
+    BATCH_SEAL_BYTES, BatchSeal, Checkpoint, DbRef, Digest32, DurablePoint, FenceCertificate, Head,
+    IdentityVerifier, LogError, Lsn, Predecessor, Record, RootBasis, SegmentGenesis, SegmentId,
+    SegmentRef, SignKind, chain_base, leaf_digest,
 };
 use sha2::{Digest as _, Sha256};
 
 use crate::verify_signature;
 
-/// The tag of [`InclusionProof::bytes`].
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v11\0";
+/// The tag of [`InclusionProof::bytes`] (bumped for IDEAL §0).
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v12\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
 
-/// A record's leaf digest, the chain's leaf (CONTRACT §2):
-/// `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖ bytes)`.
+/// Most fork boundaries a proof may descend (`D_fork`).
+pub const D_FORK: usize = 8;
+
+/// Re-exported from `logkeeper-contract`.
+pub use logkeeper_contract::next::log::{FetchedRoot, NoRoots, RootFetch};
+
+/// A record's leaf digest: plain `SHA-256` over the sealed record bytes
+/// (`ciphertext_leaf(&record.bytes)`).
 pub fn record_digest(record: &Record) -> Digest32 {
     leaf_digest(record)
 }
 
-/// One step of a chain after the proven record.
+/// One step of a chain after the proven record (within one database).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Step {
-    /// The next record's leaf digest: `chain(q) = SHA-256(chain(q − 1) ‖ leaf)`.
+    /// The next record's leaf digest: `chain(q) = SHA-256(chain(q - 1) ‖ leaf)`.
     Leaf(Digest32),
-    /// The next segment of the history, whose predecessor ends exactly at
-    /// the current position with the current chain digest (a
-    /// `Predecessor::Segment` of the current segment, or a
-    /// `Predecessor::Root` there). The chain continues at its
-    /// `chain_base(id)`. Only an [`Anchor::Root`] proof crosses segments.
+    /// The next segment of the same database, whose predecessor ends at the
+    /// current position with the current chain digest. The chain continues at
+    /// `chain_base(id)`.
     Genesis(Box<SegmentGenesis>),
 }
 
@@ -76,84 +56,53 @@ pub enum Step {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
-    /// The walk from the head ends at the record's segment.
+    /// The walk from a Hot head reaches the record's segment.
     Segment,
-    /// The walk from the head ends at a root, and the steps reach its chain
-    /// at its `through`.
+    /// Anchored on the newest verified checkpoint / root reachable from the head.
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v11`).
+/// A record's inclusion proof (format `logkeeper/proof/v12`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
-    /// The record's position.
     pub position: Lsn,
+    /// Ciphertext record as stored on keepers (leaf = SHA-256 over ciphertext).
     pub record: Record,
-    /// The genesis of the segment `S` that holds the record.
+    /// Genesis of the segment `S` holding the record.
     pub segment: SegmentGenesis,
-    /// `S`'s chain digest at `position − 1`.
+    /// `S`'s chain digest at `position - 1`.
     pub before: Digest32,
-    /// The chain after the record, at least to `seal.last`, and for
-    /// [`Anchor::Root`] on to the root's `through`.
+    /// Chain steps from `position` to `seal.last` and (for `Anchor::Root`) on
+    /// to the anchor's `(through, chain)`.
     pub steps: Vec<Step>,
-    /// `S`'s writer's seal of a batch ending at or after `position`.
+    /// `S`'s writer's batch seal (`SignKind::Batch`) covering `position`.
     pub seal: BatchSeal,
-    /// The geneses the walk reads below the head's segment, newest first:
-    /// each one's id is the previous one's `Predecessor::Segment.id`
-    /// (the first's is the head genesis's). Empty when the anchor is the
-    /// head's own segment or root.
+    /// Geneses walked from the head (or from a checkpoint's `SegmentHeader`
+    /// down to a fork boundary when descending across a woken-and-parked fork
+    /// child).
     pub walk: Vec<SegmentGenesis>,
     pub anchor: Anchor,
-    /// A quorum fence certificate of `S`, for a record of the head's own
-    /// segment above `seal.commit` once `S` is fenced: `p ≤ E(S)`, its max
-    /// `accepted`. `None` otherwise.
+    /// Optional quorum fence certificate of `S` for a record of the head's own
+    /// segment above `seal.commit` once `S` is fenced.
     pub fence: Option<FenceCertificate>,
 }
 
 /// Why a proof was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProofError {
-    /// Malformed canonical bytes.
     Encoding,
-    /// A genesis of the proof belongs to another database or is malformed.
     Genesis,
-    /// The seal's signature does not verify under the segment's key: a
-    /// forged seal, or another writer's.
     Seal,
-    /// The steps do not reach the seal's chain or the root's chain, or a
-    /// position is out of order.
     Chain,
-    /// A walk link does not match: the record's segment, or the root, is not
-    /// reachable from the head.
     Unreachable,
-    /// The record is past its segment's recorded end `E`.
     BeyondEnd,
-    /// The record of the head's own segment is not shown committed: above
-    /// the seal's `commit`, and no quorum fence certificate of the segment
-    /// reaches it.
     Uncommitted,
-    /// A root's basis does not hold: a stripped basis, a re-root or fork
-    /// whose `through` or `chain` is not its previous root's with the
-    /// folded leaves on, an `End` whose `lost` disagrees with its basis or
-    /// whose loss evidence does not cover a lost quorum, or a park's basis
-    /// that names another segment.
     Basis,
-    /// A recorded end's fence certificate does not hold: a forged or
-    /// outside keeper signature, fewer than a quorum, or an `E` or chain
-    /// other than the certificate's.
     Fence,
-    /// The head has no anchor for this proof (`End` without a root, or a
-    /// root anchor that the walk does not end at).
     NoAnchor,
-    /// A fork's parent root does not match what the fork states (its
-    /// digest, `through`, chain or basis), or more than [`D_FORK`] forks.
     ForkParent,
-    /// The record is inherited through a fork and the parent root could not
-    /// be fetched ([`RootFetch`]).
     RootUnavailable,
-    /// The record is below the caller's read floor (`verify_with`'s
-    /// `floor`): outside the history window, not provable.
     HistoryWindow,
 }
 
@@ -165,13 +114,13 @@ impl std::fmt::Display for ProofError {
             Self::Seal => "the batch seal does not verify under the segment's key",
             Self::Chain => "the chain does not reach the anchor's digest",
             Self::Unreachable => "the segment is not reachable from the head",
-            Self::BeyondEnd => "the record is past its segment's recorded end",
+            Self::BeyondEnd => "the record is past its segment's recorded end or fork cap",
             Self::Uncommitted => "the record is not shown committed",
-            Self::Basis => "a root's basis does not hold",
+            Self::Basis => "a root's basis or checkpoint does not hold",
             Self::Fence => "a recorded end's fence certificate does not hold",
             Self::NoAnchor => "the head has no anchor for this proof",
-            Self::ForkParent => "a fork's parent root is not the one it states",
-            Self::RootUnavailable => "the parent root of an inherited record is unavailable",
+            Self::ForkParent => "a fork's parent checkpoint does not match or exceeds D_FORK",
+            Self::RootUnavailable => "a checkpoint's root object is unavailable",
             Self::HistoryWindow => "the record is below the caller's read floor",
         })
     }
@@ -195,116 +144,203 @@ pub fn leaf_steps<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<Step
         .collect()
 }
 
-fn step(chain: &Digest32, leaf: &Digest32) -> Digest32 {
+fn step_chain(chain: &Digest32, leaf: &Digest32) -> Digest32 {
     let mut hasher = Sha256::new();
     hasher.update(chain);
     hasher.update(leaf);
     hasher.finalize().into()
 }
 
-/// A root the anchor may name: its `through`, its chain digest there and
-/// its basis.
-#[derive(Clone, Copy)]
-struct RootAt<'a> {
+/// A verified root/checkpoint anchor for one database.
+struct RootAnchor {
+    db: DbRef,
     through: Lsn,
     chain: Digest32,
-    /// `None` for a checkpoint (a flush root a link carries).
-    basis: Option<&'a RootBasis>,
+    basis: RootBasis,
 }
 
-/// Most fork links a proof follows to the parent root an inherited record
-/// is under (`D_fork`).
-pub const D_FORK: usize = 8;
+fn map_checkpoint_err(err: impl Into<LogError>, fork: bool) -> ProofError {
+    match err.into() {
+        LogError::RootUnavailable => ProofError::RootUnavailable,
+        LogError::InvalidFence => ProofError::Fence,
+        LogError::ForkParent => ProofError::ForkParent,
+        _ if fork => ProofError::ForkParent,
+        _ => ProofError::Basis,
+    }
+}
 
-/// The parent-root hook and what it returns live in the contract (`Log`
-/// checks forks through them too); re-exported here.
-pub use journal_contract::next::log::{FetchedRoot, NoRoots, RootFetch};
-
-/// A root's `through` and its chain there: what a proof's chain must reach.
-type Anchored = (Lsn, Digest32);
-
-/// The anchor of an inherited record at `p` under the anchor root's
-/// `basis`: the parent root the first `Fork` covering `p` names (`p ≤ cap`;
-/// `BeyondEnd` above it), with the parent database. Re-roots covering `p`
-/// are followed to reach it. That root is verified, not hopped below: a
-/// `ForkFrom::Root` is fetched and must be the one the fork names (the
-/// parent's, its digest, `through`, chain and basis; `RootUnavailable`
-/// without it), a `ForkFrom::Flush` is proved by the parent writer's
-/// durable seal, and its fetch is a cross-check when the hook has it. The
-/// record's chain then extends to that root (crossing into an older
-/// database only at a fork boundary in the steps). At most [`D_FORK`] forks
-/// nest in the basis (`ForkParent`).
-fn inherited_anchor(
-    basis: &RootBasis,
-    position: Lsn,
+fn verify_checkpoint_anchor(
+    cp: &Checkpoint,
+    verifier: &dyn IdentityVerifier,
     roots: &dyn RootFetch,
-) -> Result<(DbRef, Anchored), ProofError> {
-    let mut current = basis;
-    loop {
-        current = match current {
-            RootBasis::Reroot { prev } if position <= prev.through => &prev.basis,
-            RootBasis::Fork { cap, .. } if position > *cap => return Err(ProofError::BeyondEnd),
-            RootBasis::Fork { parent, from, .. } => {
-                if fork_depth(current) > D_FORK {
+    fork: bool,
+) -> Result<RootAnchor, ProofError> {
+    let fetched = cp
+        .verify(verifier, roots)
+        .map_err(|e| map_checkpoint_err(e, fork))?;
+    Ok(RootAnchor {
+        db: cp.db.clone(),
+        through: cp.through,
+        chain: cp.chain,
+        basis: fetched.basis,
+    })
+}
+
+/// Walks `walk` starting from `start` (a genesis whose id is already
+/// authenticated) along `Predecessor::Segment` links, checking every link's
+/// quorum fence certificate, returning the final genesis and its recorded end
+/// (or `None` if `walk` was empty).
+fn walk_segments<'a>(
+    db: &DbRef,
+    start: &'a SegmentGenesis,
+    walk: &'a [SegmentGenesis],
+    verifier: &dyn IdentityVerifier,
+) -> Result<(&'a SegmentGenesis, Option<Lsn>), ProofError> {
+    let mut current = start;
+    let mut end = None;
+    for genesis in walk {
+        let Predecessor::Segment {
+            id,
+            base,
+            end: e,
+            chain,
+            fence,
+            ..
+        } = &current.predecessor
+        else {
+            return Err(ProofError::Unreachable);
+        };
+        if genesis.id() != *id || genesis.base != *base {
+            return Err(ProofError::Unreachable);
+        }
+        if genesis.db != *db {
+            return Err(ProofError::Genesis);
+        }
+        fenced(fence, genesis, *e, chain, verifier)?;
+        end = Some(*e);
+        current = genesis;
+    }
+    Ok((current, end))
+}
+
+/// Descends from `start` across fork boundaries (bounded by `D_FORK`) until
+/// reaching an anchor belonging to `target_db`.
+///
+/// If a database woke and parked after forking (so its newest root has
+/// `RootBasis::Checkpoint(cp)` rather than `RootBasis::Fork`), `walk_cursor`
+/// supplies the geneses from `cp.genesis()` down to its `Predecessor::Root`
+/// carrying `RootBasis::Fork`.
+fn descend_forks(
+    start: RootAnchor,
+    target_db: &DbRef,
+    position: Lsn,
+    walk: &[SegmentGenesis],
+    walk_pos: &mut usize,
+    verifier: &dyn IdentityVerifier,
+    roots: &dyn RootFetch,
+) -> Result<RootAnchor, ProofError> {
+    let mut current = start;
+    let mut forks = 0usize;
+    while current.db != *target_db {
+        match current.basis {
+            RootBasis::Fork { parent, cap } => {
+                if position > cap {
+                    return Err(ProofError::BeyondEnd);
+                }
+                forks += 1;
+                if forks > D_FORK {
                     return Err(ProofError::ForkParent);
                 }
-                let (through, chain) = from.at();
-                let (digest, required) = match from {
-                    ForkFrom::Root(prev) => (prev.root, true),
-                    ForkFrom::Flush { durable, .. } => (durable.root, false),
-                };
-                match roots.fetch_root(parent, &digest) {
-                    Some(fetched) => {
-                        let same_basis = match from {
-                            ForkFrom::Root(prev) => fetched.basis == prev.basis,
-                            ForkFrom::Flush { .. } => true,
-                        };
-                        if fetched.db != *parent
-                            || root_digest(&fetched.bytes) != digest
-                            || fetched.through != through
-                            || fetched.chain != chain
-                            || !same_basis
-                        {
-                            return Err(ProofError::ForkParent);
+                current = verify_checkpoint_anchor(&parent, verifier, roots, true)?;
+            }
+            RootBasis::Lost {
+                durable: DurablePoint::Fork { parent, cap },
+                ..
+            } => {
+                if position > cap {
+                    return Err(ProofError::BeyondEnd);
+                }
+                forks += 1;
+                if forks > D_FORK {
+                    return Err(ProofError::ForkParent);
+                }
+                current = verify_checkpoint_anchor(&parent, verifier, roots, true)?;
+            }
+            RootBasis::Reroot { prev, .. } => {
+                if position > prev.through {
+                    return Err(ProofError::Genesis);
+                }
+                current = verify_checkpoint_anchor(&prev, verifier, roots, false)?;
+            }
+            RootBasis::Checkpoint(cp)
+            | RootBasis::Lost {
+                durable: DurablePoint::Checkpoint(cp),
+                ..
+            } => {
+                // `current.db` woke after forking and later produced `cp`.
+                // Consume geneses from `walk` starting at `cp.genesis().id()`
+                // until we reach a `Predecessor::Root` or `Predecessor::Checkpoint`.
+                let first = walk.get(*walk_pos).ok_or(ProofError::Unreachable)?;
+                if first.db != current.db || first.id() != cp.genesis().id() {
+                    return Err(ProofError::Unreachable);
+                }
+                *walk_pos += 1;
+                let mut cur_gen = first;
+                loop {
+                    match &cur_gen.predecessor {
+                        Predecessor::Segment {
+                            id,
+                            base,
+                            end,
+                            chain,
+                            fence,
+                            ..
+                        } => {
+                            let next_gen = walk.get(*walk_pos).ok_or(ProofError::Unreachable)?;
+                            if next_gen.id() != *id
+                                || next_gen.base != *base
+                                || next_gen.db != current.db
+                            {
+                                return Err(ProofError::Unreachable);
+                            }
+                            fenced(fence, next_gen, *end, chain, verifier)?;
+                            *walk_pos += 1;
+                            cur_gen = next_gen;
                         }
+                        Predecessor::Checkpoint(older) => {
+                            current = verify_checkpoint_anchor(older, verifier, roots, false)?;
+                            break;
+                        }
+                        Predecessor::Root {
+                            through,
+                            chain,
+                            basis,
+                            ..
+                        } => {
+                            current = RootAnchor {
+                                db: current.db.clone(),
+                                through: *through,
+                                chain: *chain,
+                                basis: basis.clone(),
+                            };
+                            break;
+                        }
+                        Predecessor::Empty => return Err(ProofError::Genesis),
                     }
-                    None if required => return Err(ProofError::RootUnavailable),
-                    None => {}
-                }
-                return Ok((parent.clone(), (through, chain)));
-            }
-            _ => return Err(ProofError::Genesis),
-        };
-    }
-}
-
-/// How many forks nest in `basis` (through re-roots, fork roots and flush
-/// priors).
-fn fork_depth(basis: &RootBasis) -> usize {
-    let mut depth = 0;
-    let mut current = Some(basis);
-    while let Some(basis) = current {
-        current = match basis {
-            RootBasis::Reroot { prev } => Some(&prev.basis),
-            RootBasis::Fork { from, .. } => {
-                depth += 1;
-                match from {
-                    ForkFrom::Root(prev) => Some(&prev.basis),
-                    ForkFrom::Flush { prior, .. } => prior.as_ref().map(|p| &p.basis),
                 }
             }
-            RootBasis::Flush(flush) => flush.prior.as_ref().map(|p| &p.basis),
-            _ => None,
-        };
+            RootBasis::Empty
+            | RootBasis::Lost {
+                durable: DurablePoint::Empty,
+                ..
+            } => return Err(ProofError::Genesis),
+        }
     }
-    depth
+    Ok(current)
 }
 
 impl InclusionProof {
-    /// Checks the proof against `head`, the value of `db`'s head register
-    /// read by a strongly consistent GET. Fence replies are checked with
-    /// `verifier`: each signer's certificate must chain to the cell CA at
-    /// the reply's keeper-witnessed signing time (`SignedFenced.at_ms`).
+    /// Checks the proof against `head` with `NoRoots` and floor `0`.
     pub fn verify(
         &self,
         db: &DbRef,
@@ -314,17 +350,8 @@ impl InclusionProof {
         self.verify_with(db, head, verifier, &NoRoots, Lsn(0))
     }
 
-    /// [`InclusionProof::verify`], with `roots` to fetch the parent root an
-    /// inherited record's anchor is, and the caller's history window. The
-    /// proof is a chain extension from `p` to the newest verified root of
-    /// the database its chain ends in (the head's root, the walk's root, or
-    /// the newest checkpoint a link carries): nothing hops down a
-    /// database's own roots. A record a fork child inherited (`p ≤ cap`;
-    /// `BeyondEnd` above it) anchors on the parent root the first fork
-    /// names (`inherited_anchor`), and its chain enters newer databases
-    /// only at fork boundaries, at most [`D_FORK`]. A record below `floor`
-    /// is refused (`HistoryWindow`): the caller MUST pass the database's
-    /// folded `read_floor`, which Logkeeper cannot read (CONTRACT §8).
+    /// Checks the proof against `head`, fetching checkpoint roots through
+    /// `roots` and refusing any record below `floor` (`HistoryWindow`).
     pub fn verify_with(
         &self,
         db: &DbRef,
@@ -333,7 +360,6 @@ impl InclusionProof {
         roots: &dyn RootFetch,
         floor: Lsn,
     ) -> Result<Verified, ProofError> {
-        // The caller's history window: nothing below its read floor.
         if self.position < floor {
             return Err(ProofError::HistoryWindow);
         }
@@ -341,91 +367,98 @@ impl InclusionProof {
         if !self.segment.well_formed() {
             return Err(ProofError::Genesis);
         }
-        // (a) The seal is the segment writer's.
-        let message =
-            BatchSeal::message(segment, self.seal.last, &self.seal.chain, self.seal.commit);
-        if !verify_signature(&self.segment.segment_key, &message, &self.seal.signature.0) {
+        // (a) Writer's batch seal (`SignKind::Batch`) covers the record.
+        let payload =
+            BatchSeal::payload(segment, self.seal.last, &self.seal.chain, self.seal.commit);
+        if !verify_signature(
+            &self.segment.segment_key,
+            SignKind::Batch,
+            &payload,
+            &self.seal.signature.0,
+        ) {
             return Err(ProofError::Seal);
         }
         if self.position < self.segment.base || self.seal.last < self.position {
             return Err(ProofError::Chain);
         }
-        // (b) The walk from the head.
-        let (end, root) = self.walk(db, head, segment, verifier)?;
-        // The anchor: the newest verified root of the database the chain
-        // ends in. An inherited record's is the parent root its first fork
-        // names (a fork carries no leaves, so the child's chain at its cap
-        // is not checked against the parent's); its chain extends there,
-        // crossing into newer databases only at fork boundaries (CONTRACT
-        // §8). Nothing hops down a database's own roots.
-        let (anchor_db, target) = match root {
-            Some(root) if self.segment.db != *db => {
-                let basis = root.basis.ok_or(ProofError::Genesis)?;
-                let (parent, at) = inherited_anchor(basis, self.position, roots)?;
-                (parent, Some(at))
+
+        // (b) Resolve the anchor from `head`.
+        let (end, root_anchor, mut walk_pos) = self.resolve_anchor(db, head, segment, verifier, roots)?;
+
+        let target = match root_anchor {
+            None => {
+                if self.segment.db != *db {
+                    return Err(ProofError::Genesis);
+                }
+                if walk_pos != self.walk.len() {
+                    return Err(ProofError::Unreachable);
+                }
+                None
             }
-            _ => (db.clone(), root.map(|r| (r.through, r.chain))),
+            Some(anchor) => {
+                let anchor = if self.segment.db != anchor.db {
+                    descend_forks(
+                        anchor,
+                        &self.segment.db,
+                        self.position,
+                        &self.walk,
+                        &mut walk_pos,
+                        verifier,
+                        roots,
+                    )?
+                } else {
+                    anchor
+                };
+                if walk_pos != self.walk.len() {
+                    return Err(ProofError::Unreachable);
+                }
+                if self.position > anchor.through {
+                    return Err(ProofError::BeyondEnd);
+                }
+                Some((anchor.through, anchor.chain))
+            }
         };
-        if self.segment.db != anchor_db && root.is_none() {
-            return Err(ProofError::Genesis);
-        }
+
         if let Some(end) = end
             && self.position > end
         {
             return Err(ProofError::BeyondEnd);
         }
-        // The head's own segment: only committed positions. The writer's
-        // signed commit index covers `p`, or a quorum fenced `S` at or
-        // above it (the recovered end `E` holds every acknowledged append).
-        if end.is_none() && root.is_none() && self.position > self.seal.commit {
-            let fenced = self.fence.as_ref().is_some_and(|fence| {
+
+        // Head's own segment: must be committed (`position <= seal.commit` or quorum fence).
+        if end.is_none() && target.is_none() && self.position > self.seal.commit {
+            let fenced_ok = self.fence.as_ref().is_some_and(|fence| {
                 matches!(
                     fence.check(&SegmentRef::new(self.segment.clone()), verifier),
                     Ok((e, _, true)) if self.position <= e
                 )
             });
-            if !fenced {
+            if !fenced_ok {
                 return Err(ProofError::Uncommitted);
             }
         }
-        // The chain from the record, through the seal, to the root.
-        let mut chain = step(&self.before, &leaf_digest(&self.record));
+
+        // (c) Extend the chain within `self.segment.db` from `self.position`
+        // through `self.seal` to `target`.
+        let mut chain = step_chain(&self.before, &leaf_digest(&self.record));
         let mut at = self.position;
         let mut current = segment;
         let mut current_genesis = &self.segment;
-        let mut current_db = &self.segment.db;
-        let mut crossings = 0;
         let mut sealed = self.seal.last == at && self.seal.chain == chain;
-        let mut rooted = *current_db == anchor_db && target == Some((at, chain));
+        let mut rooted = target == Some((at, chain));
+
         for next in &self.steps {
             match next {
                 Step::Leaf(leaf) => {
                     at = Lsn(at.0.checked_add(1).ok_or(ProofError::Chain)?);
-                    chain = step(&chain, leaf);
+                    chain = step_chain(&chain, leaf);
                 }
                 Step::Genesis(genesis) => {
-                    if root.is_none() || !sealed {
+                    if target.is_none() || !sealed {
                         return Err(ProofError::Chain);
                     }
-                    if !genesis.well_formed() {
+                    if !genesis.well_formed() || genesis.db != self.segment.db {
                         return Err(ProofError::Genesis);
-                    }
-                    // Into a newer database only at a fork boundary: a
-                    // root whose basis forks the database we leave, cut
-                    // exactly here.
-                    if genesis.db != *current_db {
-                        let crosses = matches!(
-                            &genesis.predecessor,
-                            Predecessor::Root {
-                                through,
-                                basis: RootBasis::Fork { parent, cap, .. },
-                                ..
-                            } if parent == current_db && cap == through && *through == at
-                        );
-                        crossings += 1;
-                        if !crosses || crossings > D_FORK {
-                            return Err(ProofError::Genesis);
-                        }
                     }
                     let continues = match &genesis.predecessor {
                         Predecessor::Segment {
@@ -447,6 +480,15 @@ impl InclusionProof {
                                 false
                             }
                         }
+                        Predecessor::Checkpoint(cp) => {
+                            if cp.db == self.segment.db && cp.through == at && cp.chain == chain {
+                                cp.verify(verifier, roots)
+                                    .map_err(|e| map_checkpoint_err(e, false))?;
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         Predecessor::Root {
                             through,
                             chain: c,
@@ -454,15 +496,35 @@ impl InclusionProof {
                             ..
                         } => {
                             if *through == at && *c == chain {
-                                root_basis(basis, *through, c, verifier)?;
-                                // A park's basis names the segment it sealed.
-                                if matches!(
-                                    basis,
-                                    RootBasis::Segment { .. } | RootBasis::Lost { .. }
-                                ) && !basis.names(current_genesis)
-                                {
-                                    return Err(ProofError::Basis);
-                                }
+                                let last_masking = match basis {
+                                    RootBasis::Checkpoint(cp) => cp.last_masking,
+                                    RootBasis::Reroot { prev, .. } => prev.last_masking,
+                                    RootBasis::Fork { parent, cap } => parent.last_masking.min(*cap),
+                                    RootBasis::Lost {
+                                        durable: DurablePoint::Checkpoint(cp),
+                                        ..
+                                    } => cp.last_masking,
+                                    RootBasis::Lost {
+                                        durable: DurablePoint::Fork { parent, cap },
+                                        ..
+                                    } => parent.last_masking.min(*cap),
+                                    RootBasis::Empty
+                                    | RootBasis::Lost {
+                                        durable: DurablePoint::Empty,
+                                        ..
+                                    } => Lsn(0),
+                                };
+                                basis
+                                    .check(
+                                        &self.segment.db,
+                                        *through,
+                                        c,
+                                        last_masking,
+                                        None,
+                                        verifier,
+                                        Some(roots),
+                                    )
+                                    .map_err(|e| map_checkpoint_err(e, false))?;
                                 true
                             } else {
                                 false
@@ -475,7 +537,6 @@ impl InclusionProof {
                     }
                     current = genesis.id();
                     current_genesis = genesis;
-                    current_db = &genesis.db;
                     chain = chain_base(current);
                 }
             }
@@ -485,10 +546,11 @@ impl InclusionProof {
                     return Err(ProofError::Chain);
                 }
             }
-            if *current_db == anchor_db && target == Some((at, chain)) {
+            if target == Some((at, chain)) {
                 rooted = true;
             }
         }
+
         if !sealed || (target.is_some() && !rooted) {
             return Err(ProofError::Chain);
         }
@@ -499,16 +561,14 @@ impl InclusionProof {
         })
     }
 
-    /// Walks from the head. Returns `S`'s recorded end (`None` for the
-    /// head's own segment) for [`Anchor::Segment`], or the root for
-    /// [`Anchor::Root`].
-    fn walk<'a>(
-        &'a self,
+    fn resolve_anchor(
+        &self,
         db: &DbRef,
-        head: &'a Head,
+        head: &Head,
         segment: SegmentId,
         verifier: &dyn IdentityVerifier,
-    ) -> Result<(Option<Lsn>, Option<RootAt<'a>>), ProofError> {
+        roots: &dyn RootFetch,
+    ) -> Result<(Option<Lsn>, Option<RootAnchor>, usize), ProofError> {
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
             Head::Cold {
@@ -517,18 +577,21 @@ impl InclusionProof {
                 basis,
                 ..
             } => {
-                head.check_basis(verifier).map_err(basis_error)?;
-                return match (self.anchor, self.walk.is_empty()) {
-                    (Anchor::Root, true) => Ok((
-                        None,
-                        Some(RootAt {
-                            through: *through,
-                            chain: *chain,
-                            basis: Some(basis),
-                        }),
-                    )),
-                    _ => Err(ProofError::Unreachable),
-                };
+                if self.anchor == Anchor::Segment {
+                    return Err(ProofError::Unreachable);
+                }
+                head.check_basis(db, verifier, Some(roots))
+                    .map_err(|e| map_checkpoint_err(e, matches!(basis, RootBasis::Fork { .. })))?;
+                return Ok((
+                    None,
+                    Some(RootAnchor {
+                        db: db.clone(),
+                        through: *through,
+                        chain: *chain,
+                        basis: basis.clone(),
+                    }),
+                    0,
+                ));
             }
             Head::End {
                 end,
@@ -537,96 +600,120 @@ impl InclusionProof {
                 basis,
                 ..
             } => {
-                head.check_basis(verifier).map_err(basis_error)?;
-                return match (self.anchor, self.walk.is_empty()) {
-                    (Anchor::Root, true) => Ok((
-                        None,
-                        Some(RootAt {
-                            through: *end,
-                            chain: *chain,
-                            basis: Some(basis),
-                        }),
-                    )),
-                    _ => Err(ProofError::Unreachable),
-                };
+                if self.anchor == Anchor::Segment {
+                    return Err(ProofError::Unreachable);
+                }
+                head.check_basis(db, verifier, Some(roots))
+                    .map_err(|e| map_checkpoint_err(e, matches!(basis, RootBasis::Fork { .. })))?;
+                return Ok((
+                    None,
+                    Some(RootAnchor {
+                        db: db.clone(),
+                        through: *end,
+                        chain: *chain,
+                        basis: basis.clone(),
+                    }),
+                    0,
+                ));
             }
             Head::End { root: None, .. } => return Err(ProofError::NoAnchor),
         };
         if top.db != *db {
             return Err(ProofError::Genesis);
         }
-        // Follow the links: each walk entry is the previous genesis's
-        // predecessor segment, authenticated by its id.
-        let mut current = top;
-        let mut end = None;
-        for genesis in &self.walk {
-            let Predecessor::Segment {
-                id,
-                base,
-                end: e,
-                chain,
-                fence,
-                ..
-            } = &current.predecessor
-            else {
-                return Err(ProofError::Unreachable);
-            };
-            if genesis.id() != *id || genesis.base != *base {
-                return Err(ProofError::Unreachable);
+        // For Hot heads, walk `self.walk` along `Predecessor::Segment` links of `db`
+        // (stopping when a link does not match, in case trailing entries belong to
+        // fork descent below a parked child).
+        let mut walk_count = 0;
+        if self.anchor == Anchor::Segment {
+            walk_count = self.walk.len();
+        } else {
+            // Walk only as many entries as continue `db`'s `Predecessor::Segment` chain.
+            let mut cursor = top;
+            while let Some(next) = self.walk.get(walk_count) {
+                let Predecessor::Segment { id, .. } = &cursor.predecessor else {
+                    break;
+                };
+                if next.db != *db || next.id() != *id {
+                    break;
+                }
+                walk_count += 1;
+                cursor = next;
             }
-            if genesis.db != *db {
-                return Err(ProofError::Genesis);
-            }
-            // The recorded end is the fence quorum's max `accepted`.
-            fenced(fence, genesis, *e, chain, verifier)?;
-            end = Some(*e);
-            current = genesis;
         }
+        let (current, end) = walk_segments(db, top, &self.walk[..walk_count], verifier)?;
         match self.anchor {
             Anchor::Segment => {
                 if current.id() == segment {
-                    Ok((end, None))
+                    Ok((end, None, walk_count))
                 } else {
                     Err(ProofError::Unreachable)
                 }
             }
             Anchor::Root => match &current.predecessor {
+                Predecessor::Checkpoint(cp) => {
+                    if cp.db != *db {
+                        return Err(ProofError::Basis);
+                    }
+                    let anchor = verify_checkpoint_anchor(cp, verifier, roots, false)?;
+                    Ok((None, Some(anchor), walk_count))
+                }
+                Predecessor::Segment {
+                    checkpoint: Some(cp),
+                    ..
+                } => {
+                    if cp.db != *db {
+                        return Err(ProofError::Basis);
+                    }
+                    let anchor = verify_checkpoint_anchor(cp, verifier, roots, false)?;
+                    Ok((None, Some(anchor), walk_count))
+                }
                 Predecessor::Root {
                     through,
                     chain,
                     basis,
                     ..
                 } => {
-                    root_basis(basis, *through, chain, verifier)?;
+                    let last_masking = match basis {
+                        RootBasis::Fork { parent, cap } => parent.last_masking.min(*cap),
+                        RootBasis::Checkpoint(cp) => cp.last_masking,
+                        RootBasis::Reroot { prev, .. } => prev.last_masking,
+                        RootBasis::Lost {
+                            durable: DurablePoint::Checkpoint(cp),
+                            ..
+                        } => cp.last_masking,
+                        RootBasis::Lost {
+                            durable: DurablePoint::Fork { parent, cap },
+                            ..
+                        } => parent.last_masking.min(*cap),
+                        RootBasis::Empty
+                        | RootBasis::Lost {
+                            durable: DurablePoint::Empty,
+                            ..
+                        } => Lsn(0),
+                    };
+                    basis
+                        .check(
+                            db,
+                            *through,
+                            chain,
+                            last_masking,
+                            None,
+                            verifier,
+                            Some(roots),
+                        )
+                        .map_err(|e| {
+                            map_checkpoint_err(e, matches!(basis, RootBasis::Fork { .. }))
+                        })?;
                     Ok((
                         None,
-                        Some(RootAt {
+                        Some(RootAnchor {
+                            db: db.clone(),
                             through: *through,
                             chain: *chain,
-                            basis: Some(basis),
+                            basis: basis.clone(),
                         }),
-                    ))
-                }
-                // The newest checkpoint: a flush root of the older segment,
-                // its key bound to the link's id, its chain and commit
-                // proved by that writer's durable seal.
-                Predecessor::Segment {
-                    id,
-                    base,
-                    end,
-                    checkpoint: Some(checkpoint),
-                    ..
-                } => {
-                    if !checkpoint.holds(*id, *base, *end) {
-                        return Err(ProofError::Basis);
-                    }
-                    Ok((
-                        None,
-                        Some(RootAt {
-                            through: checkpoint.root.through,
-                            chain: checkpoint.root.chain,
-                            basis: None,
-                        }),
+                        walk_count,
                     ))
                 }
                 _ => Err(ProofError::NoAnchor),
@@ -634,13 +721,6 @@ impl InclusionProof {
         }
     }
 
-    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v11\0"`,
-    /// position u64, masking u8, record u32 length and bytes, the segment
-    /// genesis u32 length and bytes, before 32 bytes, the seal (112 bytes),
-    /// steps (u32 count; each u8 0 and a leaf digest 32 bytes, or u8 1 and
-    /// a genesis u32 length and bytes), walk (u32 count; each a genesis u32
-    /// length and bytes), anchor u8 (0 Segment, 1 Root), fence u8 0, or 1
-    /// and a fence certificate.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = PROOF_TAG.to_vec();
         out.extend_from_slice(&self.position.0.to_be_bytes());
@@ -680,7 +760,6 @@ impl InclusionProof {
         out
     }
 
-    /// Decodes exactly [`InclusionProof::bytes`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
         let mut input = Input(bytes.strip_prefix(PROOF_TAG).ok_or(ProofError::Encoding)?);
         let proof = Self::read(&mut input).ok_or(ProofError::Encoding)?;
@@ -704,7 +783,7 @@ impl InclusionProof {
         };
         let segment = SegmentGenesis::decode(input.sized()?)?;
         let before = input.array()?;
-        let seal = BatchSeal::decode(input.take(journal_contract::next::log::BATCH_SEAL_BYTES)?)?;
+        let seal = BatchSeal::decode(input.take(BATCH_SEAL_BYTES)?)?;
         let steps = (0..input.count()?)
             .map(|_| match input.u8()? {
                 0 => Some(Step::Leaf(input.array()?)),
@@ -745,25 +824,6 @@ impl InclusionProof {
     }
 }
 
-/// A root's basis against its `through` and `chain`.
-fn root_basis(
-    basis: &RootBasis,
-    through: Lsn,
-    chain: &Digest32,
-    verifier: &dyn IdentityVerifier,
-) -> Result<(), ProofError> {
-    basis.check(through, chain, verifier).map_err(basis_error)
-}
-
-fn basis_error(error: journal_contract::next::log::LogError) -> ProofError {
-    match error {
-        journal_contract::next::log::LogError::InvalidFence => ProofError::Fence,
-        _ => ProofError::Basis,
-    }
-}
-
-/// A link's recorded `end` and `chain` against its fence certificate over
-/// the sealed segment `genesis`.
 fn fenced(
     fence: &FenceCertificate,
     genesis: &SegmentGenesis,
@@ -799,15 +859,16 @@ impl<'a> Input<'a> {
     fn u8(&mut self) -> Option<u8> {
         Some(self.array::<1>()?[0])
     }
-    fn len(&mut self) -> Option<usize> {
-        usize::try_from(u32::from_be_bytes(self.array()?)).ok()
-    }
-    fn sized(&mut self) -> Option<&'a [u8]> {
-        let len = self.len()?;
-        self.take(len)
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.array()?))
     }
     fn count(&mut self) -> Option<usize> {
-        self.len().filter(|n| *n <= MAX_PROOF_ITEMS)
+        let n = self.u32()? as usize;
+        (n <= MAX_PROOF_ITEMS).then_some(n)
+    }
+    fn sized(&mut self) -> Option<&'a [u8]> {
+        let len = self.u32()? as usize;
+        self.take(len)
     }
 }
 

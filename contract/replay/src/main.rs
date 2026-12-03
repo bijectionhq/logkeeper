@@ -1,11 +1,11 @@
-//! `contract-check`: replays an exported r4 log history and checks it
-//! (`journal_contract::conformance::log_history::check`, SPEC r4 §7).
+//! `contract-check`: replays an exported log history and checks it
+//! (`logkeeper_contract::conformance::log_history::check`).
 //!
-//! Input on stdin: a header line `{"version":13}`, then one
+//! Input on stdin: a header line `{"version":14}`, then one
 //! `conformance::log_history::Call` per line, as serde JSON. Exits 0 when
 //! the history checks, 1 with each violation on stderr otherwise.
 
-use journal_contract::conformance::log_history::{Call, VERSION, check};
+use logkeeper_contract::conformance::log_history::{Call, VERSION, check};
 use serde::Deserialize;
 use std::io::{self, BufRead};
 use std::process::ExitCode;
@@ -19,7 +19,6 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-/// Parses an export: the header, then one call per non-empty line.
 fn parse(input: impl BufRead) -> io::Result<Vec<Call>> {
     let mut lines = input.lines();
     let header: Header = serde_json::from_str(
@@ -75,8 +74,10 @@ mod tests {
 
     #[test]
     fn an_empty_history_checks_and_a_wrong_version_refuses() {
-        let calls = parse(&b"{\"version\":4}\n"[..]).unwrap();
+        let header = format!("{{\"version\":{VERSION}}}\n");
+        let calls = parse(header.as_bytes()).unwrap();
         assert!(calls.is_empty());
-        assert!(parse(&b"{\"version\":3}\n"[..]).is_err());
+        let old = format!("{{\"version\":{}}}\n", VERSION - 1);
+        assert!(parse(old.as_bytes()).is_err());
     }
 }

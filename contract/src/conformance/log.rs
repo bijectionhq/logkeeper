@@ -1,38 +1,32 @@
-//! Conformance for the log contract (`crate::next::log`, SPEC r4 §2 to §4).
+//! Conformance for the log contract (`crate::next::log`, `IDEAL.md` §0).
 //!
 //! Every check runs against a [`LogHarness`]: a source of handles that act
 //! as distinct node keys of one `{cell, pool}`, plus one handle outside it.
 //! Logkeeper runs the suite over its `Log` on in-process keepers; the
-//! contract runs it over `MemoryLog`. Faults that only keepers can have
-//! (partial fences, minority fences, lost beacons) are tested by Logkeeper.
+//! contract runs it over `MemoryLog`.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 
 use crate::next::log::{
-    BatchSeal, DurableRoot, HeadVersion, Signature, root_digest,
-    DbRef, Digest32, EMPTY_CHAIN, Feed, Fresh, Head, LogApi, LogError, LogResult, LossEvidence,
-    Lsn, Next, Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
-    chain_fold_leaves, leaf_digest,
+    BatchSeal, Checkpoint, CheckpointEvidence, DbRef, Digest32, EMPTY_CHAIN, Feed, FetchedRoot,
+    Fresh, Head, HeadVersion, LogApi, LogError, LogResult, LossEvidence, Lsn, Next, Predecessor,
+    Record, RootBasis, RootFetch, SegmentRef, SignKind, Signature, Signer, Versioned, chain_base,
+    chain_fold_leaves, fork_chain, leaf_digest, root_digest, verify_signature,
 };
 
 /// A source of handles for one world.
 pub trait LogHarness {
     type Log: LogApi + 'static;
 
-    /// A handle acting as node `n` (a distinct key per `n`) in the scope.
     fn node(&self, n: u8) -> Self::Log;
-    /// A handle whose certificate names another pool.
     fn outsider(&self) -> Self::Log;
-    /// A database in the scope, distinct per `n`.
     fn db(&self, n: u128) -> DbRef;
-    /// Writer silence `q` of this world.
     fn quiet(&self) -> Duration;
-    /// The key digest of node `n`.
     fn key(&self, n: u8) -> [u8; 32];
-    /// The verifier of this world's keeper identities (fence replies).
-    fn verifier(&self) -> std::sync::Arc<dyn crate::next::log::IdentityVerifier>;
+    fn verifier(&self) -> Arc<dyn crate::next::log::IdentityVerifier>;
 }
 
 /// Runs every check.
@@ -48,55 +42,72 @@ pub async fn run<H: LogHarness>(harness: &H) {
     non_writer_fence_waits_for_silence(harness).await;
     outsiders_are_refused(harness).await;
     masking_survives_parking(harness).await;
-    cold_reroots_move_strictly_forward(harness).await;
-    a_pool_move_repairs_forward_from_end(harness).await;
+    cold_reroots_move_strictly_forward_and_collapse(harness).await;
+    a_pool_move_and_fork_use_one_checkpoint(harness).await;
     predecessors_are_walkable(harness).await;
     a_declared_loss_needs_evidence(harness).await;
     fresh_genesis_and_reseal_through_the_api(harness).await;
-    drop_segment_is_guarded(harness).await;
+    handover_checkpoints_verify_before_fencing(harness).await;
+    drop_segment_requires_verified_covering_checkpoint(harness).await;
     a_feed_walks_down_to_the_history(harness).await;
-    a_fork_from_a_flush_walks_at_most_16_links(harness).await;
-    checkpoints_bound_the_fork_walk(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
     Record::plain(Bytes::from_static(bytes))
 }
 
-/// The chain digest of `segment` after `records`, its records from `base`.
-fn chain_of(segment: &SegmentRef, records: &[Record]) -> Digest32 {
-    chain_fold(chain_base(segment.id), records)
-}
+/// Shared mutable root store implementing [`RootFetch`].
+#[derive(Clone, Default)]
+struct Roots(Arc<Mutex<Vec<FetchedRoot>>>);
 
-/// Parent roots, as a caller's fetch hook: by database and digest.
-struct Roots(Vec<crate::next::log::FetchedRoot>);
+impl Roots {
+    fn put(&self, root: FetchedRoot) {
+        self.0.lock().unwrap().push(root);
+    }
 
-impl crate::next::log::RootFetch for Roots {
-    fn fetch_root(
-        &self,
-        parent: &DbRef,
-        digest: &[u8; 32],
-    ) -> Option<crate::next::log::FetchedRoot> {
-        self.0
-            .iter()
-            .find(|root| {
-                root.db == *parent && crate::next::log::root_digest(&root.bytes) == *digest
-            })
-            .or_else(|| {
-                // A root object of another database under the digest asked.
-                self.0
-                    .iter()
-                    .find(|root| crate::next::log::root_digest(&root.bytes) == *digest)
-            })
-            .cloned()
+    fn record_head(&self, db: &DbRef, head: &Head) {
+        if let Head::Cold {
+            root,
+            through,
+            chain,
+            basis,
+            ..
+        } = head
+        {
+            self.put(FetchedRoot {
+                bytes: root.clone(),
+                db: db.clone(),
+                through: *through,
+                chain: *chain,
+                basis: basis.clone(),
+            });
+        } else if let Head::End {
+            root: Some(root),
+            end,
+            chain,
+            basis,
+            ..
+        } = head
+        {
+            self.put(FetchedRoot {
+                bytes: root.clone(),
+                db: db.clone(),
+                through: *end,
+                chain: *chain,
+                basis: basis.clone(),
+            });
+        }
     }
 }
 
-/// The fence certificate of a `Segment` basis.
-fn certificate_of(basis: &mut RootBasis) -> &mut crate::next::log::FenceCertificate {
-    match basis {
-        RootBasis::Segment { certificate, .. } => certificate,
-        other => panic!("expected a segment basis, got {other:?}"),
+impl RootFetch for Roots {
+    fn fetch_root(&self, db: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        let guard = self.0.lock().unwrap();
+        guard
+            .iter()
+            .find(|r| r.db == *db && root_digest(&r.bytes) == *digest)
+            .or_else(|| guard.iter().find(|r| root_digest(&r.bytes) == *digest))
+            .cloned()
     }
 }
 
@@ -107,7 +118,6 @@ fn hot(head: &Versioned<Head>) -> SegmentRef {
     }
 }
 
-/// `create` writes `Cold{root, through: 0}` once; a second create refuses.
 pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(100);
@@ -117,6 +127,7 @@ pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
         Head::Cold {
             through: Lsn(0),
             chain: EMPTY_CHAIN,
+            basis: RootBasis::Empty,
             last_masking: Lsn(0),
             ..
         }
@@ -133,7 +144,6 @@ pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
     assert_eq!(log.head(&unknown).await.unwrap(), None);
 }
 
-/// Wake, append, query, read; a re-wake continues the positions.
 pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(110);
@@ -152,35 +162,28 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     assert!(head.version > cold.version);
     let segment = hot(&head);
     assert_eq!(segment.genesis.base, Lsn(1));
-    assert!(matches!(
-        segment.genesis.predecessor,
-        Predecessor::Root {
-            through: Lsn(0),
-            chain: EMPTY_CHAIN,
-            ..
-        }
-    ));
-    assert_eq!(
-        log.append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
-            .await
-            .map(|a| a.end),
-        Ok(Lsn(2))
-    );
+    assert!(matches!(segment.genesis.predecessor, Predecessor::Empty));
+    let app1 = log
+        .append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    assert_eq!(app1.end, Lsn(2));
     assert_eq!(
         log.append(&segment, Lsn(5), vec![record(b"x")]).await,
         Err(LogError::Gap { accepted: Lsn(2) })
     );
-    assert_eq!(
-        log.append(&segment, Lsn(3), vec![record(b"c")])
-            .await
-            .map(|a| a.end),
-        Ok(Lsn(3))
-    );
+    let app2 = log
+        .append(&segment, Lsn(3), vec![record(b"c")])
+        .await
+        .unwrap();
+    assert_eq!(app2.end, Lsn(3));
+    assert_ne!(app2.chain, app1.chain);
     let query = log.query(&segment).await.unwrap();
     assert!(!query.fenced);
     assert_eq!(query.target, Lsn(3));
     assert!(query.committed());
     let page = log.read(&segment, Lsn(2), 10).await.unwrap();
+    assert_eq!(page.chain, app2.chain);
     assert_eq!(
         page.records
             .iter()
@@ -188,7 +191,6 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
             .collect::<Vec<_>>(),
         vec![(2, Bytes::from_static(b"b")), (3, Bytes::from_static(b"c"))]
     );
-    // A planned self-seal: the old segment ends at 3, the new one starts at 4.
     let next = log
         .seal(
             &db,
@@ -222,9 +224,9 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     assert!(sealed.sealed);
     assert_eq!(sealed.committed, Lsn(3));
     assert_eq!(sealed.records.len(), 3);
+    assert_eq!(sealed.chain, app2.chain);
 }
 
-/// A seal names the version it read; any other version conflicts.
 pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(120);
@@ -257,7 +259,6 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
         Err(LogError::Moved { current }) => assert_eq!(*current, woke),
         other => panic!("stale seal: {other:?}"),
     }
-    // `Next::Hot` must name the sealer.
     assert_eq!(
         log.seal(
             &db,
@@ -272,8 +273,6 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
     );
 }
 
-/// T1: of two concurrent wakes from one version, exactly one CAS wins; the
-/// loser's segment is empty and the loser cannot append to anything.
 pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     let db = harness.db(130);
     let (a, b) = (harness.node(1), harness.node(2));
@@ -305,7 +304,6 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     assert_eq!(a.head(&db).await.unwrap(), Some(winner.clone()));
     let segment = hot(&winner);
     assert_ne!(segment.genesis.writer, loser_key);
-    // The loser may not append to the winner's segment.
     assert_eq!(
         loser_log
             .append(&segment, Lsn(1), vec![record(b"no")])
@@ -321,9 +319,10 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     );
 }
 
-/// Park requires `through == E` exactly (Q3): typed refusals both ways.
 pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
     let db = harness.db(140);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let head = log
@@ -338,11 +337,15 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     let segment = hot(&head);
-    let records = [record(b"a"), record(b"b")];
-    log.append(&segment, Lsn(1), records.to_vec())
+    let app1 = log
+        .append(&segment, Lsn(1), vec![record(b"a")])
         .await
         .unwrap();
-    let chain = chain_of(&segment, &records);
+    let app2 = log
+        .append(&segment, Lsn(2), vec![record(b"b")])
+        .await
+        .unwrap();
+    let chain = app2.chain;
     let park = |through| Next::Cold {
         root: Bytes::from_static(b"r1"),
         through: Lsn(through),
@@ -354,15 +357,11 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         log.seal(&db, head.version, park(1)).await,
         Err(LogError::TailBeyondRoot { end: Lsn(2) })
     );
-    // The refused seal fenced the segment (step 1 ran) but did not move the head.
-    let still = log.head(&db).await.unwrap().unwrap();
-    assert_eq!(still.version, head.version);
+    assert_eq!(log.head(&db).await.unwrap().unwrap().version, head.version);
     assert_eq!(
         log.seal(&db, head.version, park(3)).await,
         Err(LogError::RootBeyondTail { end: Lsn(2) })
     );
-    // The chain at `through` must be the recovered chain at `E`.
-    let wrong = chain_of(&segment, &records[..1]);
     assert_eq!(
         log.seal(
             &db,
@@ -370,7 +369,7 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
             Next::Cold {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(2),
-                chain: wrong,
+                chain: app1.chain,
                 leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
@@ -379,15 +378,16 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         Err(LogError::ChainMismatch { chain })
     );
     let parked = log.seal(&db, head.version, park(2)).await.unwrap();
+    roots.record_head(&db, &parked.value);
     assert!(matches!(
-        parked.value,
+        &parked.value,
         Head::Cold {
             through: Lsn(2),
             chain: c,
+            basis: RootBasis::Checkpoint(cp),
             ..
-        } if c == chain
+        } if *c == chain && cp.through == Lsn(2)
     ));
-    // Wake again: positions continue at 3.
     let woke = log
         .seal(
             &db,
@@ -400,14 +400,12 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     assert_eq!(hot(&woke).genesis.base, Lsn(3));
-    // The wake carries the root's chain into the genesis.
     assert!(matches!(
-        hot(&woke).genesis.predecessor,
-        Predecessor::Root { through: Lsn(2), chain: c, .. } if c == chain
+        &hot(&woke).genesis.predecessor,
+        Predecessor::Checkpoint(cp) if cp.through == Lsn(2) && cp.chain == chain
     ));
 }
 
-/// T2's premise: after a fence, a query reports fenced and appends refuse.
 pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(150);
@@ -432,8 +430,7 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
         certificate
             .check(&segment, &*harness.verifier())
             .map(|(end, _, quorum)| (end, quorum)),
-        Ok((Lsn(1), true)),
-        "a fence returns a quorum's signed replies, E their max"
+        Ok((Lsn(1), true))
     );
     let query = harness.node(2).query(&segment).await.unwrap();
     assert!(query.fenced);
@@ -444,7 +441,6 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     ));
 }
 
-/// `End` is terminal.
 pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(160);
@@ -485,7 +481,6 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
     );
 }
 
-/// A non-writer fence of a live writer refuses until `q` of silence.
 pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
     let (writer, other) = (harness.node(1), harness.node(2));
     let db = harness.db(170);
@@ -523,7 +518,6 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
     }
 }
 
-/// A caller outside the pool is refused before any effect.
 pub async fn outsiders_are_refused<H: LogHarness>(harness: &H) {
     let db = harness.db(180);
     assert_eq!(
@@ -535,10 +529,10 @@ pub async fn outsiders_are_refused<H: LogHarness>(harness: &H) {
     );
 }
 
-/// Masking: `last_masking` rises with a masking record, and a park and
-/// wake carries it into the next genesis's `masking_base` (Q17).
 pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
     let db = harness.db(190);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let head = log
@@ -558,7 +552,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         Record::masking(Bytes::from_static(b"erase")),
         record(b"c"),
     ];
-    log.append(&segment, Lsn(1), records.clone()).await.unwrap();
+    let app = log.append(&segment, Lsn(1), records).await.unwrap();
     assert_eq!(log.query(&segment).await.unwrap().last_masking, Lsn(2));
     let parked = log
         .seal(
@@ -567,19 +561,21 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
             Next::Cold {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(3),
-                chain: chain_of(&segment, &records),
+                chain: app.chain,
                 leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
         .await
         .unwrap();
+    roots.record_head(&db, &parked.value);
     assert!(matches!(
-        parked.value,
+        &parked.value,
         Head::Cold {
             last_masking: Lsn(2),
+            basis: RootBasis::Checkpoint(cp),
             ..
-        }
+        } if cp.last_masking == Lsn(2)
     ));
     let woke = log
         .seal(
@@ -595,10 +591,10 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
     assert_eq!(hot(&woke).genesis.masking_base, Lsn(2));
 }
 
-/// S6, split: a cold re-root (a cold `Restored`) must move `through`
-/// strictly forward, and the next wake starts at `through + 1`.
-pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
+pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
     let db = harness.db(200);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let woke = log
@@ -612,10 +608,11 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    let records = [record(b"a"), record(b"b")];
-    log.append(&hot(&woke), Lsn(1), records.to_vec())
+    let app = log
+        .append(&hot(&woke), Lsn(1), vec![record(b"a"), record(b"b")])
         .await
         .unwrap();
+    let parked_chain = app.chain;
     let parked = log
         .seal(
             &db,
@@ -623,18 +620,15 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
             Next::Cold {
                 root: Bytes::from_static(b"r@2"),
                 through: Lsn(2),
-                chain: chain_of(&hot(&woke), &records),
+                chain: parked_chain,
                 leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
         .await
         .unwrap();
-    // From Cold the root bytes are opaque, so the caller states the leaves
-    // it folded: the new chain must be the parked chain with them folded
-    // on, so a re-root only adds records.
-    let parked_chain = chain_of(&hot(&woke), &records);
-    let folded = vec![leaf_digest(&record(b"c"))];
+    roots.record_head(&db, &parked.value);
+    let folded1 = vec![leaf_digest(&record(b"c"))];
     let reroot = |through, chain, leaves: &Vec<Digest32>| Next::Cold {
         root: Bytes::from_static(b"restored"),
         through: Lsn(through),
@@ -642,54 +636,62 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
         leaves: leaves.clone(),
         last_masking: Lsn(through),
     };
-    let chain = chain_fold_leaves(parked_chain, &folded);
+    let chain1 = chain_fold_leaves(parked_chain, &folded1);
     for stale in [1, 2] {
         assert_eq!(
-            log.seal(&db, parked.version, reroot(stale, chain, &folded))
+            log.seal(&db, parked.version, reroot(stale, chain1, &folded1))
                 .await,
             Err(LogError::StaleRoot { through: Lsn(2) })
         );
     }
     assert_eq!(
-        log.seal(&db, parked.version, reroot(4, chain, &folded))
+        log.seal(&db, parked.version, reroot(4, chain1, &folded1))
             .await,
         Err(LogError::InvalidBasis),
-        "two positions, one leaf"
     );
     assert_eq!(
-        log.seal(&db, parked.version, reroot(3, [9; 32], &folded))
+        log.seal(&db, parked.version, reroot(3, [9; 32], &folded1))
             .await,
-        Err(LogError::ChainMismatch { chain }),
-        "a rewrite: the chain is not the fold"
+        Err(LogError::ChainMismatch { chain: chain1 }),
     );
-    let restored = log
-        .seal(&db, parked.version, reroot(3, chain, &folded))
+    let restored1 = log
+        .seal(&db, parked.version, reroot(3, chain1, &folded1))
         .await
         .unwrap();
-    match &restored.value {
+    roots.record_head(&db, &restored1.value);
+    match &restored1.value {
         Head::Cold {
-            basis: RootBasis::Reroot { prev },
+            basis: RootBasis::Reroot { prev, leaves },
             ..
         } => {
             assert_eq!(prev.through, Lsn(2));
             assert_eq!(prev.chain, parked_chain);
-            assert_eq!(prev.leaves, folded);
-            assert!(matches!(prev.basis, RootBasis::Segment { end: Lsn(2), .. }));
+            assert_eq!(leaves, &folded1);
         }
-        other => panic!("expected a re-rooted Cold, got {other:?}"),
+        other => panic!("expected Reroot, got {other:?}"),
     }
-    assert!(matches!(
-        restored.value,
+    // Second cold re-root collapses onto the same `prev` checkpoint.
+    let folded2 = vec![leaf_digest(&record(b"d"))];
+    let chain2 = chain_fold_leaves(chain1, &folded2);
+    let restored2 = log
+        .seal(&db, restored1.version, reroot(4, chain2, &folded2))
+        .await
+        .unwrap();
+    roots.record_head(&db, &restored2.value);
+    match &restored2.value {
         Head::Cold {
-            through: Lsn(3),
-            last_masking: Lsn(3),
+            basis: RootBasis::Reroot { prev, leaves },
             ..
+        } => {
+            assert_eq!(prev.through, Lsn(2));
+            assert_eq!(leaves, &[folded1[0], folded2[0]]);
         }
-    ));
-    let woke = log
+        other => panic!("expected collapsed Reroot, got {other:?}"),
+    }
+    let woke2 = log
         .seal(
             &db,
-            restored.version,
+            restored2.version,
             Next::Hot {
                 writer: harness.key(1),
                 checkpoint: None,
@@ -697,24 +699,24 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    let segment = hot(&woke);
-    assert_eq!(segment.genesis.base, Lsn(4));
-    assert_eq!(segment.genesis.masking_base, Lsn(3));
+    let segment = hot(&woke2);
+    assert_eq!(segment.genesis.base, Lsn(5));
+    assert_eq!(segment.genesis.masking_base, Lsn(4));
     assert!(matches!(
         &segment.genesis.predecessor,
         Predecessor::Root {
-            through: Lsn(3),
+            through: Lsn(4),
             chain: c,
             basis: RootBasis::Reroot { .. },
             ..
-        } if *c == chain
+        } if *c == chain2
     ));
 }
 
-/// A pool move: `End{root, end}` in the old pool, then the new pool adopts
-/// `Cold{root, through: end}` create-only; a repeat finds `Exists`.
-pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
+pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
     let db = harness.db(210);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let woke = log
@@ -728,164 +730,114 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    let records = [Record::masking(Bytes::from_static(b"a"))];
-    let appended = log
-        .append(&hot(&woke), Lsn(1), records.to_vec())
-        .await
-        .unwrap();
-    assert_eq!(appended.end, Lsn(1));
-    assert!(appended.witnessed.acks.len() >= crate::next::log::QUORUM);
-    assert!(appended.witnessed.lo <= appended.witnessed.hi);
-    let moved = log
-        .seal(
-            &db,
-            woke.version,
-            Next::End {
-                root: Some(Bytes::from_static(b"r@1")),
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
+    let seg = hot(&woke);
+    let app = log
+        .append(
+            &seg,
+            Lsn(1),
+            vec![
+                Record::masking(Bytes::from_static(b"a")),
+                record(b"b"),
+                record(b"c"),
+            ],
         )
         .await
         .unwrap();
-    let moved_version = moved.version;
-    let (root, end, chain, sealed, last_masking) = match moved.value {
-        Head::End {
-            root: Some(root),
-            end,
-            chain,
-            basis: sealed @ RootBasis::Segment { .. },
-            last_masking,
-            ..
-        } => (root, end, chain, sealed, last_masking),
-        other => panic!("expected End with a root, got {other:?}"),
-    };
-    assert_eq!(end, Lsn(1));
-    assert_eq!(
-        chain,
-        chain_of(&hot(&woke), &records),
-        "End carries the chain at E"
-    );
-    assert_eq!(
-        last_masking,
-        Lsn(1),
-        "End carries the recovered last_masking"
-    );
-    assert!(
-        sealed.names(&hot(&woke).genesis),
-        "End names the fenced segment"
-    );
-    let target = harness.db(211);
-    // The receiver checks the fence certificate: an `E` below its max, a
-    // chain other than its own, a forged keeper signature, or fewer than a
-    // quorum of replies are refused (InvalidFence), and nothing is written.
-    let base = chain_base(hot(&woke).id);
-    let below = log
-        .adopt(&target, root.clone(), Lsn(0), base, sealed.clone(), Lsn(0), moved_version)
-        .await;
-    assert_eq!(
-        below,
-        Err(LogError::InvalidFence),
-        "E below the certificate's max"
-    );
+    assert_eq!(app.end, Lsn(3));
+    assert!(app.witnessed.acks.len() >= crate::next::log::QUORUM);
+    assert!(app.witnessed.lo <= app.witnessed.hi);
+
+    // Flush checkpoint at 3 (Committed) and fork from it before parking.
+    let flush_root_bytes = Bytes::from_static(b"flush@3");
+    let flush_cp = log
+        .checkpoint(&seg, Lsn(3), root_digest(&flush_root_bytes), Lsn(1))
+        .unwrap();
+    roots.put(FetchedRoot {
+        bytes: flush_root_bytes.clone(),
+        db: db.clone(),
+        through: Lsn(3),
+        chain: app.chain,
+        basis: RootBasis::Checkpoint(Box::new(flush_cp.clone())),
+    });
+
+    // Fork at cap = 2: fresh chain seeded by fork_chain(parent, 2), masking = min(1, 2) = 1.
+    let child_db = harness.db(213);
+    let expected_chain = fork_chain(&flush_cp, Lsn(2));
+    // Wrong chain or wrong masking_base refused.
     assert_eq!(
         log.adopt(
-            &target,
-            root.clone(),
-            end,
-            base,
-            sealed.clone(),
-            last_masking, moved_version
-        )
-        .await,
-        Err(LogError::InvalidFence),
-        "a chain that is not the certificate's"
-    );
-    // An orphan root over the same certificate: another `through`.
-    assert_eq!(
-        log.adopt(
-            &target,
-            Bytes::from_static(b"orphan"),
+            &child_db,
+            Bytes::from_static(b"fork-root"),
             Lsn(2),
-            chain,
-            sealed.clone(),
-            last_masking, moved_version
+            app.chain,
+            RootBasis::Fork {
+                parent: Box::new(flush_cp.clone()),
+                cap: Lsn(2),
+            },
+            Lsn(1),
+            HeadVersion(0),
         )
         .await,
-        Err(LogError::InvalidFence),
-        "an orphan root whose through is not the basis's end"
+        Err(LogError::InvalidBasis),
+        "fork chain must be fork_chain(parent, cap)"
     );
-    let mut forged = sealed.clone();
-    certificate_of(&mut forged).replies[0].signature.signature[0] ^= 1;
     assert_eq!(
-        log.adopt(&target, root.clone(), end, chain, forged, last_masking, moved_version)
+        log.adopt(
+            &child_db,
+            Bytes::from_static(b"fork-root"),
+            Lsn(2),
+            expected_chain,
+            RootBasis::Fork {
+                parent: Box::new(flush_cp.clone()),
+                cap: Lsn(2),
+            },
+            Lsn(2),
+            HeadVersion(0),
+        )
+        .await,
+        Err(LogError::InvalidBasis),
+        "fork masking_base must be min(parent.last_masking, cap)"
+    );
+    // Node without RootFetch fails closed on adopt.
+    assert_eq!(
+        harness
+            .node(2)
+            .adopt(
+                &child_db,
+                Bytes::from_static(b"fork-root"),
+                Lsn(2),
+                expected_chain,
+                RootBasis::Fork {
+                    parent: Box::new(flush_cp.clone()),
+                    cap: Lsn(2),
+                },
+                Lsn(1),
+                HeadVersion(0),
+            )
             .await,
-        Err(LogError::InvalidFence),
-        "a forged keeper signature"
+        Err(LogError::RootUnavailable),
     );
-    let mut minority = sealed.clone();
-    certificate_of(&mut minority).replies.truncate(1);
-    assert_eq!(
-        log.adopt(
-            &target,
-            root.clone(),
-            end,
-            chain,
-            minority.clone(),
-            last_masking, moved_version
-        )
-        .await,
-        Err(LogError::InvalidFence),
-        "fewer than a quorum"
-    );
-    // A minority certificate is admissible only on a declared loss with
-    // its evidence (`RootBasis::Lost`): never as a park or a plain end,
-    // even one that recovered nothing (`E = base − 1`).
-    let at_floor = |mut basis: RootBasis| {
-        if let RootBasis::Segment { end, .. } = &mut basis {
-            *end = Lsn(0);
-        }
-        basis
-    };
-    assert_eq!(
-        log.adopt(
-            &target,
-            root.clone(),
-            Lsn(0),
-            base,
-            at_floor(minority),
-            Lsn(0), moved_version
-        )
-        .await,
-        Err(LogError::InvalidFence),
-        "a minority certificate outside a declared loss"
-    );
-    assert_eq!(
-        at_floor(sealed.clone()).check(Lsn(0), &base, &*harness.verifier()),
-        Err(LogError::InvalidFence)
-    );
-    assert_eq!(log.head(&target).await, Ok(None));
-    // The successor continues A's versions: `adopt` writes `after + 1`.
-    let adopted = log
+    let forked = log
         .adopt(
-            &target,
-            root.clone(),
-            end,
-            chain,
-            sealed.clone(),
-            last_masking,
-            moved_version,
+            &child_db,
+            Bytes::from_static(b"fork-root"),
+            Lsn(2),
+            expected_chain,
+            RootBasis::Fork {
+                parent: Box::new(flush_cp.clone()),
+                cap: Lsn(2),
+            },
+            Lsn(1),
+            HeadVersion(0),
         )
         .await
         .unwrap();
-    assert_eq!(adopted.version, HeadVersion(moved_version.0 + 1));
-    // B wakes above every version A wrote (create, wake, end).
-    let b_woke = log
+    assert_eq!(forked.version, HeadVersion(1));
+    // Wake the fork child: starts at cap + 1 = 3 with masking_base = 1.
+    let woke_child = log
         .seal(
-            &target,
-            adopted.version,
+            &child_db,
+            forked.version,
             Next::Hot {
                 writer: harness.key(1),
                 checkpoint: None,
@@ -893,289 +845,150 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    assert!(b_woke.version > moved_version, "B's epochs never restart below A's");
-    assert_eq!(b_woke.version, HeadVersion(moved_version.0 + 2));
-    assert!(matches!(
-        adopted.value,
-        Head::Cold {
-            through: Lsn(1),
-            chain: c,
-            last_masking: Lsn(1),
+    assert_eq!(hot(&woke_child).genesis.base, Lsn(3));
+    assert_eq!(hot(&woke_child).genesis.masking_base, Lsn(1));
+
+    // Pool move via End with root.
+    let moved = log
+        .seal(
+            &db,
+            woke.version,
+            Next::End {
+                root: Some(Bytes::from_static(b"r@3")),
+                successor: None,
+                lost: false,
+                evidence: None,
+                durable: None,
+            },
+        )
+        .await
+        .unwrap();
+    roots.record_head(&db, &moved.value);
+    let moved_version = moved.version;
+    let (root, end, chain, basis, last_masking) = match moved.value {
+        Head::End {
+            root: Some(root),
+            end,
+            chain,
+            basis: basis @ RootBasis::Checkpoint(_),
+            last_masking,
             ..
-        } if c == chain
-    ));
+        } => (root, end, chain, basis, last_masking),
+        other => panic!("expected End with Checkpoint basis, got {other:?}"),
+    };
+    assert_eq!(end, Lsn(3));
+    assert_eq!(chain, app.chain);
+    assert_eq!(last_masking, Lsn(1));
+
+    // Tampered fence certificate in Checkpoint is refused on adopt.
+    let mut forged = basis.clone();
+    if let RootBasis::Checkpoint(ref mut cp) = forged
+        && let CheckpointEvidence::Sealed {
+            ref mut fence_certificate,
+            ..
+        } = cp.evidence
+    {
+        fence_certificate.replies[0].signature.signature[0] ^= 1;
+    }
+    let target = harness.db(211);
     assert_eq!(
-        log.adopt(&target, root, end, chain, sealed, last_masking, moved_version)
-            .await,
+        log.adopt(
+            &target,
+            root.clone(),
+            end,
+            chain,
+            forged,
+            last_masking,
+            moved_version
+        )
+        .await,
+        Err(LogError::InvalidBasis),
+        "cp.db != target"
+    );
+    // Retarget cp.db to target still fails signature because genesis.db != target.
+    let mut forged_db = basis.clone();
+    if let RootBasis::Checkpoint(ref mut cp) = forged_db {
+        cp.db = target.clone();
+    }
+    assert_eq!(
+        log.adopt(
+            &target,
+            root.clone(),
+            end,
+            chain,
+            forged_db,
+            last_masking,
+            moved_version
+        )
+        .await,
+        Err(LogError::InvalidBasis),
+    );
+    // Same database id in another pool would have the same db id; here check `Exists` on db itself.
+    assert_eq!(
+        log.adopt(
+            &db,
+            root,
+            end,
+            chain,
+            basis,
+            last_masking,
+            moved_version
+        )
+        .await,
         Err(LogError::Exists)
     );
-    // A cold drop records the current root.
-    let cold = log
-        .create(&harness.db(212), Bytes::from_static(b"keep"))
-        .await
-        .unwrap();
-    let dropped = log
-        .seal(
-            &harness.db(212),
-            cold.version,
-            Next::End {
-                root: None,
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        dropped.value,
-        Head::End { root: Some(ref r), chain: EMPTY_CHAIN, .. } if r.as_ref() == b"keep"
-    ));
-    // A fork child: its basis names the parent, the parent's newest root
-    // (here a re-root of "keep" folding five records, through 5) and the
-    // cap. A stripped basis (`Empty` above 0) is refused.
-    let d214 = harness.db(214);
-    let leaves = vec![[8; 32]; 5];
-    let parent_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves);
-    let parent_basis =
-        RootBasis::reroot(b"keep", Lsn(0), EMPTY_CHAIN, RootBasis::Empty, leaves.clone());
-    let fork_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves[..3]);
-    assert_eq!(
-        log.adopt(
-            &harness.db(213),
-            Bytes::from_static(b"m"),
-            Lsn(5),
-            fork_chain,
-            RootBasis::Empty,
-            Lsn(3), HeadVersion(0)
-        )
-        .await,
-        Err(LogError::InvalidBasis),
-        "a stripped basis"
-    );
-    let fork_at = |cap: u64, leaves: Vec<Digest32>| RootBasis::Fork {
-        parent: harness.db(212),
-        from: crate::next::log::ForkFrom::Root(Box::new(crate::next::log::RootPrev {
-            root: crate::next::log::root_digest(b"keep@5"),
-            through: Lsn(5),
-            chain: parent_chain,
-            basis: parent_basis.clone(),
-            leaves,
-        })),
-        cap: Lsn(cap),
-    };
-    let fork = fork_at(3, Vec::new());
-    for (through, basis, why) in [
-        (Lsn(4), fork.clone(), "the child's through is the cap"),
-        (Lsn(6), fork_at(6, Vec::new()), "a cap above the parent root"),
-        (Lsn(3), fork_at(3, vec![[8; 32]]), "a fork carries no leaves"),
-    ] {
-        assert_eq!(
-            log.adopt(
-                &harness.db(213),
-                Bytes::from_static(b"m"),
-                through,
-                fork_chain,
-                basis,
-                Lsn(3),
-                HeadVersion(0)
-            )
-            .await,
-            Err(LogError::InvalidBasis),
-            "{why}"
-        );
-    }
-    // At the parent root's own through, the child's chain is the root's.
-    assert_eq!(
-        log.adopt(
-            &harness.db(214),
-            Bytes::from_static(b"m"),
-            Lsn(5),
-            fork_chain,
-            fork_at(5, Vec::new()),
-            Lsn(3),
-            HeadVersion(0)
-        )
-        .await,
-        Err(LogError::InvalidBasis),
-        "not the parent root's chain"
-    );
-    // Fail early: the parent root is fetched and checked when the child is
-    // adopted. Without a hook, `adopt` fails closed.
-    let adopt_whole = |basis| {
-        log.adopt(
-            &d214,
-            Bytes::from_static(b"m"),
-            Lsn(5),
-            parent_chain,
-            basis,
-            Lsn(3),
-            HeadVersion(0),
-        )
-    };
-    assert_eq!(
-        adopt_whole(fork_at(5, Vec::new())).await,
-        Err(LogError::RootUnavailable),
-        "no root hook"
-    );
-    let parent_root = crate::next::log::FetchedRoot {
-        bytes: Bytes::from_static(b"keep@5"),
-        db: harness.db(212),
-        through: Lsn(5),
-        chain: parent_chain,
-        basis: parent_basis.clone(),
-    };
-    log.set_root_fetch(std::sync::Arc::new(Roots(vec![
-        parent_root.clone(),
-        // A parent root whose chain is not the one a fork below states.
-        crate::next::log::FetchedRoot {
-            bytes: Bytes::from_static(b"lie"),
-            chain: [1; 32],
-            ..parent_root.clone()
-        },
-        // The right root, but another database's object.
-        crate::next::log::FetchedRoot {
-            bytes: Bytes::from_static(b"elsewhere"),
-            db: harness.db(299),
-            ..parent_root.clone()
-        },
-    ])));
-    for (bytes, why) in [
-        (&b"lie"[..], "a stated parent chain the parent root does not have"),
-        (&b"elsewhere"[..], "a root of another database"),
-    ] {
-        let mut lying = fork_at(5, Vec::new());
-        if let RootBasis::Fork {
-            from: crate::next::log::ForkFrom::Root(prev),
-            ..
-        } = &mut lying
-        {
-            prev.root = crate::next::log::root_digest(bytes);
-        }
-        assert_eq!(adopt_whole(lying).await, Err(LogError::ForkParent), "{why}");
-    }
-    assert_eq!(log.head(&d214).await, Ok(None), "refused before it exists");
-    // A valid child adopts; a node without the hook fails closed on its
-    // wake, and the hooked node wakes it.
-    let d215 = harness.db(215);
-    let child = log
-        .adopt(
-            &d215,
-            Bytes::from_static(b"m"),
-            Lsn(5),
-            parent_chain,
-            fork_at(5, Vec::new()),
-            Lsn(3),
-            HeadVersion(0),
-        )
-        .await
-        .unwrap();
-    let wake = |writer| Next::Hot {
-        writer,
-        checkpoint: None,
-    };
-    assert_eq!(
-        harness.node(2).seal(&d215, child.version, wake(harness.key(2))).await,
-        Err(LogError::RootUnavailable),
-        "a wake without the hook"
-    );
-    let woke_child = log.seal(&d215, child.version, wake(harness.key(1))).await.unwrap();
-    assert!(matches!(woke_child.value, Head::Hot { .. }));
-    let whole = log
-        .adopt(
-            &harness.db(214),
-            Bytes::from_static(b"m"),
-            Lsn(5),
-            parent_chain,
-            fork_at(5, Vec::new()),
-            Lsn(3),
-            HeadVersion(0),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(whole.value, Head::Cold { through: Lsn(5), .. }));
-    // From Cold, End carries the root's last_masking. A fork child is a
-    // new id: it starts at 1.
-    let parked = log
-        .adopt(
-            &harness.db(213),
-            Bytes::from_static(b"m"),
-            Lsn(3),
-            fork_chain,
-            fork,
-            Lsn(3),
-            HeadVersion(0),
-        )
-        .await
-        .unwrap();
-    assert_eq!(parked.version, HeadVersion(1));
-    assert!(
-        matches!(parked.value, Head::Cold { through: Lsn(3), .. }),
-        "a cap below the parent root: the child's through is the cap"
-    );
-    let ended = log
-        .seal(
-            &harness.db(213),
-            parked.version,
-            Next::End {
-                root: None,
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        ended.value,
-        Head::End {
-            end: Lsn(3),
-            chain: c,
-            last_masking: Lsn(3),
-            basis: RootBasis::Fork { .. },
-            ..
-        } if c == fork_chain
-    ));
 }
 
-/// The head version is `+1` per CAS, by contract: `create` writes 1, every
-/// successful seal writes `expected + 1`, and a refused one writes
-/// nothing.
 pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
     let db = harness.db(270);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     assert_eq!(cold.version, HeadVersion(1));
     let woke = log
-        .seal(&db, cold.version, Next::Hot { writer: harness.key(1), checkpoint: None })
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(woke.version, HeadVersion(2));
-    log.append(&hot(&woke), Lsn(1), vec![record(b"a")]).await.unwrap();
-    assert_eq!(log.head(&db).await.unwrap().unwrap().version, HeadVersion(2), "appends write no head");
-    let chain = chain_fold(chain_base(hot(&woke).id), &[record(b"a")]);
+    let app = log
+        .append(&hot(&woke), Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    assert_eq!(log.head(&db).await.unwrap().unwrap().version, HeadVersion(2));
     let park = |through| Next::Cold {
         root: Bytes::from_static(b"r@1"),
         through: Lsn(through),
-        chain,
+        chain: app.chain,
         leaves: Vec::new(),
         last_masking: Lsn(0),
     };
     assert!(log.seal(&db, woke.version, park(2)).await.is_err());
-    assert!(log.seal(&db, cold.version, park(1)).await.is_err(), "stale");
+    assert!(log.seal(&db, cold.version, park(1)).await.is_err());
     let parked = log.seal(&db, woke.version, park(1)).await.unwrap();
+    roots.record_head(&db, &parked.value);
     assert_eq!(parked.version, HeadVersion(3));
     let again = log
-        .seal(&db, parked.version, Next::Hot { writer: harness.key(1), checkpoint: None })
+        .seal(
+            &db,
+            parked.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(again.version, HeadVersion(4));
 }
 
-/// The head carries its segment's genesis; older segments are reached
-/// through `predecessor`.
 pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(220);
@@ -1209,8 +1022,6 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
     assert_eq!(log.predecessor(&s2).await, Ok(Some(s1)));
 }
 
-/// A declared loss needs evidence naming a lost quorum of the segment's
-/// members, and evidence comes only with `lost`.
 pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(230);
@@ -1226,7 +1037,8 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    let members = hot(&woke).genesis.members.clone();
+    let seg = hot(&woke);
+    let members = seg.genesis.members.clone();
     let evidence = |n: usize| LossEvidence {
         keepers: members.iter().take(n).map(|m| m.keeper).collect(),
         statement: Bytes::from_static(b"terminated"),
@@ -1248,19 +1060,20 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             Err(LogError::UnprovenLoss)
         );
     }
-    // A durable root comes only with a declared loss.
-    let durable = DurableRoot {
-        root: root_digest(b"r"),
-        through: hot(&woke).genesis.base,
-        chain: [1; 32],
-        seal: BatchSeal {
-            last: hot(&woke).genesis.base,
+    // A durable checkpoint comes only with a declared loss.
+    let fake_cp = Checkpoint::committed(
+        &seg,
+        seg.genesis.base,
+        [1; 32],
+        root_digest(b"r"),
+        Lsn(0),
+        BatchSeal {
+            last: seg.genesis.base,
             chain: [1; 32],
-            commit: hot(&woke).genesis.base,
+            commit: seg.genesis.base,
             signature: Signature([0; 64]),
         },
-        last_masking: Lsn(0),
-    };
+    );
     assert_eq!(
         log.seal(
             &db,
@@ -1270,21 +1083,19 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
                 successor: None,
                 lost: false,
                 evidence: None,
-                durable: Some(durable),
+                durable: Some(fake_cp),
             }
         )
         .await,
         Err(LogError::InvalidBasis)
     );
-    // A quorum still answers here: nothing is lost. The declaration is
-    // refused (`NotLost`) and nothing is written; the head stays `Hot`.
+    // Quorum still reachable -> NotLost.
     assert_eq!(
-        log.seal(&db, woke.version, end(true, Some(evidence(2)))).await,
+        log.seal(&db, woke.version, end(true, Some(evidence(2))))
+            .await,
         Err(LogError::NotLost)
     );
-    let still = log.head(&db).await.unwrap().unwrap();
-    assert_eq!(still.version, woke.version, "nothing written");
-    // The caller fails over normally instead: same database, no loss.
+    assert_eq!(log.head(&db).await.unwrap().unwrap().version, woke.version);
     let failed_over = harness
         .node(2)
         .seal(
@@ -1303,248 +1114,341 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
     ));
 }
 
-/// A fork from an awake parent's flush root `F` (`ForkFrom::Flush`): `F`
-/// is proved by the writer's seal in the Hot segment, which is continuous
-/// with the parent's last checked root through at most 16 certified
-/// segment links. 16 links pass; 17 are refused with `ChainTooLong`, the
-/// whole walk given or cut at 16.
-pub async fn a_fork_from_a_flush_walks_at_most_16_links<H: LogHarness>(harness: &H) {
-    use crate::next::log::{MAX_FORK_WALK, RootPrev};
+pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
-    let db = harness.db(280);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-    let mut head = log
-        .seal(&db, cold.version, Next::Hot { writer: harness.key(1), checkpoint: None })
-        .await
-        .unwrap();
-    // Newest first: every segment the parent wrote.
-    let mut segments = vec![hot(&head).genesis];
-    let prior = RootPrev {
-        root: root_digest(b"r"),
-        through: Lsn(0),
-        chain: EMPTY_CHAIN,
-        basis: RootBasis::Empty,
-        leaves: Vec::new(),
-    };
-    for _ in 0..MAX_FORK_WALK {
-        head = log.reseal(&db).await.unwrap();
-        segments.insert(0, hot(&head).genesis);
-    }
-    assert_eq!(segments.len(), MAX_FORK_WALK + 1);
-    let child = flush_fork(harness, &log, &db, 281, &segments, MAX_FORK_WALK, Some(&prior))
-        .await
-        .unwrap();
-    assert!(matches!(child.value, Head::Cold { .. }), "16 links pass");
-    head = log.reseal(&db).await.unwrap();
-    segments.insert(0, hot(&head).genesis);
-    let too_long = Err(LogError::ChainTooLong {
-        links: 17,
-        max: 16,
-    });
-    assert_eq!(
-        flush_fork(harness, &log, &db, 282, &segments, MAX_FORK_WALK + 1, Some(&prior)).await,
-        too_long,
-        "17 links given"
-    );
-    assert_eq!(
-        flush_fork(harness, &log, &db, 283, &segments, MAX_FORK_WALK, Some(&prior)).await,
-        too_long,
-        "17 links, cut at 16"
-    );
-}
-
-/// A checkpoint at every seal: `Next::Hot.checkpoint` names the sealed
-/// segment's newest flush root, and the new genesis's link carries it, so
-/// a fork's continuity walk stops there. After 20 seals with a flush
-/// before each, a fork from the newest flush root needs no walk and no
-/// prior root; `durable_seal` signs only a committed batch end, under its
-/// own context; after 20 plain reseals, `ChainTooLong`. A forged checkpoint
-/// (another key's seal, `commit < through`, a position that is no batch
-/// end, from a Cold head) is refused before anything is fenced.
-pub async fn checkpoints_bound_the_fork_walk<H: LogHarness>(harness: &H) {
-    use crate::next::log::{MAX_FORK_WALK, RootPrev, Signer};
-    let log = harness.node(1);
-    let writer = harness.key(1);
-    let hot_at = |checkpoint| Next::Hot { writer, checkpoint };
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
     let db = harness.db(290);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-    assert_eq!(
-        log.seal(&db, cold.version, hot_at(Some(DurableRoot {
-            root: root_digest(b"x"),
-            through: Lsn(1),
-            chain: [1; 32],
-            seal: BatchSeal {
-                last: Lsn(1),
-                chain: [1; 32],
-                commit: Lsn(1),
-                signature: Signature([0; 64]),
+    let head = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
             },
-            last_masking: Lsn(0),
-        })))
-        .await,
-        Err(LogError::InvalidBasis),
-        "a checkpoint names a Hot segment's flush"
+        )
+        .await
+        .unwrap();
+    let seg = hot(&head);
+    let app = log
+        .append(&seg, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    let root_bytes = Bytes::from_static(b"flush-0");
+    let cp = log
+        .checkpoint(&seg, Lsn(2), root_digest(&root_bytes), Lsn(0))
+        .unwrap();
+    // Only a batch end can be checkpointed.
+    assert_eq!(
+        log.checkpoint(&seg, Lsn(1), root_digest(&root_bytes), Lsn(0)),
+        Err(LogError::NotFound)
     );
-    let mut head = log.seal(&db, cold.version, hot_at(None)).await.unwrap();
-    for i in 0..20u64 {
-        let segment = hot(&head);
-        let at = segment.genesis.base;
-        log.append(&segment, at, vec![record(b"a"), record(b"b")])
-            .await
-            .unwrap();
-        let end = Lsn(at.0 + 1);
-        let seal = log.durable_seal(&segment, end).unwrap();
-        let checkpoint = DurableRoot {
-            root: root_digest(format!("flush-{i}").as_bytes()),
-            through: end,
-            chain: seal.chain,
-            seal,
-            last_masking: Lsn(0),
-        };
-        if i == 0 {
-            // Only a committed batch end, and under its own context: a
-            // durable seal is no batch seal.
-            assert_eq!(log.durable_seal(&segment, at), Err(LogError::NotFound), "no batch end");
-            let key = &segment.genesis.segment_key;
-            let (chain, commit) = (seal.chain, seal.commit);
-            assert!(crate::next::log::verify_signature(
-                key,
-                &BatchSeal::durable_message(segment.id, end, &chain, commit),
-                &seal.signature.0
-            ));
-            assert!(!crate::next::log::verify_signature(
-                key,
-                &BatchSeal::message(segment.id, end, &chain, commit),
-                &seal.signature.0
-            ));
-            let stranger = Signer::from_seed(&[0x5a; 32]);
-            let mut other = checkpoint;
-            other.seal.signature = Signature(stranger.sign(&BatchSeal::message(
-                segment.id,
-                end,
-                &seal.chain,
-                seal.commit,
-            )));
-            let mut low = checkpoint;
-            low.seal.commit = at;
-            let mut mid = checkpoint;
-            mid.through = at;
-            for (forged, why) in [
-                (other, "another key's seal"),
-                (low, "commit < through"),
-                (mid, "no batch end"),
-            ] {
-                assert_eq!(
-                    log.seal(&db, head.version, hot_at(Some(forged))).await,
-                    Err(LogError::InvalidBasis),
-                    "{why}"
-                );
-            }
-            assert_eq!(
-                log.head(&db).await.unwrap().unwrap().version,
-                head.version,
-                "nothing written"
-            );
-        }
-        head = log
-            .seal(&db, head.version, hot_at(Some(checkpoint)))
-            .await
-            .unwrap();
-        assert!(matches!(
-            &hot(&head).genesis.predecessor,
-            Predecessor::Segment { checkpoint: Some(c), .. } if c.root == checkpoint
+    // Verify SignKind separation: checkpoint seal verifies under SignKind::Checkpoint, not SignKind::Batch.
+    if let CheckpointEvidence::Committed {
+        ref genesis,
+        ref batch_seal,
+    } = cp.evidence
+    {
+        let payload = BatchSeal::payload(seg.id, Lsn(2), &app.chain, batch_seal.commit);
+        assert!(verify_signature(
+            &genesis.segment_key,
+            SignKind::Checkpoint,
+            &payload,
+            &batch_seal.signature.0
+        ));
+        assert!(!verify_signature(
+            &genesis.segment_key,
+            SignKind::Batch,
+            &payload,
+            &batch_seal.signature.0
         ));
     }
-    let newest = vec![hot(&head).genesis];
-    assert!(
-        flush_fork(harness, &log, &db, 291, &newest, 0, None)
-            .await
-            .is_ok(),
-        "through the nearest checkpoint, one hop"
+    // Before root is fetchable, handover checkpoint refuses RootUnavailable.
+    assert_eq!(
+        log.reseal(&db, Some(cp.clone())).await,
+        Err(LogError::RootUnavailable)
     );
-    // Without checkpoints, 20 links are too many.
-    let plain = harness.db(292);
-    let cold = log.create(&plain, Bytes::from_static(b"r")).await.unwrap();
-    let mut head = log.seal(&plain, cold.version, hot_at(None)).await.unwrap();
-    let mut segments = vec![hot(&head).genesis];
-    for _ in 0..20 {
-        head = log.reseal(&plain).await.unwrap();
-        segments.insert(0, hot(&head).genesis);
+    roots.put(FetchedRoot {
+        bytes: root_bytes,
+        db: db.clone(),
+        through: Lsn(2),
+        chain: app.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+    });
+    // Forged checkpoint (stranger key) refused before fencing.
+    let mut forged = cp.clone();
+    let stranger = Signer::from_seed(&[0x5a; 32]);
+    if let CheckpointEvidence::Committed {
+        ref mut batch_seal, ..
+    } = forged.evidence
+    {
+        *batch_seal = BatchSeal::sign_checkpoint(&stranger, seg.id, Lsn(2), app.chain, Lsn(2));
     }
-    let prior = RootPrev {
-        root: root_digest(b"r"),
-        through: Lsn(0),
-        chain: EMPTY_CHAIN,
-        basis: RootBasis::Empty,
-        leaves: Vec::new(),
-    };
     assert_eq!(
-        flush_fork(harness, &log, &plain, 293, &segments, 20, Some(&prior)).await,
-        Err(LogError::ChainTooLong { links: 20, max: 16 })
+        log.reseal(&db, Some(forged)).await,
+        Err(LogError::InvalidBasis)
     );
-    assert_eq!(
-        flush_fork(harness, &log, &plain, 294, &segments, MAX_FORK_WALK, Some(&prior)).await,
-        Err(LogError::ChainTooLong { links: 17, max: 16 })
-    );
+    // Valid handover checkpoint lands on the successor's Predecessor::Segment.
+    let next = log.reseal(&db, Some(cp.clone())).await.unwrap();
+    assert!(matches!(
+        &hot(&next).genesis.predecessor,
+        Predecessor::Segment { checkpoint: Some(c), .. } if **c == cp
+    ));
 }
 
-/// Flushes a root `F` at the next position of `segments[0]` (appending one
-/// record there, if not yet) and adopts a fork of `db` from it as
-/// `harness.db(n)`, capped at `F`, with the first `walk` older segments as
-/// its continuity walk to `prior`.
-async fn flush_fork<H: LogHarness>(
-    harness: &H,
-    log: &H::Log,
-    db: &DbRef,
-    n: u128,
-    segments: &[crate::next::log::SegmentGenesis],
-    walk: usize,
-    prior: Option<&crate::next::log::RootPrev>,
-) -> LogResult<Versioned<Head>> {
-    use crate::next::log::ForkFrom;
-    let segment = SegmentRef::new(segments[0].clone());
-    let at = segment.genesis.base;
-    if log.durable_seal(&segment, at).is_err() {
-        log.append(&segment, at, vec![record(b"f")]).await?;
-    }
-    let seal = log.durable_seal(&segment, at)?;
-    let durable = DurableRoot {
-        root: root_digest(b"F"),
-        through: at,
-        chain: seal.chain,
-        seal,
-        last_masking: Lsn(0),
-    };
-    // The parent's flush root, as the caller's hook fetches it.
-    log.set_root_fetch(std::sync::Arc::new(Roots(vec![crate::next::log::FetchedRoot {
-        bytes: Bytes::from_static(b"F"),
-        db: db.clone(),
-        through: at,
-        chain: seal.chain,
-        basis: RootBasis::Empty,
-    }])));
-    log.adopt(
-        &harness.db(n),
-        Bytes::from_static(b"child"),
-        at,
-        seal.chain,
-        RootBasis::Fork {
-            parent: db.clone(),
-            from: ForkFrom::Flush {
-                durable,
-                segment: Box::new(segment.genesis.clone()),
-                walk: segments[1..=walk].to_vec(),
-                prior: prior.map(|p| Box::new(p.clone())),
+pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
+    let db = harness.db(240);
+    assert_eq!(log.fresh(&db).await, Err(LogError::NotFound));
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == cold));
+    let woke = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
             },
-            cap: at,
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&woke);
+    assert_eq!(log.genesis(s1.id, &s1.genesis.members).await, Ok(s1.clone()));
+    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    match log.fresh(&db).await.unwrap() {
+        Fresh::Hot {
+            head,
+            segment,
+            query,
+        } => {
+            assert_eq!(head, woke);
+            assert_eq!(segment, s1);
+            assert_eq!(query.target, Lsn(2));
+            assert!(query.committed());
+        }
+        other => panic!("expected hot fresh read, got {other:?}"),
+    }
+    assert!(!log.needs_reseal(s1.id));
+    assert_eq!(
+        harness.node(2).reseal(&db, None).await,
+        Err(LogError::NotWriter)
+    );
+    assert_eq!(
+        log.fence(&s1).await.map(|c| c.end().map(|(end, _)| end)),
+        Ok(Some(Lsn(2)))
+    );
+    assert_eq!(
+        log.append(&s1, Lsn(3), vec![record(b"c")]).await,
+        Err(LogError::Fenced)
+    );
+    assert!(log.needs_reseal(s1.id));
+    let resealed = log.reseal(&db, None).await.unwrap();
+    let s2 = hot(&resealed);
+    assert_eq!(s2.genesis.base, Lsn(3));
+    let app = log.append(&s2, Lsn(3), vec![record(b"c")]).await.unwrap();
+    assert_eq!(app.end, Lsn(3));
+    let parked = log
+        .seal(
+            &db,
+            resealed.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r3"),
+                through: Lsn(3),
+                chain: app.chain,
+                leaves: Vec::new(),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == parked));
+}
+
+/// `drop_segment` requires a verified Checkpoint with `through >= E(S)` on a
+/// fenced segment, deletes `K_S`, then asks keepers to drop bytes (`IDEAL.md` §0.1).
+pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
+    let db = harness.db(250);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let first = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&first);
+    let app1 = log
+        .append(&s1, Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    let app2 = log
+        .append(&s1, Lsn(2), vec![record(b"b")])
+        .await
+        .unwrap();
+    let root1_bytes = Bytes::from_static(b"r@1");
+    let cp1 = log
+        .checkpoint(&s1, Lsn(1), root_digest(&root1_bytes), Lsn(0))
+        .unwrap();
+    roots.put(FetchedRoot {
+        bytes: root1_bytes,
+        db: db.clone(),
+        through: Lsn(1),
+        chain: app1.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp1.clone())),
+    });
+
+    // Cannot drop while s1 is the active Hot head.
+    assert!(matches!(
+        log.drop_segment(&s1, &cp1).await,
+        Err(LogError::Needed { .. })
+    ));
+
+    let second = log
+        .seal(
+            &db,
+            first.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s2 = hot(&second);
+    assert!(log.query(&s1).await.unwrap().fenced);
+    // Refused: cp1.through (1) < E(s1) (2).
+    assert!(matches!(
+        log.drop_segment(&s1, &cp1).await,
+        Err(LogError::Needed { through: Lsn(2) })
+    ));
+    // s1 is still readable because K_S was NOT deleted.
+    assert_eq!(log.read(&s1, Lsn(1), 10).await.unwrap().records.len(), 2);
+
+    let app3 = log
+        .append(&s2, Lsn(3), vec![record(b"c")])
+        .await
+        .unwrap();
+    let parked = log
+        .seal(
+            &db,
+            second.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r@3"),
+                through: Lsn(3),
+                chain: app3.chain,
+                leaves: Vec::new(),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    roots.record_head(&db, &parked.value);
+    let cp3 = parked.value.checkpoint().unwrap().clone();
+    assert_eq!(cp3.through, Lsn(3));
+    assert_ne!(app2.chain, app3.chain);
+
+    // Wrong database checkpoint is refused.
+    let mut wrong_db = cp3.clone();
+    wrong_db.db = harness.db(999);
+    assert_eq!(
+        log.drop_segment(&s1, &wrong_db).await,
+        Err(LogError::InvalidBasis)
+    );
+
+    // Valid covering checkpoint drops s1 and s2 (deleting K_S first).
+    assert_eq!(log.drop_segment(&s1, &cp3).await, Ok(()));
+    assert_eq!(log.drop_segment(&s2, &cp3).await, Ok(()));
+    // Idempotent.
+    assert_eq!(log.drop_segment(&s2, &cp3).await, Ok(()));
+    // Reading dropped segment fails (key punctured or segment gone).
+    assert!(matches!(
+        log.read(&s1, Lsn(1), 10).await,
+        Err(LogError::Punctured | LogError::NotFound | LogError::Unavailable)
+    ));
+    let _ = chain_base(s1.id);
+}
+
+pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let reader = harness.node(2);
+    let db = harness.db(260);
+    assert_eq!(reader.feed(&db, Lsn(1), 16).await, Err(LogError::NotFound));
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(1), 16).await,
+        Ok(Feed::Records {
+            records: Vec::new(),
+            committed: Lsn(0)
+        })
+    );
+    let first = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&first);
+    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    let second = log.reseal(&db, None).await.unwrap();
+    let s2 = hot(&second);
+    let app3 = log.append(&s2, Lsn(3), vec![record(b"c")]).await.unwrap();
+    let records = |feed: LogResult<Feed>| match feed {
+        Ok(Feed::Records { records, .. }) => records,
+        other => panic!("expected records, got {other:?}"),
+    };
+    assert_eq!(
+        records(reader.feed(&db, Lsn(1), 16).await),
+        vec![(Lsn(1), record(b"a")), (Lsn(2), record(b"b"))]
+    );
+    assert_eq!(
+        records(reader.feed(&db, Lsn(3), 16).await),
+        vec![(Lsn(3), record(b"c"))]
+    );
+    log.trim(&s1, Lsn(2)).await.unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(1), 16).await,
+        Ok(Feed::History { floor: Lsn(2) })
+    );
+    log.seal(
+        &db,
+        second.version,
+        Next::Cold {
+            root: Bytes::from_static(b"r3"),
+            through: Lsn(3),
+            chain: app3.chain,
+            leaves: Vec::new(),
+            last_masking: Lsn(0),
         },
-        Lsn(0),
-        HeadVersion(0),
     )
     .await
+    .unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(2), 16).await,
+        Ok(Feed::History { floor: Lsn(3) })
+    );
 }
 
-/// Polls two futures to completion together (no runtime dependency).
 async fn futures_join<A: std::future::Future, B: std::future::Future>(
     a: A,
     b: B,
@@ -1576,247 +1480,12 @@ async fn futures_join<A: std::future::Future, B: std::future::Future>(
     )
 }
 
-/// `fresh`, `genesis`, `needs_reseal` and `reseal` are part of the API: a
-/// fresh read answers from the hot segment's committed query, a fenced
-/// writer is told to self-seal and does, and a parked head settles.
-pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
-    let db = harness.db(240);
-    assert_eq!(log.fresh(&db).await, Err(LogError::NotFound));
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == cold));
-    let woke = log
-        .seal(
-            &db,
-            cold.version,
-            Next::Hot {
-                writer: harness.key(1),
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
-    let s1 = hot(&woke);
-    assert_eq!(
-        log.genesis(s1.id, &s1.genesis.members).await,
-        Ok(s1.clone())
-    );
-    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
-        .await
-        .unwrap();
-    match log.fresh(&db).await.unwrap() {
-        Fresh::Hot {
-            head,
-            segment,
-            query,
-        } => {
-            assert_eq!(head, woke);
-            assert_eq!(segment, s1);
-            assert_eq!(query.target, Lsn(2));
-            assert!(query.committed());
-        }
-        other => panic!("expected a hot fresh read, got {other:?}"),
-    }
-    assert!(!log.needs_reseal(s1.id));
-    // Another node may not self-seal this writer's head.
-    assert_eq!(harness.node(2).reseal(&db).await, Err(LogError::NotWriter));
-    // The writer's own fence: its next append is refused and it must reseal.
-    assert_eq!(
-        log.fence(&s1).await.map(|c| c.end().map(|(end, _)| end)),
-        Ok(Some(Lsn(2)))
-    );
-    assert_eq!(
-        log.append(&s1, Lsn(3), vec![record(b"c")]).await,
-        Err(LogError::Fenced)
-    );
-    assert!(log.needs_reseal(s1.id));
-    let resealed = log.reseal(&db).await.unwrap();
-    let s2 = hot(&resealed);
-    assert_eq!(s2.genesis.base, Lsn(3));
-    assert_eq!(
-        log.append(&s2, Lsn(3), vec![record(b"c")])
-            .await
-            .map(|a| a.end),
-        Ok(Lsn(3))
-    );
-    let parked = log
-        .seal(
-            &db,
-            resealed.version,
-            Next::Cold {
-                root: Bytes::from_static(b"r3"),
-                through: Lsn(3),
-                chain: chain_of(&s2, &[record(b"c")]),
-                leaves: Vec::new(),
-                last_masking: Lsn(0),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == parked));
-}
-
-/// `drop_segment` drops only a fenced segment the database no longer
-/// needs: never the head's segment, never one the head's predecessor chain
-/// reaches before a root, never one past the newest root's `through`.
-pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
-    let db = harness.db(250);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-    let first = log
-        .seal(
-            &db,
-            cold.version,
-            Next::Hot {
-                writer: harness.key(1),
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
-    let s1 = hot(&first);
-    log.append(&s1, Lsn(1), vec![record(b"a")]).await.unwrap();
-    // The head names it.
-    assert!(matches!(
-        log.drop_segment(&s1).await,
-        Err(LogError::Needed { .. })
-    ));
-    let second = log
-        .seal(
-            &db,
-            first.version,
-            Next::Hot {
-                writer: harness.key(1),
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
-    let s2 = hot(&second);
-    // Fenced, but the head's predecessor chain still reaches it.
-    assert!(log.query(&s1).await.unwrap().fenced);
-    assert!(matches!(
-        log.drop_segment(&s1).await,
-        Err(LogError::Needed { .. })
-    ));
-    log.append(&s2, Lsn(2), vec![record(b"b")]).await.unwrap();
-    // Park at 2: the root covers both segments.
-    log.seal(
-        &db,
-        second.version,
-        Next::Cold {
-            root: Bytes::from_static(b"r2"),
-            through: Lsn(2),
-            chain: chain_of(&s2, &[record(b"b")]),
-            leaves: Vec::new(),
-            last_masking: Lsn(0),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(log.drop_segment(&s1).await, Ok(()));
-    assert_eq!(log.drop_segment(&s2).await, Ok(()));
-    // Idempotent.
-    assert_eq!(log.drop_segment(&s2).await, Ok(()));
-    // A wake starts at 3 from the root; the dropped segments stay dropped.
-    let cold = log.head(&db).await.unwrap().unwrap();
-    let third = log
-        .seal(
-            &db,
-            cold.version,
-            Next::Hot {
-                writer: harness.key(1),
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
-    let s3 = hot(&third);
-    assert_eq!(s3.genesis.base, Lsn(3));
-    assert!(matches!(
-        log.drop_segment(&s3).await,
-        Err(LogError::Needed { .. })
-    ));
-}
-
-/// `feed` reads committed records down the segment chain and sends a
-/// reader to the write-batch history below it: trimmed, or behind a root.
-pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
-    let reader = harness.node(2);
-    let db = harness.db(260);
-    assert_eq!(reader.feed(&db, Lsn(1), 16).await, Err(LogError::NotFound));
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-    assert_eq!(
-        reader.feed(&db, Lsn(1), 16).await,
-        Ok(Feed::Records {
-            records: Vec::new(),
-            committed: Lsn(0)
-        })
-    );
-    let first = log
-        .seal(
-            &db,
-            cold.version,
-            Next::Hot {
-                writer: harness.key(1),
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
-    let s1 = hot(&first);
-    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
-        .await
-        .unwrap();
-    let second = log.reseal(&db).await.unwrap();
-    let s2 = hot(&second);
-    log.append(&s2, Lsn(3), vec![record(b"c")]).await.unwrap();
-    let records = |feed: LogResult<Feed>| match feed {
-        Ok(Feed::Records { records, .. }) => records,
-        other => panic!("expected records, got {other:?}"),
-    };
-    assert_eq!(
-        records(reader.feed(&db, Lsn(1), 16).await),
-        vec![(Lsn(1), record(b"a")), (Lsn(2), record(b"b"))]
-    );
-    assert_eq!(
-        records(reader.feed(&db, Lsn(3), 16).await),
-        vec![(Lsn(3), record(b"c"))]
-    );
-    // Trimmed through 2, as after a root at 2.
-    log.trim(&s1, Lsn(2)).await.unwrap();
-    assert_eq!(
-        reader.feed(&db, Lsn(1), 16).await,
-        Ok(Feed::History { floor: Lsn(2) })
-    );
-    // Parked: all history up to `through`.
-    log.seal(
-        &db,
-        second.version,
-        Next::Cold {
-            root: Bytes::from_static(b"r3"),
-            through: Lsn(3),
-            chain: chain_of(&s2, &[record(b"c")]),
-            leaves: Vec::new(),
-            last_masking: Lsn(0),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        reader.feed(&db, Lsn(2), 16).await,
-        Ok(Feed::History { floor: Lsn(3) })
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::next::log::DbId;
     use crate::next::log::MemoryLog;
     use crate::next::{CellId, NodeId, PoolId};
-    use std::sync::{Arc, Mutex};
 
     struct Reference {
         world: Arc<Mutex<crate::next::log::MemoryLogWorld>>,

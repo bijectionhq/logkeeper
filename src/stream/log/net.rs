@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use journal_contract::BoxFuture;
-use journal_contract::next::log::{KeeperId, KeyDigest, NodeId};
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
 
 use super::keeper::{SegReply, SegRequest};
 use super::port::{KeeperPort, PortError};
@@ -41,7 +41,7 @@ impl KeeperPort for TransportPort {
             let reply = self
                 .transport
                 .call(
-                    journal_history::KeeperId(keeper.0),
+                    logkeeper_history::KeeperId(keeper.0),
                     Request::Segment { body },
                 )
                 .await
@@ -67,14 +67,14 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use journal_contract::next::log::{
+    use logkeeper_contract::next::log::{
         CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
     };
-    use journal_history::kernel::{Caller, Role, Scope};
+    use logkeeper_contract::segment_keys::MemorySegmentKeys;
+    use logkeeper_history::kernel::{Caller, Role, Scope};
     use parking_lot::Mutex;
 
     use super::*;
-    use crate::stream::log::epoch::{EpochCache, EpochKeys, MemoryEpochKeys};
     use crate::stream::log::register::MemoryRegisters;
     use crate::stream::log::store::{SegmentStore, StoreSettings};
     use crate::stream::log::{KeeperSet, Log, LogConfig};
@@ -87,15 +87,15 @@ mod tests {
     }
 
     impl Transport for Loopback {
-        fn identity_id(&self) -> journal_history::kernel::IdentityId {
+        fn identity_id(&self) -> logkeeper_history::kernel::IdentityId {
             self.caller.key
         }
-        fn node_id(&self) -> journal_history::kernel::NodeId {
+        fn node_id(&self) -> logkeeper_history::kernel::NodeId {
             self.caller.node
         }
         fn call(
             &self,
-            keeper: journal_history::KeeperId,
+            keeper: logkeeper_history::KeeperId,
             request: Request,
         ) -> BoxFuture<'_, Result<Reply, TransportError>> {
             Box::pin(async move {
@@ -127,24 +127,14 @@ mod tests {
             .collect()
     }
 
-    async fn open(
-        dir: &Path,
-        keys: &Arc<MemoryEpochKeys>,
-    ) -> Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>> {
+    fn open(dir: &Path) -> Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>> {
         let mut stores = HashMap::new();
         for m in members() {
             let mut settings = StoreSettings::new(m.keeper, m.zone.clone(), QUIET_MS);
             settings.capacity = 64;
             settings.identity = Some(Arc::new(identities().issue(m.keeper)));
             settings.verifier = Some(identities());
-            let keys: Arc<dyn EpochKeys> = keys.clone();
-            let store = SegmentStore::open(
-                &dir.join(format!("{}", m.keeper.0)),
-                settings,
-                Arc::new(EpochCache::new(keys, m.keeper)),
-            )
-            .await
-            .unwrap();
+            let store = SegmentStore::open(&dir.join(format!("{}", m.keeper.0)), settings).unwrap();
             stores.insert(m.keeper, Arc::new(store));
         }
         Arc::new(Mutex::new(stores))
@@ -153,18 +143,18 @@ mod tests {
     fn log(
         stores: Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>>,
         registers: Arc<MemoryRegisters>,
+        keys: Arc<MemorySegmentKeys>,
     ) -> Log {
         let cell = CellId::new("cell").unwrap();
         let pool = PoolId::new("pool").unwrap();
         let caller = Caller {
             key: [1; 32],
-            node: journal_history::kernel::NodeId(1),
+            node: logkeeper_history::kernel::NodeId(1),
             role: Role::Node,
             scope: Scope {
                 cell: cell.clone(),
                 pool: pool.clone(),
             },
-            journal: None,
         };
         let port = Arc::new(TransportPort::new(Arc::new(Loopback { caller, stores })));
         let mut config = LogConfig::new(Duration::from_millis(QUIET_MS));
@@ -172,6 +162,7 @@ mod tests {
         Log::new(
             port,
             registers,
+            keys,
             KeeperSet::new(members()),
             cell,
             pool,
@@ -190,15 +181,22 @@ mod tests {
             pool: PoolId::new("pool").unwrap(),
             db: DbId(1),
         };
-        let keys = Arc::new(MemoryEpochKeys::new());
-        let first = log(open(dir.path(), &keys).await, registers.clone());
+        let keys = Arc::new(MemorySegmentKeys::new());
+        let first = log(open(dir.path()), registers.clone(), keys.clone());
         let cold = first.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let woke = first
-            .seal(&db, cold.version, Next::Hot { writer: [1; 32], checkpoint: None })
+            .seal(
+                &db,
+                cold.version,
+                Next::Hot {
+                    writer: [1; 32],
+                    checkpoint: None,
+                },
+            )
             .await
             .unwrap();
         let segment = woke.value.segment().unwrap();
-        first
+        let appended = first
             .append(
                 &segment,
                 Lsn(1),
@@ -210,8 +208,8 @@ mod tests {
             .await
             .unwrap();
         drop(first);
-        // Every keeper restarts from its file.
-        let second = log(open(dir.path(), &keys).await, registers);
+        // Every keeper restarts from its file (no keys needed on keepers).
+        let second = log(open(dir.path()), registers, keys);
         let query = second.query(&segment).await.unwrap();
         assert_eq!(query.target, Lsn(2));
         let parked = second
@@ -221,13 +219,7 @@ mod tests {
                 Next::Cold {
                     root: Bytes::from_static(b"r@2"),
                     through: Lsn(2),
-                    chain: journal_contract::next::log::chain_fold(
-                        journal_contract::next::log::chain_base(segment.id),
-                        &[
-                            Record::plain(Bytes::from_static(b"a")),
-                            Record::masking(Bytes::from_static(b"m")),
-                        ],
-                    ),
+                    chain: appended.chain,
                     leaves: Vec::new(),
                     last_masking: Lsn(2),
                 },
@@ -244,6 +236,9 @@ mod tests {
         ));
         let page = second.read(&segment, Lsn(1), 10).await.unwrap();
         assert_eq!(page.records.len(), 2);
+        assert_eq!(page.records[0].1.bytes.as_ref(), b"a");
+        assert_eq!(page.records[1].1.bytes.as_ref(), b"m");
         assert!(page.records[1].1.masking);
+        assert_eq!(page.chain, appended.chain);
     }
 }

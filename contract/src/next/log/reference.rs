@@ -1,11 +1,6 @@
-//! The reference log: one in-memory world of head registers and segments,
-//! shared by handles that each act as one node key in one `{cell, pool}`.
-//!
-//! It has no keepers, so it has no partial fences, no lagging members and
-//! no network: a segment is one record sequence, `target == commit`, and a
-//! fence recovers exactly the records appended. It keeps every rule a
-//! caller can observe: one CAS decides, the writer rule, `through == E` on
-//! park, `End` is terminal, silence `q` before a non-writer fence.
+//! The reference log: one in-memory world of head registers, segments, and
+//! per-segment keys, shared by handles that each act as one node key in one
+//! `{cell, pool}`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,25 +10,32 @@ use std::{
 
 use bytes::Bytes;
 
+use crate::segment_keys::{
+    D_SEG, Key32, MAX_SEGMENT_RECORDS, MemorySegmentKeys, SegmentKeyError, SegmentKeys,
+    open_record_payload, roll_due, seal_record_payload,
+};
+
 use super::{
-    Appended, BoxFuture, CellId, DbRef, Digest32, EMPTY_CHAIN, FenceCertificate, Fresh, Head,
-    HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next,
-    NodeId, Page, PoolId, Predecessor, Query, Record, RootBasis, SegmentGenesis, SegmentId,
-    SegmentRef, SignedFenced, TimeWitness, Versioned, drop_admitted, root_digest,
-    RootFetch,
+    Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN,
+    FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
+    LogResult, Lsn, Member, Next, NodeId, NoRoots, Page, PoolId, Predecessor, Query, Record,
+    RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef, SignedFenced, TimeWitness,
+    Versioned, admit_drop, root_digest,
     identity::{TestIdentities, TestIdentity},
 };
 
 struct Segment {
     genesis: SegmentGenesis,
-    /// The segment key: its public half is `genesis.segment_key`.
+    /// The segment writer key: its public half is `genesis.segment_key`.
     signer: super::Signer,
+    /// Ciphertext records sealed under `K_S`.
     records: Vec<Record>,
     /// The last position of every appended batch.
     batch_ends: Vec<Lsn>,
     fenced: bool,
     floor: Lsn,
     last_heard: Instant,
+    created_at: Instant,
     /// Dropped by `drop_segment`: a tombstone (fenced, records gone).
     dropped: bool,
 }
@@ -43,9 +45,16 @@ impl Segment {
         Lsn(self.genesis.base.0 - 1 + self.records.len() as u64)
     }
 
-    /// The chain digest at the end.
     fn chain(&self, id: SegmentId) -> Digest32 {
         super::chain_fold(super::chain_base(id), &self.records)
+    }
+
+    fn chain_at(&self, id: SegmentId, through: Lsn) -> Digest32 {
+        if through < self.genesis.base {
+            return super::chain_base(id);
+        }
+        let count = (through.0 + 1 - self.genesis.base.0) as usize;
+        super::chain_fold(super::chain_base(id), &self.records[..count.min(self.records.len())])
     }
 
     fn last_masking(&self, through: Lsn) -> Lsn {
@@ -63,20 +72,31 @@ impl Segment {
 pub struct MemoryLogWorld {
     heads: HashMap<DbRef, (Head, u64)>,
     segments: HashMap<SegmentId, Segment>,
-    /// Recorded ends, by the seal that replaced a segment.
     ends: HashMap<SegmentId, Lsn>,
     quiet: Duration,
+    segment_lifetime: Duration,
+    max_segment_records: u64,
     nonce: u128,
-    /// The keepers' identities (test stand-ins for CA-bound keys): members
-    /// sign fence replies with them; every check uses `identities`.
     identities: Arc<TestIdentities>,
     signers: HashMap<KeeperId, TestIdentity>,
+    segment_keys: Arc<MemorySegmentKeys>,
 }
 
 impl MemoryLogWorld {
-    /// The verifier of this world's keeper identities.
     pub fn identities(&self) -> Arc<TestIdentities> {
         self.identities.clone()
+    }
+
+    pub fn segment_keys(&self) -> Arc<MemorySegmentKeys> {
+        self.segment_keys.clone()
+    }
+
+    pub fn set_segment_lifetime(&mut self, lifetime: Duration) {
+        self.segment_lifetime = lifetime;
+    }
+
+    pub fn set_max_segment_records(&mut self, max_records: u64) {
+        self.max_segment_records = max_records;
     }
 }
 
@@ -88,14 +108,11 @@ pub struct MemoryLog {
     node: NodeId,
     cell: CellId,
     pool: PoolId,
-    /// Segments this handle installed by its own winning CAS.
     owned: Arc<Mutex<HashSet<SegmentId>>>,
-    /// This handle's parent-root hook ([`LogApi::set_root_fetch`]).
     roots: Arc<Mutex<Option<Arc<dyn RootFetch>>>>,
 }
 
 impl MemoryLog {
-    /// A new world with writer silence `quiet` (`q`).
     pub fn world(quiet: Duration) -> Arc<Mutex<MemoryLogWorld>> {
         let identities = Arc::new(TestIdentities::new());
         let signers = members()
@@ -107,13 +124,15 @@ impl MemoryLog {
             segments: HashMap::new(),
             ends: HashMap::new(),
             quiet,
+            segment_lifetime: D_SEG,
+            max_segment_records: MAX_SEGMENT_RECORDS,
             nonce: 0,
             identities,
             signers,
+            segment_keys: Arc::new(MemorySegmentKeys::new()),
         }))
     }
 
-    /// A handle acting as `key` (node `node`) inside `{cell, pool}`.
     pub fn handle(
         world: &Arc<Mutex<MemoryLogWorld>>,
         key: KeyDigest,
@@ -146,8 +165,14 @@ impl MemoryLog {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Fence and recover under the world lock. Returns `(E, last_masking,
-    /// chain at E, the fence certificate)`: two members sign.
+    fn roots(&self) -> Arc<dyn RootFetch> {
+        self.roots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| Arc::new(NoRoots))
+    }
+
     fn fence_locked(
         &self,
         world: &mut MemoryLogWorld,
@@ -204,12 +229,6 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-impl MemoryLog {
-    fn roots(&self) -> Option<Arc<dyn RootFetch>> {
-        self.roots.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-}
-
 impl LogApi for MemoryLog {
     fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
         *self.roots.lock().unwrap_or_else(|p| p.into_inner()) = Some(roots);
@@ -253,12 +272,9 @@ impl LogApi for MemoryLog {
                 basis,
                 last_masking: last_masking.min(through),
             };
-            value.check_basis(&*self.lock().identities.clone())?;
-            // Fail early: a fork child's parent root is fetched and checked
-            // before the child exists.
-            if let Head::Cold { basis, .. } = &value {
-                super::check_fork_parent(basis, self.roots().as_deref())?;
-            }
+            let verifier = self.lock().identities.clone();
+            let roots = self.roots();
+            value.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
             let mut world = self.lock();
             if world.heads.contains_key(db) {
                 return Err(LogError::Exists);
@@ -279,250 +295,284 @@ impl LogApi for MemoryLog {
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
         Box::pin(async move {
             self.scoped(db)?;
-            let mut world = self.lock();
-            let (current, version) = world.heads.get(db).cloned().ok_or(LogError::NotFound)?;
-            if version != expected.0 {
-                return Err(LogError::Moved {
-                    current: Box::new(Versioned {
-                        value: current,
-                        version: HeadVersion(version),
-                    }),
-                });
-            }
-            // A checkpoint names a flush root of the Hot segment being
-            // sealed, checked before anything is fenced.
-            let checkpoint = match (&next, &current) {
-                (Next::Hot { checkpoint: Some(root), .. }, Head::Hot { genesis, .. }) => {
-                    root.check(genesis)?;
-                    Some(Box::new(super::Checkpoint::of(*root, genesis)))
-                }
-                (Next::Hot { checkpoint: Some(_), .. }, _) => return Err(LogError::InvalidBasis),
-                _ => None,
+            let roots = self.roots();
+            let (segment_keys, verifier) = {
+                let w = self.lock();
+                (w.segment_keys.clone(), w.identities.clone())
             };
-            // 1. Fence and recover.
-            let (end, masking, recovered, basis, previous) = match &current {
-                Head::End { .. } => return Err(LogError::Ended),
-                Head::Cold {
-                    through,
-                    last_masking,
-                    root,
-                    chain,
-                    basis,
-                } => (
-                    *through,
-                    *last_masking,
-                    *chain,
-                    {
-                        // A cold head's basis must hold before anything
-                        // continues from it.
-                        current.check_basis(&*world.identities.clone())?;
-                        // A fork child's first move off `Cold` checks its
-                        // parent root (fail closed without a hook).
-                        super::check_fork_parent(basis, self.roots().as_deref())?;
-                        if matches!(&next, Next::End { lost: true, .. }) {
-                            // A loss is declared of a segment only.
-                            return Err(LogError::UnprovenLoss);
-                        }
-                        basis.clone()
-                    },
-                    Predecessor::Root {
-                        digest: root_digest(root),
-                        through: *through,
-                        chain: *chain,
-                        basis: basis.clone(),
-                    },
-                ),
-                Head::Hot { genesis, .. } => {
-                    let segment = &SegmentRef::new(genesis.clone());
-                    if let Next::End {
-                        lost,
-                        evidence,
-                        durable,
-                        ..
-                    } = &next
-                    {
-                        match (lost, evidence) {
-                            (false, None) => {}
-                            (true, Some(e)) if e.covers(&segment.genesis.members) => {}
-                            _ => return Err(LogError::UnprovenLoss),
-                        }
-                        // A durable root comes only with a declared loss;
-                        // refused before anything is fenced.
-                        if durable.is_some() && !lost {
+            let mut created_key: Option<(PoolId, SegmentId, Key32)> = None;
+            let result = {
+                let mut world = self.lock();
+                let (current, version) = world.heads.get(db).cloned().ok_or(LogError::NotFound)?;
+                if version != expected.0 {
+                    return Err(LogError::Moved {
+                        current: Box::new(Versioned {
+                            value: current,
+                            version: HeadVersion(version),
+                        }),
+                    });
+                }
+                let checkpoint = match (&next, &current) {
+                    (
+                        Next::Hot {
+                            checkpoint: Some(cp),
+                            ..
+                        },
+                        Head::Hot { .. },
+                    ) => {
+                        if cp.db != *db {
                             return Err(LogError::InvalidBasis);
                         }
+                        cp.verify(verifier.as_ref(), roots.as_ref())?;
+                        Some(Box::new(cp.clone()))
                     }
-                    let (end, masking, chain, certificate) =
-                        self.fence_locked(&mut world, segment.id)?;
-                    if checkpoint.as_ref().is_some_and(|c| c.root.through > end) {
-                        return Err(LogError::InvalidBasis);
-                    }
-                    // The old writer's seal of its last batch (none for an
-                    // empty segment), signed with the segment key the
-                    // reference holds.
-                    let seal = (end >= segment.genesis.base).then(|| {
-                        let signer = &world.segments[&segment.id].signer;
-                        super::BatchSeal {
-                            last: end,
-                            chain,
-                            commit: end,
-                            signature: super::Signature(
-                                signer.sign(&super::BatchSeal::message(segment.id, end, &chain, end)),
-                            ),
-                        }
-                    });
                     (
-                        end,
-                        masking,
+                        Next::Hot {
+                            checkpoint: Some(_),
+                            ..
+                        },
+                        _,
+                    ) => return Err(LogError::InvalidBasis),
+                    _ => None,
+                };
+                // 1. Fence and recover.
+                let (end, masking, recovered, old_seg_cert, previous) = match &current {
+                    Head::End { .. } => return Err(LogError::Ended),
+                    Head::Cold {
+                        through,
+                        last_masking,
+                        root,
                         chain,
-                        RootBasis::sealed(segment, end, certificate.clone()),
-                        Predecessor::Segment {
-                            id: segment.id,
-                            base: segment.genesis.base,
-                            end,
-                            members: segment.genesis.members.clone(),
-                            chain,
-                            seal,
-                            fence: certificate,
-                            checkpoint,
-                        },
-                    )
-                }
-            };
-            // 2. Prepare.
-            let value = match next {
-                Next::Hot { writer, .. } => {
-                    if writer != self.key {
-                        return Err(LogError::NotWriter);
-                    }
-                    world.nonce += 1;
-                    let mut seed = [0; 32];
-                    seed[..16].copy_from_slice(&world.nonce.to_be_bytes());
-                    seed[16..].copy_from_slice(&writer[..16]);
-                    let signer = super::Signer::from_seed(&seed);
-                    let genesis = SegmentGenesis {
-                        format: LOG_FORMAT,
-                        db: db.clone(),
-                        writer,
-                        writer_node: self.node,
-                        segment_key: signer.public_key(),
-                        base: Lsn(end.0 + 1),
-                        predecessor: previous,
-                        members: members(),
-                        masking_base: masking,
-                        nonce: world.nonce,
-                    };
-                    let segment = SegmentRef::new(genesis.clone());
-                    world.segments.insert(
-                        segment.id,
-                        Segment {
-                            genesis,
-                            signer,
-                            records: Vec::new(),
-                            batch_ends: Vec::new(),
-                            fenced: false,
-                            floor: Lsn(0),
-                            last_heard: Instant::now(),
-                            dropped: false,
-                        },
-                    );
-                    Head::Hot {
-                        segment: segment.id,
-                        writer,
-                        genesis: segment.genesis.clone(),
-                    }
-                }
-                Next::Cold {
-                    root,
-                    through,
-                    chain,
-                    leaves,
-                    last_masking,
-                } => {
-                    let basis = match &current {
-                        Head::Cold { root: prev, .. } => {
-                            RootBasis::fold(prev, end, recovered, basis, through, chain, leaves)?
+                        basis,
+                    } => {
+                        current.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
+                        if matches!(&next, Next::End { lost: true, .. }) {
+                            return Err(LogError::UnprovenLoss);
                         }
-                        _ => {
-                            if through < end {
-                                return Err(LogError::TailBeyondRoot { end });
+                        let predecessor = match basis {
+                            RootBasis::Empty => Predecessor::Empty,
+                            RootBasis::Checkpoint(cp) => Predecessor::Checkpoint(cp.clone()),
+                            _ => Predecessor::Root {
+                                digest: root_digest(root),
+                                through: *through,
+                                chain: *chain,
+                                basis: basis.clone(),
+                            },
+                        };
+                        (*through, *last_masking, *chain, None, predecessor)
+                    }
+                    Head::Hot { genesis, .. } => {
+                        let segment = SegmentRef::new(genesis.clone());
+                        if let Next::End {
+                            lost,
+                            evidence,
+                            durable,
+                            ..
+                        } = &next
+                        {
+                            match (lost, evidence) {
+                                (false, None) => {}
+                                (true, Some(e)) if e.covers(&segment.genesis.members) => {}
+                                _ => return Err(LogError::UnprovenLoss),
                             }
-                            if through > end {
-                                return Err(LogError::RootBeyondTail { end });
-                            }
-                            if chain != recovered {
-                                return Err(LogError::ChainMismatch { chain: recovered });
-                            }
-                            if !leaves.is_empty() {
+                            if durable.is_some() && !lost {
                                 return Err(LogError::InvalidBasis);
                             }
-                            // From Hot: the fenced segment and its certificate.
-                            basis
                         }
-                    };
-                    Head::Cold {
+                        let (end, masking, chain, certificate) =
+                            self.fence_locked(&mut world, segment.id)?;
+                        if checkpoint.as_ref().is_some_and(|c| c.through > end) {
+                            return Err(LogError::InvalidBasis);
+                        }
+                        let seal = (end >= segment.genesis.base).then(|| {
+                            let signer = &world.segments[&segment.id].signer;
+                            BatchSeal::sign_batch(signer, segment.id, end, chain, end)
+                        });
+                        (
+                            end,
+                            masking,
+                            chain,
+                            Some((segment.clone(), certificate.clone())),
+                            Predecessor::Segment {
+                                id: segment.id,
+                                base: segment.genesis.base,
+                                end,
+                                members: segment.genesis.members.clone(),
+                                chain,
+                                seal,
+                                fence: certificate,
+                                checkpoint,
+                            },
+                        )
+                    }
+                };
+                // 2. Prepare.
+                let value = match next {
+                    Next::Hot { writer, .. } => {
+                        if writer != self.key {
+                            return Err(LogError::NotWriter);
+                        }
+                        world.nonce += 1;
+                        let mut seed = [0; 32];
+                        seed[..16].copy_from_slice(&world.nonce.to_be_bytes());
+                        seed[16..].copy_from_slice(&writer[..16]);
+                        let signer = super::Signer::from_seed(&seed);
+                        let genesis = SegmentGenesis {
+                            format: LOG_FORMAT,
+                            db: db.clone(),
+                            writer,
+                            writer_node: self.node,
+                            segment_key: signer.public_key(),
+                            base: Lsn(end.0 + 1),
+                            predecessor: previous,
+                            members: members(),
+                            masking_base: masking,
+                            nonce: world.nonce,
+                        };
+                        let segment = SegmentRef::new(genesis.clone());
+                        let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
+                        created_key = Some((db.pool.clone(), segment.id, data_key));
+                        let now = Instant::now();
+                        world.segments.insert(
+                            segment.id,
+                            Segment {
+                                genesis,
+                                signer,
+                                records: Vec::new(),
+                                batch_ends: Vec::new(),
+                                fenced: false,
+                                floor: Lsn(0),
+                                last_heard: now,
+                                created_at: now,
+                                dropped: false,
+                            },
+                        );
+                        Head::Hot {
+                            segment: segment.id,
+                            writer,
+                            genesis: segment.genesis.clone(),
+                        }
+                    }
+                    Next::Cold {
                         root,
                         through,
                         chain,
-                        basis,
-                        last_masking: last_masking.max(masking).min(through),
+                        leaves,
+                        last_masking,
+                    } => {
+                        let effective_masking = last_masking.max(masking).min(through);
+                        let basis = match &current {
+                            Head::Cold { basis, .. } => {
+                                RootBasis::fold(end, recovered, basis, through, chain, leaves)?
+                            }
+                            _ => {
+                                if through < end {
+                                    return Err(LogError::TailBeyondRoot { end });
+                                }
+                                if through > end {
+                                    return Err(LogError::RootBeyondTail { end });
+                                }
+                                if chain != recovered {
+                                    return Err(LogError::ChainMismatch { chain: recovered });
+                                }
+                                if !leaves.is_empty() {
+                                    return Err(LogError::InvalidBasis);
+                                }
+                                let (seg, cert) = old_seg_cert.expect("Hot head was fenced");
+                                RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                    &seg,
+                                    end,
+                                    chain,
+                                    root_digest(&root),
+                                    effective_masking,
+                                    cert,
+                                )))
+                            }
+                        };
+                        Head::Cold {
+                            root,
+                            through,
+                            chain,
+                            basis,
+                            last_masking: effective_masking,
+                        }
                     }
-                }
-                Next::End {
-                    root: given,
-                    successor,
-                    lost,
-                    evidence,
-                    durable,
-                } => {
-                    if lost != evidence.is_some() {
-                        return Err(LogError::UnprovenLoss);
-                    }
-                    // A durable root comes only with a declared loss.
-                    if durable.is_some() && !lost {
-                        return Err(LogError::InvalidBasis);
-                    }
-                    // The reference's fence always reaches a quorum, so a
-                    // declared loss loses nothing: it is refused and
-                    // nothing is written (the segment stays fenced).
-                    if lost {
-                        return Err(LogError::NotLost);
-                    }
-                    Head::End {
-                        end,
-                        root: given.or_else(|| match &current {
-                            Head::Cold { root, .. } => Some(root.clone()),
-                            _ => None,
-                        }),
-                        chain: recovered,
-                        basis,
+                    Next::End {
+                        root: given,
                         successor,
                         lost,
-                        last_masking: masking,
+                        evidence,
+                        durable,
+                    } => {
+                        if lost != evidence.is_some() {
+                            return Err(LogError::UnprovenLoss);
+                        }
+                        if durable.is_some() && !lost {
+                            return Err(LogError::InvalidBasis);
+                        }
+                        if lost {
+                            return Err(LogError::NotLost);
+                        }
+                        let root_out = given.or_else(|| match &current {
+                            Head::Cold { root, .. } => Some(root.clone()),
+                            _ => None,
+                        });
+                        let basis = match &current {
+                            Head::Cold { basis, .. } => basis.clone(),
+                            Head::Hot { .. } => {
+                                let (seg, cert) = old_seg_cert.expect("Hot head was fenced");
+                                let digest = root_out.as_deref().map_or([0; 32], root_digest);
+                                RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                    &seg,
+                                    end,
+                                    recovered,
+                                    digest,
+                                    masking,
+                                    cert,
+                                )))
+                            }
+                            Head::End { .. } => unreachable!(),
+                        };
+                        Head::End {
+                            end,
+                            root: root_out,
+                            chain: recovered,
+                            basis,
+                            successor,
+                            lost: false,
+                            last_masking: masking,
+                        }
                     }
+                };
+                // 3. CAS.
+                if let Head::Hot { genesis, .. } = &current {
+                    let segment = SegmentRef::new(genesis.clone());
+                    world.ends.insert(segment.id, end);
+                    self.owned
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&segment.id);
                 }
+                if let Head::Hot { genesis, .. } = &value {
+                    let segment = SegmentRef::new(genesis.clone());
+                    self.owned
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(segment.id);
+                }
+                world.heads.insert(db.clone(), (value.clone(), version + 1));
+                Ok(Versioned {
+                    value,
+                    version: HeadVersion(version + 1),
+                })
             };
-            // 3. CAS (atomic under the world lock).
-            if let Head::Hot { genesis, .. } = &current {
-                let segment = &SegmentRef::new(genesis.clone());
-                world.ends.insert(segment.id, end);
-                self.owned
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&segment.id);
+            if let Some((pool, seg_id, key)) = created_key {
+                segment_keys
+                    .create(&pool, seg_id, &key)
+                    .await
+                    .map_err(|_| LogError::Unavailable)?;
             }
-            if let Head::Hot { genesis, .. } = &value {
-                let segment = &SegmentRef::new(genesis.clone());
-                self.owned
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(segment.id);
-            }
-            world.heads.insert(db.clone(), (value.clone(), version + 1));
-            Ok(Versioned {
-                value,
-                version: HeadVersion(version + 1),
-            })
+            result
         })
     }
 
@@ -542,12 +592,26 @@ impl LogApi for MemoryLog {
             {
                 return Err(LogError::NotWriter);
             }
+            let segment_keys = self.lock().segment_keys.clone();
+            let seg_key = segment_keys
+                .get(&segment.genesis.db.pool, segment.id)
+                .await
+                .map_err(|e| match e {
+                    SegmentKeyError::Punctured => LogError::Punctured,
+                    _ => LogError::Unavailable,
+                })?;
             let mut world = self.lock();
+            let lifetime = world.segment_lifetime;
+            let max_records = world.max_segment_records;
             let state = world
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(LogError::NotFound)?;
-            if state.dropped {
+            let written = state.records.len() as u64;
+            if state.dropped
+                || roll_due(state.created_at.elapsed(), written, lifetime, max_records)
+                || written.saturating_add(records.len() as u64) > max_records
+            {
                 return Err(LogError::Expired);
             }
             if state.fenced {
@@ -562,19 +626,37 @@ impl LogApi for MemoryLog {
             if records.is_empty() {
                 return Ok(Appended {
                     end: state.end(),
+                    chain: state.chain(segment.id),
                     witnessed: TimeWitness::default(),
                 });
             }
-            state.records.extend(records);
+            let mut sealed = Vec::with_capacity(records.len());
+            for (i, record) in records.into_iter().enumerate() {
+                let pos = Lsn(at.0 + i as u64);
+                let ct = seal_record_payload(
+                    &seg_key.key,
+                    segment.id,
+                    pos,
+                    record.masking,
+                    &record.bytes,
+                )
+                .map_err(|_| LogError::Unavailable)?;
+                sealed.push(Record {
+                    bytes: Bytes::from(ct),
+                    masking: record.masking,
+                });
+            }
+            state.records.extend(sealed);
             let end = state.end();
+            let chain = state.chain(segment.id);
             state.batch_ends.push(end);
             state.last_heard = Instant::now();
-            // The reference's two acking members witness its own clock.
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
             Ok(Appended {
-                end: state.end(),
+                end,
+                chain,
                 witnessed: TimeWitness::of(vec![(KeeperId(1), now), (KeeperId(2), now)]),
             })
         })
@@ -618,26 +700,70 @@ impl LogApi for MemoryLog {
     ) -> BoxFuture<'a, LogResult<Page>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
-            let world = self.lock();
-            let state = world
-                .segments
-                .get(&segment.id)
-                .filter(|state| !state.dropped)
-                .ok_or(LogError::NotFound)?;
-            let recorded = world.ends.get(&segment.id).copied();
-            let committed = recorded.unwrap_or_else(|| state.end());
-            if from <= state.floor {
-                return Err(LogError::Trimmed { floor: state.floor });
+            let segment_keys = self.lock().segment_keys.clone();
+            let (raw_records, committed, sealed, chain) = {
+                let world = self.lock();
+                let state = world
+                    .segments
+                    .get(&segment.id)
+                    .filter(|state| !state.dropped)
+                    .ok_or(LogError::NotFound)?;
+                let recorded = world.ends.get(&segment.id).copied();
+                let committed = recorded.unwrap_or_else(|| state.end());
+                if from <= state.floor {
+                    return Err(LogError::Trimmed { floor: state.floor });
+                }
+                let base = state.genesis.base.0;
+                let start = from.0.max(base);
+                let raw: Vec<(Lsn, Record)> = (start..=committed.0)
+                    .take(max)
+                    .map(|at| (Lsn(at), state.records[(at - base) as usize].clone()))
+                    .collect();
+                let chain = match raw.last() {
+                    Some((last, _)) => state.chain_at(segment.id, *last),
+                    None => state.chain_at(segment.id, Lsn(start.saturating_sub(1))),
+                };
+                (raw, committed, recorded.is_some(), chain)
+            };
+            if raw_records.is_empty() {
+                return Ok(Page {
+                    records: Vec::new(),
+                    committed,
+                    sealed,
+                    chain,
+                });
             }
-            let base = state.genesis.base.0;
-            let records = (from.0.max(base)..=committed.0)
-                .take(max)
-                .map(|at| (Lsn(at), state.records[(at - base) as usize].clone()))
-                .collect();
+            let seg_key = segment_keys
+                .get(&segment.genesis.db.pool, segment.id)
+                .await
+                .map_err(|e| match e {
+                    SegmentKeyError::Punctured => LogError::Punctured,
+                    SegmentKeyError::NotFound => LogError::NotFound,
+                    _ => LogError::Unavailable,
+                })?;
+            let mut records = Vec::with_capacity(raw_records.len());
+            for (pos, rec) in raw_records {
+                let pt = open_record_payload(
+                    &seg_key.key,
+                    segment.id,
+                    pos,
+                    rec.masking,
+                    &rec.bytes,
+                )
+                .map_err(|_| LogError::Corrupted)?;
+                records.push((
+                    pos,
+                    Record {
+                        bytes: Bytes::from(pt),
+                        masking: rec.masking,
+                    },
+                ));
+            }
             Ok(Page {
                 records,
                 committed,
-                sealed: recorded.is_some(),
+                sealed,
+                chain,
             })
         })
     }
@@ -667,15 +793,13 @@ impl LogApi for MemoryLog {
 
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {
         Box::pin(async move {
-            // One world: a fenced segment means the head already moved, so
-            // a re-read settles it.
             loop {
                 let head = self.head(db).await?.ok_or(LogError::NotFound)?;
                 let Some(segment) = head.value.segment() else {
                     return Ok(Fresh::Settled(head));
                 };
                 let query = self.query(&segment).await?;
-                if !query.fenced {
+                if query.committed() {
                     return Ok(Fresh::Hot {
                         head,
                         segment,
@@ -683,7 +807,6 @@ impl LogApi for MemoryLog {
                     });
                 }
                 if self.head(db).await?.map(|h| h.version) == Some(head.version) {
-                    // Fenced by a seal still in flight: report it as such.
                     return Err(LogError::Unavailable);
                 }
             }
@@ -707,20 +830,37 @@ impl LogApi for MemoryLog {
         })
     }
 
-    fn reseal<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    fn reseal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        checkpoint: Option<Checkpoint>,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
         Box::pin(async move {
             let head = self.head(db).await?.ok_or(LogError::NotFound)?;
             match &head.value {
                 Head::Hot { writer, .. } if *writer == self.key => {
-                    self.seal(db, head.version, Next::Hot { writer: self.key, checkpoint: None })
-                        .await
+                    self.seal(
+                        db,
+                        head.version,
+                        Next::Hot {
+                            writer: self.key,
+                            checkpoint,
+                        },
+                    )
+                    .await
                 }
                 _ => Err(LogError::NotWriter),
             }
         })
     }
 
-    fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<super::BatchSeal> {
+    fn checkpoint(
+        &self,
+        segment: &SegmentRef,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> LogResult<Checkpoint> {
         if segment.genesis.writer != self.key
             || !self
                 .owned
@@ -735,20 +875,20 @@ impl LogApi for MemoryLog {
         if !state.batch_ends.contains(&through) {
             return Err(LogError::NotFound);
         }
-        // Every appended record is committed in the reference.
-        let n = usize::try_from(through.0 + 1 - state.genesis.base.0).map_err(|_| LogError::NotFound)?;
-        let chain = super::chain_fold(super::chain_base(segment.id), &state.records[..n]);
+        if last_masking < state.genesis.masking_base || last_masking > through {
+            return Err(LogError::InvalidBasis);
+        }
+        let chain = state.chain_at(segment.id, through);
         let commit = state.end();
-        Ok(super::BatchSeal {
-            last: through,
+        let seal = BatchSeal::sign_checkpoint(&state.signer, segment.id, through, chain, commit);
+        Ok(Checkpoint::committed(
+            segment,
+            through,
             chain,
-            commit,
-            signature: super::Signature(
-                state
-                    .signer
-                    .sign(&super::BatchSeal::durable_message(segment.id, through, &chain, commit)),
-            ),
-        })
+            root,
+            last_masking,
+            seal,
+        ))
     }
 
     fn needs_reseal(&self, segment: SegmentId) -> bool {
@@ -756,17 +896,39 @@ impl LogApi for MemoryLog {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains(&segment)
-            && self
-                .lock()
-                .segments
-                .get(&segment)
-                .is_none_or(|state| state.fenced || state.dropped)
+            && {
+                let world = self.lock();
+                world.segments.get(&segment).is_none_or(|state| {
+                    state.fenced
+                        || state.dropped
+                        || roll_due(
+                            state.created_at.elapsed(),
+                            state.records.len() as u64,
+                            world.segment_lifetime,
+                            world.max_segment_records,
+                        )
+                })
+            }
     }
 
-    fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>> {
+    fn drop_segment<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, LogResult<()>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
-            drop_admitted(self, segment).await?;
+            let (verifier, segment_keys) = {
+                let w = self.lock();
+                (w.identities.clone(), w.segment_keys.clone())
+            };
+            let roots = self.roots();
+            admit_drop(self, segment, coverage, verifier.as_ref(), roots.as_ref()).await?;
+            // Delete K_S first, then drop keeper bytes (IDEAL §0.1).
+            segment_keys
+                .delete(segment.id)
+                .await
+                .map_err(|_| LogError::Unavailable)?;
             if let Some(state) = self.lock().segments.get_mut(&segment.id) {
                 state.dropped = true;
             }

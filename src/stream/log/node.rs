@@ -1,78 +1,173 @@
-//! A node's configuration of the r4 log: its scope, the head registers'
-//! object store, writer silence `q`, the beacon interval, the delay bound
-//! `d_max`, and where it finds keepers: the hints keepers publish under
-//! `keeper/<cell>/` (`keeper_hints`, SPEC r4 §5.4; refreshed through a
-//! [`KeeperDirectory`]), or a configured list. [`NodeConfig::connect`]
-//! builds the node's [`Log`] over mTLS.
-//!
-//! The configuration is JSON, for example:
-//!
-//! ```json
-//! {
-//!   "cell": "c1", "pool": "p1",
-//!   "registers": "s3://heads-bucket",
-//!   "quiet_ms": 1000, "beacon_interval_ms": 333, "delay_bound_ms": 100,
-//!   "keepers": [{"keeper": "<uuid>", "zone": "a", "address": "10.0.0.1:5448"}],
-//!   "certificate": "node.pem", "private_key": "node.key", "ca": "ca.pem"
-//! }
-//! ```
+//! A node's configuration of the log (`IDEAL.md` §0): its scope, the head
+//! registers' object store, its per-segment key home (`keyhome::SegmentKeys`),
+//! writer silence `q`, beacon interval, delay bound `d_max`, segment lifetime
+//! `D_seg`, and keeper discovery. Keepers never access the key home; only
+//! nodes do.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::collections::HashMap;
-
-use journal_contract::BoxFuture;
-use journal_contract::next::log::{CellId, KeeperId, Member, PoolId};
+use logkeeper_contract::BoxFuture;
+use logkeeper_contract::next::log::{CellId, KeeperId, Member, PoolId};
+use logkeeper_contract::segment_keys::SegmentKeys;
 use parking_lot::Mutex;
 
-use super::net::TransportPort;
 use super::hints::{HintStore, S3Hints, keeper_set};
+use super::net::TransportPort;
 use super::register::{RegisterStore, S3Registers};
 use super::{KeeperSet, Log, LogConfig};
 use crate::stream::transport::{Discovery, NodeIdentity, connect};
 
-/// One keeper a node may place segments on, from its configuration (the
-/// self-advertised record is `hints::KeeperHint`).
+/// One keeper a node may place segments on, from its configuration.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfiguredKeeper {
-    /// The keeper's certificate UUID.
     pub keeper: uuid::Uuid,
-    /// The zone its certificate names.
     pub zone: String,
-    /// `host:port` of its segment wire.
     pub address: String,
+}
+
+/// The storage domain's key home (`keyhome`) for per-segment keys at
+/// `keys/<domain>/seg/<segment>` wrapped under a cached pool KEK at
+/// `keys/<domain>/kek/<pool>`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyHomeConfig {
+    pub key_home_domain: String,
+    pub primary_bucket_name: String,
+    pub secondary_bucket_name: String,
+    /// Must be `keys/<key_home_domain>/seg/`: checked at startup so a
+    /// mismatched domain is refused.
+    pub key_prefix: String,
+    pub kms_key_arn: String,
+    pub kms_replica_arn: String,
+}
+
+fn kms_arn<'a>(arn: &'a str, field: &str) -> io::Result<(&'a str, &'a str)> {
+    match arn.splitn(6, ':').collect::<Vec<_>>().as_slice() {
+        ["arn", partition, "kms", region, account, resource]
+            if !partition.is_empty()
+                && !region.is_empty()
+                && !account.is_empty()
+                && resource.len() > "key/".len()
+                && resource.starts_with("key/") =>
+        {
+            Ok((region, resource))
+        }
+        _ => Err(invalid(format!(
+            "segment_keys.{field} must be a KMS key ARN: arn:<partition>:kms:<region>:<account>:key/<id>"
+        ))),
+    }
+}
+
+impl KeyHomeConfig {
+    pub fn regions(&self) -> io::Result<(&str, &str)> {
+        let domain = &self.key_home_domain;
+        let one_segment = !domain.is_empty()
+            && domain != "."
+            && domain != ".."
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !one_segment {
+            return Err(invalid("segment_keys.key_home_domain must be one path segment"));
+        }
+        if self.key_prefix != format!("keys/{domain}/seg/") {
+            return Err(invalid(format!(
+                "segment_keys.key_prefix {:?} is not keys/{domain}/seg/",
+                self.key_prefix
+            )));
+        }
+        if self.primary_bucket_name.is_empty()
+            || self.secondary_bucket_name.is_empty()
+            || self.primary_bucket_name == self.secondary_bucket_name
+        {
+            return Err(invalid("segment_keys needs two distinct key buckets"));
+        }
+        let (primary, key) = kms_arn(&self.kms_key_arn, "kms_key_arn")?;
+        let (secondary, replica) = kms_arn(&self.kms_replica_arn, "kms_replica_arn")?;
+        if key != replica {
+            return Err(invalid(
+                "segment_keys.kms_replica_arn must name a replica of kms_key_arn",
+            ));
+        }
+        Ok((primary, secondary))
+    }
+
+    #[cfg(feature = "key-home")]
+    pub async fn open(&self) -> io::Result<Arc<dyn SegmentKeys>> {
+        use keyhome::{AwsKms, KeyBucket, KeyHome, ObjectStoreBucket, SegmentKeys as KhSegKeys, Versioning};
+
+        let (primary_region, secondary_region) = self.regions()?;
+        let bucket = |name: &str, region: &str| -> io::Result<Arc<dyn KeyBucket>> {
+            let client = object_store::aws::AmazonS3Builder::from_env()
+                .with_bucket_name(name)
+                .with_region(region)
+                .build()
+                .map_err(|error| invalid(format!("the key bucket {name} does not open: {error}")))?;
+            Ok(Arc::new(ObjectStoreBucket::new(
+                name,
+                Arc::new(client),
+                Versioning::Unknown,
+            )))
+        };
+        let primary = bucket(&self.primary_bucket_name, primary_region)?;
+        let secondary = bucket(&self.secondary_bucket_name, secondary_region)?;
+        let home = KeyHome::open(&self.key_home_domain, primary, secondary)
+            .await
+            .map_err(|error| invalid(format!("the key home does not open: {error}")))?;
+        let client = |region: &str| {
+            let region = aws_config::Region::new(region.to_owned());
+            async move {
+                let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .region(region)
+                    .load()
+                    .await;
+                aws_sdk_kms::Client::new(&aws)
+            }
+        };
+        let kms = AwsKms::with_replica(
+            client(primary_region).await,
+            self.kms_key_arn.clone(),
+            client(secondary_region).await,
+            self.kms_replica_arn.clone(),
+            self.key_home_domain.clone(),
+        );
+        Ok(Arc::new(KhSegKeys::new(Arc::new(home), Arc::new(kms))))
+    }
+
+    #[cfg(not(feature = "key-home"))]
+    pub async fn open(&self) -> io::Result<Arc<dyn SegmentKeys>> {
+        self.regions()?;
+        Err(invalid(
+            "segment_keys requires a build with the key-home feature",
+        ))
+    }
 }
 
 /// A node's log configuration.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    /// The node's `{cell, pool}`; must match its certificate.
     pub cell: String,
     pub pool: String,
-    /// The head registers' object store: `s3://<bucket>`.
     pub registers: String,
-    /// `q`: writer silence before a non-writer fence. A cell constant: the
-    /// keepers' `quiet_ms` must be the same.
     pub quiet_ms: u64,
-    /// The idle writer's beacon interval; at most `(q − d_max) / 2`.
-    /// Default `q / 3`.
     #[serde(default)]
     pub beacon_interval_ms: Option<u64>,
-    /// `d_max`, the network delay bound assumed for liveness. Default
-    /// `q / 10`.
     #[serde(default)]
     pub delay_bound_ms: Option<u64>,
-    /// Keepers to start from. With `keeper_hints`, the hints replace them
-    /// at each [`KeeperDirectory::refresh`].
+    /// `D_seg`: maximum segment lifetime in seconds (default 86400 = 24 h).
+    #[serde(default)]
+    pub segment_lifetime_secs: Option<u64>,
+    /// Production per-segment key home (`keys/<domain>/seg/<segment>`).
+    #[serde(default)]
+    pub segment_keys: Option<KeyHomeConfig>,
     #[serde(default)]
     pub keepers: Vec<ConfiguredKeeper>,
-    /// Place segments on the keepers that advertise themselves under
-    /// `keeper/<cell>/` in the registers bucket (SPEC r4 §5.4).
     #[serde(default)]
     pub keeper_hints: bool,
     pub certificate: PathBuf,
@@ -84,12 +179,17 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 impl NodeConfig {
     pub fn read(path: &Path) -> io::Result<Self> {
         serde_json::from_slice(&std::fs::read(path)?).map_err(|e| invalid(e.to_string()))
     }
 
-    /// The log's timing, checked against the beacon bound (Q9).
     pub fn log_config(&self) -> io::Result<LogConfig> {
         let mut config = LogConfig::new(Duration::from_millis(self.quiet_ms));
         if let Some(ms) = self.beacon_interval_ms {
@@ -98,11 +198,13 @@ impl NodeConfig {
         if let Some(ms) = self.delay_bound_ms {
             config.delay_bound = Duration::from_millis(ms);
         }
+        if let Some(secs) = self.segment_lifetime_secs {
+            config.segment_lifetime = Duration::from_secs(secs);
+        }
         config.validate().map_err(invalid)?;
         Ok(config)
     }
 
-    /// The head registers' bucket.
     pub fn bucket(&self) -> io::Result<&str> {
         self.registers
             .strip_prefix("s3://")
@@ -132,11 +234,13 @@ impl NodeConfig {
         ))
     }
 
-    /// The node's log over mTLS, with heads in `registers`.
+    /// The node's log over mTLS, with heads in `registers` and per-segment
+    /// keys in `segment_keys`.
     pub fn connect_with(
         &self,
         identity: NodeIdentity,
         registers: Arc<dyn RegisterStore>,
+        segment_keys: Arc<dyn SegmentKeys>,
     ) -> io::Result<Log> {
         let (cell, pool) = self.scope()?;
         let scope = &identity.caller().scope;
@@ -145,61 +249,62 @@ impl NodeConfig {
         }
         let discovery = HintDiscovery::new(self.keepers.iter().map(|hint| {
             (
-                journal_history::KeeperId(hint.keeper.as_u128()),
+                logkeeper_history::KeeperId(hint.keeper.as_u128()),
                 hint.address.clone(),
             )
         }));
-        self.connect_over(identity, registers, Arc::new(discovery))
+        self.connect_over(identity, registers, segment_keys, Arc::new(discovery))
     }
 
     fn connect_over(
         &self,
         identity: NodeIdentity,
         registers: Arc<dyn RegisterStore>,
+        segment_keys: Arc<dyn SegmentKeys>,
         discovery: Arc<dyn Discovery>,
     ) -> io::Result<Log> {
         let (cell, pool) = self.scope()?;
         let config = self.log_config()?;
-        // Fence certificates are checked against the cell CA: each keeper
-        // signs its replies with its TLS identity.
         let verifier = Arc::new(identity.identity_verifier());
-        let signer: Arc<dyn crate::stream::log::identity::IdentitySigner> = Arc::new(identity.clone());
         let transport = connect(identity, discovery);
-        let log = Log::new(
+        Log::new(
             Arc::new(TransportPort::new(transport)),
             registers,
+            segment_keys,
             self.keeper_set()?,
             cell,
             pool,
             config,
             verifier,
         )
-        .map_err(invalid)?;
-        // `seal_floor` signs with the node's certificate.
-        log.set_identity(signer);
-        Ok(log)
+        .map_err(invalid)
     }
 
-    /// The node's log over mTLS, with heads in the configured S3 bucket
-    /// (ambient AWS configuration). With `keeper_hints`, also the
-    /// directory to [`KeeperDirectory::refresh`] periodically.
+    /// The node's log over mTLS, with heads in S3 and per-segment keys from
+    /// the configured `segment_keys` key home.
     pub async fn connect(&self) -> io::Result<(Log, Option<KeeperDirectory>)> {
         let identity = NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
+        let keys_cfg = self
+            .segment_keys
+            .as_ref()
+            .ok_or_else(|| invalid("node config requires segment_keys"))?;
+        let segment_keys = keys_cfg.open().await?;
         let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
         if !self.keeper_hints {
-            return Ok((self.connect_with(identity, registers)?, None));
+            return Ok((self.connect_with(identity, registers, segment_keys)?, None));
         }
         let hints = Arc::new(S3Hints::from_env(self.bucket()?.to_owned()).await);
-        let (log, directory) = self.connect_with_hints(identity, registers, hints)?;
+        let (log, directory) =
+            self.connect_with_hints(identity, registers, segment_keys, hints)?;
         directory.refresh(&log).await?;
         Ok((log, Some(directory)))
     }
 
-    /// The node's log over mTLS, placing segments on keepers from `hints`.
     pub fn connect_with_hints(
         &self,
         identity: NodeIdentity,
         registers: Arc<dyn RegisterStore>,
+        segment_keys: Arc<dyn SegmentKeys>,
         hints: Arc<dyn HintStore>,
     ) -> io::Result<(Log, KeeperDirectory)> {
         let (cell, pool) = self.scope()?;
@@ -209,11 +314,11 @@ impl NodeConfig {
         }
         let discovery = Arc::new(HintDiscovery::new(self.keepers.iter().map(|hint| {
             (
-                journal_history::KeeperId(hint.keeper.as_u128()),
+                logkeeper_history::KeeperId(hint.keeper.as_u128()),
                 hint.address.clone(),
             )
         })));
-        let log = self.connect_over(identity, registers, discovery.clone())?;
+        let log = self.connect_over(identity, registers, segment_keys, discovery.clone())?;
         Ok((
             log,
             KeeperDirectory {
@@ -225,14 +330,12 @@ impl NodeConfig {
     }
 }
 
-/// Keeper addresses learned from hints. Discovery is not trusted: the
-/// answering certificate must name the keeper asked for.
 pub struct HintDiscovery {
-    addresses: Mutex<HashMap<journal_history::KeeperId, String>>,
+    addresses: Mutex<HashMap<logkeeper_history::KeeperId, String>>,
 }
 
 impl HintDiscovery {
-    pub fn new(seed: impl IntoIterator<Item = (journal_history::KeeperId, String)>) -> Self {
+    pub fn new(seed: impl IntoIterator<Item = (logkeeper_history::KeeperId, String)>) -> Self {
         Self {
             addresses: Mutex::new(seed.into_iter().collect()),
         }
@@ -240,7 +343,7 @@ impl HintDiscovery {
 }
 
 impl Discovery for HintDiscovery {
-    fn locate(&self, keeper: journal_history::KeeperId) -> BoxFuture<'_, io::Result<String>> {
+    fn locate(&self, keeper: logkeeper_history::KeeperId) -> BoxFuture<'_, io::Result<String>> {
         let address = self.addresses.lock().get(&keeper).cloned().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper")
         });
@@ -248,7 +351,6 @@ impl Discovery for HintDiscovery {
     }
 }
 
-/// A node's view of the keeper hints of its cell.
 pub struct KeeperDirectory {
     cell: String,
     hints: Arc<dyn HintStore>,
@@ -256,23 +358,24 @@ pub struct KeeperDirectory {
 }
 
 impl KeeperDirectory {
-    /// Lists the hints and places new segments on the eligible ones.
-    /// Returns how many are eligible.
     pub async fn refresh(&self, log: &Log) -> io::Result<usize> {
         let hints = self
             .hints
             .list(&self.cell)
             .await
             .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
-        let now_ms = u64::try_from(super::store::wall_us() / 1000).unwrap_or(0);
+        let now = now_ms();
         {
             let mut addresses = self.discovery.addresses.lock();
-            for hint in hints.iter().filter(|hint| hint.live(now_ms)) {
-                addresses.insert(journal_history::KeeperId(hint.keeper.0), hint.address.clone());
+            for hint in hints.iter().filter(|hint| hint.live(now)) {
+                addresses.insert(
+                    logkeeper_history::KeeperId(hint.keeper.0),
+                    hint.address.clone(),
+                );
             }
         }
-        let eligible = hints.iter().filter(|hint| hint.eligible(now_ms)).count();
-        log.set_keepers(keeper_set(&hints, now_ms));
+        let eligible = hints.iter().filter(|hint| hint.eligible(now)).count();
+        log.set_keepers(keeper_set(&hints, now));
         Ok(eligible)
     }
 }
@@ -286,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_config_parses_and_checks_the_beacon_bound() {
+    fn a_node_config_parses_and_checks_bounds() {
         let base = r#"{"cell":"c","pool":"p","registers":"s3://heads","quiet_ms":1000,
             "keepers":[{"keeper":"00000000-0000-0000-0000-000000000001","zone":"a","address":"h:1"}],
             "certificate":"c.pem","private_key":"k.pem","ca":"ca.pem""#;
@@ -294,11 +397,27 @@ mod tests {
         assert_eq!(node.bucket().unwrap(), "heads");
         let timing = node.log_config().unwrap();
         assert_eq!(timing.beacon_interval, Duration::from_millis(1000) / 3);
+        assert_eq!(timing.segment_lifetime, super::super::DEFAULT_SEGMENT_LIFETIME);
         assert_eq!(node.keeper_set().unwrap().choose(1, &Default::default()), None);
         let late = config(&format!(r#"{base},"beacon_interval_ms":600}}"#));
         assert!(late.log_config().is_err(), "2 * 600 + 100 > 1000");
+        let zero_dseg = config(&format!(r#"{base},"segment_lifetime_secs":0}}"#));
+        assert!(zero_dseg.log_config().is_err(), "D_seg must be positive");
         let mut wrong = node.clone();
         wrong.registers = "http://heads".into();
         assert!(wrong.bucket().is_err());
+
+        let kh = KeyHomeConfig {
+            key_home_domain: "dom".into(),
+            primary_bucket_name: "b1".into(),
+            secondary_bucket_name: "b2".into(),
+            key_prefix: "keys/dom/seg/".into(),
+            kms_key_arn: "arn:aws:kms:eu-west-1:111122223333:key/mrk-1".into(),
+            kms_replica_arn: "arn:aws:kms:eu-central-1:111122223333:key/mrk-1".into(),
+        };
+        assert_eq!(kh.regions().unwrap(), ("eu-west-1", "eu-central-1"));
+        let mut bad_prefix = kh.clone();
+        bad_prefix.key_prefix = "keys/dom/logkeeper/".into();
+        assert!(bad_prefix.regions().is_err());
     }
 }

@@ -13,11 +13,10 @@
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
 use bytes::Bytes;
-use journal_contract::next::log::{
+use logkeeper_contract::next::log::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
-    SegmentGenesis, SegmentId, chain_base, chain_step,
+    SegmentGenesis, SegmentId, Signer, chain_base, chain_step,
 };
-use journal_history::Signer;
 
 use super::keeper::{Caller, SegRequest, SegState, Segments};
 use super::wire;
@@ -213,7 +212,6 @@ pub fn seeds() -> Vec<Vec<u8>> {
         SegRequest::Trim {
             segment: one,
             through: Lsn(2),
-            seal: None,
         },
         SegRequest::Drop { segment: one },
         SegRequest::Fence { segment: two },

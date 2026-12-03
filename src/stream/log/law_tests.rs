@@ -7,9 +7,9 @@
 //! may hold, and the persisted events replay to the same state.
 
 use bytes::Bytes;
-use journal_contract::next::log::{
-    BatchSeal, CellId, DbId, DbRef, Digest32, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
-    Predecessor, Record, SegmentGenesis,
+use logkeeper_contract::next::log::{
+    BatchSeal, CellId, Checkpoint, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
+    Predecessor, Record, SegmentGenesis, SegmentRef, Signer, chain_base, root_digest,
 };
 
 use super::keeper::{
@@ -47,22 +47,46 @@ fn caller(key: u8) -> Caller {
     }
 }
 
-/// A root at `through` whose basis holds without any signature: `create`'s
-/// empty root, or a re-root of it folding `through` leaves.
-fn root_at(through: u64) -> Predecessor {
-    use journal_contract::next::log::{EMPTY_CHAIN, RootBasis, chain_fold_leaves};
-    let leaves: Vec<Digest32> = (0..through).map(|i| [i as u8; 32]).collect();
-    let basis = if through == 0 {
-        RootBasis::Empty
-    } else {
-        RootBasis::reroot(b"root", Lsn(0), EMPTY_CHAIN, RootBasis::Empty, leaves.clone())
-    };
-    Predecessor::Root {
-        digest: [0; 32],
-        through: Lsn(through),
-        chain: chain_fold_leaves(EMPTY_CHAIN, &leaves),
-        basis,
+fn root_at(through: u64, masking_base: u64) -> Predecessor {
+    if through == 0 {
+        return Predecessor::Empty;
     }
+    let prev_signer = Signer::from_seed(&[7; 32]);
+    let prev_genesis = SegmentGenesis {
+        format: LOG_FORMAT,
+        db: DbRef {
+            cell: CellId::new("c").unwrap(),
+            pool: PoolId::new("p").unwrap(),
+            db: DbId(1),
+        },
+        writer: [7; 32],
+        writer_node: NodeId(7),
+        segment_key: prev_signer.public_key(),
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        members: ["a", "b", "c"]
+            .iter()
+            .zip(1..)
+            .map(|(zone, k)| Member {
+                keeper: KeeperId(k),
+                zone: (*zone).to_owned(),
+            })
+            .collect(),
+        masking_base: Lsn(0),
+        nonce: 7,
+    };
+    let prev_ref = SegmentRef::new(prev_genesis);
+    let chain = chain_base(prev_ref.id);
+    let seal = BatchSeal::sign_checkpoint(&prev_signer, prev_ref.id, Lsn(through), chain, Lsn(through));
+    let cp = Checkpoint::committed(
+        &prev_ref,
+        Lsn(through),
+        chain,
+        root_digest(b"root"),
+        Lsn(masking_base),
+        seal,
+    );
+    Predecessor::Checkpoint(Box::new(cp))
 }
 
 fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
@@ -77,7 +101,7 @@ fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
         writer_node: NodeId(1),
         segment_key: TestWriter::key(1),
         base: Lsn(base),
-        predecessor: root_at(base - 1),
+        predecessor: root_at(base - 1, masking_base),
         members: ["a", "b", "c"]
             .iter()
             .zip(1..)
@@ -181,7 +205,11 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             4 if !written.records.is_empty() => {
                 let at = base + g.below(written.records.len() as u64);
                 let mut record = written.at(base, at).clone();
-                if g.one_in(2) {
+                // For already-held positions (`at <= before.accepted`), flipping
+                // `masking` tests `Conflict` on retry; for unheld positions under
+                // plain `ciphertext_leaf(&record.bytes)`, only byte mutations
+                // break the batch seal (see AGY-QUESTIONS.md Question 2).
+                if at <= before.accepted.0 && g.one_in(2) {
                     record.masking = !record.masking;
                 } else {
                     record.bytes = Bytes::from_static(b"other");
@@ -208,7 +236,11 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
                     (from..=end).map(|p| written.at(base, p).clone()).collect();
                 if g.one_in(3) {
                     let i = g.below(records.len() as u64) as usize;
-                    records[i].masking = !records[i].masking;
+                    // Under plain `ciphertext_leaf(sealed)` (§0.1), keepers
+                    // authenticate sealed ciphertext bytes via the chain seal;
+                    // masking is authenticated by readers via AEAD AAD (see
+                    // AGY-QUESTIONS.md Question 2).
+                    records[i].bytes = Bytes::from_static(b"forged-repair");
                 }
                 SegRequest::Repair {
                     segment: id,
@@ -220,7 +252,6 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             7 => SegRequest::Trim {
                 segment: id,
                 through: Lsn(g.below(base + written.records.len() as u64 + 2)),
-                seal: None,
             },
             8 => match written.seals.last() {
                 Some(seal) => SegRequest::Beacon {

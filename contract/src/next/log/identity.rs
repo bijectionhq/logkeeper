@@ -1,36 +1,24 @@
-//! A keeper's CA-bound identity as a signer of the objects it publishes
-//! (SPEC r4 §2.9): the key of its mTLS certificate, whose
-//! `urn:logkeeper:node` names the keeper and whose `role` is `keeper`.
+//! A keeper's or node's CA-bound identity as a signer (`IDEAL.md` §0.3 item 2):
+//! the key of its mTLS certificate, whose `urn:logkeeper:node` names the node
+//! and whose `role` is `keeper` or `node`.
 //!
-//! - [`IdentitySigner`] signs `context ‖ message` and returns an
-//!   [`IdentitySignature`]: the certificate chain (leaf first), the TLS 1.3
-//!   signature scheme and the signature. The keeper's `NodeIdentity`
-//!   (`transport`) implements it.
-//! - [`IdentityVerifier::verify_identity`] accepts a signature only if the
-//!   chain reaches the cell's trust anchors (at the signing time), the leaf
-//!   names `keeper` with the keeper role, and the signature verifies under
-//!   the leaf's key. Logkeeper's `transport::CaIdentityVerifier` implements
-//!   it.
+//! - [`IdentitySigner::sign`] signs `(kind, bytes)` using [`SignKind`] and
+//!   returns an [`IdentitySignature`]: the certificate chain (leaf first), the
+//!   TLS 1.3 signature scheme and the signature.
+//! - [`IdentityVerifier::verify_identity`] accepts a keeper signature only if
+//!   the chain reaches the cell's trust anchors at `at_ms`, the leaf names
+//!   `keeper` with the keeper role, and the signature verifies under the leaf's
+//!   key for `(kind, bytes)`.
 //! - [`IdentityVerifier::verify_node`] is the same check for a node-role
-//!   certificate scoped to a database's `{cell, pool}`: an in-scope node
-//!   attesting a floor (Logkeeper's `keeper::FloorProof`).
-//!
-//! It lives in the contract because fence certificates (SPEC r4 §7.1 step
-//! 6) are signed with it, and every reader of a certificate (the reference
-//! log, history-proof verifiers) checks them. Logkeeper re-exports it as
-//! `stream::log::identity`.
-//!
-//! Every use takes a distinct context string ending in a NUL, so a
-//! signature over one kind of object never verifies as another.
-//! [`TestIdentities`] is an Ed25519 stand-in for tests.
+//!   certificate scoped to `{cell, pool}` (`SignKind::Attestation`).
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
 
-use super::{CellId, KeeperId, PoolId, Signer, verify_signature};
+use super::{CellId, KeeperId, PoolId, SignKind, Signer, signed_bytes, verify_signature};
 
-/// A signature by a keeper's CA-bound identity key.
+/// A signature by a keeper's or node's CA-bound identity key.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IdentitySignature {
@@ -87,41 +75,37 @@ impl IdentitySignature {
     }
 }
 
-/// `context ‖ message`: what an identity signature covers.
-pub fn signed_message(context: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut out = context.to_vec();
-    out.extend_from_slice(message);
-    out
+/// `kind.context() ‖ bytes`: what an identity signature covers.
+pub fn signed_message(kind: SignKind, bytes: &[u8]) -> Vec<u8> {
+    signed_bytes(kind, bytes)
 }
 
-/// A keeper's identity key, as a signer.
+/// A keeper's or node's CA-bound identity key, as a signer.
 pub trait IdentitySigner: Send + Sync {
-    /// The keeper its certificate names.
+    /// The keeper or node UUID its certificate names.
     fn keeper(&self) -> KeeperId;
 
-    /// Signs `context ‖ message`.
-    fn sign_identity(&self, context: &[u8], message: &[u8]) -> io::Result<IdentitySignature>;
+    /// Signs `(kind, bytes)` under `kind.context()`.
+    fn sign(&self, kind: SignKind, bytes: &[u8]) -> io::Result<IdentitySignature>;
 }
 
-/// Checks keeper identity signatures against the cell's trust anchors.
+/// Checks keeper and node CA-identity signatures against the cell's trust anchors.
 pub trait IdentityVerifier: Send + Sync {
-    /// Whether `signature` is `keeper`'s over `context ‖ message`: the
-    /// chain reaches the trust anchors at `at_ms` (ms since the Unix
-    /// epoch, the signing time the signed message carries), the leaf names
-    /// `keeper` with the keeper role, and the signature verifies under it.
+    /// Whether `signature` is `keeper`'s over `(kind, bytes)`: the chain
+    /// reaches the trust anchors at `at_ms`, the leaf names `keeper` with the
+    /// keeper role, and the signature verifies under it.
     fn verify_identity(
         &self,
         keeper: KeeperId,
         at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &IdentitySignature,
     ) -> bool;
 
-    /// Whether `signature` is node `node`'s over `context ‖ message`: the
-    /// chain reaches the trust anchors at `at_ms`, the leaf names `node`
-    /// with the node role, scoped to `{cell, pool}`, and the signature
-    /// verifies under it. The default trusts no node.
+    /// Whether `signature` is `node`'s over `(kind, bytes)`: the chain reaches
+    /// the trust anchors at `at_ms`, the leaf names `node` with the node role
+    /// scoped to `{cell, pool}`, and the signature verifies under it.
     #[allow(clippy::too_many_arguments)]
     fn verify_node(
         &self,
@@ -129,11 +113,11 @@ pub trait IdentityVerifier: Send + Sync {
         cell: &CellId,
         pool: &PoolId,
         at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &IdentitySignature,
     ) -> bool {
-        let _ = (node, cell, pool, at_ms, context, message, signature);
+        let _ = (node, cell, pool, at_ms, kind, bytes, signature);
         false
     }
 }
@@ -157,7 +141,7 @@ pub struct TestIdentities {
 /// A test node identity's key and the `{cell, pool}` it is scoped to.
 type NodeScope = ([u8; 32], CellId, PoolId);
 
-/// A keeper's test identity, from [`TestIdentities::issue`].
+/// A keeper's or node's test identity, from [`TestIdentities::issue`].
 pub struct TestIdentity {
     keeper: KeeperId,
     signer: Signer,
@@ -186,8 +170,7 @@ impl TestIdentities {
         identity
     }
 
-    /// A trusted node-role identity for `node` in `{cell, pool}` (from a
-    /// seed distinct from any keeper's).
+    /// A trusted node-role identity for `node` in `{cell, pool}`.
     pub fn issue_node(&self, node: KeeperId, cell: CellId, pool: PoolId) -> TestIdentity {
         let identity = Self::untrusted(node, 0x4e);
         self.nodes
@@ -197,8 +180,7 @@ impl TestIdentities {
         identity
     }
 
-    /// An identity naming `keeper` that this verifier did not issue (a
-    /// forger's), from `seed`.
+    /// An identity naming `keeper` that this verifier did not issue (a forger's).
     pub fn untrusted(keeper: KeeperId, seed: u8) -> TestIdentity {
         let mut bytes = [seed; 32];
         bytes[..16].copy_from_slice(&keeper.0.to_be_bytes());
@@ -224,26 +206,21 @@ impl IdentitySigner for TestIdentity {
         self.keeper
     }
 
-    fn sign_identity(&self, context: &[u8], message: &[u8]) -> io::Result<IdentitySignature> {
+    fn sign(&self, kind: SignKind, bytes: &[u8]) -> io::Result<IdentitySignature> {
         let mut certificate = TEST_CERT.to_vec();
         certificate.extend_from_slice(&self.keeper.0.to_be_bytes());
         certificate.extend_from_slice(&self.signer.public_key());
         Ok(IdentitySignature {
             chain: vec![certificate],
             scheme: ED25519,
-            signature: self
-                .signer
-                .sign(&signed_message(context, message))
-                .to_vec(),
+            signature: self.signer.sign(kind, bytes).to_vec(),
         })
     }
 }
 
-/// The id and key a test certificate names, if `signature` verifies
-/// under that key over `context ‖ message`.
 fn test_signed(
-    context: &[u8],
-    message: &[u8],
+    kind: SignKind,
+    bytes: &[u8],
     signature: &IdentitySignature,
 ) -> Option<(KeeperId, [u8; 32])> {
     let rest = signature.chain.first()?.strip_prefix(TEST_CERT)?;
@@ -251,7 +228,7 @@ fn test_signed(
     let named = <[u8; 16]>::try_from(named).ok()?;
     let key = <[u8; 32]>::try_from(key).ok()?;
     let sig = <[u8; 64]>::try_from(signature.signature.as_slice()).ok()?;
-    (signature.scheme == ED25519 && verify_signature(&key, &signed_message(context, message), &sig))
+    (signature.scheme == ED25519 && verify_signature(&key, kind, bytes, &sig))
         .then_some((KeeperId(u128::from_be_bytes(named)), key))
 }
 
@@ -262,11 +239,11 @@ impl IdentityVerifier for TestIdentities {
         cell: &CellId,
         pool: &PoolId,
         _at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &IdentitySignature,
     ) -> bool {
-        test_signed(context, message, signature).is_some_and(|(named, key)| {
+        test_signed(kind, bytes, signature).is_some_and(|(named, key)| {
             named == node
                 && self
                     .nodes
@@ -281,33 +258,19 @@ impl IdentityVerifier for TestIdentities {
         &self,
         keeper: KeeperId,
         _at_ms: u64,
-        context: &[u8],
-        message: &[u8],
+        kind: SignKind,
+        bytes: &[u8],
         signature: &IdentitySignature,
     ) -> bool {
-        let Some(leaf) = signature.chain.first() else {
-            return false;
-        };
-        let Some(rest) = leaf.strip_prefix(TEST_CERT) else {
-            return false;
-        };
-        let (named, key) = rest.split_at(16.min(rest.len()));
-        let (Ok(named), Ok(key), Ok(sig)) = (
-            <[u8; 16]>::try_from(named),
-            <[u8; 32]>::try_from(key),
-            <[u8; 64]>::try_from(signature.signature.as_slice()),
-        ) else {
-            return false;
-        };
-        signature.scheme == ED25519
-            && KeeperId(u128::from_be_bytes(named)) == keeper
-            && self
-                .trusted
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&keeper)
-                .is_some_and(|keys| keys.contains(&key))
-            && verify_signature(&key, &signed_message(context, message), &sig)
+        test_signed(kind, bytes, signature).is_some_and(|(named, key)| {
+            named == keeper
+                && self
+                    .trusted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&keeper)
+                    .is_some_and(|keys| keys.contains(&key))
+        })
     }
 }
 
@@ -320,7 +283,7 @@ mod tests {
         let identities = TestIdentities::new();
         let one = identities.issue(KeeperId(1));
         identities.issue(KeeperId(2));
-        let signature = one.sign_identity(b"ctx\0", b"m").unwrap();
+        let signature = one.sign(SignKind::Fenced, b"m").unwrap();
         let (again, rest) = {
             let mut out = Vec::new();
             signature.put(&mut out);
@@ -328,30 +291,69 @@ mod tests {
             (again, rest.len())
         };
         assert_eq!((again.clone(), rest), (signature.clone(), 0));
-        assert!(identities.verify_identity(KeeperId(1), 0, b"ctx\0", b"m", &signature));
-        assert!(!identities.verify_identity(KeeperId(1), 0, b"other\0", b"m", &signature));
-        assert!(!identities.verify_identity(KeeperId(2), 0, b"ctx\0", b"m", &signature));
+        assert!(identities.verify_identity(KeeperId(1), 0, SignKind::Fenced, b"m", &signature));
+        assert!(!identities.verify_identity(
+            KeeperId(1),
+            0,
+            SignKind::Attestation,
+            b"m",
+            &signature
+        ));
+        assert!(!identities.verify_identity(KeeperId(2), 0, SignKind::Fenced, b"m", &signature));
         let forged = TestIdentities::untrusted(KeeperId(2), 9)
-            .sign_identity(b"ctx\0", b"m")
+            .sign(SignKind::Fenced, b"m")
             .unwrap();
-        assert!(!identities.verify_identity(KeeperId(2), 0, b"ctx\0", b"m", &forged));
+        assert!(!identities.verify_identity(KeeperId(2), 0, SignKind::Fenced, b"m", &forged));
         let claimed = identities
             .issue(KeeperId(3))
             .claiming(KeeperId(2))
-            .sign_identity(b"ctx\0", b"m")
+            .sign(SignKind::Fenced, b"m")
             .unwrap();
-        assert!(!identities.verify_identity(KeeperId(2), 0, b"ctx\0", b"m", &claimed));
+        assert!(!identities.verify_identity(KeeperId(2), 0, SignKind::Fenced, b"m", &claimed));
         // A node identity verifies only as that node, in its scope.
         let (cell, pool) = (CellId::new("c").unwrap(), PoolId::new("p").unwrap());
         let node = identities
             .issue_node(KeeperId(9), cell.clone(), pool.clone())
-            .sign_identity(b"ctx\0", b"m")
+            .sign(SignKind::Attestation, b"m")
             .unwrap();
-        assert!(identities.verify_node(KeeperId(9), &cell, &pool, 0, b"ctx\0", b"m", &node));
+        assert!(identities.verify_node(
+            KeeperId(9),
+            &cell,
+            &pool,
+            0,
+            SignKind::Attestation,
+            b"m",
+            &node
+        ));
         let other = PoolId::new("q").unwrap();
-        assert!(!identities.verify_node(KeeperId(9), &cell, &other, 0, b"ctx\0", b"m", &node));
-        assert!(!identities.verify_identity(KeeperId(9), 0, b"ctx\0", b"m", &node));
-        let keeper = identities.issue(KeeperId(1)).sign_identity(b"ctx\0", b"m").unwrap();
-        assert!(!identities.verify_node(KeeperId(1), &cell, &pool, 0, b"ctx\0", b"m", &keeper));
+        assert!(!identities.verify_node(
+            KeeperId(9),
+            &cell,
+            &other,
+            0,
+            SignKind::Attestation,
+            b"m",
+            &node
+        ));
+        assert!(!identities.verify_identity(
+            KeeperId(9),
+            0,
+            SignKind::Attestation,
+            b"m",
+            &node
+        ));
+        let keeper = identities
+            .issue(KeeperId(1))
+            .sign(SignKind::Attestation, b"m")
+            .unwrap();
+        assert!(!identities.verify_node(
+            KeeperId(1),
+            &cell,
+            &pool,
+            0,
+            SignKind::Attestation,
+            b"m",
+            &keeper
+        ));
     }
 }
