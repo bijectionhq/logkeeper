@@ -77,7 +77,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
     };
     let prev_ref = SegmentRef::new(prev_genesis);
     let chain = chain_base(prev_ref.id);
-    let seal = BatchSeal::sign_checkpoint(&prev_signer, prev_ref.id, Lsn(through), chain, Lsn(through));
+    let seal = BatchSeal::sign_batch(&prev_signer, prev_ref.id, Lsn(through), chain, Lsn(through));
     let cp = Checkpoint::committed(
         &prev_ref,
         Lsn(through),

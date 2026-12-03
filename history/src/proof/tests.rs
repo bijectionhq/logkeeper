@@ -145,7 +145,8 @@ impl Seg {
         }
     }
 
-    /// A `CheckpointEvidence::Committed` checkpoint at `last` for `root`.
+    /// A `CheckpointEvidence::Committed` checkpoint at `last` for `root`,
+    /// backed by the writer's ordinary `BatchSeal` (`SignKind::Batch`).
     fn committed_checkpoint(&self, last: u64, root: &[u8], last_masking: u64) -> Checkpoint {
         Checkpoint::committed(
             &SegmentRef::new(self.genesis.clone()),
@@ -153,7 +154,7 @@ impl Seg {
             self.chain(last),
             root_digest(root),
             Lsn(last_masking),
-            self.checkpoint_seal(&self.signer, last),
+            self.seal(last),
         )
     }
 
@@ -503,7 +504,7 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
     let mut forged_cp = cp.clone();
     forged_cp.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
         genesis: s2.genesis.header(),
-        batch_seal: s2.checkpoint_seal(&Signer::from_seed(&[99; 32]), 5),
+        batch_seal: s2.seal_with(&Signer::from_seed(&[99; 32]), 5),
     };
     let forged = Head::End {
         end: Lsn(5),
@@ -519,11 +520,12 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
     };
     assert_eq!(proof.verify(&db(), &forged, ids()), Err(ProofError::Basis));
 
-    // A batch seal (`SignKind::Batch`) is refused as a checkpoint seal (`SignKind::Checkpoint`).
+    // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence
+    // (must be signed under SignKind::Batch).
     let mut wrong_kind = cp.clone();
     wrong_kind.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
         genesis: s2.genesis.header(),
-        batch_seal: s2.seal(5),
+        batch_seal: s2.checkpoint_seal(&s2.signer, 5),
     };
     let wrong_kind_head = Head::End {
         end: Lsn(5),

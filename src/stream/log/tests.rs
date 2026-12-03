@@ -440,7 +440,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let mut wrong_key = cp.clone();
     wrong_key.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
         genesis: segment.genesis.header(),
-        batch_seal: super::sign_checkpoint_seal(
+        batch_seal: super::sign_seal(
             &logkeeper_contract::next::log::Signer::from_seed(&[9; 32]),
             segment.id,
             r,
@@ -908,16 +908,10 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     drop(fencer);
     world.keepers.cut(key(1), m[0], false);
 
-    // Readers: an all-unfenced quorum (m1, m2) answers.
+    // Under the single reader rule, any fenced responder in the quorum makes
+    // the query fenced immediately; the writer's next append sees `Fenced` from
+    // m0, it self-seals onto a new segment, and both writes and reads go on.
     let reader = world.log(3);
-    let query = reader.query(&segment).await.unwrap();
-    assert!(!query.fenced, "an all-unfenced quorum answered: {query:?}");
-    match reader.fresh(&db).await.unwrap() {
-        Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // The writer's append commits on m1, m2; m0 refuses Fenced.
     assert_eq!(
         writer
             .append(&segment, Lsn(2), vec![rec(b"b")])
@@ -2138,13 +2132,12 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     assert_eq!(reader.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
 }
 
-/// §0.3 item 1 (single reader rule): a mixed quorum (1 fenced + 1 unfenced)
-/// must NEVER answer a fresh read. If the 3rd member is offline, `query`
-/// reports `fenced = true` (`Answer::Reread`) and `fresh` refuses to answer;
-/// once the 3rd (unfenced) member comes back, `query` waits for both unfenced
-/// members and answers from the all-unfenced quorum.
+/// §0.3 item 1 (single reader rule): if ANY responder in the answering quorum
+/// is fenced, the result is `fenced: true` AT ONCE without waiting for the
+/// third member. One fenced reply plus one unfenced reply returns `fenced: true`
+/// immediately even when the third member is slow/delayed (and unfenced).
 #[tokio::test(start_paused = true)]
-async fn single_reader_rule_refuses_mixed_fenced_quorum_and_waits_for_third_member() {
+async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
     let world = World::new(Q);
     let db = world.db(64);
     let writer = world.log(1);
@@ -2153,7 +2146,8 @@ async fn single_reader_rule_refuses_mixed_fenced_quorum_and_waits_for_third_memb
     writer.append(&s1, Lsn(1), vec![rec(b"one")]).await.unwrap();
     let m = members(&s1);
 
-    // Fence m[0] only (partial fence), and stop m[2] so only (m[0] fenced, m[1] unfenced) answer.
+    // Fence m[0] only (partial fence). Delay m[2] (unfenced) by 10s so m[0]
+    // (fenced) and m[1] (unfenced) answer first.
     world.keepers.cut(key(1), m[0], true);
     tokio::time::sleep(Q * 2).await;
     let fencer = world.keepers.port(key(9), NodeId(9), cell(), pool());
@@ -2162,26 +2156,32 @@ async fn single_reader_rule_refuses_mixed_fenced_quorum_and_waits_for_third_memb
         .await
         .unwrap();
     assert!(matches!(reply, SegReply::Fenced(_)));
-    world.keepers.stop(m[2]);
+    world.keepers.cut(key(1), m[0], false);
+    world.keepers.delay(m[2], Duration::from_secs(10));
 
     let reader = world.log(3);
-    // Mixed quorum (m[0] fenced, m[1] unfenced) MUST report fenced = true -> Reread.
+    let start = tokio::time::Instant::now();
     let q = reader.query(&s1).await.unwrap();
-    assert!(q.fenced, "mixed (fenced, unfenced) quorum must report fenced");
+    let elapsed = start.elapsed();
+    assert!(q.fenced, "1 fenced + 1 unfenced must report fenced at once");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "query must NOT wait for the 3rd member (elapsed {elapsed:?})"
+    );
     assert_eq!(q.answerable(Lsn(1)), Answer::Reread);
-    // `fresh` cannot answer from a mixed quorum while head is still s1.
+    // `fresh` refuses to answer while head is still s1.
     assert_eq!(reader.fresh(&db).await, Err(LogError::Unavailable));
 
-    // Restart m[2] (unfenced): now an all-unfenced quorum (m[1], m[2]) exists
-    // and answers even though m[0] is still fenced!
-    world.keepers.restart(m[2]);
-    let q = reader.query(&s1).await.unwrap();
-    assert!(!q.fenced, "all-unfenced quorum (m[1], m[2]) answers");
-    assert_eq!(q.answerable(Lsn(1)), Answer::Serve { cut: Lsn(1) });
+    // Once the writer self-seals onto s2, fresh reads answer immediately from s2.
+    world.keepers.delay(m[2], Duration::ZERO);
+    let moved = writer.reseal(&db, None).await.unwrap();
+    let s2 = hot(&moved);
+    writer.append(&s2, Lsn(2), vec![rec(b"two")]).await.unwrap();
     match reader.fresh(&db).await.unwrap() {
-        Fresh::Hot { query, .. } => {
+        Fresh::Hot { segment, query, .. } => {
+            assert_eq!(segment, s2);
             assert!(!query.fenced);
-            assert_eq!(query.target, Lsn(1));
+            assert_eq!(query.target, Lsn(2));
         }
         other => panic!("expected Fresh::Hot, got {other:?}"),
     }

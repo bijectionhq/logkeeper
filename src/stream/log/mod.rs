@@ -211,17 +211,6 @@ pub fn sign_seal(
     BatchSeal::sign_batch(signer, segment, last, chain, commit)
 }
 
-/// Signs one checkpoint seal (`SignKind::Checkpoint`) with a segment writer key.
-pub fn sign_checkpoint_seal(
-    signer: &Signer,
-    segment: SegmentId,
-    last: Lsn,
-    chain: Digest32,
-    commit: Lsn,
-) -> BatchSeal {
-    BatchSeal::sign_checkpoint(signer, segment, last, chain, commit)
-}
-
 /// The prefix of ciphertext `records` (laid after `chain`) that a verified
 /// writer batch seal covers.
 fn verified_prefix(
@@ -1126,7 +1115,7 @@ impl Log {
         if state.commit < last {
             return Err(LogError::Unavailable);
         }
-        let seal = sign_checkpoint_seal(&writer.signer, segment.id, last, chain, state.commit);
+        let seal = sign_seal(&writer.signer, segment.id, last, chain, state.commit);
         Ok(Checkpoint::committed(
             segment,
             through,
@@ -1674,9 +1663,9 @@ impl Log {
     // ---- query and reads ----------------------------------------------
 
     /// One fresh-read query (`IDEAL.md` §0.3 item 1, single reader rule):
-    /// asks all three members and answers from an all-unfenced quorum if one
-    /// answers; otherwise, once every member has answered or failed, from all
-    /// responders with `fenced` if any is.
+    /// asks all three members and returns as soon as a quorum answers; if ANY
+    /// responder in that quorum is fenced, the result is `fenced: true` at once
+    /// without waiting for the third member.
     pub async fn query(&self, segment: &SegmentRef) -> LogResult<Query> {
         self.scoped(segment.db())?;
         let mut pending: FuturesUnordered<_> = segment
@@ -1701,13 +1690,9 @@ impl Log {
                 Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
                 _ => {}
             }
-            let unfenced: Vec<SegState> = states.iter().filter(|s| !s.fenced).cloned().collect();
-            if unfenced.len() >= QUORUM {
-                return Ok(combine(&unfenced));
+            if states.len() >= QUORUM {
+                return Ok(combine(&states));
             }
-        }
-        if states.len() >= QUORUM {
-            return Ok(combine(&states));
         }
         Err(if out_of_scope >= QUORUM {
             LogError::NotInScope

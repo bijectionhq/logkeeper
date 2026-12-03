@@ -1076,8 +1076,15 @@ impl TestWriter {
         BatchSeal::sign_batch(&self.signer, self.segment, last, chain, commit)
     }
 
-    pub(crate) fn checkpoint_seal(&self, last: Lsn, chain: Digest32) -> BatchSeal {
-        BatchSeal::sign_checkpoint(&self.signer, self.segment, last, chain, last)
+    pub(crate) fn wrong_kind_seal(&self, last: Lsn, chain: Digest32) -> BatchSeal {
+        use logkeeper_contract::next::log::{SignKind, Signature};
+        let payload = BatchSeal::payload(self.segment, last, &chain, last);
+        BatchSeal {
+            last,
+            chain,
+            commit: last,
+            signature: Signature(self.signer.sign(SignKind::Checkpoint, &payload)),
+        }
     }
 
     pub(crate) fn trim(&self) -> SegRequest {
@@ -1203,7 +1210,7 @@ mod tests {
             segment: g1.id(),
             at: Lsn(2),
             records: vec![crate::stream::log::sealed_fixture(false, b"ct2")],
-            seal: tw.checkpoint_seal(Lsn(2), chain_step(&tw.chain, &crate::stream::log::sealed_fixture(false, b"ct2"))),
+            seal: tw.wrong_kind_seal(Lsn(2), chain_step(&tw.chain, &crate::stream::log::sealed_fixture(false, b"ct2"))),
         };
         assert_eq!(k1.step(&w, 10, bad_append).0, SegReply::Refused(SegRefusal::Forged));
 

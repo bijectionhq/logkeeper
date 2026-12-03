@@ -343,14 +343,14 @@ pub struct Checkpoint {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CheckpointEvidence {
-    /// The segment writer's checkpoint seal (`SignKind::Checkpoint`) at
-    /// exactly `through` with `commit >= through` (flush root of a Hot segment).
+    /// The segment writer's batch seal (`SignKind::Batch`) at exactly
+    /// `through` with `commit >= through` (flush root of a Hot segment).
     Committed {
         genesis: SegmentHeader,
         batch_seal: BatchSeal,
     },
-    /// A quorum fence certificate of `genesis` whose `E == through` and chain
-    /// equals `chain` (parked or ended segment).
+    /// A quorum fence certificate of `genesis` whose max accepted `E == through`
+    /// and chain equals `chain` (parked or ended segment).
     Sealed {
         genesis: SegmentHeader,
         fence_certificate: FenceCertificate,
@@ -365,8 +365,8 @@ pub enum CheckpointError {
     Malformed,
     /// `genesis.db != db`.
     WrongDb,
-    /// The checkpoint seal does not verify under `genesis.segment_key`
-    /// with [`SignKind::Checkpoint`].
+    /// The batch seal does not verify under `genesis.segment_key`
+    /// with [`SignKind::Batch`].
     BadSignature,
     /// The seal's `last` or `chain` is not the checkpoint's.
     SealMismatch,
@@ -484,7 +484,7 @@ impl Checkpoint {
             } => {
                 if self.through < genesis.base {
                     Err(CheckpointError::Malformed)
-                } else if !batch_seal.verifies_checkpoint(genesis) {
+                } else if !batch_seal.verifies_batch(genesis) {
                     Err(CheckpointError::BadSignature)
                 } else if batch_seal.last != self.through || batch_seal.chain != self.chain {
                     Err(CheckpointError::SealMismatch)
@@ -977,7 +977,7 @@ impl BatchSeal {
         out
     }
 
-    /// Signs a batch/beacon seal with [`SignKind::Batch`].
+    /// Signs a batch, beacon, or committed-checkpoint seal with [`SignKind::Batch`].
     pub fn sign_batch(
         signer: &Signer,
         segment: SegmentId,
@@ -994,40 +994,11 @@ impl BatchSeal {
         }
     }
 
-    /// Signs a checkpoint seal with [`SignKind::Checkpoint`].
-    pub fn sign_checkpoint(
-        signer: &Signer,
-        segment: SegmentId,
-        last: Lsn,
-        chain: Digest32,
-        commit: Lsn,
-    ) -> Self {
-        let payload = Self::payload(segment, last, &chain, commit);
-        Self {
-            last,
-            chain,
-            commit,
-            signature: Signature(signer.sign(SignKind::Checkpoint, &payload)),
-        }
-    }
-
-    /// Whether this seal verifies as a batch/beacon seal (`SignKind::Batch`)
-    /// under `genesis.segment_key` for `genesis.id()`.
+    /// Whether this seal verifies under `genesis.segment_key` for `genesis.id()`
+    /// with [`SignKind::Batch`].
     pub fn verifies_batch(&self, genesis: &SegmentHeader) -> bool {
         let payload = Self::payload(genesis.id(), self.last, &self.chain, self.commit);
         verify_signature(&genesis.segment_key, SignKind::Batch, &payload, &self.signature.0)
-    }
-
-    /// Whether this seal verifies as a checkpoint seal (`SignKind::Checkpoint`)
-    /// under `genesis.segment_key` for `genesis.id()`.
-    pub fn verifies_checkpoint(&self, genesis: &SegmentHeader) -> bool {
-        let payload = Self::payload(genesis.id(), self.last, &self.chain, self.commit);
-        verify_signature(
-            &genesis.segment_key,
-            SignKind::Checkpoint,
-            &payload,
-            &self.signature.0,
-        )
     }
 
     pub fn put(&self, out: &mut Vec<u8>) {
@@ -2489,7 +2460,8 @@ mod tests {
         let chain = chain_fold_leaves(chain_base(seg.id), &[[1; 32], [2; 32]]);
         let root_bytes = Bytes::from_static(b"root@12");
         let root_dig = root_digest(&root_bytes);
-        let seal = BatchSeal::sign_checkpoint(&writer, seg.id, Lsn(12), chain, Lsn(12));
+        // Ordinary BatchSeal (`SignKind::Batch`) at `through` is valid Committed evidence.
+        let seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), chain, Lsn(12));
         let cp = Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), seal);
 
         let mut roots = MapRoots(Default::default());
@@ -2528,9 +2500,16 @@ mod tests {
             Err(LogError::RootUnavailable)
         );
 
-        // Batch seal must never verify as a checkpoint seal.
-        let batch_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), chain, Lsn(12));
-        let bad_kind = Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), batch_seal);
+        // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence.
+        let payload = BatchSeal::payload(seg.id, Lsn(12), &chain, Lsn(12));
+        let wrong_kind_seal = BatchSeal {
+            last: Lsn(12),
+            chain,
+            commit: Lsn(12),
+            signature: Signature(writer.sign(SignKind::Checkpoint, &payload)),
+        };
+        let bad_kind =
+            Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_kind_seal);
         assert_eq!(
             bad_kind.verify(ids(), &roots),
             Err(CheckpointError::BadSignature)
@@ -2541,11 +2520,17 @@ mod tests {
         wrong_db.db.db = DbId(99);
         assert_eq!(wrong_db.verify(ids(), &roots), Err(CheckpointError::WrongDb));
 
-        // Sealed checkpoint verifies with quorum certificate.
+        // Sealed checkpoint verifies only when max accepted E == through exactly.
         let cert = certificate(seg.id, &[(4, 12, chain), (5, 11, [9; 32])]);
-        let sealed_cp = Checkpoint::sealed(&seg, Lsn(12), chain, root_dig, Lsn(11), cert);
+        let sealed_cp = Checkpoint::sealed(&seg, Lsn(12), chain, root_dig, Lsn(11), cert.clone());
         assert!(sealed_cp.verify(ids(), &roots).is_ok());
         assert_eq!(Checkpoint::decode(&sealed_cp.bytes()), Some(sealed_cp));
+        // through < E (11 < 12) is refused.
+        let too_low = Checkpoint::sealed(&seg, Lsn(11), [9; 32], root_dig, Lsn(11), cert.clone());
+        assert_eq!(too_low.verify_evidence(ids()), Err(CheckpointError::BadQuorum));
+        // through > E (13 > 12) is refused.
+        let too_high = Checkpoint::sealed(&seg, Lsn(13), chain, root_dig, Lsn(11), cert);
+        assert_eq!(too_high.verify_evidence(ids()), Err(CheckpointError::BadQuorum));
     }
 
     #[test]
@@ -2561,7 +2546,7 @@ mod tests {
             chain,
             root_digest(b"r"),
             Lsn(5),
-            BatchSeal::sign_checkpoint(&writer, seg.id, Lsn(11), chain, Lsn(11)),
+            BatchSeal::sign_batch(&writer, seg.id, Lsn(11), chain, Lsn(11)),
         );
         for head in [
             Head::hot(g.clone()),

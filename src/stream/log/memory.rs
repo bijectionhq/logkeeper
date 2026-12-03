@@ -29,6 +29,8 @@ struct Faults {
     drop_beacons: u32,
     /// Per-keeper wall clock skew, µs.
     skew: HashMap<KeeperId, i64>,
+    /// Per-keeper artificial response delay.
+    delay: HashMap<KeeperId, std::time::Duration>,
 }
 
 /// The simulated wall clock at the epoch, µs since the Unix epoch.
@@ -181,6 +183,16 @@ impl MemoryKeepers {
         }
     }
 
+    /// Sets an artificial response delay on `keeper` (`Duration::ZERO` clears it).
+    pub fn delay(&self, keeper: KeeperId, delay: std::time::Duration) {
+        let mut faults = self.0.faults.lock();
+        if delay.is_zero() {
+            faults.delay.remove(&keeper);
+        } else {
+            faults.delay.insert(keeper, delay);
+        }
+    }
+
     /// Skews `keeper`'s wall clock by `us` (the append witness only).
     pub fn skew(&self, keeper: KeeperId, us: i64) {
         self.0.faults.lock().skew.insert(keeper, us);
@@ -286,6 +298,18 @@ impl KeeperPort for MemoryPort {
         request: SegRequest,
     ) -> BoxFuture<'_, Result<SegReply, PortError>> {
         Box::pin(async move {
+            let delay = self
+                .keepers
+                .0
+                .faults
+                .lock()
+                .delay
+                .get(&keeper)
+                .copied()
+                .unwrap_or(std::time::Duration::ZERO);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             // One scheduling point each way, so concurrent callers interleave.
             tokio::task::yield_now().await;
             let reply = self.keepers.deliver(&self.caller, keeper, request);

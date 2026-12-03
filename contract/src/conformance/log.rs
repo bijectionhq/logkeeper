@@ -1158,7 +1158,7 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
         log.checkpoint(&seg, Lsn(1), root_digest(&root_bytes), Lsn(0)),
         Err(LogError::NotFound)
     );
-    // Verify SignKind separation: checkpoint seal verifies under SignKind::Checkpoint, not SignKind::Batch.
+    // Committed BatchSeal verifies under SignKind::Batch, never SignKind::Checkpoint.
     if let CheckpointEvidence::Committed {
         ref genesis,
         ref batch_seal,
@@ -1167,13 +1167,13 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
         let payload = BatchSeal::payload(seg.id, Lsn(2), &app.chain, batch_seal.commit);
         assert!(verify_signature(
             &genesis.segment_key,
-            SignKind::Checkpoint,
+            SignKind::Batch,
             &payload,
             &batch_seal.signature.0
         ));
         assert!(!verify_signature(
             &genesis.segment_key,
-            SignKind::Batch,
+            SignKind::Checkpoint,
             &payload,
             &batch_seal.signature.0
         ));
@@ -1197,7 +1197,7 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
         ref mut batch_seal, ..
     } = forged.evidence
     {
-        *batch_seal = BatchSeal::sign_checkpoint(&stranger, seg.id, Lsn(2), app.chain, Lsn(2));
+        *batch_seal = BatchSeal::sign_batch(&stranger, seg.id, Lsn(2), app.chain, Lsn(2));
     }
     assert_eq!(
         log.reseal(&db, Some(forged)).await,

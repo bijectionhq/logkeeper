@@ -880,7 +880,7 @@ impl LogApi for MemoryLog {
         }
         let chain = state.chain_at(segment.id, through);
         let commit = state.end();
-        let seal = BatchSeal::sign_checkpoint(&state.signer, segment.id, through, chain, commit);
+        let seal = BatchSeal::sign_batch(&state.signer, segment.id, through, chain, commit);
         Ok(Checkpoint::committed(
             segment,
             through,
