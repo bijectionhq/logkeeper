@@ -33,7 +33,7 @@ use super::super::{
             next::{KernelCalls, RoundStop, contract_error, drive_round, run_round},
         },
         holder::Success,
-        observe::{Observe, ObserveMode, ObserveOutcome, ObservedView},
+        observe::{Observe, ObserveMode, ObserveOutcome, ObservedView, covers_frontier},
         outcome::Failure,
         read,
         seal::{Known, RetiredBallots, Seal, SealOutcome, SealRoute},
@@ -563,7 +563,12 @@ impl Reader for Writer {
                     // Attribute the published seal even before this session
                     // has installed its local holder.
                     caller = Some(ballot);
-                    view = self.observe(stream, &state, mode, caller).await?;
+                    let attributed = self.observe(stream, &state, mode, caller).await?;
+                    if !covers_frontier(view.cut, view.floor.0, attributed.cut, attributed.floor.0)
+                    {
+                        return Err(JournalError::Unavailable);
+                    }
+                    view = attributed;
                 }
                 Ok(contract_view(view))
             };

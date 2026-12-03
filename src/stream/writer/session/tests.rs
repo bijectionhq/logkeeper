@@ -321,6 +321,130 @@ async fn head_attributes_a_published_seal_without_a_local_holder() {
 }
 
 #[tokio::test]
+async fn head_attribution_cannot_regress_the_confirmed_floor() {
+    use std::{collections::HashMap, sync::Arc};
+
+    use journal_contract::next::BoxFuture;
+    use journal_history::{KeeperId, LinkIndex, kernel::IdentityId};
+
+    use super::{NetworkAuthority, Writer};
+    use crate::stream::kwire::{Transport, TransportError};
+
+    struct StaleAttribution {
+        inner: Arc<dyn Transport>,
+        stream: journal_contract::next::StreamId,
+        ballot: Ballot,
+        replies: HashMap<(KeeperId, LinkIndex), Reply>,
+    }
+
+    impl Transport for StaleAttribution {
+        fn identity_id(&self) -> IdentityId {
+            self.inner.identity_id()
+        }
+
+        fn call(
+            &self,
+            keeper: KeeperId,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            if let Request::Kernel {
+                stream,
+                kernel:
+                    KRequest::Observe {
+                        b: Some(ballot),
+                        after_link,
+                    },
+                ..
+            } = &request
+                && *stream == self.stream
+                && *ballot == self.ballot
+                && let Some(reply) = self.replies.get(&(keeper, *after_link))
+            {
+                return Box::pin(async { Ok(reply.clone()) });
+            }
+            self.inner.call(keeper, request)
+        }
+    }
+
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(129))
+        .await
+        .unwrap();
+    let writer = cluster.journal(PRINCIPAL).unwrap();
+    let stream = writer.create(cluster.genesis(129)).await.unwrap();
+    assert_eq!(writer.seal(stream, FIRST, Guard::None).await, Ok(Lsn(0)));
+    assert_eq!(
+        writer
+            .append(stream, FIRST, Lsn(1), vec![Bytes::from_static(b"x")])
+            .await,
+        Ok(Lsn(1))
+    );
+
+    let keepers = cluster.keepers();
+    let ballot = writer.ballot(FIRST, Tenure::Writer);
+    let inner = cluster.transport(PRINCIPAL).unwrap();
+    // The attribution round can start at genesis or at the certified Seal.
+    let replies = tokio::time::timeout(RPC_TIMEOUT, async {
+        let mut replies = HashMap::new();
+        for &keeper in &keepers {
+            for after_link in [LinkIndex(0), LinkIndex(1)] {
+                let request = Request::kernel(
+                    stream,
+                    KRequest::Observe {
+                        b: Some(ballot),
+                        after_link,
+                    },
+                );
+                loop {
+                    let reply = inner.call(keeper, request.clone()).await.unwrap();
+                    if matches!(
+                        &reply,
+                        Reply::Kernel {
+                            kernel: KReply::Observed {
+                                cut: 2,
+                                floor: Lsn(1),
+                                ..
+                            },
+                            ..
+                        }
+                    ) {
+                        replies.insert((keeper, after_link), reply);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        replies
+    })
+    .await
+    .expect("all voters should publish the record before the trim");
+    assert_eq!(writer.trim(stream, FIRST, Lsn(1)).await, Ok(()));
+    assert_eq!(
+        writer.head(stream, Mode::Linearizable).await.unwrap().floor,
+        Lsn(2)
+    );
+
+    let anchor = Arc::new(cluster.anchor().clone());
+    let transport = Arc::new(StaleAttribution {
+        inner,
+        stream,
+        ballot,
+        replies,
+    });
+    let proofs = Arc::new(NetworkAuthority::new(
+        anchor.clone(),
+        transport,
+        move || keepers.clone(),
+    ));
+    let reader = Writer::with_proposal(proofs.clone(), anchor, proofs, ballot.proposal);
+    assert_eq!(
+        reader.head(stream, Mode::Linearizable).await,
+        Err(JournalError::Unavailable)
+    );
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn head_reports_custody_without_attributing_a_writer_session() {
     let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(126))
         .await
