@@ -1949,6 +1949,11 @@ impl TestWriter {
         super::sign_seal(&self.signer, self.segment, last, chain, commit)
     }
 
+    /// A durable seal (a flush root's) at `last`.
+    pub(crate) fn durable(&self, last: Lsn, chain: Digest32, commit: Lsn) -> BatchSeal {
+        super::sign_durable_seal(&self.signer, self.segment, last, chain, commit)
+    }
+
     /// A trim through the last append, with the writer's seal there.
     pub(crate) fn trim(&self) -> SegRequest {
         SegRequest::Trim {
@@ -2143,7 +2148,7 @@ mod tests {
             root: root_digest(b"F"),
             through: Lsn(5),
             chain,
-            seal: writer.seal(Lsn(5), chain, Lsn(5)),
+            seal: writer.durable(Lsn(5), chain, Lsn(5)),
             last_masking: Lsn(0),
         };
         let reply = |k: u128| {
@@ -2172,10 +2177,10 @@ mod tests {
         let good = Checkpoint::of(durable, &old);
         let stranger = TestWriter::new(9, &old);
         let mut low = durable;
-        low.seal = writer.seal(Lsn(5), chain, Lsn(4));
+        low.seal = writer.durable(Lsn(5), chain, Lsn(4));
         let mut other_key = Checkpoint::of(
             DurableRoot {
-                seal: stranger.seal(Lsn(5), chain, Lsn(5)),
+                seal: stranger.durable(Lsn(5), chain, Lsn(5)),
                 ..durable
             },
             &old,
@@ -2186,7 +2191,7 @@ mod tests {
                 10,
                 Checkpoint {
                     root: DurableRoot {
-                        seal: stranger.seal(Lsn(5), chain, Lsn(5)),
+                        seal: stranger.durable(Lsn(5), chain, Lsn(5)),
                         ..durable
                     },
                     ..good
@@ -2194,6 +2199,17 @@ mod tests {
             ),
             (11, other_key),
             (12, Checkpoint::of(low, &old)),
+            // A batch seal at the same position is no durable seal.
+            (
+                14,
+                Checkpoint {
+                    root: DurableRoot {
+                        seal: writer.seal(Lsn(5), chain, Lsn(5)),
+                        ..durable
+                    },
+                    ..good
+                },
+            ),
             (
                 13,
                 Checkpoint {

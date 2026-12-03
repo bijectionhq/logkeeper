@@ -1357,7 +1357,8 @@ pub async fn a_fork_from_a_flush_walks_at_most_16_links<H: LogHarness>(harness: 
 /// segment's newest flush root, and the new genesis's link carries it, so
 /// a fork's continuity walk stops there. After 20 seals with a flush
 /// before each, a fork from the newest flush root needs no walk and no
-/// prior root; after 20 plain reseals, `ChainTooLong`. A forged checkpoint
+/// prior root; `durable_seal` signs only a committed batch end, under its
+/// own context; after 20 plain reseals, `ChainTooLong`. A forged checkpoint
 /// (another key's seal, `commit < through`, a position that is no batch
 /// end, from a Cold head) is refused before anything is fenced.
 pub async fn checkpoints_bound_the_fork_walk<H: LogHarness>(harness: &H) {
@@ -1401,6 +1402,21 @@ pub async fn checkpoints_bound_the_fork_walk<H: LogHarness>(harness: &H) {
             last_masking: Lsn(0),
         };
         if i == 0 {
+            // Only a committed batch end, and under its own context: a
+            // durable seal is no batch seal.
+            assert_eq!(log.durable_seal(&segment, at), Err(LogError::NotFound), "no batch end");
+            let key = &segment.genesis.segment_key;
+            let (chain, commit) = (seal.chain, seal.commit);
+            assert!(crate::next::log::verify_signature(
+                key,
+                &BatchSeal::durable_message(segment.id, end, &chain, commit),
+                &seal.signature.0
+            ));
+            assert!(!crate::next::log::verify_signature(
+                key,
+                &BatchSeal::message(segment.id, end, &chain, commit),
+                &seal.signature.0
+            ));
             let stranger = Signer::from_seed(&[0x5a; 32]);
             let mut other = checkpoint;
             other.seal.signature = Signature(stranger.sign(&BatchSeal::message(

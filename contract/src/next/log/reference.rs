@@ -746,7 +746,7 @@ impl LogApi for MemoryLog {
             signature: super::Signature(
                 state
                     .signer
-                    .sign(&super::BatchSeal::message(segment.id, through, &chain, commit)),
+                    .sign(&super::BatchSeal::durable_message(segment.id, through, &chain, commit)),
             ),
         })
     }

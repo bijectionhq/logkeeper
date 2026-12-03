@@ -37,7 +37,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 10;
+pub const LOG_FORMAT: u16 = 11;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -227,7 +227,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v14\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v15\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -567,6 +567,7 @@ impl<'de> serde::Deserialize<'de> for Signature {
 const RECORD_TAG: &[u8] = b"logkeeper/record/v1\0";
 const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 const BATCH_TAG: &[u8] = b"logkeeper/batch/v1\0";
+const DURABLE_TAG: &[u8] = b"logkeeper/durable/v1\0";
 
 /// A record's leaf digest: `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖
 /// bytes)`. The masking bit is bound into it (CONTRACT §5a); it is the same
@@ -629,6 +630,20 @@ impl BatchSeal {
     /// u64 ‖ chain 32 bytes ‖ commit u64`.
     pub fn message(segment: SegmentId, last: Lsn, chain: &Digest32, commit: Lsn) -> Vec<u8> {
         let mut out = BATCH_TAG.to_vec();
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&last.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out.extend_from_slice(&commit.0.to_be_bytes());
+        out
+    }
+
+    /// The message of a durable seal ([`DurableRoot::seal`], from
+    /// `LogApi::durable_seal`): the same fields under its own context,
+    /// `"logkeeper/durable/v1\0" ‖ segment u128 ‖ last u64 ‖ chain 32 bytes
+    /// ‖ commit u64`, so a batch or beacon seal never passes as one, nor one
+    /// as a batch seal.
+    pub fn durable_message(segment: SegmentId, last: Lsn, chain: &Digest32, commit: Lsn) -> Vec<u8> {
+        let mut out = DURABLE_TAG.to_vec();
         out.extend_from_slice(&segment.0.to_be_bytes());
         out.extend_from_slice(&last.0.to_be_bytes());
         out.extend_from_slice(chain);
@@ -1644,7 +1659,8 @@ impl RootBasis {
 /// The newest durable flush root of a segment declared lost
 /// ([`RootBasis::Lost`], [`Next::End`]): the root's [`root_digest`], its
 /// `through` and chain there, and the segment writer's [`BatchSeal`] of the
-/// batch that ends exactly at `through`. The seal proves the chain and that
+/// batch that ends exactly at `through`, signed under the durable context
+/// ([`BatchSeal::durable_message`]). The seal proves the chain and that
 /// `through` was committed (`commit ≥ through`) without any keeper; the
 /// root object itself is RTDB's. `last_masking` is the root's own (RTDB's
 /// `RootRef.last_masking`): the declared `End` records it, as a park
@@ -1668,7 +1684,8 @@ impl DurableRoot {
     /// `genesis`: `base ≤ through` (a root at `base − 1` is no durable
     /// root of this segment: the loss without one records exactly that),
     /// `seal.last = through`, `seal.chain = chain`, `seal.commit ≥
-    /// through`, the seal verifies under `genesis.segment_key`, and
+    /// through`, the seal verifies under `genesis.segment_key` over
+    /// [`BatchSeal::durable_message`], and
     /// `masking_base ≤ last_masking ≤ through`.
     /// `InvalidBasis` otherwise.
     pub fn check(&self, genesis: &SegmentGenesis) -> LogResult<()> {
@@ -1699,7 +1716,7 @@ impl DurableRoot {
             && seal.commit >= self.through
             && keys::verify_signature(
                 segment_key,
-                &BatchSeal::message(id, seal.last, &seal.chain, seal.commit),
+                &BatchSeal::durable_message(id, seal.last, &seal.chain, seal.commit),
                 &seal.signature.0,
             );
         if holds {
@@ -1969,7 +1986,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v10\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v11\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -2617,7 +2634,8 @@ pub trait LogApi: Send + Sync {
     fn needs_reseal(&self, segment: SegmentId) -> bool;
 
     /// Writer only: its seal of the committed batch ending exactly at
-    /// `through` (`commit ≥ through`), for a flush root there to keep as
+    /// `through` (`commit ≥ through`), under the durable context
+    /// ([`BatchSeal::durable_message`]), for a flush root there to keep as
     /// [`DurableRoot::seal`]. `NotWriter` unless this handle writes
     /// `segment`, `NotFound` if `through` is no batch end it holds,
     /// `Unavailable` while uncommitted. The default refuses (`NotWriter`):
@@ -3265,7 +3283,7 @@ mod tests {
             last,
             chain,
             commit,
-            signature: Signature(signer.sign(&BatchSeal::message(segment.id, last, &chain, commit))),
+            signature: Signature(signer.sign(&BatchSeal::durable_message(segment.id, last, &chain, commit))),
         };
         let durable = DurableRoot {
             root: root_digest(b"root@13"),
@@ -3317,6 +3335,17 @@ mod tests {
         );
         // Forged entries.
         let forged = |d: DurableRoot| basis(Some(d)).check(d.through, &d.chain, ids());
+        assert_eq!(
+            forged(DurableRoot {
+                seal: BatchSeal {
+                    signature: Signature(writer.sign(&BatchSeal::message(segment.id, r, &chain, r))),
+                    ..durable.seal
+                },
+                ..durable
+            }),
+            Err(LogError::InvalidBasis),
+            "a batch seal is no durable seal"
+        );
         let wrong_chain = DurableRoot {
             chain: [8; 32],
             seal: sign(&writer, r, [8; 32], r),

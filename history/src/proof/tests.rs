@@ -104,6 +104,23 @@ impl Seg {
         self.genesis.base.0 - 1 + self.records.len() as u64
     }
 
+    /// The writer's durable seal (a flush root's) at `last`, with `commit =
+    /// last`: the durable context, not a batch seal's.
+    fn durable(&self, signer: &Signer, last: u64) -> BatchSeal {
+        let chain = self.chain(last);
+        BatchSeal {
+            last: Lsn(last),
+            chain,
+            commit: Lsn(last),
+            signature: Signature(signer.sign(&BatchSeal::durable_message(
+                self.id(),
+                Lsn(last),
+                &chain,
+                Lsn(last),
+            ))),
+        }
+    }
+
     /// The writer's seal of the batch ending at `last`.
     fn seal(&self, last: u64) -> BatchSeal {
         self.seal_with(&self.signer, last)
@@ -357,7 +374,7 @@ fn a_lost_end_with_a_durable_root_anchors_proofs_at_its_through() {
         root: root_digest(b"root@5"),
         through: Lsn(5),
         chain,
-        seal: s2.seal(5),
+        seal: s2.durable(&s2.signer, 5),
         last_masking: Lsn(2),
     };
     let m = &s2.genesis.members;
@@ -413,7 +430,7 @@ fn a_lost_end_with_a_durable_root_anchors_proofs_at_its_through() {
                 statement: Bytes::new(),
             },
             Some(DurableRoot {
-                seal: s2.seal_with(&Signer::from_seed(&[99; 32]), 5),
+                seal: s2.durable(&Signer::from_seed(&[99; 32]), 5),
                 ..durable
             }),
         ),
@@ -977,7 +994,7 @@ fn a_fork_from_an_awake_parents_flush_root() {
         root: root_digest(b"F"),
         through: Lsn(5),
         chain: s2.chain(5),
-        seal: s2.seal(5),
+        seal: s2.durable(&s2.signer, 5),
         last_masking: Lsn(2),
     };
     let prior = RootPrev {
@@ -1047,7 +1064,7 @@ fn a_fork_from_an_awake_parents_flush_root() {
     // Forged entries.
     let refused = |head: Head| head.check_basis(ids());
     let stranger = DurableRoot {
-        seal: s2.seal_with(&Signer::from_seed(&[99; 32]), 5),
+        seal: s2.durable(&Signer::from_seed(&[99; 32]), 5),
         ..durable
     };
     assert_eq!(
@@ -1064,7 +1081,7 @@ fn a_fork_from_an_awake_parents_flush_root() {
     orphan.records = s2.records.clone();
     let orphan_durable = DurableRoot {
         chain: orphan.chain(5),
-        seal: orphan.seal(5),
+        seal: orphan.durable(&orphan.signer, 5),
         ..durable
     };
     assert_eq!(
@@ -1082,7 +1099,7 @@ fn a_fork_from_an_awake_parents_flush_root() {
     foreign.records = s2.records.clone();
     let foreign_durable = DurableRoot {
         chain: foreign.chain(5),
-        seal: foreign.seal(5),
+        seal: foreign.durable(&foreign.signer, 5),
         ..durable
     };
     assert_eq!(

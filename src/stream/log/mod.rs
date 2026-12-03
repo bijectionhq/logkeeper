@@ -197,6 +197,23 @@ pub fn sign_seal(
     }
 }
 
+/// Signs one durable seal (a flush root's, [`Log::durable_seal`]) with a
+/// segment key, under the durable context.
+pub fn sign_durable_seal(
+    signer: &Signer,
+    segment: SegmentId,
+    last: Lsn,
+    chain: Digest32,
+    commit: Lsn,
+) -> BatchSeal {
+    BatchSeal {
+        last,
+        chain,
+        commit,
+        signature: Signature(signer.sign(&BatchSeal::durable_message(segment, last, &chain, commit))),
+    }
+}
+
 /// The prefix of `records` (laid after `chain`) that a verified writer
 /// seal covers: readers check the same signature keepers do.
 fn verified_prefix(
@@ -992,7 +1009,8 @@ impl Log {
     }
 
     /// The writer's seal of the committed batch that ends exactly at
-    /// `through`, with its current commit index: what a flush root at
+    /// `through`, with its current commit index, under the durable context
+    /// (never a batch seal): what a flush root at
     /// `through` keeps as [`journal_contract::next::log::DurableRoot::seal`],
     /// so a later declared loss can keep the root with no keeper. Call it
     /// once the root is durable and before the trim through it (a trim
@@ -1018,7 +1036,7 @@ impl Log {
         if state.commit < last {
             return Err(LogError::Unavailable);
         }
-        Ok(sign_seal(&writer.signer, segment.id, last, chain, state.commit))
+        Ok(sign_durable_seal(&writer.signer, segment.id, last, chain, state.commit))
     }
 
     /// A loser fences its own prepared segment: hygiene, never safety (its
