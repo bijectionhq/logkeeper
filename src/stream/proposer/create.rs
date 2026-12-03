@@ -8,7 +8,7 @@ use journal_history::kernel::{Genesis, authority::majority};
 
 use crate::stream::{
     keeper::kernel::{JoinRole, KReply, KRequest},
-    kwire::{Reply, Request, Transport},
+    kwire::{Refusal, Reply, Request, Transport},
     proposer::driver::RPC_TIMEOUT,
 };
 
@@ -36,13 +36,16 @@ pub(in crate::stream) async fn join(
         }));
     }
 
+    let attempted = pending.len();
     let mut joined = 0;
     let mut unauthorized = 0;
     while let Some(answer) = pending.next().await {
-        let Ok(Ok(Ok(Reply::Kernel { kernel, .. }))) = answer else {
-            continue;
+        let reply = match answer {
+            Ok(Ok(Ok(Reply::Kernel { kernel, .. }))) => kernel,
+            Ok(Ok(Ok(Reply::Refused(Refusal::Unauthorized)))) => KReply::Unauthorized,
+            _ => continue,
         };
-        match kernel {
+        match reply {
             KReply::Joined | KReply::Departed => {
                 joined += 1;
                 if majority(genesis.params.n, joined) {
@@ -50,14 +53,15 @@ pub(in crate::stream) async fn join(
                 }
             }
             KReply::Ended { size } => return Err(JournalError::Ended { size }),
-            KReply::Unauthorized => {
-                unauthorized += 1;
-                if majority(genesis.params.n, unauthorized) {
-                    return Err(JournalError::Unauthorized);
-                }
-            }
+            KReply::Unauthorized => unauthorized += 1,
             _ => {}
         }
     }
-    Err(JournalError::Unavailable)
+    // Every attempted Join must have refused authorization. A minority may
+    // otherwise have admitted the stream despite the refusal majority.
+    if attempted != 0 && unauthorized == attempted {
+        Err(JournalError::Unauthorized)
+    } else {
+        Err(JournalError::Unavailable)
+    }
 }

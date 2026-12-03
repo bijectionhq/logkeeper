@@ -93,6 +93,73 @@ async fn a_writer_seal_fences_an_append_with_an_unreachable_old_voter() {
 }
 
 #[tokio::test]
+async fn create_checks_that_every_join_refused_before_returning_unauthorized() {
+    use std::sync::Arc;
+
+    use journal_contract::next::BoxFuture;
+    use journal_history::{KeeperId, kernel::IdentityId};
+
+    use super::Writer;
+    use crate::stream::{
+        keeper::kernel::JoinRole,
+        kwire::{Refusal, Transport, TransportError},
+    };
+
+    struct JoinAccess {
+        inner: Arc<dyn Transport>,
+        allowed: Option<KeeperId>,
+    }
+
+    impl Transport for JoinAccess {
+        fn identity_id(&self) -> IdentityId {
+            self.inner.identity_id()
+        }
+
+        fn call(
+            &self,
+            keeper: KeeperId,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            if self.allowed != Some(keeper)
+                && matches!(
+                    &request,
+                    Request::Kernel {
+                        kernel: KRequest::Join {
+                            role: JoinRole::Create,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            {
+                return Box::pin(async { Ok(Reply::Refused(Refusal::Unauthorized)) });
+            }
+            self.inner.call(keeper, request)
+        }
+    }
+
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(128))
+        .await
+        .unwrap();
+    let keepers = cluster.keepers();
+    for (nonce, allowed, error) in [
+        (1, None, JournalError::Unauthorized),
+        (2, Some(keepers[0]), JournalError::Unavailable),
+    ] {
+        let writer = Writer::from_keepers(
+            Arc::new(JoinAccess {
+                inner: cluster.transport(PRINCIPAL).unwrap(),
+                allowed,
+            }),
+            Arc::new(cluster.anchor().clone()),
+            keepers.clone(),
+        );
+        assert_eq!(writer.create(cluster.genesis(nonce)).await, Err(error));
+    }
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_mutation_refusal_confirms_the_latest_published_seal() {
     let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).seed(123))
         .await
