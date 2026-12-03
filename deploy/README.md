@@ -1,45 +1,62 @@
-# Logkeeper deployment: one keeper pool per journal
+# Logkeeper deployment: one cell's keepers (SPEC r4)
 
-The module deploys one journal's keeper pool in the caller's VPC: one Auto
-Scaling group per availability zone over at least three zones, keepers on
-EC2 NVMe instance store, a Cloud Map service under the region's
-`keepers.<region>.internal` namespace, the journal's Logkeeper reconciler on
-ECS (`logkeeper reconcile`, two or more replicas), and (once per region) the
-archive bucket. A region runs one module instance per
-cell data journal and one for the region anchor journal.
+The Terraform module `terraform/logkeeper-cluster` deploys one cell's keepers
+in the caller's VPC: one Auto Scaling group per availability zone over at
+least three zones, keepers on EC2 NVMe instance store, each with its own
+CA-issued TLS identity. There is no roster, reconciler, journal or archive
+(SPEC r4 §8): each keeper advertises itself under `keeper/<cell>/` in the
+cell's registers bucket, and a node picks a new segment's members from those
+hints, the first keeper of each of three zones by rendezvous hash (§5.4).
+A stale hint costs a failed genesis and a retry, never safety (T9).
 
-| Journal kind (`journal.kind`) | Voters per segment | Most per zone | Streams |
-| --- | ---: | ---: | --- |
-| `data` (a cell's application journal) | 3 | 1 | database logs of the cell |
-| `anchor` (the region anchor journal) | 5 | 2 | none: signed time only |
+The registers bucket is either RTDB's (rtdb-cluster `multi_registers.tf`,
+the default) or created here (`create_registers`, standalone), with the same
+prefixes, bucket policy and per-role grants.
 
-The module exports this as `placement` (and both kinds as
-`placement_profiles`). Logkeeper fills in each segment's ensemble from the
-roster; RTDB never chooses keepers.
+## Decisions needed from the owner/operator
 
-Nothing in normal operation needs an operator. The reconciler (SPEC §5.11,
-OD-SP10) runs four classes, each with its own token bucket:
+Nothing here has been planned or applied. Before anyone runs `terraform
+plan` or `apply`, the owner decides:
 
-| Class | What it does |
-| --- | --- |
-| `roster` | Enrolls new keepers, retires and drains leaving ones, replaces lost ones, sets each zone's desired count, and snapshots the journal's roster |
-| `custody` | Under its steward certificate: `claim(Custody)` → `extend` onto healthy keepers with both scopes unchanged → `release`, for every log that names a lost, retired or overloaded keeper |
-| `deploy` | Rolls the keeper binary in place, one keeper at a time |
-| `drill` | Verifies sampled archive slices against their segment genesis. Read-only: it never claims, extends or releases |
+1. **Account and region**: the AWS account and region of the cell, and the
+   ECR repository (`image_repository_name`) keepers pull from.
+2. **Cell and domain names**: `cell` (it becomes the keepers'
+   `urn:logkeeper:cell:<cell>` and the `keeper/<cell>/` prefix and must equal
+   RTDB's `multi.cell`), the module `name`, and the storage domain the cell
+   belongs to.
+3. **Which module owns the registers bucket**: RTDB's rtdb-cluster module
+   (pass `registers_bucket_name` from its `multi_logkeeper` output) or this
+   one (`create_registers = true`, with `node_pools` and `role_trust`).
+   Exactly one may own it.
+4. **Operator principals**: the IAM roles allowed to operate keepers (SSM
+   sessions and commands on keeper instances, setting the image parameter,
+   terminating a keeper), and with `create_registers` the principals that
+   may assume the control role (`role_trust.control_principals`).
+5. **The cell CA**: its ARN, signing algorithm and trust bundle (`pki`), and
+   the keeper certificate lifetime (`pki.validity_days`). A CA in
+   `SHORT_LIVED_CERTIFICATE` mode (RTDB's default cell CA) issues at most
+   7 days, which means a keeper restart every few days (below).
+6. **Timings**: `timings.quiet_ms` (must equal the nodes' `q`) and
+   `timings.segment_expiry_secs` (must equal RTDB's
+   `multi.logkeeper.segment_expiry_secs`).
+7. **Apply sign-off**: who reviews the plan and signs off on the first
+   apply, and on every later one that changes the registers bucket policy or
+   IAM.
 
-Replicas run without election: every act is safe to duplicate, and custody
-and drill work is partitioned among the running tasks. The operator
-bootstraps each journal once.
+## Status
 
-Nothing here decides who writes a log. Authority is the log's own tenure:
-a node holds a database because the keepers admitted its `Writer` claim,
-after the previous holder's `release` or after the genesis `q_W` of quiet
-(SPEC P1, OD-SP5). On database logs the reconciler makes only `Custody`
-claims, which never append data and whose extends keep both scopes.
+The generated keeper config has no `epoch_keys` section: keepers' at-rest
+epoch keys are being replaced by per-segment data keys (IDEAL §0). Until
+that keeper lands, the keeper on main refuses to start without
+`epoch_keys`, so do not deploy this module against it.
 
 ## Build the image
 
-Build the release with Rust's `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` targets, a musl C toolchain for each target, and the approved guarded Cargo entry point. For a cross-build, configure Cargo's linker and the C compiler that builds `ring` for each target. The example assumes the cross-compilers are in `PATH`.
+Build the release with Rust's `aarch64-unknown-linux-musl` and
+`x86_64-unknown-linux-musl` targets, a musl C toolchain for each target, and
+the approved guarded Cargo entry point. For a cross-build, configure Cargo's
+linker and the C compiler that builds `ring` for each target. The example
+assumes the cross-compilers are in `PATH`.
 
 ```sh
 export GUARDED_CARGO=/path/to/guarded-cargo.py
@@ -52,23 +69,16 @@ deploy/build-binaries.sh "$source_checkout"
 deploy/tests/image.sh "$source_checkout/target/keeper-image"
 ```
 
-For an RTDB release, set `source_checkout` to a clean Logkeeper checkout at the exact revision in RTDB's Cargo lock.
-Run the packaging scripts from the checkout containing this recipe.
-The build embeds the clean source revision in both binaries and stages them under `target/keeper-image/` in the selected source checkout.
-Each platform image executes the staged binary during assembly and requires its compiled revision to match the OCI label.
-The image test also compares the revision reported by each packaged executable with its image label.
-Use a Docker image store with multi-platform support and build runners that can execute both architectures, using emulation if needed. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
+For an RTDB release, set `source_checkout` to a clean Logkeeper checkout at
+the exact revision in RTDB's Cargo lock. The build embeds the clean source
+revision in the `logkeeper` binary for both architectures and stages them
+under `target/keeper-image/`. Each platform image runs the staged binary
+during assembly and requires its compiled revision to match the OCI label;
+the image test checks the same. Use a Docker image store with multi-platform
+support. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
 
-Build the reconcile image from the same context, with `deploy/reconcile/fleet.sh`, `deploy/reconcile/entrypoint.sh` and `deploy/terraform/logkeeper-cluster/pki.sh` copied into it, and pin its digest in `reconciler.image`:
-
-```sh
-cp deploy/reconcile/fleet.sh deploy/reconcile/entrypoint.sh deploy/terraform/logkeeper-cluster/pki.sh "$context"
-docker buildx build --platform linux/arm64,linux/amd64 \
-  --build-arg "LOGKEEPER_REVISION=$(cat "$context/revision")" \
-  -f deploy/reconcile/Dockerfile -t "$RECONCILE_IMAGE" --push "$context"
-```
-
-After both variants pass, set `RELEASE_IMAGE` to the tagged image in Logkeeper's private ECR repository in the module's region and account, and authenticate Docker to that registry.
+After both variants pass, set `RELEASE_IMAGE` to the tagged image in
+Logkeeper's private ECR repository in the module's region and account:
 
 ```sh
 context=$source_checkout/target/keeper-image
@@ -78,195 +88,191 @@ docker buildx build --platform linux/arm64,linux/amd64 \
 docker buildx imagetools inspect "$RELEASE_IMAGE"
 ```
 
-Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digest` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration is described in the [operator guide](../docs/operator-guide.md#configure-a-keeper).
-
-## Identities
-
-Certificates name a node, its cell and pool, and its role, never a database:
-`urn:logkeeper:node:<uuid>`, `urn:logkeeper:cell:<cell>`,
-`urn:logkeeper:pool:<pool>`, `urn:logkeeper:role:<node|steward|repairer|keeper>`,
-and for the `steward` role `urn:logkeeper:journal:<032x>`.
-
-- **Keepers** mint their UUID, TLS key and Ed25519 history key on their
-  instance store at first boot, issue their own certificate from the region's
-  Private CA (template `EndEntityCertificate/V1`: they serve and call each
-  other), and tag their instance `LogkeeperId=<uuid>`. Keys never leave the
-  disk. A lost disk is a new keeper.
-- **The reconciler** issues itself a `steward` certificate (OD-SP11) for its
-  cell, the keeper pool and its journal at every start
-  (`deploy/reconcile/entrypoint.sh`). Keepers admit it for `Custody` claims
-  on the cell's segments, whose extends must keep both scopes; for `Writer`
-  claims on the journal's own log (roster records and snapshots); and for
-  `RaiseCreateFloor` and `Forget`. It never appends data or changes a scope:
-  a compromised steward can fence parked logs of its cell, nothing more.
-- **RTDB processes** get their certificates from their cell's issuance
-  function, an AWS Lambda behind an IAM-authenticated function URL that
-  signs with the cell's AWS Private CA (short-lived mode, `T_cert` = 24 h,
-  renewed every 8 h over the same key; SPEC P6, OD-SP13). The function maps
-  the caller's ECS task role to the certificate's scope: a pool role
-  (`node`, `worker`) is `rtdb.<cell>.<pool>.<role>`, a cell-wide role
-  (`ingress`, `reconcile`) is `rtdb.<cell>.<role>` and carries the reserved
-  pool `urn:logkeeper:pool:*`. RTDB deploys the CA and the function
-  (`aws/terraform/rtdb-cluster/multi_identity.tf` in RTDB), not this module.
-  Keepers trust the cell CA and admit node certificates by the
-  `writer_scope` and `reader_scope` in each segment's genesis; there are no
-  allowlists and no per-database credentials. Only `node` and `worker`
-  certificates open keeper handles; RTDB runs no steward of its own.
-
-**Archive bucket access.** Only keepers write the archive bucket. A log's
-root object (`archive/<log>/root/<attempt>`) is written create-only by the
-keepers of its first segment when they answer `Create`, through their own
-archive store, not by the creating node (IMPLEMENTATION §8.7). RTDB nodes
-therefore need no write permission on the archive bucket, for `create` or
-anything else. Read access (`s3:GetObject` and `s3:ListBucket` on
-`archive/*`) is optional: it lets a node start walks from hint and root
-objects and serve `Durability::Archived` appends. Without it `create`
-still works, walks start from the session cache and the anchors, and
-`Durability::Archived` appends are refused `Unavailable`. Keepers that run
-the archive driver (`[archive]`) need `PutObject` with `If-None-Match: *`
-on `archive/*`; a keeper without it joins first segments without writing
-their root, so a cell's keepers should agree on it.
-
-**Archive retention.** Keepers forget archived records after `H_arch`
-(`[archive] horizon_secs`, default 7 days, refused below one hour), and
-forget an ended log's archive once its `End` is older than `H_arch`. The
-archive serves repair, change feeds and `Durability::Archived`; it is not a
-restore path. RTDB's point-in-time restore is an as-of fork over the current
-root within the database's history window (SPEC §5.9), so `H_arch` is not
-tied to that window. RTDB seals every journal entry under the database's own
-key generation, so erasure leaves archived records unreadable whatever
-`H_arch` is (SPEC §7).
+Use the top-level `Digest` as `image_digest`. The container runs as UID and
+GID 10001 with its config at `/etc/logkeeper/keeper.json` and its data at
+`/var/lib/logkeeper`.
 
 ## Inputs
 
+With RTDB's rtdb-cluster module owning the registers bucket:
+
 ```hcl
-module "data_journal" {
-  source            = "./deploy/terraform/logkeeper-cluster"
-  name              = "cell-a-data"
-  journal           = { id = "<32 hex digits>", kind = "data" }
-  cell              = "cell-a"
-  vpc_id            = var.vpc_id
-  private_subnet_ids = var.keeper_subnets        # one per AZ, at least three
-  keepers_per_zone  = { min = 3, max = 64 }       # min must exceed the zone cap
-  discovery         = { namespace_id = aws_service_discovery_private_dns_namespace.keepers.id,
-                        namespace_name = "keepers.${var.region}.internal" }
-  client_security_group_ids = [var.node_sg, var.reconcile_sg]
-  ami_id            = var.al2023_ami
-  image_repository_name = "logkeeper"
-  image_digest      = var.keeper_digest
-  pki               = var.region_pki
-  archive_bucket    = { name = "logkeeper-archive-${var.region}", create = false }
-  reconciler        = { cluster_arn = var.ecs_cluster, subnet_ids = var.reconcile_subnets,
-                        security_group_ids = [var.reconcile_sg], image = var.reconcile_image }
+module "keepers" {
+  source                    = "./deploy/terraform/logkeeper-cluster"
+  name                      = "cell-a-keepers"
+  cell                      = "cell-a"
+  vpc_id                    = var.vpc_id
+  private_subnet_ids        = var.keeper_subnets      # one per AZ, at least three
+  keepers_per_zone          = 2
+  client_security_group_ids = [var.node_sg]
+  metrics_security_group_ids = [var.prometheus_sg]
+  ami_id                    = var.al2023_ami
+  image_repository_name     = "logkeeper"
+  image_digest              = var.keeper_digest
+  pki = {
+    ca_arn            = var.cell_ca_arn
+    signing_algorithm = "SHA256WITHRSA"
+    ca_certificate    = var.cell_ca_pem
+    validity_days     = 90
+  }
+  timings               = { quiet_ms = module.rtdb.multi_logkeeper.q_ms,
+                            segment_expiry_secs = module.rtdb.multi_logkeeper.segment_expiry_secs }
+  registers_bucket_name = module.rtdb.multi_logkeeper.registers_bucket_name
 }
 ```
 
-## Initialize a journal
+Standalone, the module creates the registers bucket and its roles instead:
 
-Once the groups have launched their first keepers (the launch hooks hold them
-in `Pending:Wait` until the reconciler completes them), bootstrap the
-journal with an operator role that has `journal_init.initializer_policy_arn`:
-
-```sh
-terraform output -json journal_init > journal-init.json
-deploy/init-journal.sh journal-init.json ca.pem ./journal-bootstrap
-terraform apply -refresh-only
+```hcl
+  create_registers = true
+  node_pools       = ["p1", "p2"]                       # one node role per pool
+  role_trust       = { control_principals = [var.control_operator_role] }
 ```
 
-The script picks `voters` keepers that published their identity, spread one
-per zone before any zone gets a second and never more than the cap (1/1/1 or
-2/2/1), registers them in discovery and runs `logkeeper journal init` with a
-`steward` certificate. It publishes the anchor to SSM, and for the anchor
-journal into the region's anchor set (`/logkeeper/<region>/anchors/<journal>`).
-Keep the bootstrap directory until the anchor is published; rerunning with
-it resumes.
+What the module creates:
+
+| File | Resources |
+| --- | --- |
+| `main.tf` | Keeper security group, the image parameter, the launch template (user data: `keeper.sh`, `pki.sh`, `logkeeper.service`, the CA and `deployment.json`), one Auto Scaling group per zone |
+| `identity.tf` | Keeper role and instance profile: certificate issuance from the cell CA, image pull, SSM sessions, its own instance tags, and `keeper/<cell>/*` in the registers bucket |
+| `registers.tf` | With `create_registers`: the registers bucket (SSE-S3, owner-enforced, no public access) and its policy: TLS only, and no `PutObject` under `head/`, `name/`, `route/`, `due/`, `named/` or `retry/` without `If-None-Match` or `If-Match` |
+| `roles.tf` | With `create_registers`: one node role per pool and the control role, with RTDB's register grants |
+| `outputs.tf` | Keeper role, security group, groups, image parameter, registers bucket and prefix, roles, timings, CA |
+
+### Registers grants
+
+| Prefix | Keeper | Node of `<pool>` | Control |
+| --- | --- | --- | --- |
+| `keeper/<cell>/` | list, get, put, delete | list, get | |
+| `head/<pool>/` | | get every pool's; create, swap its own | |
+| `name/<pool>/` | | get, create, swap its own | |
+| `member/<pool>/` | | get, create, swap, delete its own | |
+| `due/<pool>/` | | get, create, delete its own | |
+| `route/<cell>/` | | get | get, create, swap |
+| `named/`, `retry/`, `due/<cell>/retry/` (RTDB control records) | | | as RTDB |
+
+"Create" is `PutObject` with `If-None-Match: *`, "swap" is `PutObject` with
+`If-Match`.
+
+## The keeper config
+
+`keeper.sh` (the host's `logkeeper-keeper`) writes `/run/logkeeper/keeper.json`
+at every start from `/etc/logkeeper/deployment.json` and the keeper's UUID,
+zone and address. It is the keeper's `transport::Config`, which refuses
+unknown fields:
+
+| Field | Value |
+| --- | --- |
+| `keeper` | The UUID minted at first boot, also in the certificate |
+| `listen`, `metrics_listen` | `0.0.0.0:5448`, `0.0.0.0:9448` (host networking) |
+| `data` | `/var/lib/logkeeper/data`: the keeper's WAL (under `segments/`) on the instance store |
+| `zone` | The instance's availability zone |
+| `certificate`, `private_key`, `ca` | The keeper's CA-issued identity and the cell CA. Fence replies are signed with this identity; there is no fence key |
+| `quiet_ms`, `segment_expiry_secs`, `capacity` | From `timings` |
+| `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (`<private IP>:5448`), `ttl_secs` (`timings.hint_ttl_secs`) |
+
+`sync_mode` is left at its default (`full`). For development a keeper also
+takes `epoch_keys: {"local_dev": DIR}` while the keeper still reads it; the
+module never writes it.
+
+`deploy/tests/keeper-config.sh` renders the config from the example
+deployment `deploy/tests/keeper-deployment.json` and compares it with
+`deploy/tests/keeper.example.json`, which `cargo test --features stream
+--test deploy_config` parses with the keeper's `Config`. Change all three
+together (`keeper-config.sh --update` rewrites the example).
 
 ## Keeper lifecycle
 
-The reconciler (`logkeeper reconcile`) observes, plans and acts every
-`tick_secs` and on every lifecycle notice. Its `roster` class:
+- **Launch.** At first boot the host formats the instance store, mints the
+  keeper's UUID and TLS key there, has the cell CA issue its certificate
+  (`urn:logkeeper:node:<uuid>`, `cell:<cell>`, `pool:keepers`,
+  `role:keeper`), tags the instance `LogkeeperId=<uuid>` and starts the
+  keeper. The keeper publishes its hint before it stores any record, and
+  nodes place new segments on it from then on.
+- **Loss.** A failed instance is replaced by its group. The replacement is a
+  new keeper: new disk, new UUID, new key. Writers whose segments had a
+  member there self-seal onto fresh members (SPEC r4 §3.3).
+- **Restart.** `systemctl restart logkeeper` (or a reboot) keeps the
+  identity and the data: they are on the instance store. Restart keepers of
+  a cell one at a time, waiting until the restarted one answers scrapes
+  again (and so republishes its hint) before the next.
+- **Shrink.** Every keeper is protected from scale-in. To remove one, lower
+  `keepers_per_zone` and terminate the chosen instance with
+  `aws autoscaling terminate-instance-in-auto-scaling-group
+  --should-decrement-desired-capacity`, one at a time; its writers
+  self-seal elsewhere as for a loss.
 
-- **Launch.** Registers the keeper's address under its UUID, checks its
-  possession of its keys, appends `Enroll` and completes the launch hook. A
-  failed possession check abandons the launch. New segments find the keeper
-  through placement; nothing moves to it.
-- **Scale-out and scale-in.** Sets each zone's desired count from the zone's
-  live segments per keeper (`segments_target`), within `keepers_per_zone`.
-  To shrink, it retires the least-loaded keeper of the zone; one drain per
-  zone at a time. It is the only decider of the keeper count.
-- **Drain.** Appends `Retire` and raises the keeper's `create_floor` past it;
-  the `custody` class extends every log that names the keeper onto healthy
-  keepers, behind live segments at the custody budget. Live holders extend
-  their own logs. Once every copy on the keeper is gone or forgotten, it
-  deregisters and terminates the instance. Every keeper is protected from
-  scale-in, so nothing else terminates an undrained keeper.
-- **Loss.** A keeper silent for `silent_after_secs` is retired, swept the same
-  way and its instance replaced by a new identity. Each surviving keeper
-  enumerates its own copies that name the lost one; parked logs are released,
-  so the steward's claim is granted at once. Data acknowledged on the lost
-  keeper's segments survives on the other members and, below the archive
-  cut, in the archive.
-- **Breach.** A keeper above `segments_high` live segments sheds idle
-  segments down to `segments_low`. A hot segment under a live writer cannot
-  be claimed: the reconciler marks it `Shed` on the overloaded keeper and the
-  writer's own placement watch extends it away (`Due::Overloaded`).
-- **Roster snapshot.** Every `snapshot_every` roster records, it appends the
-  folded roster as a `Snapshot` record to the journal's own log. The log
-  stays one segment (AR5 proves rosters from the anchor's certified log).
-  Nothing is trimmed.
+## Roll a release
 
-## Roll a keeper release
+Publish the new image digest as `image_digest` and apply. Only the SSM
+parameter `keeper_image_parameter` changes; no instance is replaced and no
+keeper restarts. Each keeper runs the new image from its next start: restart
+the keepers one at a time as above, for example with SSM Run Command:
 
-Publish a new image digest and apply. Only the SSM parameter
-`keeper_image_parameter` changes: the launch template, and so every instance,
-stays as it is. The reconciler's `deploy` class then rolls the pool in place:
+```sh
+aws ssm send-command --instance-ids "$instance" \
+  --document-name AWS-RunShellScript --parameters 'commands=["systemctl restart logkeeper"]'
+```
 
-1. It waits until every serving keeper runs what it is pinned to and has
-   answered for `deploy_settle_secs`.
-2. It picks the first keeper behind the target, zone by zone, whose live
-   copies all have their other voters answering and enrolled, and writes its
-   pin (`<pins path>/<instance id>`).
-3. The host's `logkeeper-pin.timer` sees the pin, pulls the image and
-   restarts the keeper process in place. Its identity, keys and data are on
-   the instance store and survive the restart. The host tags the instance
-   `LogkeeperRunning=<image>`.
-4. Once the keeper has answered for `deploy_settle_secs`, the next one.
+The host tags each instance `LogkeeperRunning=<image>`, so the instances still
+behind are those whose tag differs from the parameter.
 
-At most one keeper restarts at a time. New instances boot on the target. A
-lost or silent keeper holds the rollout until the roster class replaces it.
+## Renew a certificate
 
-## Drills
+A keeper reads its certificate only when it starts. At each start the host
+renews it, over the same key, once two thirds of its lifetime have passed
+(`pki.validity_days`, default 90: after 60 days). A keeper that never
+restarts keeps its old certificate until it expires, and then every call to
+and from it fails, and its fence replies count toward no certificate.
 
-Each `drill_period_secs`, the `drill` class samples `drill_per_round`
-segments across the pool (the replicas split them). For each it verifies the
-archived leaves, terminal and a sample of records against the segment's
-genesis (`logkeeper_drill_corrupt_total` pages). The drill is read-only
-(SPEC §5.11): it never claims, extends or releases.
+So: alert at two thirds of the lifetime (`LogkeeperCertificateRenewalDue`,
+30 days left of 90) and, when it fires, restart the keepers of the cell one at
+a time (Restart, above). `LogkeeperCertificateExpiring` (3 days left) pages.
+With a short-lived CA (at most 7 days), restart each keeper every few days on
+a schedule instead.
 
 ## Monitor
 
-Scrape each keeper's `metrics_listen` as `job="logkeeper"` and each
-reconciler replica (port 9548) as `job="logkeeper-reconcile"`. Load
-`deploy/prometheus/logkeeper-alerts.yml` and `deploy/grafana/logkeeper.json`.
+Each keeper serves Prometheus text at `:9448/metrics` (reachable from
+`metrics_security_group_ids`). The keeper exports:
 
-| Signal | Check |
+| Series | Meaning |
 | --- | --- |
-| Keeper up | `logkeeper_up` (the engine answers) and the scrape's `up`. |
-| Copies hosted | `logkeeper_segments_hosted` per keeper, against the reconciler's `segments_high` and `segments_low`. |
-| Forgotten leaves | `logkeeper_leaves_forgotten`: leaves dropped behind the archive across hosted segments. |
-| `Full` refusals | By stream on the writer; check the reported floor and the consumer's trim progress. |
-| Keepers lost, draining, overloaded | `logkeeper_roster_keepers_{lost,draining,overloaded,launching}`, `logkeeper_roster_live_segments`. |
-| Custody | `logkeeper_custody_extends_total`, `..._held_total` (left to live holders), `..._unreachable_total` (no majority: page), `..._degraded_total` (zone cap unsatisfiable), `..._failed_total`, `logkeeper_custody_sweeps_active`. |
-| Deploy | `logkeeper_deploy_keepers_behind`. |
-| Drills | `logkeeper_drill_{verified,corrupt,unavailable}_total`. The drill only reads the archive; the custody path is exercised by the keeper-loss and custody-move drills preview cells run on a schedule (SPEC §5.11). |
-| Budgets | `logkeeper_reconcile_{acts,throttled,failed}_total{class}`. |
-| Archive | Unarchived bytes per keeper; a long object-storage outage bounds commits through RTDB's unflushed budget. |
+| `logkeeper_up` | 1 while the keeper answers |
+| `logkeeper_segments_live` | Live segments the keeper holds, against `timings.capacity` |
 
-The keeper exports only the three keeper series above today. The keeper
-rules in `logkeeper-alerts.yml` that read WAL, disk, quota, corruption and
-certification series (`LogkeeperFsyncSlow` to `LogkeeperCertificationLagging`)
-name series the endgame keeper does not export yet, so they never fire;
-watch device latency and free space from the host until they return.
+Scrape them as `job="logkeeper"` with a `zone` label, for example:
+
+```yaml
+- job_name: logkeeper
+  ec2_sd_configs:
+    - region: eu-west-1
+      port: 9448
+      filters: [{name: "tag:LogkeeperCell", values: ["cell-a"]}]
+  relabel_configs:
+    - source_labels: [__meta_ec2_availability_zone]
+      target_label: zone
+```
+
+For certificate expiry, probe each keeper's port 5448 with the blackbox
+exporter (a `tcp` module with `tls: true`, and a client certificate from the
+cell CA if the handshake needs one) as `job="logkeeper-tls"`; it exports
+`probe_ssl_earliest_cert_expiry`.
+
+Load `deploy/prometheus/logkeeper-alerts.yml` (tested by
+`promtool test rules deploy/prometheus/logkeeper-alerts.test.yml`) and
+`deploy/grafana/logkeeper.json`:
+
+| Alert | When |
+| --- | --- |
+| `LogkeeperKeeperDown` | A keeper does not answer scrapes for 2 minutes |
+| `LogkeeperKeepersDownInSeveralZones` | Keepers are down in two or more zones: segments spanning them have no majority (page) |
+| `LogkeeperNearCapacity` | A keeper holds more than 90 % of the default capacity (edit to yours) |
+| `LogkeeperCertificateRenewalDue` | A keeper certificate is past two thirds of its lifetime |
+| `LogkeeperCertificateExpiring` | A keeper certificate expires within 3 days (page) |
+
+Watch device latency and free space on the hosts: the keeper does not export
+them.
 
 ## Qualify fsync
 

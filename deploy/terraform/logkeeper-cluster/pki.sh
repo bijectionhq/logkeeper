@@ -9,7 +9,7 @@ pki_issue() {
         --certificate-authority-arn "$(jq -er '.ca_arn' <<< "$pki")" \
         --signing-algorithm "$(jq -er '.signing_algorithm' <<< "$pki")" \
         --template-arn "$(jq -er '.template_arn' <<< "$pki")" \
-        --validity Value=90,Type=DAYS --csr "fileb://$work/request.pem" \
+        --validity "Value=$(jq -er '.validity_days' <<< "$pki"),Type=DAYS" --csr "fileb://$work/request.pem" \
         --query CertificateArn --output text)
     aws acm-pca wait certificate-issued \
         --certificate-authority-arn "$(jq -er '.ca_arn' <<< "$pki")" --certificate-arn "$arn"

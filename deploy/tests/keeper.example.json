@@ -1,0 +1,19 @@
+{
+  "keeper": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+  "listen": "0.0.0.0:5448",
+  "metrics_listen": "0.0.0.0:9448",
+  "data": "/var/lib/logkeeper/data",
+  "zone": "eu-west-1a",
+  "certificate": "/etc/logkeeper/certificate.pem",
+  "private_key": "/etc/logkeeper/private-key.pem",
+  "ca": "/etc/logkeeper/ca.pem",
+  "quiet_ms": 1000,
+  "capacity": 1048576,
+  "segment_expiry_secs": 21600,
+  "hints": {
+    "cell": "cell-a",
+    "bucket": "s3://cell-a-reg-111122223333-eu-west-1",
+    "advertise": "10.0.1.17:5448",
+    "ttl_secs": 30
+  }
+}

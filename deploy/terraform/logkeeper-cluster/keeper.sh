@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# The keeper host's launcher (SPEC r4): mounts the instance store, mints or
+# loads the keeper's identity, renews its certificate when due, writes the
+# keeper config (`transport::Config`) and runs the keeper container.
 set -euo pipefail
 umask 077
 
@@ -35,17 +38,11 @@ mount_instance_store() {
         mount -t xfs -o nodev,nosuid,noexec "$device" "$destination"
     fi
     stage_mount=$(findmnt --noheadings --output SOURCE,FSTYPE --mountpoint "$destination")
-    [[ $stage_mount == "$device xfs" ]] || fail "Journal path is not the local XFS instance store"
+    [[ $stage_mount == "$device xfs" ]] || fail "Keeper data path is not the local XFS instance store"
 }
 
 mint_keeper_id() {
     cat /proc/sys/kernel/random/uuid
-}
-
-# The keeper's Ed25519 history key signs its committed heads. It lives only
-# beside the journal: a lost disk means a new keeper identity and a new key.
-mint_history_key() {
-    openssl genpkey -algorithm ed25519 -outform DER -out "$1"
 }
 
 imds() {
@@ -55,24 +52,35 @@ imds() {
     curl -sf -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
 }
 
-# Certificate SANs name the node, its cell and pool and its role, never a
-# database (docs/endgame/IMPLEMENTATION.md §2.5).
+# Certificate SANs name the keeper, its cell and pool and its role, never a
+# database (`transport::named`). The cell is the one the keeper advertises
+# under.
 keeper_sans() {
-    local id=$1 deployment=$2 cell pool discovery
+    local id=$1 deployment=$2 cell pool
     cell=$(jq -er '.cell' "$deployment")
     pool=$(jq -er '.pool' "$deployment")
-    discovery=$(jq -er '.discovery' "$deployment")
-    printf 'URI:urn:logkeeper:node:%s,URI:urn:logkeeper:cell:%s,URI:urn:logkeeper:pool:%s,URI:urn:logkeeper:role:keeper,DNS:%s.%s' \
-        "$id" "$cell" "$pool" "$id" "$discovery"
+    printf 'URI:urn:logkeeper:node:%s,URI:urn:logkeeper:cell:%s,URI:urn:logkeeper:pool:%s,URI:urn:logkeeper:role:keeper' \
+        "$id" "$cell" "$pool"
 }
 
-# The identity, TLS key and history key live only on the instance store. A
-# lost disk is a new keeper: a new identity, enrolled by the reconciler's
-# roster class.
+# Whether `certificate` is past `percent` of its lifetime. A keeper reads its
+# certificate only when it starts, so the host renews it at a start once two
+# thirds of its lifetime have passed (the alert fires at the same point).
+certificate_due() {
+    local certificate=$1 percent=$2 start end now
+    start=$(date -d "$(openssl x509 -in "$certificate" -noout -startdate | cut -d= -f2)" +%s)
+    end=$(date -d "$(openssl x509 -in "$certificate" -noout -enddate | cut -d= -f2)" +%s)
+    now=$(date +%s)
+    (( (now - start) * 100 >= (end - start) * percent ))
+}
+
+# The keeper's CA-issued TLS identity is its only signing key: it serves and
+# calls over mTLS with it and signs fence replies with it (there is no
+# separate fence key). It lives only on the instance store: a lost disk is a
+# new keeper with a new identity. Prints the keeper's UUID.
 prepare_keeper() {
     local store=$1 runtime=$2 deployment=$3 ca=$4
-    local state="$store/keeper" pending="$store/.pending" id uri pki existing sans instance zone
-    local certificate="$runtime/certificate.pem" key="$runtime/private-key.pem"
+    local state="$store/keeper" pending="$store/.pending" id uri pki existing sans
 
     pki=$(jq -ec '.pki' "$deployment")
 
@@ -87,85 +95,71 @@ prepare_keeper() {
         uri="urn:logkeeper:node:$id"
         sans=$(keeper_sans "$id" "$deployment")
         openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$pending/private-key.pem" 2>/dev/null
-        pki_issue "$pki" "$runtime" "$pending/private-key.pem" "$id" "$sans" "$pending/certificate.pem"
-        pki_verify "$pending/certificate.pem" "$pending/private-key.pem" "$ca" any "$uri"
-        mint_history_key "$pending/history-0000.pk8"
+        pki_issue "$pki" "$runtime" "$pending/private-key.pem" "$id" "$sans" "$pending/certificate.pem" >&2
+        pki_verify "$pending/certificate.pem" "$pending/private-key.pem" "$ca" any "$uri" >&2
         printf '%s\n' "$id" > "$pending/id"
         mv "$pending" "$state"
     else
-        [[ -d $state/data ]] || fail "Keeper identity exists but the journal directory is missing"
-        [[ -f $state/history-0000.pk8 ]] || fail "Keeper identity exists but its history key is missing"
+        [[ -d $state/data ]] || fail "Keeper identity exists but its data directory is missing"
         [[ -f $state/private-key.pem ]] || fail "Keeper identity exists but its TLS key is missing"
         read -r id < "$state/id"
         [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
             fail "Invalid persisted keeper ID"
         uri="urn:logkeeper:node:$id"
-        pki_verify "$state/certificate.pem" "$state/private-key.pem" "$ca" any "$uri" -no_check_time
-        if ! openssl x509 -in "$state/certificate.pem" -noout -checkend 2592000 >/dev/null; then
+        pki_verify "$state/certificate.pem" "$state/private-key.pem" "$ca" any "$uri" -no_check_time >&2
+        if certificate_due "$state/certificate.pem" 66; then
             sans=$(keeper_sans "$id" "$deployment")
-            pki_issue "$pki" "$runtime" "$state/private-key.pem" "$id" "$sans" "$runtime/renewed.pem"
-            pki_verify "$runtime/renewed.pem" "$state/private-key.pem" "$ca" any "$uri"
+            pki_issue "$pki" "$runtime" "$state/private-key.pem" "$id" "$sans" "$runtime/renewed.pem" >&2
+            pki_verify "$runtime/renewed.pem" "$state/private-key.pem" "$ca" any "$uri" >&2
             cp "$runtime/renewed.pem" "$state/certificate.pem.new"
             mv -f "$state/certificate.pem.new" "$state/certificate.pem"
+            echo "Renewed the certificate of keeper $id" >&2
         fi
     fi
-    cp "$state/certificate.pem" "$certificate"
-    cp "$state/private-key.pem" "$key"
-
-    # Make the identity durable before publishing or serving it.
-    sync -f "$store"
-    # Publish the identity on the instance; the reconciler's roster class
-    # reads it, checks possession of the keys and enrolls the keeper.
-    instance=$(imds instance-id)
-    zone=$(imds placement/availability-zone)
-    aws ec2 create-tags --resources "$instance" --tags "Key=LogkeeperId,Value=$id" >/dev/null
-
+    cp "$state/certificate.pem" "$runtime/certificate.pem"
+    cp "$state/private-key.pem" "$runtime/private-key.pem"
     cp "$ca" "$runtime/ca.pem"
-    # Every history key a chain may still name, oldest first; rotation adds the next.
-    local keys=() history
-    for history in "$state"/history-*.pk8; do
-        cp "$history" "$runtime/${history##*/}"
-        keys+=("/etc/logkeeper/${history##*/}")
-    done
-    # The keeper's configuration (`transport::Config`, deny_unknown_fields):
-    # the r4 segment store on the instance store mount. `quiet_ms` is the
-    # cell's writer silence `q`; nodes use the same value. Epoch keys come
-    # from the storage domain's key home (`epoch_keys.key_home`, the RTDB
-    # output `multi_logkeeper`); a production keeper never uses local keys.
-    jq -e '.key_home | objects' "$deployment" >/dev/null ||
-        fail "The deployment names no key home for the epoch keys"
-    jq --arg keeper "$id" --arg zone "$zone" '{
-        keeper: $keeper, listen, zone: $zone,
+
+    # Make the identity durable before serving it.
+    sync -f "$store"
+    printf '%s\n' "$id"
+}
+
+# The keeper's configuration (`transport::Config`, deny_unknown_fields) from
+# the pool's deployment and this keeper's UUID, zone and address:
+# - `data`: the WAL (`<data>/segments`) on the instance store;
+# - its TLS identity, which also signs fence replies;
+# - `hints`: its hint under `keeper/<cell>/` in the cell's registers bucket,
+#   from which nodes choose segment members;
+# - `quiet_ms` (the cell's writer silence `q`, equal to the nodes'),
+#   `segment_expiry_secs` (at least 60 × q) and `capacity`.
+render_config() {
+    local deployment=$1 id=$2 zone=$3 address=$4
+    jq -e --arg keeper "$id" --arg zone "$zone" --arg address "$address" '{
+        keeper: $keeper,
+        listen,
+        metrics_listen,
         data: "/var/lib/logkeeper/data",
-        epoch_keys: { key_home: (.key_home | {key_home_domain, primary_bucket_name,
-            secondary_bucket_name, key_prefix, kms_key_arn, kms_replica_arn}) },
+        zone: $zone,
         certificate: "/etc/logkeeper/certificate.pem",
         private_key: "/etc/logkeeper/private-key.pem",
         ca: "/etc/logkeeper/ca.pem",
-        quiet_ms: (.quiet_ms // 1000)
-    } + (if .metrics_listen then {metrics_listen} else {} end)' "$deployment" > "$runtime/keeper.json"
-    echo "Keeper $id in $zone"
+        quiet_ms,
+        capacity,
+        segment_expiry_secs,
+        hints: {
+            cell,
+            bucket: ("s3://" + .registers_bucket),
+            advertise: $address,
+            ttl_secs: .hint_ttl_secs
+        }
+    }' "$deployment"
 }
-
-# The file where the host records the binary it last started. Outside the
-# service's RuntimeDirectory, so the pin check can read it between restarts.
-running_file=/run/logkeeper-running
 
 ssm_value() {
     local value
     value=$(aws ssm get-parameter --name "$1" --query Parameter.Value --output text 2>/dev/null || true)
     [[ -n $value && $value != None ]] && printf '%s\n' "$value"
-}
-
-# The keeper binary for this instance: its pin, set by the reconciler's deploy
-# class one keeper at a time, else the pool's target (a new instance boots on
-# the target; a target change alone restarts nothing).
-desired_image() {
-    local deployment=$1 instance
-    instance=$(imds instance-id)
-    ssm_value "$(jq -er '.pins_path' "$deployment")/$instance" ||
-        ssm_value "$(jq -er '.image_target' "$deployment")" ||
-        fail "No pinned or target keeper image"
 }
 
 pull_image() {
@@ -181,65 +175,50 @@ pull_image() {
     fi
 }
 
-# Run by logkeeper-pin.timer: when this instance's pin names another binary
-# than the running one, pull it, then restart the keeper in place. Its
-# identity, keys and data live on the instance store and survive the
-# restart; the reconciler pins a keeper only while every segment it hosts has
-# its other voters healthy, and only one keeper at a time.
-check_pin() {
-    local deployment=/etc/logkeeper/deployment.json region instance pin running scratch
-    region=$(jq -er '.region' "$deployment")
-    export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
-    systemctl is-active --quiet logkeeper.service || return 0
-    instance=$(imds instance-id)
-    pin=$(ssm_value "$(jq -er '.pins_path' "$deployment")/$instance") || return 0
-    running=$(cat "$running_file" 2>/dev/null || true)
-    [[ $pin != "$running" ]] || return 0
-    scratch=$(mktemp -d /run/logkeeper-pin.XXXXXX)
-    pull_image "$deployment" "$pin" "$scratch"
-    rm -rf "$scratch"
-    echo "Restarting the keeper on $pin (was ${running:-unknown})"
-    systemctl restart logkeeper.service
-}
-
 start_keeper() {
     local store=/mnt/logkeeper runtime=/run/logkeeper deployment=/etc/logkeeper/deployment.json
-    local region image discovery instance
+    local region image id zone address instance
     # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
     source /usr/local/lib/logkeeper/pki.sh
 
     region=$(jq -er '.region' "$deployment")
     export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
-    image=$(desired_image "$deployment")
+    # The pool's target binary, read at every start: changing it restarts
+    # nothing; an operator rolls the keepers one at a time (README).
+    image=$(ssm_value "$(jq -er '.image_target' "$deployment")") || fail "No target keeper image"
     pull_image "$deployment" "$image" "$runtime"
 
     mount_instance_store "$store"
-    prepare_keeper "$store" "$runtime" "$deployment" /etc/logkeeper/ca.pem
-    discovery=$(jq -er '.discovery' "$deployment")
-    mkdir -p "$store/keeper/data/identity" "$store/keeper/data/data"
-    chown 10001:10001 "$store/keeper/data" "$store/keeper/data/identity" "$store/keeper/data/data"
-    chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
-    chmod 0750 "$runtime"
-    chmod 0440 "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
+    id=$(prepare_keeper "$store" "$runtime" "$deployment" /etc/logkeeper/ca.pem)
+    zone=$(imds placement/availability-zone)
+    address="$(imds local-ipv4):$(jq -er '.port' "$deployment")"
+    render_config "$deployment" "$id" "$zone" "$address" > "$runtime/keeper.json"
 
-    # Publish the binary this host starts: the reconciler's deploy class
-    # compares it with the pin and the target.
-    printf '%s\n' "$image" > "$running_file"
+    # Operators find a keeper's UUID on its instance.
     instance=$(imds instance-id)
-    aws ec2 create-tags --resources "$instance" --tags "Key=LogkeeperRunning,Value=$image" >/dev/null
+    aws ec2 create-tags --resources "$instance" \
+        --tags "Key=LogkeeperId,Value=$id" "Key=LogkeeperRunning,Value=$image" >/dev/null
+    echo "Keeper $id in $zone at $address on $image"
 
+    chown 10001:10001 "$store/keeper/data"
+    chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json}
+    chmod 0750 "$runtime"
+    chmod 0440 "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json}
+
+    # Host networking: the keeper gets its S3 credentials from the
+    # instance metadata service (whose hop limit stays 1) and listens on the
+    # host's ports.
     exec docker run --rm --name logkeeper --pull never --read-only --cap-drop ALL \
-        --security-opt no-new-privileges --publish 5448:5448 \
+        --security-opt no-new-privileges --network host \
         --mount "type=bind,source=$store/keeper/data,target=/var/lib/logkeeper" \
         --mount "type=bind,source=$runtime,target=/etc/logkeeper,readonly" \
-        --env "AWS_REGION=$region" --env "LOGKEEPER_DISCOVERY=$discovery" \
+        --env "AWS_REGION=$region" \
         "$image"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     case "${1:-}" in
-        --check-pin) check_pin ;;
         "") start_keeper ;;
-        *) fail "Usage: $0 [--check-pin]" ;;
+        *) fail "Usage: $0" ;;
     esac
 fi

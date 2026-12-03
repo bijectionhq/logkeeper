@@ -1,27 +1,21 @@
-# Certificates name {node, cell, pool, role} and never a database
-# (SPEC P6, IMPLEMENTATION §2.5):
-#   urn:logkeeper:node:<uuid>  urn:logkeeper:cell:<cell>
-#   urn:logkeeper:pool:<pool>  urn:logkeeper:role:<node|steward|repairer|keeper>
-#   urn:logkeeper:journal:<032x>  (steward role only)
-# The steward role (OD-SP11) is the reconciler's: Custody claims on any
-# segment of its cell, with scope-preserving extends only; Writer claims on
-# its journal's own log (roster records); floors and forgetting. It never
-# appends data or changes a scope. Keepers and the reconciler mint their own
-# keys and request their own certificates. Keys never leave the machine
-# that uses them.
+# Keeper certificates name {node, cell, pool, role} and never a database
+# (transport::named): urn:logkeeper:node:<uuid>, urn:logkeeper:cell:<cell>,
+# urn:logkeeper:pool:keepers, urn:logkeeper:role:keeper. A keeper mints its
+# own key on its instance store and requests its own certificate from the
+# cell's CA. That identity is its only signing key: it serves mTLS with it
+# and signs fence replies (SignedFenced) with it; there is no fence key.
 
 locals {
-  # Server and client authentication: keepers serve and call each other.
+  # Server and client authentication: keepers serve, and call each other.
   keeper_pki = {
     ca_arn            = var.pki.ca_arn
     signing_algorithm = var.pki.signing_algorithm
     template_arn      = "arn:${local.partition}:acm-pca:::template/EndEntityCertificate/V1"
+    validity_days     = var.pki.validity_days
   }
-  # Client authentication only: the reconciler calls keepers and serves
-  # nothing but its metrics.
-  steward_pki = merge(local.keeper_pki, {
-    template_arn = "arn:${local.partition}:acm-pca:::template/EndEntityClientAuthCertificate/V1"
-  })
+
+  # The keepers' prefix in the registers bucket (SPEC r4 §5.1, §5.2).
+  keeper_prefix = "keeper/${var.cell}/"
 }
 
 resource "aws_iam_role" "keeper" {
@@ -59,29 +53,31 @@ resource "aws_iam_role_policy" "keeper" {
         Resource = var.pki.ca_arn
       },
       {
-        # A keeper publishes the identity it minted on its disk and the
-        # binary its host last started, and nothing else.
+        # A keeper publishes its UUID and the image its host started on its
+        # own instance, and nothing else.
         Effect   = "Allow"
         Action   = "ec2:CreateTags"
         Resource = "arn:${local.partition}:ec2:${local.region}:${local.account}:instance/*"
         Condition = {
-          StringEquals                = { "aws:ResourceTag/LogkeeperJournal" = var.journal.id }
+          StringEquals                = { "aws:ResourceTag/LogkeeperPool" = var.name }
           "ForAllValues:StringEquals" = { "aws:TagKeys" = ["LogkeeperId", "LogkeeperRunning"] }
         }
       },
       {
-        # The host reads its pin (set by the reconciler's deploy class) and
-        # the target binary; it never writes either.
+        # The host reads the target binary; it never writes it.
         Effect   = "Allow"
         Action   = "ssm:GetParameter"
-        Resource = [aws_ssm_parameter.keeper_image.arn, "${local.pins_arn}/*"]
+        Resource = aws_ssm_parameter.keeper_image.arn
       },
       {
         Effect = "Allow"
         Action = [
+          # SSM sessions and Run Command (operators restart keepers with it).
           "ssm:UpdateInstanceInformation",
           "ssmmessages:CreateControlChannel", "ssmmessages:CreateDataChannel",
           "ssmmessages:OpenControlChannel", "ssmmessages:OpenDataChannel",
+          "ec2messages:AcknowledgeMessage", "ec2messages:DeleteMessage", "ec2messages:FailMessage",
+          "ec2messages:GetEndpoint", "ec2messages:GetMessages", "ec2messages:SendReply",
         ]
         Resource = "*"
       },
@@ -97,86 +93,32 @@ resource "aws_iam_role_policy" "keeper" {
         ]
         Resource = local.registry_arn
       },
-      {
-        # Archive slices, terminals, hints and roots are create-only
-        # (the bucket policy enforces If-None-Match); records slices are
-        # collected once wholly below the log floor.
-        Effect   = "Allow"
-        Action   = ["s3:PutObject", "s3:GetObject"]
-        Resource = "${local.archive_arn}/archive/*"
-      },
-      {
-        Effect    = "Allow"
-        Action    = "s3:ListBucket"
-        Resource  = local.archive_arn
-        Condition = { StringLike = { "s3:prefix" = ["archive/*"] } }
-      },
-      {
-        Effect   = "Allow"
-        Action   = "s3:DeleteObject"
-        Resource = "${local.archive_arn}/archive/*/*/records/*"
-      },
     ]
   })
 }
 
-# The keeper's epoch keys in the storage domain's key home (keyhome,
-# `epoch_keys.key_home`): the same grants as RTDB's keeper role
-# (`multi_keeper.tf`). keyhome writes conditionally only and deletes nothing.
-locals {
-  key_home_buckets = [for name in [var.key_home.primary_bucket_name, var.key_home.secondary_bucket_name] : "arn:${data.aws_partition.current.partition}:s3:::${name}"]
-  # Only this pool's cell: keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>.
-  key_home_epochs = [for bucket in local.key_home_buckets : "${bucket}/${var.key_home.key_prefix}${var.cell}/*/epoch/*"]
-  key_home_kms    = [var.key_home.kms_key_arn, var.key_home.kms_replica_arn]
-}
-
-resource "aws_iam_role_policy" "keeper_key_home" {
-  name = "logkeeper-key-home"
+# The keeper's registers (SPEC r4 §5.1, §5.2): it lists, reads, writes and
+# deletes its own hint under `keeper/<cell>/` (plain puts: hints are inert,
+# T9), and nothing else in the bucket. RTDB's keeper role
+# (rtdb-cluster `multi_keeper.tf`) grants the same on `keeper/<cell>/`.
+resource "aws_iam_role_policy" "keeper_registers" {
+  name = "logkeeper-registers"
   role = aws_iam_role.keeper.name
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      # A GET of an epoch key never created must answer 404, not 403, which
-      # keyhome reads as unavailable: that needs ListBucket.
       {
-        Sid       = "EpochKeyList"
+        Sid       = "KeeperRegistersList"
         Effect    = "Allow"
         Action    = "s3:ListBucket"
-        Resource  = local.key_home_buckets
-        Condition = { StringLikeIfExists = { "s3:prefix" = ["${var.key_home.key_prefix}*"] } }
-      },
-      { Sid = "EpochKeyRead", Effect = "Allow", Action = "s3:GetObject", Resource = local.key_home_epochs },
-      {
-        Sid       = "EpochKeyCreateOnly"
-        Effect    = "Allow"
-        Action    = "s3:PutObject"
-        Resource  = local.key_home_epochs
-        Condition = { StringEquals = { "s3:if-none-match" = "*" } }
+        Resource  = local.registers_arn
+        Condition = { StringLike = { "s3:prefix" = ["${local.keeper_prefix}*"] } }
       },
       {
-        Sid       = "EpochKeyTombstone"
-        Effect    = "Allow"
-        Action    = "s3:PutObject"
-        Resource  = local.key_home_epochs
-        Condition = { Null = { "s3:if-match" = "false" } }
-      },
-      {
-        Sid       = "EpochKeyWrap"
-        Effect    = "Allow"
-        Action    = ["kms:Encrypt", "kms:Decrypt"]
-        Resource  = local.key_home_kms
-        Condition = { StringEquals = { "kms:EncryptionContext:domain" = var.key_home.key_home_domain } }
-      },
-      # The key buckets encrypt with SSE-KMS under the domain key.
-      {
-        Sid      = "KeyBucketEncryption"
+        Sid      = "KeeperHints"
         Effect   = "Allow"
-        Action   = ["kms:GenerateDataKey", "kms:Decrypt"]
-        Resource = local.key_home_kms
-        Condition = { StringEquals = { "kms:ViaService" = [
-          "s3.${split(":", var.key_home.kms_key_arn)[3]}.amazonaws.com",
-          "s3.${split(":", var.key_home.kms_replica_arn)[3]}.amazonaws.com",
-        ] } }
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource = "${local.registers_arn}/${local.keeper_prefix}*"
       },
     ]
   })

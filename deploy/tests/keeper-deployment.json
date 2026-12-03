@@ -1,0 +1,21 @@
+{
+  "region": "eu-west-1",
+  "registry": "111122223333.dkr.ecr.eu-west-1.amazonaws.com",
+  "image_target": "/logkeeper/eu-west-1/cell-a-keepers/keeper-image",
+  "pki": {
+    "ca_arn": "arn:aws:acm-pca:eu-west-1:111122223333:certificate-authority/00000000-0000-0000-0000-000000000000",
+    "signing_algorithm": "SHA256WITHRSA",
+    "template_arn": "arn:aws:acm-pca:::template/EndEntityCertificate/V1",
+    "validity_days": 90
+  },
+  "port": 5448,
+  "listen": "0.0.0.0:5448",
+  "metrics_listen": "0.0.0.0:9448",
+  "cell": "cell-a",
+  "pool": "keepers",
+  "registers_bucket": "cell-a-reg-111122223333-eu-west-1",
+  "quiet_ms": 1000,
+  "segment_expiry_secs": 21600,
+  "hint_ttl_secs": 30,
+  "capacity": 1048576
+}

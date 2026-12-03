@@ -1,11 +1,10 @@
-# Prometheus alert rules for the writer-driven Logkeeper journal
-# (verification/writer-driven-endgame.md, section 12.3).
-#
-# Scrape each keeper's exporter (`metrics_listen` in the keeper config, path
-# /metrics) as job="logkeeper", and the reconciler (`logkeeper reconcile`) as job="logkeeper-reconcile".
-# Keeper rules group by `instance`. A stream's problem shows on each keeper
-# that holds a copy; every reconciler replica reports roster, custody, deploy and drill facts
-# (alert on the max across replicas).
+# Logkeeper keeper alerts (SPEC r4). The keeper exports, at `metrics_listen`
+# (`/metrics`, port 9448 in the Terraform module), only:
+#   logkeeper_up             1 while the keeper answers
+#   logkeeper_segments_live  live segments the keeper holds
+# Scrape keepers as job="logkeeper" with a `zone` label (README: Monitor).
+# Certificate expiry comes from a blackbox exporter TCP+TLS probe of each
+# keeper's port 5448, job="logkeeper-tls" (README: Monitor).
 #
 # Unit tests: promtool test rules deploy/prometheus/logkeeper-alerts.test.yml
 
@@ -16,134 +15,51 @@ groups:
         expr: up{job="logkeeper"} == 0
         for: 2m
         labels:
-          severity: critical
+          severity: warning
         annotations:
           summary: "Keeper {{ $labels.instance }} does not answer scrapes"
-          description: "Prometheus cannot scrape {{ $labels.instance }}. Check the process and its metrics_listen. Writers route around one keeper; the reconciler's custody class extends its segments away once it stays silent."
+          description: "Prometheus cannot scrape {{ $labels.instance }}. Writers on its segments keep writing on the other two members and self-seal onto fresh members; new segments skip it once its hint expires. Check the instance and logkeeper.service."
 
-      - alert: LogkeeperFsyncSlow
-        expr: histogram_quantile(0.99, sum by (instance, le) (rate(logkeeper_wal_round_seconds_bucket{job="logkeeper"}[5m]))) > 0.05
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Keeper {{ $labels.instance }} WAL round p99 is {{ $value | humanizeDuration }}"
-          description: "WAL rounds (write, sync and round signature) take over 50 ms at p99. Every append waits for one round. Check the disk and its neighbours."
-
-      - alert: LogkeeperNotAccepting
-        expr: logkeeper_wal_uncheckpointed_bytes{job="logkeeper"} > 0.9 * logkeeper_wal_uncheckpointed_limit_bytes{job="logkeeper"}
-        for: 5m
+      - alert: LogkeeperKeepersDownInSeveralZones
+        expr: count(count by (zone) (up{job="logkeeper"} == 0)) >= 2
+        for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "Keeper {{ $labels.instance }} is close to refusing mutations"
-          description: "Uncheckpointed WAL bytes are over 90% of the limit at which the keeper refuses new mutations. Checkpoints are not keeping up; check the disk."
+          summary: "Keepers are down in {{ $value }} zones"
+          description: "A segment has one member in each of three zones. With keepers down in two zones, segments with members on both have lost their majority: their writers cannot commit until a keeper returns. Restore the keepers before anything else."
 
-      - alert: LogkeeperDiskHeadroomLow
-        expr: logkeeper_disk_free_bytes{job="logkeeper"} < 0.2 * logkeeper_disk_total_bytes{job="logkeeper"}
-        for: 5m
+      - alert: LogkeeperNearCapacity
+        # 0.9 × the module's `timings.capacity` (default 1048576). Past it a
+        # keeper refuses new segments (`Full`).
+        expr: logkeeper_segments_live{job="logkeeper"} > 0.9 * 1048576
+        for: 15m
         labels:
           severity: warning
         annotations:
-          summary: "Keeper {{ $labels.instance }} has under 20% of its volume free"
-          description: "Trim streams or grow the volume."
+          summary: "Keeper {{ $labels.instance }} holds {{ $value }} live segments"
+          description: "The keeper is near its capacity and will refuse new segments with Full. Add keepers to its zone (keepers_per_zone) or raise timings.capacity."
 
-      - alert: LogkeeperDiskHeadroomCritical
-        expr: logkeeper_disk_free_bytes{job="logkeeper"} < 0.1 * logkeeper_disk_total_bytes{job="logkeeper"}
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Keeper {{ $labels.instance }} has under 10% of its volume free"
-          description: "The keeper stops accepting writes when the volume fills. Trim streams or grow the volume now."
-
-      - alert: LogkeeperStreamNearQuota
-        expr: logkeeper_stream_quota_used_ratio_max{job="logkeeper"} > 0.9
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "A stream on {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its quota"
-          description: "Appends to it are refused Full at the quota. Its writer should trim."
-
-      - alert: LogkeeperCorruption
-        expr: increase(logkeeper_corrupt_total{job="logkeeper"}[1h]) > 0
-        for: 0m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Keeper {{ $labels.instance }} found corrupt data"
-          description: "A checksum or structure check failed on the keeper's own files. Stop it and run `logkeeper keeper verify`; the reconciler's custody class extends its segments onto healthy keepers."
-
-      - alert: LogkeeperCertificationLagging
-        expr: logkeeper_certified_lag_records_max{job="logkeeper"} > 10000
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "A stream on {{ $labels.instance }} is {{ $value }} records past its stored certified head"
-          description: "Writers piggyback certified heads too rarely. Salvage after losing a quorum would lose more than intended."
-
-  - name: logkeeper-reconcile
+  - name: logkeeper-certificates
     rules:
-      - alert: LogkeeperKeeperLost
-        expr: max(logkeeper_roster_keepers_lost{job="logkeeper-reconcile"}) > 0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "{{ $value }} enrolled keepers have been silent past silent_after"
-          description: "The reconciler's roster class retires a lost keeper, its custody class extends the keeper's segments onto healthy keepers, and the instance is replaced. Check the reconciler log and its fleet program."
-
-      - alert: LogkeeperDrainStuck
-        expr: max(logkeeper_roster_keepers_draining{job="logkeeper-reconcile"}) > 0
+      - alert: LogkeeperCertificateRenewalDue
+        # A keeper reads its certificate only at start and renews it at a
+        # start past two thirds of its lifetime. 30 days left is two thirds
+        # of the module's default 90-day `pki.validity_days`: use a third of
+        # yours.
+        expr: probe_ssl_earliest_cert_expiry{job="logkeeper-tls"} - time() < 30 * 86400
         for: 1h
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} retired keepers have held live copies for over 1 h"
-          description: "A drained keeper holds only copies it may forget. Check logkeeper_custody_held_total (live holders extend their own segments), the archive uploader and the keeper's forget log."
+          summary: "Keeper {{ $labels.instance }}'s certificate is past two thirds of its lifetime"
+          description: "Restart the keeper (one at a time per cell, README: Renew a certificate) so it renews its certificate. An expired certificate fails every call to and from the keeper."
 
-      - alert: LogkeeperSegmentsWithoutMajority
-        expr: max(increase(logkeeper_custody_unreachable_total{job="logkeeper-reconcile"}[15m])) > 0
-        for: 15m
+      - alert: LogkeeperCertificateExpiring
+        expr: probe_ssl_earliest_cert_expiry{job="logkeeper-tls"} - time() < 3 * 86400
+        for: 10m
         labels:
-          severity: page
+          severity: critical
         annotations:
-          summary: "The custody class keeps finding segments without a reachable majority"
-          description: "Those logs cannot extend until their keepers return. Positions up to the archive cut are safe; a declared majority loss is recovered by declared-loss salvage (an owner step)."
-
-      - alert: LogkeeperPlacementDegraded
-        expr: max(increase(logkeeper_custody_degraded_total{job="logkeeper-reconcile"}[15m])) > 0
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "No roster ensemble satisfies the zone cap for some segments"
-          description: "Segments run on their surviving members. Check that every zone has enough enrolled keepers (min_per_zone) and that scale-out completes."
-
-      - alert: LogkeeperKeeperOverloaded
-        expr: max(logkeeper_roster_keepers_overloaded{job="logkeeper-reconcile"}) > 0
-        for: 30m
-        labels:
-          severity: warning
-        annotations:
-          summary: "{{ $value }} keepers have stayed above their high watermark for 30 m"
-          description: "The custody class sheds idle and released segments only; hot segments move at their holder's next extend. Check scale-out and segments_high."
-
-      - alert: LogkeeperArchiveDrillCorrupt
-        expr: max(increase(logkeeper_drill_corrupt_total{job="logkeeper-reconcile"}[1h])) > 0
-        labels:
-          severity: page
-        annotations:
-          summary: "An archive drill found archived bytes that do not verify"
-          description: "The drill class verified a sampled segment's archived leaves, terminal and records against its genesis and found a mismatch. The reconciler log names the segment. Restore and forgetting rely on these slices: stop forgetting below the archive cut until it is explained."
-
-      - alert: LogkeeperKeeperDeployStuck
-        expr: max(logkeeper_deploy_keepers_behind{job="logkeeper-reconcile"}) > 0
-        for: 6h
-        labels:
-          severity: warning
-        annotations:
-          summary: "{{ $value }} keepers have not run the target binary for 6 h"
-          description: "The deploy class pins one keeper at a time, only while every keeper is settled and the keeper's peers answer. A lost or silent keeper holds the rollout until the roster class replaces it. Check the pins under the keeper-image parameter's path and the host's logkeeper-pin.timer."
+          summary: "Keeper {{ $labels.instance }}'s certificate expires within 3 days"
+          description: "Restart the keeper now (README: Renew a certificate). Once it expires, nodes and other keepers refuse the keeper and its fence replies count toward no certificate."

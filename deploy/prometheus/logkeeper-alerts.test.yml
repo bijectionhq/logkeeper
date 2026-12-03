@@ -12,9 +12,9 @@ tests:
   - name: LogkeeperKeeperDown
     interval: 1m
     input_series:
-      - series: 'up{job="logkeeper", instance="k1"}'
+      - series: 'up{job="logkeeper", instance="k1", zone="a"}'
         values: '0x5'
-      - series: 'up{job="logkeeper", instance="k2"}'
+      - series: 'up{job="logkeeper", instance="k2", zone="b"}'
         values: '1x5'
     alert_rule_test:
       - eval_time: 1m
@@ -23,158 +23,85 @@ tests:
       - eval_time: 3m
         alertname: LogkeeperKeeperDown
         exp_alerts:
-          - exp_labels: {severity: critical, job: logkeeper, instance: k1}
+          - exp_labels: {severity: warning, job: logkeeper, instance: k1, zone: a}
             exp_annotations:
               summary: "Keeper k1 does not answer scrapes"
-              description: "Prometheus cannot scrape k1. Check the process and its metrics_listen. Writers route around one keeper; the reconciler's custody class extends its segments away once it stays silent."
+              description: "Prometheus cannot scrape k1. Writers on its segments keep writing on the other two members and self-seal onto fresh members; new segments skip it once its hint expires. Check the instance and logkeeper.service."
+      - eval_time: 3m
+        alertname: LogkeeperKeepersDownInSeveralZones
+        exp_alerts: []
 
-  - name: LogkeeperFsyncSlow
+  - name: LogkeeperKeepersDownInSeveralZones
     interval: 1m
     input_series:
-      # k1: every round lands in (0.05, 0.1]; k2: every round under 5 ms.
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k1", le="0.005"}'
-        values: '0x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k1", le="0.05"}'
-        values: '0x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k1", le="0.1"}'
-        values: '0+600x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k1", le="+Inf"}'
-        values: '0+600x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k2", le="0.005"}'
-        values: '0+600x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k2", le="0.05"}'
-        values: '0+600x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k2", le="0.1"}'
-        values: '0+600x30'
-      - series: 'logkeeper_wal_round_seconds_bucket{job="logkeeper", instance="k2", le="+Inf"}'
-        values: '0+600x30'
+      - series: 'up{job="logkeeper", instance="k1", zone="a"}'
+        values: '0x5'
+      - series: 'up{job="logkeeper", instance="k2", zone="a"}'
+        values: '0x5'
+      - series: 'up{job="logkeeper", instance="k3", zone="b"}'
+        values: '1 1 0 0 0 0'
+      - series: 'up{job="logkeeper", instance="k4", zone="c"}'
+        values: '1x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LogkeeperKeepersDownInSeveralZones
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LogkeeperKeepersDownInSeveralZones
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Keepers are down in 2 zones"
+              description: "A segment has one member in each of three zones. With keepers down in two zones, segments with members on both have lost their majority: their writers cannot commit until a keeper returns. Restore the keepers before anything else."
+
+  - name: LogkeeperNearCapacity
+    interval: 5m
+    input_series:
+      - series: 'logkeeper_segments_live{job="logkeeper", instance="k1"}'
+        values: '950000x4'
+      - series: 'logkeeper_segments_live{job="logkeeper", instance="k2"}'
+        values: '900000x4'
     alert_rule_test:
       - eval_time: 10m
-        alertname: LogkeeperFsyncSlow
+        alertname: LogkeeperNearCapacity
         exp_alerts: []
       - eval_time: 20m
-        alertname: LogkeeperFsyncSlow
-        exp_alerts:
-          - exp_labels: {severity: warning, instance: k1}
-            exp_annotations:
-              summary: "Keeper k1 WAL round p99 is 99.5ms"
-              description: "WAL rounds (write, sync and round signature) take over 50 ms at p99. Every append waits for one round. Check the disk and its neighbours."
-
-  - name: LogkeeperNotAccepting
-    interval: 1m
-    input_series:
-      - series: 'logkeeper_wal_uncheckpointed_bytes{job="logkeeper", instance="k1"}'
-        values: '95x10'
-      - series: 'logkeeper_wal_uncheckpointed_limit_bytes{job="logkeeper", instance="k1"}'
-        values: '100x10'
-      - series: 'logkeeper_wal_uncheckpointed_bytes{job="logkeeper", instance="k2"}'
-        values: '89x10'
-      - series: 'logkeeper_wal_uncheckpointed_limit_bytes{job="logkeeper", instance="k2"}'
-        values: '100x10'
-    alert_rule_test:
-      - eval_time: 4m
-        alertname: LogkeeperNotAccepting
-        exp_alerts: []
-      - eval_time: 6m
-        alertname: LogkeeperNotAccepting
-        exp_alerts:
-          - exp_labels: {severity: critical, job: logkeeper, instance: k1}
-            exp_annotations:
-              summary: "Keeper k1 is close to refusing mutations"
-              description: "Uncheckpointed WAL bytes are over 90% of the limit at which the keeper refuses new mutations. Checkpoints are not keeping up; check the disk."
-
-  - name: LogkeeperDiskHeadroom
-    interval: 1m
-    input_series:
-      # k1 has 15% free, k2 5%, k3 50%.
-      - series: 'logkeeper_disk_free_bytes{job="logkeeper", instance="k1"}'
-        values: '15x10'
-      - series: 'logkeeper_disk_total_bytes{job="logkeeper", instance="k1"}'
-        values: '100x10'
-      - series: 'logkeeper_disk_free_bytes{job="logkeeper", instance="k2"}'
-        values: '5x10'
-      - series: 'logkeeper_disk_total_bytes{job="logkeeper", instance="k2"}'
-        values: '100x10'
-      - series: 'logkeeper_disk_free_bytes{job="logkeeper", instance="k3"}'
-        values: '50x10'
-      - series: 'logkeeper_disk_total_bytes{job="logkeeper", instance="k3"}'
-        values: '100x10'
-    alert_rule_test:
-      - eval_time: 2m
-        alertname: LogkeeperDiskHeadroomLow
-        exp_alerts: []
-      - eval_time: 2m
-        alertname: LogkeeperDiskHeadroomCritical
-        exp_alerts:
-          - exp_labels: {severity: critical, job: logkeeper, instance: k2}
-            exp_annotations:
-              summary: "Keeper k2 has under 10% of its volume free"
-              description: "The keeper stops accepting writes when the volume fills. Trim streams or grow the volume now."
-      - eval_time: 6m
-        alertname: LogkeeperDiskHeadroomLow
+        alertname: LogkeeperNearCapacity
         exp_alerts:
           - exp_labels: {severity: warning, job: logkeeper, instance: k1}
             exp_annotations:
-              summary: "Keeper k1 has under 20% of its volume free"
-              description: "Trim streams or grow the volume."
-          - exp_labels: {severity: warning, job: logkeeper, instance: k2}
-            exp_annotations:
-              summary: "Keeper k2 has under 20% of its volume free"
-              description: "Trim streams or grow the volume."
+              summary: "Keeper k1 holds 950000 live segments"
+              description: "The keeper is near its capacity and will refuse new segments with Full. Add keepers to its zone (keepers_per_zone) or raise timings.capacity."
 
-  - name: LogkeeperStreamNearQuota
-    interval: 1m
+  - name: LogkeeperCertificates
+    interval: 10m
     input_series:
-      - series: 'logkeeper_stream_quota_used_ratio_max{job="logkeeper", instance="k1"}'
-        values: '0.95x10'
-      - series: 'logkeeper_stream_quota_used_ratio_max{job="logkeeper", instance="k2"}'
-        values: '0.9x10'
+      # Expiry as Unix seconds; test time starts at 0.
+      - series: 'probe_ssl_earliest_cert_expiry{job="logkeeper-tls", instance="k1:5448"}'
+        values: '2000000x12'
+      - series: 'probe_ssl_earliest_cert_expiry{job="logkeeper-tls", instance="k2:5448"}'
+        values: '200000x12'
+      - series: 'probe_ssl_earliest_cert_expiry{job="logkeeper-tls", instance="k3:5448"}'
+        values: '7776000x12'
     alert_rule_test:
-      - eval_time: 4m
-        alertname: LogkeeperStreamNearQuota
+      - eval_time: 30m
+        alertname: LogkeeperCertificateRenewalDue
         exp_alerts: []
-      - eval_time: 6m
-        alertname: LogkeeperStreamNearQuota
+      - eval_time: 70m
+        alertname: LogkeeperCertificateRenewalDue
         exp_alerts:
-          - exp_labels: {severity: warning, job: logkeeper, instance: k1}
+          - exp_labels: {severity: warning, job: logkeeper-tls, instance: "k1:5448"}
             exp_annotations:
-              summary: "A stream on k1 uses 95% of its quota"
-              description: "Appends to it are refused Full at the quota. Its writer should trim."
-
-  - name: LogkeeperCorruption
-    interval: 1m
-    input_series:
-      - series: 'logkeeper_corrupt_total{job="logkeeper", instance="k1"}'
-        values: '0 0 1 1 1'
-      - series: 'logkeeper_corrupt_total{job="logkeeper", instance="k2"}'
-        values: '0x4'
-    alert_rule_test:
-      - eval_time: 1m
-        alertname: LogkeeperCorruption
-        exp_alerts: []
-      - eval_time: 3m
-        alertname: LogkeeperCorruption
+              summary: "Keeper k1:5448's certificate is past two thirds of its lifetime"
+              description: "Restart the keeper (one at a time per cell, README: Renew a certificate) so it renews its certificate. An expired certificate fails every call to and from the keeper."
+          - exp_labels: {severity: warning, job: logkeeper-tls, instance: "k2:5448"}
+            exp_annotations:
+              summary: "Keeper k2:5448's certificate is past two thirds of its lifetime"
+              description: "Restart the keeper (one at a time per cell, README: Renew a certificate) so it renews its certificate. An expired certificate fails every call to and from the keeper."
+      - eval_time: 20m
+        alertname: LogkeeperCertificateExpiring
         exp_alerts:
-          - exp_labels: {severity: critical, job: logkeeper, instance: k1}
+          - exp_labels: {severity: critical, job: logkeeper-tls, instance: "k2:5448"}
             exp_annotations:
-              summary: "Keeper k1 found corrupt data"
-              description: "A checksum or structure check failed on the keeper's own files. Stop it and run `logkeeper keeper verify`; the reconciler's custody class extends its segments onto healthy keepers."
-
-  - name: LogkeeperCertificationLagging
-    interval: 1m
-    input_series:
-      - series: 'logkeeper_certified_lag_records_max{job="logkeeper", instance="k1"}'
-        values: '20000x15'
-      - series: 'logkeeper_certified_lag_records_max{job="logkeeper", instance="k2"}'
-        values: '10000x15'
-    alert_rule_test:
-      - eval_time: 9m
-        alertname: LogkeeperCertificationLagging
-        exp_alerts: []
-      - eval_time: 11m
-        alertname: LogkeeperCertificationLagging
-        exp_alerts:
-          - exp_labels: {severity: warning, job: logkeeper, instance: k1}
-            exp_annotations:
-              summary: "A stream on k1 is 20000 records past its stored certified head"
-              description: "Writers piggyback certified heads too rarely. Salvage after losing a quorum would lose more than intended."
+              summary: "Keeper k2:5448's certificate expires within 3 days"
+              description: "Restart the keeper now (README: Renew a certificate). Once it expires, nodes and other keepers refuse the keeper and its fence replies count toward no certificate."

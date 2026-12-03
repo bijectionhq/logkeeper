@@ -1,7 +1,0 @@
-[Unit]
-Description=Restart the Logkeeper keeper in place when the reconciler pins another binary
-After=logkeeper.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/logkeeper-keeper --check-pin
