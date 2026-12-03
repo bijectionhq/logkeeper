@@ -950,6 +950,15 @@ mod kernel_path {
                     stream,
                     crate::stream::keeper::kernel::KRequest::Join { genesis },
                 ),
+                // Segments are served beside the kernel (`log::store`), by
+                // the transport; a kernel keeper alone holds none.
+                Request::Segment { .. } => {
+                    return Ok(Reply::Refused(
+                        crate::stream::keeper::kernel::service_refusal(
+                            crate::stream::keeper::kernel::ServiceStatus::Unavailable,
+                        ),
+                    ));
+                }
                 request => request,
             };
             let (response, receive) = oneshot::channel();
@@ -1684,7 +1693,8 @@ mod kernel_path {
             | Request::RaiseCreateFloor { .. }
             | Request::Forget { .. }
             | Request::Shed { .. }
-            | Request::Create { .. } => {
+            | Request::Create { .. }
+            | Request::Segment { .. } => {
                 unreachable!("planned by the kernel")
             }
         };

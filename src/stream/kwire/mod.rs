@@ -119,6 +119,12 @@ pub enum Request {
         genesis: Genesis,
         supersedes: Option<StreamId>,
     },
+    /// One request of the segment wire (SPEC r4 §2), in
+    /// `log::wire` bytes. Admitted by the segment rules, from the peer's
+    /// key and `{cell, pool}`.
+    Segment {
+        body: Bytes,
+    },
 }
 
 impl Request {
@@ -204,6 +210,10 @@ pub enum Reply {
     /// segment. The creator joins it instead.
     Rooted {
         genesis: Genesis,
+    },
+    /// The answer to `Segment`, in `log::wire` bytes.
+    Segment {
+        body: Bytes,
     },
     Refused(Refusal),
 }

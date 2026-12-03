@@ -807,6 +807,27 @@ pub struct Config {
     /// The stamp clock (L1-T).
     #[serde(default)]
     pub stamp: StampSection,
+    /// Serve the segment wire (SPEC r4 §2) from `<data>/segments`.
+    #[serde(default)]
+    pub segments: Option<SegmentsSection>,
+}
+
+/// The `[segments]` section: the r4 segment store beside the kernel.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentsSection {
+    /// `q`: writer silence before a non-writer fence is admitted. A cell
+    /// constant; writers use the same value (`LogConfig::quiet`).
+    pub quiet_ms: u64,
+    /// Most live segments held (`Full` beyond).
+    #[serde(default = "SegmentsSection::default_capacity")]
+    pub capacity: usize,
+}
+
+impl SegmentsSection {
+    fn default_capacity() -> usize {
+        1 << 20
+    }
 }
 
 fn default_q_cell_ms() -> u64 {
@@ -884,6 +905,16 @@ impl Config {
             KernelKeeper::enroll(&self.identity, &self.data, config, outputs).await?
         };
         let acceptor = identity.acceptor()?;
+        let segments = match self.segments {
+            Some(section) => Some(Arc::new(crate::stream::log::store::SegmentStore::open(
+                &self.data.join("segments"),
+                journal_contract::next::log::KeeperId(id.0),
+                &self.zone,
+                section.quiet_ms,
+                section.capacity,
+            )?)),
+            None => None,
+        };
 
         let mut background = JoinSet::new();
         if let Some(address) = self.metrics_listen {
@@ -963,8 +994,9 @@ impl Config {
                     let acceptor = acceptor.clone();
                     let keeper = keeper.clone();
                     let roots = roots.clone();
+                    let segments = segments.clone();
                     connections.spawn(async move {
-                        let _ = serve_connection(socket, acceptor, keeper, roots).await;
+                        let _ = serve_connection(socket, acceptor, keeper, roots, segments).await;
                     });
                 }
             }
@@ -1045,6 +1077,7 @@ async fn serve_connection(
     acceptor: TlsAcceptor,
     keeper: KernelKeeper,
     roots: Option<Roots>,
+    segments: Option<Arc<crate::stream::log::store::SegmentStore>>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
@@ -1081,8 +1114,14 @@ async fn serve_connection(
                         let keeper = keeper.clone();
                         let roots = roots.clone();
                         let caller = caller.clone();
+                        let segments = segments.clone();
                         running.push_back(async move {
-                            answer(&keeper, roots.as_ref(), caller, request).await
+                            match request {
+                                Request::Segment { body } => {
+                                    answer_segment(segments, &caller, body).await
+                                }
+                                request => answer(&keeper, roots.as_ref(), caller, request).await,
+                            }
                         });
                     }
                     None => open = false,
@@ -1097,6 +1136,40 @@ async fn serve_connection(
     };
     tokio::try_join!(receive, send)?;
     Ok(())
+}
+
+/// One segment-wire request: decided by the segment store, persisted, then
+/// answered. Without a store, or on a malformed body, `Refused`. A failed
+/// write answers nothing.
+pub(crate) async fn answer_segment(
+    segments: Option<Arc<crate::stream::log::store::SegmentStore>>,
+    caller: &Caller,
+    body: bytes::Bytes,
+) -> Result<Reply, TransportError> {
+    use crate::stream::log::{keeper, wire};
+    let refused = |refusal| Reply::Segment {
+        body: wire::encode_reply(&keeper::SegReply::Refused(refusal)).into(),
+    };
+    let Some(store) = segments else {
+        return Ok(refused(keeper::SegRefusal::NotFound));
+    };
+    let Some(request) = wire::decode_request(&body) else {
+        return Ok(refused(keeper::SegRefusal::Malformed));
+    };
+    let caller = keeper::Caller {
+        key: caller.key,
+        cell: caller.scope.cell.clone(),
+        pool: caller.scope.pool.clone(),
+    };
+    match tokio::task::spawn_blocking(move || store.step(&caller, request)).await {
+        Ok(Ok(reply)) => Ok(Reply::Segment {
+            body: wire::encode_reply(&reply).into(),
+        }),
+        // Not known to be persisted: answer nothing (the connection
+        // closes); the caller sees an unknown outcome and retries.
+        Ok(Err(error)) => Err(TransportError::Protocol(error.to_string())),
+        Err(error) => Err(TransportError::Protocol(error.to_string())),
+    }
 }
 
 /// A production keeper's outputs: its enrollment, history keys and stamp

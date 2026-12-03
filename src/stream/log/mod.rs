@@ -16,8 +16,10 @@
 
 pub mod keeper;
 pub mod memory;
+pub mod net;
 pub mod port;
 pub mod register;
+pub mod store;
 #[cfg(test)]
 mod tests;
 pub mod wire;

@@ -1,0 +1,232 @@
+//! The segment wire over the keeper transport (mTLS, `kwire`): a
+//! [`KeeperPort`] that sends each [`SegRequest`] as `Request::Segment` in
+//! `wire` bytes. The keeper derives the caller from the peer certificate.
+
+use std::sync::Arc;
+
+use journal_contract::BoxFuture;
+use journal_contract::next::log::{KeeperId, KeyDigest, NodeId};
+
+use super::keeper::{SegReply, SegRequest};
+use super::port::{KeeperPort, PortError};
+use super::wire;
+use crate::stream::kwire::{Reply, Request, Transport, TransportError};
+
+pub struct TransportPort {
+    transport: Arc<dyn Transport>,
+}
+
+impl TransportPort {
+    pub fn new(transport: Arc<dyn Transport>) -> Self {
+        Self { transport }
+    }
+}
+
+impl KeeperPort for TransportPort {
+    fn key(&self) -> KeyDigest {
+        self.transport.identity_id()
+    }
+
+    fn node(&self) -> NodeId {
+        NodeId(self.transport.node_id().0)
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: SegRequest,
+    ) -> BoxFuture<'_, Result<SegReply, PortError>> {
+        Box::pin(async move {
+            let body = wire::encode_request(&request).into();
+            let reply = self
+                .transport
+                .call(
+                    journal_history::KeeperId(keeper.0),
+                    Request::Segment { body },
+                )
+                .await
+                .map_err(|error| match error {
+                    TransportError::TimedOut => PortError::TimedOut,
+                    TransportError::Unreachable | TransportError::Protocol(_) => {
+                        PortError::Unreachable
+                    }
+                })?;
+            match reply {
+                Reply::Segment { body } => wire::decode_reply(&body).ok_or(PortError::Unreachable),
+                // An older keeper without the segment wire.
+                _ => Err(PortError::Unreachable),
+            }
+        })
+    }
+}
+
+#[cfg(all(test, feature = "stream"))]
+mod tests {
+    //! The Log over real segment stores (files) and the kwire segment
+    //! bodies, through `transport::answer_segment`; only TLS is skipped.
+
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use journal_contract::next::log::{
+        CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
+    };
+    use journal_history::kernel::{Caller, Role, Scope};
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::stream::log::register::MemoryRegisters;
+    use crate::stream::log::store::SegmentStore;
+    use crate::stream::log::{KeeperSet, Log, LogConfig};
+
+    const QUIET_MS: u64 = 1_000;
+
+    struct Loopback {
+        caller: Caller,
+        stores: Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>>,
+    }
+
+    impl Transport for Loopback {
+        fn identity_id(&self) -> journal_history::kernel::IdentityId {
+            self.caller.key
+        }
+        fn node_id(&self) -> journal_history::kernel::NodeId {
+            self.caller.node
+        }
+        fn call(
+            &self,
+            keeper: journal_history::KeeperId,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            Box::pin(async move {
+                let Request::Segment { body } = request else {
+                    return Err(TransportError::Protocol("segments only".into()));
+                };
+                let store = self
+                    .stores
+                    .lock()
+                    .get(&KeeperId(keeper.0))
+                    .cloned()
+                    .ok_or(TransportError::Unreachable)?;
+                crate::stream::transport::answer_segment(Some(store), &self.caller, body).await
+            })
+        }
+    }
+
+    fn members() -> Vec<Member> {
+        (1..=3)
+            .map(|k| Member {
+                keeper: KeeperId(k),
+                zone: format!("z{k}"),
+            })
+            .collect()
+    }
+
+    fn open(dir: &Path) -> Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>> {
+        Arc::new(Mutex::new(
+            members()
+                .into_iter()
+                .map(|m| {
+                    let store = SegmentStore::open(
+                        &dir.join(format!("{}", m.keeper.0)),
+                        m.keeper,
+                        &m.zone,
+                        QUIET_MS,
+                        64,
+                    )
+                    .unwrap();
+                    (m.keeper, Arc::new(store))
+                })
+                .collect(),
+        ))
+    }
+
+    fn log(
+        stores: Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>>,
+        registers: Arc<MemoryRegisters>,
+    ) -> Log {
+        let cell = CellId::new("cell").unwrap();
+        let pool = PoolId::new("pool").unwrap();
+        let caller = Caller {
+            key: [1; 32],
+            node: journal_history::kernel::NodeId(1),
+            role: Role::Node,
+            scope: Scope {
+                cell: cell.clone(),
+                pool: pool.clone(),
+            },
+            journal: None,
+        };
+        let port = Arc::new(TransportPort::new(Arc::new(Loopback { caller, stores })));
+        let mut config = LogConfig::new(Duration::from_millis(QUIET_MS));
+        config.call_timeout = Duration::from_millis(500);
+        Log::new(
+            port,
+            registers,
+            KeeperSet::new(members()),
+            cell,
+            pool,
+            config,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_log_runs_over_segment_stores_and_survives_their_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let registers = Arc::new(MemoryRegisters::new());
+        let db = DbRef {
+            cell: CellId::new("cell").unwrap(),
+            pool: PoolId::new("pool").unwrap(),
+            db: DbId(1),
+        };
+        let first = log(open(dir.path()), registers.clone());
+        let cold = first.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let woke = first
+            .seal(&db, cold.version, Next::Hot { writer: [1; 32] })
+            .await
+            .unwrap();
+        let segment = woke.value.segment().unwrap();
+        first
+            .append(
+                &segment,
+                Lsn(1),
+                vec![
+                    Record::plain(Bytes::from_static(b"a")),
+                    Record::masking(Bytes::from_static(b"m")),
+                ],
+            )
+            .await
+            .unwrap();
+        drop(first);
+        // Every keeper restarts from its file.
+        let second = log(open(dir.path()), registers);
+        let query = second.query(&segment).await.unwrap();
+        assert_eq!(query.target, Lsn(2));
+        let parked = second
+            .seal(
+                &db,
+                woke.version,
+                Next::Cold {
+                    root: Bytes::from_static(b"r@2"),
+                    through: Lsn(2),
+                    last_masking: Lsn(2),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            parked.value,
+            Head::Cold {
+                through: Lsn(2),
+                last_masking: Lsn(2),
+                ..
+            }
+        ));
+        let page = second.read(&segment, Lsn(1), 10).await.unwrap();
+        assert_eq!(page.records.len(), 2);
+        assert!(page.records[1].1.masking);
+    }
+}

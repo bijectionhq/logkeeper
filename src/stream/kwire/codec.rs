@@ -104,6 +104,10 @@ pub(super) fn write_request_body(out: &mut Encoder, request: &Request) -> io::Re
             write_genesis(out, genesis)?;
             out.option(supersedes.as_ref(), |out, segment| out.u128(segment.0))?;
         }
+        Request::Segment { body } => {
+            out.u8(19)?;
+            out.blob(body)?;
+        }
     }
     Ok(())
 }
@@ -167,6 +171,9 @@ pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
             stream: StreamId(input.u128()?),
             genesis: read_genesis(&mut input)?,
             supersedes: input.option(|input| Ok(StreamId(input.u128()?)))?,
+        },
+        19 => Request::Segment {
+            body: input.blob()?,
         },
         _ => return Err(invalid("unknown kwire request tag")),
     };
@@ -462,6 +469,10 @@ pub(super) fn write_reply_body(out: &mut Encoder, reply: &Reply) -> io::Result<(
             out.u8(0xab)?;
             write_genesis(out, genesis)?;
         }
+        Reply::Segment { body } => {
+            out.u8(0xac)?;
+            out.blob(body)?;
+        }
     }
     Ok(())
 }
@@ -519,6 +530,9 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
         },
         0xab => Reply::Rooted {
             genesis: read_genesis(&mut input)?,
+        },
+        0xac => Reply::Segment {
+            body: input.blob()?,
         },
         _ => return Err(invalid("unknown kwire reply tag")),
     };
