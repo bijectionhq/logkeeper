@@ -620,7 +620,12 @@ mod kernel_path {
         }
 
         #[cfg(feature = "testing")]
-        fn synced_records(&self, _stream: StreamId, _records: Vec<(Lsn, bytes::Bytes)>) {}
+        fn synced_records(
+            &self,
+            _stream: StreamId,
+            _records: Vec<(Lsn, journal_contract::Record)>,
+        ) {
+        }
 
         /// Freeze the planner's activity view for the ND21 simulation.
         #[cfg(test)]
@@ -1405,12 +1410,54 @@ mod kernel_path {
         for (index, entry) in image.entries.iter().enumerate() {
             if matches!(entry, Entry::Record(_)) {
                 at.0 += 1;
-                if let Some(payload) = image.payload(index)? {
-                    records.push((at, payload.bytes));
+                if let Some(record) = image.payload(index)? {
+                    records.push((at, record));
                 }
             }
         }
         outputs.synced_records(stream, records);
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "testing"))]
+    #[test]
+    fn synced_media_keeps_the_masking_bit() -> io::Result<()> {
+        use journal_contract::Record as Body;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<(Lsn, Body)>>);
+
+        impl Outputs for Capture {
+            fn stamp(&self, _challenge: Digest) -> Option<Stamp> {
+                None
+            }
+
+            fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
+                None
+            }
+
+            fn synced_records(&self, _stream: StreamId, records: Vec<(Lsn, Body)>) {
+                *self.0.lock().unwrap() = records;
+            }
+        }
+
+        let bytes = bytes::Bytes::from_static(b"record");
+        let plain = Body::plain(bytes.clone());
+        let masking = Body::masking(bytes);
+        let image = Image {
+            entries: vec![
+                Entry::Record(Record::Payload(plain.clone())),
+                Entry::Record(Record::Payload(masking.clone())),
+            ],
+            ..Image::default()
+        };
+        let capture = Capture::default();
+        capture_records(&capture, StreamId(10), &image)?;
+        assert_eq!(
+            capture.0.into_inner().unwrap(),
+            vec![(Lsn(1), plain), (Lsn(2), masking)]
+        );
         Ok(())
     }
 
