@@ -30,10 +30,10 @@ use super::super::{
         access, create,
         driver::{
             RPC_TIMEOUT,
-            next::{KernelCalls, RoundStop, contract_error, drive_round, run_round},
+            next::{KernelCalls, RoundStop, contract_error, drive_round},
         },
         holder::Success,
-        observe::{Observe, ObserveMode, ObserveOutcome, ObservedView, covers_frontier},
+        observe::{Observe, ObserveFrontier, ObserveMode, ObserveOutcome, ObservedView},
         outcome::Failure,
         read,
         seal::{Known, RetiredBallots, Seal, SealOutcome, SealRoute},
@@ -100,7 +100,19 @@ struct Election {
     guard: Guard,
 }
 
+struct Observation {
+    calls: KernelCalls,
+    frontier: ObserveFrontier,
+}
+
 impl Writer {
+    fn observation(&self, stream: StreamId) -> Observation {
+        Observation {
+            calls: KernelCalls::new(self.0.transport.clone(), stream),
+            frontier: ObserveFrontier::default(),
+        }
+    }
+
     /// Open a session over the deployment's named keeper endpoints.
     pub fn from_keepers(
         transport: Arc<dyn Transport>,
@@ -213,7 +225,12 @@ impl Writer {
             state.authority.install(self.anchor(), basis)?;
         }
         let view = self
-            .observe(stream, &state, Mode::Linearizable, None)
+            .observe(
+                stream,
+                &state,
+                ObserveMode::Linearizable(None),
+                &mut self.observation(stream),
+            )
             .await?;
         if view.ended {
             return Err(JournalError::Ended { size: view.head });
@@ -225,21 +242,17 @@ impl Writer {
         &self,
         stream: StreamId,
         state: &Stream,
-        mode: Mode,
-        ballot: Option<Ballot>,
+        mode: ObserveMode,
+        operation: &mut Observation,
     ) -> Result<ObservedView> {
         let mut basis = self.basis(stream, state).await?;
-        let mode = match mode {
-            Mode::Linearizable => ObserveMode::Linearizable(ballot),
-            Mode::Acknowledged => ObserveMode::Acknowledged,
-        };
         loop {
-            let mut observe = Observe::new(known(&basis), mode, 32);
-            match run_round(self.0.transport.clone(), stream, |event| {
-                observe.advance(event)
-            })
-            .await
-            {
+            let mut observe =
+                Observe::new(known(&basis), mode, 32).with_frontier(operation.frontier);
+            let stopped = drive_round(&mut operation.calls, |event| observe.advance(event)).await;
+            operation.frontier = observe.frontier();
+            operation.calls.clear_pending_observations();
+            match stopped {
                 RoundStop::Resolved(ObserveOutcome::Observed { view, .. }) => {
                     return Ok(view);
                 }
@@ -447,7 +460,13 @@ impl Writer {
         published: Option<access::PublishedCut>,
         unresolved_append_at: Option<Lsn>,
     ) -> JournalError {
-        let confirmation = self.observe(stream, state, Mode::Linearizable, Some(ballot));
+        let mut observation = self.observation(stream);
+        let confirmation = self.observe(
+            stream,
+            state,
+            ObserveMode::Linearizable(Some(ballot)),
+            &mut observation,
+        );
         match tokio::time::timeout(RPC_TIMEOUT, confirmation).await {
             Ok(Ok(observed)) => {
                 access::confirm_refusal(ballot, failure, published, unresolved_append_at, &observed)
@@ -533,9 +552,10 @@ impl Reader for Writer {
     fn head(&self, stream: StreamId, mode: Mode) -> BoxFuture<'_, Result<View>> {
         Box::pin(async move {
             let state = self.stream(stream);
+            let mut observation = self.observation(stream);
             if mode == Mode::Acknowledged {
                 return self
-                    .observe(stream, &state, mode, None)
+                    .observe(stream, &state, ObserveMode::Acknowledged, &mut observation)
                     .await
                     .map(contract_view);
             }
@@ -550,7 +570,14 @@ impl Reader for Writer {
                 .as_ref()
                 .map(HolderHandle::ballot)
                 .filter(|ballot| ballot.tenure == Tenure::Writer);
-            let mut view = self.observe(stream, &state, mode, caller).await?;
+            let mut view = self
+                .observe(
+                    stream,
+                    &state,
+                    ObserveMode::Linearizable(caller),
+                    &mut observation,
+                )
+                .await?;
             let attribute = async {
                 while !view.mine
                     && view.tenure == Some(Tenure::Writer)
@@ -563,12 +590,14 @@ impl Reader for Writer {
                     // Attribute the published seal even before this session
                     // has installed its local holder.
                     caller = Some(ballot);
-                    let attributed = self.observe(stream, &state, mode, caller).await?;
-                    if !covers_frontier(view.cut, view.floor.0, attributed.cut, attributed.floor.0)
-                    {
-                        return Err(JournalError::Unavailable);
-                    }
-                    view = attributed;
+                    view = self
+                        .observe(
+                            stream,
+                            &state,
+                            ObserveMode::Linearizable(caller),
+                            &mut observation,
+                        )
+                        .await?;
                 }
                 Ok(contract_view(view))
             };

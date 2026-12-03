@@ -204,6 +204,22 @@ mod machine {
         Refused(Vote),
     }
 
+    /// Committed coordinates observed during one journal operation.
+    #[derive(Clone, Copy)]
+    pub(crate) struct ObserveFrontier {
+        cut: u64,
+        floor: Lsn,
+    }
+
+    impl Default for ObserveFrontier {
+        fn default() -> Self {
+            Self {
+                cut: 0,
+                floor: Lsn(1),
+            }
+        }
+    }
+
     pub(crate) struct Observe {
         known: Known,
         mode: ObserveMode,
@@ -232,6 +248,19 @@ mod machine {
                 started: false,
                 retry: false,
                 done: false,
+            }
+        }
+
+        pub(crate) fn with_frontier(mut self, previous: ObserveFrontier) -> Self {
+            self.observed_cut = self.observed_cut.max(previous.cut);
+            self.observed_floor = self.observed_floor.max(previous.floor);
+            self
+        }
+
+        pub(crate) fn frontier(&self) -> ObserveFrontier {
+            ObserveFrontier {
+                cut: self.observed_cut,
+                floor: self.observed_floor,
             }
         }
 
@@ -677,6 +706,62 @@ mod machine_tests {
             [Effects::Resolve(ObserveOutcome::Observed { view, .. })]
                 if view.head == Lsn(2) && view.floor == Lsn(2) && view.mine
         ));
+    }
+
+    #[test]
+    fn a_replacement_observer_retains_both_coordinates_after_locate() {
+        let mode = ObserveMode::Linearizable(Some(ballot(1)));
+        let mut original = Observe::new(known(), mode, 0);
+        original.advance::<Vec<u8>>(RoundEvent::Start);
+        assert!(
+            original
+                .advance(RoundEvent::Reply(
+                    KeeperId(1),
+                    sample(3, 3, Lsn(2), ballot(1), Vec::new())
+                ))
+                .is_empty()
+        );
+        assert!(
+            original
+                .advance(RoundEvent::Reply(KeeperId(2), KReply::<Vec<u8>>::Gone))
+                .is_empty()
+        );
+        assert!(matches!(
+            original
+                .advance(RoundEvent::Reply(KeeperId(3), KReply::<Vec<u8>>::Gone))
+                .as_slice(),
+            [Effects::Locate]
+        ));
+
+        let mut replacement = Observe::new(known(), mode, 2).with_frontier(original.frontier());
+        replacement.advance::<Vec<u8>>(RoundEvent::Start);
+        for (cut, floor) in [(2, Lsn(2)), (3, Lsn(1))] {
+            let reply = || sample(cut, cut, floor, ballot(1), Vec::new());
+            for id in [KeeperId(1), KeeperId(2)] {
+                assert!(
+                    replacement
+                        .advance(RoundEvent::Reply(id, reply()))
+                        .is_empty()
+                );
+            }
+            assert!(matches!(
+                replacement
+                    .advance(RoundEvent::Reply(KeeperId(3), reply()))
+                    .as_slice(),
+                [Effects::Retry]
+            ));
+            replacement.advance::<Vec<u8>>(RoundEvent::Timer);
+        }
+        let both = || sample(3, 3, Lsn(2), ballot(1), Vec::new());
+        assert!(
+            replacement
+                .advance(RoundEvent::Reply(KeeperId(1), both()))
+                .is_empty()
+        );
+        assert!(
+            matches!(replacement.advance(RoundEvent::Reply(KeeperId(2), both())).as_slice(),
+            [Effects::Resolve(ObserveOutcome::Observed { view, .. })] if view.cut == 3 && view.floor == Lsn(2))
+        );
     }
 
     #[test]

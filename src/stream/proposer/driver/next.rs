@@ -51,6 +51,13 @@ impl KernelCalls {
         }
     }
 
+    /// Retire the pending reads before Observe starts over with another authority.
+    pub(in crate::stream) fn clear_pending_observations(&mut self) {
+        debug_assert!(!self.sent_accept);
+        self.pending = FuturesUnordered::new();
+        self.tickets.clear();
+    }
+
     pub(in crate::stream) fn is_empty(&self) -> bool {
         self.tickets.is_empty()
     }
