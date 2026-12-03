@@ -212,7 +212,7 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0))
+        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
     }
 
     fn adopt<'a>(
@@ -223,9 +223,11 @@ impl LogApi for MemoryLog {
         chain: Digest32,
         basis: RootBasis,
         last_masking: Lsn,
+        after: HeadVersion,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
         Box::pin(async move {
             self.scoped(db)?;
+            let version = after.0.checked_add(1).ok_or(LogError::Corrupted)?;
             let value = Head::Cold {
                 root,
                 through,
@@ -238,10 +240,10 @@ impl LogApi for MemoryLog {
             if world.heads.contains_key(db) {
                 return Err(LogError::Exists);
             }
-            world.heads.insert(db.clone(), (value.clone(), 1));
+            world.heads.insert(db.clone(), (value.clone(), version));
             Ok(Versioned {
                 value,
-                version: HeadVersion(1),
+                version: HeadVersion(version),
             })
         })
     }

@@ -11,6 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::next::log::{
+    HeadVersion,
     DbRef, Digest32, EMPTY_CHAIN, Feed, Fresh, Head, LogApi, LogError, LogResult, LossEvidence,
     Lsn, Next, Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
     chain_fold_leaves, leaf_digest,
@@ -37,6 +38,7 @@ pub trait LogHarness {
 /// Runs every check.
 pub async fn run<H: LogHarness>(harness: &H) {
     create_is_create_only(harness).await;
+    head_versions_rise_by_one_per_cas(harness).await;
     wake_append_query_read(harness).await;
     seal_from_a_stale_version_conflicts(harness).await;
     concurrent_seals_one_wins(harness).await;
@@ -702,6 +704,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
+    let moved_version = moved.version;
     let (root, end, chain, sealed, last_masking) = match moved.value {
         Head::End {
             root: Some(root),
@@ -734,7 +737,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
     // quorum of replies are refused (InvalidFence), and nothing is written.
     let base = chain_base(hot(&woke).id);
     let below = log
-        .adopt(&target, root.clone(), Lsn(0), base, sealed.clone(), Lsn(0))
+        .adopt(&target, root.clone(), Lsn(0), base, sealed.clone(), Lsn(0), moved_version)
         .await;
     assert_eq!(
         below,
@@ -748,7 +751,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             end,
             base,
             sealed.clone(),
-            last_masking
+            last_masking, moved_version
         )
         .await,
         Err(LogError::InvalidFence),
@@ -762,7 +765,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             Lsn(2),
             chain,
             sealed.clone(),
-            last_masking
+            last_masking, moved_version
         )
         .await,
         Err(LogError::InvalidFence),
@@ -771,7 +774,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
     let mut forged = sealed.clone();
     certificate_of(&mut forged).replies[0].signature.signature[0] ^= 1;
     assert_eq!(
-        log.adopt(&target, root.clone(), end, chain, forged, last_masking)
+        log.adopt(&target, root.clone(), end, chain, forged, last_masking, moved_version)
             .await,
         Err(LogError::InvalidFence),
         "a forged keeper signature"
@@ -785,7 +788,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             end,
             chain,
             minority.clone(),
-            last_masking
+            last_masking, moved_version
         )
         .await,
         Err(LogError::InvalidFence),
@@ -807,7 +810,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             Lsn(0),
             base,
             at_floor(minority),
-            Lsn(0)
+            Lsn(0), moved_version
         )
         .await,
         Err(LogError::InvalidFence),
@@ -818,6 +821,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         Err(LogError::InvalidFence)
     );
     assert_eq!(log.head(&target).await, Ok(None));
+    // The successor continues A's versions: `adopt` writes `after + 1`.
     let adopted = log
         .adopt(
             &target,
@@ -826,9 +830,24 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             chain,
             sealed.clone(),
             last_masking,
+            moved_version,
         )
         .await
         .unwrap();
+    assert_eq!(adopted.version, HeadVersion(moved_version.0 + 1));
+    // B wakes above every version A wrote (create, wake, end).
+    let b_woke = log
+        .seal(
+            &target,
+            adopted.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(b_woke.version > moved_version, "B's epochs never restart below A's");
+    assert_eq!(b_woke.version, HeadVersion(moved_version.0 + 2));
     assert!(matches!(
         adopted.value,
         Head::Cold {
@@ -839,7 +858,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         } if c == chain
     ));
     assert_eq!(
-        log.adopt(&target, root, end, chain, sealed, last_masking)
+        log.adopt(&target, root, end, chain, sealed, last_masking, moved_version)
             .await,
         Err(LogError::Exists)
     );
@@ -876,7 +895,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             Lsn(5),
             fork_chain,
             RootBasis::Empty,
-            Lsn(3)
+            Lsn(3), HeadVersion(0)
         )
         .await,
         Err(LogError::InvalidBasis),
@@ -899,13 +918,14 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             Lsn(4),
             fork_chain,
             fork.clone(),
-            Lsn(3)
+            Lsn(3), HeadVersion(0)
         )
         .await,
         Err(LogError::InvalidBasis),
         "a cut other than the fold's"
     );
-    // From Cold, End carries the root's last_masking.
+    // From Cold, End carries the root's last_masking. A fork child is a
+    // new id: it starts at 1.
     let parked = log
         .adopt(
             &harness.db(213),
@@ -914,9 +934,11 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             fork_chain,
             fork,
             Lsn(3),
+            HeadVersion(0),
         )
         .await
         .unwrap();
+    assert_eq!(parked.version, HeadVersion(1));
     let ended = log
         .seal(
             &harness.db(213),
@@ -940,6 +962,40 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             ..
         } if c == fork_chain
     ));
+}
+
+/// The head version is `+1` per CAS, by contract: `create` writes 1, every
+/// successful seal writes `expected + 1`, and a refused one writes
+/// nothing.
+pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(270);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert_eq!(cold.version, HeadVersion(1));
+    let woke = log
+        .seal(&db, cold.version, Next::Hot { writer: harness.key(1) })
+        .await
+        .unwrap();
+    assert_eq!(woke.version, HeadVersion(2));
+    log.append(&hot(&woke), Lsn(1), vec![record(b"a")]).await.unwrap();
+    assert_eq!(log.head(&db).await.unwrap().unwrap().version, HeadVersion(2), "appends write no head");
+    let chain = chain_fold(chain_base(hot(&woke).id), &[record(b"a")]);
+    let park = |through| Next::Cold {
+        root: Bytes::from_static(b"r@1"),
+        through: Lsn(through),
+        chain,
+        leaves: Vec::new(),
+        last_masking: Lsn(0),
+    };
+    assert!(log.seal(&db, woke.version, park(2)).await.is_err());
+    assert!(log.seal(&db, cold.version, park(1)).await.is_err(), "stale");
+    let parked = log.seal(&db, woke.version, park(1)).await.unwrap();
+    assert_eq!(parked.version, HeadVersion(3));
+    let again = log
+        .seal(&db, parked.version, Next::Hot { writer: harness.key(1) })
+        .await
+        .unwrap();
+    assert_eq!(again.version, HeadVersion(4));
 }
 
 /// The head carries its segment's genesis; older segments are reached

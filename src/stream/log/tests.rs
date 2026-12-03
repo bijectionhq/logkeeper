@@ -317,7 +317,16 @@ async fn losing_two_keepers_is_a_declared_loss() {
     assert_eq!(ended.value.check_basis(&*world.keepers.identities()), Ok(()));
     let successor = world.db(3);
     writer
-        .adopt(&successor, Bytes::from_static(b"r"), Lsn(0), chain, basis.clone(), Lsn(0))
+        .adopt(
+            &successor,
+            Bytes::from_static(b"r"),
+            Lsn(0),
+            chain,
+            basis.clone(),
+            Lsn(0),
+            // `D′` is a new id: it starts at 1.
+            journal_contract::next::log::HeadVersion(0),
+        )
         .await
         .unwrap();
     // The same minority certificate as a plain park is refused.
@@ -331,6 +340,7 @@ async fn losing_two_keepers_is_a_declared_loss() {
                 chain,
                 RootBasis::sealed(&segment, Lsn(0), certificate),
                 Lsn(0),
+                journal_contract::next::log::HeadVersion(0),
             )
             .await,
         Err(LogError::InvalidFence)

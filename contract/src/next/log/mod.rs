@@ -1361,8 +1361,12 @@ impl Head {
     }
 }
 
-/// A head register version: strictly increasing per database, starting at
-/// 1 for the value `create` writes. Opaque to callers except for equality.
+/// A head register version, by contract: `create` writes 1, `adopt` writes
+/// `after + 1` (the old pool's `End` version for a pool move, 0 for a
+/// fork), and every successful `seal` writes exactly `expected + 1`. So it
+/// rises by one per CAS and never goes back for a database id, even
+/// across a pool move: a caller may derive the writer's tenure epoch from
+/// it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HeadVersion(pub u64);
@@ -1859,15 +1863,19 @@ pub trait LogApi: Send + Sync {
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
     /// Creates the head as `Cold{root, through, chain, basis,
-    /// last_masking}`, create-only (`chain` is the history's chain digest at
-    /// `through`, as the old `End.chain` or the fork's parent cut records it;
-    /// `basis` is the old `End.basis` for a pool move, `Empty` for a fork,
-    /// checked by [`RootBasis::check`]: `InvalidFence` or `InvalidBasis`
-    /// otherwise):
+    /// last_masking}` at version `after + 1`, create-only (`chain` is the
+    /// history's chain digest at `through`, as the old `End.chain` or the
+    /// fork's parent cut records it; `basis` is the old `End.basis` for a
+    /// pool move, a `RootBasis::Fork` for a fork, checked by
+    /// [`RootBasis::check`]: `InvalidFence` or `InvalidBasis` otherwise;
+    /// `after` is the old `End`'s version for a pool move, so the same
+    /// database id never reuses a version, and `HeadVersion(0)` for a fork,
+    /// a new id):
     /// a pool move's successor rebuilt from the old pool's `End{root, end}`
     /// (`through = end`), or a fork (`root` is a `ForkRoot` covering its
     /// cut). `Exists` if a head is there, which a repair forward treats as
     /// done.
+    #[allow(clippy::too_many_arguments)]
     fn adopt<'a>(
         &'a self,
         db: &'a DbRef,
@@ -1876,6 +1884,7 @@ pub trait LogApi: Send + Sync {
         chain: Digest32,
         basis: RootBasis,
         last_masking: Lsn,
+        after: HeadVersion,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
     /// The only authority act: if the head is `Hot`, fence its segment and

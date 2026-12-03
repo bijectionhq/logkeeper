@@ -544,7 +544,7 @@ impl Log {
 
     /// Creates `head = Cold{root, through: 0}` create-only.
     pub async fn create(&self, db: &DbRef, root: Bytes) -> LogResult<Versioned<Head>> {
-        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0))
+        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
             .await
     }
 
@@ -553,6 +553,9 @@ impl Log {
     /// `End{root, end, chain, basis}`, or a fork's `ForkRoot` (which carries
     /// the `ForkBasis` and its cap) on a `RootBasis::Fork`. The basis must
     /// admit `through` and `chain` (`Head::check_basis`).
+    /// The head is written at `after + 1` (the old `End`'s version for a pool
+    /// move, `HeadVersion(0)` for a fork).
+    #[allow(clippy::too_many_arguments)]
     pub async fn adopt(
         &self,
         db: &DbRef,
@@ -561,11 +564,14 @@ impl Log {
         chain: Digest32,
         basis: RootBasis,
         last_masking: Lsn,
+        after: HeadVersion,
     ) -> LogResult<Versioned<Head>> {
         self.scoped(db)?;
         let record = HeadRecord {
             db: db.clone(),
-            version: HeadVersion(1),
+            // `after + 1`: a pool move continues the old pool's versions,
+            // so the same database id never reuses one.
+            version: HeadVersion(after.0.checked_add(1).ok_or(LogError::Corrupted)?),
             nonce: random_nonce(),
             head: Head::Cold {
                 root,
@@ -2091,6 +2097,7 @@ impl LogApi for Log {
         chain: Digest32,
         basis: RootBasis,
         last_masking: Lsn,
+        after: HeadVersion,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
         Box::pin(Log::adopt(
             self,
@@ -2100,6 +2107,7 @@ impl LogApi for Log {
             chain,
             basis,
             last_masking,
+            after,
         ))
     }
 

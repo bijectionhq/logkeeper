@@ -18,6 +18,13 @@ is no compatibility path.
 - A **database** `DbRef{cell, pool, db}` has one **head register**: an
   object in object storage, written only by compare-and-set
   (`If-Match`/`If-None-Match`). Its value is a `Versioned<Head>`.
+  **The version rises by one per CAS (a guarantee):** `create` writes
+  `HeadVersion(1)`, `adopt(…, after)` writes `after + 1`, and every
+  successful `seal(db, expected, next)` writes exactly `expected + 1`; a
+  refused seal writes nothing. A pool move's successor adopts with
+  `after` = the old `End`'s version, so one database id never reuses a
+  version across pools; a fork child (a new id) adopts with
+  `HeadVersion(0)`. A caller may derive the writer's tenure epoch from it.
   - `Head::Hot{segment, writer, genesis}`: awake. One segment, one
     writer.
   - `Head::Cold{root, through, chain, basis, last_masking}`: parked. No
@@ -75,7 +82,7 @@ is no compatibility path.
 | --- | --- | --- |
 | `head(db)` | anyone in scope | A strongly consistent register read. `None` if never created. |
 | `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0}`. `Exists` otherwise. |
-| `adopt(db, root, through, chain, basis, last_masking)` | anyone in scope | Create-only `Cold{root, through, chain, basis, last_masking}`. Used for a pool move's successor (from the old `End`: its `end`, `chain` and `basis`) or a fork (`RootBasis::Fork{parent, prev}`). A basis that does not admit `through` and `chain` is refused (`InvalidBasis`, `InvalidFence`, `UnprovenLoss`). |
+| `adopt(db, root, through, chain, basis, last_masking, after)` | anyone in scope | Create-only `Cold{root, through, chain, basis, last_masking}` at version `after + 1` (the old `End`'s version for a pool move, `HeadVersion(0)` for a fork). Used for a pool move's successor (from the old `End`: its `end`, `chain` and `basis`) or a fork (`RootBasis::Fork{parent, prev}`). A basis that does not admit `through` and `chain` is refused (`InvalidBasis`, `InvalidFence`, `UnprovenLoss`). |
 | `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, chain, leaves, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise), `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise) and `leaves` empty; from Cold (a re-root `R → R′`), `leaves` are the leaf digests of the records folded on top of `R`: `through = R.through + leaves.len()` (`StaleRoot` if not forward, `InvalidBasis` on a count mismatch) and `chain = chain_fold_leaves(R.chain, leaves)` (`ChainMismatch` otherwise). `Next::End{root, successor, lost, evidence}`: terminal; a loss is declared of a Hot head only, and `lost` requires `LossEvidence` covering a lost quorum. A declared loss whose fence reaches a quorum lost nothing: it is refused with `NotLost` (wire code `not-lost`, "quorum reachable") and writes nothing; the segment is fenced, and the caller runs a normal seal or failover of the same database (no `D′`, no rebind, no loss). The seal fills in `basis` and `End.chain`. |
 | `append(segment, at, records)` | the segment's writer, after its own CAS | Returns `Appended{end, witnessed}` once a quorum holds the batch. Refusals: `Gap{accepted}` if `at` is not next; `Fenced`; `Expired`. |
 | `query(segment)` | anyone in scope | `Query{fenced, target, commit, last_masking}`, from all three members, preferring an all-unfenced quorum. |
