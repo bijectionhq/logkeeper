@@ -321,10 +321,7 @@ impl SegmentHeader {
 
 /// The single proof that history of `db` through `through` (with chain digest
 /// `chain` and `last_masking`) is durable in the root object digesting to
-/// `root` (`IDEAL.md` §0.2, Design Partner Ruling 2).
-///
-/// Replaces `DurableRoot`, `FlushBasis`, `ForkFrom`, `RootPrev`,
-/// `RootBasis::Segment`, `RootBasis::Flush`, and every `FloorSeal`.
+/// `root` (`IDEAL.md` §0.2, Design Partner Ruling 2). Verified by [`Checkpoint::verify`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Checkpoint {

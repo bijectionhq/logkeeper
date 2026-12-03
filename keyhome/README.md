@@ -14,7 +14,8 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
     `L_KEY` (30 s).
   - Deleting `K_S` overwrites the object with a permanent tombstone in both
     buckets; subsequent reads refuse `SegmentKeyError::Punctured` once any
-    live `L_KEY` lease lapses, and no future `create` can reuse the segment id.
+    cached `K_S` expires after `L_KEY`, and no future `create` can reuse the
+    segment id.
   - Implements `logkeeper_contract::segment_keys::SegmentKeys` under the
     `logkeeper` feature.
 - **Lineage keys** (`LineageKeys`), **keyrings** (`Keyrings`, `KEYRING_FORMAT = 3`),

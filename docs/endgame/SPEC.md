@@ -48,9 +48,17 @@ Logkeeper provides a totally ordered, durable, fenced log per database
     `keys/<domain>/seg/<segment>` (32 lowercase hex digits), stored create-only
     in two unversioned buckets and wrapped under the pool's cached KEK with
     AES-256-GCM (AAD binding `(pool, segment)`). **Zero KMS calls per segment.**
-- **Genesis:** At `seal` (`prepare`), `Log` generates `K_S = Key32::random()`
-  and calls `SegmentKeys::create` **in parallel** with the keeper `Genesis`
-  RPCs. If genesis fails, `K_S` is deleted.
+- **Genesis:**
+  - The writer creates `K_S = Key32::random()` (create-if-absent via
+    `SegmentKeys::create`) **before** the Hot CAS (`in parallel` with keeper
+    `Genesis` RPCs); the CAS is never attempted unless `K_S` creation succeeded.
+  - After a failed or ambiguous CAS, `K_S` is **never** deleted by the genesis
+    path — a key whose segment actually became head would otherwise lose its
+    data. (An ambiguous CAS also never fences the segment.)
+  - Orphaned `K_S` whose segment never became head are deleted only by the drop
+    path: when a writer installs segment `n` of `db`, after the CAS for `n`
+    succeeds, it may delete `K_S` for any segment id of `db` below `n`
+    (`base <= n.base`) that is not in the head chain.
 - **Append & read encryption inside `Log`:**
   - `Log::append` seals each record payload under `K_S` using AES-256-GCM
     (`ring`) with a fresh random 96-bit nonce. The sealed record is
@@ -72,23 +80,29 @@ Logkeeper provides a totally ordered, durable, fenced log per database
 - **Segment rolling (`D_SEG` and `MAX_SEGMENT_RECORDS`):**
   - Every writer self-seals onto a fresh segment and fresh `K_S` when either:
     1. Segment age reaches `D_SEG` (default 24 h), or
-    2. Records sealed under `K_S` reach `MAX_SEGMENT_RECORDS = 2^30` (AES-256-GCM
-       random-nonce safety bound).
+    2. Encryptions performed under `K_S` reach `MAX_SEGMENT_RECORDS = 2^30`
+       (AES-256-GCM random-nonce safety bound), counting **every** encryption
+       under `K_S` including retried and unacknowledged appends — not just
+       accepted positions.
   - Once either bound is reached (`roll_due`), `needs_reseal(segment)` returns
     `true` and `append` refuses `LogError::Expired` (including any batch that
-    would push the segment past `max_segment_records`).
+    would push total encryptions under `K_S` past `max_segment_records`).
 - **Guarded drop:**
+  - **Who may drop:** the successor writer, the parker, or the drop timer, each
+    holding the covering `Checkpoint`.
   - `drop_segment(segment, coverage: &Checkpoint)` runs `admit_drop`:
     1. Verifies `coverage.db == *segment.db()` and `coverage.verify(verifier, fetch)`.
     2. Verifies `segment` is not the active head segment and is fenced at a quorum.
     3. Verifies `coverage.through >= E(S)` (`drop_admitted`), else refuses
        `LogError::Needed { through: E(S) }`.
   - On refusal, `K_S` is untouched.
-  - On admission, `drop_segment` **deletes `K_S` first** (permanent tombstone in
-    both key-home buckets), then asks keepers to drop ciphertext bytes to a
-    tombstone. Even if a minority keeper was offline and retained stray
-    ciphertext bytes, subsequent reads refuse `LogError::Punctured` once any
-    cached `L_KEY` lease lapses.
+  - **Fail-closed:** on admission, `drop_segment` **deletes `K_S` first**
+    (permanent tombstone in both key-home buckets). If deleting `K_S` fails,
+    the segment is not reported dropped, keeper bytes are not dropped, and the
+    drop retries. Only once `K_S` is deleted does `drop_segment` ask keepers to
+    drop ciphertext bytes to a tombstone. Even if a minority keeper was offline
+    and retained stray ciphertext bytes, subsequent reads refuse
+    `LogError::Punctured` once any cached `K_S` expires after `L_KEY`.
 
 ---
 
@@ -105,7 +119,7 @@ carries:
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
 - `writer_node: NodeId`
 - `segment_key: [u8; 32]` (fresh per-segment Ed25519 public key)
-- `base: Lsn` (`1 <= base < u64::MAX`, `floor = base - 1`)
+- `base: Lsn` (`1 <= base < u64::MAX`; predecessor end is `base - 1`)
 - `predecessor_digest: Digest32` (`SHA-256(predecessor.bytes())`)
 - `members: Vec<Member>` (three distinct keepers in three distinct non-empty zones)
 - `masking_base: Lsn` (`masking_base < base`)
@@ -119,6 +133,19 @@ carries:
 - `Segment { id, base, end, members, chain, seal, fence, checkpoint: Option<Box<Checkpoint>> }`
   (`base == end + 1`, quorum `fence` admits `(end, chain)`, optional handover
   `checkpoint` has `cp.db == db && cp.through <= end`)
+
+**Why `Predecessor::Root` is kept alongside `Predecessor::Checkpoint`.** A
+`Predecessor::Checkpoint(cp)` requires a `Checkpoint` of the database's own
+`db` at `cp.through == base - 1`. Three `RootBasis` cold heads have no such
+checkpoint when woken: (1) a `Fork { parent, cap }` child has `parent.db != db`,
+`cap <= parent.through`, and chain `fork_chain(parent, cap)` with no segment or
+checkpoint of `db` yet; (2) a `Reroot { prev, leaves }` advances
+`through = prev.through + leaves.len()` cold-to-cold with no segment or
+checkpoint at `through`; and (3) a `Lost` successor may carry
+`DurablePoint::Empty` or `DurablePoint::Fork` (no checkpoint of `db`) alongside
+`LossEvidence`. `Predecessor::Root` carries `(digest, through, chain, basis)`
+so waking from any of these cold heads stays self-describing at genesis without
+looseness in `Checkpoint::verify`.
 
 Using `SegmentHeader` inside `CheckpointEvidence` guarantees checkpoints stay
 O(1) size across arbitrary park/wake cycles and daily `D_seg` rolls.
@@ -150,7 +177,8 @@ anything beyond the writer and in-scope requests below.
   certificate of the segment's cell and pool, else `NotInScope`) may append, only while
   unfenced, starting at `accepted + 1` (after verifying any held prefix matches
   exactly, else `Conflict`), with a valid `SignKind::Batch` `BatchSeal` whose
-  chain matches the fold over the ciphertext records. Every record's
+  chain matches the fold over the ciphertext records with `leaf = SHA-256(sealed)`
+  (see §1 "Masking bit" for the sealed-record layout). Every record's
   `masking` must be its sealed bytes' byte 0 (`Malformed`).
 - **K2 (Monotone fence):** `fenced` transitions only `false -> true`. `Fence`
   is the writer's (key and in-scope certificate, as in K1) at any time; an in-scope caller (same cell and pool as the
@@ -167,14 +195,16 @@ anything beyond the writer and in-scope requests below.
   flip it at a lagging keeper.
 - **K5 (Repair):** Only fenced segments accept `Repair`, and only with a valid
   writer `BatchSeal` chain extending `accepted`.
-- **K6 (Trim & empty expiry):** `Trim` advances `floor` at most to `min(through,
-  accepted)`. Empty segments untouched for `segment_expiry_secs` (at least
-  `60 * q`) expire to a tombstone.
+- **K6 (Trim & empty expiry):** `Trim` reclaims a prefix covered by a verified
+  `Checkpoint` (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing
+  the keeper's lowest retained position `base` (initialized to `genesis.base`)
+  at most to `min(coverage.through, accepted) + 1`. A read below `base` is a
+  typed refusal (`SegRefusal::Trimmed { base }` / `LogError::Trimmed { base }`).
+  Empty segments untouched for `segment_expiry_secs` (at least `60 * q`) expire
+  to a tombstone.
 - **K7 (Monotone commit):** `commit` seen from writer seals/beacons never
   decreases on a live keeper (across a keeper restart it recovers from persisted
   seals).
-
-*(Keeper law K8 / epoch keys is deleted under §0.1.)*
 
 ### 2.3 Liveness Hints
 
@@ -210,11 +240,14 @@ Returns `Result<FetchedRoot, CheckpointError>`:
    `genesis.masking_base <= last_masking <= through` (`Malformed`).
 2. **Cryptographic evidence (`verify_evidence`):**
    - `Committed`: `through >= genesis.base` (`Malformed`), `batch_seal` verifies
-     under `genesis.segment_key` with `SignKind::Checkpoint` (`BadSignature`),
-     `batch_seal.last == through && batch_seal.chain == chain` (`SealMismatch`),
-     `batch_seal.commit >= through` (`Uncommitted`).
+     under `genesis.segment_key` with `SignKind::Batch` (`BadSignature`) — never
+     `SignKind::Checkpoint`, so a writer's ordinary `BatchSeal` at `through` is
+     valid evidence — `batch_seal.last == through && batch_seal.chain == chain`
+     (`SealMismatch`), and `batch_seal.commit >= through` (`Uncommitted`).
    - `Sealed`: quorum `fence_certificate` verifies against `verifier` (cell CA)
-     and admits `(through, chain)` on `genesis` (`BadQuorum`).
+     and admits `(through, chain)` on `genesis` **only when its max accepted
+     `E == through` exactly** and the chain digest at `E` equals `chain`
+     (`BadQuorum` otherwise).
 3. **Root object fetch:** `fetch.fetch_root(&db, &root)` succeeds
    (`RootUnavailable` if absent) and `fetched.db == db`,
    `root_digest(&fetched.bytes) == root`, `fetched.through == through`, and
@@ -276,13 +309,13 @@ Transitions:
 
 ## 5. One Reader Rule (`IDEAL.md` §0.3 item 1)
 
-`Log::query` queries all three members of the head segment in parallel:
-- As soon as `QUORUM` (2) **unfenced** members answer, returns their combined
+`Log::query` queries all three members of the head segment in parallel and
+returns as soon as `QUORUM` (2) members answer:
+- If **any** responder in that quorum is fenced (including one fenced reply
+  plus one unfenced reply), `query` returns `fenced: true` **at once** without
+  waiting for the third member.
+- Only when the answering quorum is all unfenced does `query` return
   `Query { fenced: false, target, commit, last_masking }`.
-- If a fenced reply arrives alongside one unfenced reply, `query` **waits for
-  the third member**. Only if two unfenced members exist does it return
-  `fenced: false`; otherwise (mixed fenced/unfenced quorum or 2+ fenced), it
-  returns `fenced: true`.
 
 `Query::answerable(applied)`:
 - `fenced == true` -> `Answer::Reread` (re-read head register; never answer from
@@ -325,8 +358,8 @@ Every signature passes through `sign(kind: SignKind, bytes: &[u8])`, signing
 
 | `SignKind` | Context string | Key | Purpose |
 | --- | --- | --- | --- |
-| `Batch` | `"logkeeper/batch/v1\0"` | Segment writer key (Ed25519) | Append & beacon `BatchSeal`s |
-| `Checkpoint` | `"logkeeper/checkpoint/v1\0"` | Segment writer key (Ed25519) | `CheckpointEvidence::Committed` seals |
+| `Batch` | `"logkeeper/batch/v1\0"` | Segment writer key (Ed25519) | Append, beacon, and `CheckpointEvidence::Committed` `BatchSeal`s |
+| `Checkpoint` | `"logkeeper/checkpoint/v1\0"` | Segment writer key (Ed25519) | Reserved domain-separated context (never accepted on `BatchSeal`) |
 | `Fenced` | `"logkeeper/fenced/v1\0"` | Keeper CA identity key | `SignedFenced` quorum fence replies |
 | `Attestation` | `"logkeeper/attestation/v1\0"` | Node CA identity key | Node attestations |
 

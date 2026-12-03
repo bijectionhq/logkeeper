@@ -58,8 +58,8 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   lineage/keyring/custody-group encryption and Prometheus counters.
 
 ### `logkeeper-history` (`history/src/`)
-- `proof.rs` & `proof/tests.rs` — `InclusionProof` (`PROOF_TAG = v12`),
-  checkpoint-anchored verification, fork-only descent (`D_FORK = 8`), read-floor
+- `proof.rs` & `proof/tests.rs` — `InclusionProof` (`PROOF_TAG = v13`),
+  checkpoint-anchored verification, fork-only descent (`D_FORK = 8`), minimum-position
   history window checks, and refusal tests.
 - `kernel.rs` — `Caller { key, node, scope }`, `CellId`, `PoolId`, `NodeId`,
   `KeeperId`, `KeyDigest`, `Scope` (no `Role`: IDEAL L7).

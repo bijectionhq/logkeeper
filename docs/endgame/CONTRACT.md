@@ -126,11 +126,16 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
     `L_key` (30 s) on the monotonic lease clock.
   - Deletion tombstones `keys/<domain>/seg/<segment:032x>` in both key-home
     buckets and evicts local caches; subsequent `get` calls refuse
-    `SegmentKeyError::Punctured` (`LogError::Punctured`) once any live lease
-    lapses.
+    `SegmentKeyError::Punctured` (`LogError::Punctured`) once any cached `K_S`
+    expires after `L_KEY`.
 - **Encryption inside `Log`:**
   - At genesis (`prepare`), `Log` generates `K_S = Key32::random()` and writes
-    it to `SegmentKeys::create` **in parallel** with keeper `Genesis` RPCs.
+    it create-if-absent via `SegmentKeys::create` **before** the Hot CAS (in
+    parallel with keeper `Genesis` RPCs); the CAS is never attempted unless
+    `K_S` creation succeeded. After a failed or ambiguous CAS, `K_S` is
+    **never** deleted by the genesis path; orphaned `K_S` below an installed
+    segment and outside its head chain are deleted only after a later winning
+    CAS (`drop_orphans` / `drop_orphan_key`).
   - On `append`, `Log` seals every record payload under `K_S` with AES-256-GCM
     (`ring`) and a fresh random 96-bit nonce (`seal_record_payload`, sealed
     format `masking u8 || nonce || ct || tag`), binding `(segment, position,
@@ -152,24 +157,29 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
     Because each append uses a random nonce, `Appended.chain` and `Page.chain`
     return the exact ciphertext chain digest for callers (roots, checkpoints,
     proofs).
-- **Segment rolling (`D_seg` and `2^30` records):**
+- **Segment rolling (`D_seg` and `2^30` encryptions):**
   - `LogConfig.segment_lifetime` defaults to `D_SEG = 24 h`, and
     `LogConfig.max_segment_records` defaults to `MAX_SEGMENT_RECORDS = 1 << 30`
     (AES-256-GCM 96-bit random-nonce safety bound).
-  - Once `D_seg` elapses OR `max_segment_records` records have been sealed
+  - The bound counts **encryptions** performed under `K_S`, including retried
+    and unacknowledged appends — not just accepted positions.
+  - Once `D_seg` elapses OR `max_segment_records` encryptions have occurred
     under `K_S` (`roll_due`), `needs_reseal(segment)` becomes `true` and
     `append` refuses `LogError::Expired` (including any batch that would push
-    the segment past `max_segment_records`). The writer calls
+    encryptions under `K_S` past `max_segment_records`). The writer calls
     `reseal(db, checkpoint)` to roll onto a new segment with a fresh `K_S`.
 - **Guarded drop:**
+  - May be invoked by the successor writer, the parker, or the drop timer, each
+    holding the covering `Checkpoint`.
   - `drop_segment(segment, coverage: &Checkpoint)` verifies `coverage` via
     `Checkpoint::verify` for `segment.db()`, confirms `segment` is fenced and
     not the active head, and requires `coverage.through >= E(S)`. Otherwise it
     refuses (`NotFenced`, `Needed`, `InvalidBasis`, `InvalidFence`,
     `RootUnavailable`) and leaves `K_S` untouched.
-  - Once admitted, `drop_segment` **deletes `K_S` first**, then asks keepers to
-    drop their ciphertext bytes (hygiene: stray bytes on offline or restarted
-    keepers are ciphertext under a deleted key).
+  - **Fail-closed:** once admitted, `drop_segment` **deletes `K_S` first**; if
+    deleting `K_S` fails, the segment is not reported dropped, keeper bytes are
+    not dropped, and the drop retries. Only after `K_S` is deleted does it ask
+    keepers to drop their ciphertext bytes.
 
 ---
 
@@ -189,13 +199,14 @@ pub struct Checkpoint {
 }
 
 pub enum CheckpointEvidence {
-    /// Flush root of a Hot segment: writer's SignKind::Checkpoint seal at
+    /// Flush root of a Hot segment: writer's ordinary SignKind::Batch seal at
     /// `through` with `commit >= through`.
     Committed {
         genesis: SegmentHeader,
         batch_seal: BatchSeal,
     },
-    /// Parked or ended segment: quorum FenceCertificate admitting `(through, chain)`.
+    /// Parked or ended segment: quorum FenceCertificate whose max accepted
+    /// `E == through` exactly and chain equals `chain`.
     Sealed {
         genesis: SegmentHeader,
         fence_certificate: FenceCertificate,
@@ -212,11 +223,12 @@ Returns `Result<FetchedRoot, CheckpointError>` (with `impl From<CheckpointError>
 2. Checks cryptographic evidence:
    - `Committed`: `genesis.base <= through` (`Malformed`),
      `batch_seal` verifies under `genesis.segment_key` with
-     `SignKind::Checkpoint` (`BadSignature`), `batch_seal.last == through` and
-     `batch_seal.chain == chain` (`SealMismatch`), and
-     `batch_seal.commit >= through` (`Uncommitted`).
+     `SignKind::Batch` (`BadSignature`, never `SignKind::Checkpoint`),
+     `batch_seal.last == through` and `batch_seal.chain == chain`
+     (`SealMismatch`), and `batch_seal.commit >= through` (`Uncommitted`).
    - `Sealed`: quorum `fence_certificate` verifies against `verifier` (cell CA)
-     and admits `(through, chain)` on `genesis` (`BadQuorum`).
+     and admits `(through, chain)` on `genesis` **only when max accepted
+     `E == through` exactly** (`BadQuorum` otherwise).
 3. Fetches `self.root` through `fetch: &dyn RootFetch` (`RootUnavailable` if
    absent) and checks `fetched.db == self.db`,
    `root_digest(&fetched.bytes) == self.root`, `fetched.through == self.through`,
@@ -269,17 +281,17 @@ pub enum RootBasis {
 | `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via `RootFetch`. |
 | `seal(db, expected, next)` | in scope / writer | `Next::Hot { writer, checkpoint: Option<Checkpoint> }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes head. `Next::Cold { root, through, chain, leaves, last_masking }`: from Hot builds `RootBasis::Checkpoint(Sealed)`; from Cold builds `RootBasis::Reroot`. `Next::End { root, successor, lost, evidence, durable: Option<Checkpoint> }`: terminal; `lost: true` refuses `NotLost` if a quorum answers, otherwise records `RootBasis::Lost` with `durable` or birth basis (Ruling 5). |
 | `append(segment, at, records)` | installed writer | Seals payloads under `K_S` (random nonce), sends ciphertext to quorum, returns `Appended { end, chain, witnessed }`. Refuses `Expired` after `D_seg`. |
-| `query(segment)` | in scope | Queries all 3 members; returns an all-unfenced quorum if one answers, else all responders with `fenced: true`. |
+| `query(segment)` | in scope | Queries all 3 members and returns as soon as a quorum answers; if ANY responder in that quorum is fenced (including 1 fenced + 1 unfenced), returns `fenced: true` at once without waiting for the third. |
 | `fresh(db)` | in scope | Single reader rule (§6). |
-| `read(segment, from, max)` | in scope | Reads committed ciphertext from keepers, verifies batch seals, fetches `K_S` (cached `<= L_key`), opens payloads, returns `Page { records, committed, sealed, chain }`. Returns `Punctured` if `K_S` was deleted. |
+| `read(segment, from, max)` | in scope | Reads committed ciphertext from keepers, verifies batch seals, fetches `K_S` (cached `<= L_key`), opens payloads, returns `Page { records, committed, sealed, chain }`. Returns `Trimmed { base }` if `from < base`, or `Punctured` if `K_S` was deleted. |
 | `predecessor(segment)`, `genesis(id, members)` | in scope | Walks older segments. |
 | `fence(segment)` | in scope | Fences a quorum, recovers and re-replicates `E`, returns `FenceCertificate`. |
-| `trim(segment, through)` | writer | Local keeper hygiene: keepers release ciphertext bytes `<= through`. |
-| `reseal(db, checkpoint: Option<Checkpoint>)` | writer | Writer self-seal / `D_seg` roll (Ruling 3). |
-| `needs_reseal(segment)` | writer | True if broken, degraded, or `D_seg` elapsed. |
-| `checkpoint(segment, through, root, last_masking)` | writer | Signs `SignKind::Checkpoint` seal at committed batch end `through`, returning `Checkpoint` (`CheckpointEvidence::Committed`). |
-| `drop_segment(segment, coverage: &Checkpoint)` | in scope | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S`, then asks keepers to drop bytes. |
-| `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { floor }`). |
+| `trim(segment, coverage: &Checkpoint)` | writer | Verifies `coverage` (`coverage.db == *segment.db()`, `Checkpoint::verify`) and reclaims the covered prefix on keepers, advancing their lowest retained position `base` up to `min(coverage.through, accepted) + 1`. |
+| `reseal(db, checkpoint: Option<Checkpoint>)` | writer | Writer self-seal / `D_seg` / `2^30` roll (Ruling 3). |
+| `needs_reseal(segment)` | writer | True if broken, degraded, `D_seg` elapsed, or `max_segment_records` encryptions reached. |
+| `checkpoint(segment, through, root, last_masking)` | writer | Returns `Checkpoint` (`CheckpointEvidence::Committed`) backed by the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through`. |
+| `drop_segment(segment, coverage: &Checkpoint)` | successor writer / parker / drop timer | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S` first (fails closed on delete error), then asks keepers to drop bytes. |
+| `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`). |
 
 ---
 
@@ -307,11 +319,11 @@ pub enum RootBasis {
 
 ## 7. History Proofs (`logkeeper_history::proof`)
 
-- `InclusionProof::verify_with(&db, &head, verifier, roots, floor)` (`PROOF_TAG = "logkeeper/proof/v13\0"`):
+- `InclusionProof::verify_with(&db, &head, verifier, roots, min_position)` (`PROOF_TAG = "logkeeper/proof/v13\0"`):
   - Refuses a record whose `masking` is not its sealed bytes' leading byte
     (`ProofError::Masking`); the leaf then binds the bit.
   - Verifies the record's ciphertext leaf digest and `BatchSeal` (`SignKind::Batch`) under `segment.segment_key`.
-  - Refuses any `position < floor` with `ProofError::HistoryWindow`.
+  - Refuses any `position < min_position` with `ProofError::HistoryWindow`.
   - **Own records (`segment.db == db`):** anchors on the newest verified
     `Checkpoint` reachable from `head` (for `Anchor::Root`) or a segment along
     the predecessor walk (for `Anchor::Segment`), extending the ciphertext chain

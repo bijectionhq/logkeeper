@@ -25,7 +25,10 @@ When moving the staged §0 types from `journal_contract::next::log::ideal` (`564
    - `Page { records: Vec<(Lsn, Record)>, committed: Lsn, sealed: bool, chain: Digest32 }`
 6. **Async drop guard helper:** `drop_admitted(coverage: &Checkpoint, end: Lsn) -> bool` and `check_drop(...) -> LogResult<()>` keep `ideal.rs`'s exact signatures; the async `LogApi` guard helper used by `Log::drop_segment` and `MemoryLog::drop_segment` is named `admit_drop`.
 7. **`Head::End` with `RootBasis::Lost { durable: DurablePoint::Checkpoint(_), .. }`:** `Head::check_basis` requires `root.is_some()` (and `cp.names(root)`).
-8. **Deleted legacy items:** `contract/src/next/log/ideal.rs`, `contract/src/next/log/ideal/tests.rs`, `epoch.rs`, `EpochKeys`, `EpochCache`, `Vouch`, `DayManifest`, `TrimFloors`, `FloorSeal`, `TrimSeal`, `seal_floor`, `oldest_epoch_held`, `forget_admitted`, `DurableRoot`, `FlushBasis`, `ForkFrom`, `RootPrev`, `ChainTooLong`, `Role::Steward`.
+8. **SPEC-REVIEW-1 contract updates (Items 2 & 5):**
+   - `CheckpointEvidence::Committed` verifies `batch_seal` under `SignKind::Batch` (never `SignKind::Checkpoint`); `BatchSeal::sign_checkpoint` / `verifies_checkpoint` deleted.
+   - Removed the `floor` concept: `SegmentGenesis::floor()` / `SegmentHeader::floor()` → `predecessor_end()`, `LogError::Trimmed { floor }` → `LogError::Trimmed { base }` (lowest retained position), `Feed::History { floor }` → `Feed::History { through }`, and `LogApi::trim(&self, segment: &SegmentRef, coverage: &Checkpoint)` is gated on a verified `Checkpoint`.
+9. **Deleted legacy items:** `contract/src/next/log/ideal.rs`, `contract/src/next/log/ideal/tests.rs`, `epoch.rs`, `EpochKeys`, `EpochCache`, `Vouch`, `DayManifest`, `TrimFloors`, `FloorSeal`, `TrimSeal`, `seal_floor`, `oldest_epoch_held`, `forget_admitted`, `DurableRoot`, `FlushBasis`, `ForkFrom`, `RootPrev`, `ChainTooLong`, `Role::Steward`.
 
 ## 2. Repair / Append masking-bit binding under plain `ciphertext_leaf`
 
