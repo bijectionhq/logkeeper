@@ -376,6 +376,12 @@ replaces the one before it; no old version is read.
 | Leaf message | `attest::Leaf::bytes` (framing `LEAF`) | `"logkeeper/leaf/v2\0"`, then the 32-byte record digest | `"logkeeper/leaf\0"` |
 | Archive leaves slice | `archive/object.rs` | `LKALEAF2` (same layout; digests are record digests) | `LKALEAF1` |
 | Archive records slice | `archive/object.rs` | `LKARECD2`: records u32 × (at u64, masking u8, u32 len, bytes) | `LKARECD1`: no masking byte |
+| Segment genesis (r4) | `next::log::SegmentGenesis::bytes`, id tag | `"logkeeper/segment/v6\0"`, `LOG_FORMAT = 2`: adds the 32-byte `segment_key` after the writer node, and `Predecessor::Segment` carries `chain` (32 bytes) and `seal` (u8 0 \| 1 and a batch seal) | `v5`, format 1 |
+| Head record (r4) | `next::log::HeadRecord::bytes` | `"logkeeper/head/v1\0"`, format u16 = 2 (the genesis inside changed) | format 1 |
+| Chain digest (r4) | `next::log::{chain_base, chain_step}` | base `SHA-256("logkeeper/chain/v1\0" ‖ segment u128)`; step `SHA-256(chain(p−1) ‖ record digest(p))` | new |
+| Batch seal (r4) | `next::log::BatchSeal` | Ed25519 under the genesis `segment_key` over `"logkeeper/batch/v1\0" ‖ segment u128 ‖ last u64 ‖ chain 32 ‖ commit u64`; bytes: last u64, chain 32, commit u64, signature 64 | new |
+| Segment wire body (r4) | `stream::log::wire` | first byte `0xF2`; `Append`/`Beacon` carry a seal, `Repair` its seals, `Records` the chain below the page and the page's seals, `SegState` `tip` and `signed` seals, refusal 14 `Forged` | no version byte |
+| Segment WAL (r4) | `stream::log::store` | file magic `LKSEGW02`; `Accepted` events carry their seals | no magic |
 
 ---
 

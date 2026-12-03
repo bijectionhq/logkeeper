@@ -4,7 +4,9 @@
 //! On open the file is replayed; a torn last frame (a crash mid-write) is
 //! cut off, any other damage refuses to open.
 //!
-//! Frame: `u32 length ‖ u32 crc32(body) ‖ body`, body = `wire::encode_event`.
+//! File: the magic [`MAGIC`], then frames `u32 length ‖ u32 crc32(body) ‖
+//! body`, body = `wire::encode_event`. A file with another magic (phase 1
+//! had none) refuses to open: there is no migration.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -19,6 +21,10 @@ use super::wire;
 
 /// Largest frame body accepted on replay.
 const MAX_FRAME: u32 = 256 << 20;
+
+/// The segment WAL's format: events with writer batch seals (phase 2
+/// step 0).
+pub const MAGIC: &[u8; 8] = b"LKSEGW02";
 
 struct State {
     segments: Segments,
@@ -50,7 +56,15 @@ impl SegmentStore {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut segments = Segments::new(keeper, zone, quiet_ms, capacity);
-        let mut at = 0usize;
+        if bytes.is_empty() {
+            file.write_all(MAGIC)?;
+            file.sync_all()?;
+            bytes.extend_from_slice(MAGIC);
+        }
+        if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
+            return Err(corrupt("format magic"));
+        }
+        let mut at = MAGIC.len();
         while at < bytes.len() {
             let Some(header) = bytes.get(at..at + 8) else {
                 break; // torn header
@@ -121,6 +135,7 @@ fn corrupt(what: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::log::keeper::TestWriter;
     use bytes::Bytes;
     use journal_contract::next::log::{
         CellId, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
@@ -137,6 +152,7 @@ mod tests {
             },
             writer: [7; 32],
             writer_node: NodeId(1),
+            segment_key: TestWriter::key(7),
             base: Lsn(1),
             predecessor: Predecessor::Empty,
             members: (1..=3)
@@ -171,12 +187,8 @@ mod tests {
             let reply = store
                 .step(
                     &caller,
-                    SegRequest::Append {
-                        segment,
-                        at: Lsn(1),
-                        records: vec![Record::plain(Bytes::from_static(b"a"))],
-                        commit: Lsn(0),
-                    },
+                    TestWriter::new(7, &g)
+                        .append(vec![Record::plain(Bytes::from_static(b"a"))], Lsn(0)),
                 )
                 .unwrap();
             assert_eq!(reply, SegReply::Accepted { accepted: Lsn(1) });

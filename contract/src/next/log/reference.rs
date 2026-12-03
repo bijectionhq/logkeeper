@@ -34,6 +34,15 @@ impl Segment {
         Lsn(self.genesis.base.0 - 1 + self.records.len() as u64)
     }
 
+    /// The chain digest at the end.
+    fn chain(&self, id: SegmentId) -> super::Digest32 {
+        self.records
+            .iter()
+            .fold(super::chain_base(id), |chain, record| {
+                super::chain_step(&chain, record)
+            })
+    }
+
     fn last_masking(&self, through: Lsn) -> Lsn {
         self.records
             .iter()
@@ -231,13 +240,22 @@ impl LogApi for MemoryLog {
                         }
                     }
                     let (end, masking) = self.fence_locked(&mut world, segment.id)?;
+                    let chain = world
+                        .segments
+                        .get(&segment.id)
+                        .map(|s| s.chain(segment.id))
+                        .ok_or(LogError::NotFound)?;
                     (
                         end,
                         masking,
+                        // The reference does not sign: its writer is
+                        // trusted by construction.
                         Predecessor::Segment {
                             id: segment.id,
                             end,
                             members: segment.genesis.members.clone(),
+                            chain,
+                            seal: None,
                         },
                     )
                 }
@@ -254,6 +272,7 @@ impl LogApi for MemoryLog {
                         db: db.clone(),
                         writer,
                         writer_node: self.node,
+                        segment_key: [0; 32],
                         base: Lsn(end.0 + 1),
                         predecessor: previous,
                         members: members(),

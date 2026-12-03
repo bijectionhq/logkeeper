@@ -33,7 +33,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 1;
+pub const LOG_FORMAT: u16 = 2;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -69,7 +69,7 @@ pub struct Member {
     pub zone: String,
 }
 
-/// A segment's id: `SHA-256("logkeeper/segment/v5" ‖ canonical genesis)`,
+/// A segment's id: `SHA-256("logkeeper/segment/v6" ‖ canonical genesis)`,
 /// first 16 bytes. It commits to every field of the genesis.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,11 +91,17 @@ pub enum Predecessor {
     /// reference bytes.
     Root { digest: [u8; 32], through: Lsn },
     /// A sealed segment with its recorded end: `base = end + 1`. Its members
-    /// let a reader of the old segment find it.
+    /// let a reader of the old segment find it. `chain` is the predecessor's
+    /// chain digest at `end`, and `seal` the predecessor writer's signature
+    /// of the batch that ends at `end` (`None` only for an empty
+    /// predecessor, whose `end` is its `base − 1`): `E` is bound to what
+    /// the old writer signed, so the new writer can check it (step 0).
     Segment {
         id: SegmentId,
         end: Lsn,
         members: Vec<Member>,
+        chain: Digest32,
+        seal: Option<BatchSeal>,
     },
 }
 
@@ -111,6 +117,10 @@ pub struct SegmentGenesis {
     pub writer: KeyDigest,
     /// The writer's node, a redirect hint that decides nothing.
     pub writer_node: NodeId,
+    /// The segment key: an Ed25519 public key the writer made for this
+    /// segment. Every append batch carries a [`BatchSeal`] under it, so a
+    /// keeper accepts a repaired record only if the writer signed it.
+    pub segment_key: [u8; 32],
     /// The position of the segment's first record (`≥ 1`).
     pub base: Lsn,
     pub predecessor: Predecessor,
@@ -122,7 +132,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v5\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v6\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -199,8 +209,9 @@ pub fn put_db(out: &mut Vec<u8>, db: &DbRef) {
 
 impl SegmentGenesis {
     /// Canonical bytes (big-endian): format u16, db, writer 32 bytes,
-    /// writer node u128, base u64, predecessor (u8 0 Empty | 1 digest 32
-    /// bytes, through u64 | 2 id u128, end u64, members), members (u8 count;
+    /// writer node u128, segment key 32 bytes, base u64, predecessor (u8 0
+    /// Empty | 1 digest 32 bytes, through u64 | 2 id u128, end u64, members,
+    /// chain 32 bytes, seal u8 0 | 1 and its 112 bytes), members (u8 count;
     /// keeper u128, zone u8 length and UTF-8), masking base u64, nonce u128.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
@@ -208,6 +219,7 @@ impl SegmentGenesis {
         put_db(&mut out, &self.db);
         out.extend_from_slice(&self.writer);
         out.extend_from_slice(&self.writer_node.0.to_be_bytes());
+        out.extend_from_slice(&self.segment_key);
         out.extend_from_slice(&self.base.0.to_be_bytes());
         match &self.predecessor {
             Predecessor::Empty => out.push(0),
@@ -216,11 +228,25 @@ impl SegmentGenesis {
                 out.extend_from_slice(digest);
                 out.extend_from_slice(&through.0.to_be_bytes());
             }
-            Predecessor::Segment { id, end, members } => {
+            Predecessor::Segment {
+                id,
+                end,
+                members,
+                chain,
+                seal,
+            } => {
                 out.push(2);
                 out.extend_from_slice(&id.0.to_be_bytes());
                 out.extend_from_slice(&end.0.to_be_bytes());
                 put_members(&mut out, members);
+                out.extend_from_slice(chain);
+                match seal {
+                    None => out.push(0),
+                    Some(seal) => {
+                        out.push(1);
+                        seal.put(&mut out);
+                    }
+                }
             }
         }
         put_members(&mut out, &self.members);
@@ -242,6 +268,7 @@ impl SegmentGenesis {
             db: input.db()?,
             writer: input.array()?,
             writer_node: NodeId(input.u128()?),
+            segment_key: input.array()?,
             base: Lsn(input.u64()?),
             predecessor: match input.u8()? {
                 0 => Predecessor::Empty,
@@ -253,6 +280,12 @@ impl SegmentGenesis {
                     id: SegmentId(input.u128()?),
                     end: Lsn(input.u64()?),
                     members: input.members()?,
+                    chain: input.array()?,
+                    seal: match input.u8()? {
+                        0 => None,
+                        1 => Some(BatchSeal::read(input)?),
+                        _ => return None,
+                    },
                 },
                 _ => return None,
             },
@@ -291,8 +324,12 @@ impl SegmentGenesis {
         let continues = match &self.predecessor {
             Predecessor::Empty => self.base == Lsn(1),
             Predecessor::Root { through, .. } => through.0.checked_add(1) == Some(self.base.0),
-            Predecessor::Segment { end, members, .. } => {
-                end.0.checked_add(1) == Some(self.base.0) && members.len() == MEMBERS
+            Predecessor::Segment {
+                end, members, seal, ..
+            } => {
+                end.0.checked_add(1) == Some(self.base.0)
+                    && members.len() == MEMBERS
+                    && seal.is_none_or(|seal| seal.last == *end)
             }
         };
         self.format == LOG_FORMAT
@@ -340,6 +377,131 @@ impl SegmentRef {
 
     pub fn members(&self) -> &[Member] {
         &self.genesis.members
+    }
+}
+
+/// A SHA-256 digest.
+pub type Digest32 = [u8; 32];
+
+/// An Ed25519 signature.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Signature(pub [u8; 64]);
+
+impl fmt::Debug for Signature {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Signature(")?;
+        for byte in &self.0[..8] {
+            write!(formatter, "{byte:02x}")?;
+        }
+        write!(formatter, "..)")
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Signature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Signature {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes: Vec<u8> = serde::Deserialize::deserialize(deserializer)?;
+        let array: [u8; 64] = bytes
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("a signature is 64 bytes"))?;
+        Ok(Self(array))
+    }
+}
+
+const RECORD_TAG: &[u8] = b"logkeeper/record/v1\0";
+const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
+const BATCH_TAG: &[u8] = b"logkeeper/batch/v1\0";
+
+/// A record's leaf digest: `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖
+/// bytes)`. The masking bit is bound into it (CONTRACT §5a); it is the same
+/// digest as the history proofs' `attest::record_digest`.
+pub fn leaf_digest(record: &Record) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(RECORD_TAG);
+    hasher.update([u8::from(record.masking)]);
+    hasher.update(&record.bytes);
+    hasher.finalize().into()
+}
+
+/// A segment's chain digest at `base − 1`: `SHA-256("logkeeper/chain/v1\0"
+/// ‖ segment id)`.
+pub fn chain_base(segment: SegmentId) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(CHAIN_TAG);
+    hasher.update(segment.0.to_be_bytes());
+    hasher.finalize().into()
+}
+
+/// The chain digest at `p` from the one at `p − 1` and the record at `p`:
+/// `SHA-256(chain(p − 1) ‖ leaf_digest(record))`.
+pub fn chain_step(previous: &Digest32, record: &Record) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(previous);
+    hasher.update(leaf_digest(record));
+    hasher.finalize().into()
+}
+
+/// The writer's signature over one append batch (step 0 of phase 2): the
+/// batch's last position, the segment's chain digest there, and the
+/// writer's commit index, under the genesis's `segment_key`. Keepers verify
+/// it on `append` and again on `repair`, so tail re-replication can copy
+/// only records the segment's writer wrote; readers and replay can check it
+/// too. A beacon carries one for the writer's last position with a newer
+/// `commit`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BatchSeal {
+    pub last: Lsn,
+    pub chain: Digest32,
+    pub commit: Lsn,
+    pub signature: Signature,
+}
+
+/// The size of a [`BatchSeal`]'s canonical bytes.
+pub const BATCH_SEAL_BYTES: usize = 8 + 32 + 8 + 64;
+
+impl BatchSeal {
+    /// The signed message: `"logkeeper/batch/v1\0" ‖ segment u128 ‖ last
+    /// u64 ‖ chain 32 bytes ‖ commit u64`.
+    pub fn message(segment: SegmentId, last: Lsn, chain: &Digest32, commit: Lsn) -> Vec<u8> {
+        let mut out = BATCH_TAG.to_vec();
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&last.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out.extend_from_slice(&commit.0.to_be_bytes());
+        out
+    }
+
+    /// Canonical bytes: last u64, chain 32 bytes, commit u64, signature 64
+    /// bytes.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.last.0.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        out.extend_from_slice(&self.commit.0.to_be_bytes());
+        out.extend_from_slice(&self.signature.0);
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Some(Self {
+            last: Lsn(input.u64()?),
+            chain: input.array()?,
+            commit: Lsn(input.u64()?),
+            signature: Signature(input.array()?),
+        })
+    }
+
+    /// Decodes exactly [`BatchSeal::put`]'s bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes);
+        let seal = Self::read(&mut input)?;
+        input.0.is_empty().then_some(seal)
     }
 }
 
@@ -873,11 +1035,19 @@ mod tests {
             },
             writer: [1; 32],
             writer_node: NodeId(2),
+            segment_key: [5; 32],
             base: Lsn(11),
             predecessor: Predecessor::Segment {
                 id: SegmentId(9),
                 end: Lsn(10),
                 members: vec![member(1, "a"), member(2, "b"), member(3, "c")],
+                chain: [6; 32],
+                seal: Some(BatchSeal {
+                    last: Lsn(10),
+                    chain: [6; 32],
+                    commit: Lsn(9),
+                    signature: Signature([7; 64]),
+                }),
             },
             members: vec![member(4, "a"), member(5, "b"), member(6, "c")],
             masking_base: Lsn(3),

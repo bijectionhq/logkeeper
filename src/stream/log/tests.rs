@@ -646,3 +646,165 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
     assert_eq!((page.committed, page.records.len()), (Lsn(3), 1));
     assert_eq!(hot(&third).genesis.base, Lsn(4));
 }
+
+/// Step 0: tail re-replication copies only what the writer signed. A
+/// malicious in-scope repairer offering a forged record, or a genuine
+/// record with its masking bit flipped, is refused; an honest seal then
+/// recovers the writer's own records.
+#[tokio::test(start_paused = true)]
+async fn a_malicious_repairer_cannot_inject_records() {
+    let world = World::new(Q);
+    let db = world.db(40);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[2]);
+    writer
+        .append(&segment, Lsn(3), vec![rec(b"c")])
+        .await
+        .unwrap();
+    drop(writer);
+    // Let the writer's lane to the stopped member give up first.
+    tokio::time::sleep(Q).await;
+    world.keepers.restart(m[2]);
+    tokio::time::sleep(Q * 2).await;
+
+    let genuine = world.keepers.state(m[0], segment.id).unwrap().tip.unwrap();
+    assert_eq!(genuine.last, Lsn(3));
+    let attacker = world.keepers.port(key(9), NodeId(9), cell(), pool());
+    assert!(matches!(
+        attacker
+            .call(
+                m[2],
+                SegRequest::Fence {
+                    segment: segment.id
+                }
+            )
+            .await,
+        Ok(SegReply::Fenced(_))
+    ));
+    let repair = |record: Record| SegRequest::Repair {
+        segment: segment.id,
+        at: Lsn(3),
+        records: vec![record],
+        seals: vec![genuine],
+    };
+    for forged in [rec(b"evil"), Record::masking(Bytes::from_static(b"c"))] {
+        assert_eq!(
+            attacker.call(m[2], repair(forged)).await,
+            Ok(SegReply::Refused(super::keeper::SegRefusal::Forged))
+        );
+    }
+    assert_eq!(
+        world.keepers.state(m[2], segment.id).unwrap().accepted,
+        Lsn(2)
+    );
+
+    // An honest seal recovers E = 3 with the writer's own record.
+    let other = world.log(2);
+    let moved = other
+        .seal(&db, head.version, Next::Hot { writer: key(2) })
+        .await
+        .unwrap();
+    assert_eq!(hot(&moved).genesis.base, Lsn(4));
+    let page = other.read(&segment, Lsn(1), 16).await.unwrap();
+    assert_eq!(
+        page.records.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
+        vec![rec(b"a"), rec(b"b"), rec(b"c")]
+    );
+}
+
+/// Step 0: the new writer checks the recorded end against what the old
+/// writer signed. A genesis whose `E` is below a commit index the old
+/// writer signed, or whose `E` is not bound to the old writer's seal there,
+/// is refused before the new writer appends.
+#[tokio::test(start_paused = true)]
+async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
+    let world = World::new(Q);
+    let db = world.db(41);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    for (at, bytes) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+        writer
+            .append(&segment, Lsn(at), vec![rec(bytes)])
+            .await
+            .unwrap();
+    }
+    // A beacon carries the signed commit index 3.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(writer);
+    tokio::time::sleep(Q * 2).await;
+    let m = members(&segment);
+    assert_eq!(
+        world.keepers.state(m[0], segment.id).unwrap().commit,
+        Lsn(3)
+    );
+
+    let sealer = world.log(2);
+    assert_eq!(sealer.fence(&segment).await, Ok(Lsn(3)));
+    let port = world.keepers.port(key(2), NodeId(2), cell(), pool());
+    let Ok(SegReply::Records { seals, .. }) = port
+        .call(
+            m[0],
+            SegRequest::Read {
+                segment: segment.id,
+                from: Lsn(1),
+                max: 16,
+            },
+        )
+        .await
+    else {
+        panic!("a read of the predecessor")
+    };
+    let seal_at = |p: u64| *seals.iter().find(|s| s.last == Lsn(p)).unwrap();
+    let successor = |end: u64, seal: journal_contract::next::log::BatchSeal| {
+        let mut genesis = hot(&head).genesis;
+        genesis.base = Lsn(end + 1);
+        genesis.nonce += 1;
+        genesis.predecessor = Predecessor::Segment {
+            id: segment.id,
+            end: Lsn(end),
+            members: segment.genesis.members.clone(),
+            chain: seal.chain,
+            seal: Some(seal),
+        };
+        genesis
+    };
+    // A buggy fencer's E = 1, below the signed commit 3: refused.
+    assert_eq!(
+        sealer.admit(&successor(1, seal_at(1)), &segment).await,
+        Err(LogError::Corrupted)
+    );
+    // E = 3 bound to the seal at 1: refused.
+    let mut unbound = successor(3, seal_at(3));
+    if let Predecessor::Segment { seal, .. } = &mut unbound.predecessor {
+        *seal = Some(seal_at(1));
+    }
+    assert_eq!(
+        sealer.admit(&unbound, &segment).await,
+        Err(LogError::Corrupted)
+    );
+    // The true end is admitted.
+    assert_eq!(
+        sealer.admit(&successor(3, seal_at(3)), &segment).await,
+        Ok(())
+    );
+}
+
+/// The chain's leaf digest is the history proofs' record digest: one
+/// binding of the masking bit (CONTRACT §5a).
+#[test]
+fn the_chain_leaf_is_the_history_record_digest() {
+    for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"))] {
+        assert_eq!(
+            journal_contract::next::log::leaf_digest(&record),
+            journal_history::attest::record_digest(&record.bytes, record.masking)
+        );
+    }
+}

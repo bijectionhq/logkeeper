@@ -34,17 +34,19 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
-    CellId, DbRef, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi,
-    LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM, Query, Record,
-    SegmentGenesis, SegmentId, SegmentRef, Versioned, root_digest,
+    BatchSeal, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
+    LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM,
+    Query, Record, SegmentGenesis, SegmentId, SegmentRef, Signature, Versioned, chain_base,
+    chain_step, root_digest,
 };
+use journal_history::Signer;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use keeper::{SegRefusal, SegReply, SegRequest, SegState};
+use keeper::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use port::{KeeperPort, PortError};
 use register::{Condition, RegisterError, RegisterStore, head_key};
 
@@ -158,11 +160,68 @@ pub enum Fresh {
     Settled(Versioned<Head>),
 }
 
+/// What a fence recovered: the end `E`, the history's `last_masking` at
+/// `E`, the chain digest at `E`, and the writer's seal of the batch ending
+/// at `E` (`None` when the segment is empty).
+struct Recovered {
+    end: Lsn,
+    masking: Lsn,
+    chain: Digest32,
+    seal: Option<BatchSeal>,
+}
+
 type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
+
+/// Signs one batch seal with a segment key.
+pub fn sign_seal(
+    signer: &Signer,
+    segment: SegmentId,
+    last: Lsn,
+    chain: Digest32,
+    commit: Lsn,
+) -> BatchSeal {
+    BatchSeal {
+        last,
+        chain,
+        commit,
+        signature: Signature(signer.sign(&BatchSeal::message(segment, last, &chain, commit))),
+    }
+}
+
+/// The prefix of `records` (laid after `chain`) that a verified writer
+/// seal covers: readers check the same signature keepers do.
+fn verified_prefix(
+    segment: &SegmentRef,
+    chain: Digest32,
+    records: &[(Lsn, Record)],
+    seals: &[BatchSeal],
+) -> usize {
+    let Some(first) = records.first().map(|(at, _)| *at) else {
+        return 0;
+    };
+    let mut chains = Vec::with_capacity(records.len());
+    let mut current = chain;
+    for (_, record) in records {
+        current = chain_step(&current, record);
+        chains.push(current);
+    }
+    seals
+        .iter()
+        .filter(|seal| {
+            seal.last >= first
+                && chains.get((seal.last.0 - first.0) as usize) == Some(&seal.chain)
+                && seal_verifies(&segment.genesis, segment.id, seal)
+        })
+        .map(|seal| (seal.last.0 - first.0 + 1) as usize)
+        .max()
+        .unwrap_or(0)
+}
 
 struct WriterState {
     /// The next position to append.
     next: Lsn,
+    /// The chain digest at `next − 1`.
+    chain: Digest32,
     /// The highest position known committed.
     commit: Lsn,
     /// Set once the writer must stop using the segment and self-seal.
@@ -174,6 +233,8 @@ struct WriterState {
 /// One segment this process writes: installed by its own winning CAS.
 struct Writer {
     segment: SegmentRef,
+    /// The segment key: its public half is `genesis.segment_key`.
+    signer: Signer,
     state: Mutex<WriterState>,
     lanes: Vec<mpsc::UnboundedSender<Job>>,
     notify: Notify,
@@ -240,6 +301,7 @@ fn refusal_error(refusal: SegRefusal) -> LogError {
         SegRefusal::NotFound => LogError::NotFound,
         SegRefusal::FormatUnsupported => LogError::FormatUnsupported,
         SegRefusal::Trimmed { floor } => LogError::Trimmed { floor },
+        SegRefusal::Forged => LogError::Corrupted,
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
@@ -496,13 +558,20 @@ impl Log {
                     writer.mark(LogError::Fenced);
                 }
                 match self.fence_recover(segment).await {
-                    Ok((end, masking)) => (
+                    Ok(Recovered {
+                        end,
+                        masking,
+                        chain,
+                        seal,
+                    }) => (
                         end,
                         masking,
                         Predecessor::Segment {
                             id: segment.id,
                             end,
                             members: segment.genesis.members.clone(),
+                            chain,
+                            seal,
                         },
                         Some(segment.clone()),
                     ),
@@ -524,8 +593,17 @@ impl Log {
         let mut prepared = None;
         let value = match next {
             Next::Hot { writer } => {
-                let segment = self.prepare(db, end, predecessor, masking).await?;
-                prepared = Some(segment.clone());
+                let (segment, signer) = self.prepare(db, end, predecessor, masking).await?;
+                // Before its first append (here: before its CAS), the new
+                // writer checks the recorded end against what the old
+                // writer signed.
+                if let Some(old) = &hot
+                    && let Err(error) = self.admit(&segment.genesis, old).await
+                {
+                    self.abandon(&segment).await;
+                    return Err(error);
+                }
+                prepared = Some((segment.clone(), signer));
                 Head::Hot {
                     segment: segment.id,
                     writer,
@@ -579,14 +657,14 @@ impl Log {
         let won = match self.put_head(&record, Condition::Matches(tag)).await {
             Ok(won) => won,
             Err(error) => {
-                if let Some(segment) = &prepared {
+                if let Some((segment, _)) = &prepared {
                     self.abandon(segment).await;
                 }
                 return Err(error);
             }
         };
         if !won {
-            if let Some(segment) = &prepared {
+            if let Some((segment, _)) = &prepared {
                 self.abandon(segment).await;
             }
             let now = match self.read_head(db).await {
@@ -608,9 +686,8 @@ impl Log {
                 writer.stop.cancel();
             }
         }
-        if let Head::Hot { genesis, .. } = &record.head {
-            let segment = &SegmentRef::new(genesis.clone());
-            self.install(segment.clone());
+        if let Some((segment, signer)) = prepared {
+            self.install(segment, signer);
         }
         Ok(Versioned {
             value: record.head,
@@ -655,14 +732,75 @@ impl Log {
         futures::future::join_all(calls).await;
     }
 
+    /// The new writer's check of a successor genesis (phase 2 step 0):
+    /// the recorded end `E` must be what the predecessor's writer signed
+    /// (its chain digest and the seal of the batch ending at `E`), and no
+    /// lower than the highest commit index the predecessor's writer signed
+    /// that a quorum of its members reports. A buggy fencer then cannot
+    /// truncate acknowledged writes. `Corrupted` refuses.
+    async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> LogResult<()> {
+        let Predecessor::Segment {
+            id,
+            end,
+            chain,
+            seal,
+            ..
+        } = &genesis.predecessor
+        else {
+            return Ok(());
+        };
+        if *id != old.id {
+            return Err(LogError::Corrupted);
+        }
+        let bound = match seal {
+            None => *end == old.genesis.floor() && *chain == chain_base(old.id),
+            Some(seal) => {
+                seal.last == *end
+                    && seal.chain == *chain
+                    && seal_verifies(&old.genesis, old.id, seal)
+            }
+        };
+        if !bound {
+            return Err(LogError::Corrupted);
+        }
+        let replies = futures::future::join_all(
+            old.genesis
+                .members
+                .iter()
+                .map(|m| self.call(m.keeper, SegRequest::Query { segment: old.id })),
+        )
+        .await;
+        let mut answered = 0;
+        let mut signed = Lsn(0);
+        for reply in replies {
+            if let Ok(SegReply::State(state) | SegReply::Fenced(state)) = reply {
+                answered += 1;
+                if let Some(seal) = state.signed
+                    && seal_verifies(&old.genesis, old.id, &seal)
+                {
+                    signed = signed.max(seal.commit);
+                }
+            }
+        }
+        if answered < QUORUM {
+            return Err(LogError::Unavailable);
+        }
+        if signed > *end {
+            return Err(LogError::Corrupted);
+        }
+        Ok(())
+    }
+
     /// Creates a genesis at three members, re-choosing a member that fails.
+    /// Returns the segment and its fresh segment key.
     async fn prepare(
         &self,
         db: &DbRef,
         end: Lsn,
         predecessor: Predecessor,
         masking: Lsn,
-    ) -> LogResult<SegmentRef> {
+    ) -> LogResult<(SegmentRef, Signer)> {
+        let (signer, _) = Signer::generate();
         let mut exclude = HashSet::new();
         let mut last_error = LogError::Unavailable;
         for attempt in 0..3 {
@@ -677,6 +815,7 @@ impl Log {
                 db: db.clone(),
                 writer: self.key(),
                 writer_node: self.inner.port.node(),
+                segment_key: signer.public_key(),
                 base: Lsn(end.0 + 1),
                 predecessor: predecessor.clone(),
                 members: members.clone(),
@@ -709,7 +848,7 @@ impl Log {
                 }
             }
             if created == members.len() || (attempt == 2 && created >= QUORUM) {
-                return Ok(SegmentRef::new(genesis));
+                return Ok((SegmentRef::new(genesis), signer));
             }
         }
         Err(last_error)
@@ -717,7 +856,7 @@ impl Log {
 
     /// Starts writing `segment`: one ordered lane per member and a beacon
     /// task. Only after this process saw its own CAS succeed.
-    fn install(&self, segment: SegmentRef) {
+    fn install(&self, segment: SegmentRef, signer: Signer) {
         let stop = CancellationToken::new();
         let lanes = segment
             .genesis
@@ -738,8 +877,10 @@ impl Log {
         let floor = segment.genesis.floor();
         let writer = Arc::new(Writer {
             segment: segment.clone(),
+            signer,
             state: Mutex::new(WriterState {
                 next: segment.genesis.base,
+                chain: chain_base(segment.id),
                 commit: floor,
                 broken: None,
                 beaconed: floor,
@@ -759,7 +900,7 @@ impl Log {
     /// Fence at a quorum, recover `E` and the history's `last_masking` at
     /// `E`, and re-replicate `(base .. E]` to a quorum (SPEC r4 §2.4). A
     /// fence that reaches only a minority refuses and decides nothing.
-    async fn fence_recover(&self, segment: &SegmentRef) -> LogResult<(Lsn, Lsn)> {
+    async fn fence_recover(&self, segment: &SegmentRef) -> LogResult<Recovered> {
         let members = &segment.genesis.members;
         let replies = futures::future::join_all(members.iter().map(|m| {
             self.call(
@@ -808,11 +949,24 @@ impl Log {
             .max()
             .unwrap_or(segment.genesis.masking_base)
             .min(end);
-        let source = fenced
+        let (source, tip) = fenced
             .iter()
             .find(|(_, s)| s.accepted == end)
-            .map(|(k, _)| *k)
+            .map(|(k, s)| (*k, s.tip))
             .expect("the max is held by some responder");
+        // `E` is bound to the writer's seal of the batch ending there.
+        let (chain, seal) = if end == segment.genesis.floor() {
+            (chain_base(segment.id), None)
+        } else {
+            match tip {
+                Some(seal)
+                    if seal.last == end && seal_verifies(&segment.genesis, segment.id, &seal) =>
+                {
+                    (seal.chain, Some(seal))
+                }
+                _ => return Err(LogError::Corrupted),
+            }
+        };
         let mut holding = fenced.iter().filter(|(_, s)| s.accepted == end).count();
         for (keeper, state) in fenced.iter().filter(|(_, s)| s.accepted < end) {
             if holding >= QUORUM {
@@ -848,7 +1002,12 @@ impl Log {
         if holding < QUORUM {
             return Err(LogError::Unavailable);
         }
-        Ok((end, masking))
+        Ok(Recovered {
+            end,
+            masking,
+            chain,
+            seal,
+        })
     }
 
     /// Copies `(from_accepted, end]` from `source` to the fenced `target`.
@@ -861,29 +1020,38 @@ impl Log {
         end: Lsn,
     ) -> bool {
         while have < end {
-            let want = u32::try_from((end.0 - have.0).min(u64::from(PAGE))).unwrap_or(PAGE);
-            let records = match self
-                .call(
-                    source,
-                    SegRequest::Read {
-                        segment,
-                        from: Lsn(have.0 + 1),
-                        max: want,
-                    },
-                )
-                .await
-            {
-                Ok(SegReply::Records { records, .. }) if !records.is_empty() => records,
-                _ => return false,
-            };
-            if records[0].0 != Lsn(have.0 + 1) {
-                return false;
+            // Gather pages until they reach a batch the writer sealed: the
+            // target accepts records only up to a seal.
+            let mut records: Vec<Record> = Vec::new();
+            let mut seals: Vec<BatchSeal> = Vec::new();
+            let mut next = Lsn(have.0 + 1);
+            while next <= end && seals.is_empty() {
+                let want = u32::try_from((end.0 - next.0 + 1).min(u64::from(PAGE))).unwrap_or(PAGE);
+                let (page, page_seals) = match self
+                    .call(
+                        source,
+                        SegRequest::Read {
+                            segment,
+                            from: next,
+                            max: want,
+                        },
+                    )
+                    .await
+                {
+                    Ok(SegReply::Records { records, seals, .. }) if !records.is_empty() => {
+                        (records, seals)
+                    }
+                    _ => return false,
+                };
+                if page[0].0 != next {
+                    return false;
+                }
+                for (at, record) in page.into_iter().take_while(|(at, _)| *at <= end) {
+                    next = Lsn(at.0 + 1);
+                    records.push(record);
+                }
+                seals.extend(page_seals.into_iter().filter(|seal| seal.last <= end));
             }
-            let records: Vec<Record> = records
-                .into_iter()
-                .take_while(|(at, _)| *at <= end)
-                .map(|(_, r)| r)
-                .collect();
             match self
                 .call(
                     target,
@@ -891,6 +1059,7 @@ impl Log {
                         segment,
                         at: Lsn(have.0 + 1),
                         records,
+                        seals,
                     },
                 )
                 .await
@@ -911,7 +1080,7 @@ impl Log {
         if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
             writer.mark(LogError::Fenced);
         }
-        Ok(self.fence_recover(segment).await?.0)
+        Ok(self.fence_recover(segment).await?.end)
     }
 
     // ---- append -------------------------------------------------------
@@ -955,13 +1124,17 @@ impl Log {
                 return Ok(Lsn(at.0 - 1));
             }
             let last = Lsn(at.0 + records.len() as u64 - 1);
+            state.chain = records
+                .iter()
+                .fold(state.chain, |chain, record| chain_step(&chain, record));
             state.next = Lsn(last.0 + 1);
             state.last_activity = Instant::now();
+            let seal = sign_seal(&writer.signer, segment.id, last, state.chain, state.commit);
             let request = SegRequest::Append {
                 segment: segment.id,
                 at,
                 records,
-                commit: state.commit,
+                seal,
             };
             (last, writer.send(&request))
         };
@@ -1132,7 +1305,9 @@ impl Log {
     pub async fn predecessor(&self, segment: &SegmentRef) -> LogResult<Option<SegmentRef>> {
         self.scoped(segment.db())?;
         match &segment.genesis.predecessor {
-            Predecessor::Segment { id, members, end } => {
+            Predecessor::Segment {
+                id, members, end, ..
+            } => {
                 self.inner.ends.lock().insert(*id, *end);
                 Ok(Some(self.genesis(*id, members).await?))
             }
@@ -1156,7 +1331,9 @@ impl Log {
         };
         for _ in 0..64 {
             let (id, end, members) = match &cursor.predecessor {
-                Predecessor::Segment { id, end, members } => (*id, *end, members.clone()),
+                Predecessor::Segment {
+                    id, end, members, ..
+                } => (*id, *end, members.clone()),
                 _ => return Ok(None),
             };
             self.inner.ends.lock().insert(id, end);
@@ -1213,7 +1390,10 @@ impl Log {
             });
         }
         let page_max = max.min(wire::MAX_RECORDS as usize);
-        let want = (committed.0 - from.0 + 1).min(page_max as u64) as u32;
+        // A page is verified up to the last writer seal it holds; a batch is
+        // at most `MAX_APPEND_RECORDS`, so asking that many reaches one.
+        let ask = page_max.max(journal_contract::MAX_APPEND_RECORDS);
+        let want = (committed.0 - from.0 + 1).min(ask as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();
         let mut trimmed = None;
         for member in &segment.genesis.members {
@@ -1228,17 +1408,22 @@ impl Log {
                 )
                 .await
             {
-                Ok(SegReply::Records { records, .. })
-                    if records.first().map(|(at, _)| *at) == Some(from) =>
-                {
-                    let records: Vec<(Lsn, Record)> = records
+                Ok(SegReply::Records {
+                    chain,
+                    records,
+                    seals,
+                    ..
+                }) if records.first().map(|(at, _)| *at) == Some(from) => {
+                    let mut records: Vec<(Lsn, Record)> = records
                         .into_iter()
                         .take_while(|(at, _)| *at <= committed)
                         .collect();
+                    records.truncate(verified_prefix(segment, chain, &records, &seals));
+                    records.truncate(page_max);
                     if records.len() > best.len() {
                         best = records;
                     }
-                    if best.len() == want as usize {
+                    if best.len() == (want as usize).min(page_max) {
                         break;
                     }
                 }
@@ -1366,7 +1551,13 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
             state.last_activity = now;
             SegRequest::Beacon {
                 segment: strong.segment.id,
-                commit: state.commit,
+                seal: sign_seal(
+                    &strong.signer,
+                    strong.segment.id,
+                    Lsn(state.next.0 - 1),
+                    state.chain,
+                    state.commit,
+                ),
             }
         };
         for receiver in strong.send(&request) {

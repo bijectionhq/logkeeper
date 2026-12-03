@@ -1,20 +1,55 @@
 //! Canonical bytes of the segment wire and the segment WAL: requests,
 //! replies and events. Big-endian; a genesis is its canonical bytes
-//! (`SegmentGenesis::bytes`). Decoding accepts exactly what encoding
+//! (`SegmentGenesis::bytes`), a seal its `BatchSeal::put` bytes. Every
+//! body starts with [`VERSION`]. Decoding accepts exactly what encoding
 //! produces.
 
 use bytes::Bytes;
-use journal_contract::next::log::{Lsn, Record, SegmentGenesis, SegmentId};
+use journal_contract::next::log::{
+    BATCH_SEAL_BYTES, BatchSeal, Lsn, Record, SegmentGenesis, SegmentId,
+};
 
 use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-#[derive(Default)]
+/// The first byte of every segment wire body and WAL event: 0xF2 for the
+/// signed-batch format (phase 2 step 0). Phase 1 bodies began with their
+/// tag (below 0x80 for requests and events, 0x81..=0x87 for replies) and
+/// are refused.
+pub const VERSION: u8 = 0xF2;
+
+/// Most seals one message may carry.
+const MAX_SEALS: u32 = MAX_RECORDS;
+
 struct Out(Vec<u8>);
 
+impl Default for Out {
+    fn default() -> Self {
+        Self(vec![VERSION])
+    }
+}
+
 impl Out {
+    fn seal(&mut self, seal: &BatchSeal) {
+        seal.put(&mut self.0);
+    }
+    fn seals(&mut self, seals: &[BatchSeal]) {
+        self.u32(u32::try_from(seals.len()).expect("seal count"));
+        for seal in seals {
+            self.seal(seal);
+        }
+    }
+    fn option_seal(&mut self, seal: &Option<BatchSeal>) {
+        match seal {
+            None => self.u8(0),
+            Some(seal) => {
+                self.u8(1);
+                self.seal(seal);
+            }
+        }
+    }
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
@@ -50,12 +85,41 @@ impl Out {
         self.lsn(s.commit);
         self.lsn(s.last_masking);
         self.lsn(s.floor);
+        self.option_seal(&s.tip);
+        self.option_seal(&s.signed);
     }
 }
 
 struct In<'a>(&'a [u8]);
 
-impl In<'_> {
+impl<'a> In<'a> {
+    /// Strips the version byte.
+    fn open(bytes: &'a [u8]) -> Option<Self> {
+        match bytes.split_first()? {
+            (&VERSION, rest) => Some(Self(rest)),
+            _ => None,
+        }
+    }
+    fn seal(&mut self) -> Option<BatchSeal> {
+        BatchSeal::decode(self.take(BATCH_SEAL_BYTES)?)
+    }
+    fn seals(&mut self) -> Option<Vec<BatchSeal>> {
+        let count = self.u32()?;
+        if count > MAX_SEALS {
+            return None;
+        }
+        (0..count).map(|_| self.seal()).collect()
+    }
+    fn option_seal(&mut self) -> Option<Option<BatchSeal>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.seal()?)),
+            _ => None,
+        }
+    }
+    fn digest(&mut self) -> Option<[u8; 32]> {
+        self.take(32)?.try_into().ok()
+    }
     fn take(&mut self, n: usize) -> Option<&[u8]> {
         let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
@@ -115,6 +179,8 @@ impl In<'_> {
             commit: self.lsn()?,
             last_masking: self.lsn()?,
             floor: self.lsn()?,
+            tip: self.option_seal()?,
+            signed: self.option_seal()?,
         })
     }
     fn done<T>(self, value: T) -> Option<T> {
@@ -133,18 +199,18 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             segment,
             at,
             records,
-            commit,
+            seal,
         } => {
             out.u8(2);
             out.segment(*segment);
             out.lsn(*at);
-            out.lsn(*commit);
+            out.seal(seal);
             out.records(records.iter());
         }
-        SegRequest::Beacon { segment, commit } => {
+        SegRequest::Beacon { segment, seal } => {
             out.u8(3);
             out.segment(*segment);
-            out.lsn(*commit);
+            out.seal(seal);
         }
         SegRequest::Fence { segment } => {
             out.u8(4);
@@ -154,11 +220,13 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             segment,
             at,
             records,
+            seals,
         } => {
             out.u8(5);
             out.segment(*segment);
             out.lsn(*at);
             out.records(records.iter());
+            out.seals(seals);
         }
         SegRequest::Query { segment } => {
             out.u8(6);
@@ -188,7 +256,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
 }
 
 pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
-    let mut input = In(bytes);
+    let mut input = In::open(bytes)?;
     let request = match input.u8()? {
         1 => SegRequest::Genesis {
             genesis: input.genesis()?,
@@ -196,12 +264,12 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
         2 => SegRequest::Append {
             segment: input.segment()?,
             at: input.lsn()?,
-            commit: input.lsn()?,
+            seal: input.seal()?,
             records: input.records()?,
         },
         3 => SegRequest::Beacon {
             segment: input.segment()?,
-            commit: input.lsn()?,
+            seal: input.seal()?,
         },
         4 => SegRequest::Fence {
             segment: input.segment()?,
@@ -210,6 +278,7 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             segment: input.segment()?,
             at: input.lsn()?,
             records: input.records()?,
+            seals: input.seals()?,
         },
         6 => SegRequest::Query {
             segment: input.segment()?,
@@ -261,6 +330,7 @@ fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
             out.u8(13);
             out.lsn(floor);
         }
+        SegRefusal::Forged => out.u8(14),
     }
 }
 
@@ -285,6 +355,7 @@ fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
         13 => SegRefusal::Trimmed {
             floor: input.lsn()?,
         },
+        14 => SegRefusal::Forged,
         _ => return None,
     })
 }
@@ -305,15 +376,22 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             out.u8(0x84);
             out.state(state);
         }
-        SegReply::Records { state, records } => {
+        SegReply::Records {
+            state,
+            chain,
+            records,
+            seals,
+        } => {
             out.u8(0x85);
             out.state(state);
+            out.0.extend_from_slice(chain);
             out.u32(u32::try_from(records.len()).expect("record count"));
             for (at, record) in records {
                 out.lsn(*at);
                 out.u8(u8::from(record.masking));
                 out.blob(&record.bytes);
             }
+            out.seals(seals);
         }
         SegReply::Described { genesis } => {
             out.u8(0x86);
@@ -328,7 +406,7 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
 }
 
 pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
-    let mut input = In(bytes);
+    let mut input = In::open(bytes)?;
     let reply = match input.u8()? {
         0x81 => SegReply::Created,
         0x82 => SegReply::Accepted {
@@ -338,6 +416,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
         0x84 => SegReply::State(input.state()?),
         0x85 => {
             let state = input.state()?;
+            let chain = input.digest()?;
             let count = input.u32()?;
             if count > MAX_RECORDS {
                 return None;
@@ -355,7 +434,12 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
                     ))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            SegReply::Records { state, records }
+            SegReply::Records {
+                state,
+                chain,
+                records,
+                seals: input.seals()?,
+            }
         }
         0x86 => SegReply::Described {
             genesis: input.genesis()?,
@@ -377,11 +461,13 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             segment,
             at,
             records,
+            seals,
         } => {
             out.u8(2);
             out.segment(*segment);
             out.lsn(*at);
             out.records(records.iter());
+            out.seals(seals);
         }
         Event::Fenced { segment } => {
             out.u8(3);
@@ -401,7 +487,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
 }
 
 pub fn decode_event(bytes: &[u8]) -> Option<Event> {
-    let mut input = In(bytes);
+    let mut input = In::open(bytes)?;
     let event = match input.u8()? {
         1 => Event::Created {
             genesis: input.genesis()?,
@@ -410,6 +496,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
             segment: input.segment()?,
             at: input.lsn()?,
             records: input.records()?,
+            seals: input.seals()?,
         },
         3 => Event::Fenced {
             segment: input.segment()?,
@@ -430,8 +517,17 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
 mod tests {
     use super::*;
     use journal_contract::next::log::{
-        CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Member, NodeId, PoolId, Predecessor,
+        CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Member, NodeId, PoolId, Predecessor, Signature,
     };
+
+    fn seal(last: u64) -> BatchSeal {
+        BatchSeal {
+            last: Lsn(last),
+            chain: [8; 32],
+            commit: Lsn(last - 1),
+            signature: Signature([9; 64]),
+        }
+    }
 
     fn genesis() -> SegmentGenesis {
         SegmentGenesis {
@@ -443,6 +539,7 @@ mod tests {
             },
             writer: [4; 32],
             writer_node: NodeId(5),
+            segment_key: [7; 32],
             base: Lsn(1),
             predecessor: Predecessor::Empty,
             members: ["a", "b", "c"]
@@ -471,6 +568,8 @@ mod tests {
             commit: Lsn(3),
             last_masking: Lsn(2),
             floor: Lsn(1),
+            tip: Some(seal(4)),
+            signed: None,
         };
         for request in [
             SegRequest::Genesis { genesis: genesis() },
@@ -478,17 +577,18 @@ mod tests {
                 segment: s,
                 at: Lsn(1),
                 records: records.clone(),
-                commit: Lsn(0),
+                seal: seal(2),
             },
             SegRequest::Beacon {
                 segment: s,
-                commit: Lsn(7),
+                seal: seal(7),
             },
             SegRequest::Fence { segment: s },
             SegRequest::Repair {
                 segment: s,
                 at: Lsn(2),
                 records: records.clone(),
+                seals: vec![seal(2), seal(3)],
             },
             SegRequest::Query { segment: s },
             SegRequest::Read {
@@ -512,8 +612,11 @@ mod tests {
             SegReply::State(state),
             SegReply::Records {
                 state,
+                chain: [3; 32],
                 records: vec![(Lsn(1), records[0].clone())],
+                seals: vec![seal(1)],
             },
+            SegReply::Refused(SegRefusal::Forged),
             SegReply::Described { genesis: genesis() },
             SegReply::Refused(SegRefusal::NotSilent { remaining_ms: 5 }),
             SegReply::Refused(SegRefusal::Trimmed { floor: Lsn(2) }),
@@ -526,6 +629,7 @@ mod tests {
                 segment: s,
                 at: Lsn(1),
                 records,
+                seals: vec![seal(2)],
             },
             Event::Fenced { segment: s },
             Event::Trimmed {
@@ -536,6 +640,10 @@ mod tests {
         ] {
             assert_eq!(decode_event(&encode_event(&event)), Some(event));
         }
-        assert_eq!(decode_request(&[2, 0]), None);
+        assert_eq!(decode_request(&[VERSION, 2, 0]), None);
+        // A phase-1 body (no version byte) is refused.
+        let mut old = encode_request(&SegRequest::Fence { segment: s });
+        old.remove(0);
+        assert_eq!(decode_request(&old), None);
     }
 }

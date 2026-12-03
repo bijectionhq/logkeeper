@@ -15,13 +15,30 @@
 //!   has been silent for `q` here, or once the segment is already fenced.
 //!   Permanent.
 //! - **Repair**: only on a fenced segment, as a continuation of this
-//!   keeper's own prefix; held positions must match.
+//!   keeper's own prefix; held positions must match, and the records are
+//!   accepted only up to a batch the writer signed ([`BatchSeal`] under the
+//!   genesis's segment key) whose chain digest this keeper's own chain
+//!   reaches. A fencer or repairer cannot inject a record the writer never
+//!   wrote, nor flip a masking bit (the leaf digest binds it).
+//! - **Seals**: every append batch carries the writer's [`BatchSeal`]; a
+//!   keeper verifies it before it stores anything, keeps it with the batch,
+//!   and serves it with reads, fences and queries.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use journal_contract::next::log::{
-    CellId, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis, SegmentId,
+    BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis,
+    SegmentId, chain_base, chain_step,
 };
+
+/// Whether `seal` is the segment writer's signature for `segment`.
+pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchSeal) -> bool {
+    journal_history::verify_signature(
+        &genesis.segment_key,
+        &BatchSeal::message(segment, seal.last, &seal.chain, seal.commit),
+        &seal.signature.0,
+    )
+}
 
 /// Who is calling, from the authenticated peer: its key and the `{cell,
 /// pool}` its certificate names.
@@ -33,6 +50,7 @@ pub struct Caller {
 }
 
 /// One request on the segment wire.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegRequest {
     Genesis {
@@ -42,13 +60,15 @@ pub enum SegRequest {
         segment: SegmentId,
         at: Lsn,
         records: Vec<Record>,
-        /// The writer's commit index, piggybacked.
-        commit: Lsn,
+        /// The writer's signature of the batch: its last position, the
+        /// chain digest there, and the writer's commit index (piggybacked).
+        seal: BatchSeal,
     },
-    /// The writer's commit index alone; also proves the writer is alive.
+    /// The writer's commit index alone, signed at its last position; also
+    /// proves the writer is alive.
     Beacon {
         segment: SegmentId,
-        commit: Lsn,
+        seal: BatchSeal,
     },
     Fence {
         segment: SegmentId,
@@ -57,6 +77,9 @@ pub enum SegRequest {
         segment: SegmentId,
         at: Lsn,
         records: Vec<Record>,
+        /// The writer's seals of the batches the records belong to, as the
+        /// source keeper holds them.
+        seals: Vec<BatchSeal>,
     },
     Query {
         segment: SegmentId,
@@ -105,6 +128,11 @@ pub struct SegState {
     pub commit: Lsn,
     pub last_masking: Lsn,
     pub floor: Lsn,
+    /// The writer's seal of the batch ending at `accepted` (`None` while
+    /// the segment is empty here).
+    pub tip: Option<BatchSeal>,
+    /// The writer-signed seal with the highest commit index seen here.
+    pub signed: Option<BatchSeal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,7 +146,11 @@ pub enum SegReply {
     State(SegState),
     Records {
         state: SegState,
+        /// The chain digest just below the first record.
+        chain: Digest32,
         records: Vec<(Lsn, Record)>,
+        /// The writer's seals of batches ending within the page.
+        seals: Vec<BatchSeal>,
     },
     Described {
         genesis: SegmentGenesis,
@@ -151,9 +183,13 @@ pub enum SegRefusal {
     Trimmed {
         floor: Lsn,
     },
+    /// A batch whose seal does not verify under the segment key or does not
+    /// match the chain, or repair records no writer seal covers.
+    Forged,
 }
 
 /// A durable change. The shell persists it before replying.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Created {
@@ -163,6 +199,8 @@ pub enum Event {
         segment: SegmentId,
         at: Lsn,
         records: Vec<Record>,
+        /// The verified writer seals of batches ending within the records.
+        seals: Vec<BatchSeal>,
     },
     Fenced {
         segment: SegmentId,
@@ -177,9 +215,18 @@ pub enum Event {
 }
 
 struct Live {
+    id: SegmentId,
     genesis: SegmentGenesis,
     /// Records `(floor, accepted]`.
     records: VecDeque<Record>,
+    /// The chain digest at each held position, beside `records`.
+    chains: VecDeque<Digest32>,
+    /// The chain digest at `floor`.
+    floor_chain: Digest32,
+    /// Writer seals of batches ending in `(floor, accepted]`.
+    seals: BTreeMap<Lsn, BatchSeal>,
+    tip: Option<BatchSeal>,
+    signed: Option<BatchSeal>,
     floor: Lsn,
     accepted: Lsn,
     commit: Lsn,
@@ -197,7 +244,56 @@ impl Live {
             commit: self.commit,
             last_masking: self.last_masking,
             floor: self.floor,
+            tip: self.tip,
+            signed: self.signed,
         }
+    }
+
+    fn chain_at(&self, at: Lsn) -> Option<Digest32> {
+        if at == self.floor {
+            return Some(self.floor_chain);
+        }
+        if at < self.floor || at > self.accepted {
+            return None;
+        }
+        self.chains.get((at.0 - self.floor.0 - 1) as usize).copied()
+    }
+
+    fn verifies(&self, seal: &BatchSeal) -> bool {
+        seal_verifies(&self.genesis, self.id, seal)
+    }
+
+    /// Notes a verified seal's commit index.
+    fn note(&mut self, seal: &BatchSeal) {
+        if seal.commit > self.commit || self.signed.is_none() {
+            self.commit = self.commit.max(seal.commit);
+            self.signed = Some(*seal);
+        }
+    }
+
+    /// The chain digests of `records[skip..]` laid after `accepted`.
+    fn chains_after(&self, records: &[Record]) -> Vec<Digest32> {
+        let mut chain = self
+            .chain_at(self.accepted)
+            .expect("the chain at accepted is held");
+        records
+            .iter()
+            .map(|record| {
+                chain = chain_step(&chain, record);
+                chain
+            })
+            .collect()
+    }
+
+    fn trim(&mut self, through: Lsn) {
+        let through = through.min(self.accepted);
+        while self.floor < through {
+            self.records.pop_front();
+            self.floor_chain = self.chains.pop_front().expect("a chain per record");
+            self.floor = Lsn(self.floor.0 + 1);
+        }
+        let floor = self.floor;
+        self.seals.retain(|last, _| *last > floor);
     }
 
     fn record(&self, at: Lsn) -> Option<&Record> {
@@ -230,14 +326,25 @@ impl Live {
         Ok(held.min(records.len()))
     }
 
-    fn extend(&mut self, records: impl IntoIterator<Item = Record>) {
-        for record in records {
+    /// Lays `records` after `accepted` with the seals of their batches
+    /// (already verified against these records' chain).
+    fn extend(&mut self, records: Vec<Record>, seals: &[BatchSeal]) {
+        let chains = self.chains_after(&records);
+        for (record, chain) in records.into_iter().zip(chains) {
             self.accepted = Lsn(self.accepted.0 + 1);
             if record.masking {
                 self.last_masking = self.accepted;
             }
             self.records.push_back(record);
+            self.chains.push_back(chain);
         }
+        for seal in seals {
+            if seal.last > self.floor && seal.last <= self.accepted {
+                self.seals.insert(seal.last, *seal);
+            }
+            self.note(seal);
+        }
+        self.tip = self.seals.get(&self.accepted).copied().or(self.tip);
     }
 }
 
@@ -258,6 +365,18 @@ pub struct Segments {
     /// Most live segments (`Full` beyond).
     capacity: usize,
     slots: HashMap<SegmentId, Slot>,
+}
+
+fn tombstone(accepted: Lsn) -> SegState {
+    SegState {
+        fenced: true,
+        accepted,
+        commit: accepted,
+        last_masking: Lsn(0),
+        floor: accepted,
+        tip: None,
+        signed: None,
+    }
 }
 
 fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
@@ -295,13 +414,7 @@ impl Segments {
     pub fn state(&self, segment: SegmentId) -> Option<SegState> {
         match self.slots.get(&segment)? {
             Slot::Live(live) => Some(live.state()),
-            Slot::Tombstone { accepted } => Some(SegState {
-                fenced: true,
-                accepted: *accepted,
-                commit: *accepted,
-                last_masking: Lsn(0),
-                floor: *accepted,
-            }),
+            Slot::Tombstone { accepted } => Some(tombstone(*accepted)),
         }
     }
 
@@ -331,8 +444,14 @@ impl Segments {
                     let base = genesis.base;
                     let masking = genesis.masking_base;
                     Slot::Live(Box::new(Live {
+                        id,
                         genesis,
                         records: VecDeque::new(),
+                        chains: VecDeque::new(),
+                        floor_chain: chain_base(id),
+                        seals: BTreeMap::new(),
+                        tip: None,
+                        signed: None,
                         floor: Lsn(base.0 - 1),
                         accepted: Lsn(base.0 - 1),
                         commit: Lsn(base.0 - 1),
@@ -346,11 +465,12 @@ impl Segments {
                 segment,
                 at,
                 records,
+                seals,
             } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment)
                     && let Ok(skip) = live.extension(at, &records)
                 {
-                    live.extend(records.into_iter().skip(skip));
+                    live.extend(records.into_iter().skip(skip).collect(), &seals);
                     live.last_heard = now_ms;
                 }
             }
@@ -361,11 +481,7 @@ impl Segments {
             }
             Event::Trimmed { segment, through } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {
-                    let through = through.min(live.accepted);
-                    while live.floor < through {
-                        live.records.pop_front();
-                        live.floor = Lsn(live.floor.0 + 1);
-                    }
+                    live.trim(through);
                 }
             }
             Event::Dropped { segment } => {
@@ -399,16 +515,9 @@ impl Segments {
                 return match request {
                     SegRequest::Fence { .. }
                     | SegRequest::Query { .. }
-                    | SegRequest::Drop { .. } => (
-                        SegReply::Fenced(SegState {
-                            fenced: true,
-                            accepted,
-                            commit: accepted,
-                            last_masking: Lsn(0),
-                            floor: accepted,
-                        }),
-                        Vec::new(),
-                    ),
+                    | SegRequest::Drop { .. } => {
+                        (SegReply::Fenced(tombstone(accepted)), Vec::new())
+                    }
                     _ => refused(SegRefusal::Fenced),
                 };
             }
@@ -419,10 +528,7 @@ impl Segments {
         match request {
             SegRequest::Genesis { .. } => unreachable!("handled above"),
             SegRequest::Append {
-                at,
-                records,
-                commit,
-                ..
+                at, records, seal, ..
             } => {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
@@ -431,12 +537,18 @@ impl Segments {
                     return refused(SegRefusal::Fenced);
                 }
                 live.last_heard = now_ms;
+                if records.is_empty() || seal.last.0 != at.0 + records.len() as u64 - 1 {
+                    return refused(SegRefusal::Malformed);
+                }
                 let skip = match live.extension(at, &records) {
                     Ok(skip) => skip,
                     Err(refusal) => return refused(refusal),
                 };
-                live.commit = live.commit.max(commit);
                 if skip == records.len() {
+                    // A retry of held positions: nothing new is stored.
+                    if live.chain_at(seal.last) == Some(seal.chain) && live.verifies(&seal) {
+                        live.note(&seal);
+                    }
                     return (
                         SegReply::Accepted {
                             accepted: live.accepted,
@@ -445,8 +557,11 @@ impl Segments {
                     );
                 }
                 let new: Vec<Record> = records.into_iter().skip(skip).collect();
+                if live.chains_after(&new).last() != Some(&seal.chain) || !live.verifies(&seal) {
+                    return refused(SegRefusal::Forged);
+                }
                 let from = Lsn(live.accepted.0 + 1);
-                live.extend(new.iter().cloned());
+                live.extend(new.clone(), &[seal]);
                 (
                     SegReply::Accepted {
                         accepted: live.accepted,
@@ -455,10 +570,11 @@ impl Segments {
                         segment: id,
                         at: from,
                         records: new,
+                        seals: vec![seal],
                     }],
                 )
             }
-            SegRequest::Beacon { commit, .. } => {
+            SegRequest::Beacon { seal, .. } => {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
@@ -466,7 +582,10 @@ impl Segments {
                     return refused(SegRefusal::Fenced);
                 }
                 live.last_heard = now_ms;
-                live.commit = live.commit.max(commit);
+                if !live.verifies(&seal) {
+                    return refused(SegRefusal::Forged);
+                }
+                live.note(&seal);
                 (SegReply::State(live.state()), Vec::new())
             }
             SegRequest::Fence { .. } => {
@@ -489,7 +608,9 @@ impl Segments {
                 };
                 (SegReply::Fenced(live.state()), events)
             }
-            SegRequest::Repair { at, records, .. } => {
+            SegRequest::Repair {
+                at, records, seals, ..
+            } => {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
                 }
@@ -503,15 +624,31 @@ impl Segments {
                 if skip == records.len() {
                     return (SegReply::State(live.state()), Vec::new());
                 }
-                let new: Vec<Record> = records.into_iter().skip(skip).collect();
+                let mut new: Vec<Record> = records.into_iter().skip(skip).collect();
+                // Only records some writer seal covers: the seal's chain
+                // digest must be what this keeper's own chain reaches.
+                let chains = live.chains_after(&new);
                 let from = Lsn(live.accepted.0 + 1);
-                live.extend(new.iter().cloned());
+                let covered: Vec<BatchSeal> = seals
+                    .into_iter()
+                    .filter(|seal| {
+                        seal.last >= from
+                            && chains.get((seal.last.0 - from.0) as usize) == Some(&seal.chain)
+                            && live.verifies(seal)
+                    })
+                    .collect();
+                let Some(top) = covered.iter().map(|seal| seal.last).max() else {
+                    return refused(SegRefusal::Forged);
+                };
+                new.truncate((top.0 - from.0 + 1) as usize);
+                live.extend(new.clone(), &covered);
                 (
                     SegReply::State(live.state()),
                     vec![Event::Accepted {
                         segment: id,
                         at: from,
                         records: new,
+                        seals: covered,
                     }],
                 )
             }
@@ -529,14 +666,19 @@ impl Segments {
                     return refused(SegRefusal::Trimmed { floor: live.floor });
                 }
                 let start = from.max(live.genesis.base).max(Lsn(live.floor.0 + 1));
-                let records = (start.0..=live.accepted.0)
+                let records: Vec<(Lsn, Record)> = (start.0..=live.accepted.0)
                     .take(max.min(super::wire::MAX_RECORDS) as usize)
                     .filter_map(|at| live.record(Lsn(at)).map(|r| (Lsn(at), r.clone())))
                     .collect();
+                let end = records.last().map_or(live.floor, |(at, _)| *at);
+                let seals = live.seals.range(start..=end).map(|(_, s)| *s).collect();
                 (
                     SegReply::Records {
                         state: live.state(),
+                        // Past `accepted` the page is empty and the chain moot.
+                        chain: live.chain_at(Lsn(start.0 - 1)).unwrap_or_default(),
                         records,
+                        seals,
                     },
                     Vec::new(),
                 )
@@ -560,10 +702,7 @@ impl Segments {
                 if through <= live.floor {
                     return (SegReply::State(live.state()), Vec::new());
                 }
-                while live.floor < through {
-                    live.records.pop_front();
-                    live.floor = Lsn(live.floor.0 + 1);
-                }
+                live.trim(through);
                 (
                     SegReply::State(live.state()),
                     vec![Event::Trimmed {
@@ -633,6 +772,53 @@ impl Segments {
     }
 }
 
+/// A test writer: a segment key and the chain it signs (phase 2 step 0).
+#[cfg(test)]
+pub(crate) struct TestWriter {
+    signer: journal_history::Signer,
+    segment: SegmentId,
+    chain: Digest32,
+    last: Lsn,
+}
+
+#[cfg(test)]
+impl TestWriter {
+    /// The public segment key of `seed`, for a genesis.
+    pub(crate) fn key(seed: u8) -> [u8; 32] {
+        journal_history::Signer::from_seed(&[seed; 32]).public_key()
+    }
+
+    /// The writer of `genesis`, whose `segment_key` is `key(seed)`.
+    pub(crate) fn new(seed: u8, genesis: &SegmentGenesis) -> Self {
+        let segment = genesis.id();
+        Self {
+            signer: journal_history::Signer::from_seed(&[seed; 32]),
+            segment,
+            chain: chain_base(segment),
+            last: genesis.floor(),
+        }
+    }
+
+    pub(crate) fn seal(&self, last: Lsn, chain: Digest32, commit: Lsn) -> BatchSeal {
+        super::sign_seal(&self.signer, self.segment, last, chain, commit)
+    }
+
+    /// The next append of `records`, signed.
+    pub(crate) fn append(&mut self, records: Vec<Record>, commit: Lsn) -> SegRequest {
+        let at = Lsn(self.last.0 + 1);
+        self.chain = records
+            .iter()
+            .fold(self.chain, |chain, record| chain_step(&chain, record));
+        self.last = Lsn(self.last.0 + records.len() as u64);
+        SegRequest::Append {
+            segment: self.segment,
+            at,
+            records,
+            seal: self.seal(self.last, self.chain, commit),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +843,7 @@ mod tests {
             },
             writer: [1; 32],
             writer_node: NodeId(1),
+            segment_key: TestWriter::key(1),
             base: Lsn(1),
             predecessor: Predecessor::Empty,
             members: ["a", "b", "c"]
@@ -684,6 +871,7 @@ mod tests {
         let genesis = genesis(1);
         let segment = genesis.id();
         let writer = caller(1);
+        let mut signer = TestWriter::new(1, &genesis);
         assert_eq!(
             keeper.step(&writer, 0, SegRequest::Genesis { genesis }).0,
             SegReply::Created
@@ -693,25 +881,38 @@ mod tests {
         while next <= last {
             let count = (last - next + 1).min(journal_contract::MAX_APPEND_RECORDS as u64);
             let accepted = Lsn(next + count - 1);
-            let request = SegRequest::Append {
-                segment,
-                at: Lsn(next),
-                records: vec![rec(b"r"); count as usize],
-                commit: Lsn(0),
-            };
-            assert_eq!(keeper.step(&writer, 0, request).0, SegReply::Accepted { accepted });
+            let request = signer.append(vec![rec(b"r"); count as usize], Lsn(0));
+            assert_eq!(
+                keeper.step(&writer, 0, request).0,
+                SegReply::Accepted { accepted }
+            );
             next = accepted.0 + 1;
         }
 
-        let read = |from| SegRequest::Read { segment, from, max: MAX_RECORDS + 1 };
+        let read = |from| SegRequest::Read {
+            segment,
+            from,
+            max: MAX_RECORDS + 1,
+        };
         let page = keeper.step(&writer, 0, read(Lsn(1))).0;
         assert_eq!(decode_reply(&encode_reply(&page)), Some(page.clone()));
-        let SegReply::Records { records, .. } = page else { panic!("expected a read page") };
+        let SegReply::Records { records, seals, .. } = page else {
+            panic!("expected a read page")
+        };
+        assert!(
+            !seals.is_empty(),
+            "a page carries the seals of the batches it ends"
+        );
         assert_eq!(records.len(), MAX_RECORDS as usize);
-        assert_eq!(records.last().map(|(at, _)| *at), Some(Lsn(u64::from(MAX_RECORDS))));
+        assert_eq!(
+            records.last().map(|(at, _)| *at),
+            Some(Lsn(u64::from(MAX_RECORDS)))
+        );
 
         let tail = keeper.step(&writer, 0, read(Lsn(last))).0;
-        let SegReply::Records { records, .. } = tail else { panic!("expected the remaining record") };
+        let SegReply::Records { records, .. } = tail else {
+            panic!("expected the remaining record")
+        };
         assert_eq!(records, vec![(Lsn(last), rec(b"r"))]);
     }
 
@@ -720,17 +921,22 @@ mod tests {
         let mut keeper = Segments::new(KeeperId(1), "a", 1000, 16);
         let g = genesis(1);
         let id = g.id();
+        let writer = TestWriter::new(1, &g);
         assert_eq!(
             keeper
                 .step(&caller(1), 0, SegRequest::Genesis { genesis: g })
                 .0,
             SegReply::Created
         );
-        let append = |at, r| SegRequest::Append {
-            segment: id,
-            at: Lsn(at),
-            records: vec![r],
-            commit: Lsn(0),
+        // Signed as the first batch, whatever its position.
+        let append = |at: u64, r: Record| {
+            let chain = chain_step(&chain_base(id), &r);
+            SegRequest::Append {
+                segment: id,
+                at: Lsn(at),
+                seal: writer.seal(Lsn(at), chain, Lsn(0)),
+                records: vec![r],
+            }
         };
         assert_eq!(
             keeper.step(&caller(2), 0, append(1, rec(b"x"))).0,
@@ -753,6 +959,11 @@ mod tests {
             keeper.step(&caller(1), 0, append(3, rec(b"c"))).0,
             SegReply::Refused(SegRefusal::Gap { accepted: Lsn(1) })
         );
+        // A seal that does not match the chain is refused.
+        assert_eq!(
+            keeper.step(&caller(1), 0, append(2, rec(b"b"))).0,
+            SegReply::Refused(SegRefusal::Forged)
+        );
         // A non-writer must wait for silence; the writer may fence at once.
         assert_eq!(
             keeper
@@ -771,7 +982,7 @@ mod tests {
         ));
         assert_eq!(events, vec![Event::Fenced { segment: id }]);
         assert_eq!(
-            keeper.step(&caller(1), 1000, append(2, rec(b"b"))).0,
+            keeper.step(&caller(1), 1000, append(1, rec(b"b"))).0,
             SegReply::Refused(SegRefusal::Fenced)
         );
         // Anyone in scope may fence a fenced segment again (no-op).
@@ -788,6 +999,7 @@ mod tests {
         let mut keeper = Segments::new(KeeperId(1), "a", 0, 16);
         let g = genesis(2);
         let id = g.id();
+        let mut writer = TestWriter::new(1, &g);
         keeper.step(&caller(1), 0, SegRequest::Genesis { genesis: g.clone() });
         assert_eq!(
             keeper
@@ -810,16 +1022,7 @@ mod tests {
         );
         assert_eq!(
             keeper
-                .step(
-                    &caller(1),
-                    0,
-                    SegRequest::Append {
-                        segment: id,
-                        at: Lsn(1),
-                        records: vec![rec(b"late")],
-                        commit: Lsn(0)
-                    }
-                )
+                .step(&caller(1), 0, writer.append(vec![rec(b"late")], Lsn(0)))
                 .0,
             SegReply::Refused(SegRefusal::Fenced)
         );
@@ -856,6 +1059,7 @@ mod tests {
         let mut keeper = Segments::new(KeeperId(1), "a", 0, 16);
         let g = genesis(5);
         let id = g.id();
+        let writer = TestWriter::new(1, &g);
         let mut log = Vec::new();
         let mut run = |keeper: &mut Segments, who: u8, request| {
             let (reply, events) = keeper.step(&caller(who), 0, request);
@@ -863,10 +1067,15 @@ mod tests {
             reply
         };
         run(&mut keeper, 1, SegRequest::Genesis { genesis: g.clone() });
+        let records = vec![rec(b"a"), Record::masking(Bytes::from_static(b"m"))];
+        let chain = records
+            .iter()
+            .fold(chain_base(id), |c, r| chain_step(&c, r));
         let repair = SegRequest::Repair {
             segment: id,
             at: Lsn(1),
-            records: vec![rec(b"a"), Record::masking(Bytes::from_static(b"m"))],
+            records,
+            seals: vec![writer.seal(Lsn(2), chain, Lsn(2))],
         };
         assert_eq!(
             run(&mut keeper, 2, repair.clone()),
@@ -878,6 +1087,7 @@ mod tests {
             SegReply::State(SegState {
                 accepted: Lsn(2),
                 last_masking: Lsn(2),
+                commit: Lsn(2),
                 ..
             })
         ));
@@ -886,5 +1096,68 @@ mod tests {
             restarted.replay(event, 0);
         }
         assert_eq!(restarted.state(id), keeper.state(id));
+    }
+
+    /// Step 0: a repairer cannot inject a record the writer never wrote,
+    /// nor flip a masking bit, nor pass off unsealed records.
+    #[test]
+    fn repair_refuses_records_no_writer_seal_covers() {
+        let mut keeper = Segments::new(KeeperId(1), "a", 0, 16);
+        let g = genesis(6);
+        let id = g.id();
+        let mut writer = TestWriter::new(1, &g);
+        keeper.step(&caller(1), 0, SegRequest::Genesis { genesis: g.clone() });
+        // The writer's batch [1, 2], which this keeper never received.
+        let written = vec![rec(b"a"), rec(b"b")];
+        let SegRequest::Append { seal, .. } = writer.append(written.clone(), Lsn(0)) else {
+            unreachable!()
+        };
+        keeper.step(&caller(2), 0, SegRequest::Fence { segment: id });
+        let repair = |records: Vec<Record>, seals: Vec<BatchSeal>| SegRequest::Repair {
+            segment: id,
+            at: Lsn(1),
+            records,
+            seals,
+        };
+        // A forged record under the writer's genuine seal.
+        let forged = vec![rec(b"a"), rec(b"evil")];
+        assert_eq!(
+            keeper
+                .step(&caller(2), 0, repair(forged.clone(), vec![seal]))
+                .0,
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        // A forged record with a seal the repairer signed with its own key.
+        let chain = forged.iter().fold(chain_base(id), |c, r| chain_step(&c, r));
+        let impostor = TestWriter::new(9, &g).seal(Lsn(2), chain, Lsn(2));
+        assert_eq!(
+            keeper.step(&caller(2), 0, repair(forged, vec![impostor])).0,
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        // A masking bit flipped on a genuine record.
+        let flipped = vec![rec(b"a"), Record::masking(Bytes::from_static(b"b"))];
+        assert_eq!(
+            keeper.step(&caller(2), 0, repair(flipped, vec![seal])).0,
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        // Genuine records without their seal.
+        assert_eq!(
+            keeper
+                .step(&caller(2), 0, repair(written.clone(), Vec::new()))
+                .0,
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        assert_eq!(keeper.state(id).unwrap().accepted, Lsn(0));
+        // Genuine records with a forged tail past the seal: only the sealed
+        // prefix is accepted.
+        let mut longer = written;
+        longer.push(rec(b"tail"));
+        assert!(matches!(
+            keeper.step(&caller(2), 0, repair(longer, vec![seal])).0,
+            SegReply::State(SegState {
+                accepted: Lsn(2),
+                ..
+            })
+        ));
     }
 }
