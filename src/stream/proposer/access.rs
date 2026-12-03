@@ -13,6 +13,7 @@ use crate::stream::{
         driver::{RPC_TIMEOUT, next::contract_error},
         observe::ObservedView,
         outcome::{Failure, Vote, blocked},
+        seal::Known,
     },
 };
 
@@ -61,23 +62,30 @@ pub(in crate::stream) fn confirm_refusal(
     JournalError::Unavailable
 }
 
-pub(in crate::stream) fn confirm_seal_refusal(
+pub(in crate::stream) fn confirm_writer_activity(
     requested: Ballot,
     guard: Guard,
-    proposed: Failure,
+    quiet_ms: u64,
     observed: Option<&ObservedView>,
 ) -> JournalError {
-    let Some(observed) = observed else {
-        return JournalError::Unavailable;
-    };
-    match (proposed, guard) {
-        (Failure::Active { quiet_ms }, Guard::Quiet { ms })
-            if quiet_ms == ms && observed.epoch.is_none_or(|epoch| epoch < requested.epoch) =>
-        {
-            contract_error(proposed)
-        }
-        (Failure::Fenced(_), _) => confirm_refusal(requested, proposed, None, None, observed),
-        _ => JournalError::Unavailable,
+    if matches!(guard, Guard::Quiet { ms } if ms == quiet_ms)
+        && observed.is_some_and(|view| view.epoch.is_none_or(|epoch| epoch < requested.epoch))
+    {
+        JournalError::Active { quiet_ms }
+    } else {
+        JournalError::Unavailable
+    }
+}
+
+pub(in crate::stream) fn seal_fence(requested: Ballot, known: &Known) -> JournalError {
+    // The verified chain proves the excluding seal even while its accepted
+    // record tail is unsettled. Report the seal's coordinates.
+    match known.excluding_seal(requested) {
+        Some((epoch, tenure)) => JournalError::Fenced {
+            current: Epoch(epoch),
+            tenure,
+        },
+        None => JournalError::Unavailable,
     }
 }
 

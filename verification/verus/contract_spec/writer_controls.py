@@ -17,20 +17,28 @@ SLOT = "LOGKEEPER_CONTRACT_WRITER_SLOT"
 SIMULATION = "stream::keeper::simulation::recovery::control_nc_"
 CONTROLS = {
     "W1": (
-        "src/stream/proposer/seal.rs",
-        "if matches!(failure, Failure::Fenced(_)) && !self.known.excludes_ballot(self.ballot) {",
-        """if let Some(promised) = self.lanes.values().find_map(|lane| match lane.vote {
+        (
+            "src/stream/proposer/seal.rs",
+            "if matches!(failure, Failure::Fenced(_)) && !self.known.excludes_ballot(self.ballot) {",
+            """if let Some(promised) = self.lanes.values().find_map(|lane| match lane.vote {
                 Some(Vote::Fenced(promised)) => Some(promised),
                 _ => None,
             }) {
                 return self.refuse(Failure::Fenced(promised));
             }
             if matches!(failure, Failure::Fenced(_)) && !self.known.excludes_ballot(self.ballot) {""",
+        ),
+        (
+            "src/stream/writer/session.rs",
+            "return Err(access::seal_fence(ballot, &known(&basis)));",
+            "return Err(contract_error(failure));",
+        ),
     ),
     "W2": (
-        "src/stream/proposer/observe.rs",
-        "let view = sample.view(&self.known, caller).unwrap();",
-        """let view = sample.view(&self.known, caller).unwrap();
+        (
+            "src/stream/proposer/observe.rs",
+            "let view = sample.view(&self.known, caller).unwrap();",
+            """let view = sample.view(&self.known, caller).unwrap();
                 let local_tail = self.samples()
                     .map(|(_, local)| local.len.saturating_sub(
                         local.committed_chain(&self.known).count() as u64
@@ -38,12 +46,22 @@ CONTROLS = {
                     .max()
                     .unwrap_or(view.head.0);
                 let view = ObservedView { head: Lsn(local_tail), ..view };""",
+        ),
     ),
 }
 
 
 def cargo(checkout, env, *arguments):
     subprocess.run(["cargo", *arguments], cwd=checkout, env=env, check=True)
+
+
+def mutations(checkout, case):
+    for path, old, new in CONTROLS[case]:
+        path = checkout / path
+        source = path.read_text()
+        if source.count(old) != 1:
+            raise ValueError(f"{case}: production mutation did not match exactly once in {path}")
+        yield path, source, source.replace(old, new, 1)
 
 
 def main():
@@ -59,15 +77,13 @@ def main():
         env["CARGO_TARGET_DIR"] = target
         with tarfile.open(fileobj=io.BytesIO(archive)) as files:
             files.extractall(checkout, filter="data")
-        for case, (path, old, new) in CONTROLS.items():
-            path = checkout / path
-            source = path.read_text()
-            if source.count(old) != 1:
-                raise ValueError(f"{case}: production mutation did not match exactly once")
+        for case in CONTROLS:
+            changes = list(mutations(checkout, case))
             history = checkout / f"writer-{case}.jsonl"
             print(f"{case}: running the source-mutated Writer", flush=True)
-            path.write_text(source.replace(old, new, 1))
             try:
+                for path, _, mutated in changes:
+                    path.write_text(mutated)
                 cargo(
                     checkout,
                     {
@@ -79,7 +95,8 @@ def main():
                     f"{SIMULATION}{case.lower()}", "--exact", "--test-threads=1",
                 )
             finally:
-                path.write_text(source)
+                for path, source, _ in changes:
+                    path.write_text(source)
             rows = [json.loads(line) for line in history.read_text().splitlines()]
             if len(rows) != 1 or rows[0]["verdict"] is not False:
                 raise ValueError(f"{case}: expected exactly one rejected Writer history")

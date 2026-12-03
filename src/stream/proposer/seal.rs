@@ -229,7 +229,7 @@ mod machine {
     use journal_history::{
         KeeperId, LinkIndex, Lsn,
         kernel::{
-            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind,
+            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind, Tenure,
             authority::{Prefix, named_ensembles, rank},
         },
     };
@@ -275,12 +275,21 @@ mod machine {
                 .map_or(0, |link| link.at.0.saturating_add(self.links.len() as u64))
         }
 
-        fn excludes_ballot(&self, requested: Ballot) -> bool {
-            self.links.iter().any(|link| {
-                matches!(link.kind, LinkKind::Seal { proposal, tenure }
-                    if requested.epoch < link.epoch || (requested.epoch == link.epoch
-                        && (requested.proposal != proposal || requested.tenure != tenure)))
+        pub(crate) fn excluding_seal(&self, requested: Ballot) -> Option<(u64, Tenure)> {
+            self.links.iter().rev().find_map(|link| match link.kind {
+                LinkKind::Seal { proposal, tenure }
+                    if requested.epoch < link.epoch
+                        || (requested.epoch == link.epoch
+                            && (requested.proposal != proposal || requested.tenure != tenure)) =>
+                {
+                    Some((link.epoch, tenure))
+                }
+                _ => None,
             })
+        }
+
+        fn excludes_ballot(&self, requested: Ballot) -> bool {
+            self.excluding_seal(requested).is_some()
         }
     }
 

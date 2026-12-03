@@ -373,14 +373,17 @@ impl Writer {
                 }
                 RoundStop::Resolved(SealOutcome::Refused(failure)) => {
                     elections.retries.remove(&ballot);
-                    if matches!(failure, Failure::Fenced(_))
-                        || (tenure == Tenure::Writer && matches!(failure, Failure::Active { .. }))
+                    if matches!(failure, Failure::Fenced(_)) {
+                        return Err(access::seal_fence(ballot, &known(&basis)));
+                    }
+                    if let Failure::Active { quiet_ms } = failure
+                        && tenure == Tenure::Writer
                     {
                         let observed = self.confirm_published_cut(stream, &state, ballot).await;
-                        return Err(access::confirm_seal_refusal(
+                        return Err(access::confirm_writer_activity(
                             ballot,
                             guard,
-                            failure,
+                            quiet_ms,
                             observed.as_ref(),
                         ));
                     }
