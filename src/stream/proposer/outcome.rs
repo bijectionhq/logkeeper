@@ -138,7 +138,7 @@ mod replies {
     pub(crate) enum Vote {
         Ok,
         Fenced(Ballot),
-        Active,
+        Active { quiet_ms: u64 },
         Unauthorized,
         Ended(Lsn),
         Missing,
@@ -151,7 +151,9 @@ mod replies {
                 KReply::Fenced {
                     promised: Some(ballot),
                 } => Self::Fenced(*ballot),
-                KReply::Active { .. } => Self::Active,
+                KReply::Active { quiet_ms } => Self::Active {
+                    quiet_ms: *quiet_ms,
+                },
                 KReply::Unauthorized => Self::Unauthorized,
                 KReply::Ended { size } => Self::Ended(*size),
                 KReply::Gone | KReply::Departed => Self::Missing,
@@ -163,7 +165,7 @@ mod replies {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Failure {
         Fenced(Ballot),
-        Active,
+        Active { quiet_ms: u64 },
         Unauthorized,
         Ended { size: Lsn },
         Conflict { head: Lsn },
@@ -209,6 +211,7 @@ mod replies {
     ) -> Failure {
         let mut fenced = 0;
         let mut active = 0;
+        let mut active_quiet_ms = None::<u64>;
         let mut unauthorized = 0;
         let mut pending = false;
         let mut end = None;
@@ -229,7 +232,10 @@ mod replies {
                         maximum = Some(promise);
                     }
                 }
-                Some(Vote::Active) => active += 1,
+                Some(Vote::Active { quiet_ms }) => {
+                    active += 1;
+                    active_quiet_ms = Some(active_quiet_ms.map_or(quiet_ms, |ms| ms.max(quiet_ms)));
+                }
                 Some(Vote::Unauthorized) => unauthorized += 1,
                 Some(Vote::Ended(size)) if allow_ended => {
                     end.get_or_insert(size);
@@ -250,14 +256,16 @@ mod replies {
             fenced,
             unauthorized,
             activity_votes(requested.tenure == Tenure::Custody, active, active + fenced),
-            active != 0,
+            active_quiet_ms.is_some(),
             pending,
             held,
             in_flight,
         ) {
             Decision::Ended => end.map_or(Failure::Unavailable, |size| Failure::Ended { size }),
             Decision::Fenced => maximum.map_or(Failure::Unavailable, Failure::Fenced),
-            Decision::Active => Failure::Active,
+            Decision::Active => active_quiet_ms.map_or(Failure::Unavailable, |quiet_ms| {
+                Failure::Active { quiet_ms }
+            }),
             Decision::Unauthorized => Failure::Unauthorized,
             _ => Failure::Unavailable,
         }
@@ -318,14 +326,14 @@ mod tests {
     }
 
     #[test]
-    fn writer_activity_requires_a_majority_of_explicit_votes() {
+    fn writer_activity_preserves_the_duration_and_requires_explicit_votes() {
         let ensemble = genesis().members;
         let writer = ballot(1);
         let custody = Ballot {
             tenure: Tenure::Custody,
             ..writer
         };
-        let activity = Vote::refusal(&KReply::<()>::Active { quiet_ms: 14_000 });
+        let activity = |quiet_ms| Vote::refusal(&KReply::<()>::Active { quiet_ms });
         let busy = Vote::refusal(&KReply::<()>::Busy);
         let classify_votes = |requested, votes: [Option<Vote>; 3]| {
             blocked(
@@ -338,12 +346,22 @@ mod tests {
             )
         };
 
-        let mixed = [Some(activity), Some(Vote::Fenced(ballot(2))), Some(busy)];
+        let mixed = [
+            Some(activity(14_000)),
+            Some(Vote::Fenced(ballot(2))),
+            Some(busy),
+        ];
         assert_eq!(classify_votes(writer, mixed), Failure::Unavailable);
-        assert_eq!(classify_votes(custody, mixed), Failure::Active);
+        assert_eq!(
+            classify_votes(custody, mixed),
+            Failure::Active { quiet_ms: 14_000 }
+        );
 
-        let active = [Some(activity), Some(activity), Some(busy)];
-        assert_eq!(classify_votes(writer, active), Failure::Active);
+        let active = [Some(activity(14_000)), Some(activity(18_000)), Some(busy)];
+        assert_eq!(
+            classify_votes(writer, active),
+            Failure::Active { quiet_ms: 18_000 }
+        );
         assert_eq!(
             classify_votes(writer, [active[0], active[1], None]),
             Failure::Unavailable

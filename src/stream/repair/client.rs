@@ -115,7 +115,9 @@ impl Driver {
                     custody: ballot.tenure == Tenure::Custody,
                 })
             }
-            RoundStop::Resolved(SealOutcome::Refused(Failure::Active)) => Err(SealResult::Active),
+            RoundStop::Resolved(SealOutcome::Refused(Failure::Active { .. })) => {
+                Err(SealResult::Active)
+            }
             RoundStop::Resolved(SealOutcome::Refused(Failure::Unauthorized)) => {
                 Err(SealResult::Unauthorized)
             }
