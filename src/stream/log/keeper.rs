@@ -28,7 +28,7 @@
 //!   epoch key the store seals it at rest. A record whose epoch key was
 //!   forgotten is held without its bytes and refused `Punctured`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::epoch::EpochScope;
 use super::rules;
@@ -37,8 +37,88 @@ use std::sync::Arc;
 
 use journal_contract::next::log::{
     BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis,
-    SegmentId, SignedFenced, Signer, chain_base, chain_step,
+    SegmentId, Signature, SignedFenced, Signer, chain_base, chain_step, verify_signature,
 };
+
+/// The writer's signed trim (SPEC r4 §2.9): under the segment key, over
+/// `"logkeeper/trim/v1\0" ‖ segment u128 ‖ through u64 ‖ chain(through)`.
+///
+/// The writer signs it only once the Announce naming a root that covers
+/// `through` is committed (its precondition for any trim), so a valid
+/// `TrimSeal` attests that every record of the segment at or below
+/// `through` is durable in a root. It is the only coverage fact the
+/// cell-wide epoch forget accepts: a keeper cannot make one up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrimSeal {
+    pub through: Lsn,
+    pub chain: Digest32,
+    pub signature: Signature,
+}
+
+/// The size of a [`TrimSeal`]'s canonical bytes.
+pub const TRIM_SEAL_BYTES: usize = 8 + 32 + 64;
+
+const TRIM_TAG: &[u8] = b"logkeeper/trim/v1\0";
+
+impl TrimSeal {
+    /// The signed message.
+    pub fn message(segment: SegmentId, through: Lsn, chain: &Digest32) -> Vec<u8> {
+        let mut out = TRIM_TAG.to_vec();
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&through.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out
+    }
+
+    /// The writer's seal of a trim through `through`, where the chain is
+    /// `chain`.
+    pub fn sign(signer: &Signer, segment: SegmentId, through: Lsn, chain: Digest32) -> Self {
+        Self {
+            through,
+            chain,
+            signature: Signature(signer.sign(&Self::message(segment, through, &chain))),
+        }
+    }
+
+    /// Whether the writer of `genesis` signed this for `segment` (the
+    /// genesis's own id).
+    pub fn verifies(&self, genesis: &SegmentGenesis, segment: SegmentId) -> bool {
+        genesis.id() == segment
+            && verify_signature(
+                &genesis.segment_key,
+                &Self::message(segment, self.through, &self.chain),
+                &self.signature.0,
+            )
+    }
+
+    /// Canonical bytes: through u64, chain 32 bytes, signature 64 bytes.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.through.0.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        out.extend_from_slice(&self.signature.0);
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != TRIM_SEAL_BYTES {
+            return None;
+        }
+        Some(Self {
+            through: Lsn(u64::from_be_bytes(bytes[..8].try_into().ok()?)),
+            chain: bytes[8..40].try_into().ok()?,
+            signature: Signature(bytes[40..].try_into().ok()?),
+        })
+    }
+}
+
+/// A coverage fact a keeper publishes: the newest writer-signed trim of a
+/// segment, with the genesis that names its segment key, and every epoch
+/// the keeper stored records of the segment under (for compaction).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedFloor {
+    pub genesis: SegmentGenesis,
+    pub seal: TrimSeal,
+    pub touched: BTreeSet<u32>,
+}
 
 /// Whether `seal` is the segment writer's signature for `segment`.
 pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchSeal) -> bool {
@@ -102,9 +182,13 @@ pub enum SegRequest {
     Describe {
         segment: SegmentId,
     },
+    /// Keepers may forget records at or below `through`. `seal`, the
+    /// writer's [`TrimSeal`] at or below `through`, is kept and published
+    /// as a coverage fact; a trim without one trims locally only.
     Trim {
         segment: SegmentId,
         through: Lsn,
+        seal: Option<TrimSeal>,
     },
     Drop {
         segment: SegmentId,
@@ -252,6 +336,8 @@ pub enum Event {
         /// The chain digest at `through`, so a replay whose trimmed records
         /// were punctured still knows the chain at the floor.
         chain: Option<Digest32>,
+        /// The writer's verified seal, when newer than the one held.
+        seal: Option<TrimSeal>,
     },
     Dropped {
         segment: SegmentId,
@@ -290,6 +376,11 @@ struct Live {
     floor_chain: Option<Digest32>,
     /// Records held per epoch.
     days: BTreeMap<u32, u64>,
+    /// Every epoch records of this segment were stored under here, trimmed
+    /// or not.
+    touched: BTreeSet<u32>,
+    /// The newest writer-signed trim received.
+    trim_seal: Option<TrimSeal>,
     /// Writer seals of batches ending in `(floor, accepted]`.
     seals: BTreeMap<Lsn, BatchSeal>,
     tip: Option<BatchSeal>,
@@ -376,6 +467,26 @@ impl Live {
         self.seals.retain(|last, _| *last > floor);
     }
 
+    /// Keeps `seal` if it is newer than the trim seal held.
+    fn note_trim_seal(&mut self, seal: Option<TrimSeal>) {
+        if let Some(seal) = seal
+            && self.trim_seal.is_none_or(|held| seal.through > held.through)
+        {
+            self.trim_seal = Some(seal);
+        }
+    }
+
+    /// The coverage fact a tombstone keeps.
+    fn signed_floor(&self) -> Option<Box<SignedFloor>> {
+        self.trim_seal.map(|seal| {
+            Box::new(SignedFloor {
+                genesis: self.genesis.clone(),
+                seal,
+                touched: self.touched.clone(),
+            })
+        })
+    }
+
     fn forget_day(&mut self, day: u32) {
         if let Some(count) = self.days.get_mut(&day) {
             *count -= 1;
@@ -445,6 +556,7 @@ impl Live {
             ));
             self.accepted = Lsn(self.accepted.0 + 1);
             *self.days.entry(held.day).or_default() += 1;
+            self.touched.insert(held.day);
             self.records.push_back(held);
             self.chains.push_back(chain);
         }
@@ -462,15 +574,14 @@ enum Slot {
     Live(Box<Live>),
     /// A dropped segment: kept so a late append or genesis refuses (Q2).
     /// `chain` is the chain digest at `accepted`, when it was known.
-    /// `covers`: it held records when dropped, so the drop was asked for
-    /// (keeper expiry drops only segments that never held one) and stands
-    /// as a coverage fact for every position (SPEC r4 §2.9).
     /// `commit` and `last_masking` are the live segment's when dropped, so
     /// no scalar a keeper reports ever decreases across a drop (K4, K7).
+    /// `floor`: the newest writer-signed trim it held, still published (a
+    /// drop itself covers nothing, SPEC r4 §2.9).
     Tombstone {
         accepted: Lsn,
         chain: Option<Digest32>,
-        covers: bool,
+        floor: Option<Box<SignedFloor>>,
         commit: Lsn,
         last_masking: Lsn,
     },
@@ -619,24 +730,23 @@ impl Segments {
         entries
     }
 
-    /// This keeper's coverage facts: the trim floor of every live segment
-    /// trimmed past its genesis, and every segment dropped while it held
-    /// records.
-    pub fn floors(&self) -> (Vec<(SegmentId, Lsn)>, Vec<SegmentId>) {
-        let mut trimmed = Vec::new();
-        let mut dropped = Vec::new();
-        for (id, slot) in &self.slots {
-            match slot {
-                Slot::Live(live) if live.floor > live.genesis.floor() => {
-                    trimmed.push((*id, live.floor));
-                }
-                Slot::Tombstone { covers: true, .. } => dropped.push(*id),
-                _ => {}
-            }
-        }
-        trimmed.sort();
-        dropped.sort();
-        (trimmed, dropped)
+    /// This keeper's coverage facts: the newest writer-signed trim of
+    /// every segment, live or dropped, that it received one for.
+    pub fn floors(&self) -> Vec<SignedFloor> {
+        let mut floors: Vec<SignedFloor> = self
+            .slots
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Live(live) => live.trim_seal.map(|seal| SignedFloor {
+                    genesis: live.genesis.clone(),
+                    seal,
+                    touched: live.touched.clone(),
+                }),
+                Slot::Tombstone { floor, .. } => floor.as_deref().cloned(),
+            })
+            .collect();
+        floors.sort_by_key(|floor| floor.genesis.id());
+        floors
     }
 
     /// The scope of a live segment.
@@ -728,12 +838,13 @@ impl Segments {
                 let accepted = live.accepted;
                 let chain = live.chain_at(accepted);
                 let (commit, last_masking) = (live.commit, live.last_masking);
+                let floor = live.signed_floor();
                 self.slots.insert(
                     id,
                     Slot::Tombstone {
                         accepted,
                         chain,
-                        covers: false,
+                        floor,
                         commit,
                         last_masking,
                     },
@@ -805,6 +916,8 @@ impl Segments {
                         chains: VecDeque::new(),
                         floor_chain: Some(chain_base(id)),
                         days: BTreeMap::new(),
+                        touched: BTreeSet::new(),
+                        trim_seal: None,
                         seals: BTreeMap::new(),
                         tip: None,
                         signed: None,
@@ -851,37 +964,27 @@ impl Segments {
                 segment,
                 through,
                 chain,
+                seal,
             } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {
                     live.trim(through, chain);
+                    live.note_trim_seal(seal);
                 }
             }
             Event::Dropped { segment } => {
-                let tombstone = match self.slots.get(&segment) {
+                let tombstone = match self.slots.remove(&segment) {
                     Some(Slot::Live(live)) => Slot::Tombstone {
                         accepted: live.accepted,
                         chain: live.chain_at(live.accepted),
-                        covers: live.accepted > live.genesis.floor(),
+                        floor: live.signed_floor(),
                         commit: live.commit,
                         last_masking: live.last_masking,
                     },
-                    Some(Slot::Tombstone {
-                        accepted,
-                        chain,
-                        covers,
-                        commit,
-                        last_masking,
-                    }) => Slot::Tombstone {
-                        accepted: *accepted,
-                        chain: *chain,
-                        covers: *covers,
-                        commit: *commit,
-                        last_masking: *last_masking,
-                    },
+                    Some(tombstone @ Slot::Tombstone { .. }) => tombstone,
                     None => Slot::Tombstone {
                         accepted: Lsn(0),
                         chain: None,
-                        covers: false,
+                        floor: None,
                         commit: Lsn(0),
                         last_masking: Lsn(0),
                     },
@@ -1189,23 +1292,32 @@ impl Segments {
                     Vec::new(),
                 )
             }
-            SegRequest::Trim { through, .. } => {
+            SegRequest::Trim { through, seal, .. } => {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                let Some(through) = rules::trim_floor(live.floor.0, live.accepted.0, through.0)
-                    .map(Lsn)
-                else {
+                if let Some(seal) = &seal
+                    && (seal.through > through
+                        || !seal.verifies(&live.genesis, id)
+                        || live.chain_at(seal.through).is_some_and(|c| c != seal.chain))
+                {
+                    return refused(SegRefusal::Forged);
+                }
+                let seal = seal.filter(|s| live.trim_seal.is_none_or(|held| s.through > held.through));
+                let local = rules::trim_floor(live.floor.0, live.accepted.0, through.0).map(Lsn);
+                let Some(through) = local.or(seal.map(|_| live.floor)) else {
                     return (SegReply::State(live.state()), Vec::new());
                 };
                 let chain = live.chain_at(through);
                 live.trim(through, chain);
+                live.note_trim_seal(seal);
                 (
                     SegReply::State(live.state()),
                     vec![Event::Trimmed {
                         segment: id,
                         through,
                         chain,
+                        seal,
                     }],
                 )
             }
@@ -1218,13 +1330,13 @@ impl Segments {
                 }
                 let state = live.state();
                 let chain = live.chain_at(state.accepted);
-                let covers = live.accepted > live.genesis.floor();
+                let floor = live.signed_floor();
                 self.slots.insert(
                     id,
                     Slot::Tombstone {
                         accepted: state.accepted,
                         chain,
-                        covers,
+                        floor,
                         commit: state.commit,
                         last_masking: state.last_masking,
                     },
@@ -1305,6 +1417,15 @@ impl TestWriter {
 
     pub(crate) fn seal(&self, last: Lsn, chain: Digest32, commit: Lsn) -> BatchSeal {
         super::sign_seal(&self.signer, self.segment, last, chain, commit)
+    }
+
+    /// A trim through the last append, with the writer's seal there.
+    pub(crate) fn trim(&self) -> SegRequest {
+        SegRequest::Trim {
+            segment: self.segment,
+            through: self.last,
+            seal: Some(TrimSeal::sign(&self.signer, self.segment, self.last, self.chain)),
+        }
     }
 
     /// The next append of `records`, signed.

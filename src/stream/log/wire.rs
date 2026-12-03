@@ -10,18 +10,22 @@ use journal_contract::next::log::{
     SignedFenced,
 };
 
-use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState, Unreadable};
+use super::keeper::{
+    Event, SegRefusal, SegReply, SegRequest, SegState, TRIM_SEAL_BYTES, TrimSeal, Unreadable,
+};
 
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF4 for the
-/// fence-certificate format (a state carries the keeper's fence signature;
-/// geneses carry member fence keys and predecessor certificates). 0xF3
+/// The first byte of every segment wire body and WAL event: 0xF5 for the
+/// signed-trim format (`Trim` and `Trimmed` carry the writer's optional
+/// [`TrimSeal`]). 0xF4 (the fence-certificate format: a state carries the
+/// keeper's fence signature; geneses carry member fence keys and
+/// predecessor certificates), 0xF3
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xF4;
+pub const VERSION: u8 = 0xF5;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -37,6 +41,15 @@ impl Default for Out {
 impl Out {
     fn seal(&mut self, seal: &BatchSeal) {
         seal.put(&mut self.0);
+    }
+    fn option_trim_seal(&mut self, seal: &Option<TrimSeal>) {
+        match seal {
+            None => self.0.push(0),
+            Some(seal) => {
+                self.0.push(1);
+                seal.put(&mut self.0);
+            }
+        }
     }
     fn seals(&mut self, seals: &[BatchSeal]) {
         self.u32(u32::try_from(seals.len()).expect("seal count"));
@@ -124,6 +137,13 @@ impl<'a> In<'a> {
     }
     fn seal(&mut self) -> Option<BatchSeal> {
         BatchSeal::decode(self.take(BATCH_SEAL_BYTES)?)
+    }
+    fn option_trim_seal(&mut self) -> Option<Option<TrimSeal>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(TrimSeal::decode(self.take(TRIM_SEAL_BYTES)?)?)),
+            _ => None,
+        }
     }
     fn seals(&mut self) -> Option<Vec<BatchSeal>> {
         let count = self.u32()?;
@@ -281,10 +301,15 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.u8(8);
             out.segment(*segment);
         }
-        SegRequest::Trim { segment, through } => {
+        SegRequest::Trim {
+            segment,
+            through,
+            seal,
+        } => {
             out.u8(9);
             out.segment(*segment);
             out.lsn(*through);
+            out.option_trim_seal(seal);
         }
         SegRequest::Drop { segment } => {
             out.u8(10);
@@ -333,6 +358,7 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
         9 => SegRequest::Trim {
             segment: input.segment()?,
             through: input.lsn()?,
+            seal: input.option_trim_seal()?,
         },
         10 => SegRequest::Drop {
             segment: input.segment()?,
@@ -532,11 +558,13 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             segment,
             through,
             chain,
+            seal,
         } => {
             out.u8(4);
             out.segment(*segment);
             out.lsn(*through);
             out.option_digest(chain);
+            out.option_trim_seal(seal);
         }
         Event::Dropped { segment } => {
             out.u8(5);
@@ -567,6 +595,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
             segment: input.segment()?,
             through: input.lsn()?,
             chain: input.option_digest()?,
+            seal: input.option_trim_seal()?,
         },
         5 => Event::Dropped {
             segment: input.segment()?,
@@ -758,6 +787,11 @@ mod tests {
     #[test]
     fn every_message_round_trips() {
         let s = SegmentId(9);
+        let trim_seal = TrimSeal {
+            through: Lsn(2),
+            chain: [6; 32],
+            signature: Signature([7; 64]),
+        };
         let records = vec![
             Record::plain(Bytes::from_static(b"a")),
             Record::masking(Bytes::from_static(b"")),
@@ -806,6 +840,12 @@ mod tests {
             SegRequest::Trim {
                 segment: s,
                 through: Lsn(1),
+                seal: None,
+            },
+            SegRequest::Trim {
+                segment: s,
+                through: Lsn(2),
+                seal: Some(trim_seal),
             },
             SegRequest::Drop { segment: s },
         ] {
@@ -849,11 +889,13 @@ mod tests {
                 segment: s,
                 through: Lsn(1),
                 chain: Some([5; 32]),
+                seal: Some(trim_seal),
             },
             Event::Trimmed {
                 segment: s,
                 through: Lsn(1),
                 chain: None,
+                seal: None,
             },
             Event::Dropped { segment: s },
         ] {

@@ -16,27 +16,34 @@
 //!
 //! **Forgetting an epoch is gated on coverage, not liveness.** Beside its
 //! hint a keeper publishes, under the same `keeper/<cell>/` prefix:
-//! - a [`DayManifest`] per closed day: for each segment, the highest
-//!   position it holds of that day;
-//! - its [`TrimFloors`]: each segment's trim floor and each segment
-//!   dropped while it held records (facts about the segment's history: a
-//!   writer trims only to a durable root whose Announce is committed);
+//! - a [`DayManifest`] per closed day, signed with its CA-bound identity
+//!   key: for each segment, the highest position it holds of that day;
+//! - its [`TrimFloors`]: for each segment, the newest trim the writer
+//!   signed under the segment key, with the genesis naming that key.
 //!
-//! and an operator may publish a [`Retirement`] for a keeper whose disk is
-//! gone. A day's key is deleted only when [`forget_admitted`] holds. A
-//! keeper that restarted empty vouches for nothing before it restarted, so
-//! a day it may have held waits for its old manifest or its retirement.
+//! An operator publishes a [`Retirement`] at `retire/<cell>/<keeper>`,
+//! outside `keeper/`, for a keeper whose disk is gone. A day's key is
+//! deleted only when [`forget_admitted`] holds. Nothing a keeper can write
+//! lets another keeper's copy go: a manifest counts only signed by the
+//! keeper of its slot, a floor only signed by the segment's writer, and
+//! retirements are read only from the operator's prefix. A keeper that
+//! restarted empty vouches for nothing before it restarted, so a day it
+//! may have held waits for its old manifest or its retirement.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 
 use journal_contract::BoxFuture;
-use journal_contract::next::log::{KeeperId, LOG_FORMAT, Lsn, Member, SegmentId};
+use std::sync::Arc;
+
+use journal_contract::next::log::{KeeperId, LOG_FORMAT, Lsn, Member, SegmentGenesis, SegmentId};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use super::KeeperSet;
 use super::epoch::EpochScope;
+use super::identity::{IdentitySignature, IdentitySigner, IdentityVerifier};
+use super::keeper::{TRIM_SEAL_BYTES, TrimSeal};
 use super::register::RegisterError;
 use super::rules;
 use super::store::{EpochReport, SegmentStore};
@@ -253,7 +260,7 @@ fn ring(keeper: KeeperId) -> String {
 }
 
 /// Names under `keeper/<cell>/` that are not zones: the forget's objects.
-pub const RESERVED: [&str; 3] = ["manifest", "floors", "retire"];
+pub const RESERVED: [&str; 2] = ["manifest", "floors"];
 
 /// The prefix of every keeper hint of `cell` (and of the forget's objects,
 /// under the [`RESERVED`] names).
@@ -386,27 +393,47 @@ pub struct ManifestEntry {
 }
 
 /// What one keeper held of one closed day, for every pool of the cell
-/// (SPEC r4 §2.9). Published once the day is closed (no record is sealed
-/// under it again); republished only smaller (records trimmed or dropped
-/// since). A keeper never publishes one for a day before its `since`.
+/// (SPEC r4 §2.9), signed by the keeper's CA-bound identity key. Published
+/// once the day is closed (no record is sealed under it again); republished
+/// smaller when records of the day were trimmed or dropped. A keeper never
+/// publishes one for a day before its `since`. The gate counts it only if
+/// its signature verifies against the certificate of the keeper whose slot
+/// it fills, so a forged one can only block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DayManifest {
     pub keeper: KeeperId,
     pub day: u32,
     pub entries: Vec<ManifestEntry>,
+    /// The signer's wall clock, ms since the Unix epoch: the time its
+    /// certificate must have been valid at.
+    pub signed_at_ms: u64,
+    pub signature: IdentitySignature,
 }
 
-const MANIFEST_TAG: &[u8] = b"logkeeper/day-manifest/v1\0";
+const MANIFEST_TAG: &[u8] = b"logkeeper/day-manifest/v2\0";
+
+/// The context of a manifest's identity signature.
+pub const MANIFEST_CONTEXT: &[u8] = b"logkeeper/manifest/v1\0";
 
 impl DayManifest {
-    /// The tag, keeper u128, day u32, then a u32 count of entries, each
-    /// pool (u16 length, UTF-8), segment u128 and held position u64.
-    pub fn bytes(&self) -> Vec<u8> {
-        let mut out = MANIFEST_TAG.to_vec();
-        out.extend_from_slice(&self.keeper.0.to_be_bytes());
-        out.extend_from_slice(&self.day.to_be_bytes());
-        out.extend_from_slice(&u32::try_from(self.entries.len()).unwrap_or(0).to_be_bytes());
-        for entry in &self.entries {
+    /// What the keeper signs (after [`MANIFEST_CONTEXT`]): cell (u16
+    /// length, UTF-8), keeper u128, day u32, `signed_at_ms` u64, a u32
+    /// count of entries, each pool (u16 length, UTF-8), segment u128 and
+    /// held position u64.
+    pub fn message(
+        cell: &str,
+        keeper: KeeperId,
+        day: u32,
+        signed_at_ms: u64,
+        entries: &[ManifestEntry],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_str(&mut out, cell);
+        out.extend_from_slice(&keeper.0.to_be_bytes());
+        out.extend_from_slice(&day.to_be_bytes());
+        out.extend_from_slice(&signed_at_ms.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(entries.len()).unwrap_or(0).to_be_bytes());
+        for entry in entries {
             put_str(&mut out, &entry.pool);
             out.extend_from_slice(&entry.segment.0.to_be_bytes());
             out.extend_from_slice(&entry.held.0.to_be_bytes());
@@ -414,10 +441,60 @@ impl DayManifest {
         out
     }
 
+    /// `signer`'s manifest of `day` in `cell`.
+    pub fn sign(
+        signer: &dyn IdentitySigner,
+        cell: &str,
+        day: u32,
+        entries: Vec<ManifestEntry>,
+        signed_at_ms: u64,
+    ) -> std::io::Result<Self> {
+        let keeper = signer.keeper();
+        let message = Self::message(cell, keeper, day, signed_at_ms, &entries);
+        Ok(Self {
+            keeper,
+            day,
+            entries,
+            signed_at_ms,
+            signature: signer.sign_identity(MANIFEST_CONTEXT, &message)?,
+        })
+    }
+
+    /// Whether the keeper it names signed it for `cell`.
+    pub fn verifies(&self, cell: &str, verifier: &dyn IdentityVerifier) -> bool {
+        verifier.verify_identity(
+            self.keeper,
+            self.signed_at_ms,
+            MANIFEST_CONTEXT,
+            &Self::message(cell, self.keeper, self.day, self.signed_at_ms, &self.entries),
+            &self.signature,
+        )
+    }
+
+    /// The tag, keeper u128, day u32, `signed_at_ms` u64, the entries (u32
+    /// count; pool, segment u128, held u64 each), then the signature
+    /// ([`IdentitySignature::put`]). The cell is in the key and the signed
+    /// message, not the bytes.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = MANIFEST_TAG.to_vec();
+        out.extend_from_slice(&self.keeper.0.to_be_bytes());
+        out.extend_from_slice(&self.day.to_be_bytes());
+        out.extend_from_slice(&self.signed_at_ms.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(self.entries.len()).unwrap_or(0).to_be_bytes());
+        for entry in &self.entries {
+            put_str(&mut out, &entry.pool);
+            out.extend_from_slice(&entry.segment.0.to_be_bytes());
+            out.extend_from_slice(&entry.held.0.to_be_bytes());
+        }
+        self.signature.put(&mut out);
+        out
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut input = In(bytes.strip_prefix(MANIFEST_TAG)?);
         let keeper = KeeperId(input.u128()?);
         let day = input.u32()?;
+        let signed_at_ms = input.u64()?;
         let entries = (0..input.u32()?)
             .map(|_| {
                 Some(ManifestEntry {
@@ -427,14 +504,18 @@ impl DayManifest {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        input.0.is_empty().then_some(Self {
+        let (signature, rest) = IdentitySignature::take(input.0)?;
+        rest.is_empty().then_some(Self {
             keeper,
             day,
             entries,
+            signed_at_ms,
+            signature,
         })
     }
 
-    /// `keeper/<cell>/manifest/<day:010>/<keeper:032x>`.
+    /// `keeper/<cell>/manifest/<day:010>/<keeper:032x>`: the slot of the
+    /// keeper it names.
     pub fn key(&self, cell: &str) -> String {
         format!("{}{:032x}", manifest_prefix(cell, self.day), self.keeper.0)
     }
@@ -445,36 +526,33 @@ pub fn manifest_prefix(cell: &str, day: u32) -> String {
     format!("keeper/{cell}/manifest/{day:010}/")
 }
 
-/// One keeper's coverage facts (SPEC r4 §2.9): each segment's trim floor
-/// and each segment dropped while it held records, from its WAL. A trim
-/// floor is a fact about the segment's history (the writer trims only to a
-/// durable root whose Announce is committed), so any keeper's floor covers
-/// every keeper's copy at or below it.
+/// One keeper's coverage facts (SPEC r4 §2.9): for each segment, the
+/// newest writer-signed trim it received ([`TrimSeal`]) with the segment's
+/// genesis, which names the segment key it verifies under. A trim seal is a
+/// fact about the segment's history (the writer signs only once the
+/// Announce naming the root is committed), so any keeper's verified floor
+/// covers every keeper's copy at or below it, and no keeper can forge one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrimFloors {
     pub keeper: KeeperId,
-    /// `(segment, trimmed through)`.
-    pub trimmed: Vec<(SegmentId, Lsn)>,
-    pub dropped: Vec<SegmentId>,
+    pub floors: Vec<(SegmentGenesis, TrimSeal)>,
 }
 
-const FLOORS_TAG: &[u8] = b"logkeeper/trim-floors/v1\0";
+const FLOORS_TAG: &[u8] = b"logkeeper/trim-floors/v2\0";
 
 impl TrimFloors {
-    /// The tag, keeper u128, a u32 count of trimmed segments (segment u128,
-    /// through u64 each), a u32 count of dropped segments (segment u128
-    /// each).
+    /// The tag, keeper u128, a u32 count of floors, each the genesis (u32
+    /// length, `SegmentGenesis::bytes`) and the trim seal
+    /// (`TrimSeal::put`: through u64, chain 32 bytes, signature 64 bytes).
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = FLOORS_TAG.to_vec();
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
-        out.extend_from_slice(&u32::try_from(self.trimmed.len()).unwrap_or(0).to_be_bytes());
-        for (segment, through) in &self.trimmed {
-            out.extend_from_slice(&segment.0.to_be_bytes());
-            out.extend_from_slice(&through.0.to_be_bytes());
-        }
-        out.extend_from_slice(&u32::try_from(self.dropped.len()).unwrap_or(0).to_be_bytes());
-        for segment in &self.dropped {
-            out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(self.floors.len()).unwrap_or(0).to_be_bytes());
+        for (genesis, seal) in &self.floors {
+            let genesis = genesis.bytes();
+            out.extend_from_slice(&u32::try_from(genesis.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(&genesis);
+            seal.put(&mut out);
         }
         out
     }
@@ -482,17 +560,15 @@ impl TrimFloors {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut input = In(bytes.strip_prefix(FLOORS_TAG)?);
         let keeper = KeeperId(input.u128()?);
-        let trimmed = (0..input.u32()?)
-            .map(|_| Some((SegmentId(input.u128()?), Lsn(input.u64()?))))
+        let floors = (0..input.u32()?)
+            .map(|_| {
+                let len = input.u32()? as usize;
+                let genesis = SegmentGenesis::decode(input.take(len)?)?;
+                let seal = TrimSeal::decode(input.take(TRIM_SEAL_BYTES)?)?;
+                Some((genesis, seal))
+            })
             .collect::<Option<Vec<_>>>()?;
-        let dropped = (0..input.u32()?)
-            .map(|_| Some(SegmentId(input.u128()?)))
-            .collect::<Option<Vec<_>>>()?;
-        input.0.is_empty().then_some(Self {
-            keeper,
-            trimmed,
-            dropped,
-        })
+        input.0.is_empty().then_some(Self { keeper, floors })
     }
 
     /// `keeper/<cell>/floors/<keeper:032x>`.
@@ -508,6 +584,10 @@ impl TrimFloors {
 /// the keeper restarted empty, or `u32::MAX` for a keeper gone for good.
 /// Void while the keeper's hint is live and vouches for a day at or below
 /// `through`.
+///
+/// Retirements live at `retire/<cell>/<keeper:032x>`, outside `keeper/`:
+/// only the operator role may write there, never a keeper. The gate reads
+/// them nowhere else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Retirement {
     pub keeper: KeeperId,
@@ -538,7 +618,7 @@ impl Retirement {
         let through = input.u32()?;
         let at_ms = input.u64()?;
         let evidence = input.str()?;
-        (input.0.is_empty() && !evidence.is_empty()).then_some(Self {
+        (input.0.is_empty() && !evidence.trim().is_empty()).then_some(Self {
             keeper,
             through,
             at_ms,
@@ -546,10 +626,15 @@ impl Retirement {
         })
     }
 
-    /// `keeper/<cell>/retire/<keeper:032x>`.
+    /// `retire/<cell>/<keeper:032x>`.
     pub fn key(&self, cell: &str) -> String {
-        format!("keeper/{cell}/retire/{:032x}", self.keeper.0)
+        format!("{}{:032x}", retire_prefix(cell), self.keeper.0)
     }
+}
+
+/// The prefix of every retirement of `cell`: `retire/<cell>/`.
+pub fn retire_prefix(cell: &str) -> String {
+    format!("retire/{cell}/")
 }
 
 /// Why [`retire`] refused.
@@ -580,9 +665,9 @@ impl std::fmt::Display for RetireError {
 impl std::error::Error for RetireError {}
 
 /// The operator path for a keeper whose disk is gone: publishes `record`
-/// under `keeper/<cell>/retire/`, replacing an earlier one. Refused
-/// without evidence, or while the keeper's live hint vouches for a day at
-/// or below `through`.
+/// at `retire/<cell>/<keeper>`, replacing an earlier one. Refused without
+/// evidence, or while the keeper's live hint vouches for a day at or below
+/// `through`. Needs the operator role: keepers cannot write `retire/`.
 pub async fn retire(
     store: &dyn HintStore,
     cell: &str,
@@ -605,7 +690,8 @@ pub async fn retire(
         .map_err(RetireError::Store)
 }
 
-/// Every manifest of `day` in `cell`.
+/// Every manifest of `day` in `cell` that sits in the slot of the keeper
+/// it names (signatures are checked by [`forget_admitted`]).
 pub async fn manifests(
     store: &dyn HintStore,
     cell: &str,
@@ -615,12 +701,15 @@ pub async fn manifests(
         .get_prefix(manifest_prefix(cell, day))
         .await?
         .into_iter()
-        .filter_map(|(_, bytes)| DayManifest::decode(&bytes))
-        .filter(|manifest| manifest.day == day)
+        .filter_map(|(key, bytes)| {
+            let manifest = DayManifest::decode(&bytes)?;
+            (manifest.day == day && manifest.key(cell) == key).then_some(manifest)
+        })
         .collect())
 }
 
-/// Every keeper's trim floors in `cell`.
+/// Every keeper's trim floors in `cell` (seals are checked by
+/// [`forget_admitted`]).
 pub async fn floors(store: &dyn HintStore, cell: &str) -> Result<Vec<TrimFloors>, RegisterError> {
     Ok(store
         .get_prefix(format!("keeper/{cell}/floors/"))
@@ -630,29 +719,36 @@ pub async fn floors(store: &dyn HintStore, cell: &str) -> Result<Vec<TrimFloors>
         .collect())
 }
 
-/// Every retirement in `cell`.
+/// Every retirement of `cell`, from `retire/<cell>/` only.
 pub async fn retirements(
     store: &dyn HintStore,
     cell: &str,
 ) -> Result<Vec<Retirement>, RegisterError> {
     Ok(store
-        .get_prefix(format!("keeper/{cell}/retire/"))
+        .get_prefix(retire_prefix(cell))
         .await?
         .into_iter()
-        .filter_map(|(_, bytes)| Retirement::decode(&bytes))
+        .filter_map(|(key, bytes)| {
+            let record = Retirement::decode(&bytes)?;
+            (record.key(cell) == key).then_some(record)
+        })
         .collect())
 }
 
 /// What the forget gate reads of a cell for one day.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct ForgetView<'a> {
+    pub cell: &'a str,
     /// Every hint of the cell, live or not: hints are never deleted, so
     /// they name every keeper that ever advertised.
     pub hints: &'a [KeeperHint],
-    /// Every published manifest of the day.
+    /// Every manifest of the day found in its keeper's slot.
     pub manifests: &'a [DayManifest],
     pub floors: &'a [TrimFloors],
+    /// From `retire/<cell>/` only.
     pub retirements: &'a [Retirement],
+    /// Checks manifest signatures against the cell's trust anchors.
+    pub verifier: &'a dyn IdentityVerifier,
     /// The reader's wall clock, ms since the Unix epoch.
     pub now_ms: u64,
 }
@@ -680,20 +776,30 @@ impl ForgetView<'_> {
 /// manifest exists). The key of `(scope, day)` may be deleted only when:
 ///
 /// 1. every keeper that may have held a record of `day` (every keeper with
-///    a hint, live or expired, whose `born` is at or before `day`) has
-///    published its manifest of `day`, or is retired through `day`;
+///    a hint, live or expired, whose `born` is at or before `day`) has a
+///    manifest of `day` in its slot, signed by its own CA-bound identity,
+///    or is retired through `day`;
 /// 2. every entry `(segment, p)` of `scope.pool` in those manifests (of
 ///    keepers not retired through `day`) is covered: some keeper published
-///    the segment trimmed through `p` or later, or dropped;
+///    a writer-signed trim of the segment through `p` or later, verified
+///    against the segment key its genesis names;
 ///
-/// and some hint exists. The two-day margin (no keeper seals under a
-/// closed day) is the caller's ([`SegmentStore::release_epochs`]), and a
+/// and some hint exists. Forged objects can only block: an unsigned or
+/// mis-signed manifest does not count (its keeper stays unaccounted), an
+/// unsigned floor covers nothing, and retirements are read only from the
+/// operator's `retire/` prefix. The two-day margin (no keeper seals under
+/// a closed day) is the caller's ([`SegmentStore::release_epochs`]), and a
 /// manifest exists only once its keeper closed the day. Liveness plays no
 /// part: an expired hint blocks like a live one, and a keeper that
 /// restarted empty vouches for nothing before its `since`.
 pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> bool {
     let some_hint = !view.hints.is_empty();
-    let published: HashSet<KeeperId> = view.manifests.iter().map(|m| m.keeper).collect();
+    let signed: Vec<&DayManifest> = view
+        .manifests
+        .iter()
+        .filter(|m| m.day == day && m.verifies(view.cell, view.verifier))
+        .collect();
+    let published: HashSet<KeeperId> = signed.iter().map(|m| m.keeper).collect();
     let all_accounted = some_hint
         && view.hints.iter().all(|hint| {
             rules::keeper_accounted(
@@ -707,32 +813,28 @@ pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> b
         return rules::forget_admitted(some_hint, all_accounted, false);
     }
     let mut trimmed: HashMap<SegmentId, Lsn> = HashMap::new();
-    let mut dropped: HashSet<SegmentId> = HashSet::new();
     for floors in view.floors {
-        for (segment, through) in &floors.trimmed {
-            let floor = trimmed.entry(*segment).or_insert(*through);
-            *floor = (*floor).max(*through);
+        for (genesis, seal) in &floors.floors {
+            let segment = genesis.id();
+            if seal.verifies(genesis, segment) {
+                let floor = trimmed.entry(segment).or_insert(seal.through);
+                *floor = (*floor).max(seal.through);
+            }
         }
-        dropped.extend(floors.dropped.iter().copied());
     }
-    let all_covered = view
-        .manifests
+    let all_covered = signed
         .iter()
-        .filter(|manifest| manifest.day == day && !view.retired(manifest.keeper, day))
+        .filter(|manifest| !view.retired(manifest.keeper, day))
         .flat_map(|manifest| &manifest.entries)
         .filter(|entry| entry.pool == scope.pool)
         .all(|entry| {
-            rules::entry_covered(
-                dropped.contains(&entry.segment),
-                trimmed.get(&entry.segment).map(|floor| floor.0),
-                entry.held.0,
-            )
+            rules::entry_covered(trimmed.get(&entry.segment).map(|floor| floor.0), entry.held.0)
         });
     rules::forget_admitted(some_hint, all_accounted, all_covered)
 }
 
 /// A keeper's advertising round (SPEC r4 §2.9, §5.4).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Advertiser {
     pub cell: String,
     pub keeper: KeeperId,
@@ -745,6 +847,10 @@ pub struct Advertiser {
     pub ttl_ms: u64,
     /// The store's capacity, for `free`.
     pub capacity: usize,
+    /// Signs its manifests: its CA-bound identity.
+    pub identity: Arc<dyn IdentitySigner>,
+    /// Checks other keepers' manifests.
+    pub verifier: Arc<dyn IdentityVerifier>,
 }
 
 fn failed(error: std::io::Error) -> RegisterError {
@@ -757,12 +863,14 @@ impl Advertiser {
     ///    forgotten; before this incarnation's first hint, carry `born`
     ///    over from a previous incarnation's hint (and vouch only from
     ///    tomorrow if there was one);
-    /// 2. close the days at least two old and publish their manifests,
-    ///    then this keeper's trim floors, then its hint (after which the
-    ///    store may hold records);
-    /// 3. for each epoch this keeper sealed under and no longer holds, read
-    ///    the day's manifests, every floor and retirement, and forget it
-    ///    when [`forget_admitted`] holds.
+    /// 2. close the days at least two old and publish, signed, their
+    ///    manifests and those of open days that shrank;
+    /// 3. read the manifests of its open days, publish its writer-signed
+    ///    trim floors (compacted against them), then its hint (after which
+    ///    the store may hold records);
+    /// 4. for each epoch this keeper sealed under and no longer holds, read
+    ///    every floor and retirement and forget it when
+    ///    [`forget_admitted`] holds.
     ///
     /// Returns the epochs forgotten.
     pub async fn round(
@@ -786,27 +894,37 @@ impl Advertiser {
             store.prepare_announce(previous).map_err(failed)?;
         }
         for closed in store.close_days(&self.cell).map_err(failed)? {
-            let manifest = DayManifest {
-                keeper: self.keeper,
-                day: closed.day,
-                entries: closed
-                    .entries
-                    .into_iter()
-                    .map(|(pool, segment, held)| ManifestEntry {
-                        pool,
-                        segment,
-                        held,
-                    })
-                    .collect(),
-            };
+            let entries = closed
+                .entries
+                .iter()
+                .map(|(pool, segment, held)| ManifestEntry {
+                    pool: pool.clone(),
+                    segment: *segment,
+                    held: *held,
+                })
+                .collect();
+            let manifest =
+                DayManifest::sign(self.identity.as_ref(), &self.cell, closed.day, entries, now_ms)
+                    .map_err(failed)?;
             hints.put(manifest.key(&self.cell), manifest.bytes()).await?;
-            store.manifest_published(closed.day).map_err(failed)?;
+            store.manifest_published(&closed).map_err(failed)?;
         }
-        let (trimmed, dropped) = store.floors();
+        let mut by_day: BTreeMap<u32, Vec<DayManifest>> = BTreeMap::new();
+        for day in store.open_days(&self.cell) {
+            by_day.insert(day, manifests(hints, &self.cell, day).await?);
+        }
+        let named: HashSet<SegmentId> = by_day
+            .values()
+            .flatten()
+            .flat_map(|m| m.entries.iter().map(|e| e.segment))
+            .collect();
         let own = TrimFloors {
             keeper: self.keeper,
-            trimmed,
-            dropped,
+            floors: store
+                .floors(&named)
+                .into_iter()
+                .map(|floor| (floor.genesis, floor.seal))
+                .collect(),
         };
         hints.put(own.key(&self.cell), own.bytes()).await?;
         let hint = KeeperHint::of(
@@ -835,22 +953,18 @@ impl Advertiser {
         listed.push(hint);
         let floors = floors(hints, &self.cell).await?;
         let retirements = retirements(hints, &self.cell).await?;
-        let mut by_day: BTreeMap<u32, Vec<DayManifest>> = BTreeMap::new();
-        for (_, day) in &candidates {
-            if !by_day.contains_key(day) {
-                by_day.insert(*day, manifests(hints, &self.cell, *day).await?);
-            }
-        }
         Ok(store
             .release_epochs(|scope, day| {
                 scope.cell == self.cell
                     && by_day.get(&day).is_some_and(|manifests| {
                         forget_admitted(
                             &ForgetView {
+                                cell: &self.cell,
                                 hints: &listed,
                                 manifests,
                                 floors: &floors,
                                 retirements: &retirements,
+                                verifier: self.verifier.as_ref(),
                                 now_ms,
                             },
                             scope,
@@ -1100,7 +1214,6 @@ mod tests {
     }
 
     const D: u32 = 95;
-    const S: SegmentId = SegmentId(77);
 
     fn scope() -> EpochScope {
         EpochScope {
@@ -1109,26 +1222,76 @@ mod tests {
         }
     }
 
-    fn manifest(keeper: u128, held: &[(SegmentId, u64)]) -> DayManifest {
-        DayManifest {
-            keeper: KeeperId(keeper),
-            day: D,
-            entries: held
-                .iter()
-                .map(|(segment, p)| ManifestEntry {
-                    pool: "p".into(),
-                    segment: *segment,
-                    held: Lsn(*p),
+    /// S, on k1, k2, k3; its writer's segment key is `TestWriter::key(7)`.
+    fn segment() -> SegmentGenesis {
+        use journal_contract::next::log::{CellId, DbId, DbRef, NodeId, PoolId, Predecessor};
+        SegmentGenesis {
+            format: LOG_FORMAT,
+            db: DbRef {
+                cell: CellId::new("c").unwrap(),
+                pool: PoolId::new("p").unwrap(),
+                db: DbId(1),
+            },
+            writer: [7; 32],
+            writer_node: NodeId(1),
+            segment_key: crate::stream::log::keeper::TestWriter::key(7),
+            base: Lsn(1),
+            predecessor: Predecessor::Empty,
+            members: (1..=3)
+                .map(|k| Member {
+                    keeper: KeeperId(k),
+                    zone: format!("z{k}"),
+                    key: [k as u8; 32],
                 })
                 .collect(),
+            masking_base: Lsn(0),
+            nonce: 1,
         }
     }
 
-    fn floors(keeper: u128, trimmed: &[(SegmentId, u64)]) -> TrimFloors {
+    fn s() -> SegmentId {
+        segment().id()
+    }
+
+    /// The writer's trim seal of S through `through` (by `seed`'s key: 7 is
+    /// the writer's).
+    fn trim_seal(seed: u8, through: u64) -> TrimSeal {
+        let signer = journal_contract::next::log::Signer::from_seed(&[seed; 32]);
+        TrimSeal::sign(&signer, s(), Lsn(through), [through as u8; 32])
+    }
+
+    fn identities() -> &'static crate::stream::log::identity::TestIdentities {
+        static IDENTITIES: std::sync::OnceLock<crate::stream::log::identity::TestIdentities> =
+            std::sync::OnceLock::new();
+        IDENTITIES.get_or_init(|| {
+            let identities = crate::stream::log::identity::TestIdentities::new();
+            for k in 1..=4 {
+                identities.issue(KeeperId(k));
+            }
+            identities
+        })
+    }
+
+    fn manifest(keeper: u128, held: &[(SegmentId, u64)]) -> DayManifest {
+        signed_by(&identities().issue(KeeperId(keeper)), held)
+    }
+
+    fn signed_by(signer: &dyn IdentitySigner, held: &[(SegmentId, u64)]) -> DayManifest {
+        let entries = held
+            .iter()
+            .map(|(segment, p)| ManifestEntry {
+                pool: "p".into(),
+                segment: *segment,
+                held: Lsn(*p),
+            })
+            .collect();
+        DayManifest::sign(signer, "c", D, entries, 1).unwrap()
+    }
+
+    fn floors(keeper: u128, seals: &[TrimSeal]) -> TrimFloors {
         TrimFloors {
             keeper: KeeperId(keeper),
-            trimmed: trimmed.iter().map(|(s, p)| (*s, Lsn(*p))).collect(),
-            dropped: Vec::new(),
+            floors: seals.iter().map(|seal| (segment(), *seal)).collect(),
         }
     }
 
@@ -1141,10 +1304,12 @@ mod tests {
     ) -> bool {
         forget_admitted(
             &ForgetView {
+                cell: "c",
                 hints,
                 manifests,
                 floors,
                 retirements,
+                verifier: identities(),
                 now_ms,
             },
             &scope(),
@@ -1154,11 +1319,12 @@ mod tests {
 
     #[test]
     fn the_objects_round_trip() {
-        let m = manifest(2, &[(S, 9), (SegmentId(3), 1)]);
+        let m = manifest(2, &[(s(), 9), (SegmentId(3), 1)]);
         assert_eq!(DayManifest::decode(&m.bytes()), Some(m.clone()));
+        assert!(m.verifies("c", identities()));
+        assert!(!m.verifies("other", identities()), "the cell is signed");
         assert_eq!(m.key("c"), format!("keeper/c/manifest/0000000095/{:032x}", 2));
-        let mut f = floors(3, &[(S, 9)]);
-        f.dropped.push(SegmentId(4));
+        let f = floors(3, &[trim_seal(7, 9)]);
         assert_eq!(TrimFloors::decode(&f.bytes()), Some(f.clone()));
         let r = Retirement {
             keeper: KeeperId(3),
@@ -1167,9 +1333,9 @@ mod tests {
             evidence: "volume vol-1 deleted".into(),
         };
         assert_eq!(Retirement::decode(&r.bytes()), Some(r.clone()));
+        assert_eq!(r.key("c"), format!("retire/c/{:032x}", 3));
         assert!(!is_hint_key("c", &m.key("c")));
         assert!(!is_hint_key("c", &f.key("c")));
-        assert!(!is_hint_key("c", &r.key("c")));
         assert!(is_hint_key("c", &hint_key("c", &hint(1, "a"))));
     }
 
@@ -1187,26 +1353,22 @@ mod tests {
         let mut k3 = hint(3, "c");
         k3.expires_at_ms = 0;
         let hints = [k1.clone(), k2, k3];
-        let manifests = [manifest(1, &[]), manifest(2, &[(S, 9)]), manifest(3, &[(S, 9)])];
+        let manifests = [manifest(1, &[]), manifest(2, &[(s(), 9)]), manifest(3, &[(s(), 9)])];
         let now = 1_000;
         assert!(!admitted(&hints, &manifests, &[], &[], now), "p is held untrimmed on k2");
         // A floor below p does not cover it, wherever it comes from.
-        assert!(!admitted(&hints, &manifests, &[floors(1, &[(S, 8)])], &[], now));
-        // The writer trimmed through p on any one keeper: covered.
-        for keeper in 1..=3 {
+        assert!(!admitted(&hints, &manifests, &[floors(1, &[trim_seal(7, 8)])], &[], now));
+        // The writer's seal through p, published by any one keeper: covered.
+        for keeper in 1..=4 {
             assert!(
-                admitted(&hints, &manifests, &[floors(keeper, &[(S, 9)])], &[], now),
+                admitted(&hints, &manifests, &[floors(keeper, &[trim_seal(7, 9)])], &[], now),
                 "trimmed on k{keeper}"
             );
         }
-        // So is a segment dropped (while it held records) anywhere.
-        let mut dropped = floors(3, &[]);
-        dropped.dropped.push(S);
-        assert!(admitted(&hints, &manifests, &[dropped], &[], now));
         // Without k1's old manifest of D, the restarted keeper is unknown
         // for D: the forget waits for its retirement.
         let without_k1 = &manifests[1..];
-        let covered = [floors(2, &[(S, 9)])];
+        let covered = [floors(2, &[trim_seal(7, 9)])];
         assert!(!admitted(&hints, without_k1, &covered, &[], now));
         let retire_k1 = Retirement {
             keeper: KeeperId(1),
@@ -1227,12 +1389,57 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_without_the_writers_signature_covers_nothing() {
+        let hints = [hint(1, "a"), hint(2, "b"), hint(3, "c")];
+        let manifests = [manifest(1, &[]), manifest(2, &[(s(), 9)]), manifest(3, &[])];
+        // k3 publishes a floor for S through 9, signed by a key that is not
+        // S's writer's.
+        assert!(!admitted(&hints, &manifests, &[floors(3, &[trim_seal(8, 9)])], &[], 0));
+        // Or the writer's seal of another position, relabelled.
+        let mut relabelled = trim_seal(7, 8);
+        relabelled.through = Lsn(9);
+        assert!(!admitted(&hints, &manifests, &[floors(3, &[relabelled])], &[], 0));
+        // Or the writer's seal under another segment's genesis.
+        let mut other = segment();
+        other.nonce = 2;
+        let wrong = TrimFloors {
+            keeper: KeeperId(3),
+            floors: vec![(other, trim_seal(7, 9))],
+        };
+        assert!(!admitted(&hints, &manifests, &[wrong], &[], 0));
+        assert!(admitted(&hints, &manifests, &[floors(3, &[trim_seal(7, 9)])], &[], 0));
+    }
+
+    #[test]
+    fn a_forged_manifest_in_another_keepers_slot_only_blocks() {
+        let hints = [hint(1, "a"), hint(2, "b"), hint(3, "c")];
+        // k2 holds p untrimmed; k3 forges k2's manifest claiming nothing.
+        let forged_by_k3 = signed_by(
+            &crate::stream::log::identity::TestIdentities::untrusted(KeeperId(3), 0)
+                .claiming(KeeperId(2)),
+            &[],
+        );
+        let forged_key = signed_by(
+            &crate::stream::log::identity::TestIdentities::untrusted(KeeperId(2), 9),
+            &[],
+        );
+        let mut unsigned = manifest(2, &[(s(), 9)]);
+        unsigned.entries.clear();
+        for forged in [forged_by_k3, forged_key, unsigned] {
+            let manifests = [manifest(1, &[]), forged, manifest(3, &[])];
+            assert!(!admitted(&hints, &manifests, &[], &[], 0), "k2 is unaccounted");
+        }
+        let honest = [manifest(1, &[]), manifest(2, &[]), manifest(3, &[])];
+        assert!(admitted(&hints, &honest, &[], &[], 0));
+    }
+
+    #[test]
     fn a_keeper_dead_before_publishing_its_manifest_blocks_until_retired() {
         let mut k3 = hint(3, "c");
         k3.expires_at_ms = 0;
         let hints = [hint(1, "a"), hint(2, "b"), k3];
-        let manifests = [manifest(1, &[]), manifest(2, &[(S, 9)])];
-        let covered = [floors(2, &[(S, 9)])];
+        let manifests = [manifest(1, &[]), manifest(2, &[(s(), 9)])];
+        let covered = [floors(2, &[trim_seal(7, 9)])];
         assert!(!admitted(&hints, &manifests, &covered, &[], 1_000), "k3 may hold D");
         let mut retire = Retirement {
             keeper: KeeperId(3),
@@ -1251,6 +1458,38 @@ mod tests {
         hints.push(late);
         assert!(admitted(&hints, &manifests, &covered, &[], 1_000));
         assert!(!admitted(&[], &[], &[], &[], 1_000), "no hint, no forget");
+    }
+
+    #[tokio::test]
+    async fn a_retirement_under_keeper_is_ignored_and_manifests_must_fill_their_slot() {
+        let store = MemoryHints::new();
+        let mut k3 = hint(3, "c");
+        k3.expires_at_ms = 0;
+        store.publish("c", &k3).await.unwrap();
+        let record = Retirement {
+            keeper: KeeperId(3),
+            through: u32::MAX,
+            at_ms: 0,
+            evidence: "a keeper's say-so".into(),
+        };
+        // What a keeper role can write: under keeper/<cell>/.
+        store
+            .put(format!("keeper/c/retire/{:032x}", 3), record.bytes())
+            .await
+            .unwrap();
+        assert!(retirements(&store, "c").await.unwrap().is_empty());
+        // The operator's prefix counts.
+        retire(&store, "c", &record, 1).await.unwrap();
+        assert_eq!(retirements(&store, "c").await.unwrap(), vec![record]);
+        // A manifest naming k2 in k3's slot is not k2's (nor k3's).
+        let m = manifest(2, &[]);
+        store
+            .put(format!("{}{:032x}", manifest_prefix("c", D), 3), m.bytes())
+            .await
+            .unwrap();
+        assert!(manifests(&store, "c", D).await.unwrap().is_empty());
+        store.put(m.key("c"), m.bytes()).await.unwrap();
+        assert_eq!(manifests(&store, "c", D).await.unwrap(), vec![m]);
     }
 
     #[tokio::test]

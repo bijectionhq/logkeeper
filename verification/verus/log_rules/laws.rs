@@ -183,21 +183,21 @@ fn k7_commit_seen_is_monotone(seen: u64, a: u64, b: u64) {
 
 /// K8: a day is forgotten only when some hint exists, every keeper born by
 /// then published its manifest of the day or is retired through it, and
-/// every manifest entry is dropped or trimmed through its highest held
-/// position. One unaccounted keeper or one uncovered entry forbids it.
+/// every manifest entry is covered by a writer-signed trim through its
+/// highest held position. One unaccounted keeper or one uncovered entry
+/// forbids it.
 fn k8_forget_needs_full_coverage(
     born: u32,
     day: u32,
     published: bool,
     retired: bool,
-    dropped: bool,
     floor: Option<u64>,
     held: u64,
 ) {
     let accounted = keeper_accounted(born, day, published, retired);
-    let covered = entry_covered(dropped, floor, held);
+    let covered = entry_covered(floor, held);
     assert(born <= day && !published && !retired ==> !accounted);
-    assert(!dropped && (floor is None || floor.unwrap() < held) ==> !covered);
+    assert((floor is None || floor.unwrap() < held) ==> !covered);
     assert(forget_admitted(true, accounted, covered) ==> accounted && covered);
     assert(!forget_admitted(false, true, true));
 }

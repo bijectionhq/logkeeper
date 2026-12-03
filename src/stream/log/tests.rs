@@ -1265,8 +1265,18 @@ async fn the_writer_reports_the_oldest_epoch_it_pins_until_trimmed() {
     assert_eq!(log.oldest_epoch_held(segment.id), Some(day), "an idle day-old record pins its epoch");
     log.trim(&segment, Lsn(2)).await.unwrap();
     assert_eq!(log.oldest_epoch_held(segment.id), Some(day + 1));
+    // Each trim carries the writer's seal at its last batch end at or
+    // below `through`; every member keeps the newest, verified.
+    for member in &segment.genesis.members {
+        let floors = world.keepers.floors(member.keeper);
+        assert_eq!(floors.len(), 1);
+        assert_eq!(floors[0].seal.through, Lsn(2));
+        assert!(floors[0].seal.verifies(&segment.genesis, segment.id));
+    }
     log.trim(&segment, Lsn(3)).await.unwrap();
     assert_eq!(log.oldest_epoch_held(segment.id), None);
+    let floors = world.keepers.floors(segment.genesis.members[0].keeper);
+    assert_eq!(floors[0].seal.through, Lsn(3));
 }
 
 /// SPEC r4 §5.6, Q7: after a zone loss every affected writer self-seals

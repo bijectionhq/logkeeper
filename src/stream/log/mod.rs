@@ -17,6 +17,7 @@
 pub mod admission;
 pub mod epoch;
 pub mod hints;
+pub mod identity;
 pub mod keeper;
 #[cfg(test)]
 mod law_tests;
@@ -57,7 +58,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use keeper::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+use keeper::{SegRefusal, SegReply, SegRequest, SegState, TrimSeal, seal_verifies};
 use port::{KeeperPort, PortError};
 use register::{Condition, RegisterError, RegisterStore, head_key};
 
@@ -232,7 +233,13 @@ struct WriterState {
     /// Untrimmed appends by epoch: `(day, last position)` runs, oldest
     /// first, the day from the earliest keeper witness of each batch.
     epochs: std::collections::VecDeque<(u32, Lsn)>,
+    /// `(last, chain)` of every untrimmed batch this writer sealed, oldest
+    /// first (at most [`MAX_BATCH_ENDS`]): what a [`TrimSeal`] can name.
+    ends: std::collections::VecDeque<(Lsn, Digest32)>,
 }
+
+/// Most batch ends a writer keeps for signing trims.
+const MAX_BATCH_ENDS: usize = 1 << 16;
 
 /// One segment this process writes: installed by its own winning CAS.
 struct Writer {
@@ -986,6 +993,7 @@ impl Log {
                 beaconed: floor,
                 last_activity: Instant::now(),
                 epochs: std::collections::VecDeque::new(),
+                ends: std::collections::VecDeque::new(),
             }),
             lanes,
             notify: Notify::new(),
@@ -1269,6 +1277,11 @@ impl Log {
             state.next = Lsn(last.0 + 1);
             state.last_activity = Instant::now();
             let seal = sign_seal(&writer.signer, segment.id, last, state.chain, state.commit);
+            if state.ends.len() == MAX_BATCH_ENDS {
+                state.ends.pop_front();
+            }
+            let chain = state.chain;
+            state.ends.push_back((last, chain));
             let request = SegRequest::Append {
                 segment: segment.id,
                 at,
@@ -1621,16 +1634,28 @@ impl Log {
     }
 
     /// Writer only: keepers may forget records at or below `through`.
+    ///
+    /// The caller trims only through a root whose Announce is committed.
+    /// The trim carries this writer's [`TrimSeal`] at the last batch end at
+    /// or below `through` (when this process still writes the segment):
+    /// the seal attests that root, and keepers publish it as the coverage
+    /// fact the cell-wide epoch forget needs (SPEC r4 §2.9).
     pub async fn trim(&self, segment: &SegmentRef, through: Lsn) -> LogResult<()> {
         if segment.genesis.writer != self.key() {
             return Err(LogError::NotWriter);
         }
+        let seal = self.inner.writers.lock().get(&segment.id).cloned().and_then(|writer| {
+            let state = writer.state.lock();
+            let (last, chain) = state.ends.iter().rev().find(|(last, _)| *last <= through)?;
+            Some(TrimSeal::sign(&writer.signer, segment.id, *last, *chain))
+        });
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
                 SegRequest::Trim {
                     segment: segment.id,
                     through,
+                    seal,
                 },
             )
         }))
@@ -1640,6 +1665,11 @@ impl Log {
                 let mut state = writer.state.lock();
                 while state.epochs.front().is_some_and(|(_, end)| *end <= through) {
                     state.epochs.pop_front();
+                }
+                // Keep the newest end at or below `through`: a later trim
+                // may name it again.
+                while state.ends.get(1).is_some_and(|(last, _)| *last <= through) {
+                    state.ends.pop_front();
                 }
             }
             Ok(())

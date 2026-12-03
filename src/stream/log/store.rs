@@ -34,15 +34,15 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use super::keeper::DEFAULT_EXPIRY_MS;
 use super::epoch::{EpochCache, EpochKeyError, EpochScope, SealKey, day_of};
-use super::keeper::{Caller, Event, SegReply, SegRequest, Segments, scope_of};
+use super::keeper::{Caller, Event, SegReply, SegRequest, Segments, SignedFloor, scope_of};
 use super::wire::{self, SealedAccepted, WalEntry};
 use crate::stream::durability;
 
 /// Largest frame body accepted on replay.
 const MAX_FRAME: u32 = 256 << 20;
 
-/// The segment WAL's format: epoch-sealed records (phase 4).
-pub const MAGIC: &[u8; 8] = b"LKSEGW03";
+/// The segment WAL's format: epoch-sealed records, signed trims.
+pub const MAGIC: &[u8; 8] = b"LKSEGW04";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -86,6 +86,8 @@ struct State {
     used: BTreeSet<(EpochScope, u32)>,
     /// What this incarnation vouches for, as persisted.
     vouch: Vouch,
+    /// The manifest entries this process last published, per open day.
+    sent: BTreeMap<u32, Vec<(String, SegmentId, journal_contract::next::log::Lsn)>>,
 }
 
 /// What a keeper's incarnation vouches for (SPEC r4 §2.9), persisted in
@@ -386,6 +388,7 @@ impl SegmentStore {
                 file,
                 used,
                 vouch,
+                sent: BTreeMap::new(),
             }),
             dir: dir.to_path_buf(),
             announce_first: settings.announce_first,
@@ -490,8 +493,10 @@ impl SegmentStore {
 
     /// Closes every day at least two old (no record is sealed under it
     /// again: neither today's key nor yesterday's rollover fallback),
-    /// persisting that first, and returns the manifests of `cell` for the
-    /// closed days this incarnation vouches for and has not yet published.
+    /// persisting that first, and returns the manifests of `cell` to
+    /// publish: those of the closed days this incarnation vouches for and
+    /// has not yet published, and those of its open days that shrank (a
+    /// trim or a drop) since they were published by this process.
     pub fn close_days(&self, cell: &str) -> io::Result<Vec<ClosedDay>> {
         let today = self.today();
         let mut state = self.state.lock();
@@ -507,17 +512,42 @@ impl SegmentStore {
         let last = vouch
             .closed
             .min(first.saturating_add(MANIFESTS_PER_ROUND - 1));
-        Ok((first..=last)
-            .map(|day| ClosedDay {
-                day,
-                entries: state.segments.manifest(cell, day),
+        let open: BTreeSet<u32> = state
+            .used
+            .iter()
+            .filter(|(scope, day)| {
+                scope.cell == cell && *day >= vouch.since && *day < first
             })
-            .collect())
+            .map(|(_, day)| *day)
+            .collect();
+        let mut due = Vec::new();
+        for day in open.into_iter().chain(first..=last) {
+            if due.len() as u32 == MANIFESTS_PER_ROUND {
+                break;
+            }
+            let entries = state.segments.manifest(cell, day);
+            if day < first && state.sent.get(&day) == Some(&entries) {
+                continue;
+            }
+            due.push(ClosedDay { day, entries });
+        }
+        Ok(due)
     }
 
     /// The manifest of `day` was published.
-    pub fn manifest_published(&self, day: u32) -> io::Result<()> {
+    pub fn manifest_published(&self, published: &ClosedDay) -> io::Result<()> {
+        let day = published.day;
         let mut state = self.state.lock();
+        state.sent.insert(day, published.entries.clone());
+        let forgotten: Vec<u32> = state
+            .sent
+            .keys()
+            .copied()
+            .filter(|d| !state.used.iter().any(|(_, used)| used == d))
+            .collect();
+        for d in forgotten.into_iter().filter(|d| *d != day) {
+            state.sent.remove(&d);
+        }
         if day > state.vouch.published {
             let mut vouch = state.vouch;
             vouch.published = day;
@@ -527,11 +557,38 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// This keeper's coverage facts: `(segment, trimmed through)` for every
-    /// trimmed live segment, and every segment dropped while it held
-    /// records. Each is in the WAL before it is published.
-    pub fn floors(&self) -> (Vec<(SegmentId, journal_contract::next::log::Lsn)>, Vec<SegmentId>) {
-        self.state.lock().segments.floors()
+    /// This keeper's coverage facts to publish: the newest writer-signed
+    /// trim of each segment (each in the WAL before it is published),
+    /// compacted: a segment's floor stays while some epoch this keeper
+    /// stored it under is not forgotten here, or while `named` (the
+    /// segments of the open manifests the caller read) names it.
+    pub fn floors(&self, named: &std::collections::HashSet<SegmentId>) -> Vec<SignedFloor> {
+        let state = self.state.lock();
+        state
+            .segments
+            .floors()
+            .into_iter()
+            .filter(|floor| {
+                let scope = scope_of(&floor.genesis);
+                named.contains(&floor.genesis.id())
+                    || floor
+                        .touched
+                        .iter()
+                        .any(|day| state.used.contains(&(scope.clone(), *day)))
+            })
+            .collect()
+    }
+
+    /// The days of `cell` this keeper sealed under and has not forgotten:
+    /// its open days.
+    pub fn open_days(&self, cell: &str) -> BTreeSet<u32> {
+        self.state
+            .lock()
+            .used
+            .iter()
+            .filter(|(scope, _)| scope.cell == cell)
+            .map(|(_, day)| *day)
+            .collect()
     }
 
     /// Fetches the sealing key, then decides `request`.
@@ -1107,7 +1164,14 @@ mod tests {
             .unwrap();
         // The writer flushed and trimmed (Q20).
         store
-            .step(&caller(), SegRequest::Trim { segment: g.id(), through: Lsn(1) })
+            .step(
+                &caller(),
+                SegRequest::Trim {
+                    segment: g.id(),
+                    through: Lsn(1),
+                    seal: None,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(store.oldest_epoch_held(&scope()), Some(20_002));
@@ -1138,8 +1202,19 @@ mod tests {
         }
     }
 
+    /// Every test keeper's identity, trusted by one verifier.
+    fn identities() -> Arc<crate::stream::log::identity::TestIdentities> {
+        static IDENTITIES: std::sync::OnceLock<Arc<crate::stream::log::identity::TestIdentities>> =
+            std::sync::OnceLock::new();
+        Arc::clone(IDENTITIES.get_or_init(|| {
+            Arc::new(crate::stream::log::identity::TestIdentities::new())
+        }))
+    }
+
     fn advertiser(keeper: u128) -> crate::stream::log::hints::Advertiser {
         crate::stream::log::hints::Advertiser {
+            identity: Arc::new(identities().issue(KeeperId(keeper))),
+            verifier: identities(),
             cell: "c".into(),
             keeper: KeeperId(keeper),
             zone: format!("z{keeper}"),
@@ -1199,22 +1274,19 @@ mod tests {
         for store in [&one, &two, &three] {
             writers.push(create(store, 1).await);
         }
-        let g = writers[0].0.clone();
         for (store, (_, writer)) in [&two, &three].into_iter().zip(writers.iter_mut().skip(1)) {
             store.step(&caller(), writer.append(record(b"p"), Lsn(0))).await.unwrap();
         }
-        let (g4, mut w4) = create_on(&four, genesis_on(2, [4, 2, 3])).await;
+        let (_, mut w4) = create_on(&four, genesis_on(2, [4, 2, 3])).await;
         four.step(&caller(), w4.append(record(b"x"), Lsn(0))).await.unwrap();
-        four.step(&caller(), SegRequest::Trim { segment: g4.id(), through: Lsn(1) })
-            .await
-            .unwrap();
+        four.step(&caller(), w4.trim()).await.unwrap();
 
         f1.next_day();
         f1.next_day();
         if let Some(keeper) = trim_on {
             let store = [&one, &two, &three][keeper as usize - 1];
             store
-                .step(&caller(), SegRequest::Trim { segment: g.id(), through: Lsn(1) })
+                .step(&caller(), writers[keeper as usize - 1].1.trim())
                 .await
                 .unwrap();
         }
@@ -1281,6 +1353,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_floors_survive_restart_and_drop_and_are_compacted_once_forgotten() {
+        use crate::stream::log::hints::{MemoryHints, floors};
+        use std::collections::HashSet;
+        let fixture = Fixture::new();
+        let store = fixture.open().await.unwrap();
+        let hints = MemoryHints::new();
+        advertiser(1).round(&hints, &store, 0).await.unwrap();
+        let (g, mut writer) = create(&store, 1).await;
+        store.step(&caller(), writer.append(record(b"a"), Lsn(0))).await.unwrap();
+        // A seal not by the writer is refused; the writer's is kept.
+        let SegRequest::Trim { seal: Some(seal), .. } = writer.trim() else {
+            unreachable!()
+        };
+        let mut forged = seal;
+        forged.signature.0[0] ^= 1;
+        assert_eq!(
+            store
+                .step(
+                    &caller(),
+                    SegRequest::Trim {
+                        segment: g.id(),
+                        through: Lsn(1),
+                        seal: Some(forged),
+                    },
+                )
+                .await
+                .unwrap(),
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        store.step(&caller(), writer.trim()).await.unwrap();
+        let none = HashSet::new();
+        assert_eq!(store.floors(&none).len(), 1, "day 0 is open: the floor stays");
+        drop(store);
+        let store = fixture.open().await.unwrap();
+        let held = store.floors(&none);
+        assert_eq!((held.len(), held[0].seal), (1, seal), "replayed from the WAL");
+        // Fenced and dropped: the tombstone keeps the floor.
+        store.step(&caller(), SegRequest::Fence { segment: g.id() }).await.unwrap();
+        store.step(&caller(), SegRequest::Drop { segment: g.id() }).await.unwrap();
+        assert_eq!(store.floors(&none).len(), 1);
+        advertiser(1).round(&hints, &store, 0).await.unwrap();
+        assert_eq!(floors(&hints, "c").await.unwrap()[0].floors.len(), 1);
+        // Day 0 forgotten: compacted, unless an open manifest names it.
+        fixture.next_day();
+        fixture.next_day();
+        assert_eq!(advertiser(1).round(&hints, &store, 0).await.unwrap(), vec![(scope(), 20_000)]);
+        assert!(store.floors(&none).is_empty());
+        assert_eq!(store.floors(&[g.id()].into()).len(), 1);
+        advertiser(1).round(&hints, &store, 0).await.unwrap();
+        assert!(floors(&hints, "c").await.unwrap()[0].floors.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_slow_clock_never_seals_under_a_forgotten_day() {
         use crate::stream::log::hints::MemoryHints;
         let fast = Fixture::new();
@@ -1289,9 +1414,7 @@ mod tests {
         advertiser(1).round(&hints, &one, 0).await.unwrap();
         let (_, mut w1) = create(&one, 1).await;
         one.step(&caller(), w1.append(record(b"a"), Lsn(0))).await.unwrap();
-        one.step(&caller(), SegRequest::Trim { segment: genesis(1).id(), through: Lsn(1) })
-            .await
-            .unwrap();
+        one.step(&caller(), w1.trim()).await.unwrap();
         fast.next_day();
         fast.next_day();
         assert_eq!(advertiser(1).round(&hints, &one, 0).await.unwrap(), vec![(scope(), 20_000)]);

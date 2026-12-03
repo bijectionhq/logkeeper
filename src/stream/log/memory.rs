@@ -185,6 +185,15 @@ impl MemoryKeepers {
         self.0.keepers.get(&keeper)?.lock().segments.state(segment)
     }
 
+    /// One keeper's writer-signed trim floors.
+    pub fn floors(&self, keeper: KeeperId) -> Vec<super::keeper::SignedFloor> {
+        self.0
+            .keepers
+            .get(&keeper)
+            .map(|cell| cell.lock().segments.floors())
+            .unwrap_or_default()
+    }
+
     /// Every `(keeper, segment, state)` held.
     pub fn all(&self) -> Vec<(KeeperId, SegmentId, SegState)> {
         let mut out = Vec::new();

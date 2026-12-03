@@ -395,6 +395,122 @@ impl NodeIdentity {
     }
 }
 
+impl crate::stream::log::identity::IdentitySigner for NodeIdentity {
+    fn keeper(&self) -> journal_contract::next::log::KeeperId {
+        journal_contract::next::log::KeeperId(self.named.node.0)
+    }
+
+    /// Signs `context ‖ message` with the certificate's private key, under
+    /// the first TLS 1.3 scheme the key supports.
+    fn sign_identity(
+        &self,
+        context: &[u8],
+        message: &[u8],
+    ) -> io::Result<crate::stream::log::identity::IdentitySignature> {
+        let key = Self::provider()
+            .key_provider
+            .load_private_key(self.key.clone_key())
+            .map_err(display_error)?;
+        let signer = key
+            .choose_scheme(&[
+                SignatureScheme::ED25519,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::RSA_PSS_SHA256,
+            ])
+            .ok_or_else(|| invalid("the identity key signs no TLS 1.3 scheme"))?;
+        let signature = signer
+            .sign(&crate::stream::log::identity::signed_message(context, message))
+            .map_err(display_error)?;
+        Ok(crate::stream::log::identity::IdentitySignature {
+            chain: self.chain.iter().map(|c| c.as_ref().to_vec()).collect(),
+            scheme: u16::from(signer.scheme()),
+            signature,
+        })
+    }
+}
+
+impl NodeIdentity {
+    /// Verifies other keepers' identity signatures against this node's
+    /// trust anchors.
+    pub fn identity_verifier(&self) -> CaIdentityVerifier {
+        CaIdentityVerifier {
+            roots: Arc::clone(&self.roots),
+        }
+    }
+}
+
+/// [`IdentityVerifier`](crate::stream::log::identity::IdentityVerifier)
+/// over the cell's CA: the chain must reach the trust anchors at the
+/// signing time, the leaf must carry the keeper role and name the keeper,
+/// and the signature must verify under the leaf's key in the scheme given.
+#[derive(Clone, Debug)]
+pub struct CaIdentityVerifier {
+    roots: Arc<RootCertStore>,
+}
+
+impl CaIdentityVerifier {
+    pub fn new(roots: RootCertStore) -> Self {
+        Self {
+            roots: Arc::new(roots),
+        }
+    }
+}
+
+impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
+    fn verify_identity(
+        &self,
+        keeper: journal_contract::next::log::KeeperId,
+        at_ms: u64,
+        context: &[u8],
+        message: &[u8],
+        signature: &crate::stream::log::identity::IdentitySignature,
+    ) -> bool {
+        let Some((leaf, intermediates)) = signature.chain.split_first() else {
+            return false;
+        };
+        let leaf = CertificateDer::from(leaf.as_slice());
+        let intermediates: Vec<CertificateDer<'_>> = intermediates
+            .iter()
+            .map(|c| CertificateDer::from(c.as_slice()))
+            .collect();
+        let algorithms = NodeIdentity::provider().signature_verification_algorithms;
+        let Ok(parsed) = ParsedCertificate::try_from(&leaf) else {
+            return false;
+        };
+        let at = UnixTime::since_unix_epoch(Duration::from_millis(at_ms));
+        if verify_server_cert_signed_by_trust_anchor(
+            &parsed,
+            &self.roots,
+            &intermediates,
+            at,
+            algorithms.all,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if !named(&leaf).is_ok_and(|n| n.node.0 == keeper.0 && matches!(n.caller.role, Role::Keeper)) {
+            return false;
+        }
+        let Ok(end_entity) = webpki::EndEntityCert::try_from(&leaf) else {
+            return false;
+        };
+        let scheme = SignatureScheme::from(signature.scheme);
+        let message = crate::stream::log::identity::signed_message(context, message);
+        algorithms
+            .mapping
+            .iter()
+            .filter(|(s, _)| *s == scheme)
+            .flat_map(|(_, algs)| algs.iter())
+            .any(|alg| {
+                end_entity
+                    .verify_signature(*alg, &message, &signature.signature)
+                    .is_ok()
+            })
+    }
+}
+
 /// A keeper's server certificate must chain to the trust anchors and carry
 /// the `keeper` role. Which keeper it names is checked after the handshake
 /// against the keeper the client dialed.
@@ -891,7 +1007,7 @@ impl Config {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
         if crate::stream::log::hints::RESERVED.contains(&self.zone.as_str()) {
-            return Err(invalid("a keeper zone may not be manifest, floors or retire"));
+            return Err(invalid("a keeper zone may not be manifest or floors"));
         }
         let acceptor = identity.acceptor()?;
         let keeper = journal_contract::next::log::KeeperId(id.0);
@@ -936,6 +1052,8 @@ impl Config {
                 .to_owned();
             let store = S3Hints::from_env(bucket).await;
             let advertiser = Advertiser {
+                identity: Arc::new(identity.clone()),
+                verifier: Arc::new(identity.identity_verifier()),
                 cell: hints.cell,
                 keeper,
                 zone: self.zone.clone(),
@@ -1131,5 +1249,83 @@ pub(crate) async fn answer_segment(
         // closes); the caller sees an unknown outcome and retries.
         Ok(Err(error)) => Err(TransportError::Protocol(error.to_string())),
         Err(error) => Err(TransportError::Protocol(error.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::stream::log::identity::{IdentitySigner, IdentityVerifier};
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        SanType,
+    };
+
+    fn ca() -> (Issuer<'static, KeyPair>, RootCertStore) {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.der().clone()).unwrap();
+        (Issuer::new(params, key), roots)
+    }
+
+    fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, role: &str) -> NodeIdentity {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        let uuid = uuid::Uuid::from_u128(id);
+        params.subject_alt_names = [
+            format!("urn:logkeeper:node:{uuid}"),
+            "urn:logkeeper:cell:c".into(),
+            "urn:logkeeper:pool:p".into(),
+            format!("urn:logkeeper:role:{role}"),
+        ]
+        .into_iter()
+        .map(|uri| SanType::URI(uri.try_into().unwrap()))
+        .collect();
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let certificate = params.signed_by(&key, issuer).unwrap();
+        NodeIdentity::new(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            roots.clone(),
+        )
+        .unwrap()
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(crate::stream::log::store::wall_us() / 1000).unwrap()
+    }
+
+    #[test]
+    fn identity_signatures_verify_only_for_the_named_keeper_under_the_cells_ca() {
+        let (issuer, roots) = ca();
+        let one = keeper(&issuer, &roots, 1, "keeper");
+        let verifier = one.identity_verifier();
+        let k1 = journal_contract::next::log::KeeperId(1);
+        let k2 = journal_contract::next::log::KeeperId(2);
+        assert_eq!(IdentitySigner::keeper(&one), k1);
+        let signature = one.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
+        let now = now_ms();
+        assert!(verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &signature));
+        assert!(!verifier.verify_identity(k2, now, b"logkeeper/manifest/v1\0", b"m", &signature));
+        assert!(!verifier.verify_identity(k1, now, b"logkeeper/other/v1\0", b"m", &signature));
+        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"n", &signature));
+        let mut tampered = signature.clone();
+        let last = tampered.signature.len() - 1;
+        tampered.signature[last] ^= 1;
+        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &tampered));
+        // Another CA's keeper, or a non-keeper role, does not count.
+        let (other_issuer, other_roots) = ca();
+        let stranger = keeper(&other_issuer, &other_roots, 1, "keeper");
+        let foreign = stranger.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
+        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &foreign));
+        let node = keeper(&issuer, &roots, 1, "node");
+        let by_node = node.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
+        assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &by_node));
     }
 }

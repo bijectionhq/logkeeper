@@ -245,17 +245,17 @@ pub fn keeper_accounted(born: u32, day: u32, published: bool, retired: bool) -> 
     born > day || published || retired
 }
 
-/// K8: a manifest entry `(S, held)` is covered: `S` was dropped, or some
-/// keeper published `S` trimmed through `floor ≥ held`.
+/// K8: a manifest entry `(S, held)` is covered: some keeper published the
+/// writer's signed trim of `S` through `floor ≥ held` (`floor` is the
+/// highest whose seal verifies; a drop covers nothing).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (dropped || match floor { Some(f) => f >= held, None => false }),
+    out == (match floor { Some(f) => f >= held, None => false }),
 ))]
-pub fn entry_covered(dropped: bool, floor: Option<u64>, held: u64) -> bool {
-    dropped
-        || match floor {
-            Some(floor) => floor >= held,
-            None => false,
-        }
+pub fn entry_covered(floor: Option<u64>, held: u64) -> bool {
+    match floor {
+        Some(floor) => floor >= held,
+        None => false,
+    }
 }
 
 /// K8: `forget_epoch(day)` is admitted only when some hint exists, every
@@ -635,12 +635,9 @@ mod tests {
             let (published, retired) = (g.bool(), g.bool());
             let accounted = keeper_accounted(born, day, published, retired);
             assert_eq!(accounted, born > day || published || retired);
-            let (dropped, held) = (g.bool(), g.below(10));
+            let held = g.below(10);
             let floor = g.bool().then(|| g.below(10));
-            assert_eq!(
-                entry_covered(dropped, floor, held),
-                dropped || floor.is_some_and(|f| f >= held)
-            );
+            assert_eq!(entry_covered(floor, held), floor.is_some_and(|f| f >= held));
         }
         for bits in 0..8 {
             let (h, a, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);

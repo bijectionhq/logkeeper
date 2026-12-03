@@ -79,7 +79,7 @@ is no compatibility path.
 | `read(segment, from, max)` | anyone in scope | `Page{records, committed, sealed}`. Only committed records. `Trimmed{floor}` below the trim floor. |
 | `predecessor(segment)`, `genesis(id, members)` | anyone in scope | Walk older segments. `None` after a root. |
 | `fence(segment)` | anyone in scope | Fence a quorum, recover `E`, re-replicate it to a quorum. Returns the quorum's `FenceCertificate`; `E` is its `end()`. A non-writer gets `NotSilent{remaining_ms}` until the writer has been silent for `q` at a keeper. |
-| `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. |
+| `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. Called only once the Announce naming that root is committed: the trim carries the writer's `TrimSeal` (segment key, over `"logkeeper/trim/v1\0" ‖ segment ‖ last batch end ≤ through ‖ chain there`), which attests it. |
 | `reseal(db)`, `needs_reseal(segment)` | writer | Self-seal onto a fresh segment when a member fenced, expired or lost the old one. |
 | `drop_segment(segment)` | anyone in scope | Hygiene. Refused (`NotFenced`, `Needed{through}`) unless `drop_admitted` holds (§5). |
 | `feed(db, from, max)` | anyone in scope | A change feed's next step (default `feed_via`): `Feed::Records{records, committed}` from the segment chain, or `Feed::History{floor}`: positions at or below `floor` are no longer on keepers; read them from the write-batch history (RTDB's roots). |
@@ -213,14 +213,22 @@ effect), `Corrupted`.
   the key for every keeper of the scope. Logkeeper calls it only when
   `hints::forget_admitted` holds (coverage, not liveness):
   1. every keeper with a hint (live or expired) whose `born` is at or
-     before the day has published its day manifest
+     before the day has published its day manifest in its own slot
      (`keeper/<cell>/manifest/<day>/<keeper>`: each segment's highest
-     position held of the day), or is retired through the day;
+     position held of the day), signed with its CA-bound identity key
+     under the context `"logkeeper/manifest/v1\0"`, or is retired
+     through the day;
   2. every entry `(segment, p)` of those manifests is covered: some
-     keeper published the segment trimmed through `p` or later, or
-     dropped (`keeper/<cell>/floors/<keeper>`);
+     keeper published (`keeper/<cell>/floors/<keeper>`) the writer's
+     `TrimSeal` of the segment through `p` or later, verified under the
+     segment key of the genesis published with it;
   3. the forgetting keeper holds none of the day and the day is at least
      two days old.
+
+  No keeper can forge another's way out: an unsigned or mis-signed
+  manifest leaves its keeper unaccounted, a floor without the writer's
+  signature covers nothing, and retirements are read only from
+  `retire/<cell>/`, which the keeper role cannot write.
 
   A keeper that restarted empty vouches only for days after its restart
   (`since` in its hint) and seals under none before it. A keeper never
@@ -229,10 +237,12 @@ effect), `Corrupted`.
   moves past it without re-creating the key. A keeper whose disk is gone
   is retired by an operator with evidence: `logkeeper retire --bucket
   s3://B --cell C --keeper UUID --through DAY|all --evidence TEXT`
-  (`hints::retire`), which publishes `keeper/<cell>/retire/<keeper>`.
-  With `Config.hints` the keeper stores no record before its first hint is
+  (`hints::retire`), which publishes `retire/<cell>/<keeper>`. With
+  `Config.hints` the keeper stores no record before its first hint is
   published; every keeper of a cell advertises, or none does. No `head/`
-  access and no IAM change: everything is under `keeper/<cell>/`.
+  access. IAM: the keeper role writes `keeper/<cell>/*` (hints, manifests,
+  floors) and reads `keeper/<cell>/*` and `retire/<cell>/*`; only the
+  operator role writes `retire/<cell>/*`.
   The keeper is served with `transport::Config::serve_with_keys(…, keys)`.
 - **Q20.** `Log::oldest_epoch_held(segment)` is the oldest epoch of a
   record this writer appended and has not trimmed. A writer whose answer is

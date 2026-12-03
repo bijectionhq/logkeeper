@@ -205,6 +205,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             7 => SegRequest::Trim {
                 segment: id,
                 through: Lsn(g.below(base + written.records.len() as u64 + 2)),
+                seal: None,
             },
             8 => match written.seals.last() {
                 Some(seal) => SegRequest::Beacon {

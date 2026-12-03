@@ -81,7 +81,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
 }
 
 /// The operator path for a keeper whose disk is gone (SPEC r4 §2.9):
-/// publishes its retirement under `keeper/<cell>/retire/`, so its missing
+/// publishes its retirement at `retire/<cell>/<keeper>` (operator role only), so its missing
 /// day manifests through `--through` no longer block the cell's epoch
 /// forget. `--through` is the day before it restarted empty, or `all` for
 /// a keeper gone for good.
