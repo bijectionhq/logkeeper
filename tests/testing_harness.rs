@@ -433,7 +433,7 @@ async fn h4_timed_originals_prove_and_miss_their_cutoff_on_demand() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h4_the_test_clock_authorizes_the_supplied_receiver_digest() {
     let digest = [0x71; 32];
-    let cluster = Cluster::start(Options::new([APP]).timed_for_receiver(digest))
+    let mut cluster = Cluster::start(Options::new([APP]).timed_for_receiver(digest))
         .await
         .unwrap();
     assert_eq!(cluster.receiver_certificate_sha256(), Some(digest));
@@ -464,7 +464,16 @@ async fn h4_the_test_clock_authorizes_the_supplied_receiver_digest() {
         receiver_certificate_sha256: [0x72; 32],
         ..timed_original(&cluster, stream, 2, &payload, now_micros() + 60_000_000)
     };
-    assert!(within(writer.append_timed_original(original, payload)).await.is_err());
+    assert!(
+        within(writer.append_timed_original(original, payload))
+            .await
+            .is_err()
+    );
+
+    // Close the clients while the runtime can still drain the TLS publication tasks.
+    drop(observer);
+    drop(writer);
+    within(cluster.shutdown()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -731,8 +740,9 @@ async fn append_reply_gate_exposes_real_commit_before_reply_loss() {
 // H8
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h8_conformance_passes_on_a_tls_cluster() {
-    let cluster = Cluster::start(Options::conformance()).await.unwrap();
+    let mut cluster = Cluster::start(Options::conformance()).await.unwrap();
     cluster.conformance().await;
+    within(cluster.shutdown()).await.unwrap();
 }
 
 // H8

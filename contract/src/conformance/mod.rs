@@ -82,6 +82,7 @@ const PHASES: u64 = 3;
 
 const READ_WAIT: Duration = Duration::from_millis(30);
 const WAKE_DEADLINE: Duration = Duration::from_secs(2);
+const CAPACITY_DEADLINE: Duration = Duration::from_secs(12);
 const LONG_WAIT: Duration = Duration::from_secs(10);
 const SUITE_DEADLINE: Duration = Duration::from_secs(90);
 
@@ -120,7 +121,7 @@ pub async fn run_with_clock<F, G, Timer>(
         retries(&clients).await;
         trimming(&clients).await;
         long_polls(&clients, &now, &sleep).await;
-        limits_and_lifecycle(&clients).await;
+        limits_and_lifecycle(&clients, &sleep).await;
         batches(&clients, &sleep).await;
         for seed in 0..SEEDS {
             seeded(&clients, seed)
@@ -508,7 +509,47 @@ impl Wake for Readiness {
     }
 }
 
-async fn limits_and_lifecycle(clients: &Clients<'_>) {
+async fn expect_full<Timer: Future<Output = ()>>(
+    journal: &dyn Journal,
+    stream: StreamId,
+    epoch: &mut Epoch,
+    at: Lsn,
+    payload: Vec<Bytes>,
+    floor: Lsn,
+    sleep: &impl Fn(Duration) -> Timer,
+) {
+    within(FULL, CAPACITY_DEADLINE, sleep, async {
+        loop {
+            match journal.append(stream, *epoch, at, payload.clone()).await {
+                Err(Unavailable) => {
+                    // Resolve an unanswered attempt before asking for a definite quota result.
+                    // Its record must still be absent at the successor's sealed cut.
+                    let successor = Epoch(epoch.0 + 1);
+                    loop {
+                        match journal.seal(stream, successor).await {
+                            Err(Unavailable) => sleep(Duration::from_millis(1)).await,
+                            sealed => {
+                                expect(FULL, sealed, Ok(Lsn(at.0 - 1)));
+                                *epoch = successor;
+                                break;
+                            }
+                        }
+                    }
+                }
+                result => {
+                    expect(FULL, result, Err(Full { floor }));
+                    return;
+                }
+            }
+        }
+    })
+    .await
+}
+
+async fn limits_and_lifecycle<Timer: Future<Output = ()>>(
+    clients: &Clients<'_>,
+    sleep: &impl Fn(Duration) -> Timer,
+) {
     let [a, b, _] = &clients.journals;
     let genesis = (clients.genesis)(LIMITS_STREAM);
     let stream = genesis.stream_id();
@@ -520,36 +561,47 @@ async fn limits_and_lifecycle(clients: &Clients<'_>) {
         Err(NotFound),
     );
     clients.create(LIMITS_STREAM).await;
-    a.seal(stream, Epoch(1)).await.unwrap();
+    let mut epoch = Epoch(1);
+    a.seal(stream, epoch).await.unwrap();
     expect(
         TOO_LARGE,
-        a.append(stream, Epoch(1), Lsn(1), one(b"123456789")).await,
+        a.append(stream, epoch, Lsn(1), one(b"123456789")).await,
         Err(TooLarge {
             max: LIMITS.max_record_bytes,
         }),
     );
-    a.append(stream, Epoch(1), Lsn(1), payload.clone())
+    a.append(stream, epoch, Lsn(1), payload.clone())
         .await
         .unwrap();
-    a.append(stream, Epoch(1), Lsn(2), payload.clone())
+    a.append(stream, epoch, Lsn(2), payload.clone())
         .await
         .unwrap();
-    expect(
-        FULL,
-        a.append(stream, Epoch(1), Lsn(3), payload.clone()).await,
-        Err(Full { floor: Lsn(1) }),
-    );
-    expect(TRIM_SPACE, a.trim(stream, Epoch(1), Lsn(1)).await, Ok(()));
+    expect_full(
+        a.as_ref(),
+        stream,
+        &mut epoch,
+        Lsn(3),
+        payload.clone(),
+        Lsn(1),
+        sleep,
+    )
+    .await;
+    expect(TRIM_SPACE, a.trim(stream, epoch, Lsn(1)).await, Ok(()));
     expect(
         TRIM_SPACE,
-        a.append(stream, Epoch(1), Lsn(3), payload).await,
+        a.append(stream, epoch, Lsn(3), payload).await,
         Ok(Lsn(3)),
     );
-    expect(
-        FULL,
-        a.append(stream, Epoch(1), Lsn(4), one(b"x")).await,
-        Err(Full { floor: Lsn(2) }),
-    );
+    expect_full(
+        a.as_ref(),
+        stream,
+        &mut epoch,
+        Lsn(4),
+        one(b"x"),
+        Lsn(2),
+        sleep,
+    )
+    .await;
     expect(TOMBSTONE, b.delete(stream).await, Ok(()));
     expect(TOMBSTONE, a.create(genesis).await, Err(Deleted));
     expect(TOMBSTONE, a.head(stream).await, Err(Deleted));
@@ -558,17 +610,17 @@ async fn limits_and_lifecycle(clients: &Clients<'_>) {
         b.read(stream, Lsn(2), 2, Duration::ZERO).await,
         Err(Deleted),
     );
-    expect(TOMBSTONE, a.seal(stream, Epoch(2)).await, Err(Deleted));
     expect(
         TOMBSTONE,
-        a.append(stream, Epoch(1), Lsn(4), one(b"")).await,
+        a.seal(stream, Epoch(epoch.0 + 1)).await,
         Err(Deleted),
     );
     expect(
         TOMBSTONE,
-        a.trim(stream, Epoch(1), Lsn(3)).await,
+        a.append(stream, epoch, Lsn(4), one(b"")).await,
         Err(Deleted),
     );
+    expect(TOMBSTONE, a.trim(stream, epoch, Lsn(3)).await, Err(Deleted));
 }
 
 async fn batches<Timer: Future<Output = ()>>(
