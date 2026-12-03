@@ -1032,6 +1032,10 @@ pub enum LogError {
     TooLarge {
         max: usize,
     },
+    /// The records asked for were sealed at rest under an epoch key that
+    /// was forgotten (SPEC r4 §2.9) at every member that answered: their
+    /// bytes are gone from the keepers. Read them from the roots.
+    Punctured,
     /// Retryable throttling (S3 `SlowDown`/503): queue and retry.
     Busy,
     /// No quorum answered, or an outcome is unknown: a mutation may have

@@ -776,6 +776,11 @@ pub struct Config {
     /// this long is dropped to a tombstone. Hours; at least 60 × `q`.
     #[serde(default = "default_expiry_secs")]
     pub segment_expiry_secs: u64,
+    /// An interim local key home for the at-rest epoch keys
+    /// (`epoch::LocalEpochKeys`), off the data mount. Production keepers
+    /// pass the key home to [`Config::serve_with_keys`] instead.
+    #[serde(default)]
+    pub epoch_keys: Option<PathBuf>,
 }
 
 fn default_expiry_secs() -> u64 {
@@ -792,8 +797,30 @@ impl Config {
     }
 
     /// Open the segment store and serve the segment wire on `listener`
-    /// until `stop`.
+    /// until `stop`, with the epoch keys in the configured `epoch_keys`
+    /// directory.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
+        let Some(dir) = self.epoch_keys.clone() else {
+            return Err(invalid(
+                "a keeper needs epoch_keys (or a key home through serve_with_keys)",
+            ));
+        };
+        if dir.starts_with(&self.data) {
+            return Err(invalid("epoch_keys must not be under the data mount"));
+        }
+        let keys = Arc::new(crate::stream::log::epoch::LocalEpochKeys::new(dir));
+        self.serve_with_keys(listener, stop, keys).await
+    }
+
+    /// [`Config::serve`] with the cell's key home for the epoch keys.
+    pub async fn serve_with_keys(
+        self,
+        listener: TcpListener,
+        stop: CancellationToken,
+        keys: Arc<dyn crate::stream::log::epoch::EpochKeys>,
+    ) -> io::Result<()> {
+        use crate::stream::log::epoch::EpochCache;
+        use crate::stream::log::store::StoreSettings;
         self.sync_mode.install();
         let identity =
             NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
@@ -805,16 +832,40 @@ impl Config {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
         let acceptor = identity.acceptor()?;
-        let segments = Arc::new(SegmentStore::open(
-            &self.data.join("segments"),
-            journal_contract::next::log::KeeperId(id.0),
-            &self.zone,
-            self.quiet_ms,
-            self.capacity,
-            self.segment_expiry_secs.saturating_mul(1000),
-        )?);
+        let keeper = journal_contract::next::log::KeeperId(id.0);
+        let cache = Arc::new(EpochCache::new(keys, keeper));
+        let segments = Arc::new(
+            SegmentStore::open(
+                &self.data.join("segments"),
+                StoreSettings {
+                    keeper,
+                    zone: self.zone.clone(),
+                    quiet_ms: self.quiet_ms,
+                    capacity: self.capacity,
+                    expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
+                },
+                Arc::clone(&cache),
+            )
+            .await?,
+        );
 
         let mut background = JoinSet::new();
+        {
+            // Plaintext in memory lives no longer than the keys (IDEAL §10).
+            let segments = Arc::clone(&segments);
+            let stop = stop.clone();
+            let lease = cache.lease();
+            background.spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok::<_, io::Error>(()),
+                        () = tokio::time::sleep(lease) => {
+                            segments.revalidate().await;
+                        }
+                    }
+                }
+            });
+        }
         if let Some(address) = self.metrics_listen {
             let listener = TcpListener::bind(address).await?;
             let segments = Arc::clone(&segments);
@@ -956,7 +1007,12 @@ pub(crate) async fn answer_segment(
         cell: caller.scope.cell.clone(),
         pool: caller.scope.pool.clone(),
     };
-    match tokio::task::spawn_blocking(move || store.step(&caller, request)).await {
+    let sealer = match store.sealer(&request).await {
+        Ok(sealer) => sealer,
+        // No key, nothing stored: answer nothing; the writer retries.
+        Err(error) => return Err(TransportError::Protocol(error.to_string())),
+    };
+    match tokio::task::spawn_blocking(move || store.step_sealed(&caller, request, sealer)).await {
         Ok(Ok(reply)) => Ok(Reply::Segment {
             body: wire::encode_reply(&reply).into(),
         }),

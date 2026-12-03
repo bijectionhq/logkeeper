@@ -75,7 +75,8 @@ mod tests {
 
     use super::*;
     use crate::stream::log::register::MemoryRegisters;
-    use crate::stream::log::store::SegmentStore;
+    use crate::stream::log::epoch::{EpochCache, EpochKeys, MemoryEpochKeys};
+    use crate::stream::log::store::{SegmentStore, StoreSettings};
     use crate::stream::log::{KeeperSet, Log, LogConfig};
 
     const QUIET_MS: u64 = 1_000;
@@ -119,24 +120,25 @@ mod tests {
             .collect()
     }
 
-    fn open(dir: &Path) -> Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>> {
-        Arc::new(Mutex::new(
-            members()
-                .into_iter()
-                .map(|m| {
-                    let store = SegmentStore::open(
-                        &dir.join(format!("{}", m.keeper.0)),
-                        m.keeper,
-                        &m.zone,
-                        QUIET_MS,
-                        64,
-                        crate::stream::log::keeper::DEFAULT_EXPIRY_MS,
-                    )
-                    .unwrap();
-                    (m.keeper, Arc::new(store))
-                })
-                .collect(),
-        ))
+    async fn open(
+        dir: &Path,
+        keys: &Arc<MemoryEpochKeys>,
+    ) -> Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>> {
+        let mut stores = HashMap::new();
+        for m in members() {
+            let mut settings = StoreSettings::new(m.keeper, m.zone.clone(), QUIET_MS);
+            settings.capacity = 64;
+            let keys: Arc<dyn EpochKeys> = keys.clone();
+            let store = SegmentStore::open(
+                &dir.join(format!("{}", m.keeper.0)),
+                settings,
+                Arc::new(EpochCache::new(keys, m.keeper)),
+            )
+            .await
+            .unwrap();
+            stores.insert(m.keeper, Arc::new(store));
+        }
+        Arc::new(Mutex::new(stores))
     }
 
     fn log(
@@ -178,7 +180,8 @@ mod tests {
             pool: PoolId::new("pool").unwrap(),
             db: DbId(1),
         };
-        let first = log(open(dir.path()), registers.clone());
+        let keys = Arc::new(MemoryEpochKeys::new());
+        let first = log(open(dir.path(), &keys).await, registers.clone());
         let cold = first.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let woke = first
             .seal(&db, cold.version, Next::Hot { writer: [1; 32] })
@@ -198,7 +201,7 @@ mod tests {
             .unwrap();
         drop(first);
         // Every keeper restarts from its file.
-        let second = log(open(dir.path()), registers);
+        let second = log(open(dir.path(), &keys).await, registers);
         let query = second.query(&segment).await.unwrap();
         assert_eq!(query.target, Lsn(2));
         let parked = second

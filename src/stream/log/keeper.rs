@@ -23,8 +23,14 @@
 //! - **Seals**: every append batch carries the writer's [`BatchSeal`]; a
 //!   keeper verifies it before it stores anything, keeps it with the batch,
 //!   and serves it with reads, fences and queries.
+//! - **Epochs** (SPEC r4 §2.9): every stored record is labelled with the
+//!   keeper's day when it stored it ([`Segments::set_day`]), under whose
+//!   epoch key the store seals it at rest. A record whose epoch key was
+//!   forgotten is held without its bytes and refused `Punctured`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use super::epoch::EpochScope;
 
 use journal_contract::next::log::{
     BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis,
@@ -194,6 +200,11 @@ pub enum SegRefusal {
     /// An append or beacon to a segment this keeper dropped (keeper expiry,
     /// or `Drop` after a fence).
     Expired,
+    /// The record was sealed at rest under the epoch key of `day`, which
+    /// was forgotten: its bytes are gone here.
+    Punctured {
+        day: u32,
+    },
 }
 
 /// A durable change. The shell persists it before replying.
@@ -211,6 +222,9 @@ pub enum Event {
         seals: Vec<BatchSeal>,
         /// This keeper's wall clock when it stored them (audit only).
         witnessed_us: i64,
+        /// The keeper's epoch when it stored them: the store seals the
+        /// records under that day's key.
+        day: u32,
     },
     Fenced {
         segment: SegmentId,
@@ -218,21 +232,47 @@ pub enum Event {
     Trimmed {
         segment: SegmentId,
         through: Lsn,
+        /// The chain digest at `through`, so a replay whose trimmed records
+        /// were punctured still knows the chain at the floor.
+        chain: Option<Digest32>,
     },
     Dropped {
         segment: SegmentId,
     },
 }
 
+/// The masking bits of an `Accepted` event whose records could not be
+/// opened at replay (their epoch was forgotten).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    pub segment: SegmentId,
+    pub at: Lsn,
+    pub masking: Vec<bool>,
+    pub seals: Vec<BatchSeal>,
+    pub day: u32,
+}
+
+/// One held position.
+struct Held {
+    /// `None` once the record's epoch key is forgotten.
+    record: Option<Record>,
+    masking: bool,
+    /// The keeper's epoch when it stored the record.
+    day: u32,
+}
+
 struct Live {
     id: SegmentId,
     genesis: SegmentGenesis,
     /// Records `(floor, accepted]`.
-    records: VecDeque<Record>,
-    /// The chain digest at each held position, beside `records`.
-    chains: VecDeque<Digest32>,
+    records: VecDeque<Held>,
+    /// The chain digest at each held position, beside `records`; `None`
+    /// inside a punctured batch replayed without its bytes.
+    chains: VecDeque<Option<Digest32>>,
     /// The chain digest at `floor`.
-    floor_chain: Digest32,
+    floor_chain: Option<Digest32>,
+    /// Records held per epoch.
+    days: BTreeMap<u32, u64>,
     /// Writer seals of batches ending in `(floor, accepted]`.
     seals: BTreeMap<Lsn, BatchSeal>,
     tip: Option<BatchSeal>,
@@ -263,12 +303,16 @@ impl Live {
 
     fn chain_at(&self, at: Lsn) -> Option<Digest32> {
         if at == self.floor {
-            return Some(self.floor_chain);
+            return self.floor_chain;
         }
         if at < self.floor || at > self.accepted {
             return None;
         }
-        self.chains.get((at.0 - self.floor.0 - 1) as usize).copied()
+        self.chains.get((at.0 - self.floor.0 - 1) as usize).copied().flatten()
+    }
+
+    fn scope(&self) -> EpochScope {
+        scope_of(&self.genesis)
     }
 
     fn verifies(&self, seal: &BatchSeal) -> bool {
@@ -283,32 +327,47 @@ impl Live {
         }
     }
 
-    /// The chain digests of `records[skip..]` laid after `accepted`.
-    fn chains_after(&self, records: &[Record]) -> Vec<Digest32> {
-        let mut chain = self
-            .chain_at(self.accepted)
-            .expect("the chain at accepted is held");
-        records
-            .iter()
-            .map(|record| {
-                chain = chain_step(&chain, record);
-                chain
-            })
-            .collect()
+    /// The chain digests of `records` laid after `accepted`, or `None` if
+    /// the chain at `accepted` is unknown here (never in a replay of this
+    /// keeper's own events: every batch ends at a writer seal's chain).
+    fn chains_after(&self, records: &[Record]) -> Option<Vec<Digest32>> {
+        let mut chain = self.chain_at(self.accepted)?;
+        Some(
+            records
+                .iter()
+                .map(|record| {
+                    chain = chain_step(&chain, record);
+                    chain
+                })
+                .collect(),
+        )
     }
 
-    fn trim(&mut self, through: Lsn) {
+    fn trim(&mut self, through: Lsn, chain: Option<Digest32>) {
         let through = through.min(self.accepted);
         while self.floor < through {
-            self.records.pop_front();
+            let held = self.records.pop_front().expect("a record per position");
+            self.forget_day(held.day);
             self.floor_chain = self.chains.pop_front().expect("a chain per record");
             self.floor = Lsn(self.floor.0 + 1);
+        }
+        if self.floor == through && chain.is_some() {
+            self.floor_chain = chain;
         }
         let floor = self.floor;
         self.seals.retain(|last, _| *last > floor);
     }
 
-    fn record(&self, at: Lsn) -> Option<&Record> {
+    fn forget_day(&mut self, day: u32) {
+        if let Some(count) = self.days.get_mut(&day) {
+            *count -= 1;
+            if *count == 0 {
+                self.days.remove(&day);
+            }
+        }
+    }
+
+    fn held(&self, at: Lsn) -> Option<&Held> {
         if at <= self.floor || at > self.accepted {
             return None;
         }
@@ -329,25 +388,44 @@ impl Live {
         let held = usize::try_from(self.accepted.0 + 1 - at.0).unwrap_or(usize::MAX);
         for (i, record) in records.iter().take(held).enumerate() {
             let position = Lsn(at.0 + i as u64);
-            if let Some(mine) = self.record(position)
-                && mine != record
-            {
-                return Err(SegRefusal::Conflict { at: position });
+            match self.held(position) {
+                Some(Held {
+                    record: Some(mine), ..
+                }) if mine != record => return Err(SegRefusal::Conflict { at: position }),
+                Some(Held {
+                    record: None, day, ..
+                }) => return Err(SegRefusal::Punctured { day: *day }),
+                _ => {}
             }
         }
         Ok(held.min(records.len()))
     }
 
-    /// Lays `records` after `accepted` with the seals of their batches
-    /// (already verified against these records' chain).
-    fn extend(&mut self, records: Vec<Record>, seals: &[BatchSeal]) {
-        let chains = self.chains_after(&records);
-        for (record, chain) in records.into_iter().zip(chains) {
+    /// Lays `records` after `accepted`, stored on `day`, with the seals of
+    /// their batches (already verified against these records' chain).
+    fn extend(&mut self, records: Vec<Record>, seals: &[BatchSeal], day: u32) {
+        let chains = self
+            .chains_after(&records)
+            .expect("the chain at accepted is held");
+        let held = records
+            .into_iter()
+            .map(|record| Held {
+                masking: record.masking,
+                record: Some(record),
+                day,
+            })
+            .collect();
+        self.lay(held, chains.into_iter().map(Some).collect(), seals);
+    }
+
+    fn lay(&mut self, held: Vec<Held>, chains: Vec<Option<Digest32>>, seals: &[BatchSeal]) {
+        for (held, chain) in held.into_iter().zip(chains) {
             self.accepted = Lsn(self.accepted.0 + 1);
-            if record.masking {
+            if held.masking {
                 self.last_masking = self.accepted;
             }
-            self.records.push_back(record);
+            *self.days.entry(held.day).or_default() += 1;
+            self.records.push_back(held);
             self.chains.push_back(chain);
         }
         for seal in seals {
@@ -383,6 +461,8 @@ pub struct Segments {
     /// sweep looks only at their front, so its cost follows geneses (L9).
     young: VecDeque<(u64, SegmentId)>,
     slots: HashMap<SegmentId, Slot>,
+    /// The epoch records stored now are labelled with.
+    day: u32,
 }
 
 /// The default keeper expiry: six hours.
@@ -407,6 +487,14 @@ fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
     caller.cell == genesis.db.cell && caller.pool == genesis.db.pool
 }
 
+/// The epoch-key scope of a segment: its database's `{cell, pool}`.
+pub fn scope_of(genesis: &SegmentGenesis) -> EpochScope {
+    EpochScope {
+        cell: genesis.db.cell.to_string(),
+        pool: genesis.db.pool.to_string(),
+    }
+}
+
 impl Segments {
     pub fn new(keeper: KeeperId, zone: impl Into<String>, quiet_ms: u64, capacity: usize) -> Self {
         Self {
@@ -417,7 +505,86 @@ impl Segments {
             expiry_ms: DEFAULT_EXPIRY_MS.max(quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS)),
             young: VecDeque::new(),
             slots: HashMap::new(),
+            day: 0,
         }
+    }
+
+    /// Sets the epoch the next stored records are labelled with: the
+    /// keeper's own day, from its clock.
+    pub fn set_day(&mut self, day: u32) {
+        self.day = day;
+    }
+
+    pub fn day(&self) -> u32 {
+        self.day
+    }
+
+    /// The oldest epoch any record held here belongs to, per scope (Q20):
+    /// a day absent from every scope's answer may be forgotten by this
+    /// keeper.
+    pub fn oldest_epochs(&self) -> BTreeMap<EpochScope, u32> {
+        let mut oldest: BTreeMap<EpochScope, u32> = BTreeMap::new();
+        for slot in self.slots.values() {
+            if let Slot::Live(live) = slot
+                && let Some(day) = live.days.keys().next()
+            {
+                let entry = oldest.entry(live.scope()).or_insert(*day);
+                *entry = (*entry).min(*day);
+            }
+        }
+        oldest
+    }
+
+    /// The scope of a live segment.
+    pub fn scope(&self, segment: SegmentId) -> Option<EpochScope> {
+        self.genesis_of(segment).map(scope_of)
+    }
+
+    /// Drops from memory the bytes of every record of `scope` stored on
+    /// `day`: its epoch key was forgotten. Returns how many were dropped.
+    pub fn puncture(&mut self, scope: &EpochScope, day: u32) -> usize {
+        let mut dropped = 0;
+        for slot in self.slots.values_mut() {
+            if let Slot::Live(live) = slot
+                && live.days.contains_key(&day)
+                && live.scope() == *scope
+            {
+                for held in live.records.iter_mut().filter(|h| h.day == day) {
+                    if held.record.take().is_some() {
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+        dropped
+    }
+
+    /// Re-applies an `Accepted` event whose records could not be opened:
+    /// positions, masking bits, seals and epochs are known, the bytes are
+    /// not. The chain is known at the batch's end (its seal), not inside.
+    pub fn replay_unreadable(&mut self, event: Unreadable, now_ms: u64) {
+        let Some(Slot::Live(live)) = self.slots.get_mut(&event.segment) else {
+            return;
+        };
+        if event.at != Lsn(live.accepted.0 + 1) || event.masking.is_empty() {
+            return;
+        }
+        let last = Lsn(event.at.0 + event.masking.len() as u64 - 1);
+        let end_chain = event.seals.iter().find(|s| s.last == last).map(|s| s.chain);
+        let count = event.masking.len();
+        let held = event
+            .masking
+            .into_iter()
+            .map(|masking| Held {
+                record: None,
+                masking,
+                day: event.day,
+            })
+            .collect();
+        let mut chains = vec![None; count];
+        chains[count - 1] = end_chain;
+        live.lay(held, chains, &event.seals);
+        live.last_heard = now_ms;
     }
 
     /// Sets the keeper expiry, which must be at least
@@ -510,7 +677,8 @@ impl Segments {
                         genesis,
                         records: VecDeque::new(),
                         chains: VecDeque::new(),
-                        floor_chain: chain_base(id),
+                        floor_chain: Some(chain_base(id)),
+                        days: BTreeMap::new(),
                         seals: BTreeMap::new(),
                         tip: None,
                         signed: None,
@@ -535,13 +703,17 @@ impl Segments {
                 at,
                 records,
                 seals,
+                day,
                 ..
             } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment)
                     && let Ok(skip) = live.extension(at, &records)
                 {
-                    live.extend(records.into_iter().skip(skip).collect(), &seals);
-                    live.last_heard = now_ms;
+                    let new: Vec<Record> = records.into_iter().skip(skip).collect();
+                    if live.chains_after(&new).is_some() {
+                        live.extend(new, &seals, day);
+                        live.last_heard = now_ms;
+                    }
                 }
             }
             Event::Fenced { segment } => {
@@ -549,9 +721,13 @@ impl Segments {
                     live.fenced = true;
                 }
             }
-            Event::Trimmed { segment, through } => {
+            Event::Trimmed {
+                segment,
+                through,
+                chain,
+            } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {
-                    live.trim(through);
+                    live.trim(through, chain);
                 }
             }
             Event::Dropped { segment } => {
@@ -660,11 +836,14 @@ impl Segments {
                     );
                 }
                 let new: Vec<Record> = records.into_iter().skip(skip).collect();
-                if live.chains_after(&new).last() != Some(&seal.chain) || !live.verifies(&seal) {
+                let Some(chains) = live.chains_after(&new) else {
+                    return refused(SegRefusal::Forged);
+                };
+                if chains.last() != Some(&seal.chain) || !live.verifies(&seal) {
                     return refused(SegRefusal::Forged);
                 }
                 let from = Lsn(live.accepted.0 + 1);
-                live.extend(new.clone(), &[seal]);
+                live.extend(new.clone(), &[seal], self.day);
                 (
                     SegReply::Accepted {
                         accepted: live.accepted,
@@ -676,6 +855,7 @@ impl Segments {
                         records: new,
                         seals: vec![seal],
                         witnessed_us: wall_us,
+                        day: self.day,
                     }],
                 )
             }
@@ -732,7 +912,9 @@ impl Segments {
                 let mut new: Vec<Record> = records.into_iter().skip(skip).collect();
                 // Only records some writer seal covers: the seal's chain
                 // digest must be what this keeper's own chain reaches.
-                let chains = live.chains_after(&new);
+                let Some(chains) = live.chains_after(&new) else {
+                    return refused(SegRefusal::Forged);
+                };
                 let from = Lsn(live.accepted.0 + 1);
                 let covered: Vec<BatchSeal> = seals
                     .into_iter()
@@ -746,7 +928,7 @@ impl Segments {
                     return refused(SegRefusal::Forged);
                 };
                 new.truncate((top.0 - from.0 + 1) as usize);
-                live.extend(new.clone(), &covered);
+                live.extend(new.clone(), &covered, self.day);
                 (
                     SegReply::State(live.state()),
                     vec![Event::Accepted {
@@ -755,6 +937,7 @@ impl Segments {
                         records: new,
                         seals: covered,
                         witnessed_us: wall_us,
+                        day: self.day,
                     }],
                 )
             }
@@ -772,17 +955,36 @@ impl Segments {
                     return refused(SegRefusal::Trimmed { floor: live.floor });
                 }
                 let start = from.max(live.genesis.base).max(Lsn(live.floor.0 + 1));
-                let records: Vec<(Lsn, Record)> = (start.0..=live.accepted.0)
-                    .take(max.min(super::wire::MAX_RECORDS) as usize)
-                    .filter_map(|at| live.record(Lsn(at)).map(|r| (Lsn(at), r.clone())))
-                    .collect();
+                let mut records: Vec<(Lsn, Record)> = Vec::new();
+                for at in (start.0..=live.accepted.0).take(max.min(super::wire::MAX_RECORDS) as usize) {
+                    match live.held(Lsn(at)) {
+                        Some(Held {
+                            record: Some(record),
+                            ..
+                        }) => records.push((Lsn(at), record.clone())),
+                        // A punctured record ends the page; first, it refuses.
+                        Some(Held { day, .. }) if records.is_empty() => {
+                            return refused(SegRefusal::Punctured { day: *day });
+                        }
+                        _ => break,
+                    }
+                }
+                let chain = match live.chain_at(Lsn(start.0 - 1)) {
+                    Some(chain) => chain,
+                    None if records.is_empty() => Digest32::default(),
+                    // The chain below the page sits inside a punctured batch.
+                    None => {
+                        let day = live.held(Lsn(start.0 - 1)).map_or(0, |h| h.day);
+                        return refused(SegRefusal::Punctured { day });
+                    }
+                };
                 let end = records.last().map_or(live.floor, |(at, _)| *at);
                 let seals = live.seals.range(start..=end).map(|(_, s)| *s).collect();
                 (
                     SegReply::Records {
                         state: live.state(),
                         // Past `accepted` the page is empty and the chain moot.
-                        chain: live.chain_at(Lsn(start.0 - 1)).unwrap_or_default(),
+                        chain,
                         records,
                         seals,
                     },
@@ -808,12 +1010,14 @@ impl Segments {
                 if through <= live.floor {
                     return (SegReply::State(live.state()), Vec::new());
                 }
-                live.trim(through);
+                let chain = live.chain_at(through);
+                live.trim(through, chain);
                 (
                     SegReply::State(live.state()),
                     vec![Event::Trimmed {
                         segment: id,
                         through,
+                        chain,
                     }],
                 )
             }

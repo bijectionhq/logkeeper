@@ -9,16 +9,16 @@ use journal_contract::next::log::{
     BATCH_SEAL_BYTES, BatchSeal, Lsn, Record, SegmentGenesis, SegmentId,
 };
 
-use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState, Unreadable};
 
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF2 for the
-/// signed-batch format (phase 2 step 0). Phase 1 bodies began with their
-/// tag (below 0x80 for requests and events, 0x81..=0x87 for replies) and
-/// are refused.
-pub const VERSION: u8 = 0xF2;
+/// The first byte of every segment wire body and WAL event: 0xF3 for the
+/// epoch format (phase 4: the `Punctured` refusal, epoch-labelled and
+/// sealed `Accepted` events, `Trimmed` with its chain). 0xF2 (phase 2) and
+/// phase 1 bodies (which began with their tag) are refused.
+pub const VERSION: u8 = 0xF3;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -52,6 +52,15 @@ impl Out {
     }
     fn u8(&mut self, v: u8) {
         self.0.push(v);
+    }
+    fn option_digest(&mut self, digest: &Option<[u8; 32]>) {
+        match digest {
+            None => self.u8(0),
+            Some(digest) => {
+                self.u8(1);
+                self.0.extend_from_slice(digest);
+            }
+        }
     }
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_be_bytes());
@@ -114,6 +123,13 @@ impl<'a> In<'a> {
         match self.u8()? {
             0 => Some(None),
             1 => Some(Some(self.seal()?)),
+            _ => None,
+        }
+    }
+    fn option_digest(&mut self) -> Option<Option<[u8; 32]>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.digest()?)),
             _ => None,
         }
     }
@@ -332,6 +348,10 @@ fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
         }
         SegRefusal::Forged => out.u8(14),
         SegRefusal::Expired => out.u8(15),
+        SegRefusal::Punctured { day } => {
+            out.u8(16);
+            out.u32(day);
+        }
     }
 }
 
@@ -358,6 +378,7 @@ fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
         },
         14 => SegRefusal::Forged,
         15 => SegRefusal::Expired,
+        16 => SegRefusal::Punctured { day: input.u32()? },
         _ => return None,
     })
 }
@@ -470,6 +491,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             records,
             seals,
             witnessed_us,
+            day,
         } => {
             out.u8(2);
             out.segment(*segment);
@@ -477,15 +499,21 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             out.records(records.iter());
             out.seals(seals);
             out.u64(*witnessed_us as u64);
+            out.u32(*day);
         }
         Event::Fenced { segment } => {
             out.u8(3);
             out.segment(*segment);
         }
-        Event::Trimmed { segment, through } => {
+        Event::Trimmed {
+            segment,
+            through,
+            chain,
+        } => {
             out.u8(4);
             out.segment(*segment);
             out.lsn(*through);
+            out.option_digest(chain);
         }
         Event::Dropped { segment } => {
             out.u8(5);
@@ -507,6 +535,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
             records: input.records()?,
             seals: input.seals()?,
             witnessed_us: input.u64()? as i64,
+            day: input.u32()?,
         },
         3 => Event::Fenced {
             segment: input.segment()?,
@@ -514,6 +543,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
         4 => Event::Trimmed {
             segment: input.segment()?,
             through: input.lsn()?,
+            chain: input.option_digest()?,
         },
         5 => Event::Dropped {
             segment: input.segment()?,
@@ -521,6 +551,142 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
         _ => return None,
     };
     input.done(event)
+}
+
+/// An `Accepted` event as the segment WAL stores it: positions, masking
+/// bits, seals and the epoch in clear; the records' bytes sealed under the
+/// keeper's key for `(scope, day)` (`epoch::SealKey`). The AAD
+/// ([`sealed_aad`]) binds the segment, the first position, the day and
+/// every record's masking bit, so none of them can be altered or the
+/// ciphertext moved to another position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedAccepted {
+    pub segment: SegmentId,
+    pub at: Lsn,
+    pub day: u32,
+    pub masking: Vec<bool>,
+    pub seals: Vec<BatchSeal>,
+    pub witnessed_us: i64,
+    pub nonce: [u8; 12],
+    /// The records' bytes, each `u32 length ‖ bytes`, sealed with its tag.
+    pub sealed: Vec<u8>,
+}
+
+impl SealedAccepted {
+    /// What survives without the key.
+    pub fn unreadable(self) -> Unreadable {
+        Unreadable {
+            segment: self.segment,
+            at: self.at,
+            masking: self.masking,
+            seals: self.seals,
+            day: self.day,
+        }
+    }
+}
+
+/// The AAD of a sealed `Accepted` event.
+pub fn sealed_aad(segment: SegmentId, at: Lsn, day: u32, masking: &[bool]) -> Vec<u8> {
+    let mut out = b"logkeeper/wal/records/v1\0".to_vec();
+    out.extend_from_slice(&segment.0.to_be_bytes());
+    out.extend_from_slice(&at.0.to_be_bytes());
+    out.extend_from_slice(&day.to_be_bytes());
+    out.extend_from_slice(&u32::try_from(masking.len()).expect("record count").to_be_bytes());
+    out.extend(masking.iter().map(|m| u8::from(*m)));
+    out
+}
+
+/// The plaintext a sealed event seals: each record's bytes, length-prefixed.
+pub fn record_payload(records: &[Record]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for record in records {
+        out.extend_from_slice(&u32::try_from(record.bytes.len()).expect("record below 4 GiB").to_be_bytes());
+        out.extend_from_slice(&record.bytes);
+    }
+    out
+}
+
+/// The records of an opened payload, with their masking bits.
+pub fn parse_payload(payload: &[u8], masking: &[bool]) -> Option<Vec<Record>> {
+    let mut input = In(payload);
+    let records = masking
+        .iter()
+        .map(|masking| {
+            Some(Record {
+                bytes: input.blob()?,
+                masking: *masking,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    input.done(records)
+}
+
+/// One entry of the segment WAL.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalEntry {
+    /// Any event but `Accepted`.
+    Event(Event),
+    Sealed(SealedAccepted),
+}
+
+/// Encodes a WAL entry. A plain `Accepted` is never written to the WAL.
+pub fn encode_wal(entry: &WalEntry) -> Vec<u8> {
+    match entry {
+        WalEntry::Event(event) => encode_event(event),
+        WalEntry::Sealed(sealed) => {
+            let mut out = Out::default();
+            out.u8(6);
+            out.segment(sealed.segment);
+            out.lsn(sealed.at);
+            out.u32(sealed.day);
+            out.u32(u32::try_from(sealed.masking.len()).expect("record count"));
+            for masking in &sealed.masking {
+                out.u8(u8::from(*masking));
+            }
+            out.seals(&sealed.seals);
+            out.u64(sealed.witnessed_us as u64);
+            out.0.extend_from_slice(&sealed.nonce);
+            out.blob(&sealed.sealed);
+            out.0
+        }
+    }
+}
+
+/// Decodes a WAL entry; a plain `Accepted` (records in clear) is refused.
+pub fn decode_wal(bytes: &[u8]) -> Option<WalEntry> {
+    let mut input = In::open(bytes)?;
+    match input.0.first()? {
+        2 => None,
+        6 => {
+            input.u8()?;
+            let segment = input.segment()?;
+            let at = input.lsn()?;
+            let day = input.u32()?;
+            let count = input.u32()?;
+            if count == 0 || count > MAX_RECORDS {
+                return None;
+            }
+            let masking = (0..count)
+                .map(|_| input.flag())
+                .collect::<Option<Vec<_>>>()?;
+            let seals = input.seals()?;
+            let witnessed_us = input.u64()? as i64;
+            let nonce = input.take(12)?.try_into().ok()?;
+            let sealed = input.blob()?.to_vec();
+            input.done(WalEntry::Sealed(SealedAccepted {
+                segment,
+                at,
+                day,
+                masking,
+                seals,
+                witnessed_us,
+                nonce,
+                sealed,
+            }))
+        }
+        _ => decode_event(bytes).map(WalEntry::Event),
+    }
 }
 
 #[cfg(test)]
@@ -631,6 +797,7 @@ mod tests {
             },
             SegReply::Refused(SegRefusal::Forged),
             SegReply::Refused(SegRefusal::Expired),
+            SegReply::Refused(SegRefusal::Punctured { day: 19_700 }),
             SegReply::Described { genesis: genesis() },
             SegReply::Refused(SegRefusal::NotSilent { remaining_ms: 5 }),
             SegReply::Refused(SegRefusal::Trimmed { floor: Lsn(2) }),
@@ -645,16 +812,53 @@ mod tests {
                 records,
                 seals: vec![seal(2)],
                 witnessed_us: 1_700_000_000_000_000,
+                day: 19_700,
             },
             Event::Fenced { segment: s },
             Event::Trimmed {
                 segment: s,
                 through: Lsn(1),
+                chain: Some([5; 32]),
+            },
+            Event::Trimmed {
+                segment: s,
+                through: Lsn(1),
+                chain: None,
             },
             Event::Dropped { segment: s },
         ] {
             assert_eq!(decode_event(&encode_event(&event)), Some(event));
         }
+        let sealed = WalEntry::Sealed(SealedAccepted {
+            segment: s,
+            at: Lsn(3),
+            day: 19_700,
+            masking: vec![false, true],
+            seals: vec![seal(4)],
+            witnessed_us: 7,
+            nonce: [1; 12],
+            sealed: vec![9; 40],
+        });
+        assert_eq!(decode_wal(&encode_wal(&sealed)), Some(sealed));
+        let fenced = WalEntry::Event(Event::Fenced { segment: s });
+        assert_eq!(decode_wal(&encode_wal(&fenced)), Some(fenced));
+        let plain = encode_event(&Event::Accepted {
+            segment: s,
+            at: Lsn(1),
+            records: vec![Record::plain(Bytes::from_static(b"a"))],
+            seals: vec![seal(1)],
+            witnessed_us: 0,
+            day: 0,
+        });
+        assert_eq!(decode_wal(&plain), None, "records in clear never enter the WAL");
+        let records = vec![
+            Record::plain(Bytes::from_static(b"ab")),
+            Record::masking(Bytes::new()),
+        ];
+        assert_eq!(
+            parse_payload(&record_payload(&records), &[false, true]),
+            Some(records)
+        );
         assert_eq!(decode_request(&[VERSION, 2, 0]), None);
         // A phase-1 body (no version byte) is refused.
         let mut old = encode_request(&SegRequest::Fence { segment: s });

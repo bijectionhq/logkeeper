@@ -133,6 +133,7 @@ prepare_keeper() {
     jq --arg keeper "$id" --arg zone "$zone" '{
         keeper: $keeper, listen, zone: $zone,
         data: "/var/lib/logkeeper/data",
+        epoch_keys: "/var/lib/logkeeper/epoch-keys",
         certificate: "/etc/logkeeper/certificate.pem",
         private_key: "/etc/logkeeper/private-key.pem",
         ca: "/etc/logkeeper/ca.pem",

@@ -309,6 +309,7 @@ fn refusal_error(refusal: SegRefusal) -> LogError {
         SegRefusal::Trimmed { floor } => LogError::Trimmed { floor },
         SegRefusal::Forged => LogError::Corrupted,
         SegRefusal::Expired => LogError::Expired,
+        SegRefusal::Punctured { .. } => LogError::Punctured,
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
@@ -1449,6 +1450,7 @@ impl Log {
         let want = (committed.0 - from.0 + 1).min(ask as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();
         let mut trimmed = None;
+        let mut punctured = false;
         for member in &segment.genesis.members {
             match self
                 .call(
@@ -1481,12 +1483,14 @@ impl Log {
                     }
                 }
                 Ok(SegReply::Refused(SegRefusal::Trimmed { floor })) => trimmed = Some(floor),
+                Ok(SegReply::Refused(SegRefusal::Punctured { .. })) => punctured = true,
                 _ => {}
             }
         }
         if best.is_empty() {
             return Err(match trimmed {
                 Some(floor) => LogError::Trimmed { floor },
+                None if punctured => LogError::Punctured,
                 None => LogError::Unavailable,
             });
         }
