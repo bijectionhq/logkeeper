@@ -980,6 +980,20 @@ theorem project_committed_end_cut {g : Genesis} {s : System Logkeeper.Contract.B
   exact ⟨(records_projection_length history 0).trans valid.1.symm, valid.2.2,
     project_end_cut s history epoch size floor valid.2.2⟩
 
+/-- A durable End belongs to the same authority that the contract projects
+at the open cut immediately before it. -/
+theorem project_committed_end_owner {g : Genesis} {s : System Logkeeper.Contract.Bytes} {ballot : Ballot}
+    (reached : Reachable g s) (history : List (Entry Logkeeper.Contract.Bytes)) (epoch size : Nat)
+    (committed : Chosen g s ballot (history ++ [.link (.end_ epoch size)])) :
+    ∃ owner, owner.epoch = epoch ∧ projectSeal s history = some (epoch, holder owner) := by
+  obtain ⟨owner, _, installed, prior, issued, actualEpoch⟩ := committed_end_issuer reached history epoch size committed
+  have basis := (List.prefix_append history [.link (.end_ epoch size)]).trans issued
+  obtain ⟨adopted, exactSeal⟩ := latest_seal_of_seeded_prefix reached installed prior basis
+  have owned : (ownSeal owner adopted).isSeal owner = true := by simp [ownSeal, Link.isSeal]
+  have authority := projectSeal_exact reached owner.epoch (records adopted).length owner.proposal
+    owner.tenure exactSeal installed owned
+  exact ⟨owner, actualEpoch, actualEpoch ▸ authority⟩
+
 /-- Put at a holder's next committed LSN adds its bytes under the current Seal. -/
 theorem project_record_cut {g : Genesis} {s : System Logkeeper.Contract.Bytes} {b : Ballot}
     {seed history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)

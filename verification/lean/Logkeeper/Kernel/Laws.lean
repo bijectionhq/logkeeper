@@ -4722,14 +4722,13 @@ theorem committed_seal_cut_is_seed {g : Genesis} {s : System Payload} (reached :
   exact issued_seal_cut_is_seed reached basis epoch size proposal tenure ballot
     (chosen_in_issue_queue reached choice (by simp))
 
-/-- Trace an adopted record back through prior seed copies to the ballot that
-actually issued it. That ballot's whole seed precedes the record. -/
-theorem committed_record_issuer {g : Genesis} {s : System Payload}
-    (reached : Reachable g s) (basis : List (Entry Payload)) (payload : Payload)
-    {ballot : Ballot} (committed : Chosen g s ballot (basis ++ [.record payload])) :
+private theorem committed_entry_after_seed_issuer {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (basis : List (Entry Payload)) (entry : Entry Payload)
+    (notSeal : ∀ b (history : List (Entry Payload)), entry ≠ .link (ownSeal b history))
+    {ballot : Ballot} (committed : Chosen g s ballot (basis ++ [entry])) :
     ∃ owner seed, s.seed owner = some seed ∧ seed <+: basis ∧
-      basis ++ [.record payload] <+: s.issued owner ∧ owner.epoch ≤ ballot.epoch := by
-  let cut := basis ++ [.record payload]
+      basis ++ [entry] <+: s.issued owner ∧ owner.epoch ≤ ballot.epoch := by
+  let cut := basis ++ [entry]
   have origin : ∀ bound (b : Ballot), b.epoch = bound → cut <+: s.issued b →
       ∃ (owner : Ballot) (seed : List (Entry Payload)), s.seed owner = some seed ∧ seed <+: basis ∧
         cut <+: s.issued owner ∧ owner.epoch ≤ bound := by
@@ -4757,14 +4756,41 @@ theorem committed_record_issuer {g : Genesis} {s : System Payload}
             have same := (List.prefix_of_prefix_length_le found seedPrefix (Nat.le_of_eq equal)).eq_of_length equal
             obtain ⟨round, shape⟩ := seed_has_round reached b seed installed
             have last := congrArg List.getLast? (same.trans shape)
-            simp [cut, SealRound.history] at last
+            exact notSeal b round.adopted (by simpa [cut, SealRound.history] using last)
           have seedFits : seed.length ≤ basis.length := by
             simp [cut] at inherited different
             omega
-          have basisInQueue : basis <+: s.issued b := (List.prefix_append basis [.record payload]).trans found
+          have basisInQueue : basis <+: s.issued b := (List.prefix_append basis [entry]).trans found
           exact ⟨b, seed, installed, List.prefix_of_prefix_length_le seedPrefix basisInQueue seedFits,
             found, Nat.le_of_eq epochOf⟩
   exact origin ballot.epoch ballot rfl (chosen_in_issue_queue reached committed (by simp [cut]))
+
+/-- Trace an adopted record through the earlier seed copies to the ballot
+that issued it. That ballot's whole seed precedes the record. -/
+theorem committed_record_issuer {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (basis : List (Entry Payload)) (payload : Payload)
+    {ballot : Ballot} (committed : Chosen g s ballot (basis ++ [.record payload])) :
+    ∃ owner seed, s.seed owner = some seed ∧ seed <+: basis ∧
+      basis ++ [.record payload] <+: s.issued owner ∧ owner.epoch ≤ ballot.epoch :=
+  committed_entry_after_seed_issuer reached basis (.record payload) (fun _ _ impossible => by cases impossible) committed
+
+/-- The epoch on a chosen End names its issuing ballot, even after a later
+Seal adopts the terminal cut. -/
+theorem committed_end_issuer {g : Genesis} {s : System Payload}
+    (reached : Reachable g s) (basis : List (Entry Payload)) (epoch size : Nat)
+    {ballot : Ballot} (committed : Chosen g s ballot (basis ++ [.link (.end_ epoch size)])) :
+    ∃ owner seed, s.seed owner = some seed ∧ seed <+: basis ∧
+      basis ++ [.link (.end_ epoch size)] <+: s.issued owner ∧ owner.epoch = epoch := by
+  obtain ⟨owner, seed, installed, prior, issued, _⟩ := committed_entry_after_seed_issuer
+    reached basis (.link (.end_ epoch size)) (fun _ _ impossible => by cases impossible) committed
+  have basisPrefix := List.prefix_append basis ([.link (.end_ epoch size)] : List (Entry Payload))
+  obtain ⟨_, latest⟩ := latest_seal_of_seeded_prefix reached installed prior (basisPrefix.trans issued)
+  have valid := committed_valid reached ⟨ballot, committed⟩
+  have basisEpoch := (valid.prefix basisPrefix).latest_seal_epoch
+  rw [latest] at basisEpoch
+  have ending : chainEpoch (links basis) = some epoch := (committed_last_link_valid reached ⟨ballot, committed⟩).2.1
+  have ownEpoch : owner.epoch = epoch := Option.some.inj (basisEpoch.trans ending)
+  exact ⟨owner, seed, installed, prior, issued, ownEpoch⟩
 
 /-- A committed Seal link identifies its unique ballot through the installed
 seed, including when a later ballot copied that link during recovery. -/
