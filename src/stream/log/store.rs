@@ -16,6 +16,8 @@ use std::time::Instant;
 use journal_contract::next::log::KeeperId;
 use parking_lot::Mutex;
 
+#[cfg(test)]
+use super::keeper::DEFAULT_EXPIRY_MS;
 use super::keeper::{Caller, SegReply, SegRequest, Segments};
 use super::wire;
 
@@ -45,6 +47,7 @@ impl SegmentStore {
         zone: &str,
         quiet_ms: u64,
         capacity: usize,
+        expiry_ms: u64,
     ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("segments.wal");
@@ -55,7 +58,9 @@ impl SegmentStore {
             .open(&path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let mut segments = Segments::new(keeper, zone, quiet_ms, capacity);
+        let mut segments = Segments::new(keeper, zone, quiet_ms, capacity)
+            .with_expiry(expiry_ms)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if bytes.is_empty() {
             file.write_all(MAGIC)?;
             file.sync_all()?;
@@ -186,7 +191,9 @@ mod tests {
         let g = genesis();
         let segment = g.id();
         {
-            let store = SegmentStore::open(dir.path(), KeeperId(1), "z1", 1000, 16).unwrap();
+            let store =
+                SegmentStore::open(dir.path(), KeeperId(1), "z1", 1000, 16, DEFAULT_EXPIRY_MS)
+                    .unwrap();
             assert_eq!(
                 store
                     .step(&caller, SegRequest::Genesis { genesis: g.clone() })
@@ -210,7 +217,8 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&[0, 0, 0, 9, 1, 2]).unwrap();
         drop(file);
-        let store = SegmentStore::open(dir.path(), KeeperId(1), "z1", 1000, 16).unwrap();
+        let store =
+            SegmentStore::open(dir.path(), KeeperId(1), "z1", 1000, 16, DEFAULT_EXPIRY_MS).unwrap();
         match store.step(&caller, SegRequest::Query { segment }).unwrap() {
             SegReply::State(state) => assert_eq!(state.accepted, Lsn(1)),
             other => panic!("{other:?}"),

@@ -239,6 +239,8 @@ struct Live {
     last_masking: Lsn,
     /// This keeper's monotonic milliseconds at the writer's last message.
     last_heard: u64,
+    /// This keeper's monotonic milliseconds at genesis (or at replay).
+    created: u64,
 }
 
 impl Live {
@@ -369,8 +371,20 @@ pub struct Segments {
     quiet_ms: u64,
     /// Most live segments (`Full` beyond).
     capacity: usize,
+    /// Keeper expiry (SPEC r4 §5.5): an empty segment with no append since
+    /// genesis for this long is dropped to a tombstone.
+    expiry_ms: u64,
+    /// Segments that were empty when created, oldest first: the expiry
+    /// sweep looks only at their front, so its cost follows geneses (L9).
+    young: VecDeque<(u64, SegmentId)>,
     slots: HashMap<SegmentId, Slot>,
 }
+
+/// The default keeper expiry: six hours.
+pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// The least expiry allowed, in multiples of `q`: expiry must be ≫ `q`.
+pub const MIN_EXPIRY_QUIETS: u64 = 60;
 
 fn tombstone(accepted: Lsn) -> SegState {
     SegState {
@@ -395,8 +409,46 @@ impl Segments {
             zone: zone.into(),
             quiet_ms,
             capacity,
+            expiry_ms: DEFAULT_EXPIRY_MS.max(quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS)),
+            young: VecDeque::new(),
             slots: HashMap::new(),
         }
+    }
+
+    /// Sets the keeper expiry, which must be at least
+    /// [`MIN_EXPIRY_QUIETS`] × `q`.
+    pub fn with_expiry(mut self, expiry_ms: u64) -> Result<Self, String> {
+        if expiry_ms < self.quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS) || expiry_ms == 0 {
+            return Err(format!(
+                "segment expiry {expiry_ms} ms must be at least {MIN_EXPIRY_QUIETS} × q ({} ms)",
+                self.quiet_ms
+            ));
+        }
+        self.expiry_ms = expiry_ms;
+        Ok(self)
+    }
+
+    /// Keeper expiry (SPEC r4 §5.5): drops every segment created at least
+    /// `expiry` ago that still holds no record (no append since genesis),
+    /// leaving a tombstone `{fenced, accepted: base − 1}`. Keeper-local: no
+    /// head is read. Returns the events to persist.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Some((created, id)) = self.young.front().copied() {
+            if now_ms.saturating_sub(created) < self.expiry_ms {
+                break;
+            }
+            self.young.pop_front();
+            if let Some(Slot::Live(live)) = self.slots.get(&id)
+                && live.created == created
+                && live.accepted == live.genesis.floor()
+            {
+                let accepted = live.accepted;
+                self.slots.insert(id, Slot::Tombstone { accepted });
+                events.push(Event::Dropped { segment: id });
+            }
+        }
+        events
     }
 
     pub fn keeper(&self) -> KeeperId {
@@ -463,8 +515,15 @@ impl Segments {
                         fenced: false,
                         last_masking: masking,
                         last_heard: now_ms,
+                        created: now_ms,
                     }))
                 });
+                if let Some(Slot::Live(live)) = self.slots.get(&id)
+                    && live.created == now_ms
+                    && live.accepted == live.genesis.floor()
+                {
+                    self.young.push_back((now_ms, id));
+                }
             }
             Event::Accepted {
                 segment,
@@ -517,6 +576,21 @@ impl Segments {
     /// which an append ack and its event carry as a witness and nothing
     /// else reads.
     pub fn step_witnessed(
+        &mut self,
+        caller: &Caller,
+        now_ms: u64,
+        wall_us: i64,
+        request: SegRequest,
+    ) -> (SegReply, Vec<Event>) {
+        let expired = self.expire(now_ms);
+        let (reply, mut events) = self.decide(caller, now_ms, wall_us, request);
+        if !expired.is_empty() {
+            events.splice(0..0, expired);
+        }
+        (reply, events)
+    }
+
+    fn decide(
         &mut self,
         caller: &Caller,
         now_ms: u64,
@@ -908,7 +982,10 @@ mod tests {
             let request = signer.append(vec![rec(b"r"); count as usize], Lsn(0));
             assert_eq!(
                 keeper.step(&writer, 0, request).0,
-                SegReply::Accepted { accepted, witnessed_us: 0 }
+                SegReply::Accepted {
+                    accepted,
+                    witnessed_us: 0
+                }
             );
             next = accepted.0 + 1;
         }
@@ -968,12 +1045,18 @@ mod tests {
         );
         assert_eq!(
             keeper.step(&caller(1), 0, append(1, rec(b"a"))).0,
-            SegReply::Accepted { accepted: Lsn(1), witnessed_us: 0 }
+            SegReply::Accepted {
+                accepted: Lsn(1),
+                witnessed_us: 0
+            }
         );
         // A retry with the same bytes is idempotent; other bytes conflict.
         assert_eq!(
             keeper.step(&caller(1), 0, append(1, rec(b"a"))).0,
-            SegReply::Accepted { accepted: Lsn(1), witnessed_us: 0 }
+            SegReply::Accepted {
+                accepted: Lsn(1),
+                witnessed_us: 0
+            }
         );
         assert_eq!(
             keeper.step(&caller(1), 0, append(1, rec(b"z"))).0,
@@ -1183,5 +1266,70 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn expiry_tombstones_only_old_empty_segments_and_is_bounded() {
+        assert!(
+            Segments::new(KeeperId(1), "a", 1000, 16)
+                .with_expiry(59_000)
+                .is_err()
+        );
+        let mut keeper = Segments::new(KeeperId(1), "a", 1000, 16)
+            .with_expiry(60_000)
+            .unwrap();
+        let (empty, full, young) = (genesis(7), genesis(8), genesis(9));
+        let mut writer = TestWriter::new(1, &full);
+        keeper.step(
+            &caller(1),
+            0,
+            SegRequest::Genesis {
+                genesis: empty.clone(),
+            },
+        );
+        keeper.step(
+            &caller(1),
+            0,
+            SegRequest::Genesis {
+                genesis: full.clone(),
+            },
+        );
+        keeper.step(
+            &caller(1),
+            30_000,
+            SegRequest::Genesis {
+                genesis: young.clone(),
+            },
+        );
+        keeper.step(&caller(1), 1, writer.append(vec![rec(b"r")], Lsn(0)));
+        assert!(keeper.expire(59_999).is_empty());
+        assert_eq!(
+            keeper.expire(60_000),
+            vec![Event::Dropped {
+                segment: empty.id()
+            }]
+        );
+        assert_eq!(keeper.state(empty.id()).unwrap().accepted, Lsn(0));
+        assert!(keeper.state(empty.id()).unwrap().fenced);
+        assert!(!keeper.state(full.id()).unwrap().fenced);
+        assert!(!keeper.state(young.id()).unwrap().fenced);
+        // The writer's append to the expired segment is refused as fenced.
+        assert_eq!(
+            keeper
+                .step(
+                    &caller(1),
+                    60_001,
+                    TestWriter::new(1, &empty).append(vec![rec(b"x")], Lsn(0))
+                )
+                .0,
+            SegReply::Refused(SegRefusal::Fenced)
+        );
+        assert_eq!(
+            keeper.expire(90_000),
+            vec![Event::Dropped {
+                segment: young.id()
+            }]
+        );
+        assert!(keeper.young.is_empty());
     }
 }

@@ -51,6 +51,15 @@ impl World {
         }
     }
 
+    /// Keepers that expire empty segments after `expiry`.
+    fn with_expiry(quiet: Duration, expiry: Duration) -> Self {
+        let mut world = Self::new(quiet);
+        world.keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
+            .with_expiry(u64::try_from(expiry.as_millis()).unwrap())
+            .unwrap();
+        world
+    }
+
     fn log_in(&self, n: u8, pool: PoolId) -> Log {
         Log::new(
             self.keepers
@@ -172,7 +181,10 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
             Err(LogError::NotWriter)
         );
         assert_eq!(
-            winner_log.append(&segment, Lsn(1), vec![rec(b"y")]).await.map(|a| a.end),
+            winner_log
+                .append(&segment, Lsn(1), vec![rec(b"y")])
+                .await
+                .map(|a| a.end),
             Ok(Lsn(1))
         );
     }
@@ -459,7 +471,10 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
 
     // The writer's append commits on m1, m2; m0 refuses Fenced.
     assert_eq!(
-        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await.map(|a| a.end),
+        writer
+            .append(&segment, Lsn(2), vec![rec(b"b")])
+            .await
+            .map(|a| a.end),
         Ok(Lsn(2))
     );
     for _ in 0..4 {
@@ -475,7 +490,10 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     let successor = hot(&resealed);
     assert_eq!(successor.genesis.base, Lsn(3));
     assert_eq!(
-        writer.append(&successor, Lsn(3), vec![rec(b"c")]).await.map(|a| a.end),
+        writer
+            .append(&successor, Lsn(3), vec![rec(b"c")])
+            .await
+            .map(|a| a.end),
         Ok(Lsn(3))
     );
     match reader.fresh(&db).await.unwrap() {
@@ -846,7 +864,10 @@ async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     for keeper in m {
-        assert_eq!(world.keepers.state(keeper, segment.id).unwrap().accepted, Lsn(4));
+        assert_eq!(
+            world.keepers.state(keeper, segment.id).unwrap().accepted,
+            Lsn(4)
+        );
     }
 }
 
@@ -981,4 +1002,96 @@ async fn an_exported_history_replays_and_checks() {
         .collect();
     assert_eq!(calls, recorder.calls());
     assert_eq!(check(&calls), Ok(()));
+}
+
+const EXPIRY: Duration = Duration::from_secs(60);
+
+/// Keeper expiry (SPEC r4 §5.5): a waker wins its CAS and never appends;
+/// its keepers expire the empty segment to tombstones. Its first append is
+/// refused like a fence, it self-seals onto a fresh segment, and commits.
+#[tokio::test(start_paused = true)]
+async fn an_expired_empty_segment_makes_the_writer_self_seal() {
+    let world = World::with_expiry(Q, EXPIRY);
+    let db = world.db(45);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    tokio::time::sleep(EXPIRY + Q).await;
+    for keeper in members(&segment) {
+        let state = world.keepers.state(keeper, segment.id).unwrap();
+        assert!(state.fenced && state.accepted == segment.genesis.floor());
+    }
+    assert_eq!(
+        writer.append(&segment, Lsn(1), vec![rec(b"a")]).await,
+        Err(LogError::Fenced)
+    );
+    assert!(writer.needs_reseal(segment.id));
+    let moved = writer.reseal(&db).await.unwrap();
+    let fresh = hot(&moved);
+    assert_ne!(fresh.id, segment.id);
+    assert_eq!(fresh.genesis.base, Lsn(1));
+    assert_eq!(
+        writer
+            .append(&fresh, Lsn(1), vec![rec(b"a")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(1))
+    );
+    // A late genesis for the expired id is refused.
+    let port = world.keepers.port(key(1), NodeId(1), cell(), pool());
+    assert_eq!(
+        port.call(
+            members(&segment)[0],
+            SegRequest::Genesis {
+                genesis: segment.genesis.clone()
+            }
+        )
+        .await,
+        Ok(SegReply::Refused(super::keeper::SegRefusal::Fenced))
+    );
+}
+
+/// A segment holding a record is never expired, however long it idles.
+#[tokio::test(start_paused = true)]
+async fn a_segment_with_a_record_is_never_expired() {
+    let world = World::with_expiry(Q, EXPIRY);
+    let db = world.db(46);
+    let writer = world.log(1);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    tokio::time::sleep(EXPIRY * 3).await;
+    for keeper in members(&segment) {
+        let state = world.keepers.state(keeper, segment.id).unwrap();
+        assert!(!state.fenced && state.accepted == Lsn(1));
+    }
+    assert_eq!(
+        writer
+            .append(&segment, Lsn(2), vec![rec(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
+}
+
+/// An empty segment younger than the expiry period is kept.
+#[tokio::test(start_paused = true)]
+async fn a_segment_younger_than_the_expiry_is_kept() {
+    let world = World::with_expiry(Q, EXPIRY);
+    let db = world.db(47);
+    let writer = world.log(1);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    tokio::time::sleep(EXPIRY / 2).await;
+    for keeper in members(&segment) {
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+    }
+    assert_eq!(
+        writer
+            .append(&segment, Lsn(1), vec![rec(b"a")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(1))
+    );
 }

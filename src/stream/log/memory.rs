@@ -39,6 +39,7 @@ struct Inner {
     faults: Mutex<Faults>,
     epoch: tokio::time::Instant,
     quiet_ms: u64,
+    expiry_ms: u64,
 }
 
 /// A set of in-process keepers, one per `(keeper, zone)` given.
@@ -73,7 +74,25 @@ impl MemoryKeepers {
             faults: Mutex::default(),
             epoch: tokio::time::Instant::now(),
             quiet_ms,
+            expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
         }))
+    }
+
+    /// The same keepers with keeper expiry `expiry_ms` (call before use).
+    pub fn with_expiry(self, expiry_ms: u64) -> Result<Self, String> {
+        let mut inner = Arc::try_unwrap(self.0).map_err(|_| "keepers already shared".to_owned())?;
+        for (keeper, cell) in &mut inner.keepers {
+            let k = cell.get_mut();
+            k.segments = Segments::new(
+                *keeper,
+                zone_of(&inner.members, *keeper),
+                inner.quiet_ms,
+                usize::MAX,
+            )
+            .with_expiry(expiry_ms)?;
+        }
+        inner.expiry_ms = expiry_ms;
+        Ok(Self(Arc::new(inner)))
     }
 
     /// Every keeper with its zone.
@@ -121,7 +140,9 @@ impl MemoryKeepers {
                 zone_of(&self.0.members, keeper),
                 self.0.quiet_ms,
                 usize::MAX,
-            );
+            )
+            .with_expiry(self.0.expiry_ms)
+            .expect("checked by with_expiry");
             for event in k.wal.clone() {
                 segments.replay(event, now);
             }

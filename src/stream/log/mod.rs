@@ -1175,7 +1175,11 @@ impl Log {
                     accepted: held,
                     witnessed_us,
                 })) if held >= last => acks.push((keeper, witnessed_us)),
-                Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => fenced = true,
+                // An expired segment (`NotFound` or its tombstone) is fenced
+                // for the writer: it self-seals (SPEC r4 §5.5).
+                Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound))) => {
+                    fenced = true
+                }
                 _ => writer.degraded.store(true, Ordering::Relaxed),
             }
             if acks.len() >= QUORUM {
@@ -1189,7 +1193,7 @@ impl Log {
                     let Some(writer) = rest.upgrade() else { return };
                     match reply {
                         Ok(Ok(SegReply::Accepted { .. })) => {}
-                        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => {
+                        Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound))) => {
                             writer.mark(LogError::Fenced)
                         }
                         _ => writer.degraded.store(true, Ordering::Relaxed),
@@ -1637,7 +1641,8 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
         for receiver in strong.send(&request) {
             let watch = Arc::downgrade(strong);
             tokio::spawn(async move {
-                if let Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) = receiver.await
+                if let Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound))) =
+                    receiver.await
                     && let Some(writer) = watch.upgrade()
                 {
                     writer.mark(LogError::Fenced);

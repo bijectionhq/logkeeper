@@ -135,6 +135,7 @@ mod tests {
                         &m.zone,
                         QUIET_MS,
                         64,
+                        crate::stream::log::keeper::DEFAULT_EXPIRY_MS,
                     )
                     .unwrap();
                     (m.keeper, Arc::new(store))

@@ -773,6 +773,14 @@ pub struct Config {
     /// Most live segments held (`Full` beyond).
     #[serde(default = "default_capacity")]
     pub capacity: usize,
+    /// Keeper expiry (SPEC r4 §5.5): an empty segment with no append for
+    /// this long is dropped to a tombstone. Hours; at least 60 × `q`.
+    #[serde(default = "default_expiry_secs")]
+    pub segment_expiry_secs: u64,
+}
+
+fn default_expiry_secs() -> u64 {
+    crate::stream::log::keeper::DEFAULT_EXPIRY_MS / 1000
 }
 
 fn default_capacity() -> usize {
@@ -804,6 +812,7 @@ impl Config {
             &self.zone,
             self.quiet_ms,
             self.capacity,
+            self.segment_expiry_secs.saturating_mul(1000),
         )?);
 
         let mut background = JoinSet::new();
