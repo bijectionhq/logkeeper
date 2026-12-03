@@ -54,7 +54,7 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
-  - `SegmentGenesis` carries `format = LOG_FORMAT (13)`, `db`, `writer`,
+  - `SegmentGenesis` carries `format = LOG_FORMAT (14)`, `db`, `writer`,
     `writer_node`, `segment_key`, `base` (`E + 1`), `predecessor`, `members`,
     `masking_base`, and `nonce`.
   - `SegmentHeader` is the fixed-size commitment to every field of
@@ -130,13 +130,23 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
   - At genesis (`prepare`), `Log` generates `K_S = Key32::random()` and writes
     it to `SegmentKeys::create` **in parallel** with keeper `Genesis` RPCs.
   - On `append`, `Log` seals every record payload under `K_S` with AES-256-GCM
-    (`ring`) and a fresh random 96-bit nonce (`seal_record_payload`, wire format
-    `nonce || ct || tag`), binding `(segment, position, masking)` in
-    `payload_aad` (`"logkeeper/payload/v1\0" ‖ segment u128 ‖ position u64 ‖ masking u8`).
+    (`ring`) and a fresh random 96-bit nonce (`seal_record_payload`, sealed
+    format `masking u8 || nonce || ct || tag`), binding `(segment, position,
+    masking)` in `payload_aad` (`"logkeeper/payload/v2\0" ‖ segment u128 ‖
+    position u64 ‖ masking u8`) as well.
+  - **Masking bit, single source on the log:** a sealed `Record`'s `masking`
+    must equal `bytes[0]` (`Record::sealed`, `Record::masking_matches_sealed`).
+    Keepers refuse a mismatch on `Append` and `Repair` (`Malformed`; flipping
+    the byte too breaks the chain under the writer's seal: `Forged`), so a
+    malicious in-scope repairer cannot corrupt a lagging keeper's
+    `last_masking` (K4). Readers refuse it on open (`Corrupted`);
+    `InclusionProof` refuses it (`ProofError::Masking`). The segment wire,
+    WAL and proofs encode a record as its sealed bytes alone.
   - **Keepers store ciphertext only**, never see plaintext, and need no keys or
     key-home IAM permissions.
   - **Leaf and chain digests:** `leaf_digest(record)` is `ciphertext_leaf(&record.bytes)` —
-    plain `SHA-256(sealed)` over the sealed record bytes (`nonce || ct || tag`).
+    plain `SHA-256(sealed)` over the sealed record bytes (`masking u8 || nonce ||
+    ct || tag`), so the leaf binds the masking bit without `K_S`.
     Because each append uses a random nonce, `Appended.chain` and `Page.chain`
     return the exact ciphertext chain digest for callers (roots, checkpoints,
     proofs).
@@ -295,7 +305,9 @@ pub enum RootBasis {
 
 ## 7. History Proofs (`logkeeper_history::proof`)
 
-- `InclusionProof::verify_with(&db, &head, verifier, roots, floor)` (`PROOF_TAG = "logkeeper/proof/v12\0"`):
+- `InclusionProof::verify_with(&db, &head, verifier, roots, floor)` (`PROOF_TAG = "logkeeper/proof/v13\0"`):
+  - Refuses a record whose `masking` is not its sealed bytes' leading byte
+    (`ProofError::Masking`); the leaf then binds the bit.
   - Verifies the record's ciphertext leaf digest and `BatchSeal` (`SignKind::Batch`) under `segment.segment_key`.
   - Refuses any `position < floor` with `ProofError::HistoryWindow`.
   - **Own records (`segment.db == db`):** anchors on the newest verified
@@ -314,12 +326,13 @@ pub enum RootBasis {
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 13` | `<= 12` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 14` | `<= 13` |
+| Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
 | `HeadRecord` tag | `"logkeeper/head/v13\0"` | `<= v12` |
-| `InclusionProof` tag | `"logkeeper/proof/v12\0"` | `<= v11` |
-| Segment wire / WAL version | `wire::VERSION = 0xFF` | `<= 0xFE` |
-| Keeper WAL magic | `b"LKSEGW14"` | `LKSEGW13` and older |
+| `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
+| Segment wire / WAL version | `wire::VERSION = 0xF1` (exact match) | every other value (`0xF2..=0xFF` were used before) |
+| Keeper WAL magic | `b"LKSEGW15"` | `LKSEGW14` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 14` | `<= 13` |

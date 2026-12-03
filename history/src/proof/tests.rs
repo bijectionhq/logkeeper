@@ -45,8 +45,16 @@ fn ids() -> &'static TestIdentities {
     })
 }
 
+/// A stand-in sealed record `masking u8 ‖ body` (`body` stands for
+/// `nonce ‖ ct ‖ tag`; proofs never open it).
+fn sealed(masking: bool, body: &[u8]) -> Record {
+    let mut bytes = vec![u8::from(masking)];
+    bytes.extend_from_slice(body);
+    Record::sealed(bytes).unwrap()
+}
+
 fn rec(bytes: &'static [u8]) -> Record {
-    Record::plain(Bytes::from_static(bytes))
+    sealed(false, bytes)
 }
 
 /// One segment as its writer built it.
@@ -287,7 +295,7 @@ fn failover() -> (Seg, Seg) {
     let mut s1 = Seg::new(1, 1, Predecessor::Empty);
     s1.records = vec![
         rec(b"a"),
-        Record::masking(Bytes::from_static(b"m")),
+        sealed(true, b"m"),
         rec(b"c"),
     ];
     let mut s2 = Seg::new(2, 4, s1.ended());
@@ -612,20 +620,44 @@ fn a_tampered_record_or_flipped_masking_bit_is_refused() {
 
     let (s1, s2) = failover();
     let head = Head::hot(s2.genesis.clone());
-    // Plain ciphertext_leaf binds the sealed bytes: altering bytes fails the chain check.
-    let mut proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
-    proof.record.bytes = Bytes::from_static(b"tampered");
-    assert_eq!(proof.verify(&db(), &head, ids()), Err(ProofError::Chain));
-    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
-    proof.record.bytes = Bytes::from_static(b"tampered");
     let (cold_s1, roots_s1) = cold_with_roots(&s1, 3);
+    let genuine = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    assert!(genuine.record.masking, "position 2 is a masking record");
+    assert!(genuine.verify(&db(), &head, ids()).is_ok());
+    // Each tampering, against a segment anchor and a root anchor.
+    let tampered = |change: &dyn Fn(&mut Record)| {
+        let mut by_segment = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+        change(&mut by_segment.record);
+        let mut by_root = s1.proof(2, 3, vec![], Anchor::Root);
+        change(&mut by_root.record);
+        [
+            by_segment.verify(&db(), &head, ids()),
+            by_root.verify_with(&db(), &cold_s1, ids(), &roots_s1, Lsn(0)),
+        ]
+    };
+    // Plain ciphertext_leaf binds the sealed bytes: altering them fails the chain check.
     assert_eq!(
-        proof.verify_with(&db(), &cold_s1, ids(), &roots_s1, Lsn(0)),
-        Err(ProofError::Chain)
+        tampered(&|r| *r = sealed(true, b"tampered")),
+        [Err(ProofError::Chain), Err(ProofError::Chain)]
+    );
+    // The masking bit flipped alone disagrees with the sealed bytes' leading byte.
+    assert_eq!(
+        tampered(&|r| r.masking = !r.masking),
+        [Err(ProofError::Masking), Err(ProofError::Masking)]
+    );
+    // Flipped with its leading byte, the leaf (so the chain) no longer holds.
+    assert_eq!(
+        tampered(&|r| *r = sealed(!r.masking, &r.bytes[1..])),
+        [Err(ProofError::Chain), Err(ProofError::Chain)]
+    );
+    // A leading byte that is no masking bit at all.
+    assert_eq!(
+        tampered(&|r| r.bytes = Bytes::from_static(b"\x02m")),
+        [Err(ProofError::Masking), Err(ProofError::Masking)]
     );
 
-    // The masking bit is bound in the AES-256-GCM AAD (`payload_aad`): opening
-    // a sealed record with a flipped masking bit is refused.
+    // The masking bit is also bound in the AES-256-GCM AAD (`payload_aad`):
+    // opening a sealed record with a flipped masking bit is refused.
     let key = Key32::random().unwrap();
     let seg_id = s1.id();
     let sealed = seal_record_payload(&key, seg_id, Lsn(2), true, b"masking-payload").unwrap();
@@ -693,10 +725,15 @@ fn proofs_round_trip_and_refuse_old_version_tag() {
         InclusionProof::decode(&bytes[..bytes.len() - 1]),
         Err(ProofError::Encoding)
     );
-    // Old v11 tag is refused (hard cutover).
-    let mut v11 = b"logkeeper/proof/v11\0".to_vec();
-    v11.extend_from_slice(&bytes[PROOF_TAG.len()..]);
-    assert_eq!(InclusionProof::decode(&v11), Err(ProofError::Encoding));
+    // Old v12 tag is refused (hard cutover).
+    let mut v12 = b"logkeeper/proof/v12\0".to_vec();
+    v12.extend_from_slice(&bytes[PROOF_TAG.len()..]);
+    assert_eq!(InclusionProof::decode(&v12), Err(ProofError::Encoding));
+    // The record is encoded as its sealed bytes alone; a leading byte that
+    // is no masking bit does not decode.
+    let mut bad = proof.clone();
+    bad.record.bytes = Bytes::from_static(b"\x02m");
+    assert_eq!(InclusionProof::decode(&bad.bytes()), Err(ProofError::Encoding));
     let (cold_s2_5, roots_s2_5) = cold_with_roots(&s2, 5);
     assert!(
         InclusionProof::decode(&bytes)

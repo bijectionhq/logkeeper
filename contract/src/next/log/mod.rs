@@ -31,7 +31,8 @@ use sha2::{Digest, Sha256};
 pub use crate::segment_keys::{
     D_SEG, Key32, L_KEY, MAX_SEGMENT_RECORDS, MemorySegmentKeys, PAYLOAD_TAG, SegmentKey,
     SegmentKeyError, SegmentKeys, ciphertext_leaf, kek_path, open_record_payload, payload_aad,
-    roll_due, seal_record_payload, seal_record_payload_with_nonce, segment_key_path,
+    roll_due, seal_record_payload, seal_record_payload_with_nonce, sealed_masking,
+    segment_key_path,
 };
 pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record};
 
@@ -45,7 +46,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
-pub const LOG_FORMAT: u16 = 13;
+pub const LOG_FORMAT: u16 = 14;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -901,7 +902,9 @@ impl SegmentRef {
 }
 
 /// A record's leaf digest: plain `SHA-256` over the sealed record bytes
-/// (`ciphertext_leaf(&record.bytes)`, `IDEAL.md` §0.1).
+/// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`,
+/// `IDEAL.md` §0.1). It binds `record.masking` only through `bytes[0]`: check
+/// [`Record::masking_matches_sealed`] wherever the bit is trusted.
 pub fn leaf_digest(record: &Record) -> Digest32 {
     ciphertext_leaf(&record.bytes)
 }

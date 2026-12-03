@@ -12,7 +12,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 | `contract/` | `logkeeper-contract` | Consumer contract (`LogApi`, `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing, `MemoryLog`, conformance suite) |
 | `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`log_history::VERSION = 14`) |
 | `keyhome/` | `keyhome` | Dual-bucket key home: per-segment data keys (`SegmentKeys`), pool KEKs, lineage keys, keyrings (`KEYRING_FORMAT = 3`), custody-group keys, GGM page encryption, AWS KMS multi-Region client |
-| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v12\0`, fork-only descent `D_FORK = 8`) and kernel identity types |
+| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent `D_FORK = 8`) and kernel identity types |
 | `.` (root) | `logkeeper` | Production `Log`, ciphertext-only keeper `SegmentStore`, mTLS transport with identity hot reload, S3 head registers, keeper hints, recovery pacing, `logkeeper keeper` binary |
 | `fuzz/` | `logkeeper-fuzz` | `cargo-fuzz` harness for `SegRequest` / `keeper` (excluded from workspace) |
 | `deploy/` | — | Keeper multi-arch container image, Terraform `logkeeper-cluster` module, Prometheus alerts, Grafana dashboard, config rendering tests |
@@ -27,12 +27,12 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `SegmentKey`, `SegmentKeyError`, `L_KEY` (30 s), `D_SEG` (24 h),
   `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`, `kek_path`, `segment_key_path`,
   `payload_aad`, `seal_record_payload`, `seal_record_payload_with_nonce`,
-  `open_record_payload`, `ciphertext_leaf`, `roll_due`.
+  `open_record_payload`, `ciphertext_leaf`, `sealed_masking`, `roll_due`.
 - `next/log/keys.rs` — closed `SignKind::{Batch, Checkpoint, Fenced, Attestation}`,
   `Signer::sign(kind, bytes)`, `signed_bytes`, `verify_signature`.
 - `next/log/identity.rs` — `IdentitySigner::sign(kind, bytes)`,
   `IdentityVerifier`, `IdentitySignature`, `TestIdentities`.
-- `next/log/mod.rs` — `LOG_FORMAT = 13`, `SegmentHeader`, `SegmentGenesis`,
+- `next/log/mod.rs` — `LOG_FORMAT = 14`, `SegmentHeader`, `SegmentGenesis`,
   `SegmentRef`, `Checkpoint`, `CheckpointEvidence::{Committed, Sealed}`,
   `CheckpointError`, `Checkpoint::verify` / `verify_evidence`, `fork_chain`,
   `DurablePoint`, 5-variant `RootBasis`, `Predecessor`, `Head`, `HeadRecord`,
@@ -95,10 +95,10 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   genesis predecessors.
 - `stream/log/rules.rs` — pure decision functions for keeper laws K1–K7, writer
   rules, and query combination (K8 deleted).
-- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW14"`, CRC-32 framed,
+- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW15"`, CRC-32 framed,
   crash-safe truncation of torn tail frames).
 - `stream/log/wire.rs` — canonical `SegRequest`, `SegReply`, `Event` encoding
-  (`wire::VERSION = 0xFF`).
+  (`wire::VERSION = 0xF1`).
 - `stream/log/hints.rs` — `KeeperHint` (`v5`), `Advertiser`, `S3Hints`,
   `keeper_set`.
 - `stream/log/node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
@@ -134,3 +134,37 @@ cargo check --manifest-path fuzz/Cargo.toml --bin seed-corpus
 # Deploy config rendering check
 deploy/tests/keeper-config.sh
 ```
+
+---
+
+## 4. Formats (hard cutover)
+
+No old version of any format below is read.
+
+**Masking bit in the sealed record (AGY-QUESTIONS §2, option 1).** A sealed
+record is `masking u8 ‖ nonce 12 ‖ ct ‖ tag 16`
+(`seal_record_payload`); its leaf stays the plain `SHA-256(sealed)`
+(`ciphertext_leaf`), which so binds the masking bit at keepers, in batch
+seals, checkpoints and inclusion proofs without `K_S`. The bit stays in the
+AES-256-GCM AAD too (`payload_aad`, `"logkeeper/payload/v2\0"`). On the log,
+`Record.masking` must equal `bytes[0]` (`Record::masking_matches_sealed`;
+the field is kept, since plaintext records share the type):
+
+- a keeper refuses an `Append` or `Repair` carrying a mismatch (`Malformed`;
+  a bit flipped together with its byte breaks the chain under the writer's
+  seal: `Forged`), so a malicious in-scope repairer cannot move a lagging
+  keeper's `last_masking` (K4);
+- readers refuse it on open (`open_record_payload`: `Corrupt`, surfaced as
+  `LogError::Corrupted`);
+- `InclusionProof::verify_with` refuses it (`ProofError::Masking`);
+- the segment wire, the WAL and proofs carry a record as its sealed bytes
+  alone and derive the bit from the leading byte (`Record::sealed`); a
+  leading byte other than 0 or 1 does not decode.
+
+| Artifact | Current | Was |
+| --- | --- | --- |
+| `SegmentGenesis.format` | `LOG_FORMAT = 14` | 13 (masking bit outside the sealed bytes) |
+| Payload AAD tag | `"logkeeper/payload/v2\0"` | `v1` (`nonce ‖ ct ‖ tag`) |
+| Segment wire / WAL event version | `wire::VERSION = 0xF1` (exact match) | `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
+| Keeper WAL magic | `LKSEGW15` | `LKSEGW14` and older |
+| `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `v12` (masking u8 apart from the record) |

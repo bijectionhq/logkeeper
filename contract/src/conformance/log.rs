@@ -552,8 +552,21 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         Record::masking(Bytes::from_static(b"erase")),
         record(b"c"),
     ];
-    let app = log.append(&segment, Lsn(1), records).await.unwrap();
+    let app = log.append(&segment, Lsn(1), records.clone()).await.unwrap();
     assert_eq!(log.query(&segment).await.unwrap().last_masking, Lsn(2));
+    // Each record reads back with its own masking bit, which the log carries
+    // as its sealed bytes' leading byte (bound by the leaf digest) and in the
+    // AEAD AAD: readers derive and check it, and open the plaintext.
+    let page = log.read(&segment, Lsn(1), 16).await.unwrap();
+    assert_eq!(page.chain, app.chain);
+    assert_eq!(
+        page.records,
+        records
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| (Lsn(1 + i as u64), r))
+            .collect::<Vec<_>>()
+    );
     let parked = log
         .seal(
             &db,

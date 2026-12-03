@@ -35,6 +35,16 @@ pub mod store;
 mod tests;
 pub mod wire;
 
+/// A stand-in sealed record for keeper-level tests: `masking u8 ‖ body`, where
+/// `body` stands for `nonce ‖ ct ‖ tag` (keepers never open it).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn sealed_fixture(masking: bool, body: &[u8]) -> Record {
+    let mut bytes = Vec::with_capacity(1 + body.len());
+    bytes.push(u8::from(masking));
+    bytes.extend_from_slice(body);
+    Record::sealed(bytes).expect("a 0 or 1 leading byte")
+}
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

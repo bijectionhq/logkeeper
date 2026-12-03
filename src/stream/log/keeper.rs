@@ -10,7 +10,9 @@
 //!   its own zone. Tombstoned or fenced id refuses (`Fenced`).
 //! - **Append**: only the genesis writer's key, never after `fenced`, at
 //!   `accepted + 1` (retries of held positions must carry identical bytes),
-//!   with a valid `BatchSeal` (`SignKind::Batch`).
+//!   with a valid `BatchSeal` (`SignKind::Batch`). On `Append` and `Repair`
+//!   every record's `masking` must be its sealed bytes' leading byte
+//!   (`Malformed`), which the leaf digest and so the seal bind (K4).
 //! - **Fence**: writer at any time; any in-scope caller once writer has been
 //!   silent for `q` here, or once already fenced. Permanent. Signs
 //!   [`SignedFenced`] under the keeper's CA-bound identity (`SignKind::Fenced`).
@@ -317,6 +319,11 @@ impl Live {
             });
         };
         if at < self.genesis.base {
+            return Err(SegRefusal::Malformed);
+        }
+        // Law K4 trusts each record's `masking` only as its sealed bytes'
+        // leading byte, which the leaf digest (and so every seal) binds.
+        if !records.iter().all(Record::masking_matches_sealed) {
             return Err(SegRefusal::Malformed);
         }
         let held = usize::try_from(held).expect("at most records.len()");
@@ -1097,7 +1104,6 @@ impl TestWriter {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
     use logkeeper_contract::next::log::{
         Checkpoint, DbId, DbRef, FenceCertificate, Member, NodeId, SegmentRef,
         identity::TestIdentities, root_digest,
@@ -1158,7 +1164,7 @@ mod tests {
         assert_eq!(k2.step(&w, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
 
         let mut tw = TestWriter::new(1, &g1);
-        let req = tw.append(vec![Record::plain(Bytes::from_static(b"ct1"))], Lsn(0));
+        let req = tw.append(vec![crate::stream::log::sealed_fixture(false, b"ct1")], Lsn(0));
         assert!(matches!(k1.step(&w, 10, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
         // Non-writer refused
         assert_eq!(k1.step(&other, 10, req.clone()).0, SegReply::Refused(SegRefusal::NotWriter));
@@ -1166,8 +1172,8 @@ mod tests {
         let bad_append = SegRequest::Append {
             segment: g1.id(),
             at: Lsn(2),
-            records: vec![Record::plain(Bytes::from_static(b"ct2"))],
-            seal: tw.checkpoint_seal(Lsn(2), chain_step(&tw.chain, &Record::plain(Bytes::from_static(b"ct2")))),
+            records: vec![crate::stream::log::sealed_fixture(false, b"ct2")],
+            seal: tw.checkpoint_seal(Lsn(2), chain_step(&tw.chain, &crate::stream::log::sealed_fixture(false, b"ct2"))),
         };
         assert_eq!(k1.step(&w, 10, bad_append).0, SegReply::Refused(SegRefusal::Forged));
 
@@ -1182,6 +1188,29 @@ mod tests {
         let SegReply::Fenced(s2) = k2.step_witnessed(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
             panic!("expected fenced");
         };
+        // A repair of k2 (which never got ct1) with ct1's masking bit
+        // flipped is refused: the bit must be the sealed bytes' leading byte.
+        let SegRequest::Append { records: written, seal: ct1_seal, .. } = req.clone() else {
+            unreachable!()
+        };
+        let repair = |records: Vec<Record>| SegRequest::Repair {
+            segment: g1.id(),
+            at: Lsn(1),
+            records,
+            seals: vec![ct1_seal],
+        };
+        let mut flipped = written[0].clone();
+        flipped.masking = !flipped.masking;
+        assert_eq!(k2.step(&other, 2_000, repair(vec![flipped])).0, SegReply::Refused(SegRefusal::Malformed));
+        // Flipped with its leading byte too, the leaf no longer meets the seal.
+        let relabelled = crate::stream::log::sealed_fixture(true, &written[0].bytes[1..]);
+        assert_eq!(k2.step(&other, 2_000, repair(vec![relabelled])).0, SegReply::Refused(SegRefusal::Forged));
+        assert_eq!(k2.state(g1.id()).unwrap().accepted, Lsn(0));
+        let SegReply::State(repaired) = k2.step(&other, 2_000, repair(written)).0 else {
+            panic!("the genuine repair is accepted");
+        };
+        assert_eq!((repaired.accepted, repaired.last_masking), (Lsn(1), Lsn(0)));
+
         let fence = FenceCertificate {
             replies: vec![s1.fence.unwrap(), s2.fence.unwrap()],
         };

@@ -2,11 +2,11 @@
 //! checked over random runs of the shipped step function: a writer that
 //! appends (some batches never reach this keeper), retries with other bytes
 //! or masking bits, beacons and trims; outsiders that append, fence,
-//! repair (genuine or forged) and drop; time that passes and expires. After
+//! repair (genuine, forged, or with a masking bit flipped) and drop; time
+//! that passes and expires. After
 //! every step the keeper's state is checked against a model of what it
 //! may hold, and the persisted events replay to the same state.
 
-use bytes::Bytes;
 use logkeeper_contract::next::log::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
     Predecessor, Record, SegmentGenesis, SegmentRef, Signer, chain_base, root_digest,
@@ -127,6 +127,24 @@ impl Written {
     }
 }
 
+/// `record` changed the way a malicious caller might: its masking bit
+/// flipped alone (the bit then disagrees with the sealed bytes' leading
+/// byte), flipped together with that byte (the leaf no longer meets the
+/// writer's seal), or other bytes.
+fn tamper(g: &mut Gen, record: &Record) -> Record {
+    let mut record = record.clone();
+    match g.below(3) {
+        0 => record.masking = !record.masking,
+        1 => {
+            let mut bytes = record.bytes.to_vec();
+            bytes[0] ^= 1;
+            record = Record::sealed(bytes).expect("a 0 or 1 leading byte");
+        }
+        _ => record = super::sealed_fixture(record.masking, b"forged"),
+    }
+    record
+}
+
 /// One random run against one keeper. Returns how many steps changed
 /// `accepted`, so the caller can tell the runs exercised something.
 /// The scalars a keeper reports for a segment.
@@ -182,12 +200,8 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
                 let n = 1 + g.below(3) as usize;
                 let records: Vec<Record> = (0..n)
                     .map(|i| {
-                        let bytes = Bytes::from(format!("{seed}/{step}/{i}"));
-                        if g.one_in(3) {
-                            Record::masking(bytes)
-                        } else {
-                            Record::plain(bytes)
-                        }
+                        let body = format!("{seed}/{step}/{i}");
+                        super::sealed_fixture(g.one_in(3), body.as_bytes())
                     })
                     .collect();
                 written.records.extend(records.iter().cloned());
@@ -204,16 +218,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             // A retry of a held position with other bytes or a flipped bit.
             4 if !written.records.is_empty() => {
                 let at = base + g.below(written.records.len() as u64);
-                let mut record = written.at(base, at).clone();
-                // For already-held positions (`at <= before.accepted`), flipping
-                // `masking` tests `Conflict` on retry; for unheld positions under
-                // plain `ciphertext_leaf(&record.bytes)`, only byte mutations
-                // break the batch seal (see AGY-QUESTIONS.md Question 2).
-                if at <= before.accepted.0 && g.one_in(2) {
-                    record.masking = !record.masking;
-                } else {
-                    record.bytes = Bytes::from_static(b"other");
-                }
+                let record = tamper(&mut g, written.at(base, at));
                 let seal = *written.seals.iter().find(|s| s.last.0 >= at).unwrap();
                 SegRequest::Append {
                     segment: id,
@@ -236,11 +241,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
                     (from..=end).map(|p| written.at(base, p).clone()).collect();
                 if g.one_in(3) {
                     let i = g.below(records.len() as u64) as usize;
-                    // Under plain `ciphertext_leaf(sealed)` (§0.1), keepers
-                    // authenticate sealed ciphertext bytes via the chain seal;
-                    // masking is authenticated by readers via AEAD AAD (see
-                    // AGY-QUESTIONS.md Question 2).
-                    records[i].bytes = Bytes::from_static(b"forged-repair");
+                    records[i] = tamper(&mut g, &records[i]);
                 }
                 SegRequest::Repair {
                     segment: id,

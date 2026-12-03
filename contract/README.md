@@ -11,7 +11,7 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
   `reseal`, `needs_reseal`, `trim`, `checkpoint`, `drop_segment`, `feed`).
 - **Head register & segments:** `Head::{Hot, Cold, End}`, `HeadRecord`, `Next`,
   `SegmentGenesis`, `SegmentHeader`, `SegmentRef`, `Predecessor`, `Appended`,
-  `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LOG_FORMAT = 13`.
+  `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LOG_FORMAT = 14`.
 - **One `Checkpoint` & five `RootBasis` variants:** `Checkpoint`,
   `CheckpointEvidence::{Committed, Sealed}`, `CheckpointError`,
   `Checkpoint::verify(verifier, fetch)`, `Checkpoint::verify_evidence`,

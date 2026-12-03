@@ -22,8 +22,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::verify_signature;
 
-/// The tag of [`InclusionProof::bytes`] (bumped for IDEAL §0).
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v12\0";
+/// The tag of [`InclusionProof::bytes`] (bumped when the record's masking
+/// bit moved into its sealed bytes: the bit is no longer encoded apart).
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v13\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -35,7 +36,7 @@ pub const D_FORK: usize = 8;
 pub use logkeeper_contract::next::log::{FetchedRoot, NoRoots, RootFetch};
 
 /// A record's leaf digest: plain `SHA-256` over the sealed record bytes
-/// (`ciphertext_leaf(&record.bytes)`).
+/// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`).
 pub fn record_digest(record: &Record) -> Digest32 {
     leaf_digest(record)
 }
@@ -62,7 +63,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v12`).
+/// A record's inclusion proof (format `logkeeper/proof/v13`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
@@ -104,6 +105,7 @@ pub enum ProofError {
     ForkParent,
     RootUnavailable,
     HistoryWindow,
+    Masking,
 }
 
 impl std::fmt::Display for ProofError {
@@ -122,6 +124,7 @@ impl std::fmt::Display for ProofError {
             Self::ForkParent => "a fork's parent checkpoint does not match or exceeds D_FORK",
             Self::RootUnavailable => "a checkpoint's root object is unavailable",
             Self::HistoryWindow => "the record is below the caller's read floor",
+            Self::Masking => "the record's masking bit is not its sealed bytes' leading byte",
         })
     }
 }
@@ -362,6 +365,10 @@ impl InclusionProof {
     ) -> Result<Verified, ProofError> {
         if self.position < floor {
             return Err(ProofError::HistoryWindow);
+        }
+        // The leaf binds the masking bit only as the sealed bytes' leading byte.
+        if !self.record.masking_matches_sealed() {
+            return Err(ProofError::Masking);
         }
         let segment = self.segment.id();
         if !self.segment.well_formed() {
@@ -724,7 +731,6 @@ impl InclusionProof {
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = PROOF_TAG.to_vec();
         out.extend_from_slice(&self.position.0.to_be_bytes());
-        out.push(u8::from(self.record.masking));
         put_bytes(&mut out, &self.record.bytes);
         put_bytes(&mut out, &self.segment.bytes());
         out.extend_from_slice(&self.before);
@@ -772,15 +778,7 @@ impl InclusionProof {
 
     fn read(input: &mut Input<'_>) -> Option<Self> {
         let position = Lsn(u64::from_be_bytes(input.array()?));
-        let masking = match input.u8()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let record = Record {
-            bytes: bytes::Bytes::copy_from_slice(input.sized()?),
-            masking,
-        };
+        let record = Record::sealed(bytes::Bytes::copy_from_slice(input.sized()?))?;
         let segment = SegmentGenesis::decode(input.sized()?)?;
         let before = input.array()?;
         let seal = BatchSeal::decode(input.take(BATCH_SEAL_BYTES)?)?;

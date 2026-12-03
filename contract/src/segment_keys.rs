@@ -35,7 +35,7 @@ pub const D_SEG: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MAX_SEGMENT_RECORDS: u64 = 1 << 30;
 
 /// Domain-separation prefix for record payload AAD.
-pub const PAYLOAD_TAG: &[u8] = b"logkeeper/payload/v1\0";
+pub const PAYLOAD_TAG: &[u8] = b"logkeeper/payload/v2\0";
 
 /// Key-home object path of `pool`'s key-encryption key:
 /// `keys/<domain>/kek/<pool>`.
@@ -56,10 +56,25 @@ pub fn roll_due(age: Duration, records: u64, d_seg: Duration, max_records: u64) 
     age >= d_seg || records >= max_records
 }
 
-/// Plain SHA-256 over the sealed record ciphertext bytes (`nonce || ct || tag`),
-/// used as the chain leaf digest (`IDEAL.md` §0.1).
+/// Plain SHA-256 over the sealed record bytes (`masking u8 || nonce || ct ||
+/// tag`), used as the chain leaf digest (`IDEAL.md` §0.1). The leading masking
+/// byte makes the leaf, and so every seal, checkpoint and inclusion proof,
+/// bind the record's masking bit without `K_S`.
 pub fn ciphertext_leaf(sealed: &[u8]) -> Digest32 {
     Sha256::digest(sealed).into()
+}
+
+/// Length of the sealed record's leading masking byte.
+pub const MASKING_LEN: usize = 1;
+
+/// The masking bit a sealed record carries in its leading byte (`0` or `1`),
+/// or `None` if the record is empty or its leading byte is neither.
+pub fn sealed_masking(sealed: &[u8]) -> Option<bool> {
+    match sealed.first()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 /// 32 bytes of key material, zeroed when dropped.
@@ -177,8 +192,8 @@ pub fn payload_aad(segment: SegmentId, position: Lsn, masking: bool) -> Vec<u8> 
 }
 
 /// Seals a single record's plaintext bytes under `key` (`K_S`) with AES-256-GCM
-/// and a caller-supplied 96-bit `nonce` (leading the output `nonce || ct || tag`),
-/// binding `(segment, position, masking)` in [`payload_aad`].
+/// and a caller-supplied 96-bit `nonce`, producing `masking u8 || nonce || ct ||
+/// tag` and binding `(segment, position, masking)` in [`payload_aad`] too.
 ///
 /// Production callers must use [`seal_record_payload`] (fresh random nonce);
 /// this entry point exists for deterministic test vectors.
@@ -203,15 +218,16 @@ pub fn seal_record_payload_with_nonce(
             &mut body,
         )
         .map_err(|_| SegmentKeyError::Invalid("record payload did not seal".into()))?;
-    let mut out = Vec::with_capacity(NONCE_LEN + body.len());
+    let mut out = Vec::with_capacity(MASKING_LEN + NONCE_LEN + body.len());
+    out.push(u8::from(masking));
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&body);
     Ok(out)
 }
 
 /// Seals a single record's plaintext bytes under `key` (`K_S`) with AES-256-GCM
-/// and a fresh random 96-bit nonce (leading the output `nonce || ct || tag`),
-/// binding `(segment, position, masking)` in [`payload_aad`].
+/// and a fresh random 96-bit nonce, producing `masking u8 || nonce || ct ||
+/// tag` and binding `(segment, position, masking)` in [`payload_aad`] too.
 pub fn seal_record_payload(
     key: &Key32,
     segment: SegmentId,
@@ -227,7 +243,8 @@ pub fn seal_record_payload(
 }
 
 /// Opens a record payload sealed by [`seal_record_payload`] under the same
-/// `(key, segment, position, masking)`.
+/// `(key, segment, position, masking)`. Refuses (`Corrupt`) a record whose
+/// leading masking byte is not `masking`, before and besides the AAD check.
 pub fn open_record_payload(
     key: &Key32,
     segment: SegmentId,
@@ -235,11 +252,17 @@ pub fn open_record_payload(
     masking: bool,
     sealed: &[u8],
 ) -> Result<Vec<u8>, SegmentKeyError> {
-    if sealed.len() < NONCE_LEN + AES_256_GCM.tag_len() {
+    if sealed.len() < MASKING_LEN + NONCE_LEN + AES_256_GCM.tag_len() {
         return Err(SegmentKeyError::Corrupt(
-            "sealed record shorter than nonce and tag".into(),
+            "sealed record shorter than masking byte, nonce and tag".into(),
         ));
     }
+    if sealed_masking(sealed) != Some(masking) {
+        return Err(SegmentKeyError::Corrupt(
+            "sealed record masking byte disagrees with its masking bit".into(),
+        ));
+    }
+    let sealed = &sealed[MASKING_LEN..];
     let opening = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, key.as_bytes())
             .map_err(|_| SegmentKeyError::Invalid("AES-256-GCM key".into()))?,
@@ -359,6 +382,18 @@ mod tests {
         assert!(open_record_payload(&key, seg, Lsn(7), true, &one).is_err());
         let other = Key32::random().unwrap();
         assert!(open_record_payload(&other, seg, Lsn(7), false, &one).is_err());
+        assert_eq!(one[0], 0, "the masking byte leads the sealed record");
+        assert_eq!(sealed_masking(&one), Some(false));
+        let three = seal_record_payload(&key, seg, Lsn(7), true, b"secret").unwrap();
+        assert_eq!(sealed_masking(&three), Some(true));
+        // Flipping the leading byte alone is refused, with or without the bit.
+        let mut flipped = three.clone();
+        flipped[0] = 0;
+        assert!(open_record_payload(&key, seg, Lsn(7), false, &flipped).is_err());
+        assert!(open_record_payload(&key, seg, Lsn(7), true, &flipped).is_err());
+        assert_ne!(ciphertext_leaf(&flipped), ciphertext_leaf(&three));
+        assert_eq!(sealed_masking(&[2]), None);
+        assert_eq!(sealed_masking(&[]), None);
         assert_eq!(ciphertext_leaf(&one), Sha256::digest(&one).as_slice());
         assert_ne!(ciphertext_leaf(&one), ciphertext_leaf(&two));
     }

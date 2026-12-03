@@ -131,9 +131,16 @@ impl ForkBasis {
 }
 
 /// One record of an append. `masking` is one opaque bit the writer sets on
-/// records that change answers at older cuts; Logkeeper carries it in clear in
-/// the record header, binds it into the leaf digest and AEAD AAD, never learns
-/// what it means, and reports the highest masking position in `Head` and `Query`.
+/// records that change answers at older cuts; Logkeeper never learns what it
+/// means and reports the highest masking position in `Head` and `Query`.
+///
+/// A record as callers append and read it holds plaintext `bytes`. A record on
+/// the log (at keepers, in a page's chain, in an inclusion proof) holds the
+/// sealed bytes `masking u8 ‖ nonce ‖ ct ‖ tag`: the bit leads the sealed bytes,
+/// so the plain leaf digest `SHA-256(sealed)` binds it, and it is in the AEAD
+/// AAD as well. There `masking` must equal `bytes[0]` ([`Record::sealed`],
+/// [`Record::masking_matches_sealed`]); keepers, readers and proof verifiers
+/// refuse any sealed record where it does not.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Record {
@@ -156,6 +163,21 @@ impl Record {
             bytes: bytes.into(),
             masking: true,
         }
+    }
+
+    /// A sealed record (`masking u8 ‖ nonce ‖ ct ‖ tag`) with its masking
+    /// bit derived from the leading byte, or `None` if that byte is not `0`
+    /// or `1` (or the bytes are empty).
+    pub fn sealed(bytes: impl Into<Bytes>) -> Option<Self> {
+        let bytes = bytes.into();
+        let masking = crate::segment_keys::sealed_masking(&bytes)?;
+        Some(Self { bytes, masking })
+    }
+
+    /// Whether this sealed record's `masking` equals its leading byte: the
+    /// single source of the bit on the log, which the leaf digest binds.
+    pub fn masking_matches_sealed(&self) -> bool {
+        crate::segment_keys::sealed_masking(&self.bytes) == Some(self.masking)
     }
 
     pub fn len(&self) -> usize {

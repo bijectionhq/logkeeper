@@ -12,7 +12,6 @@
 //! Any panic is a finding. [`seeds`] are encoded valid calls, so a fuzzer
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
-use bytes::Bytes;
 use logkeeper_contract::next::log::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
     SegmentGenesis, SegmentId, Signer, chain_base, chain_step,
@@ -85,9 +84,9 @@ fn appends(segment: SegmentId, batches: &[Vec<Record>]) -> Vec<SegRequest> {
 }
 
 fn history() -> Vec<Vec<Record>> {
-    let r = |b: &'static [u8]| Record::plain(Bytes::from_static(b));
+    let r = |b: &'static [u8]| crate::stream::log::sealed_fixture(false, b);
     vec![
-        vec![r(b"a"), Record::masking(Bytes::from_static(b"m"))],
+        vec![r(b"a"), crate::stream::log::sealed_fixture(true, b"m")],
         vec![r(b"b")],
         vec![r(b"c"), r(b"d")],
     ]

@@ -1165,7 +1165,37 @@ async fn a_malicious_repairer_cannot_inject_records() {
         records: vec![record],
         seals: vec![genuine],
     };
-    for forged in [rec(b"evil"), Record::masking(Bytes::from_static(b"c"))] {
+    // The writer's own sealed record at 3, as a member holds it.
+    let Ok(SegReply::Records { records, .. }) = attacker
+        .call(
+            m[0],
+            SegRequest::Read {
+                segment: segment.id,
+                from: Lsn(3),
+                max: 1,
+            },
+        )
+        .await
+    else {
+        panic!("a read of the genuine record")
+    };
+    let genuine_record = records[0].1.clone();
+    assert!(!genuine_record.masking && genuine_record.masking_matches_sealed());
+    // Its masking bit flipped alone: the bit disagrees with the sealed bytes'
+    // leading byte, refused before any chain check.
+    let mut flipped = genuine_record.clone();
+    flipped.masking = true;
+    assert_eq!(
+        attacker.call(m[2], repair(flipped)).await,
+        Ok(SegReply::Refused(super::keeper::SegRefusal::Malformed))
+    );
+    // Flipped consistently (bit and leading byte): the leaf, so the chain,
+    // no longer meets the writer's seal.
+    let mut bytes = genuine_record.bytes.to_vec();
+    bytes[0] = 1;
+    let relabelled = Record::sealed(bytes).unwrap();
+    assert!(relabelled.masking);
+    for forged in [super::sealed_fixture(false, b"evil"), relabelled] {
         assert_eq!(
             attacker.call(m[2], repair(forged)).await,
             Ok(SegReply::Refused(super::keeper::SegRefusal::Forged))

@@ -15,10 +15,12 @@ use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState};
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event (`0xFF`, bumped for
-/// IDEAL §0: per-segment keys, one `Checkpoint`, `SignKind`, no epoch keys or
-/// floor seals). Every older version (`<= 0xFE`) is refused.
-pub const VERSION: u8 = 0xFF;
+/// The first byte of every segment wire body and WAL event. Matched exactly:
+/// every other value is refused. Versions `0xF2..=0xFF` were used in turn up
+/// to IDEAL §0 (`0xFF`); the byte now counts down from `0xF1`, which carries
+/// a record as its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the
+/// masking bit derived from the leading byte, not encoded apart).
+pub const VERSION: u8 = 0xF1;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -75,7 +77,6 @@ impl Out {
     fn records<'a>(&mut self, records: impl ExactSizeIterator<Item = &'a Record>) {
         self.u32(u32::try_from(records.len()).expect("record count"));
         for record in records {
-            self.u8(u8::from(record.masking));
             self.blob(&record.bytes);
         }
     }
@@ -174,11 +175,8 @@ impl<'a> In<'a> {
         }
         (0..count)
             .map(|_| {
-                let masking = self.flag()?;
-                Some(Record {
-                    bytes: self.blob()?,
-                    masking,
-                })
+                let bytes = self.blob()?;
+                Record::sealed(bytes)
             })
             .collect()
     }
@@ -419,7 +417,6 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             out.u32(u32::try_from(records.len()).expect("record count"));
             for (at, record) in records {
                 out.lsn(*at);
-                out.u8(u8::from(record.masking));
                 out.blob(&record.bytes);
             }
             out.seals(seals);
@@ -456,14 +453,8 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             let records = (0..count)
                 .map(|_| {
                     let at = input.lsn()?;
-                    let masking = input.flag()?;
-                    Some((
-                        at,
-                        Record {
-                            bytes: input.blob()?,
-                            masking,
-                        },
-                    ))
+                    let bytes = input.blob()?;
+                    Some((at, Record::sealed(bytes)?))
                 })
                 .collect::<Option<Vec<_>>>()?;
             SegReply::Records {
@@ -595,13 +586,13 @@ mod tests {
     fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let g = genesis();
         let id = g.id();
-        let rec = Record::plain(Bytes::from_static(b"ciphertext"));
+        let rec = crate::stream::log::sealed_fixture(false, b"ciphertext");
         let requests = vec![
             SegRequest::Genesis { genesis: g.clone() },
             SegRequest::Append {
                 segment: id,
                 at: Lsn(1),
-                records: vec![rec.clone(), Record::masking(Bytes::from_static(b"m"))],
+                records: vec![rec.clone(), crate::stream::log::sealed_fixture(true, b"m")],
                 seal: seal(2),
             },
             SegRequest::Beacon {
@@ -632,11 +623,25 @@ mod tests {
             let bytes = encode_request(&req);
             assert_eq!(bytes[0], VERSION);
             assert_eq!(decode_request(&bytes), Some(req));
-            let mut old = bytes.clone();
-            old[0] = 0xFE;
-            assert_eq!(decode_request(&old), None, "old 0xFE version refused");
+            for older in [0xFE, 0xFF] {
+                let mut old = bytes.clone();
+                old[0] = older;
+                assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
+            }
             assert_eq!(decode_request(&bytes[..bytes.len() - 1]), None);
         }
+        // A record is its sealed bytes alone: the masking bit is the leading
+        // byte, and a byte other than 0 or 1 does not decode.
+        let bad = SegRequest::Repair {
+            segment: id,
+            at: Lsn(1),
+            records: vec![Record {
+                bytes: Bytes::from_static(b"\x02x"),
+                masking: false,
+            }],
+            seals: vec![seal(1)],
+        };
+        assert_eq!(decode_request(&encode_request(&bad)), None);
 
         let state = SegState {
             fenced: true,

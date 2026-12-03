@@ -4,9 +4,9 @@
 //! leaves. On open the file is replayed; a torn last frame (a crash mid-write)
 //! is truncated, any other damage refuses to open.
 //!
-//! File: the magic [`MAGIC`] (`LKSEGW14`), then frames
+//! File: the magic [`MAGIC`] (`LKSEGW15`), then frames
 //! `u32 length ‖ u32 crc32(body) ‖ body`, body = `wire::encode_event`. A file
-//! with any older magic (`LKSEGW13` or earlier) refuses to open (hard cutover).
+//! with any older magic (`LKSEGW14` or earlier) refuses to open (hard cutover).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -25,9 +25,9 @@ use crate::stream::durability;
 /// Largest frame body accepted on replay.
 const MAX_FRAME: u32 = 256 << 20;
 
-/// The segment WAL format magic (bumped for IDEAL §0: ciphertext-only plain
-/// events, no keeper epoch keys or floor seals). Older magics are refused.
-pub const MAGIC: &[u8; 8] = b"LKSEGW14";
+/// The segment WAL format magic (bumped when a record's masking bit moved
+/// into its sealed bytes' leading byte). Older magics are refused.
+pub const MAGIC: &[u8; 8] = b"LKSEGW15";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -211,9 +211,8 @@ fn corrupt(detail: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
     use logkeeper_contract::next::log::{
-        CellId, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
+        CellId, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor,
         SegmentGenesis,
     };
 
@@ -264,7 +263,7 @@ mod tests {
             SegReply::Created
         );
         let mut tw = TestWriter::new(1, &g);
-        let req = tw.append(vec![Record::plain(Bytes::from_static(b"ciphertext"))], Lsn(0));
+        let req = tw.append(vec![crate::stream::log::sealed_fixture(false, b"ciphertext")], Lsn(0));
         assert!(matches!(
             store.step(&caller, req).unwrap(),
             SegReply::Accepted { accepted: Lsn(1), .. }
@@ -288,11 +287,11 @@ mod tests {
             panic!("expected records");
         };
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].1.bytes.as_ref(), b"ciphertext");
+        assert_eq!(records[0].1.bytes.as_ref(), b"\0ciphertext");
 
-        // Old LKSEGW13 magic is refused (hard cutover).
+        // Old LKSEGW14 magic is refused (hard cutover).
         let old_dir = tempfile::tempdir().unwrap();
-        std::fs::write(old_dir.path().join("segments.wal"), b"LKSEGW13").unwrap();
+        std::fs::write(old_dir.path().join("segments.wal"), b"LKSEGW14").unwrap();
         assert!(SegmentStore::open(old_dir.path(), settings).is_err());
     }
 }
