@@ -156,6 +156,15 @@ def sealRefusals (s : Live) (session : Session) (epoch : Epoch) : List Refusal :
   forbid (s.sealed.any fun (current, holder) =>
     Scalar.sealRefuses current epoch (decide (holder = session.holder))) .fenced
 
+/-- A guarded Writer may report current activity while trying to install a
+new epoch. An earlier uncommitted promise can supply the activity witness. -/
+def permitsActive (stream : Stream) (session : Session) (op : Mut) (quietMs : Nat) : Bool :=
+  match stream, op with
+  | .live live, .seal epoch (.quiet requested) =>
+    session.mayWrite && 0 < requested && quietMs == requested &&
+      live.sealed.all (fun current => current.1 < epoch)
+  | _, _ => false
+
 def addRecord (s : Live) (r : Record) : Live :=
   { s with log := s.log ++ [r] }
 

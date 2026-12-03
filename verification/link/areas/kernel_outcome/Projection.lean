@@ -19,7 +19,7 @@ def fencePair (_requested : Ballot) (ballot : Ballot) : Nat × Bool :=
 def outcomeTag : Outcome.Result → Decision
   | .ok => .Ok
   | .fenced _ => .Fenced
-  | .active => .Active
+  | .active _ => .Active
   | .unauthorized => .Unauthorized
   | .ended _ => .Ended
   | .unavailable => .Unavailable

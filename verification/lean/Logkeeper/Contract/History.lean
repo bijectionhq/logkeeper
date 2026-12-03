@@ -178,8 +178,11 @@ def ordinary (limits : Limits) (history : History) (state : State) (call : Call)
         if (Response.err reason).unknown then
           decision.success.map fun (_, next) => state.install next call
         else
-          guarded (decision.refusals.any (Refusal.matches state.stream.head reason) &&
-            (op.epoch.all fun e => fenceHint history call e)) state
+          let refusal := decision.refusals.any (Refusal.matches state.stream.head reason) ||
+            match reason with
+            | .active quietMs => Spec.permitsActive state.stream call.session op quietMs
+            | _ => false
+          guarded (refusal && (op.epoch.all fun e => fenceHint history call e)) state
 
 def adoptionDecision (limits : Limits) (stream : Stream) (call : Call) (atom : Atom) : Decision :=
   match atom with

@@ -51,7 +51,7 @@ structure State (Payload : Type) where
 inductive Result (Payload : Type) where
   | sealed (holder : Holder.State Payload) (head floor : Lsn) (ensemble : Ensemble) (ended : Option Lsn)
   | fenced (promise : Ballot)
-  | active
+  | active (quietMs : Nat)
   | unauthorized
   | locate
   | unavailable
@@ -225,7 +225,7 @@ def report (state : State Payload) : Option (Result Payload) :=
     else
       match Outcome.classify state.ballot (required state) (votes state) false with
       | .fenced promise => if knownFence state then some (.fenced promise) else some .locate
-      | .active => some .active
+      | .active quietMs => some (.active quietMs)
       | .unauthorized => some .unauthorized
       | _ => if settled state then some .unavailable else none
   | _ => none

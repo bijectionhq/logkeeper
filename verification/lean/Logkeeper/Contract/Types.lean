@@ -126,6 +126,7 @@ inductive Value where
 
 inductive Error where
   | fenced (current : Epoch) (tenure : Tenure)
+  | active (quietMs : Nat)
   | conflict (head : Lsn)
   | trimmed (floor : Lsn)
   | tooLarge (max : Nat)

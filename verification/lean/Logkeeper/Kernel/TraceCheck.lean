@@ -458,7 +458,7 @@ inductive SealVerdict (Payload : Type) where
   | sealed (ballot : Ballot) (issued : List (Entry Payload))
       (head floor : Lsn) (ensemble : Ensemble) (ended : Option Lsn)
   | fenced (promise : Ballot)
-  | active
+  | active (quietMs : Nat)
   | unauthorized
   | locate
   | unavailable
@@ -467,7 +467,7 @@ inductive SealVerdict (Payload : Type) where
 private def sealVerdict : Seal.Result Payload → SealVerdict Payload
   | .sealed holder head floor ensemble ended => .sealed holder.ballot holder.issued head floor ensemble ended
   | .fenced promise => .fenced promise
-  | .active => .active
+  | .active quietMs => .active quietMs
   | .unauthorized => .unauthorized
   | .locate => .locate
   | .unavailable => .unavailable
@@ -812,6 +812,33 @@ theorem retired_ensemble_fence_leaves_live_holder :
       requestsLocate intermediateFenced.2 = true ∧
       afterFenceAppend.2 = [.resolve 21 (.ok 1)] := by
   exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private def higherOnNewEnsemble : Sealing × List (Seal.Effect Nat) :=
+  let linger := play moved.2 (request removed (.promise (b 1) .none))
+  let fresh := Seal.start genesis (links moved.1.issued) (b 3) .none 8
+  let contacted := ([1, learner] : List KeeperId).foldl
+    (fun prior keeper => (runSeal 4 prior (.contact keeper)).1) (fresh, linger)
+  let waiting := (Seal.advance contacted.1 (.contact 0)).1
+  let settled := (Seal.advance waiting (.expired (waiting.nextRpc - 1) 0)).1
+  let elected := (runSeal 1 (settled, contacted.2) .elect).1
+  let installed := ([1, learner, 1, learner] : List KeeperId).foldl driveNewSeal elected
+  runSeal 1 installed .finish
+
+/-- An old ensemble can have enough recently active copies to refuse a
+guarded attempt even after the incoming ensemble has published a newer Seal. -/
+def retiredEnsembleActivity : List (SealEffect Nat) × List (SealEffect Nat) :=
+  let (installed, higher) := higherOnNewEnsemble
+  let stale := Seal.start genesis [] (b 2) (.quiet 40) 8
+  let answered := querySeal (querySeal stale 0 installed.2) removed installed.2
+  let contacted := (Seal.advance answered (.contact 1)).1
+  let expired := (Seal.advance contacted (.expired (contacted.nextRpc - 1) 1)).1
+  (higher.map sealEffect, (Seal.advance expired .elect).2.map sealEffect)
+
+theorem retired_ensemble_activity_needs_confirmation :
+    retiredEnsembleActivity =
+      ([.complete (.sealed (b 3) [seal₁, .link (destination.link 1 0), .link (.seal 3 0 3 .writer)]
+        0 1 [(member 0, 0), (member 1, 1), (member learner, 3)] none)],
+       [.complete (.active 40)]) := rfl
 
 end Logkeeper.Kernel.TraceCheck.Adoption
 

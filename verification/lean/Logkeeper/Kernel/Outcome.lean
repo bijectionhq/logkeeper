@@ -9,7 +9,7 @@ set_option warningAsError true
 inductive Vote where
   | ok
   | fenced (promise : Ballot)
-  | active
+  | active (quietMs : Nat)
   | unauthorized
   | ended (size : Lsn)
   | missing
@@ -19,7 +19,7 @@ inductive Vote where
 inductive Result where
   | ok
   | fenced (promise : Ballot)
-  | active
+  | active (quietMs : Nat)
   | unauthorized
   | ended (size : Lsn)
   | unavailable
@@ -50,7 +50,7 @@ def missingMajority (ensemble : Ensemble) (votes : Votes) : Bool :=
 The keeper step supplies the committed-prefix provenance of `ended`. -/
 def refusal {Payload : Type} : KReply Payload → Vote
   | .fenced (some promise) => .fenced promise
-  | .active _ => .active
+  | .active quietMs => .active quietMs
   | .unauthorized => .unauthorized
   | .ended size => .ended size
   | .departed | .gone => .missing
@@ -141,12 +141,51 @@ theorem fenced_current_is_maximum (requested : Ballot) (ensemble : Ensemble) (vo
 def reportsFenced (requested : Ballot) (ensemble : Ensemble) (votes : Votes) : Bool :=
   majority ensemble (fun keeper => (fenceWitness requested (votes keeper)).isSome)
 
+def activity : Option Vote → Option Nat
+  | some (.active quietMs) => some quietMs
+  | _ => none
+
+def activityVote (requested : Ballot) (vote : Option Vote) : Bool :=
+  (activity vote).isSome || (decide (requested.tenure = .custody) && (fenceWitness requested vote).isSome)
+
 def reportsActive (requested : Ballot) (ensemble : Ensemble) (votes : Votes) : Bool :=
   let eligible := keepers ensemble
   eligible.all (fun keeper => (votes keeper).isSome) &&
-    eligible.any (fun keeper => votes keeper == some .active) &&
-    majority ensemble (fun keeper =>
-      votes keeper == some .active || (fenceWitness requested (votes keeper)).isSome)
+    eligible.any (fun keeper => (activity (votes keeper)).isSome) &&
+    majority ensemble (fun keeper => activityVote requested (votes keeper))
+
+def activityDuration (ensemble : Ensemble) (votes : Votes) : Option Nat :=
+  bestBy (fun earlier later => earlier < later)
+    ((keepers ensemble).filterMap fun keeper => activity (votes keeper))
+
+theorem reports_active_duration_exists (requested : Ballot) (ensemble : Ensemble) (votes : Votes)
+    (reported : reportsActive requested ensemble votes = true) :
+    ∃ ms, activityDuration ensemble votes = some ms := by
+  have explicit := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp reported).1).2
+  obtain ⟨keeper, member, seen⟩ := List.any_eq_true.mp explicit
+  obtain ⟨ms, witnessed⟩ := Option.isSome_iff_exists.mp seen
+  have received : ms ∈ (keepers ensemble).filterMap (fun keeper => activity (votes keeper)) :=
+    List.mem_filterMap.mpr ⟨keeper, member, witnessed⟩
+  unfold activityDuration
+  generalize copied : ((keepers ensemble).filterMap fun keeper => activity (votes keeper)) = replies at received ⊢
+  cases replies with
+  | nil => simp at received
+  | cons first rest =>
+    cases later : bestBy (fun (left right : Nat) => decide (left < right)) rest <;>
+      simp [bestBy, later]
+    split <;> simp
+
+theorem activity_duration_witness {ensemble : Ensemble} {votes : Votes} {quietMs : Nat}
+    (duration : activityDuration ensemble votes = some quietMs) :
+    ∃ keeper ∈ keepers ensemble, votes keeper = some (.active quietMs) := by
+  obtain ⟨keeper, member, selected⟩ := List.mem_filterMap.mp (bestBy_mem duration)
+  have exactReply (reply : Option Vote) : activity reply = some quietMs → reply = some (.active quietMs) := by
+    intro selected
+    cases reply with
+    | none => simp [activity] at selected
+    | some result => cases result <;> simp_all [activity]
+  exact ⟨keeper, member, exactReply (votes keeper) selected⟩
+
 
 def reportsUnauthorized (ensemble : Ensemble) (votes : Votes) : Bool :=
   majority ensemble (fun keeper => votes keeper == some .unauthorized)
@@ -160,7 +199,7 @@ def endedSize (required : List Ensemble) (votes : Votes) : Option Lsn :=
 def blocked (requested : Ballot) (votes : Votes) (ensemble : Ensemble) : Option Result :=
   if reportsFenced requested ensemble votes then
     (fencedCurrent requested ensemble votes).map Result.fenced
-  else if reportsActive requested ensemble votes then some .active
+  else if reportsActive requested ensemble votes then (activityDuration ensemble votes).map Result.active
   else if reportsUnauthorized ensemble votes then some .unauthorized
   else none
 
@@ -176,7 +215,8 @@ def classify (requested : Ballot) (required : List Ensemble) (votes : Votes)
 def Blocks (requested : Ballot) (votes : Votes) (ensemble : Ensemble) : Result → Prop
   | .fenced promise => reportsFenced requested ensemble votes = true ∧
       fencedCurrent requested ensemble votes = some promise
-  | .active => reportsActive requested ensemble votes = true
+  | .active quietMs => reportsActive requested ensemble votes = true ∧
+      activityDuration ensemble votes = some quietMs
   | .unauthorized => reportsUnauthorized ensemble votes = true
   | _ => False
 
@@ -200,8 +240,12 @@ private theorem blocked_definite (requested : Ballot) (votes : Votes) (ensemble 
       exact ⟨fenced, witness⟩
   · split at classified
     · rename_i active
-      cases classified
-      exact active
+      cases duration : activityDuration ensemble votes with
+      | none => simp [duration] at classified
+      | some quietMs =>
+        simp [duration] at classified
+        subst result
+        exact ⟨active, duration⟩
     · split at classified
       · rename_i authorized
         cases classified
@@ -229,6 +273,12 @@ theorem active_requires_no_pending (requested : Ballot) (ensemble : Ensemble) (v
     ∀ keeper ∈ keepers ensemble, (votes keeper).isSome = true := by
   simp only [reportsActive, Bool.and_eq_true, List.all_eq_true] at reported
   exact reported.1.1
+
+theorem writer_activity_requires_majority {requested : Ballot} {ensemble : Ensemble} {votes : Votes}
+    (writer : requested.tenure = .writer) (reported : reportsActive requested ensemble votes = true) :
+    majority ensemble (fun keeper => (activity (votes keeper)).isSome) = true := by
+  have enough := (Bool.and_eq_true_iff.mp reported).2
+  simpa [activityVote, writer] using enough
 
 #print axioms bestBy_mem
 #print axioms bestBy_maximal

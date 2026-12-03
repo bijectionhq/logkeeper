@@ -1813,7 +1813,9 @@ private def retiredEnsembleHistory : Logkeeper.Contract.History :=
 
 private def sealResponse : List (TraceCheck.SealEffect Nat) → Option Logkeeper.Contract.Response
   | [.complete .unavailable] | [.complete .locate] => some (.err .unavailable)
+  | [.complete (.sealed _ _ head _ _ _)] => some (.ok (.position head))
   | [.complete (.fenced ballot)] => some (.err (.fenced ballot.epoch (tenure ballot.tenure)))
+  | [.complete (.active quietMs)] => some (.err (.active quietMs))
   | _ => none
 
 private def appendResponse : List (Holder.Effect Nat) → Option Logkeeper.Contract.Response
@@ -1867,6 +1869,38 @@ private theorem enumerate_rejects {limits history}
   have accepted := enumerate_complete legal.2 (Nat.le_refl (initial limits history).pending)
   rw [rejected] at accepted
   contradiction
+
+private def staleActivityHistory (response : Logkeeper.Contract.Response) : Logkeeper.Contract.History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 3, 4, 5, .mut (.seal 3 .none), .ok (.position 0)⟩,
+   ⟨author 2, 6, 7, .mut (.seal 2 (.quiet 40)), response⟩]
+
+private def activityFromRetiredEnsemble : Option Logkeeper.Contract.History := do
+  let (installed, guarded) := TraceCheck.Adoption.retiredEnsembleActivity
+  let higher ← sealResponse installed
+  let lower ← sealResponse guarded
+  return [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+    ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+    ⟨author 3, 4, 5, .mut (.seal 3 .none), higher⟩,
+    ⟨author 2, 6, 7, .mut (.seal 2 (.quiet 40)), lower⟩]
+
+/-- A retired ensemble's recent-activity votes do not justify an Active
+response once the incoming ensemble has published an excluding ballot. -/
+theorem retired_ensemble_activity_is_not_linearizable :
+    activityFromRetiredEnsemble = some (staleActivityHistory (.err (.active 40))) ∧
+      ¬ Linearizable testLimits (staleActivityHistory (.err (.active 40))) := by
+  refine ⟨?_, enumerate_rejects (by decide)⟩
+  rw [activityFromRetiredEnsemble, TraceCheck.Adoption.retired_ensemble_activity_needs_confirmation] <;> rfl
+
+theorem retired_ensemble_activity_has_no_kernel_laws :
+    ¬ Nonempty (KernelLaws ⟨testLimits, staleActivityHistory (.err (.active 40))⟩) :=
+  fun ⟨laws⟩ => retired_ensemble_activity_is_not_linearizable.2 (kernel_refines_contract laws)
+
+theorem uncertain_retired_ensemble_activity_is_linearizable :
+    Linearizable testLimits (staleActivityHistory (.err .unavailable)) := by
+  let node := initial testLimits (staleActivityHistory (.err .unavailable))
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
 
 #eval check testLimits retiredEnsembleHistory
 

@@ -93,6 +93,7 @@ private def response (json : Json) : Except String Response := do
   | "view" => return .ok (.view (← view json))
   | "page" => return .ok (.page (← page json))
   | "fenced" => return .err (.fenced (← nat json "current") (← field json "tenure" >>= tenure))
+  | "active" => return .err (.active (← nat json "quiet_ms"))
   | "conflict" => return .err (.conflict (← nat json "head"))
   | "trimmed" => return .err (.trimmed (← nat json "floor"))
   | "too_large" => return .err (.tooLarge (← nat json "max"))

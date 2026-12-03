@@ -8,8 +8,8 @@ open Logkeeper.Kernel
 
 set_option autoImplicit false
 
-private def activeOrFenced (requested : Ballot) (votes : Outcome.Votes) (keeper : KeeperId) : Bool :=
-  votes keeper == some .active || (Outcome.fenceWitness requested (votes keeper)).isSome
+private def countedActivity (requested : Ballot) (votes : Outcome.Votes) (keeper : KeeperId) : Bool :=
+  Outcome.activityVote requested (votes keeper)
 
 private theorem majority_count (ensemble : Ensemble) (voted : KeeperId → Bool) :
     Outcome.majority ensemble voted = true ↔
@@ -21,21 +21,21 @@ private theorem majority_count (ensemble : Ensemble) (voted : KeeperId → Bool)
 
 private theorem activeCounter (requested : Ballot) (ensemble : Ensemble) (votes : Outcome.Votes) :
     let configured := Outcome.keepers ensemble
-    (configured.countP (activeOrFenced requested votes) ≥ configured.length / 2 + 1 ∧
-      (configured.any (fun keeper => votes keeper == some .active) = true) ∧
+    (configured.countP (countedActivity requested votes) ≥ configured.length / 2 + 1 ∧
+      (configured.any (fun keeper => (Outcome.activity (votes keeper)).isSome) = true) ∧
       ¬(pendingGrant ensemble votes = true)) ↔
       Outcome.reportsActive requested ensemble votes = true := by
   dsimp only
   rw [pendingGrant, Outcome.reportsActive]
   simp only [Bool.and_eq_true, majority_count]
   cases grant : (Outcome.keepers ensemble).all (fun keeper => (votes keeper).isSome) <;>
-    cases activity : (Outcome.keepers ensemble).any (fun keeper => votes keeper == some .active) <;>
+    cases activity : (Outcome.keepers ensemble).any (fun keeper => (Outcome.activity (votes keeper)).isSome) <;>
     simp [*] <;> rfl
 
 theorem link_reports_active (requested : Ballot) (ensemble : Ensemble) (votes : Outcome.Votes) :
     let configured := Outcome.keepers ensemble
-    reports_active (configured.countP (activeOrFenced requested votes))
-      (configured.length / 2 + 1) (configured.any (fun keeper => votes keeper == some .active))
+    reports_active (configured.countP (countedActivity requested votes))
+      (configured.length / 2 + 1) (configured.any (fun keeper => (Outcome.activity (votes keeper)).isSome))
       (reportsActivePending ensemble votes) ↔
       Outcome.reportsActive requested ensemble votes = true := by
   have positive : (Outcome.keepers ensemble).length / 2 + 1 > 0 := by omega
@@ -130,8 +130,8 @@ theorem link_outcome_classify (requested : Ballot) (ensemble : Ensemble) (votes 
     let fenced := keepers.countP (fun keeper => (Outcome.fenceWitness requested (votes keeper)).isSome)
     let unauthorized := keepers.countP (fun keeper => votes keeper == some .unauthorized)
     classify granted ended (keepers.length / 2 + 1) fenced unauthorized
-      (keepers.countP (activeOrFenced requested votes))
-      (keepers.any (fun keeper => votes keeper == some .active))
+      (keepers.countP (countedActivity requested votes))
+      (keepers.any (fun keeper => (Outcome.activity (votes keeper)).isSome))
       (pendingGrant ensemble votes) false false =
       outcomeTag (Outcome.classify requested [ensemble] votes allowEnded) := by
   dsimp only
@@ -161,7 +161,8 @@ theorem link_outcome_classify (requested : Ballot) (ensemble : Ensemble) (votes 
       cases current : Outcome.fencedCurrent requested ensemble votes <;>
         simp [Outcome.blocked, fences, current] at *
     · by_cases activity : Outcome.reportsActive requested ensemble votes = true
-      · simp [Outcome.blocked, fences, activity]
+      · obtain ⟨quietMs, duration⟩ := Outcome.reports_active_duration_exists requested ensemble votes activity
+        simp [Outcome.blocked, fences, activity, duration, outcomeTag]
       · by_cases permission : Outcome.reportsUnauthorized ensemble votes = true <;>
           simp [Outcome.blocked, fences, activity, permission]
 
