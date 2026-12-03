@@ -625,10 +625,9 @@ impl Recorder {
 mod tests {
     use super::*;
     use crate::{
-        next::{Page, View},
+        next::{Page, Record, View},
         spec::Value,
     };
-    use bytes::Bytes;
 
     use crate::conformance::next::{
         LIMITS, fixture_genesis, fixture_key, fixture_node, fixture_scope, session,
@@ -696,6 +695,7 @@ mod tests {
             writer_scope: fixture_scope(),
             archived: Lsn(0),
             fork: None,
+            last_masking: Lsn(0),
         }))
     }
 
@@ -728,7 +728,7 @@ mod tests {
             call(
                 FIRST(),
                 4,
-                Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
+                Mut::Append(Epoch(1), Lsn(1), vec![Record::plain(&b"a"[..])]),
                 Ok(Value::Position(Lsn(1))),
             ),
             call(FIRST(), 6, Obs::Head(Mode::Linearizable), view(1)),
@@ -753,7 +753,7 @@ mod tests {
                 Mut::Append(
                     Epoch(1),
                     Lsn(1),
-                    vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+                    vec![Record::plain(&b"a"[..]), Record::plain(&b"b"[..])],
                 ),
                 Err(JournalError::Unavailable),
             ),
@@ -765,7 +765,7 @@ mod tests {
                     floor: Lsn(1),
                     head: Lsn(1),
                     ended: false,
-                    records: vec![(Lsn(1), Bytes::from_static(b"a"))],
+                    records: vec![(Lsn(1), bytes::Bytes::from_static(b"a"))],
                 })),
             ),
         ]);
@@ -785,7 +785,7 @@ mod tests {
             call(
                 FIRST(),
                 4,
-                Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
+                Mut::Append(Epoch(1), Lsn(1), vec![Record::plain(&b"a"[..])]),
                 Err(JournalError::Unavailable),
             ),
             call(
@@ -853,7 +853,7 @@ mod tests {
             call(
                 FIRST(),
                 8,
-                Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(&[17])]),
+                Mut::Append(Epoch(1), Lsn(1), vec![Record::plain(&[17u8][..])]),
                 Ok(Value::Position(Lsn(1))),
             ),
         ]);

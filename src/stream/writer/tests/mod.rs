@@ -4,12 +4,20 @@
 //! the root decision on `Create`), one in-memory archive bucket, and one
 //! journal anchor. Sessions are ordinary [`Keepers`] handles.
 
+use crate::stream::Body;
+mod masking;
 mod release;
 mod walk;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
-use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::task::JoinHandle;
+
 use journal_contract::{BoxFuture, Durability, Epoch, Journal, Reader, StreamId, Tenure};
 use journal_contract::next::{Genesis as Root, GenesisSpec, Mode, View};
 use journal_history::{
@@ -55,12 +63,26 @@ impl Outputs for NoOutputs {
 
 struct Node {
     keeper: KernelKeeper,
-    roots: Roots,
+    roots: Arc<Roots>,
+    join: JoinHandle<std::io::Result<()>>,
+    key: [u8; 32],
+}
+
+fn keeper_config(journal: JournalId, keeper: KeeperId, key: [u8; 32]) -> KernelKeeperConfig {
+    KernelKeeperConfig {
+        keeper,
+        key,
+        journal,
+        cell: scope().cell,
+        reserve_bytes: 0,
+        q_cell_ms: QUIET_MS,
+    }
 }
 
 /// Five keepers, one archive bucket and the journal they are enrolled in.
 pub(super) struct Cluster {
-    nodes: HashMap<KeeperId, Node>,
+    nodes: Mutex<HashMap<KeeperId, Node>>,
+    down: Mutex<HashSet<KeeperId>>,
     pub(super) store: Arc<MemoryStore>,
     pub(super) anchor: Anchor,
     pub(super) scope: Scope,
@@ -100,31 +122,32 @@ impl Cluster {
         for entry in &initial {
             let keeper = entry.member.keeper;
             let root = dirs.path().join(format!("{:032x}", keeper.0));
-            let config = KernelKeeperConfig {
-                keeper,
-                key: entry.member.key,
-                journal,
-                cell: scope().cell,
-                reserve_bytes: 0,
-                q_cell_ms: QUIET_MS,
-            };
-            let (kernel, _join) = KernelKeeper::enroll(
+            let key = entry.member.key;
+            let (kernel, join) = KernelKeeper::enroll(
                 &root.join("identity"),
                 &root.join("data"),
-                config,
+                keeper_config(journal, keeper, key),
                 Arc::new(NoOutputs),
             )
             .await
             .unwrap();
-            let roots = Roots {
+            let roots = Arc::new(Roots {
                 archive: Arc::new(Archive::keeper(
                     store.clone() as Arc<dyn ObjectStore>,
                     keeper,
                     ArchiveConfig::default(),
                 )),
                 keeper,
-            };
-            nodes.insert(keeper, Node { keeper: kernel, roots });
+            });
+            nodes.insert(
+                keeper,
+                Node {
+                    keeper: kernel,
+                    roots,
+                    join,
+                    key,
+                },
+            );
         }
         let params = Params {
             n: 5,
@@ -135,7 +158,8 @@ impl Cluster {
         };
         let anchor = Anchor::new(journal, params, scope(), initial).unwrap();
         let cluster = Arc::new(Self {
-            nodes,
+            nodes: Mutex::new(nodes),
+            down: Mutex::default(),
             store,
             anchor,
             scope: scope(),
@@ -187,6 +211,51 @@ impl Cluster {
         (keepers, transport)
     }
 
+    /// The keeper stops answering (its process and disk stay).
+    pub(super) fn stop(&self, keeper: KeeperId) {
+        self.down.lock().insert(keeper);
+    }
+
+    pub(super) fn restart(&self, keeper: KeeperId) {
+        self.down.lock().remove(&keeper);
+    }
+
+    fn root_dir(&self, keeper: KeeperId) -> PathBuf {
+        self._dirs.path().join(format!("{:032x}", keeper.0))
+    }
+
+    /// The keeper's process restarts: its engine stops, and the keeper
+    /// reopens its state from disk (WAL replay over any checkpoint).
+    pub(super) async fn reboot(&self, keeper: KeeperId) {
+        let node = self.nodes.lock().remove(&keeper).expect("a cluster keeper");
+        let Node {
+            keeper: kernel,
+            roots,
+            join,
+            key,
+        } = node;
+        drop(kernel);
+        join.await.unwrap().unwrap();
+        let root = self.root_dir(keeper);
+        let (kernel, join) = KernelKeeper::reopen(
+            &root.join("identity"),
+            &root.join("data"),
+            keeper_config(self.journal, keeper, key),
+            Arc::new(NoOutputs),
+        )
+        .await
+        .unwrap();
+        self.nodes.lock().insert(
+            keeper,
+            Node {
+                keeper: kernel,
+                roots,
+                join,
+                key,
+            },
+        );
+    }
+
     /// A root genesis in the cluster's scope.
     pub(super) fn root(&self, nonce: u128) -> Root {
         Root::new(
@@ -223,8 +292,8 @@ impl Loopback {
         &self,
         keeper: KeeperId,
         stream: StreamId,
-        request: KRequest<Bytes>,
-    ) -> Option<KReply<Bytes>> {
+        request: KRequest<Body>,
+    ) -> Option<KReply<Body>> {
         match self.call(keeper, Request::kernel(stream, request)).await {
             Ok(Reply::Kernel { kernel, .. }) => Some(kernel),
             _ => None,
@@ -247,12 +316,15 @@ impl Transport for Loopback {
         request: Request,
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
         Box::pin(async move {
-            let node = self
-                .cluster
-                .nodes
-                .get(&keeper)
-                .ok_or(TransportError::Unreachable)?;
-            answer(&node.keeper, Some(&node.roots), self.caller.clone(), request).await
+            if self.cluster.down.lock().contains(&keeper) {
+                return Err(TransportError::Unreachable);
+            }
+            let (kernel, roots) = {
+                let nodes = self.cluster.nodes.lock();
+                let node = nodes.get(&keeper).ok_or(TransportError::Unreachable)?;
+                (node.keeper.clone(), node.roots.clone())
+            };
+            answer(&kernel, Some(&roots), self.caller.clone(), request).await
         })
     }
 }

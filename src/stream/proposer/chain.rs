@@ -27,9 +27,9 @@
 //! follows committed `Extend`s; `Linearizable` also probes every successor
 //! an accepted `Extend` names and hops when it is on the chain.
 
+use crate::stream::Body;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
 use journal_contract::{BoxFuture, StreamId};
 use journal_history::{
@@ -55,8 +55,8 @@ use crate::stream::{
 const MAX_HOPS: usize = 4096;
 const OBSERVE_RETRIES: u32 = 32;
 
-pub(crate) fn leaf_of(bytes: &Bytes) -> [u8; 32] {
-    Leaf::new(bytes).payload_sha256
+pub(crate) fn leaf_of(body: &Body) -> [u8; 32] {
+    Leaf::new(&body.bytes).payload_sha256
 }
 
 /// A segment of a virtual log: its genesis and the id it certifies.
@@ -128,7 +128,7 @@ pub(crate) struct Start<'a> {
 
 pub(crate) struct ChainSealed {
     pub(crate) tail: Segment,
-    pub(crate) holder: Holder<Bytes>,
+    pub(crate) holder: Holder<Body>,
     pub(crate) calls: KernelCalls,
     pub(crate) head: Lsn,
     pub(crate) floor: Lsn,
@@ -392,7 +392,7 @@ pub(crate) async fn trim_segment(
             )
         }))
     };
-    let trimmed = |replies: &[Option<KReply<Bytes>>]| {
+    let trimmed = |replies: &[Option<KReply<Body>>]| {
         let count = replies
             .iter()
             .filter(|reply| matches!(reply, Some(KReply::Trimmed { floor }) if *floor > through))

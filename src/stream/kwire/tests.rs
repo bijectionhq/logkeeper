@@ -1,3 +1,4 @@
+use crate::stream::Body;
 use std::io::ErrorKind;
 
 use bytes::Bytes;
@@ -91,6 +92,7 @@ fn successor(at: Lsn) -> Genesis {
             stream: STREAM,
             base: at,
             epoch_floor: BALLOT.epoch,
+            masking_base: Lsn(at.0 / 2),
             ensemble: tail.members.clone(),
             writer_scope: tail.writer_scope.clone(),
         }),
@@ -176,14 +178,14 @@ fn certified() -> Certified {
     }
 }
 
-fn trimmed_and_payload() -> Vec<Entry<Record<Bytes>>> {
+fn trimmed_and_payload() -> Vec<Entry<Record<Body>>> {
     vec![
-        Entry::Record(Record::Payload(Bytes::from_static(b"xyz"))),
+        Entry::Record(Record::Payload(Body::plain(Bytes::from_static(b"xyz")))),
         Entry::Record(Record::Leaf([9; 32])),
     ]
 }
 
-fn accept(entries: Vec<Entry<Record<Bytes>>>) -> KRequest<Bytes> {
+fn accept(entries: Vec<Entry<Record<Body>>>) -> KRequest<Body> {
     KRequest::Accept {
         b: BALLOT,
         start: 2,
@@ -195,7 +197,8 @@ fn accept(entries: Vec<Entry<Record<Bytes>>>) -> KRequest<Bytes> {
 
 fn requests() -> Vec<Request> {
     let mut entries = trimmed_and_payload();
-    entries.push(Entry::Record(Record::Payload(Bytes::new())));
+    entries.push(Entry::Record(Record::Payload(Body::plain(Bytes::new()))));
+    entries.push(Entry::Record(Record::Payload(Body::masking(Bytes::from_static(b"m")))));
     entries.extend(links().into_iter().map(Entry::Link));
     let kernel = [
         KRequest::Join { genesis: genesis() },
@@ -295,6 +298,7 @@ fn replies() -> Vec<Reply> {
             len: 8,
             cut: 5,
             floor: Lsn(3),
+            last_masking: Lsn(2),
         },
         KReply::Accepted { len: 10 },
         KReply::Entries {
@@ -343,6 +347,7 @@ fn replies() -> Vec<Reply> {
                 released: true,
                 released_to: None,
                 overloaded: true,
+                last_masking: Lsn(6),
                 links: links(),
                 committed_links: 2,
             },
@@ -572,13 +577,13 @@ fn accept_payload_borrows_the_input_frame() {
     let Entry::Record(Record::Payload(payload)) = &entries[0] else {
         panic!("expected a payload");
     };
-    assert_eq!(payload.as_ptr(), wire[offset..].as_ptr());
+    assert_eq!(payload.bytes.as_ptr(), wire[offset..].as_ptr());
 }
 
 #[test]
 fn encoder_rejects_an_oversized_frame_before_copying_the_payload() {
     let payload: Bytes = vec![0; super::MAX_FRAME_BYTES].into();
-    let kernel = accept(vec![Entry::Record(Record::Payload(payload))]);
+    let kernel = accept(vec![Entry::Record(Record::Payload(Body::plain(payload)))]);
     assert_eq!(
         encode_request(&Request::kernel(STREAM, kernel))
             .unwrap_err()
@@ -591,7 +596,7 @@ fn encoder_rejects_an_oversized_frame_before_copying_the_payload() {
 async fn continued_frames_deliver_one_complete_accept_and_fetch_reply() {
     use tokio::io::AsyncReadExt;
 
-    let payload = Bytes::from(vec![0xa7; super::MAX_FRAME_BYTES / 2]);
+    let payload = Body::masking(Bytes::from(vec![0xa7; super::MAX_FRAME_BYTES / 2]));
     let entries = vec![
         Entry::Record(Record::Payload(payload.clone())),
         Entry::Record(Record::Payload(payload)),

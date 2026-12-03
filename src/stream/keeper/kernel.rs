@@ -58,6 +58,12 @@ pub struct Ctx {
     /// and the mark has not expired. Reported by `Observe` so the live
     /// writer's placement watch sees `Due::Overloaded` and extends itself.
     pub overloaded: bool,
+    /// This copy's `last_masking` (CONTRACT §5a): the segment's
+    /// `masking_base`, raised by every masking record this keeper accepted.
+    /// A per-segment scalar the shell keeps beside the log, so trim and
+    /// forget never lower it. Reported by `Promise` and `Observe` with the
+    /// log they describe.
+    pub last_masking: Lsn,
 }
 
 impl Ctx {
@@ -141,6 +147,8 @@ pub enum KReply<P> {
         len: u64,
         cut: u64,
         floor: Lsn,
+        /// `Ctx::last_masking` (CONTRACT §5a).
+        last_masking: Lsn,
     },
     Accepted {
         len: u64,
@@ -170,6 +178,9 @@ pub enum KReply<P> {
         released_to: Option<NodeId>,
         /// This keeper asks the segment's writer to move it (`Ctx::overloaded`).
         overloaded: bool,
+        /// `Ctx::last_masking`: from the same step as `len` and `cut`
+        /// (CONTRACT §5a, atomic with the head).
+        last_masking: Lsn,
         /// Accepted links after `after_link`, in log order. `Extend` links
         /// carry the successor genesis (`named_segments`).
         links: Vec<Link>,
@@ -1145,7 +1156,7 @@ mod rules {
                 spec_unchanged(KReply::Active { quiet_ms: state.genesis.params.quiet_ms, holder_node: spec_holder(state.promised) })
             } else {
                 (Delta::Promise(b),
-                 KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
+                 KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor, last_masking: ctx.last_masking }, true)
             }
         }
 
@@ -1156,7 +1167,7 @@ mod rules {
             }
             else {
                 (Delta::Promise(b),
-                 KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
+                 KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor, last_masking: ctx.last_masking }, true)
             }
         }
 
@@ -1230,13 +1241,14 @@ mod rules {
                                 && out.2 == spec_observe_confirmation(ctx, state.promised, b)
                                 && match out.1 {
                                     KReply::Observed { len, cut, floor, promised, synced, ended, retained_bytes, idle_ms,
-                                        holder_node, released, released_to, overloaded, links: observed, .. } =>
+                                        holder_node, released, released_to, overloaded, last_masking, links: observed, .. } =>
                                         len == log.history().len() && cut == state.cut && floor == state.floor
                                         && promised == state.promised && synced == state.synced
                                         && ended == (log.end_at(state.cut) is Some)
                                         && retained_bytes as int == (if bytes <= u64::MAX { bytes } else { u64::MAX as int })
                                         && idle_ms == ctx.idle_ms && observed@ == links
                                         && holder_node == spec_holder(state.promised) && overloaded == ctx.overloaded
+                                        && last_masking == ctx.last_masking
                                         && {
                                             let release = match state.promised { Some(p) => log.release_in(p.epoch), None => None };
                                             released == (release is Some)
@@ -1323,6 +1335,7 @@ mod rules {
                 len,
                 cut: state.cut,
                 floor: state.floor,
+                last_masking: ctx.last_masking,
             },
             true,
         )
@@ -1439,6 +1452,7 @@ mod rules {
                         released: release.is_some(),
                         released_to: release.flatten(),
                         overloaded: ctx.overloaded,
+                        last_masking: ctx.last_masking,
                         links,
                         committed_links,
                     },

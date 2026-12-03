@@ -8,7 +8,7 @@ use super::{Schedule, expect, one, within};
 use crate::{
     next::{
         CellId, Durability, Epoch, Genesis, GenesisSpec, Journal, JournalError::*, JournalId,
-        KeyDigest, Limits, Lsn, Mode, NodeId, Placement, PoolId, Result, Scope, StreamConfig,
+        KeyDigest, Limits, Lsn, Mode, NodeId, Placement, PoolId, Record, Result, Scope, StreamConfig,
         StreamId, Tenure,
     },
     spec::{Mut, Obs, Session, Value},
@@ -137,6 +137,7 @@ pub async fn run_with_clock<Timer, Move>(
             c7_move_during_append(&clients, &genesis, &move_stream).await;
             access(&clients, &genesis).await;
             size_and_quota(&clients, &genesis).await;
+            masking(&clients, &genesis, &move_stream).await;
         },
     )
     .await;
@@ -506,7 +507,7 @@ async fn c7_move_during_append<Move: Future<Output = Result<()>>>(
             stream,
             Epoch(1),
             Lsn(2),
-            vec![Bytes::from_static(b"b"), Bytes::from_static(b"c")],
+            vec![Record::plain(&b"b"[..]), Record::plain(&b"c"[..])],
         )
     };
     let expected = append(plain).await;
@@ -631,6 +632,76 @@ async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     assert!(!v.mine, "writer confirmation: {v:?}");
 }
 
+/// CONTRACT §5a: `last_masking` is reported with the head in both modes, by
+/// any caller, and survives a move, a trim and a writer change.
+async fn masking<Move: Future<Output = Result<()>>>(
+    clients: &Clients,
+    genesis: &impl Fn(u128) -> Genesis,
+    move_stream: &impl Fn(StreamId) -> Move,
+) {
+    let stream = clients.create(genesis, 11).await;
+    let (writer, next, reader) = (clients.writer(0), clients.writer(1), clients.writer(2));
+    let reported = |check: &'static str, expected: Lsn| async move {
+        for (caller, mode) in [
+            (writer, Mode::Linearizable),
+            (next, Mode::Linearizable),
+            (reader, Mode::Acknowledged),
+        ] {
+            let view = caller.head(stream, mode).await.unwrap();
+            expect(check, (view.head >= view.last_masking, view.last_masking), (true, expected));
+        }
+    };
+    expect(
+        "masking claim",
+        writer.claim(stream, Epoch(1), Tenure::Writer).await,
+        Ok(Lsn(0)),
+    );
+    reported("no masking record", Lsn(0)).await;
+    let batch = vec![
+        Record::plain(&b"a"[..]),
+        Record::masking(&b"b"[..]),
+        Record::plain(&b"c"[..]),
+    ];
+    expect(
+        "masking batch",
+        writer.append(stream, Epoch(1), Lsn(1), batch).await,
+        Ok(Lsn(3)),
+    );
+    reported("masking record below the head", Lsn(2)).await;
+    expect("masking move", move_stream(stream).await, Ok(()));
+    reported("masking across a move", Lsn(2)).await;
+    expect(
+        "masking trim",
+        writer.trim(stream, Epoch(1), Lsn(3)).await,
+        Ok(()),
+    );
+    reported("masking across a trim", Lsn(2)).await;
+    expect(
+        "masking release",
+        writer.release(stream, Epoch(1), None).await,
+        Ok(()),
+    );
+    expect(
+        "masking writer change",
+        next.claim(stream, Epoch(2), Tenure::Writer).await,
+        Ok(Lsn(3)),
+    );
+    reported("masking across a writer change", Lsn(2)).await;
+    expect(
+        "masking plain append",
+        next.append(stream, Epoch(2), Lsn(4), one(b"d")).await,
+        Ok(Lsn(4)),
+    );
+    reported("masking after a plain record", Lsn(2)).await;
+    expect(
+        "masking second record",
+        next.append(stream, Epoch(2), Lsn(5), vec![Record::masking(&b"e"[..])])
+            .await,
+        Ok(Lsn(5)),
+    );
+    reported("masking at the head", Lsn(5)).await;
+}
+
 async fn size_and_quota(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let stream = clients.create(genesis, 10).await;
     let writer = clients.writer(0);
@@ -653,7 +724,7 @@ async fn size_and_quota(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
             .retained_bytes,
         Some(8),
     );
-    let batch = vec![Bytes::from_static(b"1234"), Bytes::from_static(b"5678")];
+    let batch = vec![Record::plain(&b"1234"[..]), Record::plain(&b"5678"[..])];
     expect(
         "batch byte limit",
         writer.append(stream, epoch, Lsn(2), batch).await,
@@ -869,7 +940,10 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
         let next = Lsn(head.0 + 1);
         let count = (schedule.next() % 4 + 1) as usize;
         let batch: Vec<_> = (0..count)
-            .map(|record| Bytes::from(vec![seed as u8, phase as u8 + record as u8]))
+            .map(|record| Record {
+                bytes: Bytes::from(vec![seed as u8, phase as u8 + record as u8]),
+                masking: schedule.next().is_multiple_of(3),
+            })
             .collect();
         let retry = if schedule.next().is_multiple_of(2) {
             batch.clone()

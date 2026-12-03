@@ -120,6 +120,12 @@ pub struct Prev {
     /// The epoch of the predecessor's `Extend` link. Every promise on this
     /// segment needs `b.epoch >= epoch_floor`.
     pub epoch_floor: u64,
+    /// The virtual log's `last_masking` at this segment's `base` (CONTRACT
+    /// §5a): the highest position `<= base` whose record has the masking
+    /// bit, as the extending holder knew it. A keeper of this segment starts
+    /// its own `last_masking` from it, so trim and forget never lower it.
+    /// At most `base`.
+    pub masking_base: Lsn,
     /// The predecessor's members with zones, for backward navigation.
     pub ensemble: Ensemble,
     /// The predecessor's writer scope. A cross-scope extend's mover lies in
@@ -194,6 +200,12 @@ impl Genesis {
                 .expect("a first segment has a root")
                 .stream_id(),
         }
+    }
+
+    /// The log's `last_masking` at this segment's base (CONTRACT §5a): 0
+    /// for the first segment.
+    pub fn masking_base(&self) -> Lsn {
+        self.prev.as_ref().map_or(Lsn(0), |prev| prev.masking_base)
     }
 
     /// `epoch_floor(g)`: 0 for the first segment.

@@ -112,6 +112,10 @@ mod machine {
         /// Successors named by `Extend` links any copy holds, with whether
         /// the link lies in some copy's committed prefix.
         pub(crate) named: Vec<(Genesis, bool)>,
+        /// CONTRACT §5a: the maximum `last_masking` over the copies that
+        /// answered this probe (at least a quorum), capped at `head`. From
+        /// the same replies as `head`.
+        pub(crate) last_masking: Lsn,
     }
 
     impl ObservedView {
@@ -160,6 +164,7 @@ mod machine {
         promised: Option<Ballot>,
         synced: Option<Ballot>,
         retained_bytes: u64,
+        last_masking: Lsn,
         links: Vec<Link>,
         committed_links: u64,
     }
@@ -231,6 +236,7 @@ mod machine {
                 released_to: release.flatten(),
                 on_chain: self.len > 0,
                 named: Vec::new(),
+                last_masking: self.last_masking.min(head),
             })
         }
     }
@@ -350,6 +356,15 @@ mod machine {
                 let mut view = sample.view(&self.known, caller).unwrap();
                 view.on_chain = self.samples().any(|(_, sample)| sample.len > 0);
                 view.named = self.named();
+                // Every committed masking record is on some copy of any
+                // quorum; a copy's truncated tail only over-reports.
+                view.last_masking = self
+                    .samples()
+                    .map(|(_, sample)| sample.last_masking)
+                    .chain([self.known.genesis.masking_base()])
+                    .max()
+                    .unwrap_or(Lsn(0))
+                    .min(view.head);
                 return self.finish(ObserveOutcome::Observed { keeper, view });
             }
             if missing_majority(&ensemble, |keeper| self.vote(keeper)) {
@@ -409,6 +424,7 @@ mod machine {
                 promised,
                 synced,
                 retained_bytes,
+                last_masking,
                 links,
                 committed_links,
                 ..
@@ -421,6 +437,7 @@ mod machine {
                     promised,
                     synced,
                     retained_bytes,
+                    last_masking,
                     links,
                     committed_links,
                 };

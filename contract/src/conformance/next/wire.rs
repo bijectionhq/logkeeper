@@ -102,7 +102,17 @@ fn operation(out: &mut String, op: &Op) -> fmt::Result {
                 "{{\"kind\":\"append\",\"epoch\":{},\"at\":{},\"records\":",
                 epoch.0, at.0
             )?;
-            comma_separated(out, records, |out, record| bytes(out, record));
+            // A plain record is its byte array; a masking record (CONTRACT
+            // §5a) is `{"bytes":[..],"masking":true}`.
+            comma_separated(out, records, |out, record| {
+                if record.masking {
+                    out.push_str("{\"bytes\":");
+                    bytes(out, &record.bytes);
+                    out.push_str(",\"masking\":true}");
+                } else {
+                    bytes(out, &record.bytes);
+                }
+            });
             out.write_char('}')
         }
         Op::Mutation(Mut::Trim(epoch, through)) => write!(
@@ -172,6 +182,7 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
                 }
                 None => out.push_str("null"),
             }
+            write!(out, ",\"last_masking\":{}", v.last_masking.0)?;
             out.write_char('}')
         }
         Ok(Value::Page(page)) => {

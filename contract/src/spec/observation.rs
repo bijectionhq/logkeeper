@@ -288,6 +288,7 @@ pub(super) mod projected {
             writer_scope: live.tail().writer_scope.clone(),
             archived: live.archived(),
             fork: live.root().spec().fork,
+            last_masking: live.last_masking(Lsn(head.cut.head)),
         })
     }
 
@@ -325,6 +326,15 @@ pub(super) mod projected {
                 || reported.archived > reported.head
                 || reported.archived < live.acked()
                 || reported.released_to.is_some() && !reported.released
+            {
+                return false;
+            }
+            // CONTRACT §5a: never below the committed masking records up to
+            // the reported head; above them only from an uncommitted tail,
+            // and never above the head.
+            if reported.head <= live.head()
+                && (reported.last_masking < live.last_masking(reported.head)
+                    || reported.last_masking > reported.head)
             {
                 return false;
             }

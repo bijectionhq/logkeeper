@@ -164,13 +164,14 @@ pub(crate) fn may_follow_terminal(terminal_issued: bool, seal: bool) -> bool {
 
 /// Bind the successor to the frozen predecessor under this ballot (H4).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (Prev {
-    log, stream, base, epoch_floor: ballot.epoch, ensemble, writer_scope,
+    log, stream, base, epoch_floor: ballot.epoch, masking_base, ensemble, writer_scope,
 })))]
 pub(crate) fn extend_predecessor(
     log: StreamId,
     stream: StreamId,
     base: Lsn,
     ballot: Ballot,
+    masking_base: Lsn,
     ensemble: Ensemble,
     writer_scope: Scope,
 ) -> Prev {
@@ -179,6 +180,7 @@ pub(crate) fn extend_predecessor(
         stream,
         base,
         epoch_floor: ballot.epoch,
+        masking_base,
         ensemble,
         writer_scope,
     }
@@ -213,6 +215,7 @@ mod machine {
     use crate::stream::{
         keeper::kernel::{KReply, KRequest, Record},
         proposer::{
+            Masking,
             outcome::{Failure, Vote, blocked, end_committed_at, has_majority, missing_majority},
             seal::{Effects, RoundEvent},
         },
@@ -326,6 +329,8 @@ mod machine {
         pub(crate) len: u64,
         pub(crate) cut: u64,
         pub(crate) floor: Lsn,
+        /// The keeper's `last_masking` (CONTRACT §5a).
+        pub(crate) last_masking: Lsn,
     }
 
     /// What the shell needs to continue the same tenure on the successor.
@@ -466,12 +471,17 @@ mod machine {
         withheld: Option<u64>,
         closed: bool,
         leaf_of: LeafOf<P>,
+        /// CONTRACT §5a: the log's `last_masking` through the issued head:
+        /// the genesis's `masking_base`, the promise quorum's maximum
+        /// (capped at the adopted head) and every masking body issued since.
+        /// A successor's `masking_base` at the `Extend`.
+        last_masking: Lsn,
     }
 
     /// Kernel requests addressed to keepers.
     type Sends<P> = Vec<(KeeperId, KRequest<P>)>;
 
-    impl<P: AsRef<[u8]> + Clone> Holder<P> {
+    impl<P: AsRef<[u8]> + Clone + Masking> Holder<P> {
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn install(
             genesis: Genesis,
@@ -483,6 +493,14 @@ mod machine {
             promises: impl IntoIterator<Item = (KeeperId, Promise)>,
             leaf_of: LeafOf<P>,
         ) -> Option<Self> {
+            let promises: Vec<_> = promises.into_iter().collect();
+            // Every committed masking record is on some member of the
+            // promise quorum, whose scalars include it (CONTRACT §5a).
+            let promised_masking = promises
+                .iter()
+                .map(|(_, promise)| promise.last_masking)
+                .max()
+                .unwrap_or(Lsn(0));
             let mut holder = Self {
                 prefix: Prefix::from_genesis(&genesis, id),
                 genesis,
@@ -507,12 +525,19 @@ mod machine {
                 withheld: None,
                 closed: false,
                 leaf_of,
+                last_masking: Lsn(0),
             };
+            holder.last_masking = holder.genesis.masking_base();
             for entry in seed {
                 if !holder.issue(entry) {
                     return None;
                 }
             }
+            // A promise may count a masking body of a tail this adoption
+            // truncated; above the adopted head it only over-reports.
+            holder.last_masking = holder
+                .last_masking
+                .max(promised_masking.min(holder.prefix.head));
             holder.first_own_lsn = Lsn(holder.prefix.head.0.checked_add(1)?);
             holder.seal_cut = holder.len();
             let has_floor = holder.head_at(inherited).0 >= floor.0.checked_sub(1)?;
@@ -681,7 +706,12 @@ mod machine {
             }
             let index = self.len();
             match &entry {
-                Entry::Record(_) if self.prefix.push_record() => self.records.push(index),
+                Entry::Record(record) if self.prefix.push_record() => {
+                    self.records.push(index);
+                    if matches!(record, Record::Payload(body) if body.masking()) {
+                        self.last_masking = self.prefix.head;
+                    }
+                }
                 Entry::Link(link) if self.prefix.push_link(link) => {}
                 _ => return false,
             }
@@ -1006,6 +1036,7 @@ mod machine {
                 self.id,
                 at,
                 self.ballot,
+                self.last_masking.min(at),
                 self.genesis.members.clone(),
                 self.genesis.writer_scope.clone(),
             ));
@@ -1074,6 +1105,7 @@ mod machine {
                     len,
                     cut,
                     floor,
+                    last_masking,
                 }) if floor > next.base => {
                     lane.pending = false;
                     lane.promise = Some(Promise {
@@ -1081,6 +1113,7 @@ mod machine {
                         len,
                         cut,
                         floor,
+                        last_masking,
                     });
                     lane.vote = Some(Vote::Ok);
                 }

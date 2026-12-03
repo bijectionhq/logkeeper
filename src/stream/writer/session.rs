@@ -32,7 +32,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use journal_contract::next::{
     BoxFuture, Durability, Epoch, Genesis as Root, Journal, JournalError, JournalId, Lsn, Mode,
     NodeId, Page, Placement, Reader, Result, Scope, Stamp, StreamId, Tenure, View,
@@ -53,6 +52,7 @@ use super::{
     verify::{Hop, Verifier},
 };
 use crate::stream::{
+    Body,
     kwire::Transport,
     placement,
     proposer::{
@@ -122,6 +122,8 @@ pub fn successor_genesis(
             stream: tail_id,
             base: at,
             epoch_floor: epoch,
+            // The holder rebinds it to its `last_masking` at the `Extend`.
+            masking_base: Lsn(0),
             ensemble: tail.members.clone(),
             writer_scope: tail.writer_scope.clone(),
         }),
@@ -161,7 +163,7 @@ fn placed(
 }
 
 /// The first segment of a log: the root's fields, `base = 0`, no `prev`.
-fn first_segment(root: &Root, members: Ensemble, roster_at: Lsn) -> Option<Genesis> {
+pub(super) fn first_segment(root: &Root, members: Ensemble, roster_at: Lsn) -> Option<Genesis> {
     let spec = root.spec();
     Some(Genesis {
         journal: root.journal(),
@@ -1016,6 +1018,7 @@ impl Keepers {
             writer_scope: tail.genesis.writer_scope.clone(),
             archived,
             fork: tail.genesis.fork,
+            last_masking: view.last_masking,
         })
     }
 
@@ -1306,7 +1309,7 @@ impl Journal for Keepers {
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        records: Vec<Bytes>,
+        records: Vec<Body>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             let Success::Appended(last) = self

@@ -17,6 +17,10 @@ pub(super) const PAYLOAD_TAG: u8 = 1;
 pub(super) const LEAF_TAG: u8 = 2;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const LINK_TAG: u8 = 3;
+/// A record body with the masking bit (CONTRACT §5a): the bit is the entry
+/// tag, in clear in the entry header.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const MASKING_PAYLOAD_TAG: u8 = 4;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const LEAF_BYTES: usize = 32;
 
@@ -52,7 +56,7 @@ pub(super) open spec fn header_wire(h: AcceptHeader) -> Seq<u8> {
 }
 
 pub(super) open spec fn tag_ok(tag: u8, len: nat) -> bool {
-    tag == accept_layout()[11] || tag == accept_layout()[13]
+    tag == accept_layout()[11] || tag == 4u8 || tag == accept_layout()[13]
         || (tag == accept_layout()[12] && len == accept_layout()[15])
 }
 
@@ -195,7 +199,10 @@ pub(super) fn take<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == tag_ok(tag, len as nat)))]
 fn valid_entry(tag: u8, len: usize) -> bool {
-    tag == PAYLOAD_TAG || tag == LINK_TAG || (tag == LEAF_TAG && len == LEAF_BYTES)
+    tag == PAYLOAD_TAG
+        || tag == MASKING_PAYLOAD_TAG
+        || tag == LINK_TAG
+        || (tag == LEAF_TAG && len == LEAF_BYTES)
 }
 
 #[cfg(verus_keep_ghost)]

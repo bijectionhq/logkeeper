@@ -27,7 +27,7 @@ pub(crate) const LANE_TIMEOUT_MS: u64 = Q_CELL_MS / 5;
 pub(crate) const LANE_TIMEOUT: Duration = Duration::from_millis(LANE_TIMEOUT_MS);
 
 /// A reply that suggests the keeper lost its copy or is unreachable.
-pub(crate) fn incident(event: &RoundEvent<bytes::Bytes>) -> Option<KeeperId> {
+pub(crate) fn incident(event: &RoundEvent<crate::stream::Body>) -> Option<KeeperId> {
     match event {
         RoundEvent::Expired(keeper) | RoundEvent::Reply(keeper, KReply::Gone) => Some(*keeper),
         _ => None,

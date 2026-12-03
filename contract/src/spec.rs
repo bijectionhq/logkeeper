@@ -645,12 +645,17 @@ mod model {
     };
     use crate::next::{
         Epoch, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest, Lsn, MAX_APPEND_RECORDS,
-        Mode, NodeId, Page, Placement, Result, Scope, StreamId, Tenure, View,
+        Mode, NodeId, Page, Placement, Record, Result, Scope, StreamId, Tenure, View,
     };
-    use bytes::Bytes;
 
     /// The quiet period of the conformance fixtures' geneses.
     pub(crate) const REFERENCE_QUIET_MS: u64 = 10_000;
+
+    /// A retained retry matches a record only with the same bytes and the
+    /// same masking bit (CONTRACT §5a).
+    fn same_record(left: &Record, right: &Record) -> bool {
+        left.masking == right.masking && same_bytes(&left.bytes, &right.bytes)
+    }
 
     /// One handle's session: a fresh proposal, and what its certificate
     /// names: the node key that authenticates it, the node id, the scope,
@@ -749,7 +754,7 @@ mod model {
     pub enum Mut {
         Create(Genesis),
         Claim(Epoch, Tenure),
-        Append(Epoch, Lsn, Vec<Bytes>),
+        Append(Epoch, Lsn, Vec<Record>),
         Release(Epoch, Option<NodeId>),
         Trim(Epoch, Lsn),
         /// `end(size, dispose)`.
@@ -860,7 +865,7 @@ mod model {
     /// tenure's release.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Live {
-        pub(super) state: LiveState<Bytes>,
+        pub(super) state: LiveState<Record>,
         root: Genesis,
         segments: Vec<Segment>,
         keys: Vec<(Holder, KeyDigest, NodeId)>,
@@ -966,6 +971,18 @@ mod model {
                 .map(|&(_, key, node)| (key, node))
         }
 
+        /// CONTRACT §5a: the highest position `<= at` whose committed record
+        /// has the masking bit; `Lsn(0)` if none. Trim never lowers it: the
+        /// model keeps every committed record.
+        pub fn last_masking(&self, at: Lsn) -> Lsn {
+            let records = committed::records(&self.state.log);
+            let count = (at.0 as usize).min(records.len());
+            records[..count]
+                .iter()
+                .rposition(|(_, record)| record.masking)
+                .map_or(Lsn(0), |index| Lsn(index as u64 + 1))
+        }
+
         /// The archive cut a reference journal reports: it has no colder
         /// tier, so every committed position is durable once committed.
         pub fn archived(&self) -> Lsn {
@@ -1013,7 +1030,7 @@ mod model {
             let records = committed::slice(&self.state.log, from.0.saturating_sub(1), max)
                 .iter()
                 .enumerate()
-                .map(|(offset, (_, bytes))| (Lsn(from.0 + offset as u64), bytes.clone()))
+                .map(|(offset, (_, record))| (Lsn(from.0 + offset as u64), record.bytes.clone()))
                 .collect();
             Page {
                 floor: self.floor(),
@@ -1047,7 +1064,7 @@ mod model {
         Created(Genesis),
         /// A claim, and the key and node id of the session that made it.
         Claimed(Epoch, Holder, KeyDigest, NodeId),
-        Appended(Lsn, Vec<(Epoch, Bytes)>),
+        Appended(Lsn, Vec<(Epoch, Record)>),
         /// The tenure at this epoch committed its release.
         Released(Epoch, Option<NodeId>),
         Floor(Lsn),
@@ -1404,7 +1421,7 @@ mod model {
                             committed::slice(&live.state.log, at.0.saturating_sub(1), skip);
                         let matches = records[..skip].iter().zip(original).all(
                             |(record, (old_epoch, old))| {
-                                identical(*old_epoch, epoch.0, same_bytes(record, old))
+                                identical(*old_epoch, epoch.0, same_record(record, old))
                             },
                         );
                         (matches, skip)
@@ -1587,7 +1604,7 @@ mod model {
         too_large: [Option<usize>; 3],
     }
 
-    fn append_arguments(limits: &Limits, at: Lsn, records: &[Bytes]) -> AppendArguments {
+    fn append_arguments(limits: &Limits, at: Lsn, records: &[Record]) -> AppendArguments {
         let args = arg_ok(
             records.len(),
             records.iter().any(|r| r.len() > limits.max_record_bytes),
@@ -1606,7 +1623,7 @@ mod model {
         }
     }
 
-    pub(crate) fn valid_batch(limits: &Limits, at: Lsn, records: &[Bytes]) -> Option<Lsn> {
+    pub(crate) fn valid_batch(limits: &Limits, at: Lsn, records: &[Record]) -> Option<Lsn> {
         let args = append_arguments(limits, at, records);
         if args.empty || args.too_large.iter().any(Option::is_some) {
             return None;
@@ -1643,7 +1660,7 @@ mod model {
             .enumerate()
             .map(|(index, record)| {
                 let matches_original = original.get(index).is_none_or(|(old_epoch, bytes)| {
-                    identical(*old_epoch, epoch.0, same_bytes(bytes, record))
+                    identical(*old_epoch, epoch.0, same_record(bytes, record))
                 });
                 effects_core::Record {
                     bytes: record.len() as u64,

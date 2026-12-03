@@ -5,9 +5,9 @@
 //! accepts on the current segment. Replies are keyed by `(segment, keeper)`;
 //! a newer send to the same pair supersedes the older one.
 
+use crate::stream::Body;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::{
     BoxFuture, StreamId,
@@ -75,7 +75,7 @@ impl KernelCalls {
         self.certificates.track(stream, ensemble);
     }
 
-    pub(crate) fn send(&mut self, requests: Vec<(KeeperId, KRequest<Bytes>)>) -> bool {
+    pub(crate) fn send(&mut self, requests: Vec<(KeeperId, KRequest<Body>)>) -> bool {
         let stream = self.stream;
         self.send_to(stream, requests)
     }
@@ -83,7 +83,7 @@ impl KernelCalls {
     pub(crate) fn send_to(
         &mut self,
         stream: StreamId,
-        requests: Vec<(KeeperId, KRequest<Bytes>)>,
+        requests: Vec<(KeeperId, KRequest<Body>)>,
     ) -> bool {
         for (keeper, request) in requests {
             let Some(ticket) = next_ticket(self.issued) else {
@@ -112,7 +112,7 @@ impl KernelCalls {
     }
 
     /// The next reply for an outstanding request, with the segment it addressed.
-    pub(crate) async fn next_from(&mut self) -> Option<(StreamId, RoundEvent<Bytes>)> {
+    pub(crate) async fn next_from(&mut self) -> Option<(StreamId, RoundEvent<Body>)> {
         while let Some((stream, keeper, ticket, reply)) = self.pending.next().await {
             if !self
                 .tickets
@@ -141,7 +141,7 @@ impl KernelCalls {
     }
 
     /// The next reply, for machines that address a single segment.
-    pub(crate) async fn next(&mut self) -> Option<RoundEvent<Bytes>> {
+    pub(crate) async fn next(&mut self) -> Option<RoundEvent<Body>> {
         self.next_from().await.map(|(_, event)| event)
     }
 }
@@ -230,7 +230,7 @@ pub(crate) enum RoundStop<T> {
 pub(crate) async fn run_round<T>(
     transport: Arc<dyn Transport>,
     stream: StreamId,
-    advance: impl FnMut(RoundEvent<Bytes>) -> Vec<Effects<Bytes, T>>,
+    advance: impl FnMut(RoundEvent<Body>) -> Vec<Effects<Body, T>>,
 ) -> RoundStop<T> {
     let mut calls = KernelCalls::new(transport, stream);
     drive_round(&mut calls, advance).await
@@ -239,7 +239,7 @@ pub(crate) async fn run_round<T>(
 /// Drive a single-segment machine (seal, observe) to its resolution.
 pub(crate) async fn drive_round<T>(
     calls: &mut KernelCalls,
-    mut advance: impl FnMut(RoundEvent<Bytes>) -> Vec<Effects<Bytes, T>>,
+    mut advance: impl FnMut(RoundEvent<Body>) -> Vec<Effects<Body, T>>,
 ) -> RoundStop<T> {
     let mut event = RoundEvent::Start;
     let mut retry = false;
@@ -310,8 +310,8 @@ pub(crate) async fn one(
     transport: &dyn Transport,
     stream: StreamId,
     keeper: KeeperId,
-    kernel: KRequest<Bytes>,
-) -> Option<KReply<Bytes>> {
+    kernel: KRequest<Body>,
+) -> Option<KReply<Body>> {
     let request = Request::kernel(stream, kernel);
     match tokio::time::timeout(RPC_TIMEOUT, transport.call(keeper, request)).await {
         Ok(Ok(Reply::Kernel { kernel, .. })) => Some(kernel),

@@ -56,7 +56,7 @@ impl CheckpointMachine {
     }
 }
 
-const KERNEL_INDEX_MAGIC: &[u8; 8] = b"LKIDX008";
+const KERNEL_INDEX_MAGIC: &[u8; 8] = b"LKIDX009";
 const KERNEL_INDEX_BYTES: usize = KERNEL_INDEX_MAGIC.len() + FRAME_HEADER_BYTES + 16;
 
 fn checkpoint_rows_path(root: &Path, sequence: u64) -> PathBuf {
@@ -240,8 +240,13 @@ mod keeper_kernel_rows {
     /// The keeper-wide row: `floor` holds the `create_floor`.
     const KEEPER: u8 = 3;
     const FORGOTTEN_ROW: u8 = 0xfe;
+    /// The copy's `last_masking` scalar (CONTRACT §5a), after the forgotten
+    /// prefix: leaves keep no masking bit, so it is never rebuilt from them.
+    const MASKING_ROW: u8 = 0xfd;
     const EXTENT: usize = 8;
+    /// A record body row follows; the marker is its masking bit.
     const PAYLOAD_ROW: &[u8] = &[0];
+    const MASKING_PAYLOAD_ROW: &[u8] = &[1];
     const LINKS_ONLY: u8 = 0xff;
     #[derive(Clone)]
     pub(in crate::stream::keeper) struct PackedEntry {
@@ -251,18 +256,20 @@ mod keeper_kernel_rows {
     }
 
     impl PackedEntry {
-        pub fn read(&self) -> io::Result<Bytes> {
+        pub fn read(&self) -> io::Result<crate::stream::Body> {
             let mut file = self.file.lock();
             file.seek(SeekFrom::Start(self.start))?;
             let mut length = self.end - self.start;
-            if read_frame(&mut *file, &mut length)?.as_ref() != PAYLOAD_ROW {
-                return Err(invalid("LKKEEP06 pack row changed"));
-            }
-            let payload = read_frame(&mut *file, &mut length)?;
+            let masking = match read_frame(&mut *file, &mut length)?.as_ref() {
+                PAYLOAD_ROW => false,
+                MASKING_PAYLOAD_ROW => true,
+                _ => return Err(invalid("LKKEEP06 pack row changed")),
+            };
+            let bytes = read_frame(&mut *file, &mut length)?;
             if length != 0 {
                 return Err(invalid("LKKEEP06 pack row changed"));
             }
-            Ok(payload)
+            Ok(crate::stream::Body { bytes, masking })
         }
     }
 
@@ -354,13 +361,21 @@ mod keeper_kernel_rows {
             let attachment = encode_store(stream, genesis, &image.store.certified)?;
             write_frame(writer, &attachment)?;
             write_forgotten(writer, stream, &image.forgotten)?;
+            let mut masking = vec![MASKING_ROW];
+            masking.extend_from_slice(&image.last_masking.0.to_be_bytes());
+            write_frame(writer, &masking)?;
             match &image.meta {
                 Life::Live(_) => {
                     for entry in &image.entries {
                         if let Entry::Record(Record::Payload(payload)) = entry {
                             // Keep the entire u32-sized frame available for record bytes.
-                            write_frame(writer, PAYLOAD_ROW)?;
-                            write_frame(writer, payload)?;
+                            let marker = if payload.masking {
+                                MASKING_PAYLOAD_ROW
+                            } else {
+                                PAYLOAD_ROW
+                            };
+                            write_frame(writer, marker)?;
+                            write_frame(writer, &payload.bytes)?;
                         } else {
                             write_frame(
                                 writer,
@@ -467,7 +482,7 @@ mod keeper_kernel_rows {
     fn write_request(
         writer: &mut impl Write,
         stream: StreamId,
-        request: KRequest<Bytes>,
+        request: KRequest<crate::stream::Body>,
     ) -> io::Result<()> {
         write_frame(writer, &codec::encode_wal_request(stream, &request, None)?)
     }
@@ -564,8 +579,17 @@ mod keeper_kernel_rows {
         left: &mut u64,
     ) -> io::Result<StoredEntry> {
         let frame = read_frame(reader, left)?;
-        if frame.as_ref() == PAYLOAD_ROW {
-            return Ok(Entry::Record(Record::Payload(read_frame(reader, left)?)));
+        let masking = match frame.as_ref() {
+            PAYLOAD_ROW => Some(false),
+            MASKING_PAYLOAD_ROW => Some(true),
+            _ => None,
+        };
+        if let Some(masking) = masking {
+            let bytes = read_frame(reader, left)?;
+            return Ok(Entry::Record(Record::Payload(crate::stream::Body {
+                bytes,
+                masking,
+            })));
         }
         let (mut entries, attached) = decode_entries(stream, frame)?;
         match entries.pop() {
@@ -633,6 +657,15 @@ mod keeper_kernel_rows {
                 let (head, links) =
                     decode_store(stream, &genesis, read_frame(&mut rows, &mut left)?)?;
                 let forgotten = read_forgotten(stream, &mut rows, &mut left)?;
+                let masking = read_frame(&mut rows, &mut left)?;
+                let last_masking = match masking.split_first() {
+                    Some((&MASKING_ROW, scalar)) => {
+                        Lsn(u64::from_be_bytes(scalar.try_into().map_err(|_| {
+                            invalid("LKKEEP06 invalid masking row")
+                        })?))
+                    }
+                    _ => return Err(invalid("LKKEEP06 invalid masking row")),
+                };
                 if cut < forgotten.entries || cut > forgotten.entries.saturating_add(count) {
                     return Err(invalid("LKKEEP06 invalid snapshot stream"));
                 }
@@ -661,6 +694,7 @@ mod keeper_kernel_rows {
                     image.entries = entries;
                     image.packed = packed;
                     image.forgotten = forgotten;
+                    image.last_masking = last_masking;
                     if head.is_some() || !links.is_empty() {
                         let chain = image.history_chain()?;
                         image.store.certified = StoreImage::from_durable_parts(&chain, head, links);
@@ -706,6 +740,114 @@ mod keeper_kernel_rows {
         Ok(Bytes::from(body))
     }
 
+    /// CONTRACT §5a: a checkpoint keeps each body's masking bit and the
+    /// copy's `last_masking`, also once trimmed records became leaves.
+    #[test]
+    fn snapshot_keeps_masking_bits_and_the_scalar() -> io::Result<()> {
+        use crate::stream::{Body, keeper::kernel::Delta};
+        use journal_history::{
+            JournalId, KeeperId,
+            attest::{Anchor, RosterEntry},
+            kernel::{CellId, Member, Params, PoolId, Scope},
+        };
+
+        let initial = (1..=3u8)
+            .map(|index| RosterEntry {
+                member: Member {
+                    keeper: KeeperId(index.into()),
+                    key: [index; 32],
+                },
+                zone: format!("z{index}"),
+                attestation: None,
+            })
+            .collect();
+        let params = Params {
+            n: 3,
+            quiet_ms: journal_history::kernel::Q_CELL_MS,
+            quota_bytes: 1 << 20,
+            max_record_bytes: 64,
+            max_batch_bytes: 256,
+        };
+        let scope = Scope {
+            cell: CellId::new("cell").unwrap(),
+            pool: PoolId::new("pool").unwrap(),
+        };
+        let anchor = Anchor::new(JournalId(1), params, scope, initial).unwrap();
+        let genesis = anchor.genesis().clone();
+        let stream = genesis.stream_id().unwrap();
+        let mut image = Image::default();
+        image.apply(
+            Delta::Join(Sigma {
+                genesis,
+                promised: None,
+                synced: None,
+                cut: 0,
+                floor: Lsn(1),
+            }),
+            None,
+        )?;
+        let entries = vec![
+            Entry::Record(Record::Payload(Body::plain(&b"a"[..]))),
+            Entry::Record(Record::Payload(Body::masking(&b"b"[..]))),
+            Entry::Record(Record::Payload(Body::plain(&b"c"[..]))),
+        ];
+        image.apply(
+            Delta::Accept {
+                start: 0,
+                entries,
+                synced: None,
+                cut: 3,
+                floor: Lsn(1),
+            },
+            None,
+        )?;
+        assert_eq!(image.last_masking, Lsn(2));
+        // Trim through the masking record: it becomes a leaf.
+        image.apply(Delta::Trim { floor: Lsn(3) }, None)?;
+        assert!(matches!(image.entries[1], Entry::Record(Record::Leaf(_))));
+        assert_eq!(image.last_masking, Lsn(2));
+
+        let mut images = Images::new();
+        images.insert(stream, image);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rows");
+        let mut rows = std::fs::File::create(&path)?;
+        snapshot_images(&images, Lsn(0), &mut rows)?;
+        drop(rows);
+        let ((loaded, _), _) = load_images(Some(std::fs::File::open(&path)?))?;
+        let loaded = &loaded[&stream];
+        assert_eq!(loaded.last_masking, Lsn(2));
+        assert!(matches!(
+            &loaded.entries[2],
+            Entry::Record(Record::Payload(body)) if !body.masking && body.bytes == b"c"[..]
+        ));
+        assert_eq!(loaded.payload(2)?, Some(Body::plain(&b"c"[..])));
+
+        // A retained masking body keeps its bit through the pack row.
+        let mut image = loaded.clone();
+        image.apply(
+            Delta::Accept {
+                start: 3,
+                entries: vec![Entry::Record(Record::Payload(Body::masking(&b"d"[..])))],
+                synced: None,
+                cut: 4,
+                floor: Lsn(3),
+            },
+            None,
+        )?;
+        assert_eq!(image.last_masking, Lsn(4));
+        let mut images = Images::new();
+        images.insert(stream, image);
+        let mut rows = std::fs::File::create(&path)?;
+        snapshot_images(&images, Lsn(0), &mut rows)?;
+        drop(rows);
+        let ((loaded, _), _) = load_images(Some(std::fs::File::open(&path)?))?;
+        let loaded = &loaded[&stream];
+        assert_eq!(loaded.last_masking, Lsn(4));
+        assert_eq!(loaded.payload(3)?, Some(Body::masking(&b"d"[..])));
+        Ok(())
+    }
+
     #[test]
     fn snapshot_frame_rejects_a_corrupted_checksum() -> io::Result<()> {
         let body = b"\0checkpoint body\0";
@@ -726,11 +868,11 @@ mod keeper_kernel_rows {
         stream: StreamId,
         reader: &mut impl Read,
         left: &mut u64,
-    ) -> io::Result<KRequest<Bytes>> {
+    ) -> io::Result<KRequest<crate::stream::Body>> {
         parse_request(stream, read_frame(reader, left)?)
     }
 
-    fn parse_request(stream: StreamId, frame: Bytes) -> io::Result<KRequest<Bytes>> {
+    fn parse_request(stream: StreamId, frame: Bytes) -> io::Result<KRequest<crate::stream::Body>> {
         match codec::decode_wal_request(stream, frame)? {
             (kernel, None) => Ok(kernel),
             _ => Err(invalid("LKKEEP06 invalid snapshot metadata request")),

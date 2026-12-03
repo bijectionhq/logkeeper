@@ -450,6 +450,7 @@ mod keeper_kernel {
                 create_floor: *create_floor,
                 q_cell_ms: input.q_cell_ms,
                 overloaded: decision_activity.overloaded(stream, input.now),
+                last_masking: image.map_or(Lsn(0), |image| image.last_masking),
             };
             let vacant = Image::default();
             let before = image.unwrap_or(&vacant);
@@ -702,17 +703,17 @@ mod keeper_kernel {
         Storage(io::Error),
     }
 
-    struct Change(Bytes, Delta<Bytes>, Option<Certified>, Option<LeafFill>);
+    struct Change(Bytes, Delta<crate::stream::Body>, Option<Certified>, Option<LeafFill>);
 
     fn plan_operation(
         stream: StreamId,
         image: &Image,
-        req: KRequest<Bytes>,
+        req: KRequest<crate::stream::Body>,
         certified: Option<Certified>,
         ctx: Ctx,
         free: u64,
         reserve: u64,
-    ) -> Result<(KReply<Bytes>, bool, Option<Change>), PlanError> {
+    ) -> Result<(KReply<crate::stream::Body>, bool, Option<Change>), PlanError> {
         if matches!(req, KRequest::Fetch { .. } | KRequest::Observe { .. }) {
             let view = image.pack_view();
             let (_, reply, activity) = kernel::step(&image.meta, &view, req, ctx);
@@ -835,11 +836,11 @@ mod keeper_kernel {
         Ok(())
     }
 
-    type LoggedOperation = (KRequest<Bytes>, Option<Certified>, Ctx);
+    type LoggedOperation = (KRequest<crate::stream::Body>, Option<Certified>, Ctx);
 
     /// A replayed operation's kernel delta and reply, whether it changed the
     /// image, and the certificates it carried.
-    type Stepped = (Delta<Bytes>, KReply<Bytes>, bool, Option<Certified>);
+    type Stepped = (Delta<crate::stream::Body>, KReply<crate::stream::Body>, bool, Option<Certified>);
 
     fn step_logged(
         image: &Image,
@@ -859,7 +860,7 @@ mod keeper_kernel {
         Ok((delta, reply, activity, certified))
     }
 
-    fn valid_join_id(stream: StreamId, request: &KRequest<Bytes>) -> bool {
+    fn valid_join_id(stream: StreamId, request: &KRequest<crate::stream::Body>) -> bool {
         match request {
             KRequest::Join { genesis } => genesis.stream_id() == Ok(stream),
             _ => true,
@@ -929,7 +930,7 @@ mod keeper_kernel {
     /// Fixed tail of the logged context after the caller's journal: node,
     /// keeper, keeper key, idle, reserve flag, create floor, `Q_cell` and
     /// the shed flag.
-    const CONTEXT_TAIL: usize = 16 + 16 + 32 + 8 + 1 + 8 + 8 + 1;
+    const CONTEXT_TAIL: usize = 16 + 16 + 32 + 8 + 1 + 8 + 8 + 1 + 8;
 
     /// The logged context: the caller (key, role, scope, journal, node) and
     /// the keeper inputs `step` read. The segment id is the frame's stream.
@@ -954,6 +955,7 @@ mod keeper_kernel {
         out.put_u64(ctx.create_floor.0);
         out.put_u64(ctx.q_cell_ms);
         out.put_u8(u8::from(ctx.overloaded));
+        out.put_u64(ctx.last_masking.0);
         Ok(out)
     }
 
@@ -1003,6 +1005,7 @@ mod keeper_kernel {
             1 => true,
             _ => return Err(invalid("invalid LKKEEP06 shed flag")),
         };
+        let last_masking = Lsn(context.get_u64());
         Ok(Ctx {
             caller: Caller {
                 key,
@@ -1019,12 +1022,13 @@ mod keeper_kernel {
             create_floor,
             q_cell_ms,
             overloaded,
+            last_masking,
         })
     }
 
     fn encode_operation(
         stream: StreamId,
-        request: &KRequest<Bytes>,
+        request: &KRequest<crate::stream::Body>,
         certified: Option<&Certified>,
         ctx: &Ctx,
     ) -> io::Result<Vec<u8>> {

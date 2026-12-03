@@ -116,7 +116,7 @@ fn persisted_deltas_recover_the_floor_records_and_end_under_a_fresh_session() {
                 .await,
             Ok(Lsn(0))
         );
-        let record = Bytes::from_static(b"long");
+        let record = Record::plain(&b"long"[..]);
         assert_eq!(
             writer
                 .append(stream, Epoch(1), Lsn(1), vec![record.clone()])
@@ -211,7 +211,7 @@ fn a_competing_claim_waits_for_quiet_unless_released() {
         assert_eq!(writer.claim(stream, Epoch(1), Tenure::Writer).await, Ok(Lsn(0)));
         assert_eq!(
             writer
-                .append(stream, Epoch(1), Lsn(1), vec![Bytes::from_static(b"x")])
+                .append(stream, Epoch(1), Lsn(1), vec![Record::plain(&b"x"[..])])
                 .await,
             Ok(Lsn(1))
         );
@@ -257,7 +257,7 @@ fn unknown_batch_effects_stop_at_the_first_refused_record() {
         &mut stream,
         spec::Delta::Claimed(Epoch(1), Holder::Session(1), identity(), NodeId(1)),
     ));
-    let bytes = Bytes::from_static(b"ab");
+    let bytes = Record::plain(&b"ab"[..]);
     let batch = Mut::Append(Epoch(1), Lsn(1), vec![bytes.clone(), bytes.clone()]);
     let decision = spec::decide(&stream, &caller, &batch);
     assert_eq!(decision.refusals, vec![JournalError::Full]);

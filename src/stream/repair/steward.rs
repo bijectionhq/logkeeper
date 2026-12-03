@@ -29,6 +29,7 @@ use journal_history::{
 use parking_lot::Mutex;
 
 use crate::stream::{
+    Body,
     archive::Archive,
     journal::kernel::enrolled as enrollment,
     kwire::{Request, Transport},
@@ -310,7 +311,7 @@ impl Steward {
             entries.sort_by_key(|entry| entry.member.keeper);
             let record = RosterRecord::Snapshot(entries);
             let bytes = Bytes::from(record.bytes().map_err(io::Error::other)?);
-            Journal::append(&*self.keepers, log, epoch, at, vec![bytes])
+            Journal::append(&*self.keepers, log, epoch, at, vec![Body::plain(bytes)])
                 .await
                 .map_err(io::Error::other)?;
             Ok((true, at))

@@ -3,7 +3,7 @@ use journal_contract::{
     conformance::next::history::{Call, Op, linearizable},
     next::{
         CellId, Epoch, ForkBasis, Genesis, JournalError, JournalId, KeyDigest, Lsn, Mode, NodeId, Page,
-        Placement, PoolId, Result, Scope, StreamId, Tenure, View,
+        Placement, PoolId, Record, Result, Scope, StreamId, Tenure, View,
     },
     spec::{Limits, Mut, Obs, Session, Value},
 };
@@ -34,6 +34,27 @@ impl TryFrom<WireScope> for Scope {
             cell: CellId::new(name(scope.cell)?).ok_or_else(|| invalid("cell name"))?,
             pool: PoolId::new(name(scope.pool)?).ok_or_else(|| invalid("pool name"))?,
         })
+    }
+}
+
+/// A plain record is its byte array; a masking record (CONTRACT §5a) is
+/// `{"bytes":[..],"masking":true}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireRecord {
+    Plain(Vec<u8>),
+    Framed { bytes: Vec<u8>, masking: bool },
+}
+
+impl From<WireRecord> for Record {
+    fn from(record: WireRecord) -> Self {
+        match record {
+            WireRecord::Plain(bytes) => Record::plain(bytes),
+            WireRecord::Framed { bytes, masking } => Record {
+                bytes: Bytes::from(bytes),
+                masking,
+            },
+        }
     }
 }
 
@@ -131,8 +152,8 @@ fn decode_op(op: &Json, stream: StreamId) -> io::Result<Op> {
         "claim" => Mut::Claim(epoch()?, field::<WireTenure>(op, "tenure")?.into()).into(),
         "release" => Mut::Release(epoch()?, field::<Option<u128>>(op, "to")?.map(NodeId)).into(),
         "append" => {
-            let records: Vec<Vec<u8>> = field(op, "records")?;
-            let records = records.into_iter().map(Bytes::from).collect();
+            let records: Vec<WireRecord> = field(op, "records")?;
+            let records = records.into_iter().map(Record::from).collect();
             Mut::Append(epoch()?, Lsn(field(op, "at")?), records).into()
         }
         "trim" => Mut::Trim(epoch()?, Lsn(field(op, "through")?)).into(),
@@ -169,6 +190,7 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
             writer_scope: field::<WireScope>(value, "writer_scope")?.try_into()?,
             archived: Lsn(field(value, "archived")?),
             fork: field::<Option<WireFork>>(value, "fork")?.map(ForkBasis::from),
+            last_masking: Lsn(field(value, "last_masking")?),
         })),
         "page" => Ok(Value::Page(Page {
             head: Lsn(field(value, "head")?),

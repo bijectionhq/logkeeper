@@ -3,10 +3,9 @@
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
-use bytes::Bytes;
 use journal_contract::next::{
     BoxFuture, Epoch, Genesis, Journal, JournalError, Lsn, Mode, NodeId, Page, Placement, Reader,
-    Result, Stamp, StreamId, Tenure, View,
+    Record, Result, Stamp, StreamId, Tenure, View,
 };
 use parking_lot::Mutex;
 
@@ -192,7 +191,7 @@ impl<J: Journal + ?Sized> Journal for FaultJournal<J> {
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        records: Vec<Bytes>,
+        records: Vec<Record>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(self.invoke(Call::Append, move || {
             self.journal.append(stream, epoch, at, records)

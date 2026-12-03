@@ -11,15 +11,19 @@
 //!   answers `Rooted` with the latest attempt's genesis, joining nothing.
 
 use bytes::Bytes;
+
+use crate::stream::Body;
 use journal_contract::{Epoch, Journal, Lsn, Reader, StreamId, next::Mode};
 use journal_history::{
     KeeperId,
     attest::RosterRecord,
-    kernel::{Genesis, Role},
+    kernel::{DATA_VOTERS, Genesis, Role},
 };
 
 use super::{Cluster, Loopback, claim, keeper_id};
 use crate::stream::{
+    placement,
+    writer::session::first_segment,
     archive::{Archive, chosen_root},
     keeper::kernel::KReply,
     kwire::{Reply, Request, Transport},
@@ -71,7 +75,7 @@ async fn walks_skip_a_higher_root_attempt_no_majority_joined() {
     let (writer, transport) = cluster.session(21);
     let log = Journal::create(&writer, cluster.root(21)).await.unwrap();
     assert_eq!(claim(&writer, log, 1).await, Ok(Lsn(0)));
-    let records = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+    let records = vec![Body::plain(&b"a"[..]), Body::plain(&b"b"[..])];
     assert_eq!(
         Journal::append(&writer, log, Epoch(1), Lsn(1), records.clone()).await,
         Ok(Lsn(2))
@@ -106,7 +110,7 @@ async fn walks_skip_a_higher_root_attempt_no_majority_joined() {
         .unwrap();
     assert_eq!(
         page.records,
-        vec![(Lsn(1), records[0].clone()), (Lsn(2), records[1].clone())]
+        vec![(Lsn(1), records[0].bytes.clone()), (Lsn(2), records[1].bytes.clone())]
     );
     // A claim from the cold session also starts at attempt 0.
     let (claimer, _) = cluster.session(23);
@@ -124,9 +128,13 @@ async fn walks_skip_a_higher_root_attempt_no_majority_joined() {
 async fn an_expired_first_segment_is_replaced_through_supersedes() {
     let cluster = Cluster::start().await;
     let (creator, transport) = cluster.session(31);
-    // The creator's roster is read now, at position 0, and cached.
+    // A first segment placed on the roster at position 0.
+    let root = cluster.root(31);
+    let log = root.stream_id();
     let roster = creator.journal_roster(cluster.journal, false).await.unwrap();
     assert_eq!(roster.at, Lsn(0));
+    let members = placement::place(roster.entries.iter(), log, DATA_VOTERS, &[]).unwrap();
+    let stale = first_segment(&root, members, roster.at).unwrap();
 
     // The journal's steward restates the roster at position 1 and raises
     // every keeper's create floor to it: a genesis placed at roster 0 is
@@ -149,7 +157,7 @@ async fn an_expired_first_segment_is_replaced_through_supersedes() {
         .bytes()
         .unwrap();
     assert_eq!(
-        Journal::append(&steward, journal_log, Epoch(1), Lsn(1), vec![snapshot.into()]).await,
+        Journal::append(&steward, journal_log, Epoch(1), Lsn(1), vec![Body::plain(snapshot)]).await,
         Ok(Lsn(1))
     );
     for index in 0..5 {
@@ -160,11 +168,21 @@ async fn an_expired_first_segment_is_replaced_through_supersedes() {
         assert_eq!(reply, Reply::Floor { create_floor: Lsn(1) });
     }
 
-    // Create: attempt 0 is placed on the cached roster, written by the
-    // keepers and refused `Expired` by a majority; the session re-reads the
+    // A creator that placed on the old roster reaches one member, which
+    // writes root attempt 0 and refuses it `Expired`.
+    let member = stale.members[0].0.keeper;
+    assert_eq!(
+        create(&transport, member, &stale, None).await,
+        Reply::kernel(KReply::Expired)
+    );
+    assert_eq!(roots(&cluster, log).await.len(), 1);
+
+    // Create: whether the session places on its cached roster (attempt 0's
+    // own genesis) or a fresh one (answered `Rooted` with attempt 0), a
+    // majority of attempt 0 answers `Expired`; the session re-reads the
     // roster, re-places and names attempt 0 in `supersedes`, so the keepers
     // write attempt 1 and join it.
-    let log = Journal::create(&creator, cluster.root(31)).await.unwrap();
+    assert_eq!(Journal::create(&creator, root).await, Ok(log));
     let attempts = roots(&cluster, log).await;
     assert_eq!(
         attempts.iter().map(|(attempt, _)| *attempt).collect::<Vec<_>>(),
@@ -175,7 +193,7 @@ async fn an_expired_first_segment_is_replaced_through_supersedes() {
     assert_eq!(s1.roster_at, Lsn(1));
     assert_eq!(claim(&creator, log, 1).await, Ok(Lsn(0)));
     assert_eq!(
-        Journal::append(&creator, log, Epoch(1), Lsn(1), vec![Bytes::from_static(b"x")]).await,
+        Journal::append(&creator, log, Epoch(1), Lsn(1), vec![Body::plain(&b"x"[..])]).await,
         Ok(Lsn(1))
     );
 

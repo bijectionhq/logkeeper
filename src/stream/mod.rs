@@ -1,6 +1,11 @@
 //! Logkeeper: virtual logs of segments, each replicated by a placed keeper ensemble over one shared write-ahead log per keeper.
 //! Specification: `docs/endgame/SPEC.md`. Contract: `journal_contract::next` (`docs/endgame/CONTRACT.md`).
 
+/// A record body as keepers carry it: the bytes and the masking bit (CONTRACT
+/// §5a), in clear in every record frame. The leaf digest covers the bytes
+/// only.
+pub type Body = journal_contract::Record;
+
 pub mod archive;
 pub mod journal;
 pub mod keeper;

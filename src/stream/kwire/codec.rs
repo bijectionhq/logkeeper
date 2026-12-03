@@ -1,6 +1,7 @@
 //! Canonical keeper frames. Network frames use a length, version, and CRC.
 //! WAL Accept entries use the same body under the WAL's integrity checks.
 
+use crate::stream::Body;
 use std::io;
 
 use bytes::Bytes;
@@ -176,7 +177,7 @@ pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
 /// Encode a kernel request body for a WAL entry. The WAL supplies integrity framing.
 pub fn encode_wal_request(
     stream: StreamId,
-    kernel: &KRequest<Bytes>,
+    kernel: &KRequest<Body>,
     certified: Option<&Certified>,
 ) -> io::Result<Bytes> {
     let mut out = Encoder::body();
@@ -188,7 +189,7 @@ pub fn encode_wal_request(
 pub fn decode_wal_request(
     stream: StreamId,
     body: Bytes,
-) -> io::Result<(KRequest<Bytes>, Option<Certified>)> {
+) -> io::Result<(KRequest<Body>, Option<Certified>)> {
     let mut input = Decoder::body(body);
     let (decoded_stream, kernel, certified) = read_kernel_request(&mut input)?;
     input.finish()?;
@@ -201,7 +202,7 @@ pub fn decode_wal_request(
 fn write_kernel_request(
     out: &mut Encoder,
     stream: StreamId,
-    kernel: &KRequest<Bytes>,
+    kernel: &KRequest<Body>,
     certified: Option<&Certified>,
 ) -> io::Result<()> {
     let tag = match kernel {
@@ -239,7 +240,7 @@ fn write_kernel_request(
 
 fn read_kernel_request(
     input: &mut Decoder,
-) -> io::Result<(StreamId, KRequest<Bytes>, Option<Certified>)> {
+) -> io::Result<(StreamId, KRequest<Body>, Option<Certified>)> {
     if input.tag()? == ACCEPT_TAG {
         return read_accept(input);
     }
@@ -273,7 +274,7 @@ fn read_kernel_request(
 fn write_accept(
     out: &mut Encoder,
     stream: StreamId,
-    kernel: &KRequest<Bytes>,
+    kernel: &KRequest<Body>,
     certified: Option<&Certified>,
 ) -> io::Result<()> {
     let KRequest::Accept {
@@ -306,7 +307,7 @@ fn write_accept(
     out.option(certified, write_certified)
 }
 
-fn read_accept(input: &mut Decoder) -> io::Result<(StreamId, KRequest<Bytes>, Option<Certified>)> {
+fn read_accept(input: &mut Decoder) -> io::Result<(StreamId, KRequest<Body>, Option<Certified>)> {
     let header = input.accept_header()?;
     let b = Ballot {
         epoch: u64::from_be_bytes(header.epoch),
@@ -334,9 +335,16 @@ fn read_accept(input: &mut Decoder) -> io::Result<(StreamId, KRequest<Bytes>, Op
     ))
 }
 
-fn write_entry(out: &mut Encoder, entry: &Entry<Record<Bytes>>) -> io::Result<()> {
+fn write_entry(out: &mut Encoder, entry: &Entry<Record<Body>>) -> io::Result<()> {
     match entry {
-        Entry::Record(Record::Payload(payload)) => out.entry(layout::PAYLOAD_TAG, payload),
+        Entry::Record(Record::Payload(payload)) => {
+            let tag = if payload.masking {
+                layout::MASKING_PAYLOAD_TAG
+            } else {
+                layout::PAYLOAD_TAG
+            };
+            out.entry(tag, &payload.bytes)
+        }
         Entry::Record(Record::Leaf(leaf)) => out.entry(layout::LEAF_TAG, leaf),
         Entry::Link(link) => {
             let mut field = Encoder::body();
@@ -346,10 +354,11 @@ fn write_entry(out: &mut Encoder, entry: &Entry<Record<Bytes>>) -> io::Result<()
     }
 }
 
-fn read_entry(input: &mut Decoder) -> io::Result<Entry<Record<Bytes>>> {
+fn read_entry(input: &mut Decoder) -> io::Result<Entry<Record<Body>>> {
     let (tag, body) = input.entry()?;
     Ok(match tag {
-        layout::PAYLOAD_TAG => Entry::Record(Record::Payload(body)),
+        layout::PAYLOAD_TAG => Entry::Record(Record::Payload(Body::plain(body))),
+        layout::MASKING_PAYLOAD_TAG => Entry::Record(Record::Payload(Body::masking(body))),
         layout::LEAF_TAG => {
             let digest = body
                 .as_ref()
@@ -517,7 +526,7 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
     Ok(reply)
 }
 
-fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<()> {
+fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Body>) -> io::Result<()> {
     match kernel {
         KReply::Joined => out.u8(0x80),
         KReply::Promised {
@@ -525,12 +534,14 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             len,
             cut,
             floor,
+            last_masking,
         } => {
             out.u8(0x81)?;
             out.option(synced.as_ref(), write_ballot)?;
             out.u64(*len)?;
             out.u64(*cut)?;
-            out.u64(floor.0)
+            out.u64(floor.0)?;
+            out.u64(last_masking.0)
         }
         KReply::Accepted { len } => {
             out.u8(0x82)?;
@@ -558,6 +569,7 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             released,
             released_to,
             overloaded,
+            last_masking,
             links,
             committed_links,
         } => {
@@ -574,6 +586,7 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             out.u8(u8::from(*released))?;
             out.option(released_to.as_ref(), write_node)?;
             out.u8(u8::from(*overloaded))?;
+            out.u64(last_masking.0)?;
             out.sequence(links, write_link)?;
             out.u64(*committed_links)
         }
@@ -610,7 +623,7 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
     }
 }
 
-fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> {
+fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Body>> {
     Ok(match tag {
         0x80 => KReply::Joined,
         0x81 => KReply::Promised {
@@ -618,6 +631,7 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
             len: input.u64()?,
             cut: input.u64()?,
             floor: Lsn(input.u64()?),
+            last_masking: Lsn(input.u64()?),
         },
         0x82 => KReply::Accepted { len: input.u64()? },
         0x83 => KReply::Entries {
@@ -640,6 +654,7 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
             released: input.flag()?,
             released_to: input.option(read_node)?,
             overloaded: input.flag()?,
+            last_masking: Lsn(input.u64()?),
             links: input.sequence(LINK_MIN_BYTES, read_link)?,
             committed_links: input.u64()?,
         },

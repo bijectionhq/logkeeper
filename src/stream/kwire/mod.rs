@@ -4,6 +4,7 @@
 //! caller (`kernel::Caller`: key digest, role, scope) from the authenticated
 //! mTLS peer and checks every ballot's `identity` against it.
 
+use crate::stream::Body;
 use bytes::Bytes;
 use journal_contract::BoxFuture;
 use journal_history::{
@@ -43,7 +44,7 @@ pub struct Certified {
 pub enum Request {
     Kernel {
         stream: StreamId,
-        kernel: KRequest<Bytes>,
+        kernel: KRequest<Body>,
         /// The keeper shell stores this optional Accept attachment.
         certified: Option<Certified>,
     },
@@ -121,7 +122,7 @@ pub enum Request {
 }
 
 impl Request {
-    pub fn kernel(stream: StreamId, kernel: KRequest<Bytes>) -> Self {
+    pub fn kernel(stream: StreamId, kernel: KRequest<Body>) -> Self {
         Self::Kernel {
             stream,
             kernel,
@@ -156,7 +157,7 @@ pub enum Refusal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
     Kernel {
-        kernel: KReply<Bytes>,
+        kernel: KReply<Body>,
         /// One-share certificates from the shell's durable signing round.
         shares: Vec<Certificate>,
     },
@@ -208,7 +209,7 @@ pub enum Reply {
 }
 
 impl Reply {
-    pub fn kernel(kernel: KReply<Bytes>) -> Self {
+    pub fn kernel(kernel: KReply<Body>) -> Self {
         Self::Kernel {
             kernel,
             shares: Vec::new(),

@@ -60,6 +60,11 @@ pub(super) struct Image {
     pub entries: Vec<StoredEntry>,
     pub packed: Vec<Option<PackedEntry>>,
     pub forgotten: Forgotten,
+    /// `last_masking` of this copy (CONTRACT §5a): the genesis's
+    /// `masking_base`, raised by every masking record body accepted. Never
+    /// lowered: a truncated tail's masking record stays counted, which only
+    /// over-reports, and trim and forget keep it.
+    pub last_masking: Lsn,
     pub store: Store,
 }
 
@@ -88,6 +93,7 @@ impl Default for Image {
             entries: Vec::new(),
             packed: Vec::new(),
             forgotten: Forgotten::default(),
+            last_masking: Lsn(0),
             store: Store::default(),
         }
     }
@@ -99,6 +105,7 @@ impl Image {
         self.entries.clear();
         self.packed.clear();
         self.forgotten = Forgotten::default();
+        self.last_masking = Lsn(0);
         self.store = Store::default();
     }
 

@@ -214,7 +214,7 @@ pub mod kernel {
                         .checked_add(1)
                         .ok_or_else(|| invalid("journal roster is full"))?);
                     let bytes = Bytes::from(record.bytes().map_err(io::Error::other)?);
-                    self.append(log, epoch, at, vec![bytes])
+                    self.append(log, epoch, at, vec![crate::stream::Body::plain(bytes)])
                         .await
                         .map_err(io::Error::other)
                 }

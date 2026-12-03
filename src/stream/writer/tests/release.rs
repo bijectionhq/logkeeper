@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use crate::stream::Body;
 use journal_contract::{Epoch, Journal, JournalError, Lsn, Reader, StreamId, Tenure, next::Mode};
 use journal_history::{
     KeeperId, NodeId,
@@ -37,7 +37,7 @@ async fn written(cluster: &std::sync::Arc<Cluster>, nonce: u128) -> (StreamId, V
     let (writer, transport) = cluster.session(WRITER);
     let log = Journal::create(&writer, cluster.root(nonce)).await.unwrap();
     assert_eq!(claim(&writer, log, 1).await, Ok(Lsn(0)));
-    let records = vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")];
+    let records = vec![Body::plain(&b"one"[..]), Body::plain(&b"two"[..])];
     assert_eq!(
         Journal::append(&writer, log, Epoch(1), Lsn(1), records).await,
         Ok(Lsn(2))
@@ -59,20 +59,31 @@ async fn accept_release(
     // The single-segment log's segment id is the first segment's.
     let segment = first_segment_id(writer, log, at[0]).await;
     for &keeper in at {
-        let Some(KReply::Observed {
-            len, cut, floor, ..
-        }) = writer
-            .kernel(
-                keeper,
-                segment,
-                KRequest::Observe {
-                    b: None,
-                    after_link: journal_history::LinkIndex(0),
-                },
-            )
-            .await
-        else {
-            panic!("keeper {keeper:?} does not observe the segment");
+        // The stopped holder's last publication may still be in flight:
+        // wait until this copy's whole log is committed.
+        let mut attempts = 0;
+        let (len, cut, floor) = loop {
+            let Some(KReply::Observed {
+                len, cut, floor, ..
+            }) = writer
+                .kernel(
+                    keeper,
+                    segment,
+                    KRequest::Observe {
+                        b: None,
+                        after_link: journal_history::LinkIndex(0),
+                    },
+                )
+                .await
+            else {
+                panic!("keeper {keeper:?} does not observe the segment");
+            };
+            if cut == len {
+                break (len, cut, floor);
+            }
+            attempts += 1;
+            assert!(attempts < 100, "keeper {keeper:?} never committed its log");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let ballot = writer.ballot_of(keeper, segment).await;
         let release = Entry::Link(Link {
@@ -233,7 +244,7 @@ async fn committed_release_is_reported_by_head_lin_and_admits_at_once() {
     let log = Journal::create(&writer, cluster.root(4)).await.unwrap();
     assert_eq!(claim(&writer, log, 1).await, Ok(Lsn(0)));
     assert_eq!(
-        Journal::append(&writer, log, Epoch(1), Lsn(1), vec![Bytes::from_static(b"r")]).await,
+        Journal::append(&writer, log, Epoch(1), Lsn(1), vec![Body::plain(&b"r"[..])]).await,
         Ok(Lsn(1))
     );
     assert_eq!(

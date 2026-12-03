@@ -374,6 +374,7 @@ mod machine {
                         len,
                         cut,
                         floor,
+                        last_masking,
                     }),
                 ) if cut <= len && floor > known.base() => {
                     self.offer = Some(Promise {
@@ -381,6 +382,7 @@ mod machine {
                         len,
                         cut,
                         floor,
+                        last_masking,
                     });
                     self.fetch(ballot)
                 }
@@ -446,7 +448,7 @@ mod machine {
         done: bool,
     }
 
-    impl<P: AsRef<[u8]> + Clone> Seal<P> {
+    impl<P: AsRef<[u8]> + Clone + super::super::Masking> Seal<P> {
         pub(crate) fn new(known: Known, ballot: Ballot, leaf_of: LeafOf<P>) -> Self {
             Self {
                 known,

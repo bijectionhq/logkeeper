@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use crate::next::Record;
 
 fn expect<T: Debug + PartialEq>(name: &str, actual: T, expected: T) {
     assert_eq!(actual, expected, "{name}");
@@ -40,8 +40,8 @@ async fn within<F: Future, Timer: Future<Output = ()>>(
     .await
 }
 
-fn one(bytes: &'static [u8]) -> Vec<Bytes> {
-    vec![Bytes::from_static(bytes)]
+fn one(bytes: &'static [u8]) -> Vec<Record> {
+    vec![Record::plain(bytes)]
 }
 
 struct Schedule(u64);

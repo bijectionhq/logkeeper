@@ -611,7 +611,9 @@ fn ensemble_ok(ensemble: &[(Member, Zone)], f: u8) -> bool {
 /// `extend_ok(g, self, link, next)` (annex 2 §2.2, VS0): `next.prev` binds
 /// this segment, the link's position and epoch, this segment's members and
 /// writer scope; `next` starts at the link's position, keeps `params`,
-/// durability and the fork basis, and is itself well formed. This is the part checkable from
+/// durability and the fork basis, carries a `masking_base` between this
+/// segment's and the link's position (CONTRACT §5a: never lowered), and is
+/// itself well formed. This is the part checkable from
 /// `g` alone; [`valid_next`] adds [`successor_keeps`] from the prefix (the
 /// config in force, and scopes and journal under a Custody tenure). Under
 /// a Writer tenure scopes and journal may change (a pool, cell or journal
@@ -634,6 +636,7 @@ pub fn extend_ok_in(
             stream,
             base,
             epoch_floor,
+            masking_base,
             ensemble,
             writer_scope,
         }) => {
@@ -641,6 +644,8 @@ pub fn extend_ok_in(
                 && *stream == self_id
                 && *base == link.at
                 && *epoch_floor == link.epoch
+                && g.masking_base() <= *masking_base
+                && *masking_base <= link.at
                 && *ensemble == g.members
                 && *writer_scope == g.writer_scope
         }

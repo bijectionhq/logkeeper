@@ -419,6 +419,7 @@ pub(super) struct PrevBody<'a> {
     pub stream: StreamId,
     pub base: Lsn,
     pub epoch_floor: u64,
+    pub masking_base: Lsn,
     pub ensemble: Vec<RosterEntryBody<'a>>,
     pub writer_scope: ScopeBody<'a>,
 }
@@ -475,12 +476,13 @@ pub(super) struct GenesisBody<'a> {
 
 /// Writes the genesis body. Fails if `members` is not `n` long, a zone or
 /// scope name is empty or longer than 255 bytes, the predecessor ensemble
-/// has more than 255 members, the durability is unknown, or `base` differs
-/// from `prev.base` (or from 0 for a first segment).
+/// has more than 255 members, the durability is unknown, `base` differs
+/// from `prev.base` (or from 0 for a first segment), or `prev.masking_base`
+/// lies above `base`.
 pub(super) fn put_genesis_body(out: &mut Vec<u8>, genesis: &GenesisBody<'_>) -> bool {
     let header = &genesis.header;
     let base_matches = match &genesis.prev {
-        Some(prev) => prev.base == header.base,
+        Some(prev) => prev.base == header.base && prev.masking_base <= prev.base,
         None => header.base.0 == 0,
     };
     if genesis.members.len() != usize::from(header.params.n)
@@ -504,6 +506,7 @@ pub(super) fn put_genesis_body(out: &mut Vec<u8>, genesis: &GenesisBody<'_>) -> 
             put_u128(out, prev.stream.0);
             put_u64(out, prev.base.0);
             put_u64(out, prev.epoch_floor);
+            put_u64(out, prev.masking_base.0);
             put_u8(out, count);
             if !put_slots(out, &prev.ensemble, false) || !prev.writer_scope.put(out) {
                 return false;
@@ -531,6 +534,10 @@ pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<
             let stream = StreamId(input.u128()?);
             let base = Lsn(input.u64()?);
             let epoch_floor = input.u64()?;
+            let masking_base = Lsn(input.u64()?);
+            if masking_base > base {
+                return None;
+            }
             let count = input.u8()?;
             let ensemble = take_slots(input, count, false)?;
             let writer_scope = take_scope(input)?;
@@ -539,6 +546,7 @@ pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<
                 stream,
                 base,
                 epoch_floor,
+                masking_base,
                 ensemble,
                 writer_scope,
             })

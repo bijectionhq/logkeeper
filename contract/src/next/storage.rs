@@ -1,4 +1,4 @@
-use super::{CellId, Genesis, JournalId, NodeId, PoolId, Scope};
+use super::{CellId, Genesis, JournalId, NodeId, PoolId, Record, Scope};
 use crate::{
     Epoch, Lsn, MAX_APPEND_RECORDS, StreamId,
     spec::{self, Delta, Holder, Segment, Stream},
@@ -15,7 +15,7 @@ use std::{
 /// Version 3: claims carry their kind, node key and node id; releases and
 /// `End`'s deletion grant are persisted. Limits live in each log's genesis
 /// and `extend` persists the new segment.
-const MAGIC: &[u8; 8] = b"JKREFN03";
+const MAGIC: &[u8; 8] = b"JKREFN04";
 const HEADER_SIZE: usize = 32;
 const FRAME_HEADER_SIZE: usize = 48;
 const GENERATION_TAG: u8 = 0;
@@ -164,10 +164,11 @@ impl Storage {
             Delta::Appended(at, records) => {
                 body.put_u64_le(at.0);
                 body.put_u32_le(records.len() as u32);
-                for (epoch, bytes) in records {
+                for (epoch, record) in records {
                     body.put_u64_le(epoch.0);
-                    body.put_u64_le(bytes.len() as u64);
-                    body.put_slice(bytes);
+                    body.put_u8(u8::from(record.masking));
+                    body.put_u64_le(record.bytes.len() as u64);
+                    body.put_slice(&record.bytes);
                 }
             }
             Delta::Floor(floor) => body.put_u64_le(floor.0),
@@ -266,11 +267,17 @@ fn decode(mut body: Bytes) -> Option<(StreamId, Delta)> {
             let mut records = Vec::with_capacity(count);
             for _ in 0..count {
                 let epoch = Epoch(body.try_get_u64_le().ok()?);
+                let masking = match body.try_get_u8().ok()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
                 let len = usize::try_from(body.try_get_u64_le().ok()?).ok()?;
                 if len > body.len() {
                     return None;
                 }
-                records.push((epoch, body.split_to(len)));
+                let bytes = body.split_to(len);
+                records.push((epoch, Record { bytes, masking }));
             }
             Delta::Appended(at, records)
         }

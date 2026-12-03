@@ -193,7 +193,7 @@ impl Journal for Broken {
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        records: Vec<Bytes>,
+        records: Vec<Record>,
     ) -> crate::BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             if self.on(stream, 10, Fault::LoneRecordByteLimit)
@@ -444,9 +444,9 @@ fn control_nc_f_non_prefix_unavailable() {
             .unwrap();
             let invocation = recorder.begin();
             let records = vec![
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"b"),
-                Bytes::from_static(b"c"),
+                Record::plain(&b"a"[..]),
+                Record::plain(&b"b"[..]),
+                Record::plain(&b"c"[..]),
             ];
             writer
                 .append(

@@ -634,7 +634,7 @@ mod kernel_path {
             &self,
             _stream: StreamId,
             _genesis: &journal_history::kernel::Genesis,
-            _entries: &[Entry<Record<bytes::Bytes>>],
+            _entries: &[Entry<Record<crate::stream::Body>>],
         ) -> Vec<Certificate> {
             Vec::new()
         }
@@ -724,7 +724,7 @@ mod kernel_path {
                 if matches!(record, Record::Payload(_))
                     && let Some(payload) = image.payload(index)?
                 {
-                    records.push((at, payload));
+                    records.push((at, payload.bytes));
                 }
             }
             Ok(records)
@@ -1405,7 +1405,7 @@ mod kernel_path {
             if matches!(entry, Entry::Record(_)) {
                 at.0 += 1;
                 if let Some(payload) = image.payload(index)? {
-                    records.push((at, payload));
+                    records.push((at, payload.bytes));
                 }
             }
         }
@@ -1685,7 +1685,7 @@ mod kernel_path {
             let persisted = image
                 .payload(index)?
                 .ok_or_else(|| invalid("LKKEEP06 retained page lacks its bytes"))?;
-            records.push((at, persisted));
+            records.push((at, persisted.bytes));
         }
         Ok(Reply::Records {
             floor,

@@ -1,9 +1,8 @@
 use super::{
     BoxFuture, Epoch, Genesis, Journal, JournalError, KeyDigest, Lsn, Mode, NodeId, Page,
-    Placement, Reader, Result, Scope, Stamp, StreamId, Tenure, View, storage::Storage,
+    Placement, Reader, Record, Result, Scope, Stamp, StreamId, Tenure, View, storage::Storage,
 };
 use crate::spec::{self, Delta, Mut, Session, Stream, Value};
-use bytes::Bytes;
 use std::{
     collections::HashMap,
     future::{Future, poll_fn},
@@ -168,10 +167,24 @@ impl Engine {
     }
 
     fn handle(self: &Arc<Self>, caller: Principal) -> Handle {
-        let sequence = self
-            .next_session
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .expect("reference journal exhausted session IDs");
+        // Never wraps: a reused sequence would reuse a proposal. (The
+        // `fetch_update` form is deprecated on current toolchains, and its
+        // `try_update` rename is newer than the MSRV.)
+        let mut sequence = self.next_session.load(Ordering::Relaxed);
+        loop {
+            let next = sequence
+                .checked_add(1)
+                .expect("reference journal exhausted session IDs");
+            match self.next_session.compare_exchange_weak(
+                sequence,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => sequence = current,
+            }
+        }
         let proposal = (u128::from(self.generation) << 64) | u128::from(sequence);
         Handle {
             engine: Arc::clone(self),
@@ -364,7 +377,7 @@ impl Journal for Handle {
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        records: Vec<Bytes>,
+        records: Vec<Record>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             match self.mutate(stream, Mut::Append(epoch, at, records))? {

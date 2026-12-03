@@ -6,9 +6,9 @@
 //! successor holder whose first `Accept` carries `Seal(b)` at `base(next)`,
 //! then replays the submits frozen during the extend. Callers see a pause.
 
+use crate::stream::Body;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use bytes::Bytes;
 use journal_contract::next::{Lsn, NodeId, Result};
 use journal_history::{
     KeeperId,
@@ -33,7 +33,7 @@ use crate::stream::{
     },
 };
 
-type Prefix = Vec<Entry<Record<Bytes>>>;
+type Prefix = Vec<Entry<Record<Body>>>;
 type Resolution = std::result::Result<Success, ProposedRefusal>;
 type Reply = oneshot::Sender<Resolution>;
 
@@ -57,7 +57,7 @@ const UNAVAILABLE: ProposedRefusal = ProposedRefusal {
 
 #[allow(clippy::large_enum_variant)] // short-lived values moved once; a box would add an allocation per message
 pub(super) enum Command {
-    Append { at: Lsn, records: Vec<Bytes> },
+    Append { at: Lsn, records: Vec<Body> },
     Trim { through: Lsn },
     End { size: Lsn, dispose: bool },
     /// Commit `Release{to}`; the tenure closes once it is committed.
@@ -68,7 +68,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    fn event(self, ticket: u64) -> HolderEvent<Bytes> {
+    fn event(self, ticket: u64) -> HolderEvent<Body> {
         match self {
             Self::Append { at, records } => HolderEvent::Submit {
                 ticket,
@@ -112,7 +112,7 @@ impl HolderHandle {
         calls: KernelCalls,
         ballot: Ballot,
         tail: Segment,
-        holder: Holder<Bytes>,
+        holder: Holder<Body>,
         incidents: Option<mpsc::Sender<KeeperId>>,
         observer: Arc<dyn Observer>,
     ) -> Self {
@@ -169,7 +169,7 @@ impl HolderHandle {
 
 struct Task {
     calls: KernelCalls,
-    holder: Holder<Bytes>,
+    holder: Holder<Body>,
     ballot: Ballot,
     requests: mpsc::UnboundedReceiver<Request>,
     incidents: Option<mpsc::Sender<KeeperId>>,
@@ -180,7 +180,7 @@ struct Task {
 
 impl Task {
     /// Execute one transition's effects. `false` stops the task.
-    fn apply(&mut self, effects: Vec<Effects<Bytes, crate::stream::proposer::holder::HolderOutcome>>, retired: bool) -> bool {
+    fn apply(&mut self, effects: Vec<Effects<Body, crate::stream::proposer::holder::HolderOutcome>>, retired: bool) -> bool {
         for effect in effects {
             match effect {
                 Effects::Send(requests) if !retired => {

@@ -417,6 +417,55 @@ pub struct View {
     /// The log's fork basis, from its root genesis (carried by every
     /// segment); `None` for a log created empty.
     pub fork: Option<ForkBasis>,
+    /// The highest position `<= head` whose record has `masking`; `Lsn(0)`
+    /// if none (CONTRACT §5a). From the same probe as `head`, in both modes.
+    /// A quorum probe may over-report a masking record of an uncommitted
+    /// tail (never above `head`), which is conservative; it never misses a
+    /// committed one.
+    pub last_masking: Lsn,
+}
+
+/// One record of an append (CONTRACT §5a). `masking` is one opaque bit the
+/// writer sets on records that change answers at older cuts; Logkeeper
+/// carries it in clear in the record's frame header, never learns what it
+/// means, and reports the highest masking position as `View::last_masking`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Record {
+    pub bytes: Bytes,
+    pub masking: bool,
+}
+
+impl Record {
+    /// A record without the masking bit.
+    pub fn plain(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            masking: false,
+        }
+    }
+
+    /// A record with the masking bit.
+    pub fn masking(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            masking: true,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+impl AsRef<[u8]> for Record {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// One anchor-set member's signed bound over a challenge.
@@ -543,7 +592,7 @@ pub trait Journal: Reader {
         stream: StreamId,
         epoch: Epoch,
         at: Lsn,
-        records: Vec<Bytes>,
+        records: Vec<Record>,
     ) -> BoxFuture<'_, Result<Lsn>>;
 
     /// The tenure's own end, committed at a quorum and recorded by keepers.

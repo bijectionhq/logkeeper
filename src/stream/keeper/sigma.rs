@@ -122,7 +122,6 @@ mod tests {
 #[cfg(not(verus_keep_ghost))]
 mod keeper_kernel {
     use super::{HashMap, StreamId, record_material_present};
-    use bytes::Bytes;
     use journal_history::{
         Digest, LinkIndex, Lsn,
         attest::Leaf,
@@ -136,11 +135,11 @@ mod keeper_kernel {
         life::{Forgotten, Image},
         plan::ledger_complete,
     };
-    use crate::stream::kwire::Certified;
+    use crate::stream::{Body, kwire::Certified};
     use journal_history::KeeperId;
     use std::{cell::RefCell, io};
 
-    pub(in crate::stream::keeper) type StoredEntry = Entry<Record<Bytes>>;
+    pub(in crate::stream::keeper) type StoredEntry = Entry<Record<Body>>;
     pub(in crate::stream::keeper) type Images = HashMap<StreamId, Image>;
 
     fn invalid(message: &'static str) -> io::Error {
@@ -149,7 +148,7 @@ mod keeper_kernel {
 
     /// A forgotten record: committed, trimmed and confirmed in the archive.
     /// Kernel steps never read leaves below the floor (X20).
-    static FORGOTTEN_RECORD: Record<Bytes> = Record::Leaf([0; 32]);
+    static FORGOTTEN_RECORD: Record<Body> = Record::Leaf([0; 32]);
 
     pub(in crate::stream::keeper) struct PackView<'a> {
         image: &'a Image,
@@ -163,13 +162,13 @@ mod keeper_kernel {
     }
 
     impl LogView for PackView<'_> {
-        type Payload = Bytes;
+        type Payload = Body;
 
         fn len(&self) -> u64 {
             self.image.forgotten.entries + self.image.entries.len() as u64
         }
 
-        fn entry_at(&self, index: u64) -> Option<LogEntry<'_, Bytes>> {
+        fn entry_at(&self, index: u64) -> Option<LogEntry<'_, Body>> {
             let forgotten = &self.image.forgotten;
             if index < forgotten.entries {
                 return Some(
@@ -224,7 +223,7 @@ mod keeper_kernel {
         }
 
         /// Retained payload at local index `index`.
-        pub fn payload(&self, index: usize) -> io::Result<Option<Bytes>> {
+        pub fn payload(&self, index: usize) -> io::Result<Option<Body>> {
             let expected = match self.entries.get(index) {
                 Some(Entry::Record(Record::Payload(payload))) => Some(payload),
                 _ => None,
@@ -273,7 +272,7 @@ mod keeper_kernel {
 
         /// Committed records with their virtual positions, from the first
         /// retained one.
-        pub fn committed_records(&self) -> impl Iterator<Item = (Lsn, usize, &Record<Bytes>)> + '_ {
+        pub fn committed_records(&self) -> impl Iterator<Item = (Lsn, usize, &Record<Body>)> + '_ {
             let first = self.first_position().0;
             self.committed()
                 .iter()
@@ -309,12 +308,13 @@ mod keeper_kernel {
 
         pub fn apply(
             &mut self,
-            delta: Delta<Bytes>,
+            delta: Delta<Body>,
             certified: Option<Certified>,
         ) -> io::Result<()> {
             match delta {
                 Delta::None => return Ok(()),
                 Delta::Join(state) => {
+                    self.last_masking = state.genesis.masking_base();
                     self.meta = Life::Live(state);
                     self.forgotten = Forgotten::default();
                 }
@@ -340,6 +340,22 @@ mod keeper_kernel {
                                 .ok_or_else(|| invalid("LKKEEP06 Accept below the forgotten prefix"))?
                                 as usize;
                             self.entries.truncate(local);
+                            // CONTRACT §5a: raise `last_masking` by the
+                            // masking bodies at their virtual positions.
+                            let mut at = first
+                                + self
+                                    .entries
+                                    .iter()
+                                    .filter(|entry| matches!(entry, Entry::Record(_)))
+                                    .count() as u64;
+                            for entry in &entries {
+                                if let Entry::Record(record) = entry {
+                                    at += 1;
+                                    if matches!(record, Record::Payload(body) if body.masking) {
+                                        self.last_masking = self.last_masking.max(Lsn(at));
+                                    }
+                                }
+                            }
                             self.entries.extend(entries);
                             self.packed.truncate(local);
                             state.synced = synced;
@@ -359,8 +375,8 @@ mod keeper_kernel {
                             if let Some(extent) = self.packed.get_mut(index) {
                                 *extent = None;
                             }
-                            if let Record::Payload(bytes) = record {
-                                *record = Record::Leaf(Leaf::new(bytes).payload_sha256);
+                            if let Record::Payload(body) = record {
+                                *record = Record::Leaf(Leaf::new(&body.bytes).payload_sha256);
                             }
                         }
                     }
@@ -433,7 +449,7 @@ mod keeper_kernel {
         pub fn prepare_leaves(
             &self,
             stream: StreamId,
-            delta: &Delta<Bytes>,
+            delta: &Delta<Body>,
         ) -> io::Result<Option<LeafFill>> {
             let Life::Live(state) = &self.meta else {
                 return Ok(None);
@@ -531,9 +547,9 @@ mod keeper_kernel {
         }
     }
 
-    pub(in crate::stream::keeper) fn record_leaf(record: &Record<Bytes>) -> Digest {
+    pub(in crate::stream::keeper) fn record_leaf(record: &Record<Body>) -> Digest {
         match record {
-            Record::Payload(bytes) => Leaf::new(bytes).payload_sha256,
+            Record::Payload(body) => Leaf::new(&body.bytes).payload_sha256,
             Record::Leaf(leaf) => *leaf,
         }
     }
