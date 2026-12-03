@@ -1114,7 +1114,13 @@ impl Segments {
                     }
                 };
                 let end = records.last().map_or(live.floor, |(at, _)| *at);
-                let seals = live.seals.range(start..=end).map(|(_, s)| *s).collect();
+                // An empty page past `accepted` (or of an empty segment) has
+                // `end < start`: no seals, and no inverted range.
+                let seals = if start <= end {
+                    live.seals.range(start..=end).map(|(_, s)| *s).collect()
+                } else {
+                    Vec::new()
+                };
                 (
                     SegReply::Records {
                         state: live.state(),
@@ -1367,6 +1373,34 @@ mod tests {
             panic!("expected the remaining record")
         };
         assert_eq!(records, vec![(Lsn(last), rec(b"r"))]);
+    }
+
+    /// A read at or past `accepted + 1` answers an empty page; it once
+    /// panicked on an inverted seal range (found by `law_tests`).
+    #[test]
+    fn a_read_past_accepted_answers_an_empty_page() {
+        let mut keeper = Segments::new(KeeperId(1), "a", 1000, 16);
+        let g = genesis(10);
+        let id = g.id();
+        let mut writer = TestWriter::new(1, &g);
+        keeper.step(&caller(1), 0, SegRequest::Genesis { genesis: g });
+        let read = |from| SegRequest::Read {
+            segment: id,
+            from: Lsn(from),
+            max: 8,
+        };
+        for from in [1, 2] {
+            let SegReply::Records { records, seals, .. } = keeper.step(&caller(1), 0, read(from)).0
+            else {
+                panic!("expected a page")
+            };
+            assert!(records.is_empty() && seals.is_empty());
+        }
+        keeper.step(&caller(1), 0, writer.append(vec![rec(b"a")], Lsn(0)));
+        let SegReply::Records { records, seals, .. } = keeper.step(&caller(1), 0, read(2)).0 else {
+            panic!("expected a page")
+        };
+        assert!(records.is_empty() && seals.is_empty());
     }
 
     #[test]
