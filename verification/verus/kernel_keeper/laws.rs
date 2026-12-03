@@ -10,18 +10,26 @@ fn roles_open_their_own_tenure(class: IdentityClass, tenure: Tenure) {
         || (class == IdentityClass::Repairer && tenure == Tenure::Custody)));
 }
 
-fn fresh_keepers_and_identical_retries_pass_the_guard(b: Ballot, guard: Guard, idle: u64, quiet: u64) {
-    let fresh = guard_admits(None, b, guard, idle, quiet);
-    let retry = guard_admits(Some(b), b, guard, idle, quiet);
+fn fresh_keepers_and_identical_retries_pass_the_quiet_check(
+    b: Ballot, release: Option<Option<NodeId>>, node: NodeId, idle: u64, quiet: u64,
+) {
+    let fresh = quiet_admits(None, b, release, node, idle, quiet);
+    let retry = quiet_admits(Some(b), b, release, node, idle, quiet);
     assert(fresh && retry);
 }
 
-fn the_genesis_quiet_period_caps_every_promise_guard(
-    promised: Option<Ballot>, b: Ballot, guard: Guard, idle: u64, quiet: u64,
+fn the_genesis_quiet_period_caps_every_claim(
+    promised: Option<Ballot>, b: Ballot, release: Option<Option<NodeId>>, node: NodeId,
+    idle: u64, quiet: u64,
 )
     requires idle >= quiet,
 {
-    let admitted = guard_admits(promised, b, guard, idle, quiet);
+    let admitted = quiet_admits(promised, b, release, node, idle, quiet);
+    assert(admitted);
+}
+
+fn a_release_to_nobody_admits_any_claimer(promised: Option<Ballot>, b: Ballot, node: NodeId) {
+    let admitted = quiet_admits(promised, b, Some(None), node, 0, u64::MAX);
     assert(admitted);
 }
 

@@ -159,7 +159,7 @@ pub(crate) async fn observe(transport: &dyn Transport, keeper: KeeperId, segment
             let terminal = ended
                 || links[..committed]
                     .iter()
-                    .any(|link| matches!(link.kind, LinkKind::Extend { .. } | LinkKind::End));
+                    .any(|link| matches!(link.kind, LinkKind::Extend { .. } | LinkKind::End { .. }));
             Probe::Live {
                 promised_epoch: promised.map(|ballot| ballot.epoch),
                 idle_ms,

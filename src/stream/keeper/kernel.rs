@@ -2646,6 +2646,11 @@ mod transition {
         let Some((end, ended)) = committed_terminal(log, s.cut) else {
             return false;
         };
+        // A disposed log has no archive left to confirm against: its
+        // `End{dispose: true}` grant has matured and every object is gone.
+        if ended && facts.disposed {
+            return true;
+        }
         s.floor.0 > end.0
             && facts.archived_terminal
             && facts.archived >= end

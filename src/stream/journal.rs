@@ -195,6 +195,16 @@ pub mod kernel {
                             .iter()
                             .any(|current: &RosterEntry| current == entry),
                         RosterRecord::Retire(keeper) => roster.get(*keeper).is_none(),
+                        // A snapshot that restates the roster in force adds
+                        // nothing; one that differs is never appended here.
+                        RosterRecord::Snapshot(entries) => {
+                            let mut current = roster.entries.clone();
+                            current.sort_by_key(|entry| entry.member.keeper);
+                            if current != *entries {
+                                return Err(invalid("a roster snapshot must restate the roster"));
+                            }
+                            false
+                        }
                     };
                     if unchanged {
                         return Ok(head);

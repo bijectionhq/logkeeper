@@ -97,11 +97,12 @@ pub(crate) enum Act {
     CompleteTerminate { instance: String },
     /// Duplicate: the same value written twice.
     SetDesired { zone: Zone, desired: u32 },
-    /// Under a `Writer` tenure on the journal's own log: extend it onto the
-    /// same members and append the folded roster as a `Snapshot` record, the
-    /// first of the new segment, so roster readers fold from there instead
-    /// of from position 1. Duplicate: rechecked under the tenure; claims
-    /// fence each other, so at most one snapshot per tail.
+    /// Under a `Writer` tenure on the journal's own log: append the folded
+    /// roster as a `Snapshot` record at the head once `snapshot_every`
+    /// records follow the newest one. It restates, never changes, the
+    /// roster (the attest fold checks it), and the log stays one segment
+    /// for AR5. Duplicate: rechecked under the tenure; claims fence each
+    /// other, so at most one snapshot per `snapshot_every` records.
     Snapshot,
 
     // ---- custody ---------------------------------------------------------
@@ -529,8 +530,7 @@ pub(crate) struct Policy {
     pub(crate) segments_target: u64,
     pub(crate) min_per_zone: u32,
     pub(crate) max_per_zone: u32,
-    /// A roster reader folds at most about twice this many records past the
-    /// newest snapshot.
+    /// Roster records between two `Snapshot` restatements.
     pub(crate) snapshot_every: u64,
 }
 
@@ -655,12 +655,11 @@ pub(crate) fn snapshot_check_due(checked: Option<Lsn>, roster_end: Lsn, every: u
     checked.is_none_or(|at| roster_end.0 >= at.0.saturating_add(every))
 }
 
-/// Under the claimed tenure: whether the journal log's tail segment, which
-/// spans `(base, head]`, holds enough roster records to start a new one with
-/// a snapshot. The newest snapshot is always the first record of some
-/// segment, so a tail at most `every` long bounds the reader's fold.
-pub(crate) fn snapshot_due(base: Lsn, head: Lsn, every: u64) -> bool {
-    head.0.saturating_sub(base.0) >= every
+/// Under the claimed tenure: whether the journal log holds at least
+/// `every` roster records after its newest `Snapshot` (at `since`, `Lsn(0)`
+/// for none), so a restatement is due at `head + 1`.
+pub(crate) fn snapshot_due(since: Lsn, head: Lsn, every: u64) -> bool {
+    head.0.saturating_sub(since.0) >= every
 }
 
 /// A retired keeper: raise its floor, move its segments, wait for drained,

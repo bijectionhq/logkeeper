@@ -29,8 +29,10 @@ cargo run --features stream -- keeper --config keeper.json
 - `logkeeper keeper --config FILE` serves one keeper over mutual TLS 1.3
   (ALPN `logkeeper/kernel/2`). Callers are authenticated by their node
   certificate: `urn:logkeeper:{node,cell,pool,role[,journal]}` URI SANs.
-- `logkeeper pool --config FILE` runs a journal's pool manager and custodian:
-  it enrolls, drains and replaces keepers and extends segments off them.
+- `logkeeper reconcile --config FILE` runs the Logkeeper reconciler under a
+  steward certificate: the roster class (enroll, retire, roster snapshots),
+  the custody class (claim `Custody`, scope-preserving extend, release),
+  the deploy class and the archive drill.
 - `logkeeper journal init ...` bootstraps a journal and writes its anchor;
   `logkeeper journal kernel enroll|rotate|retire|end ...` writes roster
   records to the journal's own log.
@@ -39,7 +41,7 @@ cargo run --features stream -- keeper --config keeper.json
 - `logkeeper::stream::testing` (feature `testing`) holds the deterministic
   I/O schedule and `FaultJournal`.
 
-Deployment is in [`deploy/`](deploy/) (Terraform module, keeper and pool
+Deployment is in [`deploy/`](deploy/) (Terraform module, keeper and reconcile
 images, alerts and dashboard). Proofs are in
 [`verification/`](verification/README.md). Run `logkeeper --help` for the
 exact command lines.

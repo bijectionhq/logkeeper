@@ -303,6 +303,8 @@ pub(crate) enum CopyProbe {
     Live {
         promised: Option<Ballot>,
         idle_ms: u64,
+        /// The keeper's reconciler marked this segment shed (`Shed`).
+        overloaded: bool,
     },
     Gone,
     Unavailable,
@@ -319,8 +321,15 @@ pub(crate) async fn probe_copy(
     };
     match one(&*transport, stream, keeper, request).await {
         Some(KReply::Observed {
-            promised, idle_ms, ..
-        }) => CopyProbe::Live { promised, idle_ms },
+            promised,
+            idle_ms,
+            overloaded,
+            ..
+        }) => CopyProbe::Live {
+            promised,
+            idle_ms,
+            overloaded,
+        },
         Some(KReply::Gone | KReply::Expired) => CopyProbe::Gone,
         _ => CopyProbe::Unavailable,
     }

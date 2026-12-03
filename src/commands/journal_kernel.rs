@@ -1,8 +1,8 @@
 //! Operator commands for a journal: bootstrap and roster records.
 //!
 //! Every command authenticates with a node certificate (IMPLEMENTATION
-//! §2.5). `init` and the roster verbs run as the journal's pool manager
-//! (`role:pool`, `journal:<id>`): the journal log's writer scope is the
+//! §2.5). `init` and the roster verbs run as the journal's steward
+//! (`role:steward`, `journal:<id>`): the journal log's writer scope is the
 //! scope of the certificate that bootstrapped it.
 
 use std::{collections::BTreeMap, error::Error, fs, io::Write, path::Path, sync::Arc, time::Duration};

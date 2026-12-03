@@ -2,7 +2,7 @@
 //!
 //! The holder of a tenure extends its log away from a tail member that is
 //! lost, silent past the lane timeout, retired or rekeyed (SPEC §5.3, §5.6).
-//! The pool manager and custodian do the same for idle logs (lane D).
+//! The reconciler's custody class does the same for idle logs (lane D).
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -37,6 +37,8 @@ pub(crate) fn incident(event: &RoundEvent<bytes::Bytes>) -> Option<KeeperId> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Health {
     Healthy,
+    /// Live, but its reconciler asked this segment to move (`Shed`).
+    Overloaded,
     Silent { for_ms: u64 },
     NotFound,
     Retired,
@@ -49,6 +51,7 @@ impl Health {
         use crate::stream::placement::MemberStatus;
         match self {
             Self::Healthy => MemberStatus::Healthy,
+            Self::Overloaded => MemberStatus::Overloaded,
             Self::Silent { for_ms } => MemberStatus::Silent { for_ms },
             Self::NotFound => MemberStatus::NotFound,
             Self::Retired => MemberStatus::Retired,
@@ -64,6 +67,8 @@ pub(crate) struct Snapshot {
 
 enum Reachability {
     Live,
+    /// Live, with the keeper's shed mark on this segment.
+    Shed,
     Absent,
     Lost,
     Silent,
@@ -94,6 +99,7 @@ pub(crate) async fn sample(
             Some(key) if *key != member.key => Health::Rekeyed,
             Some(_) => match replies.get(&member.keeper) {
                 Some(Reachability::Live) => Health::Healthy,
+                Some(Reachability::Shed) => Health::Overloaded,
                 Some(Reachability::Lost | Reachability::Absent) => Health::NotFound,
                 _ => {
                     let elapsed = silent.get(&member.keeper).copied().unwrap_or_default();
@@ -118,6 +124,9 @@ pub(crate) async fn sample(
 async fn probe(transport: &Arc<dyn Transport>, stream: StreamId, keeper: KeeperId) -> Reachability {
     let check = async {
         match probe_copy(transport.clone(), stream, keeper).await {
+            CopyProbe::Live {
+                overloaded: true, ..
+            } => Reachability::Shed,
             CopyProbe::Live { .. } => Reachability::Live,
             CopyProbe::Gone => list_copy(&**transport, stream, keeper).await,
             CopyProbe::Unavailable => Reachability::Silent,

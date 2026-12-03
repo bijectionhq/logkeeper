@@ -406,7 +406,7 @@ impl Keepers {
     }
 
     /// The home journal's roster position and entries, read afresh (for the
-    /// pool manager and the custodian).
+    /// reconciler's roster and custody classes).
     pub async fn roster(&self) -> io::Result<(Lsn, Vec<RosterEntry>)> {
         let roster = self
             .journal_roster(self.0.journal, true)

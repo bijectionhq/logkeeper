@@ -98,12 +98,11 @@ impl ArchiveDriver {
                 Some(cut) => *cut,
                 None => archive.confirmed(stream).await,
             };
-            // Retention: `records` slices wholly below this segment's floor
-            // hold only trimmed positions (a trim is log-wide). Idempotent
-            // across members; a failure only keeps bytes longer.
-            let _ = archive
-                .collect_segment(view.genesis.log_id(), stream, view.floor)
-                .await;
+            // Retention and disposal (lane C collector): trimmed `records`
+            // slices past `H_arch`, dominated hint versions, and the whole
+            // log once a matured `End{dispose: true}` grant allows it.
+            // Idempotent across members; a failure only keeps bytes longer.
+            let _ = archive.collect(&view).await;
             let facts = self.facts(archive, peers, stream, &view, archived).await;
             // Leaves first: everything trimmed and confirmed.
             let through = Lsn(archived.0.min(view.floor.0.saturating_sub(1)));
@@ -154,12 +153,14 @@ impl ArchiveDriver {
             None => false,
         };
         let orphaned = self.orphaned(peers, stream, view).await;
+        let disposed = archive.disposed(log);
         ForgetFacts {
             archived,
             archived_terminal,
             successor_on_chain,
             hint_above,
             orphaned,
+            disposed,
         }
     }
 

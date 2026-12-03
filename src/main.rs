@@ -63,15 +63,15 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         return journal_command(&args[1..]).await;
     }
     #[cfg(feature = "stream")]
-    if args.first().is_some_and(|arg| arg == "pool") {
+    if args.first().is_some_and(|arg| arg == "reconcile") {
         let stop = CancellationToken::new();
-        let managing = logkeeper::stream::repair::command(&args[1..], stop.clone());
-        tokio::pin!(managing);
+        let reconciling = logkeeper::stream::repair::command(&args[1..], stop.clone());
+        tokio::pin!(reconciling);
         tokio::select! {
-            result = &mut managing => result?,
+            result = &mut reconciling => result?,
             signal = shutdown_signal() => {
                 stop.cancel();
-                managing.await?;
+                reconciling.await?;
                 signal?;
             }
         }

@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 use crate::stream::{
     archive::Archive,
     journal::kernel::enrolled as enrollment,
-    kwire::Transport,
+    kwire::{Request, Transport},
     placement::SegmentStatus,
     writer::{Keepers, Sealed, successor_genesis},
 };
@@ -48,6 +48,9 @@ const FANOUT: usize = 32;
 const JOURNAL_CLAIMS: usize = 8;
 /// Records a drill reads back from the archive and checks against leaves.
 const DRILL_RECORDS: usize = 16;
+/// How long a `Shed` mark asks a live writer to move a hot segment. The
+/// keeper keeps it in memory only; the next sweep renews what it still wants.
+const SHED_MS: u64 = 60_000;
 
 /// What the custody path did to one log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,12 +266,12 @@ impl Steward {
     // ---- roster snapshot ---------------------------------------------------
 
     /// `Act::Snapshot`: claim a `Writer` tenure on the journal's own log and,
-    /// if its tail holds at least `every` records, extend the log onto the
-    /// same members and append the folded roster as a `Snapshot` record, the
-    /// first of the new tail. Roster readers fold from the newest segment
-    /// that starts with a snapshot instead of from position 1. Returns
-    /// whether a snapshot was written. Nothing is trimmed: the records below
-    /// stay readable for verification and archive proofs.
+    /// if at least `every` roster records follow the newest snapshot, append
+    /// the folded roster (in keeper order) as a `Snapshot` record at the
+    /// head. The journal log stays one segment: AR5 binds every data
+    /// segment to a roster proved from the anchor's own certified log
+    /// (`JournalProof`), which an `Extend` would end. Returns whether a
+    /// snapshot was written. Nothing is trimmed.
     pub(crate) async fn snapshot(&self, every: u64) -> io::Result<bool> {
         let journal = self.keepers.journal();
         let log = self
@@ -278,7 +281,7 @@ impl Steward {
         let (ballot, sealed) = self.claim_journal(log).await?;
         let epoch = Epoch(ballot.epoch);
         let result = async {
-            if sealed.ended || !plan::snapshot_due(sealed.base, sealed.head, every) {
+            if sealed.ended {
                 return Ok(false);
             }
             let roster = self
@@ -289,29 +292,17 @@ impl Steward {
             if roster.at != sealed.head {
                 return Err(io::Error::other(JournalError::Unavailable));
             }
-            let tail = &sealed.tail;
-            let next = successor_genesis(
-                tail,
-                sealed.tail_id,
-                sealed.head,
-                ballot.epoch,
-                tail.members.clone(),
-                roster.at,
-                tail.journal,
-                tail.writer_scope.clone(),
-                tail.reader_scope.clone(),
-                uuid::Uuid::new_v4().as_u128(),
-            );
-            let boundary = self
-                .keepers
-                .extend_to(log, ballot, next)
-                .await
-                .map_err(io::Error::other)?;
-            let at = Lsn(boundary
+            if !plan::snapshot_due(roster.snapshot_at, sealed.head, every) {
+                return Ok(false);
+            }
+            let at = Lsn(sealed
+                .head
                 .0
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("journal roster is full"))?);
-            let record = RosterRecord::Snapshot(roster.entries);
+            let mut entries = roster.entries;
+            entries.sort_by_key(|entry| entry.member.keeper);
+            let record = RosterRecord::Snapshot(entries);
             let bytes = Bytes::from(record.bytes().map_err(io::Error::other)?);
             Journal::append(&*self.keepers, log, epoch, at, vec![bytes])
                 .await
@@ -382,7 +373,10 @@ impl Steward {
         .await;
         let epoch = match plan::claim(genesis.params.n, &probes, quiet_ms, released, purpose) {
             Claim::Terminal => return Outcome::Settled,
-            Claim::Active => return Outcome::Held,
+            Claim::Active => {
+                self.shed(candidate, purpose).await;
+                return Outcome::Held;
+            }
             Claim::Unreachable => return Outcome::Unreachable,
             Claim::Exhausted => return Outcome::Failed,
             Claim::At { epoch } => epoch,
@@ -392,7 +386,10 @@ impl Steward {
         let ballot = self.keepers.ballot(Epoch(epoch), Tenure::Custody);
         let sealed = match self.keepers.chain_claim(log, ballot).await {
             Ok(sealed) => sealed,
-            Err(JournalError::Fenced { .. } | JournalError::Active { .. }) => return Outcome::Held,
+            Err(JournalError::Fenced { .. } | JournalError::Active { .. }) => {
+                self.shed(candidate, purpose).await;
+                return Outcome::Held;
+            }
             Err(JournalError::Ended { .. }) => return Outcome::Settled,
             Err(_) => return Outcome::Unreachable,
         };
@@ -403,6 +400,25 @@ impl Steward {
         // claimer (a waking holder) is granted at once.
         let _ = Journal::release(&*self.keepers, log, Epoch(ballot.epoch), None).await;
         outcome
+    }
+
+    /// A hot segment under a live writer cannot be claimed: mark it shed on
+    /// the overloaded keeper, whose `Observed.overloaded` the writer's
+    /// placement watch reads as `Due::Overloaded` and extends away from
+    /// (SPEC §5.6). Best effort; the next sweep renews it.
+    async fn shed(&self, candidate: &Candidate, purpose: Purpose) {
+        let Purpose::Repair(Sweep {
+            keeper,
+            cause: Cause::Overloaded { .. },
+        }) = purpose
+        else {
+            return;
+        };
+        let request = Request::Shed {
+            stream: candidate.segment,
+            for_ms: SHED_MS,
+        };
+        let _ = self.transport.call(keeper, request).await;
     }
 
     async fn extend_claimed(

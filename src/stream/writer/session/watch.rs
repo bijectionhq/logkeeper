@@ -80,7 +80,7 @@ pub(super) fn start(
                     silent.remove(&member.keeper);
                 }
             }
-            // One placement rule for writers and the custodian: keep every
+            // One placement rule for writers and the reconciler's custody class: keep every
             // healthy member, replace every due one in a single extend.
             let status = placement::SegmentStatus {
                 members: snapshot.health.iter().map(|health| health.status()).collect(),

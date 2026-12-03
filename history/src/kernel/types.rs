@@ -357,6 +357,10 @@ pub struct ForgetFacts {
     pub hint_above: bool,
     /// `orphaned` holds on the predecessor's committed links.
     pub orphaned: bool,
+    /// The segment's committed terminal is `End{dispose: true}` and the
+    /// archive collector has deleted every object of the log (SPEC §5.8):
+    /// nothing is left for this keeper's copy to back.
+    pub disposed: bool,
 }
 
 #[cfg(test)]

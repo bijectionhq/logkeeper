@@ -167,11 +167,13 @@ The reconciler (`logkeeper reconcile`) observes, plans and acts every
   keeper's segments survives on the other members and, below the archive
   cut, in the archive.
 - **Breach.** A keeper above `segments_high` live segments sheds idle
-  segments down to `segments_low`. Nothing else moves a segment.
-- **Roster snapshot.** Every `snapshot_every` roster records, it extends the
-  journal's own log onto the same members and appends the folded roster as
-  the new segment's first record, so roster readers fold from there instead
-  of from position 1. Nothing is trimmed.
+  segments down to `segments_low`. A hot segment under a live writer cannot
+  be claimed: the reconciler marks it `Shed` on the overloaded keeper and the
+  writer's own placement watch extends it away (`Due::Overloaded`).
+- **Roster snapshot.** Every `snapshot_every` roster records, it appends the
+  folded roster as a `Snapshot` record to the journal's own log. The log
+  stays one segment (AR5 proves rosters from the anchor's certified log).
+  Nothing is trimmed.
 
 ## Roll a keeper release
 

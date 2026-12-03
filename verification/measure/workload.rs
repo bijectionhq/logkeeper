@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
-use journal_contract::{BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, StreamId};
+use journal_contract::{BoxFuture, Epoch, Identity, Journal, JournalError, Lsn, StreamId, next::Tenure};
 use logkeeper::stream::{
     transport::{Credentials, TcpTransport},
     wire::{Entry, KeeperId, LinkIndex, Reply, Request, Transport, TransportError, records_entries},
@@ -226,7 +226,7 @@ where
 async fn init(writer: &Writer, id: u64) -> Result<()> {
     let stream = stream(id);
     retry(|| writer.create(genesis(id))).await?;
-    let head = retry(|| writer.seal(stream, CURRENT)).await?;
+    let head = retry(|| writer.claim(stream, CURRENT, Tenure::Writer)).await?;
     assert_eq!(head, Lsn(0));
     Ok(())
 }
@@ -603,7 +603,7 @@ pub async fn partition(binary: &Path, rtt: Duration, streams: u64) -> Result<()>
                 let successor = &successor;
                 async move {
                     let stream = stream(id);
-                    let head = retry(|| successor.seal(stream, NEXT)).await?;
+                    let head = retry(|| successor.claim(stream, NEXT, Tenure::Writer)).await?;
                     assert_eq!(head, Lsn(1));
                     // Apply the adopted record before issuing the first write as successor.
                     let page = retry(|| successor.read(stream, Lsn(1), 1, Duration::ZERO)).await?;
@@ -747,7 +747,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
     // which lives on the first ensemble.
     let journal = anchor(ENSEMBLE);
     writer.create(journal.genesis().clone()).await?;
-    writer.seal(journal.stream(), CURRENT).await?;
+    writer.claim(journal.stream(), CURRENT, Tenure::Writer).await?;
     writer.enroll(member(LEARNER), "a".into()).await?;
     cluster.keepers[0].kill()?;
     cluster.add(binary, LEARNER, rtt, CAP).await?;
@@ -762,7 +762,7 @@ pub async fn replace(binary: &Path, rtt: Duration, streams: u64) -> Result<()> {
             let started = Instant::now();
             loop {
                 let changed = async {
-                    successor.seal(stream(id), NEXT).await?;
+                    successor.claim(stream(id), NEXT, Tenure::Writer).await?;
                     successor.reconfigure(stream(id), 0, LEARNER).await
                 };
                 match changed.await {

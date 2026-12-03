@@ -44,6 +44,10 @@ pub enum RosterRecord {
     Retire(KeeperId),
     /// Updates the keys of an active keeper and preserves older snapshots.
     Rotate(RosterEntry),
+    /// Restates the whole active roster at this position, in keeper order.
+    /// It changes nothing: the fold checks it equals the roster in force.
+    /// Readers may start folding at the newest snapshot (roster class).
+    Snapshot(Vec<RosterEntry>),
 }
 
 impl RosterRecord {
@@ -53,6 +57,9 @@ impl RosterRecord {
             Self::Enroll(entry) => RosterRecordBody::Enroll(entry.body()),
             Self::Retire(keeper) => RosterRecordBody::Retire(*keeper),
             Self::Rotate(entry) => RosterRecordBody::Rotate(entry.body()),
+            Self::Snapshot(entries) => {
+                RosterRecordBody::Snapshot(entries.iter().map(RosterEntry::body).collect())
+            }
         };
         if !body.put(&mut out) {
             return Err(ProofError::Encoding);
@@ -70,6 +77,12 @@ impl RosterRecord {
             RosterRecordBody::Enroll(entry) => Self::Enroll(RosterEntry::from_body(entry)?),
             RosterRecordBody::Retire(keeper) => Self::Retire(keeper),
             RosterRecordBody::Rotate(entry) => Self::Rotate(RosterEntry::from_body(entry)?),
+            RosterRecordBody::Snapshot(entries) => Self::Snapshot(
+                entries
+                    .into_iter()
+                    .map(RosterEntry::from_body)
+                    .collect::<Result<_, _>>()?,
+            ),
         })
     }
 }
@@ -272,6 +285,10 @@ impl Roster {
                                 || !self.history_keys.contains(&entry.member.key))
                     })
             }
+            // A restatement: exactly the active roster, in keeper order.
+            RosterRecord::Snapshot(entries) => self
+                .at(self.end)
+                .is_some_and(|active| active.eq(entries.iter())),
         };
         (allowed && self.end.0 < u64::MAX)
             .then_some(())
@@ -306,6 +323,7 @@ impl Roster {
                     .versions
                     .push((at, entry.clone()));
             }
+            RosterRecord::Snapshot(_) => {}
         }
         self.end = at;
         Ok(())

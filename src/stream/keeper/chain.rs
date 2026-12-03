@@ -160,9 +160,11 @@ pub(crate) mod authenticated {
                 ensemble: genesis.members.clone(),
             };
             for entry in entries {
-                // Positions are virtual: they start at the genesis base, and
-                // nothing follows a terminal link.
-                if entry.at < prefix.head || prefix.terminal.is_some() {
+                // Positions are virtual: they start at the genesis base. A
+                // link that may not follow a record (after a terminal, a
+                // release, or under a Custody tenure) sits at the head;
+                // `push_link` decides which kinds may follow at all.
+                if entry.at < prefix.head || (!prefix.record_open() && entry.at != prefix.head) {
                     return Err(ProofError::Link);
                 }
                 prefix.head = entry.at;

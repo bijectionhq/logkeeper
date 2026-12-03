@@ -29,7 +29,7 @@ mod kernel_bootstrap {
     use journal_contract::BoxFuture;
     use journal_history::{
         JournalId, KeeperId, Signer, StreamId,
-        kernel::{CellId, IdentityId, Params, PoolId, QUIET_MIN_MS, Scope},
+        kernel::{CellId, IdentityId, NodeId, Params, PoolId, Q_CELL_MS, Scope},
     };
     use logkeeper::stream::{
         journal::kernel,
@@ -51,6 +51,10 @@ mod kernel_bootstrap {
     impl Transport for Bootstrap {
         fn identity_id(&self) -> IdentityId {
             [1; 32]
+        }
+
+        fn node_id(&self) -> NodeId {
+            NodeId(1)
         }
 
         fn call(
@@ -89,7 +93,7 @@ mod kernel_bootstrap {
 
     const PARAMS: Params = Params {
         n: 5,
-        quiet_ms: QUIET_MIN_MS,
+        quiet_ms: Q_CELL_MS,
         quota_bytes: 4096,
         max_record_bytes: 1024,
         max_batch_bytes: 2048,

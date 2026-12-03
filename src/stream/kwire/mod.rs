@@ -9,7 +9,7 @@ use journal_contract::BoxFuture;
 use journal_history::{
     Digest, KeeperId, LinkIndex, Lsn, StreamId,
     attest::{Certificate, Leaf, RosterEntry, stamp::Stamp},
-    kernel::{Genesis, IdentityId},
+    kernel::{Genesis, IdentityId, NodeId},
 };
 
 pub use super::keeper::kernel::{KReply, KRequest, Record};
@@ -80,7 +80,7 @@ pub enum Request {
     },
     /// Raise this keeper's `create_floor` to at least `to` (a journal
     /// position, compared with `genesis.roster_at`). Admitted for the
-    /// keeper's journal's `Pool` role; a drain raises it to the keeper's
+    /// keeper's journal's `Steward`; a drain raises it to the keeper's
     /// own `Retire` position. Idempotent and monotone.
     RaiseCreateFloor {
         to: Lsn,
@@ -89,7 +89,7 @@ pub enum Request {
     /// `min(floor, confirmed archive cut)` and, when `forget_segment_admits`
     /// holds on the facts the keeper gathers itself, the whole segment.
     /// The request carries no evidence; it only schedules the check.
-    /// Admitted for the `Pool` and `Keeper` roles.
+    /// Admitted for the keeper's journal's `Steward` and the `Keeper` role.
     Forget {
         stream: StreamId,
     },
@@ -98,7 +98,7 @@ pub enum Request {
     /// `Observed.overloaded`, which the live writer's placement watch reads
     /// as `Due::Overloaded`: a custody move of a hot segment, which the
     /// steward cannot claim, goes through the writer's own extend. Admitted
-    /// for the keeper's journal's `Pool` role and for stewards of its cell.
+    /// for the keeper's journal's `Steward` and for stewards of its cell.
     /// Volatile on the keeper; the reconciler renews what it still wants.
     Shed {
         stream: StreamId,
@@ -210,6 +210,10 @@ pub enum TransportError {
 pub trait Transport: Send + Sync {
     /// This node's key digest: the `identity` of every ballot it proposes.
     fn identity_id(&self) -> IdentityId;
+
+    /// The node UUID this node's certificate names: the `node` of every
+    /// ballot it proposes (`holder_node`, OD-SP5).
+    fn node_id(&self) -> NodeId;
 
     fn call(
         &self,

@@ -563,6 +563,7 @@ pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn
     Arc::new(Client {
         connector: identity.connector(),
         key: identity.key_digest(),
+        node: identity.caller().node,
         discovery,
         idle: Mutex::new(HashMap::new()),
     })
@@ -572,6 +573,7 @@ struct Client {
     /// A broken local certificate fails every call, not construction.
     connector: io::Result<TlsConnector>,
     key: KeyDigest,
+    node: NodeId,
     discovery: Arc<dyn Discovery>,
     idle: Mutex<HashMap<KeeperId, Vec<Channel>>>,
 }
@@ -636,6 +638,10 @@ impl Client {
 impl Transport for Client {
     fn identity_id(&self) -> IdentityId {
         self.key
+    }
+
+    fn node_id(&self) -> NodeId {
+        self.node
     }
 
     fn call(

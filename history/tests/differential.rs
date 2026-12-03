@@ -474,6 +474,16 @@ fn json_roster_record(record: &RosterRecord, out: &mut String) {
             out.push_str(r#"{"kind":"rotate","entry":"#);
             json_roster_entry(entry, out);
         }
+        RosterRecord::Snapshot(entries) => {
+            out.push_str(r#"{"kind":"snapshot","entries":["#);
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_roster_entry(entry, out);
+            }
+            out.push(']');
+        }
     }
     out.push('}');
 }

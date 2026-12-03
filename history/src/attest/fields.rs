@@ -535,6 +535,9 @@ pub(super) enum RosterRecordBody<'a> {
     Enroll(RosterEntryBody<'a>),
     Retire(KeeperId),
     Rotate(RosterEntryBody<'a>),
+    /// The whole active roster restated, in keeper order (roster class,
+    /// SPEC §5.10): the first record of a journal-log segment.
+    Snapshot(Vec<RosterEntryBody<'a>>),
 }
 
 #[cfg(verus_keep_ghost)]
@@ -551,7 +554,19 @@ impl RosterRecordBody<'_> {
             Self::Enroll(entry) => seq![1u8] + entry.bytes(),
             Self::Retire(keeper) => seq![2u8] + be_u128_bytes(keeper.0),
             Self::Rotate(entry) => seq![3u8] + entry.bytes(),
+            Self::Snapshot(entries) => seq![4u8] + be_u16_bytes(entries.len() as u16)
+                + roster_entries_bytes(entries@),
         }
+    }
+}
+
+pub(super) open spec fn roster_entries_bytes(entries: Seq<RosterEntryBody<'_>>) -> Seq<u8>
+    decreases entries.len(),
+{
+    if entries.len() == 0 {
+        Seq::empty()
+    } else {
+        entries[0].bytes() + roster_entries_bytes(entries.drop_first())
     }
 }
 }
@@ -601,6 +616,14 @@ impl RosterRecordBody<'_> {
                 put_u8(out, 3);
                 entry.put(out)
             }
+            Self::Snapshot(entries) => {
+                let Ok(count) = u16::try_from(entries.len()) else {
+                    return false;
+                };
+                put_u8(out, 4);
+                put_u16(out, count);
+                entries.iter().all(|entry| entry.put(out))
+            }
         }
     }
 }
@@ -613,6 +636,14 @@ pub(super) fn take_roster_record<'a>(input: &mut Body<'a>) -> Option<RosterRecor
         1 => Some(RosterRecordBody::Enroll(take_roster_entry(input)?)),
         2 => Some(RosterRecordBody::Retire(KeeperId(input.u128()?))),
         3 => Some(RosterRecordBody::Rotate(take_roster_entry(input)?)),
+        4 => {
+            let count = input.u16()?;
+            let mut entries = Vec::with_capacity(usize::from(count));
+            for _ in 0..count {
+                entries.push(take_roster_entry(input)?);
+            }
+            Some(RosterRecordBody::Snapshot(entries))
+        }
         _ => None,
     }
 }

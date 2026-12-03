@@ -712,3 +712,172 @@ build, test, Lean, Verus and TLA run to the final verification pass.
   repository-wide import scan; argument types inside lane-internal call
   sites (proposer driver, holder, uploader, kernel shell) are unverified.
 
+
+---
+
+## 8. Revision 3 pass (2026-12-03, SPEC rev 3, CONTRACT rev 2)
+
+Hard cutover to SPEC revision 3 (P1 Log interface, R1 to R9, §5.x,
+OD-SP5 to OD-SP22) and CONTRACT revision 2 (§10 claim, release, end and
+stamp). Nothing was built, tested or proved. Where this section and §0 to
+§7 disagree, this section wins; in particular it supersedes I6 (roles), I9
+(the roster `Snapshot` record is now adopted), §2.5 (certificates) and
+§2.6 (archive names).
+
+### 8.1 Landed
+
+**Shared values (lane E, `history/src/kernel/types.rs`; contract §1.1).**
+
+- `Ballot{epoch, identity, node: NodeId, proposal, tenure}` and
+  `Caller{key, node, role, scope, journal}`; `node` is the certificate's
+  node UUID (`holder_node`, a redirect hint that decides nothing).
+- `Role{Node, Steward, Repairer, Keeper}`; `Pool` is gone. A steward claims
+  `Custody` on any segment whose genesis lies in its cell, and `Writer` only
+  on its own journal's log.
+- `Genesis.config: StreamConfig{share: ShareKey, read_fanout: u16}`; the
+  config in force folds the genesis's with `Config` links and every
+  `Extend` carries it.
+- `LinkKind::{Seal, Extend{next}, End{dispose}, Release{to: Option<NodeId>},
+  Config{config}}`. After a `Release` only a `Seal` follows. A Custody
+  tenure appends no record, `Config` or `End`, and its `Extend` keeps the
+  journal, both scopes, params, durability and config.
+- `Q_CELL_MS = 10_000` replaces `QUIET_MIN_MS`; a genesis with
+  `quiet_ms < q_cell_ms` is refused at `Join` (`QuietFloor{q_cell_ms}`).
+- Genesis and link encodings are tag v3 (link kinds 1 Seal, 2 Extend,
+  3 End + dispose byte, 4 Release + optional node, 5 Config).
+- `ForgetFacts.disposed` (integration): the archive collector deleted the
+  log after a matured `End{dispose: true}`, so the keeper may forget an
+  ended segment without archive confirmation.
+- `RosterRecord::Snapshot(Vec<RosterEntry>)` (integration, record tag 4):
+  restates the active roster in keeper order. The attest fold accepts it
+  only if it equals the roster in force, so it confers nothing.
+- `attest::Gatherer` and `envelopes` certify links by the smallest
+  certificate whose cut names them.
+
+**Contract (lane B, `contract/**`).** `Journal` is `create`, `claim(stream,
+epoch, kind)`, `append`, `release(stream, epoch, to)`, `trim`, `end(stream,
+epoch, size, dispose)`, `extend`, `stamp(challenge)`. `Guard`, `seal`,
+`guard_refusal`, `Mut::Seal` and JSONL v2 are deleted. `View` gains
+`holder_node`, `released`, `released_to` and `writer_scope`. Reference
+journals (`JKREFN03`), conformance (C3 claim after release, C4 re-claim
+after `Unavailable`, C6 `Ended` after `End`), the history checker and
+`contract/replay` (v3) follow.
+
+**Keeper (lane A).** One claim rule (OD-SP5): fence, epoch floor,
+`claim_admits` (scope, `identity` and `node` match the caller) and
+`quiet_admits` (no promise, same ballot, `released_for` the caller or
+nobody, or idle for the genesis `q_W`). Refusal `Active{quiet_ms,
+holder_node}`. `Observed` gains `holder_node`, `released`, `released_to`
+and `overloaded`. `Request::Shed{stream, for_ms}` (tag 17,
+`Reply::Shedding`) sets a volatile shed mark, admitted for the keeper's
+journal's steward and stewards of its cell. Accept header 118 bytes (ballot
+node). Checkpoint `LKIDX008`, WAL context logs caller node, `q_cell_ms` and
+the shed flag. Transport parses `role:steward` (journal SAN only on
+stewards), sets `Caller.node`, and signs stamps from a `StampClock`
+(`ntp_adjtime` maxerror plus margin, refused when unsynced or above
+`[stamp].max_error_ms`).
+
+**Client (lane B).** `Keepers` implements claim, release, end(dispose) and
+stamp; ballots carry `Transport::node_id()`. `chain_claim` replaces
+`chain_seal`. The holder issues `Release{to}` (refused while appends or an
+`End` are pending; it stops writing at issue). AR5 is wired:
+`writer/verify.rs` verifies each journal's own-log `JournalProof`, every
+hop over a committed `Extend` goes through `chain_link_ok` and the anchor
+binding, and a fully forgotten log is located by the verified-terminal walk
+from the latest root attempt. Stamps fan out to anchor members and verify
+with `verify_stamps_any`. The writer's placement watch maps
+`Observed.overloaded` to `Due::Overloaded` (integration).
+
+**Archive (lane C).** Root attempts `archive/<log>/root/<attempt:010>`
+(dense, create-only; `successor_attempt` after a majority `Expired`,
+`chosen_root` for walkers). Hint register `archive/<log>/hint/<base:020>-
+<seg:032x>`, a max register written only by keepers (`advance_hint`).
+Records slices are log-wide `archive/<log>/records/<from>-<to>-<seg>-<h>`.
+`Archive::collect(&CommittedView) -> Collection` deletes trimmed slices
+past `H_arch` (`ArchiveConfig.horizon`, default 7 days), dominated hint
+versions, and on a matured `End{dispose: true}` the whole log (terminal
+last). `Archive::disposed(log)` feeds `ForgetFacts.disposed`.
+
+**Reconciler (lane D).** `logkeeper reconcile --config FILE` (one binary,
+at least two replicas, a steward certificate) with four classes, each with
+its own token bucket: roster (ASG hooks, discovery, `Enroll`, `Retire`,
+`RaiseCreateFloor`, `Forget`, capacity, roster snapshots), custody (steward
+`claim(Custody)`, scope-preserving `extend`, `release(None)`; for a hot
+segment held by a writer it sends `Shed` to the overloaded keeper), deploy
+(SSM pin, one keeper at a time) and drill. `repair/pool.rs`,
+`repair/custodian.rs`, `deploy/pool/**` and `pool.tf` are deleted;
+`deploy/reconcile/**` and `reconcile.tf` replace them.
+
+**Integration (this commit).**
+
+- `kwire::Transport::node_id()` added; `transport::Client` and the test
+  transports implement it.
+- `src/main.rs` dispatches `reconcile` (the `pool` verb is gone).
+- `FaultJournal` restated over the rev 3 `Journal` (`Call::{Claim,
+  Release, Stamp}`, `Fault::Active`).
+- Keeper archive driver calls `Archive::collect(&view)` and gathers
+  `disposed`; `forget_segment_admits` admits a disposed ended segment.
+- Keeper `Chain::new` accepts a link at the head after a terminal, a
+  release or under Custody (`Prefix::record_open`), leaving kind rules to
+  `push_link`.
+- Roster snapshots are appended in place on the journal's own log (no
+  `Extend`): AR5 proves rosters from the anchor segment's certified log,
+  which an `Extend` would end. `writer::Roster.snapshot_at` tracks the
+  newest one; `plan::snapshot_due(since, head, every)`.
+- Deleted-name sweep: `Guard`/`expect` shims in `verification/verus/*`
+  (replaced by `NodeId`/`ShareKey`/`StreamConfig` stand-ins; the keeper
+  guard laws restated over `quiet_admits`), `QUIET_MIN_MS` in
+  `tests/journal_cli.rs`, `Journal::seal` in `FaultJournal` and the
+  (unbuilt) measure workload, `LinkKind::End` without fields in
+  `repair/keepers.rs`, pool-manager/custodian wording in code and READMEs.
+
+### 8.2 Remaining
+
+1. **Build and verify.** No `cargo build`, test, Verus, Lean or TLA run
+   has happened. The Verus harnesses in `verification/verus/**` load
+   production files with representation-only shims; `kernel_authority/
+   laws.rs` still uses `Reconfigure`, `kernel_keeper/laws.rs` still uses
+   `IdentityClass::Repairer` and `role_allows`. Lean (`Takeover/Guard.lean`,
+   `Kernel/*`, `Contract/*`), TLA (`119-stream-journal`) and the
+   differential oracle (genesis/link v3, `Snapshot`) are not restated.
+2. **Release wording.** The keeper honours a `Release` *accepted* in its
+   own log at the promised epoch (lane A), where SPEC says *committed*.
+   Safe under the release-order rule as argued by lane A; needs a proof or
+   a SPEC note.
+3. **Release after a custody extend.** `Keepers::release` looks up the open
+   holder by epoch; if the successor holder is not yet installed when
+   `extend_to` returns, the steward's `release(None)` fails and the next
+   claimer waits `q_W` (liveness only).
+4. **Drill effects.** Lane D's drill class claims, extends onto the same
+   members and releases released-to-nobody logs. SPEC §5.11 says the drill
+   has no effects; decide and either delete `Act::Drill` or amend SPEC.
+5. **Roster reads.** `journal_roster` still folds from position 1 once per
+   process (then incrementally); starting at the newest `Snapshot` needs a
+   locator for it. A multi-segment journal log would need `JournalProof`
+   over a chain of journal-log segments.
+6. **Root choice.** `writer/hints.rs` starts walks at `latest_root`, not at
+   `chosen_root` over majority-witnessed attempts.
+7. **Docs.** §0 to §7 above, `docs/operator-guide.md`,
+   `docs/endgame/README.md` and `verification/wave/**` still describe
+   `pool`, the guard, single `root`/`hints/` objects and the custodian.
+8. **Config surface.** `[archive]` has no `horizon_secs`; `H_arch` is the
+   default 7 days.
+9. **Cargo.lock** still lacks `aws-config`/`aws-sdk-s3` (§7.2 item 11).
+
+### 8.3 Compile risks
+
+- Exhaustive `match`es on `KReply` outside lane A (new `QuietFloor`,
+  `Shedding`, `Observed` fields) and on `RosterRecord` (new `Snapshot`)
+  were checked by search, not by the compiler.
+- `Transport::node_id` is a new required trait method; any out-of-tree or
+  `cfg(test)` transport not found by search breaks.
+- `ForgetFacts` gained `disposed`; in-file `#[cfg(test)]` literals in
+  keeper `engine.rs`/`plan.rs` tests were not reviewed.
+- `verification/measure/workload.rs` is outside the build and still
+  targets the legacy transport API.
+- Lane assumptions on external crates: aws-sdk-s3 `HeadObjectOutput::
+  last_modified`, `SystemTime: TryFrom<DateTime>`; `libc::ntp_adjtime` and
+  `timex.maxerror` on Linux.
+- Verus-only (`cfg(verus_keep_ghost)`) paths in `authority.rs`,
+  `fields.rs` (new `roster_entries_bytes`), `kernel.rs` and `layout.rs`
+  were edited without a type check.

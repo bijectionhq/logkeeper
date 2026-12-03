@@ -5,8 +5,8 @@ use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use journal_contract::next::{
-    BoxFuture, Epoch, Genesis, Guard, Journal, JournalError, Lsn, Mode, Page, Placement, Reader,
-    Result, StreamId, Tenure, View,
+    BoxFuture, Epoch, Genesis, Journal, JournalError, Lsn, Mode, NodeId, Page, Placement, Reader,
+    Result, Stamp, StreamId, Tenure, View,
 };
 use parking_lot::Mutex;
 
@@ -14,13 +14,15 @@ use parking_lot::Mutex;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Call {
     Create,
-    Seal,
+    Claim,
     Append,
+    Release,
     Read,
     Head(Mode),
     Trim,
     End,
     Extend,
+    Stamp,
 }
 
 /// The treatment of one scripted call.
@@ -35,6 +37,9 @@ pub enum Fault {
     Fenced {
         current: Epoch,
         tenure: Tenure,
+    },
+    Active {
+        quiet_ms: u64,
     },
     Conflict {
         head: Lsn,
@@ -130,6 +135,7 @@ impl<J: ?Sized> FaultJournal<J> {
             Some(Fault::Fenced { current, tenure }) => {
                 Err(JournalError::Fenced { current, tenure })
             }
+            Some(Fault::Active { quiet_ms }) => Err(JournalError::Active { quiet_ms }),
             Some(Fault::Conflict { head }) => Err(JournalError::Conflict { head }),
             Some(Fault::Ended { size }) => Err(JournalError::Ended { size }),
             Some(Fault::Unauthorized) => Err(JournalError::Unauthorized),
@@ -176,8 +182,8 @@ impl<J: Journal + ?Sized> Journal for FaultJournal<J> {
         Box::pin(self.invoke(Call::Create, move || self.journal.create(genesis)))
     }
 
-    fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>> {
-        Box::pin(self.invoke(Call::Seal, move || self.journal.seal(stream, epoch, guard)))
+    fn claim(&self, stream: StreamId, epoch: Epoch, kind: Tenure) -> BoxFuture<'_, Result<Lsn>> {
+        Box::pin(self.invoke(Call::Claim, move || self.journal.claim(stream, epoch, kind)))
     }
 
     fn append(
@@ -192,19 +198,42 @@ impl<J: Journal + ?Sized> Journal for FaultJournal<J> {
         }))
     }
 
+    fn release(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        to: Option<NodeId>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.invoke(Call::Release, move || {
+            self.journal.release(stream, epoch, to)
+        }))
+    }
+
     fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.invoke(Call::Trim, move || {
             self.journal.trim(stream, epoch, through)
         }))
     }
 
-    fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.invoke(Call::End, move || self.journal.end(stream, epoch, size)))
+    fn end(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        size: Lsn,
+        dispose: bool,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.invoke(Call::End, move || {
+            self.journal.end(stream, epoch, size, dispose)
+        }))
     }
 
     fn extend(&self, stream: StreamId, epoch: Epoch, to: Placement) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(self.invoke(Call::Extend, move || {
             self.journal.extend(stream, epoch, to)
         }))
+    }
+
+    fn stamp(&self, challenge: [u8; 32]) -> BoxFuture<'_, Result<Stamp>> {
+        Box::pin(self.invoke(Call::Stamp, move || self.journal.stamp(challenge)))
     }
 }

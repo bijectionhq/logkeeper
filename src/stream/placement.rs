@@ -193,7 +193,9 @@ pub(crate) enum MemberStatus {
     Retired,
     /// The roster names the keeper with a different key than the segment.
     Rekeyed,
-    /// The keeper breaches a per-keeper limit; only the custody class sets this.
+    /// The keeper breaches a per-keeper limit: the custody class sets it
+    /// from its health view, a writer from the keeper's `Shed` mark
+    /// (`Observed.overloaded`).
     Overloaded,
 }
 
