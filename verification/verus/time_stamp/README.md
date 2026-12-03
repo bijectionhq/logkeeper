@@ -1,11 +1,17 @@
 # Time stamp bounds
 
-The harness includes the production bound check called after challenge,
-signature, and verified-roster checks. It requires more than `f` valid
-intervals from distinct keepers. The result is the minimum lower bound
-and maximum upper bound across those inputs. The verifier retains the
-individual authenticated intervals alongside this combined interval.
+The harness mounts the production encoder and verifier in `history/src/stamp.rs`.
+The encoded statement binds the protocol tag, challenge, keeper ID, and both
+signed microsecond bounds in their canonical byte order.
 
-The stamp handler has only a clock sample, keeper ID, challenge, and
-signing capability as inputs. In the Lean model, this operation has no
-effect on the stream map.
+The public verifier supplies the verified ensemble's attestation-key lookup and
+Ed25519 check. The checked verifier calls that authentication boundary on the
+canonical statement for each supplied stamp. Success preserves the exact keeper
+and interval of every authenticated stamp in input order. It requires more
+than `f` valid intervals from distinct keepers and distinct attestation keys.
+The returned envelope is the minimum lower bound and maximum upper bound.
+The controls reject loss of quorum, duplicate keepers, a narrowed interval,
+and a substituted keeper in the verified members list.
+
+The stamp handler has only a clock sample, keeper ID, challenge, and signing
+capability as inputs. In Lean this operation leaves the stream map unchanged.

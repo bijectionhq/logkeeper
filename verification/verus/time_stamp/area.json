@@ -1,7 +1,8 @@
 {
-  "summary": "Check the production stateless-clock quorum and interval envelope.",
+  "summary": "Check the production stamp encoding, authenticated members, quorum and interval envelope.",
   "flags": [
-    "--no-external-by-default"
+    "--no-external-by-default",
+    "--no-cheating"
   ],
   "min_verified_functions": 8,
   "controls": {
@@ -34,6 +35,57 @@
         {
           "file": "history/src/stamp.rs",
           "function": "accept_bound",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "NT2-narrow-lower-bound": {
+      "mutate": [
+        {
+          "file": "history/src/stamp.rs",
+          "find": "        if low < lower {",
+          "replace": "        if low > lower {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/stamp.rs",
+          "function": "accept_bound",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "NT2-narrow-upper-bound": {
+      "mutate": [
+        {
+          "file": "history/src/stamp.rs",
+          "find": "        if high > upper {",
+          "replace": "        if high < upper {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/stamp.rs",
+          "function": "accept_bound",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 7
+    },
+    "NT3-substitute-verified-member": {
+      "mutate": [
+        {
+          "file": "history/src/stamp.rs",
+          "find": "            keeper: stamp.keeper,\n            lower_micros: stamp.lower_micros,\n            upper_micros: stamp.upper_micros,\n        });",
+          "replace": "            keeper: stamps[0].keeper,\n            lower_micros: stamp.lower_micros,\n            upper_micros: stamp.upper_micros,\n        });"
+        }
+      ],
+      "expect": [
+        {
+          "file": "history/src/stamp.rs",
+          "function": "verify_stamps_impl",
           "category": "invariant not satisfied at end of loop body"
         }
       ],

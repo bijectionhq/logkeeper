@@ -247,6 +247,7 @@ W7 = stages(
     ), ("stream_repair", "time_stamp", "kernel_keeper"), (
         *(("stream_repair", f"NR{number}") for number in range(1, 11)),
         *(("kernel_keeper", f"NK{number}") for number in (5, 6, 8, 10, 13)),
+        *(("time_stamp", f"NT{number}") for number in (1, 2, 3)),
     )),
 )
 W7["placement"] = Gate(root_tests("stream::placement", "stream::repair::decide"))
