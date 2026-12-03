@@ -104,7 +104,7 @@ mod keeper_kernel {
     use tokio::sync::oneshot;
 
     use crate::stream::keeper::{
-        kernel::{self, Ctx, Delta, IdentityClass, KReply, KRequest, Life},
+        kernel::{self, Ctx, Delta, IdentityClass, KReply, KRequest, Life, ServiceStatus},
         ledger::{LEAF_WORD, LeafFill},
         life::Image,
         sigma::{ActivityImage, Images, StoredEntry},
@@ -113,7 +113,7 @@ mod keeper_kernel {
     };
     use crate::stream::{
         codec::invalid,
-        kwire::{Certified, Refusal, Reply, Request, codec},
+        kwire::{Certified, Reply, Request, codec},
     };
 
     pub struct Caller {
@@ -148,30 +148,14 @@ mod keeper_kernel {
         pub sign: Vec<AfterSync>,
     }
 
-    // Transport services have their own wire replies, separate from KReply.
-    pub(in crate::stream::keeper) enum ServiceStatus {
-        NotFound,
-        Unavailable,
-        Trimmed(Lsn),
-        AboveHead(Lsn),
-    }
-
-    impl From<ServiceStatus> for Reply {
-        fn from(status: ServiceStatus) -> Self {
-            Self::Refused(match status {
-                ServiceStatus::NotFound => Refusal::NotFound,
-                ServiceStatus::Unavailable => Refusal::Busy,
-                ServiceStatus::Trimmed(floor) => Refusal::Trimmed { floor },
-                ServiceStatus::AboveHead(head) => Refusal::AboveHead { head },
-            })
-        }
-    }
-
     pub(in crate::stream::keeper) fn node_reply<T>(
         data: Option<T>,
         reply: impl FnOnce(T) -> Reply,
     ) -> Reply {
-        data.map_or_else(|| ServiceStatus::Unavailable.into(), reply)
+        data.map_or_else(
+            || Reply::Refused(kernel::service_refusal(ServiceStatus::Unavailable)),
+            reply,
+        )
     }
 
     pub(in crate::stream::keeper) fn live_image(
@@ -346,7 +330,7 @@ mod keeper_kernel {
                 });
             }
             let reply = if absent && matches!(reply, KReply::Gone) {
-                ServiceStatus::NotFound.into()
+                Reply::Refused(kernel::service_refusal(ServiceStatus::NotFound))
             } else {
                 Reply::kernel(reply)
             };
@@ -650,7 +634,7 @@ mod keeper_kernel {
         }
 
         #[test]
-        fn guard_observes_activity_from_an_earlier_accept_in_the_same_round() -> io::Result<()> {
+        fn control_nd21() -> io::Result<()> {
             use crate::stream::keeper::kernel::Sigma;
             use journal_history::{
                 JournalId,
@@ -694,6 +678,10 @@ mod keeper_kernel {
                     .collect(),
             };
             let stream = genesis.stream_id().unwrap();
+            let custody_promise = KRequest::Promise {
+                b: repairer,
+                guard: Guard::None,
+            };
             let original = Image {
                 meta: Life::Live(Sigma {
                     genesis,
@@ -741,17 +729,12 @@ mod keeper_kernel {
                         identity: repairer.identity,
                         class: IdentityClass::Repairer,
                     },
-                    request: Request::kernel(
-                        stream,
-                        KRequest::Promise {
-                            b: repairer,
-                            guard: Guard::None,
-                        },
-                    ),
+                    request: Request::kernel(stream, custody_promise.clone()),
                     response: second,
                 },
             ];
             let now = QUIET_MIN_MS * 2;
+            let round_start_idle_ms = activity.idle_ms(stream, now);
             let plan = plan_round(
                 &mut images,
                 &mut activity,
@@ -783,6 +766,25 @@ mod keeper_kernel {
             ));
             assert_eq!(activity.idle_ms(stream, now), 0);
             assert_eq!(plan.round.entries.len(), 1);
+
+            // Sampling once at round start would grant the competing ballot
+            // even though the accepted record has renewed the writer's tenure.
+            let stale_ctx = Ctx {
+                identity: repairer.identity,
+                class: IdentityClass::Repairer,
+                keeper,
+                key: [1; 32],
+                idle_ms: round_start_idle_ms,
+                below_reserve: false,
+            };
+            let (_, stale_reply, _, _) = step_logged(
+                &images[&stream],
+                stream,
+                (custody_promise, None, stale_ctx),
+                keeper,
+            )?;
+            assert!(matches!(stale_reply, KReply::Promised { .. }));
+
             let mut replayed = Images::from([(stream, original)]);
             for (stream, bytes) in plan.round.entries {
                 apply_replayed(keeper, &mut replayed, stream, Entry06::decode(bytes)?)?;

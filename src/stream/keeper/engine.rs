@@ -520,7 +520,7 @@ mod kernel_path {
             attest::{self, Chain, HistoryKeyring, RoundShare},
             chain::authenticated::StoreImage,
             checkpoint::{load_images, snapshot_bytes, snapshot_images},
-            kernel::{KReply, Life, Record},
+            kernel::{KReply, Life, Record, service_refusal},
             ledger::{LeafCoverage, LeafFill, Ledger06, may_discard},
             life::Image,
             plan::{
@@ -1136,7 +1136,9 @@ mod kernel_path {
             Request::Chain { stream, from } => {
                 let (image, genesis) = match chain_source(images.get(&stream)) {
                     Ok(source) => source,
-                    Err(refusal) => return Ok(Output::Reply(refusal.into())),
+                    Err(status) => {
+                        return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
+                    }
                 };
                 let (mut links, certified) =
                     image
@@ -1166,7 +1168,9 @@ mod kernel_path {
             Request::Leaves { stream, from, max } => {
                 let image = match live_image(images.get(&stream)) {
                     Ok(image) => image,
-                    Err(refusal) => return Ok(Output::Reply(refusal.into())),
+                    Err(status) => {
+                        return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
+                    }
                 };
                 let start = usize::try_from(from.0.saturating_sub(1)).unwrap_or(usize::MAX);
                 let leaves = committed_leaves(image)
@@ -1178,7 +1182,9 @@ mod kernel_path {
             Request::Path { stream, at, size } => {
                 let image = match path_source(images.get(&stream), at, size) {
                     Ok(image) => image,
-                    Err(refusal) => return Ok(Output::Reply(refusal.into())),
+                    Err(status) => {
+                        return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
+                    }
                 };
                 let index = (at.0 - 1) as usize;
                 let mut record = None;
@@ -1223,7 +1229,7 @@ mod kernel_path {
     fn read(image: Option<&Image>, from: Lsn, max: u32) -> io::Result<Reply> {
         let (image, floor) = match read_source(image, from) {
             Ok(source) => source,
-            Err(refusal) => return Ok(refusal.into()),
+            Err(status) => return Ok(Reply::Refused(service_refusal(status))),
         };
         let head = image.committed_cut().0;
         let ended = ended(image);

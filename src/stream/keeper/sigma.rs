@@ -58,7 +58,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_nd21() {
+    fn activity_is_monotone_and_per_stream() {
         let mut activity = ActivityImage::recovered([StreamId(1), StreamId(2)], 10);
         assert_eq!(activity.idle_ms(StreamId(1), 200), 190);
         activity.record(StreamId(1), 200, true);

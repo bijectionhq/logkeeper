@@ -169,6 +169,27 @@ pub enum KReply<P> {
     Busy,
 }
 
+/// Outcomes of keeper services that use the wire refusal envelope.
+#[cfg(not(verus_keep_ghost))]
+pub(super) enum ServiceStatus {
+    NotFound,
+    Unavailable,
+    Trimmed(Lsn),
+    AboveHead(Lsn),
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn service_refusal(status: ServiceStatus) -> crate::stream::kwire::Refusal {
+    use crate::stream::kwire::Refusal;
+
+    match status {
+        ServiceStatus::NotFound => Refusal::NotFound,
+        ServiceStatus::Unavailable => Refusal::Busy,
+        ServiceStatus::Trimmed(floor) => Refusal::Trimmed { floor },
+        ServiceStatus::AboveHead(head) => Refusal::AboveHead { head },
+    }
+}
+
 /// Apply an `Accept` by retaining `log[..start]` and installing `entries`
 /// after it. Trimming and departure also change what the shell stores.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
