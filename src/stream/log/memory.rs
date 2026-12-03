@@ -72,7 +72,8 @@ impl MemoryKeepers {
                     m.keeper,
                     Mutex::new(Keeper {
                         segments: Segments::new(m.keeper, m.zone.clone(), quiet_ms, usize::MAX)
-                            .with_identity(identity(&identities, m.keeper)),
+                            .with_identity(identity(&identities, m.keeper))
+                            .with_verifier(identities.clone()),
                         wal: Vec::new(),
                     }),
                 )
@@ -101,7 +102,8 @@ impl MemoryKeepers {
                 usize::MAX,
             )
             .with_expiry(expiry_ms)?
-            .with_identity(identity(&inner.identities, *keeper));
+            .with_identity(identity(&inner.identities, *keeper))
+            .with_verifier(inner.identities.clone());
         }
         inner.expiry_ms = expiry_ms;
         Ok(Self(Arc::new(inner)))
@@ -160,7 +162,8 @@ impl MemoryKeepers {
             )
             .with_expiry(self.0.expiry_ms)
             .expect("checked by with_expiry")
-            .with_identity(identity(&self.0.identities, keeper));
+            .with_identity(identity(&self.0.identities, keeper))
+            .with_verifier(self.0.identities.clone());
             for event in k.wal.clone() {
                 segments.replay(event, now);
             }

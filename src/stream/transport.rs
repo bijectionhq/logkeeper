@@ -994,6 +994,9 @@ impl Config {
                     // Fence replies are signed with the keeper's TLS
                     // identity, whose certificate names it (SPEC r4 §7.1).
                     identity: Some(Arc::new(identity.clone())),
+                    // A genesis's predecessor is checked against the cell
+                    // CA (SPEC r4 §3.2).
+                    verifier: Some(Arc::new(identity.identity_verifier())),
                     announce_first: self.hints.is_some(),
                 },
                 Arc::clone(&cache),

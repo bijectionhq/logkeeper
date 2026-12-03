@@ -36,8 +36,8 @@ use super::rules;
 use std::sync::Arc;
 
 use journal_contract::next::log::{
-    BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis,
-    IdentitySigner, SegmentId, Signature, SignedFenced, Signer, chain_base, chain_step, verify_signature,
+    BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Predecessor, Record, SegmentGenesis,
+    IdentitySigner, IdentityVerifier, SegmentId, Signature, SignedFenced, Signer, chain_base, chain_step, verify_signature,
 };
 
 /// The writer's signed trim (SPEC r4 §2.9): under the segment key, over
@@ -297,7 +297,10 @@ pub enum SegRefusal {
         floor: Lsn,
     },
     /// A batch whose seal does not verify under the segment key or does not
-    /// match the chain, or repair records no writer seal covers.
+    /// match the chain, repair records no writer seal covers, or a genesis
+    /// whose predecessor does not hold: a `Segment` link whose fence
+    /// certificate is not a quorum's admitting its `end` and `chain`, or a
+    /// `Root` whose basis does not admit its `through` and `chain`.
     Forged,
     /// An append or beacon to a segment this keeper dropped (keeper expiry,
     /// or `Drop` after a fence).
@@ -610,6 +613,55 @@ pub struct Segments {
     /// Without one, fence replies are unsigned and count toward no fence
     /// certificate.
     identity: Option<Arc<dyn IdentitySigner>>,
+    /// Checks the fence certificates and root bases a genesis's
+    /// predecessor carries (SPEC r4 §3.2). Without one, only a predecessor
+    /// needing no signature (`Empty`, or `create`'s empty root) is taken.
+    verifier: Option<Arc<dyn IdentityVerifier>>,
+}
+
+/// Trusts no identity: a keeper without a verifier takes no certificate.
+struct NoIdentities;
+
+impl IdentityVerifier for NoIdentities {
+    fn verify_identity(
+        &self,
+        _keeper: KeeperId,
+        _at_ms: u64,
+        _context: &[u8],
+        _message: &[u8],
+        _signature: &journal_contract::next::log::IdentitySignature,
+    ) -> bool {
+        false
+    }
+}
+
+/// SPEC r4 §3.2: whether a genesis's predecessor holds. A `Segment` link's
+/// fence certificate must be a quorum of the old members, CA-signed,
+/// whose max `accepted` is the link's `end` with its `chain`; a minority
+/// certificate never qualifies (a declared loss continues through a
+/// `Root` whose basis is `Lost`). A `Root`'s basis must admit its
+/// `through` and `chain`. The old segment's base is not in the link, so
+/// its floor is taken as 0: the quorum and the max still bind `E`.
+pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifier) -> bool {
+    match &genesis.predecessor {
+        Predecessor::Empty => true,
+        Predecessor::Segment {
+            id,
+            end,
+            members,
+            chain,
+            fence,
+            ..
+        } => fence
+            .admits_for(*id, Lsn(0), members, *end, chain, false, verifier)
+            .is_ok(),
+        Predecessor::Root {
+            through,
+            chain,
+            basis,
+            ..
+        } => basis.check(*through, chain, verifier).is_ok(),
+    }
 }
 
 /// The default keeper expiry: six hours.
@@ -655,7 +707,15 @@ impl Segments {
             slots: HashMap::new(),
             day: 0,
             identity: None,
+            verifier: None,
         }
+    }
+
+    /// Sets the verifier of the keepers' CA-bound identities this keeper
+    /// checks a genesis's predecessor with (the cell CA).
+    pub fn with_verifier(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
     }
 
     /// Sets the identity this keeper signs fence replies with: its
@@ -1362,6 +1422,15 @@ impl Segments {
         if !genesis.well_formed() {
             return refused(SegRefusal::Malformed);
         }
+        // SPEC r4 §3.2: a successor is created only over a predecessor that
+        // holds, so a forged or minority link never gets a quorum.
+        let verifier: &dyn IdentityVerifier = match &self.verifier {
+            Some(verifier) => verifier.as_ref(),
+            None => &NoIdentities,
+        };
+        if !predecessor_holds(&genesis, verifier) {
+            return refused(SegRefusal::Forged);
+        }
         // Q6(d): this keeper is a member under the zone its own certificate names.
         if !genesis
             .members
@@ -1445,7 +1514,7 @@ impl TestWriter {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use journal_contract::next::log::{DbId, DbRef, LOG_FORMAT, Member, NodeId, Predecessor};
+    use journal_contract::next::log::{DbId, DbRef, LOG_FORMAT, Member, NodeId};
 
     fn caller(key: u8) -> Caller {
         Caller {
@@ -1483,6 +1552,92 @@ mod tests {
 
     fn rec(b: &'static [u8]) -> Record {
         Record::plain(Bytes::from_static(b))
+    }
+
+    /// SPEC r4 §3.2: a keeper creates a successor only over a predecessor
+    /// that holds. A `Segment` link needs a CA-signed quorum certificate
+    /// admitting its `end` and `chain` (a forged reply, a minority, another
+    /// `end`, an impostor's key are refused); a `Root` needs a basis that
+    /// admits it (a stripped basis is refused). A keeper without a verifier
+    /// takes only predecessors that need no signature.
+    #[test]
+    fn a_keeper_refuses_a_genesis_whose_predecessor_does_not_hold() {
+        use journal_contract::next::log::{
+            EMPTY_CHAIN, FenceCertificate, RootBasis, identity::TestIdentities,
+        };
+        let ids = Arc::new(TestIdentities::new());
+        let old = genesis(1);
+        let old_id = old.id();
+        let chain = [6; 32];
+        let reply = |k: u128, accepted: u64, chain| {
+            SignedFenced::sign(&ids.issue(KeeperId(k)), old_id, Lsn(accepted), chain, 1_000).unwrap()
+        };
+        let quorum = FenceCertificate {
+            replies: vec![reply(1, 3, chain), reply(2, 3, chain)],
+        };
+        let successor = |nonce, predecessor| {
+            let mut g = genesis(nonce);
+            g.base = Lsn(4);
+            g.predecessor = predecessor;
+            g
+        };
+        let link = |end: u64, fence: FenceCertificate| Predecessor::Segment {
+            id: old_id,
+            end: Lsn(end),
+            members: old.members.clone(),
+            chain,
+            seal: None,
+            fence,
+        };
+        let create = |keeper: &mut Segments, g: SegmentGenesis| {
+            keeper.step(&caller(1), 0, SegRequest::Genesis { genesis: g }).0
+        };
+        let mut keeper = Segments::new(KeeperId(1), "a", 1000, 16).with_verifier(ids.clone());
+        let mut forged = quorum.clone();
+        forged.replies[1].signature.signature[0] ^= 1;
+        let mut minority = quorum.clone();
+        minority.replies.truncate(1);
+        let mut impostor = quorum.clone();
+        impostor.replies[1] =
+            SignedFenced::sign(&TestIdentities::untrusted(KeeperId(2), 9), old_id, Lsn(3), chain, 1_000)
+                .unwrap();
+        for (nonce, bad) in [
+            (10, link(3, forged)),
+            (11, link(3, minority)),
+            (12, link(2, quorum.clone())),
+            (13, link(3, impostor)),
+            (
+                14,
+                Predecessor::Root {
+                    digest: [0; 32],
+                    through: Lsn(3),
+                    chain,
+                    basis: RootBasis::Empty,
+                },
+            ),
+        ] {
+            let mut g = successor(nonce, bad);
+            if let Predecessor::Segment { end, .. } = &g.predecessor {
+                g.base = Lsn(end.0 + 1);
+            }
+            assert_eq!(create(&mut keeper, g), SegReply::Refused(SegRefusal::Forged), "nonce {nonce}");
+        }
+        assert_eq!(create(&mut keeper, successor(20, link(3, quorum.clone()))), SegReply::Created);
+        let mut first = genesis(21);
+        first.predecessor = Predecessor::Root {
+            digest: [0; 32],
+            through: Lsn(0),
+            chain: EMPTY_CHAIN,
+            basis: RootBasis::Empty,
+        };
+        assert_eq!(create(&mut keeper, first.clone()), SegReply::Created);
+        // No verifier: no certificate is taken; create's root still is.
+        let mut blind = Segments::new(KeeperId(1), "a", 1000, 16);
+        assert_eq!(
+            create(&mut blind, successor(30, link(3, quorum))),
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        assert_eq!(create(&mut blind, first), SegReply::Created);
     }
 
     #[test]

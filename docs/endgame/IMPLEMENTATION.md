@@ -73,6 +73,11 @@ lane plan are in git history before `fe21f682`.
     chain being the keeper's chain digest at `accepted` and `at_ms` its wall
     clock. A keeper without an identity answers unsigned, and its reply
     counts toward no certificate.
+  - A `Genesis` is refused (`Forged`) unless its predecessor holds
+    (`keeper::predecessor_holds`, SPEC r4 §3.2): a `Segment` link's fence
+    certificate is a CA-signed quorum's at its `end` and `chain`, a
+    `Root`'s basis admits it. The verifier is `Segments::with_verifier`
+    (`StoreSettings.verifier`, the keeper's `CaIdentityVerifier`).
   - Every caller must be in the database's `{cell, pool}`.
 - **Witnessed time.** `Accepted` carries the keeper's wall clock
   (`witnessed_us`). The clock is read once per decision. Nothing branches on

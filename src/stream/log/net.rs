@@ -136,6 +136,7 @@ mod tests {
             let mut settings = StoreSettings::new(m.keeper, m.zone.clone(), QUIET_MS);
             settings.capacity = 64;
             settings.identity = Some(Arc::new(identities().issue(m.keeper)));
+            settings.verifier = Some(identities());
             let keys: Arc<dyn EpochKeys> = keys.clone();
             let store = SegmentStore::open(
                 &dir.join(format!("{}", m.keeper.0)),

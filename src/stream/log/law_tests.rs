@@ -47,6 +47,24 @@ fn caller(key: u8) -> Caller {
     }
 }
 
+/// A root at `through` whose basis holds without any signature: `create`'s
+/// empty root, or a re-root of it folding `through` leaves.
+fn root_at(through: u64) -> Predecessor {
+    use journal_contract::next::log::{EMPTY_CHAIN, RootBasis, chain_fold_leaves};
+    let leaves: Vec<Digest32> = (0..through).map(|i| [i as u8; 32]).collect();
+    let basis = if through == 0 {
+        RootBasis::Empty
+    } else {
+        RootBasis::reroot(b"root", Lsn(0), EMPTY_CHAIN, RootBasis::Empty, leaves.clone())
+    };
+    Predecessor::Root {
+        digest: [0; 32],
+        through: Lsn(through),
+        chain: chain_fold_leaves(EMPTY_CHAIN, &leaves),
+        basis,
+    }
+}
+
 fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
@@ -59,12 +77,7 @@ fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
         writer_node: NodeId(1),
         segment_key: TestWriter::key(1),
         base: Lsn(base),
-        predecessor: Predecessor::Root {
-            digest: [0; 32],
-            through: Lsn(base - 1),
-            chain: Digest32::default(),
-            basis: journal_contract::next::log::RootBasis::Empty,
-        },
+        predecessor: root_at(base - 1),
         members: ["a", "b", "c"]
             .iter()
             .zip(1..)

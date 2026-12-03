@@ -134,6 +134,12 @@ is no compatibility path.
     keeper-witnessed signing time), its leaf naming the member with the
     keeper role, the signature verifying under the leaf's key, a quorum, `E` and chain equal to the max reply's.
     Otherwise `InvalidFence`.
+  - Keepers check a genesis's predecessor before creating it (SPEC r4
+    §3.2): a `Segment` link needs a quorum certificate admitting its `end`
+    and `chain`, a `Root` a basis admitting its `through` and `chain`.
+    Otherwise the genesis is refused (`Forged`; `Log` sees `Corrupted`).
+    The keeper's `StoreSettings.verifier` is the cell CA's
+    (`CaIdentityVerifier`); a keeper without one takes no certificate.
   - A minority certificate (fewer than a quorum) is admissible **only** in
     a declared loss's `RootBasis::Lost`, with its `LossEvidence`, at
     `E = base − 1` and the base chain. Every other checker requires a

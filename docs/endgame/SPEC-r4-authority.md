@@ -86,7 +86,7 @@ A genesis is created at the keepers before any head names the segment. `SegmentI
 | `masking_base` | `Lsn` | `last_masking` of the history at `base − 1`, carried from the predecessor or the root |
 | `nonce` | `u128` | Makes the id unique when two sealers prepare the same continuation |
 
-**Who may create a genesis:** any in-scope process. Keepers check only the caller's scope and the shape (`base ≥ 1`, three members in three zones, known format). Keepers never read the head, a root or a predecessor: whether a genesis is a true continuation is decided by the CAS that names it (§3.2), not by keepers.
+**Who may create a genesis:** any in-scope process. Keepers check the caller's scope, the shape (`base ≥ 1`, three members in three zones, known format) and the predecessor's evidence (§3.2, *the keeper's predecessor check*). Keepers never read the head or a root's objects: whether a genesis is *the* continuation is decided by the CAS that names it (§3.2), not by keepers.
 
 ### 2.2 Keeper state per segment
 
@@ -212,6 +212,13 @@ seal(next) = fence and recover → prepare next → CAS(head)
 | S6 | `next = Cold{R′}`: `R′` is written, with its pages and keyring. **From `Hot`:** `R′.through = E` exactly. **From `Cold{R}`** (a catalog CAS, such as a cold restore): `R′.through = R.through + n` exactly, where `n` is the number of records folded into `R′` (1 for `Restored`), with `last_masking` updated to match. The next genesis has `base = R′.through + 1` | A parked database must lose nothing and invent nothing; positions stay dense and monotone |
 | S7 | `next = End{…}`: `end = E`; for a pool move, `successor.root` is written with `through = E` | The successor pool rebuilds its head from this value alone |
 | S8 | `CAS(head, If-Match: e, next)` | **The only decision** |
+
+**The keeper's predecessor check (genesis time).** A keeper creates a segment only over a predecessor whose evidence holds, and otherwise refuses the genesis (`Forged`):
+- `Predecessor::Segment{id, end, members, chain, fence}`: `fence` is a fence certificate of `id` from a **quorum** of `members`, each reply signed by that member's CA-bound identity under a certificate that chained to the cell CA at the reply's signed time, whose max `accepted` is `end` with chain `chain`. A minority certificate never qualifies here, even for an empty segment: a declared loss continues through a root (§3.3), not a segment link.
+- `Predecessor::Root{through, chain, basis}`: `basis` (a `RootBasis`: create's empty root, a park's quorum certificate, a declared loss's minority certificate with its evidence, a re-root's previous root and folded leaves, or a fork's parent root) admits `through` and `chain`.
+- `Predecessor::Empty` needs nothing.
+
+So a sealer that skipped or forged its fence cannot get a successor onto a quorum, and S5 holds at the keepers, not only at the writer. The keeper does not know the old segment's base, so it bounds the replies from below by 0; the quorum and the max still bind `E`. The successor's writer checks the rest (the seal at `E`, and no signed commit above `E` on a quorum).
 
 **After the CAS.**
 - **The winner** with `next = Hot{S′, w′}` tells `w′`. `w′` reads the head and only then appends (the writer rule, §2.3).

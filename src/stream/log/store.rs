@@ -59,6 +59,10 @@ pub struct StoreSettings {
     /// replies. `None` leaves them unsigned (they then count toward no
     /// fence certificate).
     pub identity: Option<Arc<dyn super::identity::IdentitySigner>>,
+    /// Checks a genesis's predecessor (its fence certificate or root basis)
+    /// against the cell CA. `None` takes only predecessors needing no
+    /// signature.
+    pub verifier: Option<Arc<dyn super::identity::IdentityVerifier>>,
     /// Store no record before the keeper's hint is published
     /// ([`SegmentStore::announce`]): set whenever the keeper advertises,
     /// so the cell-wide forget knows of every keeper that may hold a day
@@ -75,6 +79,7 @@ impl StoreSettings {
             capacity: 1 << 20,
             expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
             identity: None,
+            verifier: None,
             announce_first: false,
         }
     }
@@ -89,6 +94,7 @@ impl std::fmt::Debug for StoreSettings {
             .field("capacity", &self.capacity)
             .field("expiry_ms", &self.expiry_ms)
             .field("identity", &self.identity.as_ref().map(|i| i.keeper()))
+            .field("verifier", &self.verifier.is_some())
             .field("announce_first", &self.announce_first)
             .finish()
     }
@@ -283,6 +289,9 @@ impl SegmentStore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if let Some(identity) = &settings.identity {
             segments = segments.with_identity(Arc::clone(identity));
+        }
+        if let Some(verifier) = &settings.verifier {
+            segments = segments.with_verifier(Arc::clone(verifier));
         }
         let fresh = bytes.is_empty();
         if fresh {
