@@ -17,10 +17,11 @@ use tokio::time::Instant;
 
 use crate::stream::{
     keeper::kernel::{KReply, KRequest, Record},
-    kwire::{Refusal, Reply, Request, Transport},
+    kwire::{Reply, Request, Transport},
     proposer::{
         driver::RPC_TIMEOUT,
         holder::Holder,
+        kernel_service_refusal,
         outcome::Failure,
         seal::{Effects, RoundEvent},
         ticket::{matches_ticket, next_ticket},
@@ -90,10 +91,10 @@ impl KernelCalls {
             self.tickets.remove(&keeper);
             return Some(match reply {
                 Some(Reply::Kernel { kernel, .. }) => RoundEvent::Reply(keeper, kernel),
-                Some(Reply::Refused(Refusal::Unauthorized)) => {
-                    RoundEvent::Reply(keeper, KReply::Unauthorized)
-                }
-                Some(Reply::Refused(Refusal::NotFound)) => RoundEvent::Reply(keeper, KReply::Gone),
+                Some(Reply::Refused(refusal)) => kernel_service_refusal(refusal)
+                    .map_or(RoundEvent::Expired(keeper), |reply| {
+                        RoundEvent::Reply(keeper, reply)
+                    }),
                 _ => RoundEvent::Expired(keeper),
             });
         }
@@ -258,8 +259,7 @@ async fn one(
     let request = Request::kernel(stream, kernel);
     match tokio::time::timeout(RPC_TIMEOUT, transport.call(keeper, request)).await {
         Ok(Ok(Reply::Kernel { kernel, .. })) => Some(kernel),
-        Ok(Ok(Reply::Refused(Refusal::NotFound))) => Some(KReply::Gone),
-        Ok(Ok(Reply::Refused(Refusal::Unauthorized))) => Some(KReply::Unauthorized),
+        Ok(Ok(Reply::Refused(refusal))) => kernel_service_refusal(refusal),
         _ => None,
     }
 }
@@ -270,7 +270,8 @@ pub(in crate::stream) fn contract_error(failure: Failure) -> JournalError {
             current: Epoch(ballot.epoch),
             tenure: ballot.tenure,
         },
-        Failure::Active { .. } | Failure::Unavailable => JournalError::Unavailable,
+        Failure::Active { quiet_ms } => JournalError::Active { quiet_ms },
+        Failure::Unavailable => JournalError::Unavailable,
         Failure::Unauthorized => JournalError::Unauthorized,
         Failure::Ended { size } => JournalError::Ended { size },
         Failure::Conflict { head } => JournalError::Conflict { head },

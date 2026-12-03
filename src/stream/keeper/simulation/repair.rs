@@ -772,7 +772,9 @@ pub(super) mod takeover {
                     newer,
                     KRequest::Promise { b: newer, guard }
                 ),
-                KReply::Busy
+                KReply::Active {
+                    quiet_ms: writer_quiet
+                }
             );
             assert!(matches!(
                 copy.step(

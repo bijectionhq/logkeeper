@@ -354,6 +354,13 @@ verus! {
             || idle_ms >= quiet_ms
     }
 
+    pub open spec fn spec_guard_refusal_ms(b: Ballot, guard: Guard, quiet_ms: u64) -> u64 {
+        match (b.tenure, guard) {
+            (Tenure::Writer, Guard::Quiet { ms }) => ms,
+            _ => quiet_ms,
+        }
+    }
+
     pub open spec fn spec_promise_admits(promised: Option<Ballot>, b: Ballot, guard: Option<u64>, ctx: Ctx, quiet_ms: u64) -> bool {
         spec_authorized(ctx, b) && spec_fence_admits(promised, b) && spec_guard_admits(promised, b, guard, ctx.idle_ms, quiet_ms)
     }
@@ -545,7 +552,7 @@ fn ballot_refusal<P>(promised: Option<Ballot>, b: Ballot, ctx: Ctx) -> Option<KR
     if !spec_authorized(ctx, b) { Some(KReply::<P>::Unauthorized) }
     else if !spec_fence_admits(promised, b) { Some(KReply::<P>::Fenced { promised }) }
     else if !spec_guard_admits(promised, b, spec_guard_duration(guard), ctx.idle_ms, quiet_ms) {
-        if b.tenure == Tenure::Writer { Some(KReply::<P>::Busy) } else { Some(KReply::<P>::Active { quiet_ms }) }
+        Some(KReply::<P>::Active { quiet_ms: spec_guard_refusal_ms(b, guard, quiet_ms) })
     }
     else { None }
     ),
@@ -562,9 +569,12 @@ fn promise_refusal<P>(
     } else if !fence_admits(promised, b) {
         Some(KReply::Fenced { promised })
     } else if !guard_admits(promised, b, guard, ctx.idle_ms, quiet_ms) {
-        Some(match b.tenure {
-            Tenure::Writer => KReply::Busy,
-            Tenure::Custody => KReply::Active { quiet_ms },
+        let reported_quiet_ms = match (b.tenure, guard) {
+            (Tenure::Writer, Guard::Quiet { ms }) => ms,
+            _ => quiet_ms,
+        };
+        Some(KReply::Active {
+            quiet_ms: reported_quiet_ms,
         })
     } else {
         None
@@ -925,8 +935,9 @@ mod rules {
             if !spec_authorized(ctx, b) { spec_unchanged(KReply::Unauthorized) }
             else if !spec_fence_admits(state.promised, b) { spec_unchanged(KReply::Fenced { promised: state.promised }) }
             else if !spec_guard_admits(state.promised, b, spec_guard_duration(guard), ctx.idle_ms, state.genesis.params.quiet_ms) {
-                if b.tenure == Tenure::Writer { spec_unchanged(KReply::Busy) }
-                else { spec_unchanged(KReply::Active { quiet_ms: state.genesis.params.quiet_ms }) }
+                spec_unchanged(KReply::Active {
+                    quiet_ms: spec_guard_refusal_ms(b, guard, state.genesis.params.quiet_ms),
+                })
             } else {
                 (Delta::Promise(b), KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
             }
@@ -941,10 +952,11 @@ mod rules {
         }
 
         // KK13. Removing the guard changes only a refusal that leaves the copy untouched.
-        spec fn guard_erases<P>(state: Sigma, b: Ballot, ctx: Ctx, len: u64, out: Step<P>) -> bool {
+        spec fn guard_erases<P>(state: Sigma, b: Ballot, guard: Guard, ctx: Ctx, len: u64, out: Step<P>) -> bool {
             out == unguarded_promise(state, b, ctx, len)
-                || (if b.tenure == Tenure::Writer { out == spec_unchanged(KReply::Busy) }
-                    else { out == spec_unchanged(KReply::Active { quiet_ms: state.genesis.params.quiet_ms }) })
+                || out == spec_unchanged(KReply::Active {
+                    quiet_ms: spec_guard_refusal_ms(b, guard, state.genesis.params.quiet_ms),
+                })
         }
 
         spec fn spec_live_step<P, L: StepLog<P>>(state: Sigma, log: &L, req: KRequest<P>, ctx: Ctx, out: Step<P>) -> bool {
@@ -952,7 +964,7 @@ mod rules {
                 KRequest::Join { genesis, role } => out == spec_join(Life::Live(state), log, genesis, role, ctx),
                 KRequest::Promise { b, guard } => {
                     out == spec_promise(state, b, guard, ctx, log.history().len() as u64)
-                        && guard_erases(state, b, ctx, log.history().len() as u64, out)
+                        && guard_erases(state, b, guard, ctx, log.history().len() as u64, out)
                         && (out.0 is Promise && state.promised.is_some() ==> state.promised.unwrap().epoch <= b.epoch)
                         && (out.0 is Promise && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
                             ==> spec_same_ballot(state.promised.unwrap(), b))
@@ -1121,7 +1133,7 @@ mod rules {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures
-            out == spec_promise(*state, b, guard, ctx, len) && guard_erases(*state, b, ctx, len, out),
+            out == spec_promise(*state, b, guard, ctx, len) && guard_erases(*state, b, guard, ctx, len, out),
             out.2 == spec_promise_admits(state.promised, b, spec_guard_duration(guard), ctx, state.genesis.params.quiet_ms),
             out.2 ==> out.0 == Delta::<P>::Promise(b) && out.1 == (KReply::<P>::Promised {
                 synced: state.synced, len, cut: state.cut, floor: state.floor,
@@ -2437,7 +2449,10 @@ mod transition {
                     Ctx { idle_ms, ..writer },
                 )
             };
-            assert_eq!(invoke(next, Guard::Quiet { ms: 100 }, 99).1, KReply::Busy);
+            assert_eq!(
+                invoke(next, Guard::Quiet { ms: 100 }, 99),
+                (Delta::None, KReply::Active { quiet_ms: 100 }, false),
+            );
             assert_eq!(
                 invoke(next, Guard::Quiet { ms: 100 }, 100).0,
                 Delta::Promise(next)
@@ -2450,13 +2465,14 @@ mod transition {
         }
 
         #[test]
-        fn genesis_quiet_period_caps_a_guarded_writer_wait() {
+        fn writer_activity_reports_the_requested_interval_under_the_genesis_ceiling() {
             let old = ballot(1, Tenure::Writer);
             let next = ballot(2, Tenure::Writer);
             let current = state(Some(old), None, 0);
             let log: &[TestEntry] = &[];
             let writer = ctx(IdentityClass::Writer);
-            let guard = Guard::Quiet { ms: u64::MAX };
+            let requested = QUIET_MIN_MS * 2;
+            let guard = Guard::Quiet { ms: requested };
             let invoke = |idle_ms| {
                 step(
                     &current,
@@ -2465,7 +2481,16 @@ mod transition {
                     Ctx { idle_ms, ..writer },
                 )
             };
-            assert_eq!(invoke(QUIET_MIN_MS - 1), (Delta::None, KReply::Busy, false));
+            assert_eq!(
+                invoke(QUIET_MIN_MS - 1),
+                (
+                    Delta::None,
+                    KReply::Active {
+                        quiet_ms: requested
+                    },
+                    false
+                )
+            );
             assert_eq!(invoke(QUIET_MIN_MS).0, Delta::Promise(next));
         }
 

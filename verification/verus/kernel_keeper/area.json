@@ -375,6 +375,24 @@
       ],
       "min_verified_functions": 0
     },
+    "writer-quiet-refusal-duration": {
+      "defect": "A guarded Writer quiet refusal reports the genesis interval.",
+      "mutate": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "find": "quiet_ms: reported_quiet_ms,",
+          "replace": "quiet_ms,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/keeper/kernel.rs",
+          "function": "promise_refusal",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
     "step-departed-reply": {
       "defect": "A departed keeper answers Gone on non-Join requests.",
       "mutate": [

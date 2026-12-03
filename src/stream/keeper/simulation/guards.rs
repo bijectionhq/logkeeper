@@ -831,7 +831,7 @@ fn seeded_next_guard_retains_an_active_writer() {
             history
                 .call(&challenger, 2, Mut::Seal(Epoch(2), guard))
                 .await,
-            Err(JournalError::Unavailable),
+            Err(JournalError::Active { quiet_ms: guard_ms }),
         );
         let Ok(NextValue::View(before)) = history
             .call(&writer, 1, Obs::Head(Mode::Linearizable))
@@ -846,7 +846,7 @@ fn seeded_next_guard_retains_an_active_writer() {
             history
                 .call(&challenger, 2, Mut::Seal(Epoch(2), guard))
                 .await,
-            Err(JournalError::Unavailable),
+            Err(JournalError::Active { quiet_ms: guard_ms }),
         );
         super::advance_next_clock(Duration::from_millis(quiet_ms.div_ceil(2) + 1)).await;
         assert_eq!(

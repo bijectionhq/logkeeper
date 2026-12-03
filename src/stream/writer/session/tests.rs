@@ -523,12 +523,11 @@ async fn quiet_writer_seal_can_retry_the_same_ballot_without_a_guard() {
         Ok(Lsn(1))
     );
     let candidate = cluster.journal(PRINCIPAL).unwrap();
-    let guard = Guard::Quiet {
-        ms: cluster.params().quiet_ms,
-    };
+    let quiet_ms = cluster.params().quiet_ms * 2;
+    let guard = Guard::Quiet { ms: quiet_ms };
     assert_eq!(
         candidate.seal(stream, SECOND, guard).await,
-        Err(JournalError::Unavailable)
+        Err(JournalError::Active { quiet_ms }),
     );
     assert!(writer.head(stream, Mode::Linearizable).await.unwrap().mine);
     assert_eq!(

@@ -509,7 +509,7 @@ impl Cluster {
                 .await
             {
                 Ok(_) => break,
-                Err(JournalError::Unavailable)
+                Err(JournalError::Unavailable | JournalError::Active { .. })
                     if tenure == Tenure::Custody && tokio::time::Instant::now() < retry_until =>
                 {
                     tokio::time::sleep(Duration::from_millis(25)).await;
