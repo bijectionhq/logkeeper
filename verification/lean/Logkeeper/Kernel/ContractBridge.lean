@@ -2514,6 +2514,38 @@ private theorem projected_trim_success (limits : Logkeeper.Contract.Limits) (ses
     simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
   exact Logkeeper.Contract.trim_admitted (by simp [Logkeeper.Contract.Spec.decideTrim, canWrite, holds, within])
 
+/-- A published prefix through the Holder's own Seal projects its exact
+ballot, even while later issued entries are still awaiting publication. -/
+theorem holder_cut_projection [PayloadSize Logkeeper.Contract.Bytes] {g : Genesis}
+    {s : System Logkeeper.Contract.Bytes}
+    {ballot : Ballot} {machine : Holder.State Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) (held : HolderAt g s ballot machine)
+    (publishedOwnSeal : machine.sealCut ≤ Holder.published machine) :
+    let history := machine.issued.take (Holder.published machine)
+    Committed g s history ∧ (projectLive s history machine.floor).sealed = some (ballot.epoch, holder ballot) := by
+  obtain ⟨fits, publication⟩ := held.published_cut
+  obtain ⟨seed, installed, exactLength, _⟩ := held.seed
+  obtain ⟨rest, log, _⟩ := issued_seed_tail reached installed
+  have seeded : seed <+: machine.issued := by
+    rw [← held.publication.issued, log]
+    exact List.prefix_append _ rest
+  let history := machine.issued.take (Holder.published machine)
+  have takePrefix : history <+: machine.issued := List.take_prefix _ _
+  have through : seed <+: history :=
+    List.prefix_of_prefix_length_le seeded takePrefix (by
+      rw [← exactLength]
+      simpa [history, List.length_take, Nat.min_eq_left fits] using publishedOwnSeal)
+  have belongs : history <+: s.issued machine.ballot := by
+    rw [held.publication.issued]
+    exact takePrefix
+  obtain ⟨adopted, latest⟩ := latest_seal_of_seeded_prefix reached installed through belongs
+  have binds : (ownSeal machine.ballot adopted).isSeal machine.ballot = true := by simp [ownSeal, Link.isSeal]
+  refine ⟨publication, ?_⟩
+  change projectSeal s history = some (ballot.epoch, holder ballot)
+  rw [← held.ballot]
+  exact projectSeal_exact reached machine.ballot.epoch (records adopted).length
+    machine.ballot.proposal machine.ballot.tenure latest installed binds
+
 /-- A published trim advances just the projected floor under the same
 confirmed writer, even after the history has reached its terminal size. -/
 theorem projected_trim_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
@@ -2555,6 +2587,57 @@ theorem projected_uncertain_trim_ordinary (x : Logkeeper.Contract.Observed)
     rw [result] at uncertain
     simp [Logkeeper.Contract.ordinary, whole, op, result, uncertain, projection, success,
       Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
+
+/-- A floor-advancing Trim receipt set supplies the ordinary transition
+for both an acknowledged and a reply-lost call at the Holder's published prefix. -/
+theorem projected_applied_holder_trim_ordinary [PayloadSize Logkeeper.Contract.Bytes] {g : Genesis}
+    {state : ImplState Logkeeper.Contract.Bytes}
+    (reached : Reachable g (abs state)) {ballot : Ballot} {machine : Holder.State Logkeeper.Contract.Bytes}
+    (held : HolderAt g (abs state) ballot machine) (publishedOwnSeal : machine.sealCut ≤ Holder.published machine)
+    (through : Lsn) (replies : List (KeeperId × Lsn))
+    (matched : (HolderLocalEvent.trimmed through replies).enabled state machine)
+    (advanced : machine.floor < (Holder.applyTrim machine through replies).floor)
+    (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (projection : frame.before.state.stream = .live
+      (projectLive (abs state) (machine.issued.take (Holder.published machine)) machine.floor))
+    (requester : frame.work.call.session.holder = holder ballot) (authorized : frame.work.call.session.authorized = true)
+    (op : frame.work.call.op = .mut (.trim ballot.epoch through))
+    (result : frame.work.call.result = .ok .unit ∨ frame.work.call.result.unknown = true)
+    (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live (projectLive (abs state) (machine.issued.take (Holder.published machine))
+        (Holder.applyTrim machine through replies).floor)})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  let history := machine.issued.take (Holder.published machine)
+  let live := projectLive (abs state) history machine.floor
+  obtain ⟨_, active⟩ := holder_cut_projection reached held publishedOwnSeal
+  have fields : machine.ballot.tenure = .writer ∧ through ≤ (cutOf machine.issued (Holder.published machine)).1 := by
+    unfold Holder.applyTrim at advanced
+    dsimp only at advanced
+    split at advanced
+    · rename_i admitted
+      have beforeVotes := (Bool.and_eq_true_iff.mp admitted).1
+      obtain ⟨canWrite, within⟩ := Bool.and_eq_true_iff.mp beforeVotes
+      have writerFlag := (Bool.and_eq_true_iff.mp canWrite).2
+      have writer : machine.ballot.tenure = .writer := by
+        cases owner : machine.ballot.tenure with
+        | writer => rfl
+        | custody => simp [owner] at writerFlag
+      exact ⟨writer, of_decide_eq_true within⟩
+    · exact False.elim (Nat.lt_irrefl _ advanced)
+  have writer : ballot.tenure = .writer := held.ballot ▸ fields.1
+  have within : through ≤ live.head := by
+    simpa [live, history, cutOf, projectLive, Logkeeper.Contract.Live.head, records_projection_length] using fields.2
+  have exactFloor := (holder_trim_durable_quorum reached machine through replies matched advanced).1
+  have projectedAfter : frame.after.state = {frame.before.state with
+      stream := .live {live with floor := max live.floor (through + 1)}} := by
+    rw [after, exactFloor]
+    rfl
+  rcases result with returned | uncertain
+  · exact projected_trim_ordinary x frame live ballot through projection active writer requester authorized within
+      op returned whole projectedAfter outsideAdoption
+  · exact projected_uncertain_trim_ordinary x frame live ballot through projection active writer requester
+      authorized within op uncertain whole projectedAfter outsideAdoption
 
 /-- An inherited trim uses its issuing Writer and changes only the
 floor while the adopting Seal is pending. -/

@@ -2021,17 +2021,27 @@ structure HolderAt (g : Genesis) (kernel : System Payload) (b : Ballot) (holder 
   publishedFits : ∀ keeper, (holder.lanes keeper).published ≤ holder.issued.length
 
 omit [DecidableEq Payload] [PayloadSize Payload] in
+/-- The published index selects a committed prefix of the actual issue queue. -/
+theorem HolderAt.published_cut {g : Genesis} {kernel : System Payload} {b : Ballot}
+    {holder : Holder.State Payload} (evidence : HolderAt g kernel b holder) :
+    Holder.published holder ≤ holder.issued.length ∧
+      Committed g kernel (holder.issued.take (Holder.published holder)) := by
+  have chosen := Holder.published_le_chosen holder
+  have fits := Nat.le_trans chosen (chosen_within_issued holder evidence.inheritedFits)
+  obtain ⟨winner, _, published⟩ :=
+    holder_chosen_committed evidence.publication.toHolderEvidence fits chosen
+  exact ⟨fits, ⟨winner, published⟩⟩
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
 /-- When a Holder has finished publishing its issue queue, the published
 index identifies that entire committed history. -/
 theorem HolderAt.complete_publication {g : Genesis} {kernel : System Payload} {b : Ballot}
     {holder : Holder.State Payload} (evidence : HolderAt g kernel b holder)
     (ready : holder.issued.length ≤ Holder.published holder) :
     Holder.published holder = holder.issued.length ∧ Committed g kernel holder.issued := by
-  have fits := Nat.le_trans (Holder.published_le_chosen holder) (chosen_within_issued holder evidence.inheritedFits)
-  have chosen := Nat.le_trans ready (Holder.published_le_chosen holder)
-  obtain ⟨winner, _, published⟩ := holder_chosen_committed evidence.publication.toHolderEvidence
-    (Nat.le_refl holder.issued.length) chosen
-  exact ⟨Nat.le_antisymm fits ready, ⟨winner, by simpa using published⟩⟩
+  obtain ⟨fits, published⟩ := evidence.published_cut
+  have exactCut := Nat.le_antisymm fits ready
+  exact ⟨exactCut, by simpa [exactCut] using published⟩
 
 /-- Admission rejects overlap with the inherited epochs. A new append at the
 end of the issue queue also begins at or after the first own LSN. -/
