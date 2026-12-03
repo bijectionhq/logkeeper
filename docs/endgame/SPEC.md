@@ -38,7 +38,7 @@ The process record (proposals, critiques, red team) is in `drafts/unified/`.
 - *Activate*: the one composition that wakes, fails over, moves or drains a database (section 5.1).
 - *Storage domain*: the unit of object and key isolation. Objects, the KMS key and the task-role grants are all per domain. A pool belongs to one domain.
 - *Steward*: the certificate role a custody claimer holds. It may seal, extend onto new members and release, and never append data or change scopes.
-- *GC root*: anything that keeps an object alive: the head root, the recovery roots (K = 2), reader sessions, `Hold` records, durable `Fork` roots, and every root announced within the database's `history_window` (O7). The window only extends lifetimes, so it adds no safety obligation.
+- *GC root*: anything that keeps an object alive: the head root, the recovery roots (K = 2), reader sessions, `Hold` records, and durable `Fork` roots. The history window (O7) adds no GC root: it is version retention inside the current files (§5.9).
 - *Register*: one linearizable compare-and-set cell (P4). Either a table item or a register object.
 
 **Not in this file.** Laws already proved, gates, and implementation detail stay in the README and the annexes, read through `SPEC` §16.2 and through section 9 here.
@@ -487,19 +487,21 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 ### 5.9 Restore and declared-loss salvage
 
-**Restore** to a position or a system time (O7, R-COMPLETENESS-4). A target `p` (or the newest committed position at or before a system time) is admitted when `p` lies within the database's `history_window` or is covered by a `Hold`. The restore forks at `r`, the newest retained root at or before `p` (every root announced within the window is a GC root, so one exists), and the successor's first step replays the archived log of `inc` over `(r, p]` before it is served. `read(range)` below the keeper floor falls through to the archive (P1, CONTRACT §6), so the replay never depends on the keepers' retention. **Erasure reaches history:** the replay re-applies every `Erase` committed in `inc` after `p`, so a restore never resurrects erased data. The successor's genesis records the fork at `r`; `p` is in the `Restoring` record and in the successor's first record.
+**Restore** to a position or a system time (O7, R-COMPLETENESS-4). **HELD: the mechanism below is pending engine confirmation; the product decision (window defaults) is not.**
+
+**The history law.** RTDB storage is bitemporal, and compaction keeps every row version whose system-time end is newer than `now − history_window`. The current root read through `with_system_time_cap(t_c)` therefore answers every cut `c` with `t_c ≥ floor = now − history_window`. Restore and fork at `c` are a fork whose basis is (current root, cap `t_c`): no archive replay, no retained old roots, no `Hold`, and the parent is not woken for history. Erasure needs nothing extra: an `Erase` purges every version of the row through ordinary compaction within `δ_e`, so no copy survives in the window.
 
 | Step | Operation | Safe by |
 | --- | --- | --- |
-| 0 | Check that `p` is within `history_window` or under a `Hold`, and pick `r`, the newest retained root ≤ `p`. Otherwise refuse `basis-retired` before any write | Read only |
-| 1 | P4 `put_if(name#n: Live(inc) → Restoring{from: inc, to: inc', cut: r, at: p})`, and arm the lifecycle item. `inc'` is chosen here | R7. A competing drop or restore fails the CAS |
-| 2 | Fork `inc → inc'` at `r` (5.7, fork steps 1–3, then the genesis). Idempotent: the genesis is a function of the `Fork` record. No separate `Creating` state: `Restoring.to` binds `inc'`. The holder of `inc'` replays `inc`'s archived records `(r, p]`, plus every later `Erase`, and announces before it serves | L1, L2 |
+| 0 | Check `t_c ≥ history_floor` of `inc` (or a `Hold`'s named snapshot). Otherwise refuse `basis-retired` before any write | Read only |
+| 1 | P4 `put_if(name#n: Live(inc) → Restoring{from: inc, to: inc', cut: c})`, and arm the lifecycle item. `inc'` is chosen here | R7. A competing drop or restore fails the CAS |
+| 2 | Fork `inc → inc'` with basis (current root, cap `t_c`) (5.7, fork steps 1–3, then the genesis). Idempotent: the genesis is a function of the `Fork` record. No separate `Creating` state: `Restoring.to` binds `inc'`. The child's compaction materializes the capped image | L1, L2 |
 | 3 | Holder of `inc`, after a consistent read of `Restoring{from: inc}`: P1 `end(dispose = true)` | R5 |
 | 4 | P4 `put_if(Restoring{…} → Live(inc'))` | T7 |
 
-Requests by name during the restore are refused retryably. Disposal of `inc` follows 5.8, steps 4–7, and keeps whatever `inc'` reaches, because `inc'` is a descendant that is not disposed.
+**Held until the engine confirms:** every piece of fold state at `c` is versioned by system time (rows, deletes, schema, custody groups, receipts, `FoldMeta`), and compaction keeps versions for the whole window. A piece that is not versioned gets versioning or a stated limit, not an archive dependency.
 
-Restore granularity is therefore any committed position within the history window, and any `Hold` further back (section 8, limit 12).
+Requests by name during the restore are refused retryably. Disposal of `inc` follows 5.8, steps 4–7, and keeps whatever `inc'` reaches, because `inc'` is a descendant that is not disposed.
 
 **Declared-loss salvage** (R-COMPLETENESS-5). When a segment loses its majority before archive or extend, the owner declares the loss (an owner step under EG23, `README:208`). Salvage (LK `Attest/Salvage.lean:109`) builds `inc''` with a `Lineage` record (RT `rust/crates/types/src/kernel.rs:297-300`). The name moves through the same state: `Live(inc) → Restoring{from: inc, to: inc'', cut, lost: evidence}`, precondition the `Lineage` record in `inc''`'s genesis. Step 3 is replaced by a best-effort `end` on `inc` that the lifecycle item retries, because a log with no majority cannot accept `End`. If `inc`'s keepers ever return, that `end` fences any old holder. Writes acknowledged on `inc` after the declared cut are lost; that is what the owner declared. Clients see `Gone` on old tokens and cursors (XC7).
 
@@ -633,9 +635,8 @@ Columns: **C** commits on awake databases; **R** reads; **F** failover; **W** wa
 | `q_W` (keeper-local) | Minimum quiet before a claim on a tenure that is not released; spacing of such takeovers | Safety, keeper-local, **a genesis parameter ≥ `Q_cell`**, with `Q_cell ≥ Λ/(1−ρ)` a deploy gate | No longer claimer-chosen |
 | `T_cert` | How long a removed node can still claim in its old pool; how long nodes serve through a CA outage | Exposure and liveness | — |
 | Collection grace | How long a root stays readable after it stops being current, and how long a new object is protected before any root names it. Reads end by `s0 + grace/2` or lease | Safety under A-clock; config floor `grace ≥ 4 × flush_max_age + 60 s` (the job lease), refused at startup otherwise | New (replaces per-read sessions) |
-| `H_arch` | When LK may forget an ended log's archive; at least RT's deletion and erasure horizon, and at least `W_max` plus a margin | Retention, guarded by `End` | New |
-| Archive retention of a live log | LK never forgets archived records of a live log younger than `W_max` plus a margin, so a restore's replay always finds them | Retention | New (O7) |
-| `history_window` | Per database, ≤ `W_max` = 35 days: roots announced within it are GC roots, and restore admits any position within it | Policy; extends lifetimes only | New (O7) |
+| `H_arch` | When LK may forget an ended log's archive; at least RT's deletion and erasure horizon | Retention, guarded by `End` | New |
+| `history_window` | Per database, ≤ `W_max` = 35 days, a folded fact: compaction keeps row versions superseded within it, and restore and as-of reads admit any cut within it. **Held** with §5.9 | Policy; extends version lifetimes only | New (O7) |
 | ~~Object-loglet version guard~~ | — | — | Deferred with the loglet |
 
 Everything else is liveness or policy and decides nothing: `w_serve`, deadline `due`, member `expires_at`, the drain rate, `T_lifecycle`, `T_detach`, `D_destroy`, `quarantine_TTL_max`, the format-floor wait, ingress backoff and `k`.
@@ -655,7 +656,7 @@ Everything else is liveness or policy and decides nothing: `w_serve`, deadline `
 9. **After a membership change, cold ingress caches misroute once.** That costs one `Redirect`.
 10. **Custody work after a keeper loss grows with the number of parked heads.** Its window is a measured control (5.11).
 11. **A move across storage domains is a copy** whose cost grows with data size.
-12. **Restore is bounded by the history window.** Any committed position within the database's `history_window` (default 7 days, 1 day on a free tier, at most `W_max` = 35 days), plus named snapshots held by `Hold`s. The window costs storage: every root announced within it, and the archived log behind it, is retained.
+12. **Restore is bounded by the history window.** Any cut whose system time is within the database's `history_window` (default 7 days, 1 day on a free tier, at most `W_max` = 35 days), plus named snapshots held by `Hold`s. The window costs storage: row versions superseded within it are kept by compaction.
 13. **Keys are the single irreversible store.** A wrongful `destroy` cannot be undone. The destroy delay and drills reduce, and do not remove, that exposure.
 14. **No rollback below a format floor.** Once a database has appended `FormatFloor{v}`, nodes that cannot read `v` never serve it.
 15. **Forks delay a dropped parent's disposal and erasure** by up to one child wake per descendant.
