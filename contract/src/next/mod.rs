@@ -16,6 +16,7 @@ use std::{fmt, time::Duration};
 
 pub use crate::{BoxFuture, Epoch, Lsn, MAX_APPEND_RECORDS, StreamId};
 
+pub mod log;
 mod reference;
 mod storage;
 mod tenure;

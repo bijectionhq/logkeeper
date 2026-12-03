@@ -1,0 +1,570 @@
+//! Conformance for the log contract (`crate::next::log`, SPEC r4 §2 to §4).
+//!
+//! Every check runs against a [`LogHarness`]: a source of handles that act
+//! as distinct node keys of one `{cell, pool}`, plus one handle outside it.
+//! Logkeeper runs the suite over its `Log` on in-process keepers; the
+//! contract runs it over `MemoryLog`. Faults that only keepers can have
+//! (partial fences, minority fences, lost beacons) are tested by Logkeeper.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use crate::next::log::{DbRef, Head, LogApi, LogError, Lsn, Next, Predecessor, Record, Versioned};
+
+/// A source of handles for one world.
+pub trait LogHarness {
+    type Log: LogApi + 'static;
+
+    /// A handle acting as node `n` (a distinct key per `n`) in the scope.
+    fn node(&self, n: u8) -> Self::Log;
+    /// A handle whose certificate names another pool.
+    fn outsider(&self) -> Self::Log;
+    /// A database in the scope, distinct per `n`.
+    fn db(&self, n: u128) -> DbRef;
+    /// Writer silence `q` of this world.
+    fn quiet(&self) -> Duration;
+    /// The key digest of node `n`.
+    fn key(&self, n: u8) -> [u8; 32];
+}
+
+/// Runs every check.
+pub async fn run<H: LogHarness>(harness: &H) {
+    create_is_create_only(harness).await;
+    wake_append_query_read(harness).await;
+    seal_from_a_stale_version_conflicts(harness).await;
+    concurrent_seals_one_wins(harness).await;
+    park_requires_through_equal_end(harness).await;
+    fence_is_seen_by_query(harness).await;
+    end_is_terminal(harness).await;
+    non_writer_fence_waits_for_silence(harness).await;
+    outsiders_are_refused(harness).await;
+    masking_survives_parking(harness).await;
+}
+
+fn record(bytes: &'static [u8]) -> Record {
+    Record::plain(Bytes::from_static(bytes))
+}
+
+fn hot(head: &Versioned<Head>) -> crate::next::log::SegmentRef {
+    match &head.value {
+        Head::Hot { segment, .. } => segment.clone(),
+        other => panic!("expected a hot head, got {other:?}"),
+    }
+}
+
+/// `create` writes `Cold{root, through: 0}` once; a second create refuses.
+pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(100);
+    let created = log.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    assert!(matches!(
+        &created.value,
+        Head::Cold {
+            through: Lsn(0),
+            last_masking: Lsn(0),
+            ..
+        }
+    ));
+    assert_eq!(log.head(&db).await.unwrap(), Some(created.clone()));
+    assert_eq!(
+        harness
+            .node(2)
+            .create(&db, Bytes::from_static(b"other"))
+            .await,
+        Err(LogError::Exists)
+    );
+    let unknown = harness.db(101);
+    assert_eq!(log.head(&unknown).await.unwrap(), None);
+}
+
+/// Wake, append, query, read; a re-wake continues the positions.
+pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(110);
+    let cold = log.create(&db, Bytes::from_static(b"r0")).await.unwrap();
+    let head = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(head.version > cold.version);
+    let segment = hot(&head);
+    assert_eq!(segment.genesis.base, Lsn(1));
+    assert!(matches!(
+        segment.genesis.predecessor,
+        Predecessor::Root {
+            through: Lsn(0),
+            ..
+        }
+    ));
+    assert_eq!(
+        log.append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
+            .await,
+        Ok(Lsn(2))
+    );
+    assert_eq!(
+        log.append(&segment, Lsn(5), vec![record(b"x")]).await,
+        Err(LogError::Gap { accepted: Lsn(2) })
+    );
+    assert_eq!(
+        log.append(&segment, Lsn(3), vec![record(b"c")]).await,
+        Ok(Lsn(3))
+    );
+    let query = log.query(&segment).await.unwrap();
+    assert!(!query.fenced);
+    assert_eq!(query.target, Lsn(3));
+    assert!(query.committed());
+    let page = log.read(&segment, Lsn(2), 10).await.unwrap();
+    assert_eq!(
+        page.records
+            .iter()
+            .map(|(at, r)| (at.0, r.bytes.clone()))
+            .collect::<Vec<_>>(),
+        vec![(2, Bytes::from_static(b"b")), (3, Bytes::from_static(b"c"))]
+    );
+    // A planned self-seal: the old segment ends at 3, the new one starts at 4.
+    let next = log
+        .seal(
+            &db,
+            head.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let successor = hot(&next);
+    assert_eq!(successor.genesis.base, Lsn(4));
+    assert!(matches!(
+        successor.genesis.predecessor,
+        Predecessor::Segment { end: Lsn(3), .. }
+    ));
+    assert_eq!(
+        log.append(&segment, Lsn(4), vec![record(b"late")])
+            .await
+            .ok(),
+        None
+    );
+    assert_eq!(
+        log.append(&successor, Lsn(4), vec![record(b"d")]).await,
+        Ok(Lsn(4))
+    );
+    let sealed = log.read(&segment, Lsn(1), 10).await.unwrap();
+    assert!(sealed.sealed);
+    assert_eq!(sealed.committed, Lsn(3));
+    assert_eq!(sealed.records.len(), 3);
+}
+
+/// A seal names the version it read; any other version conflicts.
+pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(120);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let woke = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    match log
+        .seal(
+            &db,
+            cold.version,
+            Next::End {
+                successor: None,
+                lost: false,
+            },
+        )
+        .await
+    {
+        Err(LogError::Conflict { version }) => assert_eq!(version, woke.version),
+        other => panic!("stale seal: {other:?}"),
+    }
+    // `Next::Hot` must name the sealer.
+    assert_eq!(
+        log.seal(
+            &db,
+            woke.version,
+            Next::Hot {
+                writer: harness.key(2)
+            }
+        )
+        .await,
+        Err(LogError::NotWriter)
+    );
+}
+
+/// T1: of two concurrent wakes from one version, exactly one CAS wins; the
+/// loser's segment is empty and the loser cannot append to anything.
+pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
+    let db = harness.db(130);
+    let (a, b) = (harness.node(1), harness.node(2));
+    let cold = a.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let (ra, rb) = futures_join(
+        a.seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        ),
+        b.seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(2),
+            },
+        ),
+    )
+    .await;
+    let (winner, winner_log, loser_log, loser_key) = match (&ra, &rb) {
+        (Ok(head), Err(LogError::Conflict { .. })) => (head.clone(), &a, &b, harness.key(2)),
+        (Err(LogError::Conflict { .. }), Ok(head)) => (head.clone(), &b, &a, harness.key(1)),
+        other => panic!("exactly one seal must win: {other:?}"),
+    };
+    assert_eq!(a.head(&db).await.unwrap(), Some(winner.clone()));
+    let segment = hot(&winner);
+    assert_ne!(segment.genesis.writer, loser_key);
+    // The loser may not append to the winner's segment.
+    assert_eq!(
+        loser_log
+            .append(&segment, Lsn(1), vec![record(b"no")])
+            .await,
+        Err(LogError::NotWriter)
+    );
+    assert_eq!(
+        winner_log
+            .append(&segment, Lsn(1), vec![record(b"yes")])
+            .await,
+        Ok(Lsn(1))
+    );
+}
+
+/// Park requires `through == E` exactly (Q3): typed refusals both ways.
+pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(140);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let head = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let segment = hot(&head);
+    log.append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    let park = |through| Next::Cold {
+        root: Bytes::from_static(b"r1"),
+        through: Lsn(through),
+        last_masking: Lsn(0),
+    };
+    assert_eq!(
+        log.seal(&db, head.version, park(1)).await,
+        Err(LogError::TailBeyondRoot { end: Lsn(2) })
+    );
+    // The refused seal fenced the segment (step 1 ran) but did not move the head.
+    let still = log.head(&db).await.unwrap().unwrap();
+    assert_eq!(still.version, head.version);
+    assert_eq!(
+        log.seal(&db, head.version, park(3)).await,
+        Err(LogError::RootBeyondTail { end: Lsn(2) })
+    );
+    let parked = log.seal(&db, head.version, park(2)).await.unwrap();
+    assert!(matches!(
+        parked.value,
+        Head::Cold {
+            through: Lsn(2),
+            ..
+        }
+    ));
+    // Wake again: positions continue at 3.
+    let woke = log
+        .seal(
+            &db,
+            parked.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hot(&woke).genesis.base, Lsn(3));
+}
+
+/// T2's premise: after a fence, a query reports fenced and appends refuse.
+pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(150);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let head = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let segment = hot(&head);
+    log.append(&segment, Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    assert_eq!(log.fence(&segment).await, Ok(Lsn(1)));
+    let query = harness.node(2).query(&segment).await.unwrap();
+    assert!(query.fenced);
+    assert!(!query.committed());
+    assert!(matches!(
+        log.append(&segment, Lsn(2), vec![record(b"b")]).await,
+        Err(LogError::Fenced) | Err(LogError::Unavailable)
+    ));
+}
+
+/// `End` is terminal.
+pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(160);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let ended = log
+        .seal(
+            &db,
+            cold.version,
+            Next::End {
+                successor: None,
+                lost: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended.value,
+        Head::End {
+            end: Lsn(0),
+            lost: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        log.seal(
+            &db,
+            ended.version,
+            Next::Hot {
+                writer: harness.key(1)
+            }
+        )
+        .await,
+        Err(LogError::Ended)
+    );
+}
+
+/// A non-writer fence of a live writer refuses until `q` of silence.
+pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
+    let (writer, other) = (harness.node(1), harness.node(2));
+    let db = harness.db(170);
+    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let head = writer
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    if harness.quiet() > Duration::from_millis(200) {
+        assert!(matches!(
+            other
+                .seal(
+                    &db,
+                    head.version,
+                    Next::Hot {
+                        writer: harness.key(2)
+                    }
+                )
+                .await,
+            Err(LogError::NotSilent { .. }) | Err(LogError::Unavailable)
+        ));
+    }
+}
+
+/// A caller outside the pool is refused before any effect.
+pub async fn outsiders_are_refused<H: LogHarness>(harness: &H) {
+    let db = harness.db(180);
+    assert_eq!(
+        harness
+            .outsider()
+            .create(&db, Bytes::from_static(b"r"))
+            .await,
+        Err(LogError::NotInScope)
+    );
+}
+
+/// Masking: `last_masking` rises with a masking record, and a park and
+/// wake carries it into the next genesis's `masking_base` (Q17).
+pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(190);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let head = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let segment = hot(&head);
+    log.append(
+        &segment,
+        Lsn(1),
+        vec![
+            record(b"a"),
+            Record::masking(Bytes::from_static(b"erase")),
+            record(b"c"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(log.query(&segment).await.unwrap().last_masking, Lsn(2));
+    let parked = log
+        .seal(
+            &db,
+            head.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r1"),
+                through: Lsn(3),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        parked.value,
+        Head::Cold {
+            last_masking: Lsn(2),
+            ..
+        }
+    ));
+    let woke = log
+        .seal(
+            &db,
+            parked.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hot(&woke).genesis.masking_base, Lsn(2));
+}
+
+/// Polls two futures to completion together (no runtime dependency).
+async fn futures_join<A: std::future::Future, B: std::future::Future>(
+    a: A,
+    b: B,
+) -> (A::Output, B::Output) {
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    let (mut ra, mut rb) = (None, None);
+    std::future::poll_fn(|cx| {
+        if ra.is_none()
+            && let std::task::Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            ra = Some(v);
+        }
+        if rb.is_none()
+            && let std::task::Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            rb = Some(v);
+        }
+        if ra.is_some() && rb.is_some() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    (
+        ra.expect("polled to completion"),
+        rb.expect("polled to completion"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::next::log::DbId;
+    use crate::next::log::MemoryLog;
+    use crate::next::{CellId, NodeId, PoolId};
+    use std::sync::{Arc, Mutex};
+
+    struct Reference {
+        world: Arc<Mutex<crate::next::log::MemoryLogWorld>>,
+    }
+
+    impl LogHarness for Reference {
+        type Log = MemoryLog;
+        fn node(&self, n: u8) -> MemoryLog {
+            MemoryLog::handle(
+                &self.world,
+                self.key(n),
+                NodeId(u128::from(n)),
+                CellId::new("cell").unwrap(),
+                PoolId::new("pool").unwrap(),
+            )
+        }
+        fn outsider(&self) -> MemoryLog {
+            MemoryLog::handle(
+                &self.world,
+                [0xee; 32],
+                NodeId(99),
+                CellId::new("cell").unwrap(),
+                PoolId::new("elsewhere").unwrap(),
+            )
+        }
+        fn db(&self, n: u128) -> DbRef {
+            DbRef {
+                cell: CellId::new("cell").unwrap(),
+                pool: PoolId::new("pool").unwrap(),
+                db: DbId(n),
+            }
+        }
+        fn quiet(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        fn key(&self, n: u8) -> [u8; 32] {
+            [n; 32]
+        }
+    }
+
+    #[test]
+    fn the_reference_log_conforms() {
+        crate::test_support::block_on(run(&Reference {
+            world: MemoryLog::world(Duration::from_secs(60)),
+        }));
+    }
+}

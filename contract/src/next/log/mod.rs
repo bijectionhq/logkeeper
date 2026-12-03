@@ -1,0 +1,869 @@
+//! The log contract of IDEAL draft 4 (`docs/endgame/SPEC-r4-authority.md`
+//! §2 to §4, `docs/endgame/CONTRACT.md` revision 3).
+//!
+//! A database is a log: a chain of segments. Each segment has one writer key
+//! and three fixed members, one per zone. One register per database,
+//! `head/<pool>/<hh>/<db>`, decides who writes; its compare-and-set inside
+//! [`LogApi::seal`] is the only authority act, and no clock takes part in it.
+//!
+//! - [`LogApi::append`]: the writer's one keeper round trip. A writer appends
+//!   nothing to a segment until it has seen its own head CAS succeed.
+//! - [`LogApi::query`]: a fresh read's one keeper round trip. `target` and
+//!   `commit` are different things: a reader answers at `target` only once a
+//!   single query from an all-unfenced quorum, received after the read
+//!   began, shows `commit >= target` ([`Query::answerable`]).
+//! - [`LogApi::fence`]: stop appends at a quorum and recover the end `E`,
+//!   which holds every acknowledged append, re-replicated to a quorum. A
+//!   fence that reaches only a minority refuses; it never truncates.
+//! - [`LogApi::seal`]: fence and recover, prepare `next`, CAS the head.
+//!
+//! Positions are virtual and run on across segments: a successor's `base`
+//! (its first position) is `E + 1`, a parked root's `through` is `E`.
+
+use std::fmt;
+
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+
+pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record};
+
+mod reference;
+
+pub use reference::{MemoryLog, MemoryLogWorld};
+
+/// The format of segment geneses and head values this build writes and
+/// reads (L8). A keeper refuses a format it does not know.
+pub const LOG_FORMAT: u16 = 1;
+
+/// A segment's member count: one keeper per zone.
+pub const MEMBERS: usize = 3;
+
+/// A quorum of a segment: any two of its three members.
+pub const QUORUM: usize = 2;
+
+/// A database's id: opaque, 128 bits, never reused.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DbId(pub u128);
+
+/// Where a database's head lives: its cell, its pool, and its id. The pool
+/// is the head's IAM prefix and the scope of every segment of the database.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DbRef {
+    pub cell: CellId,
+    pub pool: PoolId,
+    pub db: DbId,
+}
+
+/// A keeper's id (the UUID of its certificate).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeeperId(pub u128);
+
+/// One member of a segment, with the zone its certificate names.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Member {
+    pub keeper: KeeperId,
+    pub zone: String,
+}
+
+/// A segment's id: `SHA-256("logkeeper/segment/v5" ‖ canonical genesis)`,
+/// first 16 bytes. It commits to every field of the genesis.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SegmentId(pub u128);
+
+impl fmt::Display for SegmentId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:032x}", self.0)
+    }
+}
+
+/// What a segment continues (SPEC r4 §2.1).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Predecessor {
+    /// The first segment of a database woken from `Cold{empty}`.
+    Empty,
+    /// A parked root: `base = through + 1`. `digest` is SHA-256 of the root
+    /// reference bytes.
+    Root { digest: [u8; 32], through: Lsn },
+    /// A sealed segment with its recorded end: `base = end + 1`. Its members
+    /// let a reader of the old segment find it.
+    Segment {
+        id: SegmentId,
+        end: Lsn,
+        members: Vec<Member>,
+    },
+}
+
+/// A segment's genesis (SPEC r4 §2.1). Created at the members before any
+/// head names the segment; keepers check only scope and shape.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SegmentGenesis {
+    pub format: u16,
+    /// The database; its cell and pool are the segment's scope.
+    pub db: DbRef,
+    /// The only key whose `append` keepers admit.
+    pub writer: KeyDigest,
+    /// The writer's node, a redirect hint that decides nothing.
+    pub writer_node: NodeId,
+    /// The position of the segment's first record (`≥ 1`).
+    pub base: Lsn,
+    pub predecessor: Predecessor,
+    /// Exactly three, in three distinct zones. Fixed for the segment's life.
+    pub members: Vec<Member>,
+    /// `last_masking` of the history at `base − 1`.
+    pub masking_base: Lsn,
+    /// Makes the id unique when two sealers prepare the same continuation.
+    pub nonce: u128,
+}
+
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v5\0";
+
+fn put_str(out: &mut Vec<u8>, value: &str) {
+    let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
+    out.push(len);
+    out.extend_from_slice(&value.as_bytes()[..usize::from(len)]);
+}
+
+fn put_members(out: &mut Vec<u8>, members: &[Member]) {
+    out.push(u8::try_from(members.len()).unwrap_or(u8::MAX));
+    for member in members.iter().take(usize::from(u8::MAX)) {
+        out.extend_from_slice(&member.keeper.0.to_be_bytes());
+        put_str(out, &member.zone);
+    }
+}
+
+/// Big-endian reader over canonical bytes.
+pub(crate) struct Cursor<'a>(pub(crate) &'a [u8]);
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+    pub(crate) fn u8(&mut self) -> Option<u8> {
+        Some(self.array::<1>()?[0])
+    }
+    pub(crate) fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.array()?))
+    }
+    pub(crate) fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.array()?))
+    }
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.array()?))
+    }
+    pub(crate) fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_be_bytes(self.array()?))
+    }
+    pub(crate) fn string(&mut self) -> Option<String> {
+        let len = usize::from(self.u8()?);
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+    pub(crate) fn members(&mut self) -> Option<Vec<Member>> {
+        let count = usize::from(self.u8()?);
+        (0..count)
+            .map(|_| {
+                Some(Member {
+                    keeper: KeeperId(self.u128()?),
+                    zone: self.string()?,
+                })
+            })
+            .collect()
+    }
+    pub(crate) fn db(&mut self) -> Option<DbRef> {
+        Some(DbRef {
+            cell: CellId::new(self.string()?)?,
+            pool: PoolId::new(self.string()?)?,
+            db: DbId(self.u128()?),
+        })
+    }
+}
+
+/// Canonical bytes of a database reference: cell, pool (u8 length, UTF-8),
+/// db u128.
+pub fn put_db(out: &mut Vec<u8>, db: &DbRef) {
+    put_str(out, db.cell.as_str());
+    put_str(out, db.pool.as_str());
+    out.extend_from_slice(&db.db.0.to_be_bytes());
+}
+
+impl SegmentGenesis {
+    /// Canonical bytes (big-endian): format u16, db, writer 32 bytes,
+    /// writer node u128, base u64, predecessor (u8 0 Empty | 1 digest 32
+    /// bytes, through u64 | 2 id u128, end u64, members), members (u8 count;
+    /// keeper u128, zone u8 length and UTF-8), masking base u64, nonce u128.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&self.format.to_be_bytes());
+        put_db(&mut out, &self.db);
+        out.extend_from_slice(&self.writer);
+        out.extend_from_slice(&self.writer_node.0.to_be_bytes());
+        out.extend_from_slice(&self.base.0.to_be_bytes());
+        match &self.predecessor {
+            Predecessor::Empty => out.push(0),
+            Predecessor::Root { digest, through } => {
+                out.push(1);
+                out.extend_from_slice(digest);
+                out.extend_from_slice(&through.0.to_be_bytes());
+            }
+            Predecessor::Segment { id, end, members } => {
+                out.push(2);
+                out.extend_from_slice(&id.0.to_be_bytes());
+                out.extend_from_slice(&end.0.to_be_bytes());
+                put_members(&mut out, members);
+            }
+        }
+        put_members(&mut out, &self.members);
+        out.extend_from_slice(&self.masking_base.0.to_be_bytes());
+        out.extend_from_slice(&self.nonce.to_be_bytes());
+        out
+    }
+
+    /// Decodes exactly the canonical bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes);
+        let genesis = Self::read(&mut input)?;
+        input.0.is_empty().then_some(genesis)
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Some(Self {
+            format: input.u16()?,
+            db: input.db()?,
+            writer: input.array()?,
+            writer_node: NodeId(input.u128()?),
+            base: Lsn(input.u64()?),
+            predecessor: match input.u8()? {
+                0 => Predecessor::Empty,
+                1 => Predecessor::Root {
+                    digest: input.array()?,
+                    through: Lsn(input.u64()?),
+                },
+                2 => Predecessor::Segment {
+                    id: SegmentId(input.u128()?),
+                    end: Lsn(input.u64()?),
+                    members: input.members()?,
+                },
+                _ => return None,
+            },
+            members: input.members()?,
+            masking_base: Lsn(input.u64()?),
+            nonce: input.u128()?,
+        })
+    }
+
+    /// The segment's id.
+    pub fn id(&self) -> SegmentId {
+        let mut hasher = Sha256::new();
+        hasher.update(SEGMENT_TAG);
+        hasher.update(self.bytes());
+        let digest = hasher.finalize();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        SegmentId(u128::from_be_bytes(id))
+    }
+
+    /// The shape keepers check (SPEC r4 §2.1, Q6(d)): a known format,
+    /// `base ≥ 1`, exactly three members in three distinct, named zones,
+    /// distinct keepers, and a predecessor that ends at `base − 1`.
+    pub fn well_formed(&self) -> bool {
+        let zones_distinct = self.members.len() == MEMBERS
+            && self
+                .members
+                .iter()
+                .all(|m| !m.zone.is_empty() && m.zone.len() <= 255)
+            && (0..MEMBERS).all(|i| {
+                (i + 1..MEMBERS).all(|j| {
+                    self.members[i].zone != self.members[j].zone
+                        && self.members[i].keeper != self.members[j].keeper
+                })
+            });
+        let continues = match &self.predecessor {
+            Predecessor::Empty => self.base == Lsn(1),
+            Predecessor::Root { through, .. } => through.0.checked_add(1) == Some(self.base.0),
+            Predecessor::Segment { end, members, .. } => {
+                end.0.checked_add(1) == Some(self.base.0) && members.len() == MEMBERS
+            }
+        };
+        self.format == LOG_FORMAT
+            && self.base.0 >= 1
+            && self.base.0 < u64::MAX
+            && zones_distinct
+            && continues
+            && self.masking_base.0 < self.base.0
+    }
+
+    /// The highest position a fence can find on an empty segment.
+    pub fn floor(&self) -> Lsn {
+        Lsn(self.base.0 - 1)
+    }
+
+    pub fn is_member(&self, keeper: KeeperId) -> bool {
+        self.members.iter().any(|m| m.keeper == keeper)
+    }
+}
+
+/// A segment named by its genesis. The id is derived, never trusted.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SegmentRef {
+    pub id: SegmentId,
+    pub genesis: SegmentGenesis,
+}
+
+impl SegmentRef {
+    pub fn new(genesis: SegmentGenesis) -> Self {
+        Self {
+            id: genesis.id(),
+            genesis,
+        }
+    }
+
+    /// `id` is the digest of `genesis`.
+    pub fn consistent(&self) -> bool {
+        self.id == self.genesis.id()
+    }
+
+    pub fn db(&self) -> &DbRef {
+        &self.genesis.db
+    }
+
+    pub fn members(&self) -> &[Member] {
+        &self.genesis.members
+    }
+}
+
+/// SHA-256 of a root reference's bytes (`Predecessor::Root.digest`).
+pub fn root_digest(root: &[u8]) -> [u8; 32] {
+    Sha256::digest(root).into()
+}
+
+/// The value of a database's head register (SPEC r4 §3.1).
+#[allow(clippy::large_enum_variant)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Head {
+    /// Awake: one segment, one writer.
+    Hot {
+        segment: SegmentRef,
+        writer: KeyDigest,
+    },
+    /// Parked: no keeper holds anything for the database. `root` is the
+    /// opaque root reference (RTDB's `RootRef` or `ForkRoot`, which carries
+    /// a fork's `ForkBasis` and its cap); the image is exact at `through`,
+    /// and `last_masking` is the history's at `through` (Q17).
+    Cold {
+        root: Bytes,
+        through: Lsn,
+        last_masking: Lsn,
+    },
+    /// Terminal. `end` is the recorded end of the history. `successor`
+    /// names the database that continues it (a pool move or a declared
+    /// loss); `lost` marks a declared loss (a CAS without a quorum fence).
+    End {
+        end: Lsn,
+        successor: Option<(PoolId, DbId)>,
+        lost: bool,
+    },
+}
+
+impl Head {
+    /// The position the history has reached as far as this value records:
+    /// `through` when cold, `end` when ended, the segment's `base − 1` when
+    /// hot.
+    pub fn recorded(&self) -> Lsn {
+        match self {
+            Head::Hot { segment, .. } => segment.genesis.floor(),
+            Head::Cold { through, .. } => *through,
+            Head::End { end, .. } => *end,
+        }
+    }
+}
+
+/// A head register version: strictly increasing per database, starting at
+/// 1 for the value `create` writes. Opaque to callers except for equality.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeadVersion(pub u64);
+
+/// The bytes of a head register object (`head/<pool>/<hh>/<db>`): every
+/// value carries its format, its database, its version and the nonce of the
+/// seal that wrote it, so an ambiguous put is settled by re-reading (the
+/// sealer's own nonce there means it won).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HeadRecord {
+    pub db: DbRef,
+    pub version: HeadVersion,
+    pub nonce: u128,
+    pub head: Head,
+}
+
+const HEAD_TAG: &[u8] = b"logkeeper/head/v1\0";
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+impl HeadRecord {
+    /// Tag, format u16, db, version u64, nonce u128, then the value: u8 1
+    /// Hot (genesis u32-length-prefixed, writer 32 bytes), 2 Cold (root
+    /// u32-length-prefixed, through u64, last masking u64), 3 End (end u64,
+    /// successor u8 0 | 1 pool and db u128, lost u8).
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = HEAD_TAG.to_vec();
+        out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
+        put_db(&mut out, &self.db);
+        out.extend_from_slice(&self.version.0.to_be_bytes());
+        out.extend_from_slice(&self.nonce.to_be_bytes());
+        match &self.head {
+            Head::Hot { segment, writer } => {
+                out.push(1);
+                put_bytes(&mut out, &segment.genesis.bytes());
+                out.extend_from_slice(writer);
+            }
+            Head::Cold {
+                root,
+                through,
+                last_masking,
+            } => {
+                out.push(2);
+                put_bytes(&mut out, root);
+                out.extend_from_slice(&through.0.to_be_bytes());
+                out.extend_from_slice(&last_masking.0.to_be_bytes());
+            }
+            Head::End {
+                end,
+                successor,
+                lost,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&end.0.to_be_bytes());
+                match successor {
+                    None => out.push(0),
+                    Some((pool, db)) => {
+                        out.push(1);
+                        put_str(&mut out, pool.as_str());
+                        out.extend_from_slice(&db.0.to_be_bytes());
+                    }
+                }
+                out.push(u8::from(*lost));
+            }
+        }
+        out
+    }
+
+    /// Decodes exactly the canonical bytes. A format this build does not
+    /// know decodes to `None` (L8: refuse it).
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes.strip_prefix(HEAD_TAG)?);
+        if input.u16()? != LOG_FORMAT {
+            return None;
+        }
+        let db = input.db()?;
+        let version = HeadVersion(input.u64()?);
+        let nonce = input.u128()?;
+        let head = match input.u8()? {
+            1 => {
+                let len = input.u32()? as usize;
+                let genesis = SegmentGenesis::decode(input.take(len)?)?;
+                Head::Hot {
+                    segment: SegmentRef::new(genesis),
+                    writer: input.array()?,
+                }
+            }
+            2 => {
+                let len = input.u32()? as usize;
+                Head::Cold {
+                    root: Bytes::copy_from_slice(input.take(len)?),
+                    through: Lsn(input.u64()?),
+                    last_masking: Lsn(input.u64()?),
+                }
+            }
+            3 => Head::End {
+                end: Lsn(input.u64()?),
+                successor: match input.u8()? {
+                    0 => None,
+                    1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
+                    _ => return None,
+                },
+                lost: match input.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
+            },
+            _ => return None,
+        };
+        input.0.is_empty().then_some(Self {
+            db,
+            version,
+            nonce,
+            head,
+        })
+    }
+}
+
+/// A value with the register version it was read or written at.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Versioned<T> {
+    pub value: T,
+    pub version: HeadVersion,
+}
+
+/// What a seal installs.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Next {
+    /// A new segment with `base = E + 1`. `writer` must be the sealer's own
+    /// key: the writer of a successor is the process that saw the CAS
+    /// succeed (the writer rule). A planned move has the old writer fence
+    /// its segment, after which the new writer seals at once (a fence of a
+    /// fenced segment is admitted for anyone in scope).
+    Hot { writer: KeyDigest },
+    /// Park, or re-root a cold database. From `Hot`, `through` must equal
+    /// the recovered end `E` exactly (otherwise `TailBeyondRoot{end}` or
+    /// `RootBeyondTail{end}`). From `Cold`, `through` may not go below the
+    /// current `through` (a catalog-only root may fold records, e.g. a
+    /// cold `Restored`). `last_masking` is the history's at `through`; the
+    /// register keeps the larger of it and what recovery found.
+    Cold {
+        root: Bytes,
+        through: Lsn,
+        last_masking: Lsn,
+    },
+    /// Terminal. `lost: true` is a declared loss: when the fence reaches
+    /// only a minority, the seal records `end = base − 1` of the lost
+    /// segment and CASes without a quorum fence (the one exception to S2;
+    /// its precondition is that the lost keepers are destroyed).
+    End {
+        successor: Option<(PoolId, DbId)>,
+        lost: bool,
+    },
+}
+
+/// One fresh-read query of a segment (SPEC r4 §2.5), combined over one
+/// quorum of responders that all answered after the query was sent.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Query {
+    /// True if any responder of the quorum used is fenced. A quorum whose
+    /// members are all unfenced is preferred when one answered (Q1(b)).
+    pub fenced: bool,
+    /// Max `accepted` over the quorum: an upper bound of what was
+    /// acknowledged before the query. Never the commit.
+    pub target: Lsn,
+    /// A lower bound of what is durable: the min `accepted` over the
+    /// quorum, or the max piggybacked commit index, whichever is higher.
+    pub commit: Lsn,
+    /// Max over the quorum of the last masking position at or below
+    /// `target` (or the genesis's `masking_base`).
+    pub last_masking: Lsn,
+}
+
+/// What a fresh reader does with one [`Query`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Answer {
+    /// Answer at this cut, applying only records at or below it.
+    Serve { cut: Lsn },
+    /// Apply records up to `target` first, then answer at `target`.
+    Apply { target: Lsn },
+    /// `target` is not known committed: query again (a beacon or the next
+    /// append will move `commit`).
+    Requery,
+    /// A fenced responder: re-read the head (no cache) and start again.
+    Reread,
+}
+
+impl Query {
+    /// `target` is committed and the quorum was unfenced: the one query
+    /// a reader may answer on (Q1(b), tightened).
+    pub fn committed(&self) -> bool {
+        !self.fenced && self.commit >= self.target
+    }
+
+    /// The fresh-read decision for a reader whose local state has applied
+    /// every record up to `applied` (SPEC r4 §4.1).
+    pub fn answerable(&self, applied: Lsn) -> Answer {
+        if self.fenced {
+            Answer::Reread
+        } else if self.commit < self.target {
+            Answer::Requery
+        } else if applied < self.target {
+            Answer::Apply {
+                target: self.target,
+            }
+        } else {
+            Answer::Serve { cut: self.target }
+        }
+    }
+}
+
+/// A page of committed records of one segment.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Records in position order, starting at the requested `from`.
+    pub records: Vec<(Lsn, Record)>,
+    /// The highest position known committed in the segment when the page
+    /// was read: the recorded end for a sealed segment. The page never
+    /// holds a record above it.
+    pub committed: Lsn,
+    /// The segment is sealed and `committed` is its recorded end: nothing
+    /// will follow in this segment.
+    pub sealed: bool,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LogError {
+    /// The segment is fenced (at some member, for an append: the writer
+    /// self-seals). Definite for the refused batch only if no member
+    /// accepted it; an append may report `Unavailable` instead.
+    Fenced,
+    /// The caller's key is not the segment's writer, or `Next::Hot` names
+    /// another key, or this process never saw its own CAS for the segment.
+    NotWriter,
+    /// A non-writer fence before the writer was silent for `q` at a keeper.
+    NotSilent {
+        remaining_ms: u64,
+    },
+    /// Definite: the caller is outside the database's `{cell, pool}`.
+    NotInScope,
+    /// `at` is not the next position.
+    Gap {
+        accepted: Lsn,
+    },
+    /// A keeper is past its quota.
+    Full,
+    NotFound,
+    /// `create` on a database whose head exists.
+    Exists,
+    FormatUnsupported,
+    /// The head is not at the expected version. Re-read it.
+    Conflict {
+        version: HeadVersion,
+    },
+    /// The head is `End`: no seal follows.
+    Ended,
+    /// Park: the recovered end is above the root's `through`. Fold
+    /// `(through, end]` into a new root and retry (Q3).
+    TailBeyondRoot {
+        end: Lsn,
+    },
+    /// Park: the root claims positions the history does not hold.
+    RootBeyondTail {
+        end: Lsn,
+    },
+    /// Below the segment's trim floor.
+    Trimmed {
+        floor: Lsn,
+    },
+    TooLarge {
+        max: usize,
+    },
+    /// Retryable throttling (S3 `SlowDown`/503): queue and retry.
+    Busy,
+    /// No quorum answered, or an outcome is unknown: a mutation may have
+    /// taken effect.
+    Unavailable,
+    Corrupted,
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, formatter)
+    }
+}
+
+impl std::error::Error for LogError {}
+
+pub type LogResult<T> = std::result::Result<T, LogError>;
+
+/// The log interface (`Log` in Logkeeper, `MemoryLog` as the reference).
+pub trait LogApi: Send + Sync {
+    /// The head, by a strongly consistent read. `None` if never created.
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>>;
+
+    /// Creates the head as `Cold{root, through: 0, last_masking: 0}`,
+    /// create-only (`If-None-Match: *`). `Exists` if any head exists.
+    fn create<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+
+    /// Creates the head as `Cold{root, through, last_masking}`, create-only:
+    /// a fork (`root` is a `ForkRoot` covering its cut), or a pool move's
+    /// successor rebuilt from `End`.
+    fn create_cold<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+        through: Lsn,
+        last_masking: Lsn,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+
+    /// The only authority act: if the head is `Hot`, fence its segment and
+    /// recover `E`; prepare `next`; CAS from `expected`.
+    fn seal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        next: Next,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+
+    /// Writer only, after its own CAS. Returns the last position, committed
+    /// at a quorum.
+    fn append<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> BoxFuture<'a, LogResult<Lsn>>;
+
+    /// One fresh-read query.
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>>;
+
+    /// Committed records from `from`, at most `max`.
+    fn read<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        from: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, LogResult<Page>>;
+
+    /// Fence at a quorum, recover the end and re-replicate it to a quorum.
+    /// Returns the recovered end. A minority refuses (`Unavailable`).
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Lsn>>;
+
+    /// Writer only: keepers may forget records at or below `through` (a
+    /// root's `through`). `last_masking` survives.
+    fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(keeper: u128, zone: &str) -> Member {
+        Member {
+            keeper: KeeperId(keeper),
+            zone: zone.to_owned(),
+        }
+    }
+
+    fn genesis() -> SegmentGenesis {
+        SegmentGenesis {
+            format: LOG_FORMAT,
+            db: DbRef {
+                cell: CellId::new("c").unwrap(),
+                pool: PoolId::new("p").unwrap(),
+                db: DbId(7),
+            },
+            writer: [1; 32],
+            writer_node: NodeId(2),
+            base: Lsn(11),
+            predecessor: Predecessor::Segment {
+                id: SegmentId(9),
+                end: Lsn(10),
+                members: vec![member(1, "a"), member(2, "b"), member(3, "c")],
+            },
+            members: vec![member(4, "a"), member(5, "b"), member(6, "c")],
+            masking_base: Lsn(3),
+            nonce: 42,
+        }
+    }
+
+    #[test]
+    fn genesis_round_trips_and_names_itself() {
+        let g = genesis();
+        assert!(g.well_formed());
+        assert_eq!(SegmentGenesis::decode(&g.bytes()), Some(g.clone()));
+        let mut other = g.clone();
+        other.nonce = 43;
+        assert_ne!(g.id(), other.id());
+        assert!(SegmentRef::new(g).consistent());
+    }
+
+    #[test]
+    fn genesis_shape_is_checked() {
+        let mut g = genesis();
+        g.members[1].zone = "a".to_owned();
+        assert!(!g.well_formed(), "two members in one zone");
+        let mut g = genesis();
+        g.base = Lsn(12);
+        assert!(!g.well_formed(), "base must continue the predecessor");
+        let mut g = genesis();
+        g.members.pop();
+        assert!(!g.well_formed(), "three members");
+        let mut g = genesis();
+        g.format = LOG_FORMAT + 1;
+        assert!(!g.well_formed(), "unknown format");
+    }
+
+    #[test]
+    fn head_records_round_trip() {
+        let g = genesis();
+        for head in [
+            Head::Hot {
+                writer: g.writer,
+                segment: SegmentRef::new(g.clone()),
+            },
+            Head::Cold {
+                root: Bytes::from_static(b"root"),
+                through: Lsn(9),
+                last_masking: Lsn(4),
+            },
+            Head::End {
+                end: Lsn(9),
+                successor: Some((PoolId::new("q").unwrap(), DbId(3))),
+                lost: true,
+            },
+            Head::End {
+                end: Lsn(0),
+                successor: None,
+                lost: false,
+            },
+        ] {
+            let record = HeadRecord {
+                db: g.db.clone(),
+                version: HeadVersion(5),
+                nonce: 77,
+                head,
+            };
+            assert_eq!(HeadRecord::decode(&record.bytes()), Some(record.clone()));
+        }
+    }
+
+    #[test]
+    fn a_reader_answers_only_a_committed_unfenced_target() {
+        let q = |fenced, target, commit| Query {
+            fenced,
+            target: Lsn(target),
+            commit: Lsn(commit),
+            last_masking: Lsn(0),
+        };
+        assert_eq!(q(true, 5, 5).answerable(Lsn(9)), Answer::Reread);
+        assert_eq!(q(false, 5, 4).answerable(Lsn(9)), Answer::Requery);
+        assert_eq!(
+            q(false, 5, 5).answerable(Lsn(4)),
+            Answer::Apply { target: Lsn(5) }
+        );
+        assert_eq!(
+            q(false, 5, 6).answerable(Lsn(5)),
+            Answer::Serve { cut: Lsn(5) }
+        );
+    }
+}

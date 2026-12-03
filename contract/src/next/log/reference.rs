@@ -1,0 +1,416 @@
+//! The reference log: one in-memory world of head registers and segments,
+//! shared by handles that each act as one node key in one `{cell, pool}`.
+//!
+//! It has no keepers, so it has no partial fences, no lagging members and
+//! no network: a segment is one record sequence, `target == commit`, and a
+//! fence recovers exactly the records appended. It keeps every rule a
+//! caller can observe: one CAS decides, the writer rule, `through == E` on
+//! park, `End` is terminal, silence `q` before a non-writer fence.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+
+use super::{
+    BoxFuture, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
+    LogResult, Lsn, Member, Next, NodeId, Page, PoolId, Predecessor, Query, Record, SegmentGenesis,
+    SegmentId, SegmentRef, Versioned, root_digest,
+};
+
+struct Segment {
+    genesis: SegmentGenesis,
+    records: Vec<Record>,
+    fenced: bool,
+    floor: Lsn,
+    last_heard: Instant,
+}
+
+impl Segment {
+    fn end(&self) -> Lsn {
+        Lsn(self.genesis.base.0 - 1 + self.records.len() as u64)
+    }
+
+    fn last_masking(&self, through: Lsn) -> Lsn {
+        self.records
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, r)| (Lsn(self.genesis.base.0 + i as u64), r))
+            .find(|(at, r)| r.masking && *at <= through)
+            .map_or(self.genesis.masking_base, |(at, _)| at)
+    }
+}
+
+/// The shared state behind every handle.
+pub struct MemoryLogWorld {
+    heads: HashMap<DbRef, (Head, u64)>,
+    segments: HashMap<SegmentId, Segment>,
+    /// Recorded ends, by the seal that replaced a segment.
+    ends: HashMap<SegmentId, Lsn>,
+    quiet: Duration,
+    nonce: u128,
+}
+
+/// A reference handle: one node key in one scope.
+#[derive(Clone)]
+pub struct MemoryLog {
+    world: Arc<Mutex<MemoryLogWorld>>,
+    key: KeyDigest,
+    node: NodeId,
+    cell: CellId,
+    pool: PoolId,
+    /// Segments this handle installed by its own winning CAS.
+    owned: Arc<Mutex<HashSet<SegmentId>>>,
+}
+
+impl MemoryLog {
+    /// A new world with writer silence `quiet` (`q`).
+    pub fn world(quiet: Duration) -> Arc<Mutex<MemoryLogWorld>> {
+        Arc::new(Mutex::new(MemoryLogWorld {
+            heads: HashMap::new(),
+            segments: HashMap::new(),
+            ends: HashMap::new(),
+            quiet,
+            nonce: 0,
+        }))
+    }
+
+    /// A handle acting as `key` (node `node`) inside `{cell, pool}`.
+    pub fn handle(
+        world: &Arc<Mutex<MemoryLogWorld>>,
+        key: KeyDigest,
+        node: NodeId,
+        cell: CellId,
+        pool: PoolId,
+    ) -> Self {
+        Self {
+            world: world.clone(),
+            key,
+            node,
+            cell,
+            pool,
+            owned: Arc::default(),
+        }
+    }
+
+    fn scoped(&self, db: &DbRef) -> LogResult<()> {
+        if db.cell == self.cell && db.pool == self.pool {
+            Ok(())
+        } else {
+            Err(LogError::NotInScope)
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemoryLogWorld> {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Fence and recover under the world lock. Returns `(E, last_masking)`.
+    fn fence_locked(&self, world: &mut MemoryLogWorld, id: SegmentId) -> LogResult<(Lsn, Lsn)> {
+        let quiet = world.quiet;
+        let segment = world.segments.get_mut(&id).ok_or(LogError::NotFound)?;
+        if segment.genesis.writer != self.key && !segment.fenced {
+            let silent = segment.last_heard.elapsed();
+            if silent < quiet {
+                let remaining = quiet - silent;
+                return Err(LogError::NotSilent {
+                    remaining_ms: u64::try_from(remaining.as_millis())
+                        .unwrap_or(u64::MAX)
+                        .max(1),
+                });
+            }
+        }
+        segment.fenced = true;
+        let end = segment.end();
+        Ok((end, segment.last_masking(end)))
+    }
+}
+
+fn members() -> Vec<Member> {
+    ["a", "b", "c"]
+        .into_iter()
+        .zip(1..)
+        .map(|(zone, keeper)| Member {
+            keeper: KeeperId(keeper),
+            zone: zone.to_owned(),
+        })
+        .collect()
+}
+
+impl LogApi for MemoryLog {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
+        Box::pin(async move {
+            self.scoped(db)?;
+            Ok(self.lock().heads.get(db).map(|(value, version)| Versioned {
+                value: value.clone(),
+                version: HeadVersion(*version),
+            }))
+        })
+    }
+
+    fn create<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        self.create_cold(db, root, Lsn(0), Lsn(0))
+    }
+
+    fn create_cold<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+        through: Lsn,
+        last_masking: Lsn,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(async move {
+            self.scoped(db)?;
+            let mut world = self.lock();
+            if world.heads.contains_key(db) {
+                return Err(LogError::Exists);
+            }
+            let value = Head::Cold {
+                root,
+                through,
+                last_masking: last_masking.min(through),
+            };
+            world.heads.insert(db.clone(), (value.clone(), 1));
+            Ok(Versioned {
+                value,
+                version: HeadVersion(1),
+            })
+        })
+    }
+
+    fn seal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        next: Next,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(async move {
+            self.scoped(db)?;
+            let mut world = self.lock();
+            let (current, version) = world.heads.get(db).cloned().ok_or(LogError::NotFound)?;
+            if version != expected.0 {
+                return Err(LogError::Conflict {
+                    version: HeadVersion(version),
+                });
+            }
+            // 1. Fence and recover.
+            let (end, masking, previous) = match &current {
+                Head::End { .. } => return Err(LogError::Ended),
+                Head::Cold {
+                    through,
+                    last_masking,
+                    root,
+                } => (
+                    *through,
+                    *last_masking,
+                    Predecessor::Root {
+                        digest: root_digest(root),
+                        through: *through,
+                    },
+                ),
+                Head::Hot { segment, .. } => {
+                    let (end, masking) = self.fence_locked(&mut world, segment.id)?;
+                    (
+                        end,
+                        masking,
+                        Predecessor::Segment {
+                            id: segment.id,
+                            end,
+                            members: segment.genesis.members.clone(),
+                        },
+                    )
+                }
+            };
+            // 2. Prepare.
+            let value = match next {
+                Next::Hot { writer } => {
+                    if writer != self.key {
+                        return Err(LogError::NotWriter);
+                    }
+                    world.nonce += 1;
+                    let genesis = SegmentGenesis {
+                        format: LOG_FORMAT,
+                        db: db.clone(),
+                        writer,
+                        writer_node: self.node,
+                        base: Lsn(end.0 + 1),
+                        predecessor: previous,
+                        members: members(),
+                        masking_base: masking,
+                        nonce: world.nonce,
+                    };
+                    let segment = SegmentRef::new(genesis.clone());
+                    world.segments.insert(
+                        segment.id,
+                        Segment {
+                            genesis,
+                            records: Vec::new(),
+                            fenced: false,
+                            floor: Lsn(0),
+                            last_heard: Instant::now(),
+                        },
+                    );
+                    Head::Hot { segment, writer }
+                }
+                Next::Cold {
+                    root,
+                    through,
+                    last_masking,
+                } => {
+                    let hot = matches!(current, Head::Hot { .. });
+                    if through < end || (hot && through > end) {
+                        return Err(if through < end {
+                            LogError::TailBeyondRoot { end }
+                        } else {
+                            LogError::RootBeyondTail { end }
+                        });
+                    }
+                    Head::Cold {
+                        root,
+                        through,
+                        last_masking: last_masking.max(masking).min(through),
+                    }
+                }
+                Next::End { successor, lost } => Head::End {
+                    end,
+                    successor,
+                    lost,
+                },
+            };
+            // 3. CAS (atomic under the world lock).
+            if let Head::Hot { segment, .. } = &current {
+                world.ends.insert(segment.id, end);
+                self.owned
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&segment.id);
+            }
+            if let Head::Hot { segment, .. } = &value {
+                self.owned
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(segment.id);
+            }
+            world.heads.insert(db.clone(), (value.clone(), version + 1));
+            Ok(Versioned {
+                value,
+                version: HeadVersion(version + 1),
+            })
+        })
+    }
+
+    fn append<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> BoxFuture<'a, LogResult<Lsn>> {
+        Box::pin(async move {
+            if segment.genesis.writer != self.key
+                || !self
+                    .owned
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&segment.id)
+            {
+                return Err(LogError::NotWriter);
+            }
+            let mut world = self.lock();
+            let state = world
+                .segments
+                .get_mut(&segment.id)
+                .ok_or(LogError::NotFound)?;
+            if state.fenced {
+                return Err(LogError::Fenced);
+            }
+            let next = Lsn(state.end().0 + 1);
+            if at != next {
+                return Err(LogError::Gap {
+                    accepted: state.end(),
+                });
+            }
+            if records.is_empty() {
+                return Ok(state.end());
+            }
+            state.records.extend(records);
+            state.last_heard = Instant::now();
+            Ok(state.end())
+        })
+    }
+
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+            let end = state.end();
+            Ok(Query {
+                fenced: state.fenced,
+                target: end,
+                commit: end,
+                last_masking: state.last_masking(end),
+            })
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        from: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, LogResult<Page>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+            let recorded = world.ends.get(&segment.id).copied();
+            let committed = recorded.unwrap_or_else(|| state.end());
+            if from <= state.floor {
+                return Err(LogError::Trimmed { floor: state.floor });
+            }
+            let base = state.genesis.base.0;
+            let records = (from.0.max(base)..=committed.0)
+                .take(max)
+                .map(|at| (Lsn(at), state.records[(at - base) as usize].clone()))
+                .collect();
+            Ok(Page {
+                records,
+                committed,
+                sealed: recorded.is_some(),
+            })
+        })
+    }
+
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Lsn>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let mut world = self.lock();
+            Ok(self.fence_locked(&mut world, segment.id)?.0)
+        })
+    }
+
+    fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(async move {
+            if segment.genesis.writer != self.key {
+                return Err(LogError::NotWriter);
+            }
+            let mut world = self.lock();
+            let state = world
+                .segments
+                .get_mut(&segment.id)
+                .ok_or(LogError::NotFound)?;
+            state.floor = state.floor.max(through.min(state.end()));
+            Ok(())
+        })
+    }
+}

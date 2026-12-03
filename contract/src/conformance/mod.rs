@@ -4,6 +4,7 @@
 //! A consumer taking over a stream must apply records through the head
 //! returned by seal before it serves requests.
 
+pub mod log;
 pub mod next;
 
 use std::{
