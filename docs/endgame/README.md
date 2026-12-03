@@ -832,7 +832,7 @@ Ordered by when each is needed. **Blocks** names the first step that waits on it
 
 **Rewritten on 2026-12-03 for the hard cutover.** The lane plan of revision 2 (lanes, file sets, per-step gates, the switch S and retirement R, the takeover switch, the placer queues, the issuer per scope, the binder and the dependency graph) is superseded: the cutover built the end state of `SPEC.md` directly and skipped every interim rule (SPEC "Read section 12 for the end state"). The plan stays in git history. The lane-level record is `IMPLEMENTATION.md` §7 and §8 for Logkeeper and RTDB `dev/doc/control-plane-cutover.md` and `dev/doc/bounded-holder-cutover.md` for RTDB.
 
-**What "landed" means here.** The design is adopted and the code is written and pushed to `main` in both repositories. **Nothing has been compiled.** No `cargo build` or test, no Verus, Lean or TLA+ run, and no simulation has run against the cutover code. Every row below is therefore "landed, not yet compiled" unless it says otherwise.
+**What "landed" means here.** The design is adopted and the code is written and pushed to `main` in both repositories, but not yet compiled and checked. The compile pass has only begun: Logkeeper's first workspace `cargo check` under the default and all features passed at `a90d002`. RTDB has not been compiled, and no test, Verus, Lean or TLA+ run or simulation has run against the cutover code in either repository. Every row below is therefore "landed, not yet compiled" unless it says otherwise.
 
 ### H.1 Workstreams
 
@@ -853,10 +853,10 @@ Ordered by when each is needed. **Blocks** names the first step that waits on it
 
 ### H.2 What remains, in order
 
-1. **The compile pass.** Build both workspaces at one pair of pushed `main` SHAs: pin Logkeeper `main` in RTDB, regenerate both `Cargo.lock` files, and fix what the compiler finds (IMPLEMENTATION §8.3, RTDB `control-plane-cutover.md` "Known compile risks"). The storage crates' leftover uses of deleted names go with it. Then run the tests, restate and run the Verus areas, Lean and TLA+ models and the differential oracle that still name deleted mechanisms (`Reconfigure`, the repairer class, `takeover_policy`, `activation`), and run the cell simulation with its controls.
+1. **The compile pass** (begun in Logkeeper at `a90d002`). Build both workspaces at one pair of pushed `main` SHAs: pin Logkeeper `main` in RTDB, regenerate RTDB's `Cargo.lock`, and fix what the compiler finds (IMPLEMENTATION §8.3, RTDB `control-plane-cutover.md` "Known compile risks"). The storage crates' leftover uses of deleted names go with it. Then run the tests, restate and run the Verus areas, Lean and TLA+ models and the differential oracle that still name deleted mechanisms (`Reconfigure`, the repairer class, `takeover_policy`, `activation`), and run the cell simulation with its controls.
 2. **Read routing and the `read_fanout` owner** (EG-W11): route reads from ingress to the reader set, carry stream config in the preamble answer, and implement the holder's `Config` record for `read_fanout`.
 3. **Arbitrary-cut restore and fork** (EG-W4): the as-of fork over the current root with a system-time cap, which lifts the hold on SPEC §5.9 and limit 12.
-4. **Preview measurements**, all measured and never gated (SPEC limit 16): FC-LOAD (`k`, the failover share, no global wake limit), FC-SCALE × deploy (drains within `stopTimeout = 90`, then task protection deleted), the custody window after a zone loss (O4), FC-ZONE+1 (OD-SP18), Λ against `head_lin` per read (O6), and the power-cut qualification (OS-1).
+4. **Preview measurements**, all measured and never gated (SPEC limit 16; the run sheet is `MEASUREMENTS.md`): FC-LOAD (`k`, the failover share, no global wake limit), FC-SCALE × deploy (drains within `stopTimeout = 90`, then task protection deleted), the custody window after a zone loss (O4), FC-ZONE+1 (OD-SP18), Λ against `head_lin` per read (O6), and the power-cut qualification (OS-1).
 
 ---
 
