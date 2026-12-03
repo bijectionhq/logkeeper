@@ -2055,6 +2055,7 @@ mod tests {
             chain,
             seal: None,
             fence,
+            checkpoint: None,
         };
         let link = |end: u64, fence| link_at(4, end, fence);
         let create = |keeper: &mut Segments, g: SegmentGenesis| {
@@ -2117,6 +2118,98 @@ mod tests {
             SegReply::Refused(SegRefusal::Forged)
         );
         assert_eq!(create(&mut blind, first), SegReply::Created);
+    }
+
+    /// A keeper creates a successor whose link carries a checkpoint only
+    /// when the checkpoint holds: the old key and genesis digest recompute
+    /// the old id, the seal at exactly `through` (with `commit ≥ through`)
+    /// verifies under that key, and `through ≤ end`. A forged checkpoint is
+    /// refused at genesis (`Malformed`: it is part of the genesis's shape).
+    #[test]
+    fn a_forged_checkpoint_is_refused_at_genesis() {
+        use journal_contract::next::log::{
+            Checkpoint, DurableRoot, FenceCertificate, SignedFenced, chain_fold,
+            identity::TestIdentities, root_digest,
+        };
+        let ids = Arc::new(TestIdentities::new());
+        // The old segment: base 4, records at 4 and 5, flushed at 5.
+        let mut old = genesis(1);
+        old.base = Lsn(4);
+        let old_id = old.id();
+        let records = [rec(b"a"), rec(b"b")];
+        let chain = chain_fold(chain_base(old_id), &records);
+        let writer = TestWriter::new(1, &old);
+        let durable = DurableRoot {
+            root: root_digest(b"F"),
+            through: Lsn(5),
+            chain,
+            seal: writer.seal(Lsn(5), chain, Lsn(5)),
+            last_masking: Lsn(0),
+        };
+        let reply = |k: u128| {
+            SignedFenced::sign(&ids.issue(KeeperId(k)), old_id, Lsn(5), chain, 1_000).unwrap()
+        };
+        let link = |checkpoint| Predecessor::Segment {
+            id: old_id,
+            base: Lsn(4),
+            end: Lsn(5),
+            members: old.members.clone(),
+            chain,
+            seal: Some(writer.seal(Lsn(5), chain, Lsn(5))),
+            fence: FenceCertificate {
+                replies: vec![reply(1), reply(2)],
+            },
+            checkpoint,
+        };
+        let successor = |nonce, checkpoint| {
+            let mut g = genesis(nonce);
+            g.base = Lsn(6);
+            g.predecessor = link(checkpoint);
+            g
+        };
+        let mut keeper = Segments::new(KeeperId(1), "a", 1000, 16).with_verifier(ids.clone());
+        let mut create = |g: SegmentGenesis| keeper.step(&caller(1), 0, SegRequest::Genesis { genesis: g }).0;
+        let good = Checkpoint::of(durable, &old);
+        let stranger = TestWriter::new(9, &old);
+        let mut low = durable;
+        low.seal = writer.seal(Lsn(5), chain, Lsn(4));
+        let mut other_key = Checkpoint::of(
+            DurableRoot {
+                seal: stranger.seal(Lsn(5), chain, Lsn(5)),
+                ..durable
+            },
+            &old,
+        );
+        other_key.segment_key = TestWriter::key(9);
+        for (nonce, bad) in [
+            (
+                10,
+                Checkpoint {
+                    root: DurableRoot {
+                        seal: stranger.seal(Lsn(5), chain, Lsn(5)),
+                        ..durable
+                    },
+                    ..good
+                },
+            ),
+            (11, other_key),
+            (12, Checkpoint::of(low, &old)),
+            (
+                13,
+                Checkpoint {
+                    genesis_digest: [0; 32],
+                    ..good
+                },
+            ),
+        ] {
+            assert_eq!(
+                create(successor(nonce, Some(Box::new(bad)))),
+                SegReply::Refused(SegRefusal::Malformed),
+                "nonce {nonce}"
+            );
+        }
+        assert_eq!(create(successor(20, Some(Box::new(good)))), SegReply::Created);
+        assert_eq!(create(successor(21, None)), SegReply::Created);
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 9;
+pub const LOG_FORMAT: u16 = 10;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -117,6 +117,10 @@ pub enum Predecessor {
     /// keepers held (SPEC r4 §7.1 step 6). `base` is the old segment's
     /// base, so a reader without the old genesis (a keeper checking a
     /// successor) knows its floor `base − 1 ≤ end`.
+    ///
+    /// `checkpoint` is the newest flush root of the old segment the sealer
+    /// named (`Next::Hot.checkpoint`), with the old `segment_key` bound to
+    /// `id` ([`Checkpoint::holds`]): a checked root a walk may stop at.
     Segment {
         id: SegmentId,
         base: Lsn,
@@ -125,7 +129,75 @@ pub enum Predecessor {
         chain: Digest32,
         seal: Option<BatchSeal>,
         fence: FenceCertificate,
+        checkpoint: Option<Box<Checkpoint>>,
     },
+}
+
+/// A flush root of a sealed segment carried by its successor's link
+/// (`Predecessor::Segment.checkpoint`): the [`DurableRoot`], and the old
+/// segment's `segment_key` with its genesis digest, enough to recompute
+/// the old id ([`SegmentGenesis::id`] is `SHA-256(tag ‖ segment_key ‖
+/// SHA-256(genesis bytes))`), so the key is bound to the id without the old
+/// genesis. Keepers check it when they create the new genesis (it is part
+/// of [`SegmentGenesis::well_formed`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Checkpoint {
+    pub root: DurableRoot,
+    pub segment_key: [u8; 32],
+    pub genesis_digest: [u8; 32],
+}
+
+impl Checkpoint {
+    /// The checkpoint `root` of the segment `genesis`.
+    pub fn of(root: DurableRoot, genesis: &SegmentGenesis) -> Self {
+        Self {
+            root,
+            segment_key: genesis.segment_key,
+            genesis_digest: genesis.digest(),
+        }
+    }
+
+    /// Whether it holds for the link to segment `id` (base `base`,
+    /// recorded end `end`): the key and digest recompute `id`, `root.through
+    /// ≤ end`, and the root checks under that key
+    /// ([`DurableRoot::check_under`]).
+    pub fn holds(&self, id: SegmentId, base: Lsn, end: Lsn) -> bool {
+        segment_id(&self.segment_key, &self.genesis_digest) == id
+            && self.root.through <= end
+            && self
+                .root
+                .check_under(id, base, &self.segment_key, None)
+                .is_ok()
+    }
+
+    /// Canonical bytes: the durable root, segment key 32, genesis digest 32.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        self.root.put(out);
+        out.extend_from_slice(&self.segment_key);
+        out.extend_from_slice(&self.genesis_digest);
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Some(Self {
+            root: DurableRoot::read(input)?,
+            segment_key: input.array()?,
+            genesis_digest: input.array()?,
+        })
+    }
+}
+
+/// A segment id from its key and genesis digest: the first 16 bytes of
+/// `SHA-256("logkeeper/segment/vN\0" ‖ segment_key ‖ genesis digest)`.
+pub fn segment_id(segment_key: &[u8; 32], genesis_digest: &[u8; 32]) -> SegmentId {
+    let mut hasher = Sha256::new();
+    hasher.update(SEGMENT_TAG);
+    hasher.update(segment_key);
+    hasher.update(genesis_digest);
+    let digest = hasher.finalize();
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    SegmentId(u128::from_be_bytes(id))
 }
 
 /// A segment's genesis (SPEC r4 §2.1). Created at the members before any
@@ -155,7 +227,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v13\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v14\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -269,6 +341,7 @@ impl SegmentGenesis {
                 chain,
                 seal,
                 fence,
+                checkpoint,
             } => {
                 out.push(2);
                 out.extend_from_slice(&id.0.to_be_bytes());
@@ -284,6 +357,13 @@ impl SegmentGenesis {
                     }
                 }
                 fence.put(&mut out);
+                match checkpoint {
+                    None => out.push(0),
+                    Some(checkpoint) => {
+                        out.push(1);
+                        checkpoint.put(&mut out);
+                    }
+                }
             }
         }
         put_members(&mut out, &self.members);
@@ -334,6 +414,11 @@ impl SegmentGenesis {
                         _ => return None,
                     },
                     fence: FenceCertificate::read(input)?,
+                    checkpoint: match input.u8()? {
+                        0 => None,
+                        1 => Some(Box::new(Checkpoint::read(input)?)),
+                        _ => return None,
+                    },
                 },
                 _ => return None,
             },
@@ -343,20 +428,21 @@ impl SegmentGenesis {
         })
     }
 
-    /// The segment's id.
+    /// The segment's id: [`segment_id`] of its `segment_key` and
+    /// [`SegmentGenesis::digest`].
     pub fn id(&self) -> SegmentId {
-        let mut hasher = Sha256::new();
-        hasher.update(SEGMENT_TAG);
-        hasher.update(self.bytes());
-        let digest = hasher.finalize();
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        SegmentId(u128::from_be_bytes(id))
+        segment_id(&self.segment_key, &self.digest())
+    }
+
+    /// `SHA-256` of the genesis's canonical bytes.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.bytes()).into()
     }
 
     /// The shape keepers check (SPEC r4 §2.1, Q6(d)): a known format,
     /// `base ≥ 1`, exactly three members in three distinct, named zones,
-    /// distinct keepers, and a predecessor that ends at `base − 1`.
+    /// distinct keepers, and a predecessor that ends at `base − 1` (with a
+    /// checkpoint that holds, [`Checkpoint::holds`]).
     pub fn well_formed(&self) -> bool {
         let zones_distinct = self.members.len() == MEMBERS
             && self
@@ -373,15 +459,19 @@ impl SegmentGenesis {
             Predecessor::Empty => self.base == Lsn(1),
             Predecessor::Root { through, .. } => through.0.checked_add(1) == Some(self.base.0),
             Predecessor::Segment {
+                id,
                 base,
                 end,
                 members,
                 seal,
+                checkpoint,
                 ..
             } => {
                 // Contiguous: the old segment held `(base − 1 .. end]`, and
-                // only an empty one (`end = base − 1`) has no seal.
-                end.0.checked_add(1) == Some(self.base.0)
+                // only an empty one (`end = base − 1`) has no seal. A
+                // checkpoint holds for the old segment.
+                checkpoint.as_ref().is_none_or(|c| c.holds(*id, *base, *end))
+                    && end.0.checked_add(1) == Some(self.base.0)
                     && base.0 >= 1
                     && base.0 - 1 <= end.0
                     && members.len() == MEMBERS
@@ -902,19 +992,21 @@ pub enum ForkFrom {
     /// An awake parent's fresh flush root `F`, proved by the parent's Hot
     /// segment: `durable` checks under `segment` ([`DurableRoot::check`]),
     /// `segment.db` is the fork's `parent`, and `segment` is continuous
-    /// with `prior`, the parent's last checked root: `walk` holds the
-    /// geneses of the older segments between them, newest first (each one
-    /// the previous one's `Predecessor::Segment`, by id, base and members,
-    /// its link's quorum fence certificate admitting its `end` and chain),
-    /// and the last genesis (or `segment` itself, with no walk) has
-    /// `Predecessor::Root` equal to `prior`'s digest, `through`, chain and
-    /// basis. At most [`MAX_FORK_WALK`] links (`ChainTooLong`). `prior`
-    /// checks on its own basis and carries no leaves.
+    /// with the parent's nearest checked root. Following `Predecessor::Segment`
+    /// links from `segment` (each link's quorum fence certificate admitting
+    /// its `end` and chain; `walk` holds the older geneses, newest first,
+    /// each the previous link's by id, base, members and the parent's db),
+    /// the walk ends at the first link that carries a [`Checkpoint`] (a
+    /// root the keepers checked when they created the genesis: `prior` is
+    /// then `None` and the walk holds no genesis past that link), or else
+    /// at a `Predecessor::Root` equal to `prior`'s digest, `through`, chain
+    /// and basis (`prior` checks on its own basis and carries no leaves).
+    /// At most [`MAX_FORK_WALK`] links (`ChainTooLong`).
     Flush {
         durable: DurableRoot,
         segment: Box<SegmentGenesis>,
         walk: Vec<SegmentGenesis>,
-        prior: Box<RootPrev>,
+        prior: Option<Box<RootPrev>>,
     },
 }
 
@@ -948,53 +1040,80 @@ impl ForkFrom {
                 if walk.len() > MAX_FORK_WALK {
                     return Err(LogError::chain_too_long(walk.len()));
                 }
-                if segment.db != *parent || !segment.well_formed() || !prior.leaves.is_empty() {
+                if segment.db != *parent
+                    || !segment.well_formed()
+                    || prior.as_ref().is_some_and(|p| !p.leaves.is_empty())
+                {
                     return Err(LogError::InvalidBasis);
                 }
                 durable.check(segment)?;
                 let mut current: &SegmentGenesis = segment;
-                for genesis in walk {
-                    let Predecessor::Segment {
-                        id,
-                        base,
-                        end,
-                        members,
-                        chain,
-                        fence,
-                        ..
-                    } = &current.predecessor
-                    else {
-                        return Err(LogError::InvalidBasis);
-                    };
-                    if genesis.id() != *id
-                        || genesis.base != *base
-                        || genesis.members != *members
-                        || genesis.db != *parent
-                        || base.0 == 0
-                    {
-                        return Err(LogError::InvalidBasis);
+                let mut links = 0;
+                loop {
+                    match &current.predecessor {
+                        Predecessor::Root {
+                            digest,
+                            through,
+                            chain,
+                            basis,
+                        } => {
+                            let Some(prior) = prior else {
+                                return Err(LogError::InvalidBasis);
+                            };
+                            if links != walk.len()
+                                || *digest != prior.root
+                                || *through != prior.through
+                                || *chain != prior.chain
+                                || *basis != prior.basis
+                            {
+                                return Err(LogError::InvalidBasis);
+                            }
+                            return prior.basis.check(prior.through, &prior.chain, verifier);
+                        }
+                        Predecessor::Segment {
+                            id,
+                            base,
+                            end,
+                            members,
+                            chain,
+                            fence,
+                            checkpoint,
+                            ..
+                        } => {
+                            links += 1;
+                            if links > MAX_FORK_WALK {
+                                return Err(LogError::chain_too_long(links));
+                            }
+                            if base.0 == 0 {
+                                return Err(LogError::InvalidBasis);
+                            }
+                            fence.admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)?;
+                            // The nearest checkpoint is a checked root: the
+                            // walk ends here (`current` is well formed, so
+                            // the checkpoint holds for this link).
+                            if checkpoint.is_some() {
+                                return if links - 1 == walk.len() && prior.is_none() {
+                                    Ok(())
+                                } else {
+                                    Err(LogError::InvalidBasis)
+                                };
+                            }
+                            let Some(genesis) = walk.get(links - 1) else {
+                                return Err(LogError::InvalidBasis);
+                            };
+                            if genesis.id() != *id
+                                || genesis.base != *base
+                                || genesis.members != *members
+                                || genesis.db != *parent
+                                || !genesis.well_formed()
+                            {
+                                return Err(LogError::InvalidBasis);
+                            }
+                            current = genesis;
+                        }
+                        Predecessor::Empty => return Err(LogError::InvalidBasis),
                     }
-                    fence.admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)?;
-                    current = genesis;
                 }
-                match &current.predecessor {
-                    Predecessor::Root {
-                        digest,
-                        through,
-                        chain,
-                        basis,
-                    } if *digest == prior.root
-                        && *through == prior.through
-                        && *chain == prior.chain
-                        && *basis == prior.basis => {}
-                    // The walk stops at the bound with another segment
-                    // link still to follow: the chain is longer.
-                    Predecessor::Segment { .. } if walk.len() == MAX_FORK_WALK => {
-                        return Err(LogError::chain_too_long(walk.len() + 1));
-                    }
-                    _ => return Err(LogError::InvalidBasis),
-                }
-                prior.basis.check(prior.through, &prior.chain, verifier)
             }
         }
     }
@@ -1002,7 +1121,8 @@ impl ForkFrom {
     /// Canonical bytes: u8 0 `Root` and a previous root; u8 1 `Flush`: the
     /// durable root ([`DurableRoot::put`]), the segment's genesis (u32
     /// length, [`SegmentGenesis::bytes`]), the walk (u8 count, each u32
-    /// length and genesis bytes), the prior root (a previous root).
+    /// length and genesis bytes), the prior root (u8 0, or 1 and a previous
+    /// root).
     fn put(&self, out: &mut Vec<u8>) {
         match self {
             ForkFrom::Root(prev) => {
@@ -1022,7 +1142,13 @@ impl ForkFrom {
                 for genesis in walk.iter().take(usize::from(u8::MAX)) {
                     put_bytes(out, &genesis.bytes());
                 }
-                prior.put(out);
+                match prior {
+                    None => out.push(0),
+                    Some(prior) => {
+                        out.push(1);
+                        prior.put(out);
+                    }
+                }
             }
         }
     }
@@ -1045,7 +1171,11 @@ impl ForkFrom {
                     durable,
                     segment,
                     walk,
-                    prior: Box::new(RootPrev::read(input, depth)?),
+                    prior: match input.u8()? {
+                        0 => None,
+                        1 => Some(Box::new(RootPrev::read(input, depth)?)),
+                        _ => return None,
+                    },
                 })
             }
             _ => None,
@@ -1542,16 +1672,34 @@ impl DurableRoot {
     /// `masking_base ≤ last_masking ≤ through`.
     /// `InvalidBasis` otherwise.
     pub fn check(&self, genesis: &SegmentGenesis) -> LogResult<()> {
+        self.check_under(
+            genesis.id(),
+            genesis.base,
+            &genesis.segment_key,
+            Some(genesis.masking_base),
+        )
+    }
+
+    /// [`DurableRoot::check`] for the segment `id` with base `base` and key
+    /// `segment_key`, without its genesis: `masking_base`, when known, bounds
+    /// `last_masking` from below.
+    pub fn check_under(
+        &self,
+        id: SegmentId,
+        base: Lsn,
+        segment_key: &[u8; 32],
+        masking_base: Option<Lsn>,
+    ) -> LogResult<()> {
         let seal = &self.seal;
-        let holds = genesis.base <= self.through
-            && genesis.masking_base <= self.last_masking
+        let holds = base <= self.through
+            && masking_base.is_none_or(|m| m <= self.last_masking)
             && self.last_masking <= self.through
             && seal.last == self.through
             && seal.chain == self.chain
             && seal.commit >= self.through
             && keys::verify_signature(
-                &genesis.segment_key,
-                &BatchSeal::message(genesis.id(), seal.last, &seal.chain, seal.commit),
+                segment_key,
+                &BatchSeal::message(id, seal.last, &seal.chain, seal.commit),
                 &seal.signature.0,
             );
         if holds {
@@ -1751,7 +1899,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v9\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v10\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -1911,7 +2059,17 @@ pub enum Next {
     /// succeed (the writer rule). A planned move has the old writer fence
     /// its segment, after which the new writer seals at once (a fence of a
     /// fenced segment is admitted for anyone in scope).
-    Hot { writer: KeyDigest },
+    ///
+    /// `checkpoint` (from `Hot` only; `InvalidBasis` from `Cold`) is the
+    /// newest flush root of the sealed segment, as RTDB knows it
+    /// (Logkeeper cannot list RTDB's roots): it must check under the old
+    /// genesis ([`DurableRoot::check`]) and lie at or below the recovered
+    /// `E` (`InvalidBasis`). The new genesis's link carries it
+    /// ([`Checkpoint`]), so continuity walks stop there.
+    Hot {
+        writer: KeyDigest,
+        checkpoint: Option<DurableRoot>,
+    },
     /// Park, or re-root a cold database (S6, split):
     /// - from `Hot`: `through` must equal the recovered end `E` exactly
     ///   (otherwise `TailBeyondRoot{end}` or `RootBeyondTail{end}`);
@@ -2576,6 +2734,7 @@ mod tests {
                     signature: Signature([7; 64]),
                 }),
                 fence: certificate(SegmentId(9), &[(1, 10, [6; 32]), (2, 9, [8; 32])]),
+                checkpoint: None,
             },
             members: vec![member(4, "a"), member(5, "b"), member(6, "c")],
             masking_base: Lsn(3),
@@ -2640,13 +2799,13 @@ mod tests {
                             },
                             segment: Box::new(g.clone()),
                             walk: vec![g.clone()],
-                            prior: Box::new(RootPrev {
+                            prior: Some(Box::new(RootPrev {
                                 root: [1; 32],
                                 through: Lsn(6),
                                 chain: [1; 32],
                                 basis: RootBasis::Empty,
                                 leaves: Vec::new(),
-                            }),
+                            })),
                         },
                         cap: Lsn(5),
                     },

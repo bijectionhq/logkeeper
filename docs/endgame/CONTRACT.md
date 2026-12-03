@@ -42,8 +42,25 @@ is no compatibility path.
   zone}` names a keeper; it signs with its CA-bound identity (§3), so the
   genesis names no key. Its `SegmentGenesis`
   names `base`, `predecessor` (`Empty`, `Root{digest, through, chain, basis}`, or
-  `Segment{id, base, end, members, chain, seal, fence}`, where `base` is the old segment's) and `masking_base`. The
-  id is the digest of the genesis.
+  `Segment{id, base, end, members, chain, seal, fence, checkpoint}`, where `base` is the old segment's) and `masking_base`. The
+  id is the first 16 bytes of `SHA-256("logkeeper/segment/v14\0" ‖
+  segment_key ‖ SHA-256(genesis bytes))` (`segment_id`), so a link can
+  bind the old `segment_key` to the old id from the key and the genesis
+  digest alone.
+- **A checkpoint at every seal.** `Next::Hot{writer, checkpoint:
+  Option<DurableRoot>}`: from Hot, `checkpoint` is the sealed segment's
+  newest flush root as RTDB knows it (Logkeeper cannot list RTDB's
+  roots). The seal checks it before fencing (`DurableRoot::check` under
+  the old genesis) and against the recovered `E` (`through ≤ E`);
+  `InvalidBasis` otherwise, and from Cold. The new genesis's link carries
+  it as `Checkpoint{root: DurableRoot, segment_key, genesis_digest}`;
+  keepers verify it when they create the genesis, with the link's
+  certificate (`Checkpoint::holds`, part of `SegmentGenesis::well_formed`:
+  the key and digest recompute the old id, the seal verifies under that
+  key at exactly `through` with `commit ≥ through`, `through ≤ end`;
+  `Malformed` otherwise). A `ForkFrom::Flush` continuity walk and the
+  successor-floor walk stop at the nearest link that carries one, as at a
+  checked root.
 - **Positions** (`Lsn`) run on across segments: `base = E + 1` of the
   predecessor.
 - **The only authority act is `seal`.** If the head is Hot, `seal`:
@@ -83,7 +100,7 @@ is no compatibility path.
 | `head(db)` | anyone in scope | A strongly consistent register read. `None` if never created. |
 | `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0}`. `Exists` otherwise. |
 | `adopt(db, root, through, chain, basis, last_masking, after)` | anyone in scope | Create-only `Cold{root, through, chain, basis, last_masking}` at version `after + 1` (the old `End`'s version for a pool move, `HeadVersion(0)` for a fork). Used for a pool move's successor (from the old `End`: its `end`, `chain` and `basis`) or a fork (`RootBasis::Fork{parent, from, cap}`, with `through = cap`). A basis that does not admit `through` and `chain` is refused (`InvalidBasis`, `InvalidFence`, `UnprovenLoss`). |
-| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, chain, leaves, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise), `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise) and `leaves` empty; from Cold (a re-root `R → R′`), `leaves` are the leaf digests of the records folded on top of `R`: `through = R.through + leaves.len()` (`StaleRoot` if not forward, `InvalidBasis` on a count mismatch) and `chain = chain_fold_leaves(R.chain, leaves)` (`ChainMismatch` otherwise). `Next::End{root, successor, lost, evidence, durable}`: terminal; a loss is declared of a Hot head only, and `lost` requires `LossEvidence` covering a lost quorum. `durable: Option<DurableRoot>` comes only with `lost` (`InvalidBasis`): the declarer's newest durable flush root of the segment, `DurableRoot{root: root_digest, through, chain, seal: BatchSeal, last_masking}`. It is checked before anything is fenced: `base ≤ through`, `seal.last = through`, `seal.chain = chain`, `seal.commit ≥ through`, the seal verifies under the segment's `segment_key`, `masking_base ≤ last_masking ≤ through`, and `root` is the root's reference bytes (`root_digest(root) = durable.root`); `InvalidBasis` otherwise. The declared `End` then records `end = through`, its `chain` and `last_masking`, and `root`; without `durable`, `end = base − 1` with the base chain. Acknowledged writes above the newest durable root are lost. The root object itself is RTDB's: Logkeeper checks its reference bytes' digest, not its content. A declared loss whose fence reaches a quorum lost nothing: it is refused with `NotLost` (wire code `not-lost`, "quorum reachable") and writes nothing; the segment is fenced, and the caller runs a normal seal or failover of the same database (no `D′`, no rebind, no loss). The seal fills in `basis` and `End.chain`. |
+| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer, checkpoint}`: `writer` must be the caller's key; `checkpoint` (from Hot only) is the sealed segment's newest flush root, checked before fencing and against `E` (`InvalidBasis`), carried by the new genesis's link (§1). `Next::Cold{root, through, chain, leaves, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise), `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise) and `leaves` empty; from Cold (a re-root `R → R′`), `leaves` are the leaf digests of the records folded on top of `R`: `through = R.through + leaves.len()` (`StaleRoot` if not forward, `InvalidBasis` on a count mismatch) and `chain = chain_fold_leaves(R.chain, leaves)` (`ChainMismatch` otherwise). `Next::End{root, successor, lost, evidence, durable}`: terminal; a loss is declared of a Hot head only, and `lost` requires `LossEvidence` covering a lost quorum. `durable: Option<DurableRoot>` comes only with `lost` (`InvalidBasis`): the declarer's newest durable flush root of the segment, `DurableRoot{root: root_digest, through, chain, seal: BatchSeal, last_masking}`. It is checked before anything is fenced: `base ≤ through`, `seal.last = through`, `seal.chain = chain`, `seal.commit ≥ through`, the seal verifies under the segment's `segment_key`, `masking_base ≤ last_masking ≤ through`, and `root` is the root's reference bytes (`root_digest(root) = durable.root`); `InvalidBasis` otherwise. The declared `End` then records `end = through`, its `chain` and `last_masking`, and `root`; without `durable`, `end = base − 1` with the base chain. Acknowledged writes above the newest durable root are lost. The root object itself is RTDB's: Logkeeper checks its reference bytes' digest, not its content. A declared loss whose fence reaches a quorum lost nothing: it is refused with `NotLost` (wire code `not-lost`, "quorum reachable") and writes nothing; the segment is fenced, and the caller runs a normal seal or failover of the same database (no `D′`, no rebind, no loss). The seal fills in `basis` and `End.chain`. |
 | `append(segment, at, records)` | the segment's writer, after its own CAS | Returns `Appended{end, witnessed}` once a quorum holds the batch. Refusals: `Gap{accepted}` if `at` is not next; `Fenced`; `Expired`. |
 | `query(segment)` | anyone in scope | `Query{fenced, target, commit, last_masking}`, from all three members, preferring an all-unfenced quorum. |
 | `fresh(db)` | anyone in scope | The fresh-read loop (§4). |
@@ -169,7 +186,7 @@ is no compatibility path.
   struct RootPrev { root: [u8; 32] /* root_digest(R) */, through, chain, basis: RootBasis, leaves: Vec<Digest32> }
   enum ForkFrom {
       Root(Box<RootPrev>),                    // a root Logkeeper already checked (parked, ended, a link's)
-      Flush { durable: DurableRoot, segment: Box<SegmentGenesis>, walk: Vec<SegmentGenesis>, prior: Box<RootPrev> }, // an awake parent's flush root F
+      Flush { durable: DurableRoot, segment: Box<SegmentGenesis>, walk: Vec<SegmentGenesis>, prior: Option<Box<RootPrev>> }, // an awake parent's flush root F
   }
   struct DurableRoot { root: [u8; 32] /* root_digest */, through: Lsn, chain: Digest32, seal: BatchSeal, last_masking: Lsn }
   ```
@@ -197,15 +214,17 @@ is no compatibility path.
   through`, under `segment.segment_key`, `base ≤ through`), `segment.db`
   is the fork's `parent` (a valid seal from another database's segment is
   refused), and `segment` is continuous with `prior`, the parent's last
-  checked root: `walk` holds the older segments' geneses, newest first,
-  each the previous one's `Predecessor::Segment` (id, base, members, the
-  parent's db) whose quorum fence certificate admits its `end` and chain,
-  and the last one (or `segment` with no walk) has `Predecessor::Root`
-  equal to `prior` (digest, `through`, chain, basis); `prior` carries no
-  leaves and holds on its own basis. At most `MAX_FORK_WALK = 16` links
+  checked root: following `Predecessor::Segment` links from `segment`
+  (each link's quorum fence certificate admitting its `end` and chain;
+  `walk` holds the older segments' geneses, newest first, each the
+  previous link's by id, base, members and the parent's db), the walk ends
+  at the nearest link carrying a `Checkpoint` (then `prior` is `None` and
+  the walk holds no genesis past that link), or at a `Predecessor::Root`
+  equal to `prior` (digest, `through`, chain, basis; `prior` carries no
+  leaves and holds on its own basis). At most `MAX_FORK_WALK = 16` links
   (the successor floors' bound): a longer walk, or one cut at 16 with
   another segment link to follow, is refused with `ChainTooLong{links,
-  max}`. Every other mismatch is `InvalidBasis` (`InvalidFence` for a link
+  max}`, also when no checkpoint is within 16 links. Every other mismatch is `InvalidBasis` (`InvalidFence` for a link
   certificate). The
   child reads the parent root filtered to positions `≤ cap` (RTDB's
   read-time filter; its `read_floor` is RTDB's and not checked here). `Head::check_basis` adds that an `End` is
@@ -367,7 +386,7 @@ effect), `Corrupted`.
   with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
-  JSONL (header `{"version":10}`, one `Call` per line), and checks it
+  JSONL (header `{"version":11}`, one `Call` per line), and checks it
   (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
   `contract/replay` (`contract-check`) checks an export from stdin.
 
@@ -473,7 +492,8 @@ For `Flush`, `F` is proved by the writer's seal; when the caller's
 `RootFetch` returns `F`, its `FetchedRoot.db` must be the parent and its
 bytes digest, `through` and chain `F`'s (`ForkParent`); without it, the
 seal alone proves `F`. The verifier then goes on into `prior`'s basis when
-it covers `p`. `proof.verify_with(&db, &head, verifier, roots)` verifies it: the
+it covers `p` (a walk that ended at a checkpoint names no prior root, so
+the parent's own forks below it are not followed). `proof.verify_with(&db, &head, verifier, roots)` verifies it: the
 caller supplies `roots: &dyn RootFetch`, which fetches the parent's
 immutable root object by digest and decodes its `through`, chain and basis
 (roots are RTDB's format). The verifier checks `FetchedRoot.db` is the parent, `root_digest(bytes)` is the

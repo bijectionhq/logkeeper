@@ -530,7 +530,7 @@ pub struct TrimFloors {
     pub floors: Vec<(SegmentGenesis, FloorSeal)>,
 }
 
-const FLOORS_TAG: &[u8] = b"logkeeper/trim-floors/v5\0";
+const FLOORS_TAG: &[u8] = b"logkeeper/trim-floors/v6\0";
 
 impl TrimFloors {
     /// The tag, keeper u128, a u32 count of floors, each the genesis (u32

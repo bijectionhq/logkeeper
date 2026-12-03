@@ -270,6 +270,16 @@ impl LogApi for MemoryLog {
                     }),
                 });
             }
+            // A checkpoint names a flush root of the Hot segment being
+            // sealed, checked before anything is fenced.
+            let checkpoint = match (&next, &current) {
+                (Next::Hot { checkpoint: Some(root), .. }, Head::Hot { genesis, .. }) => {
+                    root.check(genesis)?;
+                    Some(Box::new(super::Checkpoint::of(*root, genesis)))
+                }
+                (Next::Hot { checkpoint: Some(_), .. }, _) => return Err(LogError::InvalidBasis),
+                _ => None,
+            };
             // 1. Fence and recover.
             let (end, masking, recovered, basis, previous) = match &current {
                 Head::End { .. } => return Err(LogError::Ended),
@@ -322,6 +332,9 @@ impl LogApi for MemoryLog {
                     }
                     let (end, masking, chain, certificate) =
                         self.fence_locked(&mut world, segment.id)?;
+                    if checkpoint.as_ref().is_some_and(|c| c.root.through > end) {
+                        return Err(LogError::InvalidBasis);
+                    }
                     // The old writer's seal of its last batch (none for an
                     // empty segment), signed with the segment key the
                     // reference holds.
@@ -349,13 +362,14 @@ impl LogApi for MemoryLog {
                             chain,
                             seal,
                             fence: certificate,
+                            checkpoint,
                         },
                     )
                 }
             };
             // 2. Prepare.
             let value = match next {
-                Next::Hot { writer } => {
+                Next::Hot { writer, .. } => {
                     if writer != self.key {
                         return Err(LogError::NotWriter);
                     }
@@ -676,7 +690,7 @@ impl LogApi for MemoryLog {
             let head = self.head(db).await?.ok_or(LogError::NotFound)?;
             match &head.value {
                 Head::Hot { writer, .. } if *writer == self.key => {
-                    self.seal(db, head.version, Next::Hot { writer: self.key })
+                    self.seal(db, head.version, Next::Hot { writer: self.key, checkpoint: None })
                         .await
                 }
                 _ => Err(LogError::NotWriter),

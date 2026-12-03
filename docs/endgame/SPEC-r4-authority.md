@@ -72,7 +72,7 @@ As IDEAL §12, which is enforced in code. In this file:
 
 ### 2.1 Segment genesis
 
-A genesis is created at the keepers before any head names the segment. `SegmentId = H("logkeeper/segment/v5" ‖ canonical(genesis))`, so a segment id commits to every field below.
+A genesis is created at the keepers before any head names the segment. `SegmentId = H("logkeeper/segment/v14" ‖ segment_key ‖ H(canonical(genesis)))`, so a segment id commits to every field below, and a link can bind the old `segment_key` to the old id from the key and the genesis digest.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ A genesis is created at the keepers before any head names the segment. `SegmentI
 | `writer` | `KeyDigest` | The only key whose `append` keepers admit. The writer's `NodeId` is carried beside it as a hint and decides nothing |
 | `scope` | `{cell, pool}` | Who may create, read and fence (after silence). Also the IAM pool of the head |
 | `base` | `Lsn` | The position of the segment's first record. Positions are virtual and run on across segments |
-| `predecessor` | `Empty \| Root{digest, through, chain, basis} \| Segment{id, base, end, members, chain, seal, fence}` | What the segment continues. `base = through + 1` or `end + 1` |
+| `predecessor` | `Empty \| Root{digest, through, chain, basis} \| Segment{id, base, end, members, chain, seal, fence, checkpoint}` | What the segment continues. `base = through + 1` or `end + 1`. `checkpoint` is the old segment's newest flush root the sealer named (`Next::Hot.checkpoint`), with the old `segment_key` and genesis digest; keepers verify it at genesis (the key recomputes the old id, the writer's seal at exactly `through` with `commit ≥ through`, `through ≤ end`), and continuity walks (fork flush roots, successor floors) stop at the nearest one |
 | `members` | `[KeeperId; 3]` | One keeper per zone, chosen by hash (§5.4). **Fixed for the life of the segment** |
 | `masking_base` | `Lsn` | `last_masking` of the history at `base − 1`, carried from the predecessor or the root |
 | `nonce` | `u128` | Makes the id unique when two sealers prepare the same continuation |

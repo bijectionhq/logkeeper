@@ -27,7 +27,7 @@ use crate::next::log::{
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 10;
+pub const VERSION: u8 = 11;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -340,7 +340,7 @@ mod tests {
             .await
             .unwrap();
         let hot = recorder
-            .seal(&log, &db, cold.version, Next::Hot { writer: [1; 32] })
+            .seal(&log, &db, cold.version, Next::Hot { writer: [1; 32], checkpoint: None })
             .await
             .unwrap();
         let segment = hot.value.segment().map(|s: SegmentRef| s).unwrap();
@@ -356,7 +356,7 @@ mod tests {
             .await
             .unwrap();
         recorder
-            .seal(&log, &db, hot.version, Next::Hot { writer: [1; 32] })
+            .seal(&log, &db, hot.version, Next::Hot { writer: [1; 32], checkpoint: None })
             .await
             .unwrap();
         let calls = recorder.calls();

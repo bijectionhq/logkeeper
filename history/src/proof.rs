@@ -47,7 +47,7 @@ use sha2::{Digest as _, Sha256};
 use crate::verify_signature;
 
 /// The tag of [`InclusionProof::bytes`].
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v7\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v8\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -83,7 +83,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v7`).
+/// A record's inclusion proof (format `logkeeper/proof/v8`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
@@ -308,10 +308,11 @@ fn fork_ancestors(
                         }
                         out.push(parent);
                         target = Some((durable.through, durable.chain));
-                        if position <= prior.through {
-                            prior.basis
-                        } else {
-                            return Ok((out, target));
+                        // A walk that ended at a checkpoint names no prior
+                        // root: the parent's older forks are not followed.
+                        match prior {
+                            Some(prior) if position <= prior.through => prior.basis,
+                            _ => return Ok((out, target)),
                         }
                     }
                 }
@@ -604,7 +605,7 @@ impl InclusionProof {
         }
     }
 
-    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v7\0"`,
+    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v8\0"`,
     /// position u64, masking u8, record u32 length and bytes, the segment
     /// genesis u32 length and bytes, before 32 bytes, the seal (112 bytes),
     /// steps (u32 count; each u8 0 and a leaf digest 32 bytes, or u8 1 and

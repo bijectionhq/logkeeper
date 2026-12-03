@@ -613,11 +613,34 @@ impl Log {
                 }),
             });
         }
-        if let Next::Hot { writer } = &next
+        if let Next::Hot { writer, .. } = &next
             && *writer != self.key()
         {
             return Err(LogError::NotWriter);
         }
+        // A checkpoint names a flush root of the Hot segment being sealed,
+        // checked before anything is fenced (and against `E` once
+        // recovered).
+        let checkpoint = match (&next, &current.head) {
+            (
+                Next::Hot {
+                    checkpoint: Some(root),
+                    ..
+                },
+                Head::Hot { genesis, .. },
+            ) => {
+                root.check(genesis)?;
+                Some(Box::new(journal_contract::next::log::Checkpoint::of(*root, genesis)))
+            }
+            (
+                Next::Hot {
+                    checkpoint: Some(_),
+                    ..
+                },
+                _,
+            ) => return Err(LogError::InvalidBasis),
+            _ => None,
+        };
         // A declared loss needs evidence that a quorum of the segment's
         // members is gone; evidence comes only with `lost`.
         // A loss is declared of a hot segment only.
@@ -697,6 +720,11 @@ impl Log {
                     // is refused and nothing is written; the caller seals
                     // or fails over normally (same database).
                     Ok(_) if declared_loss => return Err(LogError::NotLost),
+                    Ok(Recovered { end, .. })
+                        if checkpoint.as_ref().is_some_and(|c| c.root.through > end) =>
+                    {
+                        return Err(LogError::InvalidBasis);
+                    }
                     Ok(Recovered {
                         end,
                         masking,
@@ -716,6 +744,7 @@ impl Log {
                             chain,
                             seal,
                             fence: certificate,
+                            checkpoint,
                         },
                         Some(segment.clone()),
                     ),
@@ -753,7 +782,7 @@ impl Log {
         // S5 to S7: prepare.
         let mut prepared = None;
         let value = match next {
-            Next::Hot { writer } => {
+            Next::Hot { writer, .. } => {
                 let (segment, signer) = self.prepare(db, end, predecessor, masking).await?;
                 // Before its first append (here: before its CAS), the new
                 // writer checks the recorded end against what the old
@@ -920,7 +949,7 @@ impl Log {
         let head = self.head(db).await?.ok_or(LogError::NotFound)?;
         match &head.value {
             Head::Hot { writer, .. } if *writer == self.key() => {
-                self.seal(db, head.version, Next::Hot { writer: self.key() })
+                self.seal(db, head.version, Next::Hot { writer: self.key(), checkpoint: None })
                     .await
             }
             _ => Err(LogError::NotWriter),
@@ -1841,7 +1870,8 @@ impl Log {
     /// Sends a successor floor (co-signed by this node's identity,
     /// [`Log::set_identity`]) for every predecessor in `segment`'s walk
     /// that a root through `through` covers (recorded end at or below
-    /// `through`), newest first, until a root or
+    /// `through`), newest first, until a root, the nearest link carrying a
+    /// checkpoint (its segment is the last one sent a floor), or
     /// an empty predecessor, a predecessor no member holds any more, or
     /// [`keeper::MAX_WALK`] links. Each floor carries the walk from
     /// `segment` down to its predecessor, so its keepers check it against
@@ -1869,6 +1899,7 @@ impl Log {
                 end,
                 members,
                 chain,
+                checkpoint,
                 ..
             }) = walk.last().map(|g| g.predecessor.clone())
             else {
@@ -1881,6 +1912,9 @@ impl Log {
                 // Not yet covered (an older one may be): the next trim
                 // tries again.
                 done = false;
+                if checkpoint.is_some() {
+                    break;
+                }
                 walk.push(previous.genesis);
                 continue;
             }
@@ -1912,6 +1946,11 @@ impl Log {
                 )
             }) {
                 done = false;
+            }
+            // The nearest checkpoint is a checked root: the segments below
+            // it were covered by its writer's own floors.
+            if checkpoint.is_some() {
+                break;
             }
             walk.push(previous.genesis);
         }

@@ -180,6 +180,7 @@ impl Seg {
             chain: self.chain(end),
             seal: (end >= self.genesis.base.0).then(|| self.seal(end)),
             fence: self.fence(),
+            checkpoint: None,
         }
     }
 
@@ -996,7 +997,7 @@ fn a_fork_from_an_awake_parents_flush_root() {
                 durable,
                 segment: Box::new(segment.genesis.clone()),
                 walk,
-                prior: Box::new(prior.clone()),
+                prior: Some(Box::new(prior.clone())),
             },
             cap: Lsn(cap),
         },

@@ -123,7 +123,7 @@ fn hot(head: &Versioned<Head>) -> SegmentRef {
 
 async fn wake(log: &Log, db: &DbRef, n: u8) -> Versioned<Head> {
     let cold = log.create(db, Bytes::from_static(b"root")).await.unwrap();
-    log.seal(db, cold.version, Next::Hot { writer: key(n) })
+    log.seal(db, cold.version, Next::Hot { writer: key(n), checkpoint: None })
         .await
         .unwrap()
 }
@@ -148,8 +148,8 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
         let (a, b) = (world.log(1), world.log(2));
         let cold = a.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let (ra, rb) = tokio::join!(
-            a.seal(&db, cold.version, Next::Hot { writer: key(1) }),
-            b.seal(&db, cold.version, Next::Hot { writer: key(2) }),
+            a.seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None }),
+            b.seal(&db, cold.version, Next::Hot { writer: key(2), checkpoint: None }),
         );
         let (winner, loser, winner_log, loser_log) = match (ra, rb) {
             (Ok(head), Err(LogError::Moved { .. })) => (head, 2u8, a, b),
@@ -217,7 +217,7 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     assert_eq!(other.fence(&segment).await, Err(LogError::Unavailable));
     assert_eq!(
         other
-            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
             .await,
         Err(LogError::Unavailable)
     );
@@ -233,7 +233,7 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     world.keepers.restart(m[2]);
     tokio::time::sleep(Q * 2).await;
     let moved = other
-        .seal(&db, head.version, Next::Hot { writer: key(2) })
+        .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
         .await
         .unwrap();
     let successor = hot(&moved);
@@ -563,7 +563,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         let current = writer.head(&target).await.unwrap().unwrap();
         assert_eq!(
             writer
-                .seal(&target, current.version, Next::Hot { writer: key(1) })
+                .seal(&target, current.version, Next::Hot { writer: key(1), checkpoint: None })
                 .await,
             Err(error)
         );
@@ -642,7 +642,7 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     let other = world.log(2);
     let current = other.head(&db).await.unwrap().unwrap();
     let moved = other
-        .seal(&db, current.version, Next::Hot { writer: key(2) })
+        .seal(&db, current.version, Next::Hot { writer: key(2), checkpoint: None })
         .await
         .unwrap();
     let recorded = hot(&moved).genesis.floor();
@@ -714,7 +714,7 @@ async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
         other => panic!("unexpected {other:?}"),
     }
     let moved = writer
-        .seal(&db, head.version, Next::Hot { writer: key(1) })
+        .seal(&db, head.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     let query = reader.query(&segment).await.unwrap();
@@ -958,13 +958,13 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
         .await
         .unwrap();
     let second = writer
-        .seal(&db, first.version, Next::Hot { writer: key(1) })
+        .seal(&db, first.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     let s2 = hot(&second);
     writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
     let third = writer
-        .seal(&db, second.version, Next::Hot { writer: key(1) })
+        .seal(&db, second.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     let reader = world.log(5);
@@ -1038,7 +1038,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     // An honest seal recovers E = 3 with the writer's own record.
     let other = world.log(2);
     let moved = other
-        .seal(&db, head.version, Next::Hot { writer: key(2) })
+        .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
         .await
         .unwrap();
     assert_eq!(hot(&moved).genesis.base, Lsn(4));
@@ -1116,6 +1116,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
             chain: seal.chain,
             seal: Some(seal),
             fence,
+            checkpoint: None,
         };
         genesis
     };
@@ -1324,7 +1325,7 @@ async fn an_exported_history_replays_and_checks() {
         .await
         .unwrap();
     let woke = recorder
-        .seal(&a, &db, cold.version, Next::Hot { writer: key(1) })
+        .seal(&a, &db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     let s1 = hot(&woke);
@@ -1344,7 +1345,7 @@ async fn an_exported_history_replays_and_checks() {
     drop(a);
     tokio::time::sleep(Q * 2).await;
     let failed_over = recorder
-        .seal(&b, &db, woke.version, Next::Hot { writer: key(2) })
+        .seal(&b, &db, woke.version, Next::Hot { writer: key(2), checkpoint: None })
         .await
         .unwrap();
     let s2 = hot(&failed_over);
@@ -1518,7 +1519,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         let db = world.db(n);
         let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let hot = log
-            .seal(&db, cold.version, Next::Hot { writer: key(1) })
+            .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
             .await
             .unwrap();
         let segment = hot.value.segment().unwrap();
@@ -1551,7 +1552,7 @@ async fn the_writer_reports_the_oldest_epoch_it_pins_until_trimmed() {
     let db = world.db(1);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let hot = log
-        .seal(&db, cold.version, Next::Hot { writer: key(1) })
+        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     let segment = hot.value.segment().unwrap();
@@ -1598,7 +1599,7 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         let db = world.db(n);
         let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let hot = log
-            .seal(&db, cold.version, Next::Hot { writer: key(1) })
+            .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
             .await
             .unwrap();
         segments.push((db, hot.value.segment().unwrap()));
@@ -1656,12 +1657,12 @@ async fn no_append_before_the_writers_own_cas() {
     let (winner, loser) = (world.log(1), world.log(2));
     let cold = winner.create(&db, Bytes::from_static(b"root")).await.unwrap();
     let won = winner
-        .seal(&db, cold.version, Next::Hot { writer: key(1) })
+        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     assert!(matches!(
         loser
-            .seal(&db, cold.version, Next::Hot { writer: key(2) })
+            .seal(&db, cold.version, Next::Hot { writer: key(2), checkpoint: None })
             .await,
         Err(LogError::Moved { .. })
     ));
@@ -1716,7 +1717,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     // Piggybacks commit 3.
     writer.append(&s1, Lsn(4), vec![rec(b"c")]).await.unwrap();
     let second = writer
-        .seal(&db, first.version, Next::Hot { writer: key(1) })
+        .seal(&db, first.version, Next::Hot { writer: key(1), checkpoint: None })
         .await
         .unwrap();
     let s2 = hot(&second);
@@ -1977,7 +1978,7 @@ mod dead_writers {
         assert!(!forgettable(&world, &identities, &closed, day), "S is held untrimmed");
         let next = log(&world, &identities, 2);
         let moved = next
-            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
             .await
             .unwrap();
         let successor = hot(&moved);
@@ -2044,7 +2045,7 @@ mod dead_writers {
         tokio::time::sleep(Q * 2).await;
         let second = log(&world, &identities, 2);
         let head = second
-            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
             .await
             .unwrap();
         let s1 = hot(&head);
@@ -2055,7 +2056,7 @@ mod dead_writers {
         assert!(!forgettable(&world, &identities, &closed, day));
         let third = log(&world, &identities, 3);
         let head = third
-            .seal(&db, head.version, Next::Hot { writer: key(3) })
+            .seal(&db, head.version, Next::Hot { writer: key(3), checkpoint: None })
             .await
             .unwrap();
         let s2 = hot(&head);
@@ -2277,7 +2278,7 @@ mod dead_writers {
         world.keepers.stop(m[2]);
         let next = log(&world, &identities, 2);
         let moved = next
-            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
             .await
             .unwrap();
         world.keepers.restart(m[2]);

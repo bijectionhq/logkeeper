@@ -194,7 +194,7 @@ mod tests {
         let first = log(open(dir.path(), &keys).await, registers.clone());
         let cold = first.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let woke = first
-            .seal(&db, cold.version, Next::Hot { writer: [1; 32] })
+            .seal(&db, cold.version, Next::Hot { writer: [1; 32], checkpoint: None })
             .await
             .unwrap();
         let segment = woke.value.segment().unwrap();

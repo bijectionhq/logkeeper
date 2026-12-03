@@ -56,6 +56,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     drop_segment_is_guarded(harness).await;
     a_feed_walks_down_to_the_history(harness).await;
     a_fork_from_a_flush_walks_at_most_16_links(harness).await;
+    checkpoints_bound_the_fork_walk(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -119,6 +120,7 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -169,6 +171,7 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
             head.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -208,6 +211,7 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -235,7 +239,8 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
             &db,
             woke.version,
             Next::Hot {
-                writer: harness.key(2)
+                writer: harness.key(2),
+                checkpoint: None,
             }
         )
         .await,
@@ -255,6 +260,7 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         ),
         b.seal(
@@ -262,6 +268,7 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(2),
+                checkpoint: None,
             },
         ),
     )
@@ -301,6 +308,7 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -362,6 +370,7 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
             parked.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -385,6 +394,7 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -442,7 +452,8 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
             &db,
             ended.version,
             Next::Hot {
-                writer: harness.key(1)
+                writer: harness.key(1),
+                checkpoint: None,
             }
         )
         .await,
@@ -461,6 +472,7 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -477,7 +489,8 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
                     &db,
                     head.version,
                     Next::Hot {
-                        writer: harness.key(2)
+                        writer: harness.key(2),
+                        checkpoint: None,
                     }
                 )
                 .await,
@@ -510,6 +523,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -549,6 +563,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
             parked.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -568,6 +583,7 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -652,6 +668,7 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
             restored.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -682,6 +699,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -846,6 +864,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             adopted.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1024,7 +1043,7 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     assert_eq!(cold.version, HeadVersion(1));
     let woke = log
-        .seal(&db, cold.version, Next::Hot { writer: harness.key(1) })
+        .seal(&db, cold.version, Next::Hot { writer: harness.key(1), checkpoint: None })
         .await
         .unwrap();
     assert_eq!(woke.version, HeadVersion(2));
@@ -1043,7 +1062,7 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
     let parked = log.seal(&db, woke.version, park(1)).await.unwrap();
     assert_eq!(parked.version, HeadVersion(3));
     let again = log
-        .seal(&db, parked.version, Next::Hot { writer: harness.key(1) })
+        .seal(&db, parked.version, Next::Hot { writer: harness.key(1), checkpoint: None })
         .await
         .unwrap();
     assert_eq!(again.version, HeadVersion(4));
@@ -1061,6 +1080,7 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1074,6 +1094,7 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
             first.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1094,6 +1115,7 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1164,6 +1186,7 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             woke.version,
             Next::Hot {
                 writer: harness.key(2),
+                checkpoint: None,
             },
         )
         .await
@@ -1185,7 +1208,7 @@ pub async fn a_fork_from_a_flush_walks_at_most_16_links<H: LogHarness>(harness: 
     let db = harness.db(280);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let mut head = log
-        .seal(&db, cold.version, Next::Hot { writer: harness.key(1) })
+        .seal(&db, cold.version, Next::Hot { writer: harness.key(1), checkpoint: None })
         .await
         .unwrap();
     // Newest first: every segment the parent wrote.
@@ -1202,7 +1225,7 @@ pub async fn a_fork_from_a_flush_walks_at_most_16_links<H: LogHarness>(harness: 
         segments.insert(0, hot(&head).genesis);
     }
     assert_eq!(segments.len(), MAX_FORK_WALK + 1);
-    let child = flush_fork(harness, &log, &db, 281, &segments, MAX_FORK_WALK, &prior)
+    let child = flush_fork(harness, &log, &db, 281, &segments, MAX_FORK_WALK, Some(&prior))
         .await
         .unwrap();
     assert!(matches!(child.value, Head::Cold { .. }), "16 links pass");
@@ -1213,14 +1236,133 @@ pub async fn a_fork_from_a_flush_walks_at_most_16_links<H: LogHarness>(harness: 
         max: 16,
     });
     assert_eq!(
-        flush_fork(harness, &log, &db, 282, &segments, MAX_FORK_WALK + 1, &prior).await,
+        flush_fork(harness, &log, &db, 282, &segments, MAX_FORK_WALK + 1, Some(&prior)).await,
         too_long,
         "17 links given"
     );
     assert_eq!(
-        flush_fork(harness, &log, &db, 283, &segments, MAX_FORK_WALK, &prior).await,
+        flush_fork(harness, &log, &db, 283, &segments, MAX_FORK_WALK, Some(&prior)).await,
         too_long,
         "17 links, cut at 16"
+    );
+}
+
+/// A checkpoint at every seal: `Next::Hot.checkpoint` names the sealed
+/// segment's newest flush root, and the new genesis's link carries it, so
+/// a fork's continuity walk stops there. After 20 seals with a flush
+/// before each, a fork from the newest flush root needs no walk and no
+/// prior root; after 20 plain reseals, `ChainTooLong`. A forged checkpoint
+/// (another key's seal, `commit < through`, a position that is no batch
+/// end, from a Cold head) is refused before anything is fenced.
+pub async fn checkpoints_bound_the_fork_walk<H: LogHarness>(harness: &H) {
+    use crate::next::log::{MAX_FORK_WALK, RootPrev, Signer};
+    let log = harness.node(1);
+    let writer = harness.key(1);
+    let hot_at = |checkpoint| Next::Hot { writer, checkpoint };
+    let db = harness.db(290);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert_eq!(
+        log.seal(&db, cold.version, hot_at(Some(DurableRoot {
+            root: root_digest(b"x"),
+            through: Lsn(1),
+            chain: [1; 32],
+            seal: BatchSeal {
+                last: Lsn(1),
+                chain: [1; 32],
+                commit: Lsn(1),
+                signature: Signature([0; 64]),
+            },
+            last_masking: Lsn(0),
+        })))
+        .await,
+        Err(LogError::InvalidBasis),
+        "a checkpoint names a Hot segment's flush"
+    );
+    let mut head = log.seal(&db, cold.version, hot_at(None)).await.unwrap();
+    for i in 0..20u64 {
+        let segment = hot(&head);
+        let at = segment.genesis.base;
+        log.append(&segment, at, vec![record(b"a"), record(b"b")])
+            .await
+            .unwrap();
+        let end = Lsn(at.0 + 1);
+        let seal = log.durable_seal(&segment, end).unwrap();
+        let checkpoint = DurableRoot {
+            root: root_digest(format!("flush-{i}").as_bytes()),
+            through: end,
+            chain: seal.chain,
+            seal,
+            last_masking: Lsn(0),
+        };
+        if i == 0 {
+            let stranger = Signer::from_seed(&[0x5a; 32]);
+            let mut other = checkpoint;
+            other.seal.signature = Signature(stranger.sign(&BatchSeal::message(
+                segment.id,
+                end,
+                &seal.chain,
+                seal.commit,
+            )));
+            let mut low = checkpoint;
+            low.seal.commit = at;
+            let mut mid = checkpoint;
+            mid.through = at;
+            for (forged, why) in [
+                (other, "another key's seal"),
+                (low, "commit < through"),
+                (mid, "no batch end"),
+            ] {
+                assert_eq!(
+                    log.seal(&db, head.version, hot_at(Some(forged))).await,
+                    Err(LogError::InvalidBasis),
+                    "{why}"
+                );
+            }
+            assert_eq!(
+                log.head(&db).await.unwrap().unwrap().version,
+                head.version,
+                "nothing written"
+            );
+        }
+        head = log
+            .seal(&db, head.version, hot_at(Some(checkpoint)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            &hot(&head).genesis.predecessor,
+            Predecessor::Segment { checkpoint: Some(c), .. } if c.root == checkpoint
+        ));
+    }
+    let newest = vec![hot(&head).genesis];
+    assert!(
+        flush_fork(harness, &log, &db, 291, &newest, 0, None)
+            .await
+            .is_ok(),
+        "through the nearest checkpoint, one hop"
+    );
+    // Without checkpoints, 20 links are too many.
+    let plain = harness.db(292);
+    let cold = log.create(&plain, Bytes::from_static(b"r")).await.unwrap();
+    let mut head = log.seal(&plain, cold.version, hot_at(None)).await.unwrap();
+    let mut segments = vec![hot(&head).genesis];
+    for _ in 0..20 {
+        head = log.reseal(&plain).await.unwrap();
+        segments.insert(0, hot(&head).genesis);
+    }
+    let prior = RootPrev {
+        root: root_digest(b"r"),
+        through: Lsn(0),
+        chain: EMPTY_CHAIN,
+        basis: RootBasis::Empty,
+        leaves: Vec::new(),
+    };
+    assert_eq!(
+        flush_fork(harness, &log, &plain, 293, &segments, 20, Some(&prior)).await,
+        Err(LogError::ChainTooLong { links: 20, max: 16 })
+    );
+    assert_eq!(
+        flush_fork(harness, &log, &plain, 294, &segments, MAX_FORK_WALK, Some(&prior)).await,
+        Err(LogError::ChainTooLong { links: 17, max: 16 })
     );
 }
 
@@ -1235,7 +1377,7 @@ async fn flush_fork<H: LogHarness>(
     n: u128,
     segments: &[crate::next::log::SegmentGenesis],
     walk: usize,
-    prior: &crate::next::log::RootPrev,
+    prior: Option<&crate::next::log::RootPrev>,
 ) -> LogResult<Versioned<Head>> {
     use crate::next::log::ForkFrom;
     let segment = SegmentRef::new(segments[0].clone());
@@ -1262,7 +1404,7 @@ async fn flush_fork<H: LogHarness>(
                 durable,
                 segment: Box::new(segment.genesis.clone()),
                 walk: segments[1..=walk].to_vec(),
-                prior: Box::new(prior.clone()),
+                prior: prior.map(|p| Box::new(p.clone())),
             },
             cap: at,
         },
@@ -1319,6 +1461,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1396,6 +1539,7 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1413,6 +1557,7 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
             first.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1451,6 +1596,7 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
@@ -1484,6 +1630,7 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
             cold.version,
             Next::Hot {
                 writer: harness.key(1),
+                checkpoint: None,
             },
         )
         .await
