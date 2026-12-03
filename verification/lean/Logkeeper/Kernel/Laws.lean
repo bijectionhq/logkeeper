@@ -3682,7 +3682,7 @@ set_option warningAsError true
 
 open _root_.Logkeeper.Kernel.System
 
-private theorem fold_max_covers {Item : Type} (items : List Item) (measure : Item → Nat)
+theorem fold_max_covers {Item : Type} (items : List Item) (measure : Item → Nat)
     (start : Nat) : start ≤ items.foldl (fun low item => max low (measure item)) start ∧
       ∀ item ∈ items, measure item ≤ items.foldl (fun low item => max low (measure item)) start := by
   induction items generalizing start with

@@ -1313,6 +1313,19 @@ private theorem survey_discovery {g : Genesis} {s : System Payload} {state : Sea
 
 variable [DecidableEq Payload] [PayloadSize Payload]
 
+omit [PayloadSize Payload] in
+private theorem seal_ready_quorum {g : Genesis} {s : System Payload} {state : Seal.State Payload}
+    {recovery : Seal.Recovery Payload} (receipts : SealReceipts g s state)
+    (recovered : Seal.recover state = some recovery) {ensemble : Ensemble}
+    (named : ensemble ∈ Seal.required state) : Quorum (members ensemble) (fun member =>
+      ∃ grant log, (member.keeper, grant, log) ∈ Seal.readyCopies state) := by
+  have majority := Seal.seal_needs_majorities state recovery recovered ensemble named
+  refine ⟨(fun member => Seal.votes state member.keeper == some .ok), ?_, ?_⟩
+  · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
+      Function.comp_def] using majority
+  · intro member _ vote
+    exact receipts.counted member.keeper (beq_iff_eq.mp vote)
+
 /-- Lift a fresh W6 election to the kernel election. The sample quorum and
 the elected rank are extracted from the machine. Only provenance and the
 known lower bound are inputs from the transport and preceding calls. -/
@@ -1373,13 +1386,10 @@ theorem election_refines {g : Genesis} {s : System Payload} {state : Seal.State 
         rw [survey_discovery receipts, ← receipts.knownChain] at named
         have included : ensemble ∈ Seal.required state := by
           simpa only [Seal.required, receipts.genesis] using named
-        have majority := Seal.seal_needs_majorities state recovery recovered ensemble included
-        refine ⟨(fun member => Seal.votes state member.keeper == some .ok), ?_, ?_⟩
-        · simpa only [Majority, members, Outcome.keepers, List.length_map, List.countP_map,
-            Function.comp_def] using majority
-        · intro member _ vote
-          obtain ⟨grant, log, ready⟩ := receipts.counted member.keeper (beq_iff_eq.mp vote)
-          exact ⟨_, surveyed_of_ready receipts ready, (receipts.ready _ ready).keeper⟩
+        apply (seal_ready_quorum receipts recovered included).mono
+        intro member _ readyCopy
+        obtain ⟨grant, log, ready⟩ := readyCopy
+        exact ⟨_, surveyed_of_ready receipts ready, (receipts.ready _ ready).keeper⟩
       winnerSource := by
         intro image found
         unfold electedImage at found
@@ -1433,19 +1443,43 @@ theorem elected_seed_steps {g : Genesis} {s : System Payload}
   obtain ⟨round, seed, _, valid⟩ := election_refines reached fresh receipts recovered
   exact seed ▸ Next.sealDone state.ballot round fresh valid
 
-private theorem fold_max_lower {Item : Type} (items : List Item) (measure : Item → Nat) (start : Nat) :
-    start ≤ items.foldl (fun lower item => max lower (measure item)) start := by
-  induction items generalizing start with
-  | nil => exact Nat.le_refl _
-  | cons item rest prior =>
-      exact Nat.le_trans (Nat.le_max_left _ _) (prior (max start (measure item)))
-
 omit [PayloadSize Payload] in
 theorem recovery_floor_positive {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
     (answered : Seal.recover state = some recovery) : 0 < recovery.floor := by
   obtain ⟨_, _, _, _, _, _, floor, _⟩ := recovery_shape answered
   rw [floor]
-  exact Nat.lt_of_lt_of_le Nat.zero_lt_one (fold_max_lower _ _ _)
+  exact Nat.lt_of_lt_of_le Nat.zero_lt_one (fold_max_covers _ _ _).1
+
+/-- A seal inherits a floor that reached a majority before its Promise
+round, provided the recovery discovers that ensemble. -/
+theorem recovery_covers_prior_floor {g : Genesis} {invoked s : System Payload}
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (receipts : SealReceipts g s state) (recovered : Seal.recover state = some recovery)
+    {ensemble : Ensemble} (named : ensemble ∈ Seal.required state) (floor : Lsn)
+    (published : Quorum (members ensemble) (fun member =>
+      ∃ (before : System Payload) (image : Sigma Payload), Reachable g before ∧
+        before.images member.keeper = .live image ∧ floor ≤ image.floor ∧ Steps g before invoked))
+    (matched : ∀ copy (ready : copy ∈ Seal.readyCopies state),
+      ∃ before : System Payload, Steps g invoked before ∧
+        (receipts.ready copy ready).delivery = Delivery.step (receipts.ready copy ready).delivery.message
+          (before.images copy.1)) : floor ≤ recovery.floor := by
+  obtain ⟨member, _, publishedCopy, readyCopy⟩ :=
+    quorum_overlap published (seal_ready_quorum receipts recovered named)
+  obtain ⟨before, image, reached, live, stored, later⟩ := publishedCopy
+  obtain ⟨grant, log, ready⟩ := readyCopy
+  let receipt := receipts.ready (member.keeper, grant, log) ready
+  obtain ⟨promiseState, subsequent, exactDelivery⟩ := matched _ ready
+  have stillLive : promiseState.images member.keeper = .live receipt.image :=
+    (congrArg Delivery.before exactDelivery).symm.trans receipt.granted.2.2.1
+  have retained := (live_cut_floor_persists reached (later.append subsequent) live stillLive).2
+  have grantFloor : grant.floor = receipt.image.floor := congrArg Seal.Grant.floor receipt.grant
+  have storedAtGrant : floor ≤ grant.floor := by
+    rw [grantFloor]
+    exact Nat.le_trans stored retained
+  obtain ⟨_, _, _, _, _, _, recoveredFloor, _⟩ := recovery_shape recovered
+  rw [recoveredFloor]
+  exact Nat.le_trans storedAtGrant
+    ((fold_max_covers (Seal.readyCopies state) (fun copy => copy.2.1.floor) 1).2 _ ready)
 
 private theorem fold_max_holds {Item : Type} {holds : Nat → Prop} (items : List Item)
     (measure : Item → Nat) (start : Nat) (baseline : holds start)
@@ -4202,6 +4236,38 @@ theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g
   refine ⟨contacted, abs (timeline.state position), image, ?_, ?_, live, snapshot⟩
   · exact timeline.between invoked (Nat.le_trans (Nat.le_of_lt responded) bounded)
   · exact timeline.between (Nat.le_of_lt responded) bounded
+
+/-- A later Seal recovers at least the retained floor of an earlier Head
+when its Promise round includes the Head's confirming ensemble. -/
+theorem DriverTimeline.recovery_after_confirmed_head {g : Genesis}
+    (timeline : DriverTimeline g Payload) {readInvocation readResponse sealInvocation sealResponse : Nat}
+    (ordered : readResponse ≤ sealInvocation) (sealWindow : sealInvocation ≤ sealResponse)
+    (sealBound : sealResponse ≤ timeline.stop)
+    {reader : Observe.State} (readMatches : timeline.ReadMatches readInvocation readResponse reader)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (answered : Observe.confirmed reader caller target = some (keeper, view))
+    {selected : Observe.Sample} (chosen : Observe.samples reader keeper = some selected)
+    {state : Seal.State Payload} {recovery : Seal.Recovery Payload}
+    (named : Observe.committedEnsemble reader selected ∈ Seal.required state)
+    (receipts : SealReceipts g (abs (timeline.state sealResponse)) state)
+    (recovered : Seal.recover state = some recovery)
+    (promiseMatches : ∀ copy (ready : copy ∈ Seal.readyCopies state),
+      ∃ position, sealInvocation ≤ position ∧ position < sealResponse ∧
+        (receipts.ready copy ready).delivery = Delivery.step (receipts.ready copy ready).delivery.message
+          ((abs (timeline.state position)).images copy.1)) : view.floor ≤ recovery.floor := by
+  apply recovery_covers_prior_floor (invoked := abs (timeline.state sealInvocation)) receipts recovered named view.floor
+  · apply (confirmed_sample_quorum answered chosen).mono
+    intro member _ confirmed
+    obtain ⟨sample, sampled, _, floor⟩ := confirmed
+    obtain ⟨_, position, image, _, beforeReturn, live, measured⟩ := timeline.read_at readMatches sampled
+    have beforeSeal := Nat.le_trans (Nat.le_of_lt beforeReturn) ordered
+    have sealStarted := Nat.le_trans sealWindow sealBound
+    rw [measured] at floor
+    exact ⟨_, image, impl_laws (timeline.reached (Nat.le_trans beforeSeal sealStarted)), live, floor,
+      timeline.between beforeSeal sealStarted⟩
+  · intro copy ready
+    obtain ⟨position, invoked, responded, delivered⟩ := promiseMatches copy ready
+    exact ⟨_, timeline.between invoked (Nat.le_trans (Nat.le_of_lt responded) sealBound), delivered⟩
 
 /-- A later Head covers an earlier publication even across a move, when its
 quorum is named in discovery and the Accept receipts carried both bounds. -/
