@@ -296,7 +296,7 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or(3_000u64);
         for i in 0..iterations {
-            let input = if i % 5 == 0 {
+            let input = if i.is_multiple_of(5) {
                 let len = (g.next() % 96) as usize;
                 let body: Vec<u8> = (0..len).map(|_| g.next() as u8).collect();
                 // Bare random bytes, as a body and as a raw input.
