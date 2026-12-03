@@ -21,7 +21,8 @@ pub mod stamp;
 use std::fmt;
 
 pub use journal_contract::{
-    BoxFuture, Epoch, Genesis, Identity, JournalError, Lsn, Page, Result, StreamId, StreamKey, stream_id,
+    BoxFuture, CellId, Durability, Epoch, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest,
+    Lsn, Page, Placement, PoolId, Result, Scope, StreamId, stream_id,
 };
 
 pub use attest::verify_authority;
@@ -42,11 +43,6 @@ pub use share::{
 
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];
-
-/// A journal's identity, fixed by its anchor.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JournalId(pub u128);
 
 /// A keeper's identity. A wiped keeper always takes a new one.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

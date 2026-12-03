@@ -1,4 +1,8 @@
-//! Kernel protocol values, separate from the legacy stream transport.
+//! Kernel protocol values: the only keeper wire (`docs/endgame/IMPLEMENTATION.md` §3).
+//!
+//! No message carries the caller's identity as proof. The keeper takes the
+//! caller (`kernel::Caller`: key digest, role, scope) from the authenticated
+//! mTLS peer and checks every ballot's `identity` against it.
 
 use bytes::Bytes;
 use journal_contract::BoxFuture;
@@ -8,7 +12,7 @@ use journal_history::{
     kernel::{Genesis, IdentityId},
 };
 
-pub use super::keeper::kernel::{JoinRole, KReply, KRequest, Record};
+pub use super::keeper::kernel::{KReply, KRequest, Record};
 
 pub mod codec;
 mod frame;
@@ -19,7 +23,7 @@ mod values;
 mod tests;
 
 /// TLS protocol for the kernel wire.
-pub const ALPN: &[u8] = b"logkeeper/kernel/1";
+pub const ALPN: &[u8] = b"logkeeper/kernel/2";
 
 /// Maximum size of a physical frame, including its envelope.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -74,6 +78,21 @@ pub enum Request {
         at: Lsn,
         size: Lsn,
     },
+    /// Raise this keeper's `create_floor` to at least `to` (a journal
+    /// position, compared with `genesis.roster_at`). Admitted for the
+    /// keeper's journal's `Pool` role; a drain raises it to the keeper's
+    /// own `Retire` position. Idempotent and monotone.
+    RaiseCreateFloor {
+        to: Lsn,
+    },
+    /// Ask the keeper to forget what it may of `stream`: leaves below
+    /// `min(floor, confirmed archive cut)` and, when `forget_segment_admits`
+    /// holds on the facts the keeper gathers itself, the whole segment.
+    /// The request carries no evidence; it only schedules the check.
+    /// Admitted for the `Pool` and `Keeper` roles.
+    Forget {
+        stream: StreamId,
+    },
 }
 
 impl Request {
@@ -89,7 +108,6 @@ impl Request {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyStatus {
     Live,
-    Departed,
     Gone,
 }
 
@@ -103,6 +121,7 @@ pub struct ListedStream {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     NotFound,
+    /// The authenticated caller's role or scope does not admit the request.
     Unauthorized,
     Busy,
     Trimmed { floor: Lsn },
@@ -140,6 +159,16 @@ pub enum Reply {
         leaf: Leaf,
         path: Vec<Digest>,
     },
+    /// The keeper's `create_floor` after a `RaiseCreateFloor`.
+    Floor {
+        create_floor: Lsn,
+    },
+    /// What a `Forget` achieved: leaves are forgotten below
+    /// `leaves_through`, and `segment` reports that the copy is now absent.
+    Forgot {
+        leaves_through: Lsn,
+        segment: bool,
+    },
     Refused(Refusal),
 }
 
@@ -160,7 +189,10 @@ pub enum TransportError {
     Protocol(String),
 }
 
+/// The client side of the keeper wire. Calls run on mTLS sessions opened
+/// with the node's certificate; the keeper derives the `Caller` from them.
 pub trait Transport: Send + Sync {
+    /// This node's key digest: the `identity` of every ballot it proposes.
     fn identity_id(&self) -> IdentityId;
 
     fn call(

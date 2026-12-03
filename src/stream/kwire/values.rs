@@ -2,7 +2,7 @@ use std::io;
 
 use journal_history::{
     Digest, KeeperId, Lsn,
-    kernel::{Ballot, Link, LinkKind, Member, Tenure},
+    kernel::{Ballot, Genesis, Link, LinkKind, Member, Tenure},
 };
 
 use super::frame::{Decoder, Encoder, invalid};
@@ -61,17 +61,9 @@ pub(super) fn write_link(out: &mut Encoder, link: &Link) -> io::Result<()> {
             out.u128(*proposal)?;
             out.u8(tenure_tag(*tenure))
         }
-        LinkKind::Reconfigure {
-            slot,
-            member,
-            zone,
-            roster_at,
-        } => {
+        LinkKind::Extend { next } => {
             out.u8(2)?;
-            out.u8(*slot)?;
-            write_member(out, member)?;
-            out.blob(zone.as_bytes())?;
-            out.u64(roster_at.0)
+            write_genesis(out, next)
         }
         LinkKind::End => out.u8(3),
     }
@@ -85,11 +77,8 @@ pub(super) fn read_link(input: &mut Decoder) -> io::Result<Link> {
             proposal: input.u128()?,
             tenure: tenure(input.u8()?)?,
         },
-        2 => LinkKind::Reconfigure {
-            slot: input.u8()?,
-            member: read_member(input)?,
-            zone: input.string()?,
-            roster_at: Lsn(input.u64()?),
+        2 => LinkKind::Extend {
+            next: Box::new(read_genesis(input)?),
         },
         3 => LinkKind::End,
         _ => return Err(invalid("invalid kwire link kind")),
@@ -99,4 +88,17 @@ pub(super) fn read_link(input: &mut Decoder) -> io::Result<Link> {
 
 pub(super) fn write_digest(out: &mut Encoder, digest: &Digest) -> io::Result<()> {
     out.put(digest)
+}
+
+/// A genesis is its canonical history encoding (`Genesis::bytes`), length-prefixed.
+pub(super) fn write_genesis(out: &mut Encoder, genesis: &Genesis) -> io::Result<()> {
+    out.blob(
+        &genesis
+            .bytes()
+            .map_err(|_| invalid("invalid kwire genesis"))?,
+    )
+}
+
+pub(super) fn read_genesis(input: &mut Decoder) -> io::Result<Genesis> {
+    Genesis::decode(&input.blob()?).map_err(|_| invalid("invalid kwire genesis"))
 }

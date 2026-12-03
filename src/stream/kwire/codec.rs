@@ -7,7 +7,7 @@ use bytes::Bytes;
 use journal_history::{
     KeeperId, LinkIndex, Lsn, StreamId,
     attest::{Certificate, Leaf, RosterEntry, stamp::Stamp},
-    kernel::{Ballot, Entry, Genesis, Guard},
+    kernel::{Ballot, Entry, Guard},
 };
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
     layout::{self, ACCEPT_TAG},
     values::*,
 };
-use crate::stream::keeper::kernel::{JoinRole, KReply, KRequest};
+use crate::stream::keeper::kernel::{KReply, KRequest};
 
 pub use super::frame::{read_reply, read_request, write_reply, write_request};
 
@@ -80,6 +80,14 @@ pub(super) fn write_request_body(out: &mut Encoder, request: &Request) -> io::Re
             out.u64(at.0)?;
             out.u64(size.0)?;
         }
+        Request::RaiseCreateFloor { to } => {
+            out.u8(15)?;
+            out.u64(to.0)?;
+        }
+        Request::Forget { stream } => {
+            out.u8(16)?;
+            out.u128(stream.0)?;
+        }
     }
     Ok(())
 }
@@ -90,7 +98,7 @@ pub fn decode_request(frame: Bytes) -> io::Result<Request> {
 
 pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
     let tag = input.tag()?;
-    if (1..=7).contains(&tag) {
+    if (1..=6).contains(&tag) {
         let (stream, kernel, certified) = read_kernel_request(&mut input)?;
         input.finish()?;
         return Ok(Request::Kernel {
@@ -128,6 +136,12 @@ pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
             stream: StreamId(input.u128()?),
             at: Lsn(input.u64()?),
             size: Lsn(input.u64()?),
+        },
+        15 => Request::RaiseCreateFloor {
+            to: Lsn(input.u64()?),
+        },
+        16 => Request::Forget {
+            stream: StreamId(input.u128()?),
         },
         _ => return Err(invalid("unknown kwire request tag")),
     };
@@ -173,7 +187,6 @@ fn write_kernel_request(
         KRequest::Fetch { .. } => 4,
         KRequest::Trim { .. } => 5,
         KRequest::Observe { .. } => 6,
-        KRequest::Discard { .. } => 7,
     };
     if certified.is_some() {
         return Err(invalid("kwire certification requires Accept"));
@@ -181,13 +194,7 @@ fn write_kernel_request(
     out.u8(tag)?;
     out.u128(stream.0)?;
     match kernel {
-        KRequest::Join { genesis, role } => {
-            out.u8(match role {
-                JoinRole::Create => 0,
-                JoinRole::Learn => 1,
-            })?;
-            write_genesis(out, genesis)
-        }
+        KRequest::Join { genesis } => write_genesis(out, genesis),
         KRequest::Promise { b, guard } => {
             write_ballot(out, b)?;
             match guard {
@@ -198,7 +205,6 @@ fn write_kernel_request(
                 }
             }
         }
-        KRequest::Discard { b } => write_ballot(out, b),
         KRequest::Fetch { b, from, max } => {
             write_ballot(out, b)?;
             out.u64(*from)?;
@@ -225,17 +231,9 @@ fn read_kernel_request(
     let tag = input.u8()?;
     let stream = StreamId(input.u128()?);
     let request = match tag {
-        1 => {
-            let role = if input.flag()? {
-                JoinRole::Learn
-            } else {
-                JoinRole::Create
-            };
-            KRequest::Join {
-                genesis: read_genesis(input)?,
-                role,
-            }
-        }
+        1 => KRequest::Join {
+            genesis: read_genesis(input)?,
+        },
         2 => KRequest::Promise {
             b: read_ballot(input)?,
             guard: if input.flag()? {
@@ -256,9 +254,6 @@ fn read_kernel_request(
         6 => KRequest::Observe {
             b: input.option(read_ballot)?,
             after_link: LinkIndex(input.u64()?),
-        },
-        7 => KRequest::Discard {
-            b: read_ballot(input)?,
         },
         _ => return Err(invalid("unknown kwire kernel request tag")),
     };
@@ -426,6 +421,18 @@ pub(super) fn write_reply_body(out: &mut Encoder, reply: &Reply) -> io::Result<(
             out.u8(0xa7)?;
             write_refusal(out, *refusal)?;
         }
+        Reply::Floor { create_floor } => {
+            out.u8(0xa8)?;
+            out.u64(create_floor.0)?;
+        }
+        Reply::Forgot {
+            leaves_through,
+            segment,
+        } => {
+            out.u8(0xa9)?;
+            out.u64(leaves_through.0)?;
+            out.u8(u8::from(*segment))?;
+        }
     }
     Ok(())
 }
@@ -471,6 +478,13 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
             path: input.sequence(32, Decoder::fixed)?,
         },
         0xa7 => Reply::Refused(read_refusal(&mut input)?),
+        0xa8 => Reply::Floor {
+            create_floor: Lsn(input.u64()?),
+        },
+        0xa9 => Reply::Forgot {
+            leaves_through: Lsn(input.u64()?),
+            segment: input.flag()?,
+        },
         _ => return Err(invalid("unknown kwire reply tag")),
     };
     input.finish()?;
@@ -515,6 +529,7 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             retained_bytes,
             idle_ms,
             links,
+            committed_links,
         } => {
             out.u8(0x85)?;
             out.u64(*len)?;
@@ -525,7 +540,8 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             out.u8(u8::from(*ended))?;
             out.u64(*retained_bytes)?;
             out.u64(*idle_ms)?;
-            out.sequence(links, write_link)
+            out.sequence(links, write_link)?;
+            out.u64(*committed_links)
         }
         KReply::Fenced { promised } => {
             out.u8(0x86)?;
@@ -537,7 +553,7 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
         }
         KReply::Unauthorized => out.u8(0x88),
         KReply::NotMember => out.u8(0x89),
-        KReply::Departed => out.u8(0x8a),
+        KReply::Expired => out.u8(0x8a),
         KReply::Gone => out.u8(0x8b),
         KReply::Conflict { cut } => {
             out.u8(0x8c)?;
@@ -579,6 +595,7 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
             retained_bytes: input.u64()?,
             idle_ms: input.u64()?,
             links: input.sequence(LINK_MIN_BYTES, read_link)?,
+            committed_links: input.u64()?,
         },
         0x86 => KReply::Fenced {
             promised: input.option(read_ballot)?,
@@ -588,7 +605,7 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
         },
         0x88 => KReply::Unauthorized,
         0x89 => KReply::NotMember,
-        0x8a => KReply::Departed,
+        0x8a => KReply::Expired,
         0x8b => KReply::Gone,
         0x8c => KReply::Conflict { cut: input.u64()? },
         0x8d => KReply::InvalidLink,
@@ -598,18 +615,6 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
         0x8f => KReply::Busy,
         _ => return Err(invalid("unknown kwire kernel reply tag")),
     })
-}
-
-fn write_genesis(out: &mut Encoder, genesis: &Genesis) -> io::Result<()> {
-    out.blob(
-        &genesis
-            .bytes()
-            .map_err(|_| invalid("invalid kwire genesis"))?,
-    )
-}
-
-fn read_genesis(input: &mut Decoder) -> io::Result<Genesis> {
-    Genesis::decode(&input.blob()?).map_err(|_| invalid("invalid kwire genesis"))
 }
 
 fn write_leaf(out: &mut Encoder, leaf: &Leaf) -> io::Result<()> {
@@ -660,7 +665,6 @@ fn write_listing(out: &mut Encoder, listing: &ListedStream) -> io::Result<()> {
     out.u128(listing.stream.0)?;
     out.u8(match listing.status {
         CopyStatus::Live => 0,
-        CopyStatus::Departed => 1,
         CopyStatus::Gone => 2,
     })?;
     out.sequence(&listing.ensemble, |out, keeper| out.u128(keeper.0))
@@ -671,7 +675,6 @@ fn read_listing(input: &mut Decoder) -> io::Result<ListedStream> {
         stream: StreamId(input.u128()?),
         status: match input.u8()? {
             0 => CopyStatus::Live,
-            1 => CopyStatus::Departed,
             2 => CopyStatus::Gone,
             _ => return Err(invalid("invalid kwire copy status")),
         },

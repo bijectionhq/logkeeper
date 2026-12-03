@@ -2,12 +2,28 @@ use super::*;
 use crate::test_support::{Scratch, block_on};
 use std::io::Write;
 
-fn identity() -> Identity {
-    Identity::from_static("urn:logkeeper:writer:1")
+fn identity() -> KeyDigest {
+    [1; 32]
 }
 
 fn genesis() -> Genesis {
-    Genesis::new(Bytes::from_static(b"next contract"))
+    let scope = Scope {
+        cell: CellId::new("cell").unwrap(),
+        pool: PoolId::new("pool").unwrap(),
+    };
+    Genesis::new(
+        JournalId(1),
+        GenesisSpec {
+            nonce: 1,
+            writer_scope: scope.clone(),
+            reader_scope: scope,
+            quota_bytes: 1 << 20,
+            quiet_ms: crate::spec::REFERENCE_QUIET_MS,
+            max_record_bytes: 1 << 10,
+            max_batch_bytes: 1 << 16,
+            durability: Durability::Quorum,
+        },
+    )
 }
 
 #[test]

@@ -5,6 +5,7 @@ pub mod authority;
 pub mod types;
 
 pub use types::{
-    Ballot, Ensemble, Entry, Genesis, Guard, IdentityId, Link, LinkKind, Member, Params,
-    QUIET_MIN_MS, Tenure, Zone,
+    ANCHOR_VOTERS, Ballot, Caller, CellId, DATA_VOTERS, Durability, Ensemble, Entry, ForgetFacts,
+    Genesis, Guard, IdentityId, JournalId, KeyDigest, Link, LinkKind, Maintenance, Member, Params,
+    PoolId, Prev, QUIET_MIN_MS, Role, Scope, Tenure, Zone,
 };

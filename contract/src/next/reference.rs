@@ -1,6 +1,6 @@
 use super::{
-    BoxFuture, Epoch, Genesis, Guard, Identity, Journal, JournalError, Lsn, Mode, Page, Reader,
-    Result, StreamId, View, storage::Storage,
+    BoxFuture, Epoch, Genesis, Guard, Journal, JournalError, KeyDigest, Lsn, Mode, Page,
+    Placement, Reader, Result, StreamId, Tenure, View, storage::Storage,
 };
 use crate::spec::{self, Delta, Mut, Session, Stream, Value};
 use bytes::Bytes;
@@ -58,18 +58,18 @@ impl FileJournal {
 macro_rules! handles {
     ($journal:ty) => {
         impl $journal {
-            /// Opens a fresh writer session authenticated as `identity`.
-            pub fn handle(&self, _identity: Identity) -> impl Journal + use<> {
+            /// Opens a fresh writer session for the node key `caller`.
+            pub fn handle(&self, _caller: KeyDigest) -> impl Journal + use<> {
                 self.0.handle(true)
             }
 
-            /// Opens a reader-only view using the given fixture identity.
-            pub fn reader(&self, _identity: Identity) -> impl Reader + use<> {
+            /// Opens a reader-only view for the node key `caller`.
+            pub fn reader(&self, _caller: KeyDigest) -> impl Reader + use<> {
                 self.0.handle(false)
             }
 
-            /// Opens a journal handle with a reader credential to test access refusals.
-            pub fn handle_without_write(&self, _identity: Identity) -> impl Journal + use<> {
+            /// Opens a journal handle outside `writer_scope` to test access refusals.
+            pub fn handle_without_write(&self, _caller: KeyDigest) -> impl Journal + use<> {
                 self.0.handle(false)
             }
         }
@@ -339,5 +339,26 @@ impl Journal for Handle {
 
     fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { self.mutate(stream, Mut::End(epoch, size)).map(drop) })
+    }
+
+    /// A reference journal has one segment per log, so a placement change is
+    /// invisible: it checks the caller's seal and returns the head.
+    fn extend(&self, stream: StreamId, epoch: Epoch, _to: Placement) -> BoxFuture<'_, Result<Lsn>> {
+        Box::pin(async move {
+            let view = self.engine.head(stream, &self.session, Mode::Linearizable)?;
+            if view.ended {
+                return Err(JournalError::Ended { size: view.head });
+            }
+            if !self.session.may_write {
+                return Err(JournalError::Unauthorized);
+            }
+            if !view.mine || view.epoch != Some(epoch) || view.tenure != Some(Tenure::Writer) {
+                return Err(JournalError::Fenced {
+                    current: view.epoch.unwrap_or(epoch).max(epoch),
+                    tenure: view.tenure.unwrap_or(Tenure::Writer),
+                });
+            }
+            Ok(view.head)
+        })
     }
 }

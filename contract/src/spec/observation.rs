@@ -277,6 +277,10 @@ pub(super) mod projected {
             mine: head.mine,
             ended: head.cut.ended,
             retained_bytes: head.retained,
+            // The reference journals hold no node keys and no archive tier:
+            // every committed position counts as archived.
+            writer: None,
+            archived: Lsn(head.cut.head),
         })
     }
 

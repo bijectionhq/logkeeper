@@ -14,10 +14,22 @@ and 1 for present. Booleans use the same two bytes. Text fields are UTF-8.
 | Request tags | Reply tags |
 | --- | --- |
 | 1 Join, 2 Promise, 3 Accept | 0x80 Joined, 0x81 Promised, 0x82 Accepted |
-| 4 Fetch, 5 Trim, 6 Observe, 7 Discard | 0x83 Entries, 0x84 Trimmed, 0x85 Observed |
+| 4 Fetch, 5 Trim, 6 Observe | 0x83 Entries, 0x84 Trimmed, 0x85 Observed |
 | 8 Stamp, 9 List, 10 Enrollment | 0x86 Fenced, 0x87 Active, 0x88 Unauthorized, 0x89 NotMember |
-| 11 Read, 12 Chain, 13 Leaves, 14 Path | 0x8a Departed, 0x8b Gone, 0x8c Conflict, 0x8d InvalidLink, 0x8e Ended, 0x8f Busy |
-| | 0xa0 Stamp, 0xa1 Listed, 0xa2 Enrollment, 0xa3 Records, 0xa4 Chain, 0xa5 Leaves, 0xa6 Path, 0xa7 Refused |
+| 11 Read, 12 Chain, 13 Leaves, 14 Path | 0x8a Expired, 0x8b Gone, 0x8c Conflict, 0x8d InvalidLink, 0x8e Ended, 0x8f Busy |
+| 15 RaiseCreateFloor, 16 Forget | 0xa0 Stamp, 0xa1 Listed, 0xa2 Enrollment, 0xa3 Records, 0xa4 Chain, 0xa5 Leaves, 0xa6 Path, 0xa7 Refused, 0xa8 Floor, 0xa9 Forgot |
+
+Tag 7 is unused. The ALPN is `logkeeper/kernel/2`; there is no older
+version on the wire.
+
+Observed ends with the count (u64) of its links that lie in the committed
+prefix. Join carries only the genesis. RaiseCreateFloor carries the floor (u64).
+Forget carries the stream ID. Floor carries the keeper's `create_floor`
+(u64). Forgot carries the leaves cut (u64) and a segment-forgotten boolean.
+
+No request carries the caller's identity as proof. The keeper derives the
+caller (key digest, role, cell, pool, journal) from the authenticated mTLS
+peer and refuses a ballot whose identity differs from the caller's key.
 
 Kernel requests put the stream ID immediately after the tag. Promise carries
 the ballot and a guard byte, 0 for None or 1 followed by Quiet milliseconds
@@ -50,9 +62,9 @@ start (u64), cut (u64), floor (u64), and the entry count (u32).
 Each entry has a tag, a u32 length, and that many bytes. Tag 1 holds the
 original payload, tag 2 holds exactly one 32-byte leaf digest, and tag 3
 holds a kernel link. A link contains epoch (u64), record position (u64),
-and kind (1 Seal, 2 Reconfigure, 3 End). Seal adds proposal and tenure.
-Reconfigure adds slot (u8), keeper (u128), history key (32 bytes), zone
-(length-prefixed UTF-8), and roster position (u64). End has no additional fields.
+and kind (1 Seal, 2 Extend, 3 End). Seal adds proposal and tenure.
+Extend adds the successor's genesis as a length-prefixed canonical history
+encoding. End has no additional fields.
 
 The entries are followed by the optional shell attachment, a head certificate
 and link proofs. Replay checks the WAL envelope's integrity and stream

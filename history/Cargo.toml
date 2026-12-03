@@ -8,7 +8,7 @@ publish = false
 description = "Chained authority and signed history for writer-driven journals: pure types, proofs and verification"
 
 [features]
-serde = ["dep:serde"]
+serde = ["dep:serde", "journal-contract/serde"]
 
 [dependencies]
 journal-contract = { path = "../contract" }

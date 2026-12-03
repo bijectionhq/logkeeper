@@ -1,19 +1,19 @@
 use super::*;
 use crate::{
-    next::{FileJournal, Identity, JournalError, MemoryJournal, Page, Reader, View},
+    next::{FileJournal, JournalError, KeyDigest, MemoryJournal, Page, Reader, View},
     test_support::{Scratch, block_on, panics_at},
 };
 
 fn genesis(nonce: u128) -> Genesis {
-    Genesis::new(Bytes::copy_from_slice(&nonce.to_be_bytes()))
+    fixture_genesis(nonce, LIMITS)
 }
 
-fn identity(index: usize) -> Identity {
-    Identity::from(format!("urn:logkeeper:next:writer:{index}"))
+fn identity(index: usize) -> KeyDigest {
+    fixture_key(index)
 }
 
 fn clients(
-    handle: impl Fn(Identity) -> Arc<dyn Journal>,
+    handle: impl Fn(KeyDigest) -> Arc<dyn Journal>,
     unauthorized: Arc<dyn Journal>,
 ) -> Clients {
     Clients {
@@ -198,6 +198,15 @@ impl Journal for Broken {
             return Box::pin(ready(Ok(())));
         }
         self.journal.end(stream, epoch, size)
+    }
+
+    fn extend(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        to: crate::next::Placement,
+    ) -> crate::BoxFuture<'_, Result<Lsn>> {
+        self.journal.extend(stream, epoch, to)
     }
 }
 

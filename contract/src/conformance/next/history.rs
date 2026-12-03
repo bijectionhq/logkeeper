@@ -644,6 +644,8 @@ mod tests {
             mine: true,
             ended: false,
             retained_bytes: Some(0),
+            writer: None,
+            archived: Lsn(0),
         }))
     }
 

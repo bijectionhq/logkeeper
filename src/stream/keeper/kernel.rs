@@ -1,7 +1,7 @@
 //! The deterministic transition for one keeper's copy of a stream.
 
 use journal_history::kernel::{
-    Ballot, Entry, Genesis, Guard, IdentityId, Link, LinkKind, Member, Tenure, Zone,
+    Ballot, Caller, Entry, Genesis, Guard, IdentityId, Link, LinkKind, Member, Tenure, Zone,
 };
 use journal_history::{KeeperId, LinkIndex, Lsn};
 
@@ -16,30 +16,22 @@ use journal_history::kernel::authority::{
 #[cfg(not(verus_keep_ghost))]
 pub use transition::{LogEntry, LogView, step_from_view as step};
 
-#[derive(Clone, Copy)]
-#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
-pub enum IdentityClass {
-    Client,
-    Writer,
-    Repairer,
-}
-
-#[derive(Clone, Copy)]
-#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
-pub enum JoinRole {
-    Create,
-    Learn,
-}
-
-#[derive(Clone, Copy)]
-#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
+/// Everything `step` reads besides `σ` and the request.
+///
+/// `caller` comes from the transport's authenticated peer, never from the
+/// message: a ballot is admitted only when `b.identity == caller.key`, and
+/// writer requests (`Accept`, `Trim`) only from the key of the promised
+/// ballot (SPEC §10.3).
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub struct Ctx {
-    pub identity: IdentityId,
-    pub class: IdentityClass,
+    pub caller: Caller,
     pub keeper: KeeperId,
     pub key: [u8; 32],
     pub idle_ms: u64,
     pub below_reserve: bool,
+    /// Keeper-wide, monotone. `Join` of an absent segment with
+    /// `genesis.roster_at < create_floor` answers `Expired`.
+    pub create_floor: Lsn,
 }
 
 impl Ctx {
@@ -63,16 +55,9 @@ pub struct Sigma {
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
-pub struct DepartedChain {
-    pub links: Vec<Link>,
-    pub committed_links: LinkIndex,
-}
-
-#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub enum Life {
     Absent,
     Live(Sigma),
-    Departed(DepartedChain),
     Gone,
 }
 
@@ -86,10 +71,12 @@ pub enum Record<P> {
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub enum KRequest<P> {
+    /// Create this keeper's copy. Admitted per `Genesis::admits_create`.
     Join {
         genesis: Genesis,
-        role: JoinRole,
     },
+    /// Admitted per `Genesis::admits_claim`, and needs
+    /// `b.epoch >= genesis.epoch_floor()`.
     Promise {
         b: Ballot,
         guard: Guard,
@@ -113,9 +100,6 @@ pub enum KRequest<P> {
     Observe {
         b: Option<Ballot>,
         after_link: LinkIndex,
-    },
-    Discard {
-        b: Ballot,
     },
 }
 
@@ -147,7 +131,11 @@ pub enum KReply<P> {
         ended: bool,
         retained_bytes: u64,
         idle_ms: u64,
+        /// Accepted links after `after_link`, in log order. `Extend` links
+        /// carry the successor genesis (`named_segments`).
         links: Vec<Link>,
+        /// How many of `links` lie in `log[..cut]`.
+        committed_links: u64,
     },
     Fenced {
         promised: Option<Ballot>,
@@ -157,7 +145,9 @@ pub enum KReply<P> {
     },
     Unauthorized,
     NotMember,
-    Departed,
+    /// Definite: `Join` of an absent segment below this keeper's
+    /// `create_floor`. The segment can never be created here.
+    Expired,
     Gone,
     Conflict {
         cut: u64,

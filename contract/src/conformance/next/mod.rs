@@ -6,7 +6,10 @@ mod wire;
 
 use super::{Schedule, expect, one, within};
 use crate::{
-    next::{Epoch, Genesis, Journal, JournalError::*, Limits, Lsn, Mode, Result, StreamId, Tenure},
+    next::{
+        CellId, Durability, Epoch, Genesis, GenesisSpec, Journal, JournalError::*, JournalId,
+        KeyDigest, Limits, Lsn, Mode, PoolId, Result, Scope, StreamId, Tenure,
+    },
     spec::{Mut, Obs, Session, Value},
     timer::Sleep,
 };
@@ -26,6 +29,34 @@ pub const LIMITS: Limits = Limits {
     max_append_bytes: 6,
     quota_bytes: 16,
 };
+
+/// A fixture genesis: one cell and pool for both scopes, the given nonce.
+pub fn fixture_genesis(nonce: u128, limits: Limits) -> Genesis {
+    let scope = Scope {
+        cell: CellId::new("cell").expect("valid cell"),
+        pool: PoolId::new("pool").expect("valid pool"),
+    };
+    Genesis::new(
+        JournalId(1),
+        GenesisSpec {
+            nonce,
+            writer_scope: scope.clone(),
+            reader_scope: scope,
+            quota_bytes: limits.quota_bytes,
+            quiet_ms: crate::spec::REFERENCE_QUIET_MS,
+            max_record_bytes: u32::try_from(limits.max_record_bytes).unwrap_or(u32::MAX),
+            max_batch_bytes: u32::try_from(limits.max_append_bytes).unwrap_or(u32::MAX),
+            durability: Durability::Quorum,
+        },
+    )
+}
+
+/// A fixture node key; distinct indexes are distinct nodes.
+pub fn fixture_key(index: usize) -> KeyDigest {
+    let mut key = [0; 32];
+    key[..8].copy_from_slice(&(index as u64).to_be_bytes());
+    key
+}
 
 /// Three writers, a fresh handle from writer 0's identity, and a read-only credential
 /// exposed through a Journal handle to probe authorization.
