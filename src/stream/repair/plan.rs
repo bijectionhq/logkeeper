@@ -123,9 +123,6 @@ pub(crate) enum Act {
     /// (`verify_snapshot`, then a record sample). Read-only; its output is
     /// an alarm.
     Verify { candidate: Candidate },
-    /// A seal-and-extend drill on an idle, released log: the custody path
-    /// onto the same members. Duplicate: as `Extend`.
-    Drill { candidate: Candidate },
 }
 
 impl Act {
@@ -145,7 +142,7 @@ impl Act {
             | Self::Snapshot => Class::Roster,
             Self::Extend { .. } => Class::Custody,
             Self::Pin { .. } => Class::Deploy,
-            Self::Verify { .. } | Self::Drill { .. } => Class::Drill,
+            Self::Verify { .. } => Class::Drill,
         }
     }
 }
@@ -323,9 +320,6 @@ pub(crate) enum Probe {
 pub(crate) enum Purpose {
     /// Extend away from the members a sweep found due.
     Repair(Sweep),
-    /// A seal-and-extend drill: only on a released log, and it extends even
-    /// when every member is healthy.
-    Drill,
 }
 
 /// Before claiming: leave the log alone, or claim custody at `epoch`.
@@ -355,9 +349,6 @@ pub(crate) enum Claim {
 /// any other tenure it is claimable only after the genesis's `q_W` of quiet.
 /// The keepers decide either way.
 pub(crate) fn claim(n: u8, probes: &[Probe], quiet_ms: u64, released: bool, purpose: Purpose) -> Claim {
-    if matches!(purpose, Purpose::Drill) && !released {
-        return Claim::Active;
-    }
     let mut live = 0;
     let mut max_epoch = 0;
     for probe in probes {
@@ -416,12 +407,7 @@ pub(crate) fn after_seal<'a>(
         return Move::Ended;
     }
     if dues(tail, status).is_empty() {
-        return match purpose {
-            // The drill exercises claim, extend and release end to end; the
-            // members stay where they are.
-            Purpose::Drill => Move::Extend(tail.members.clone()),
-            Purpose::Repair(_) => Move::Healthy,
-        };
+        return Move::Healthy;
     }
     if !can_extend(tail.params.n, status) {
         return Move::NoMajority;
@@ -854,7 +840,8 @@ pub(crate) fn deploy(view: &View, policy: &DeployPolicy, partition: &Partition) 
 }
 
 // ---------------------------------------------------------------------------
-// Drill: archive verification and seal-and-extend drills on idle logs.
+// Drill: read-only archive verification (SPEC 5.11 step 6). Its effect set is
+// empty; its output is an alarm.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -888,8 +875,8 @@ pub(crate) fn sample(round: u64, keeper: KeeperId, copies: &[Listed], k: usize) 
 }
 
 /// The round's drills: the `per_round` lowest-ranked sampled segments this
-/// replica owns, each verified against the archive and then drilled through
-/// the custody path (which leaves it alone unless it is released).
+/// replica owns, each verified against the archive. Read-only: a drill never
+/// claims, extends or releases (SPEC 5.11).
 pub(crate) fn drill(
     samples: impl IntoIterator<Item = (u64, Candidate)>,
     policy: &DrillPolicy,
@@ -913,13 +900,6 @@ pub(crate) fn drill(
     ranked
         .into_iter()
         .take(policy.per_round)
-        .flat_map(|(_, candidate)| {
-            [
-                Act::Verify {
-                    candidate: candidate.clone(),
-                },
-                Act::Drill { candidate },
-            ]
-        })
+        .map(|(_, candidate)| Act::Verify { candidate })
         .collect()
 }

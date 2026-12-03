@@ -257,7 +257,7 @@ impl Steward {
                     })
                     .await
             }
-            Act::Snapshot | Act::Extend { .. } | Act::Verify { .. } | Act::Drill { .. } => Err(
+            Act::Snapshot | Act::Extend { .. } | Act::Verify { .. } => Err(
                 io::Error::new(io::ErrorKind::InvalidInput, "not a roster or deploy act"),
             ),
         }
@@ -445,10 +445,8 @@ impl Steward {
                 .find(|(observed, _)| *observed == keeper)
                 .map(|(_, probe)| *probe)
         };
-        let sweep = match purpose {
-            Purpose::Repair(sweep) => Some(sweep),
-            Purpose::Drill => None,
-        };
+        let Purpose::Repair(sweep) = purpose;
+        let sweep = Some(sweep);
         let mut overloaded = self.health.overloaded();
         if let Some(sweep) = sweep
             && matches!(sweep.cause, Cause::Overloaded { .. })

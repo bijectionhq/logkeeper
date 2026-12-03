@@ -45,7 +45,7 @@ use super::{
         self, Act, Candidate, Class, DeployPolicy, DrillPolicy, KeeperFacts, Lifecycle, Policy, Purpose,
         View,
     },
-    steward::{Outcome, Steward, Verdict},
+    steward::{Steward, Verdict},
 };
 
 /// Keepers probed at once while observing.
@@ -93,9 +93,6 @@ struct DrillStats {
     verified: AtomicU64,
     corrupt: AtomicU64,
     unavailable: AtomicU64,
-    drilled: AtomicU64,
-    skipped: AtomicU64,
-    failed: AtomicU64,
 }
 
 pub(crate) struct Reconciler {
@@ -209,10 +206,6 @@ impl Reconciler {
                 self.verify(candidate).await;
                 Ok(())
             }
-            Act::Drill { candidate } => {
-                self.drill(candidate, roster_end, roster).await;
-                Ok(())
-            }
             _ => self.steward.act(&act, inventory).await,
         };
         if let Err(error) = result {
@@ -229,25 +222,6 @@ impl Reconciler {
                 &self.drills.corrupt
             }
             Verdict::Unavailable => &self.drills.unavailable,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    async fn drill(&self, candidate: &Candidate, roster_end: Lsn, roster: &[RosterEntry]) {
-        let outcome = self
-            .steward
-            .custody(candidate, Purpose::Drill, roster_end, roster)
-            .await;
-        let counter = match outcome {
-            Outcome::Moved => &self.drills.drilled,
-            Outcome::Settled | Outcome::Held => &self.drills.skipped,
-            Outcome::Unreachable | Outcome::Degraded | Outcome::Failed => {
-                eprintln!(
-                    "drill: custody of segment {:032x} failed: {outcome:?}",
-                    candidate.segment.0
-                );
-                &self.drills.failed
-            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -371,9 +345,6 @@ impl Reconciler {
             ("logkeeper_drill_verified_total", "counter", "Archive drills that verified.", load(&drills.verified)),
             ("logkeeper_drill_corrupt_total", "counter", "Archive drills that found bytes that do not verify.", load(&drills.corrupt)),
             ("logkeeper_drill_unavailable_total", "counter", "Archive drills that could not read the archive or the keepers.", load(&drills.unavailable)),
-            ("logkeeper_drill_extends_total", "counter", "Seal-and-extend drills completed on idle logs.", load(&drills.drilled)),
-            ("logkeeper_drill_skipped_total", "counter", "Drill candidates that were not released, or already terminal.", load(&drills.skipped)),
-            ("logkeeper_drill_failed_total", "counter", "Seal-and-extend drills that could not claim, place or extend.", load(&drills.failed)),
         ] {
             out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
         }
