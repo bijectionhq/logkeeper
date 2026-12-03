@@ -82,6 +82,10 @@ pub enum JournalError {
         current: Epoch,
         tenure: Tenure,
     },
+    /// A competing guarded Writer seal was refused before it could commit.
+    Active {
+        quiet_ms: u64,
+    },
     Conflict {
         head: Lsn,
     },
@@ -133,8 +137,10 @@ pub trait Journal: Reader {
     /// Installs the caller's seal and returns the head, including any adopted records.
     ///
     /// The same session can re-seal its epoch. Another session needs a higher epoch.
-    /// Seals remain available after an end and return the final size. A quiet
-    /// guard can delay acquisition of a different seal.
+    /// Seals remain available after an end and return the final size.
+    /// A quiet guard may return `Active` for a competing Writer promise before
+    /// the requested interval or genesis quiet period has elapsed. First promises
+    /// and exact retries are exempt.
     fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>>;
 
     /// Appends a contiguous batch under the caller's seal. Retained retries must match

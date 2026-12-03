@@ -29,6 +29,9 @@ acknowledged view reports an epoch and tenure witnessed by its seal
 history, or omits both. Seal installation preserves strict epoch order,
 so a witnessed epoch also meets the Lean model's latest-seal bound. The
 quota fold relates the batch byte total to every successive prefix.
+The reference read refuses strictly below its committed floor and returns
+that floor. A competing Writer's quiet refusal returns the requested guard
+duration while both the request and genesis quiet thresholds remain unmet.
 
 ```sh
 python3 verification/verus/run.py --verus "$LK_TOOLS/verus" contract_spec
@@ -37,7 +40,8 @@ python3 verification/verus/run.py --verus "$LK_TOOLS/verus" contract_spec
 Run `python3 verification/verus/contract_spec/reference_controls.py` from a
 committed snapshot to apply R1–R6 in a scratch checkout. Each of these
 mutations must reach and fail the named reference test. The additional
-composed-path controls must fail their declared Verus obligation.
+controls cover session ownership, the End size, ended genesis reuse, the quiet
+and read boundaries, and the composed paths at their declared Verus obligations.
 
 The gate requires a successful Verus baseline and the declared diagnostic
 for each source mutation. The runner schema still requires a proof-count

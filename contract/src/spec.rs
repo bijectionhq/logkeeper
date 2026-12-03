@@ -94,6 +94,24 @@ pub fn decide_seal(sealed: Option<(u64, u128)>, epoch: u64, proposal: u128) -> S
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == match guard_ms {
+        Some(ms) if competing && idle_ms < ms && idle_ms < quiet_ceiling_ms => Some(ms),
+        _ => None,
+    }
+))]
+pub(crate) fn guard_refusal(
+    competing: bool,
+    guard_ms: Option<u64>,
+    idle_ms: u64,
+    quiet_ceiling_ms: u64,
+) -> Option<u64> {
+    match guard_ms {
+        Some(ms) if competing && idle_ms < ms && idle_ms < quiet_ceiling_ms => Some(ms),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (ArgDecision {
         empty: count == 0,
         count: count > 4096,
@@ -596,6 +614,17 @@ pub(crate) fn permits_trimmed(from: u64, witnessed: u64, committed: u64) -> bool
     from < witnessed && witnessed <= committed
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if from < floor { Some(floor) } else { None },
+))]
+pub(crate) fn read_trimmed(from: u64, floor: u64) -> Option<u64> {
+    if permits_trimmed(from, floor, floor) {
+        Some(floor)
+    } else {
+        None
+    }
+}
+
 #[path = "spec/delta.rs"]
 mod delta;
 
@@ -611,13 +640,17 @@ mod model {
     use super::{
         Holder, advances_floor, append_last, arg_ok, committed, decision,
         delta::{self, LiveDelta, LiveState},
-        effects_core, identical, observation, overlap_count, same_bytes,
+        effects_core, guard_refusal, identical, observation, overlap_count, read_trimmed,
+        same_bytes,
     };
     use crate::next::{
         Epoch, Guard, JournalError, Lsn, MAX_APPEND_RECORDS, Mode, Page, Result, StreamId, Tenure,
         View,
     };
     use bytes::Bytes;
+
+    // The reference fixtures use opaque genesis bytes and one quiet period.
+    const REFERENCE_QUIET_MS: u64 = 10_000;
 
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -790,6 +823,64 @@ mod model {
     /// All legal replies and the effect of success. Decisions never change the input state.
     pub fn decide(limits: &Limits, stream: &Stream, caller: &Session, mutation: &Mut) -> Decision {
         decide_as(limits, stream, *caller, caller.holder(), mutation, None)
+    }
+
+    fn seal_guard(mutation: &Mut) -> Option<u64> {
+        match mutation {
+            Mut::Seal(_, Guard::Quiet { ms }) => Some(*ms),
+            _ => None,
+        }
+    }
+
+    /// Selects the reference's first witnessed refusal or its successful change.
+    pub(crate) fn decide_reference(
+        limits: &Limits,
+        stream: &Stream,
+        caller: &Session,
+        mutation: &Mut,
+        idle_ms: u64,
+    ) -> Result<(Value, Option<Delta>)> {
+        let decision = decide(limits, stream, caller, mutation);
+        let sealed = stream.live().and_then(Live::sealed);
+        let Some((value, change)) = decision.success else {
+            // Only a seal installed by the reference can witness Fenced.
+            let refusal = decision.refusals.into_iter().find(|error| {
+                !matches!(error, JournalError::Fenced { current, tenure }
+                    if !sealed.is_some_and(|(epoch, holder)| epoch == *current && holder.tenure() == *tenure))
+            });
+            return Err(refusal.unwrap_or(JournalError::Unavailable));
+        };
+        let competing = sealed.is_some() && matches!(change, Some(Delta::Sealed(..)));
+        if let Some(quiet_ms) =
+            guard_refusal(competing, seal_guard(mutation), idle_ms, REFERENCE_QUIET_MS)
+        {
+            return Err(JournalError::Active { quiet_ms });
+        }
+        Ok((value, change))
+    }
+
+    /// Histories omit keeper promises and clocks. A competing promise may
+    /// already exist when no seal has committed, with as little as zero idle time.
+    #[cfg(feature = "conformance")]
+    pub(crate) fn permits_active(mutation: &Mut, decision: &Decision, quiet_ms: u64) -> bool {
+        let installs = matches!(decision.success, Some((_, Some(Delta::Sealed(..)))));
+        guard_refusal(installs, seal_guard(mutation), 0, u64::MAX) == Some(quiet_ms)
+    }
+
+    pub(crate) fn read_start(stream: &Stream, from: Lsn) -> Result<&Live> {
+        let live = stream.live().ok_or(JournalError::NotFound)?;
+        if let Some(floor) = read_trimmed(from.0, live.floor().0) {
+            return Err(JournalError::Trimmed { floor: Lsn(floor) });
+        }
+        Ok(live)
+    }
+
+    pub(crate) fn observe_head(stream: &Stream, caller: &Session, mode: Mode) -> Result<View> {
+        let mut current = view(stream, caller).ok_or(JournalError::NotFound)?;
+        if mode == Mode::Acknowledged {
+            current.mine = false;
+        }
+        Ok(current)
     }
 
     /// Evaluates an external custody seal, or adoption under a previously installed writer seal.

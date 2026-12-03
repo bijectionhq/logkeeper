@@ -133,6 +133,9 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
             current.0,
             tenure(*role)
         ),
+        Err(JournalError::Active { quiet_ms }) => {
+            write!(out, "{{\"kind\":\"active\",\"quiet_ms\":{quiet_ms}}}")
+        }
         Err(JournalError::Conflict { head }) => {
             write!(out, "{{\"kind\":\"conflict\",\"head\":{}}}", head.0)
         }

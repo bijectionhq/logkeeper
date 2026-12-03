@@ -2,7 +2,7 @@ use super::{
     BoxFuture, Epoch, Genesis, Guard, Identity, Journal, JournalError, Lsn, Mode, Page, Reader,
     Result, StreamId, View, storage::Storage,
 };
-use crate::spec::{self, Delta, Live, Mut, Session, Stream, Value};
+use crate::spec::{self, Delta, Mut, Session, Stream, Value};
 use bytes::Bytes;
 use std::{
     collections::HashMap,
@@ -24,9 +24,6 @@ use std::time::Instant;
 use tokio::time::Instant;
 
 pub use crate::spec::Limits;
-
-// The reference fixtures use opaque genesis bytes and one quiet period.
-const REFERENCE_QUIET_MS: u64 = 10_000;
 
 /// A reference journal sharing one in-memory state across its handles.
 #[derive(Clone, Default)]
@@ -109,12 +106,8 @@ impl Inner {
         Ok(())
     }
 
-    fn live(&self, stream: StreamId) -> Result<&Live> {
-        self.available()?;
-        self.streams
-            .get(&stream)
-            .and_then(Stream::live)
-            .ok_or(JournalError::NotFound)
+    fn stream(&self, stream: StreamId) -> &Stream {
+        self.streams.get(&stream).unwrap_or(&Stream::Absent)
     }
 }
 
@@ -165,33 +158,24 @@ impl Engine {
     fn mutate(&self, stream: StreamId, caller: &Session, mutation: &Mut) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         inner.available()?;
-        let current = inner.streams.get(&stream).unwrap_or(&Stream::Absent);
-        let decision = spec::decide(&self.limits, current, caller, mutation);
-        let Some((value, change)) = decision.success else {
-            // The reference can cite only seals it installed. A rejected
-            // request above every known epoch has no Fenced hint to return.
-            let error = decision.refusals.into_iter().find(|error| {
-                !matches!(error, JournalError::Fenced { current: epoch, tenure }
-                    if !current.live().and_then(Live::sealed)
-                        .is_some_and(|(e, holder)| e == *epoch && holder.tenure() == *tenure))
-            });
-            return Err(error.unwrap_or(JournalError::Unavailable));
-        };
-        if let Mut::Seal(_, Guard::Quiet { ms }) = mutation
-            && matches!(&change, Some(Delta::Sealed(..)))
-            && current.live().and_then(Live::sealed).is_some()
-        {
+        let idle_ms = if matches!(mutation, Mut::Seal(_, Guard::Quiet { .. })) {
             let touched = inner
                 .activity
                 .get(&stream)
                 .copied()
                 .unwrap_or(self.restarted);
-            let quiet = Duration::from_millis((*ms).min(REFERENCE_QUIET_MS));
-            if Instant::now().saturating_duration_since(touched) < quiet {
-                // Refusing for activity does not witness a promise at the requested epoch.
-                return Err(JournalError::Unavailable);
-            }
-        }
+            let elapsed = Instant::now().saturating_duration_since(touched);
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let (value, change) = spec::decide_reference(
+            &self.limits,
+            inner.stream(stream),
+            caller,
+            mutation,
+            idle_ms,
+        )?;
 
         let Some(delta) = change else {
             if matches!(mutation, Mut::Seal(..)) {
@@ -231,14 +215,8 @@ impl Engine {
     fn head(&self, stream: StreamId, session: &Session, mode: Mode) -> Result<View> {
         let mut inner = self.inner.lock().unwrap();
         inner.available()?;
-        let mut view = spec::view(
-            inner.streams.get(&stream).ok_or(JournalError::NotFound)?,
-            session,
-        )
-        .ok_or(JournalError::NotFound)?;
-        if mode == Mode::Acknowledged {
-            view.mine = false;
-        } else if view.mine {
+        let view = spec::observe_head(inner.stream(stream), session, mode)?;
+        if view.mine {
             inner.activity.insert(stream, Instant::now());
         }
         Ok(view)
@@ -256,12 +234,8 @@ impl Engine {
         };
         poll_fn(|cx| {
             let mut inner = self.inner.lock().unwrap();
-            let live = inner.live(stream)?;
-            if from < live.floor() {
-                return Poll::Ready(Err(JournalError::Trimmed {
-                    floor: live.floor(),
-                }));
-            }
+            inner.available()?;
+            let live = spec::read_start(inner.stream(stream), from)?;
             if live.ended().is_some() || from <= live.head() || timeout.as_mut().poll(cx).is_ready()
             {
                 return Poll::Ready(Ok(live.page(from, max)));

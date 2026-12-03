@@ -94,9 +94,10 @@ the same authenticated identity. To end a stream, seal it and call
 terminal state, so a reader at the end returns without waiting. A new
 session may seal the ended stream and trim its final prefix. Use
 `Guard::None` to acquire a Writer seal immediately under the epoch rules,
-or `Guard::Quiet { ms }` to require keeper-measured quiet for up to the
-genesis quiet period. The reference fixtures use a 10-second period. A
-proposal that only fails the quiet check can be retried at the same epoch.
+or `Guard::Quiet { ms }` to require keeper-measured quiet up to the genesis
+quiet period. The reference fixtures use a 10-second period. First promises
+and exact retries are exempt. `JournalError::Active { quiet_ms }` reports
+the requested interval. The caller can retry the same epoch.
 
 
 The next memory and file references share `journal_contract::spec`.

@@ -467,6 +467,10 @@ fn permits_refusal(step: &Step, decision: Decision, error: &JournalError) -> boo
                     .iter()
                     .any(|reason| matches!(reason, JournalError::Fenced { .. }))
         }
+        JournalError::Active { quiet_ms } => match &step.call.op {
+            Op::Mutation(mutation) => spec::permits_active(mutation, &decision, *quiet_ms),
+            Op::Observation(_) => false,
+        },
         JournalError::Conflict { .. } if matches!(&step.call.op, Op::Mutation(Mut::Append(_, _, records)) if records.is_empty()) => {
             true
         }
@@ -631,6 +635,29 @@ mod tests {
             ended: false,
             retained_bytes: Some(0),
         }))
+    }
+
+    #[test]
+    fn active_requires_an_admissible_guarded_seal_and_its_duration() {
+        let mut history = setup();
+        let guarded = Mut::Seal(Epoch(2), crate::next::Guard::Quiet { ms: 1_000 });
+        history.push(call(
+            SECOND,
+            4,
+            guarded.clone(),
+            Err(JournalError::Active { quiet_ms: 1_000 }),
+        ));
+        history.push(call(FIRST, 6, Obs::Head(Mode::Linearizable), view(1)));
+        assert!(linearizable(&history, LIMITS));
+
+        history[2].result = Err(JournalError::Active { quiet_ms: 999 });
+        assert!(!linearizable(&history, LIMITS));
+        history[2].result = Err(JournalError::Active { quiet_ms: 1_000 });
+        history[2].op = Mut::Seal(Epoch(2), crate::next::Guard::None).into();
+        assert!(!linearizable(&history, LIMITS));
+        history[2].op = guarded.into();
+        history[2].session.may_write = false;
+        assert!(!linearizable(&history, LIMITS));
     }
 
     #[test]

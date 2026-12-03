@@ -132,6 +132,9 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
             current: Epoch(field(value, "current")?),
             tenure: field::<WireTenure>(value, "tenure")?.into(),
         }),
+        "active" => Err(JournalError::Active {
+            quiet_ms: field(value, "quiet_ms")?,
+        }),
         "conflict" => Err(JournalError::Conflict {
             head: Lsn(field(value, "head")?),
         }),

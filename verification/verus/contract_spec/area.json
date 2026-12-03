@@ -121,6 +121,91 @@
       ],
       "min_verified_functions": 0
     },
+    "holds-ignores-session": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "Some((e, p)) => e == epoch && p == proposal,",
+          "replace": "Some((e, _)) => e == epoch,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "holds",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "end-admits-size-below-head": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "None if size == head => EndDecision::Install,",
+          "replace": "None if size <= head => EndDecision::Install,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "decide_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "create-reuses-ended-stream": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "Some(z) => CreateDecision::Ended(z),\n        None if created",
+          "replace": "Some(_) => CreateDecision::Same,\n        None if created"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "decide_create",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "guard-refuses-at-quiet-boundary": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "    match guard_ms {\n        Some(ms) if competing && idle_ms < ms && idle_ms < quiet_ceiling_ms => Some(ms),",
+          "replace": "    match guard_ms {\n        Some(ms) if competing && idle_ms <= ms && idle_ms < quiet_ceiling_ms => Some(ms),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "guard_refusal",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "read-refuses-at-floor": {
+      "mutate": [
+        {
+          "file": "contract/src/spec.rs",
+          "find": "if permits_trimmed(from, floor, floor) {",
+          "replace": "if from <= floor {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/spec.rs",
+          "function": "read_trimmed",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
     "decision-drops-seal-change": {
       "mutate": [
         {
