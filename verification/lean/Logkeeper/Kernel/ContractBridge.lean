@@ -1178,6 +1178,104 @@ theorem replay_attributed_tape {node final : Logkeeper.Contract.Node} {cuts : Li
     obtain ⟨rfl, shape⟩ := AttributedCut.frame_structural placed
     exact .cons shape (ih continued)
 
+section
+
+open Logkeeper.Contract
+
+omit [PayloadSize Bytes] in
+theorem AttributedCut.frame_updates_original_queue {cut : AttributedCut} {node : Node}
+    {frame : KernelFrame} (placed : cut.frame node = some frame) :
+    node.remaining[cut.callIndex]? = some frame.work ∧
+      frame.after.remaining = node.remaining.set cut.callIndex {frame.work with atoms := frame.rest} := by
+  cases queues : node.remaining.drop cut.callIndex with
+  | nil => simp [AttributedCut.frame, queues] at placed
+  | cons work later =>
+    cases atoms : work.atoms with
+    | nil => simp [AttributedCut.frame, queues, atoms] at placed
+    | cons atom rest =>
+      unfold AttributedCut.frame at placed
+      simp only [queues, atoms, pure, Option.some.injEq] at placed
+      subst frame
+      have queued : node.remaining[cut.callIndex]? = some work := by
+        have head := congrArg (fun (works : List Work) => works[0]?) queues
+        simpa only [List.getElem?_drop, Nat.add_zero, List.getElem?_cons_zero] using head
+      have laterQueues : node.remaining.drop (cut.callIndex + 1) = later := by
+        have tail := congrArg (List.drop 1) queues
+        simpa only [List.drop_drop, List.drop_succ_cons, List.drop_zero] using tail
+      have bounded := (List.getElem?_eq_some_iff.mp queued).1
+      refine ⟨queued, ?_⟩
+      simp [Node.after, List.set_eq_take_append_cons_drop, bounded, laterQueues]
+
+omit [PayloadSize Bytes] in
+theorem replay_attributed_retains_queue_length {node final : Node} {cuts : List AttributedCut}
+    {frames : List KernelFrame} (replayed : replayAttributed node cuts = some (frames, final)) :
+    final.remaining.length = node.remaining.length := by
+  induction cuts generalizing node frames final with
+  | nil =>
+    simp [replayAttributed] at replayed
+    obtain ⟨rfl, rfl⟩ := replayed
+    rfl
+  | cons cut rest ih =>
+    obtain ⟨frame, placed, remaining⟩ := Option.bind_eq_some_iff.mp replayed
+    obtain ⟨⟨tail, last⟩, continued, returned⟩ := Option.bind_eq_some_iff.mp remaining
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
+    rw [ih continued, (AttributedCut.frame_updates_original_queue placed).2, List.length_set]
+
+omit [PayloadSize Bytes] in
+theorem replay_attributed_counts_placed_atoms {node final : Node} {cuts : List AttributedCut}
+    {frames : List KernelFrame} (replayed : replayAttributed node cuts = some (frames, final))
+    {index : Nat} {work : Work} (queued : node.remaining[index]? = some work) :
+    final.remaining[index]? = some {work with
+      atoms := work.atoms.drop (cuts.countP (fun cut => cut.callIndex == index))} := by
+  induction cuts generalizing node frames final work with
+  | nil =>
+    simp [replayAttributed] at replayed
+    obtain ⟨rfl, rfl⟩ := replayed
+    simpa using queued
+  | cons cut rest ih =>
+    obtain ⟨frame, placed, remaining⟩ := Option.bind_eq_some_iff.mp replayed
+    obtain ⟨⟨tail, last⟩, continued, returned⟩ := Option.bind_eq_some_iff.mp remaining
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
+    obtain ⟨selected, updated⟩ := AttributedCut.frame_updates_original_queue placed
+    by_cases same : cut.callIndex = index
+    · have current : frame.work = work := Option.some.inj ((same ▸ selected).symm.trans queued)
+      have next : frame.after.remaining[index]? = some {work with atoms := frame.rest} := by
+        rw [updated, same, current, List.getElem?_set_self (List.getElem?_eq_some_iff.mp queued).1]
+      have pending : work.atoms = frame.atom :: frame.rest := by
+        rw [← current]
+        exact (AttributedCut.frame_structural placed).2.2.1
+      have restAtoms : frame.rest = work.atoms.drop 1 := by rw [pending]; rfl
+      have result := ih continued next
+      rw [restAtoms] at result
+      simpa [List.countP_cons, same, List.drop_drop, Nat.add_comm] using result
+    · have next : frame.after.remaining[index]? = some work := by
+        rw [updated, List.getElem?_set_ne same, queued]
+      simpa [List.countP_cons, same] using ih continued next
+
+omit [PayloadSize Bytes] in
+theorem replay_attributed_covers_calls {node final : Node} {cuts : List AttributedCut}
+    {frames : List KernelFrame} (replayed : replayAttributed node cuts = some (frames, final))
+    (closed : final.state.adoptingBefore = none)
+    (mandatory : ∀ index work, node.remaining[index]? = some work → work.call.mustPlace = true →
+      work.atoms.length ≤ cuts.countP (fun cut => cut.callIndex == index)) :
+    final.finished = true := by
+  simp only [Node.finished, closed, Option.isNone_none, Bool.true_and, List.all_eq_true]
+  intro latest member
+  obtain ⟨index, inside, actual⟩ := List.mem_iff_getElem.mp member
+  have bounded : index < node.remaining.length :=
+    (replay_attributed_retains_queue_length replayed) ▸ inside
+  let work := node.remaining[index]
+  have queued : node.remaining[index]? = some work := List.getElem?_eq_getElem bounded
+  have counted := replay_attributed_counts_placed_atoms replayed queued
+  rw [List.getElem?_eq_getElem inside, actual] at counted
+  obtain rfl := Option.some.inj counted
+  cases needed : work.call.mustPlace
+  · simp
+  · have exhausted := List.drop_eq_nil_of_le (mandatory index work queued needed)
+    simp [exhausted]
+
+end
+
 omit [PayloadSize Logkeeper.Contract.Bytes] in
 private theorem ordered_tape_bounds {node final : Logkeeper.Contract.Node}
     {frames : List Logkeeper.Contract.KernelFrame} (tape : Logkeeper.Contract.KernelTape node frames final)
@@ -1264,14 +1362,37 @@ private theorem frame_action_cases {x : Logkeeper.Contract.Observed} {frame : Lo
   · have applied : frame.Adopted x := Option.mem_toList.mp adoption
     exact .inr ⟨frame_adopted_is_effective applied, applied⟩
 
+/-- A delivery exposes one cut for each ordinal in its newly committed suffix.
+The final snapshot has ordinal zero and no further cut. -/
+def TimelineCutValid {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    (cut : Nat × Nat) : Prop :=
+  (∃ inside : cut.1 < timeline.stop,
+    (timeline.tipAt cut.1 (Nat.le_of_lt inside)).length + cut.2 ≤
+      (timeline.tipAt (cut.1 + 1) inside).length) ∨ cut = (timeline.stop, 0)
+
 noncomputable def projectTimelineCut {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
     (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn) (cut : Nat × Nat) :
-    Logkeeper.Contract.Stream :=
-  if !createdAt cut then .absent
-  else if inside : cut.1 < timeline.stop then
-    .live (projectLive (abs (timeline.state (cut.1 + 1))) (timeline.eventCut cut.1 cut.2 inside) (floorAt cut))
-  else
-    .live (projectLive (abs (timeline.state timeline.stop)) (timeline.tipAt timeline.stop (Nat.le_refl _)) (floorAt cut))
+    Option Logkeeper.Contract.Stream := by
+  classical
+  exact if !TimelineCutValid timeline cut then none
+    else if !createdAt cut then some .absent
+    else if inside : cut.1 < timeline.stop then
+      some (.live (projectLive (abs (timeline.state (cut.1 + 1)))
+        (timeline.eventCut cut.1 cut.2 inside) (floorAt cut)))
+    else
+      some (.live (projectLive (abs (timeline.state timeline.stop))
+        (timeline.tipAt timeline.stop (Nat.le_refl _)) (floorAt cut)))
+
+/-- The selected replay points must be real cuts of the recorded execution. -/
+theorem timeline_cut_valid_of_projection {g : Genesis} {timeline : DriverTimeline g Logkeeper.Contract.Bytes}
+    {createdAt : Nat × Nat → Bool} {floorAt : Nat × Nat → Lsn} {cut : Nat × Nat}
+    {stream : Logkeeper.Contract.Stream}
+    (projected : projectTimelineCut timeline createdAt floorAt cut = some stream) :
+    TimelineCutValid timeline cut := by
+  classical
+  by_cases valid : TimelineCutValid timeline cut
+  · exact valid
+  · simp [projectTimelineCut, valid] at projected
 
 /-- A replayed public tape uses cuts of the actual driver execution.
 Every action is checked only at its attributed cut. -/
@@ -1280,12 +1401,16 @@ noncomputable def kernel_laws_of_replayed_execution {g : Genesis}
     (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn)
     {cuts : List AttributedCut} {frames : List Logkeeper.Contract.KernelFrame} {final : Logkeeper.Contract.Node}
     (replayed : replayAttributed (Logkeeper.Contract.initial x.limits x.calls) cuts = some (frames, final))
-    (wellFormed : Logkeeper.Contract.wellFormed x.calls = true) (complete : final.finished = true)
+    (wellFormed : Logkeeper.Contract.wellFormed x.calls = true)
+    (closed : final.state.adoptingBefore = none)
+    (mandatory : ∀ index work,
+      (Logkeeper.Contract.initial x.limits x.calls).remaining[index]? = some work → work.call.mustPlace = true →
+        work.atoms.length ≤ cuts.countP (fun cut => cut.callIndex == index))
     (ordered : frames.Pairwise (fun left right =>
       left.point < right.point ∨ (left.point = right.point ∧ left.ordinal < right.ordinal)))
-    (projected : ∀ frame ∈ frames, frame.after.state.stream =
-      projectTimelineCut timeline createdAt floorAt (frame.point, frame.ordinal))
-    (finalProjected : final.state.stream = projectTimelineCut timeline createdAt floorAt (timeline.stop, 0))
+    (projected : ∀ frame ∈ frames, projectTimelineCut timeline createdAt floorAt (frame.point, frame.ordinal) =
+      some frame.after.state.stream)
+    (finalProjected : projectTimelineCut timeline createdAt floorAt (timeline.stop, 0) = some final.state.stream)
     (invoked : ∀ frame ∈ frames, frame.work.call.invocation ≤ frame.point)
     (returned : ∀ frame ∈ frames, frame.work.call.result.unknown = false →
       frame.point ≤ frame.work.call.response)
@@ -1293,7 +1418,7 @@ noncomputable def kernel_laws_of_replayed_execution {g : Genesis}
       frame.before.state frame.work.call frame.atom)
     (hint : ∀ call ∈ x.calls, ∀ m e, call.op = .mut m → m.epoch = some e →
       Logkeeper.Contract.fenceHint x.calls call e = true) : Logkeeper.Contract.KernelLaws x := by
-  let atCut := projectTimelineCut timeline createdAt floorAt
+  let atCut cut := (projectTimelineCut timeline createdAt floorAt cut).getD .absent
   have tape := replay_attributed_tape replayed
   refine {
     committed := fun cut => (atCut cut).log
@@ -1301,7 +1426,7 @@ noncomputable def kernel_laws_of_replayed_execution {g : Genesis}
     sealAt := fun cut => (atCut cut).sealed
     endAt := fun cut => (atCut cut).ended
     frames, final, wellFormed, tape
-    coversCalls := complete
+    coversCalls := replay_attributed_covers_calls replayed closed mandatory
     chronological := ordered
     cut := ?_
     finalCut := (timeline.stop, 0)
@@ -1312,9 +1437,14 @@ noncomputable def kernel_laws_of_replayed_execution {g : Genesis}
     fenceHint := hint
     shadow := ?_ }
   · intro frame member
-    rw [projected frame member]
+    have selected : atCut (frame.point, frame.ordinal) = frame.after.state.stream := by
+      simp [atCut, projected frame member]
+    dsimp only
+    rw [selected]
     exact ⟨rfl, rfl, rfl, rfl⟩
-  · rw [finalProjected]
+  · have selected : atCut (timeline.stop, 0) = final.state.stream := by
+      simp [atCut, finalProjected]
+    rw [selected]
     exact ⟨rfl, rfl, rfl, rfl⟩
   · intro frame member _
     exact (frame_action_cases (matched frame member)).imp_right And.right
@@ -1332,12 +1462,16 @@ theorem writer_histories_linearizable_of_replay {g : Genesis}
     (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn)
     {cuts : List AttributedCut} {frames : List Logkeeper.Contract.KernelFrame} {final : Logkeeper.Contract.Node}
     (replayed : replayAttributed (Logkeeper.Contract.initial x.limits x.calls) cuts = some (frames, final))
-    (wellFormed : Logkeeper.Contract.wellFormed x.calls = true) (complete : final.finished = true)
+    (wellFormed : Logkeeper.Contract.wellFormed x.calls = true)
+    (closed : final.state.adoptingBefore = none)
+    (mandatory : ∀ index work,
+      (Logkeeper.Contract.initial x.limits x.calls).remaining[index]? = some work → work.call.mustPlace = true →
+        work.atoms.length ≤ cuts.countP (fun cut => cut.callIndex == index))
     (ordered : frames.Pairwise (fun left right =>
       left.point < right.point ∨ (left.point = right.point ∧ left.ordinal < right.ordinal)))
-    (projected : ∀ frame ∈ frames, frame.after.state.stream =
-      projectTimelineCut timeline createdAt floorAt (frame.point, frame.ordinal))
-    (finalProjected : final.state.stream = projectTimelineCut timeline createdAt floorAt (timeline.stop, 0))
+    (projected : ∀ frame ∈ frames, projectTimelineCut timeline createdAt floorAt (frame.point, frame.ordinal) =
+      some frame.after.state.stream)
+    (finalProjected : projectTimelineCut timeline createdAt floorAt (timeline.stop, 0) = some final.state.stream)
     (invoked : ∀ frame ∈ frames, frame.work.call.invocation ≤ frame.point)
     (returned : ∀ frame ∈ frames, frame.work.call.result.unknown = false →
       frame.point ≤ frame.work.call.response)
@@ -1346,7 +1480,7 @@ theorem writer_histories_linearizable_of_replay {g : Genesis}
     (hint : ∀ call ∈ x.calls, ∀ m e, call.op = .mut m → m.epoch = some e →
       Logkeeper.Contract.fenceHint x.calls call e = true) : Logkeeper.Contract.Linearizable x.limits x.calls :=
   Logkeeper.Contract.kernel_refines_contract
-    (kernel_laws_of_replayed_execution timeline x createdAt floorAt replayed wellFormed complete ordered
+    (kernel_laws_of_replayed_execution timeline x createdAt floorAt replayed wellFormed closed mandatory ordered
       projected finalProjected invoked returned matched hint)
 
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
