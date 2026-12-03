@@ -137,19 +137,23 @@ refused). A keeper closes any connection whose certificate names another
 cell. Segment requests are then authorized by the writer key (the genesis's
 `writer`, the digest of the writer's certificate key) or by the genesis's
 `{cell, pool}` (`in_scope`: the certificate's cell and pool equal the
-segment's, which is never reserved). Fence replies verify only under a
+segment's, which is never reserved). The writer key authorizes only under a
+certificate that is itself in scope: the right key under a certificate of
+another cell or pool (a reissue, say) is refused `NotInScope` on every
+request, Append, Fence and Repair included. Fence replies verify only under a
 `keepers`-pool certificate, and node attestations only under a certificate of
 the database's cell and pool. There are no keeper-only or admin RPCs on the
 keeper wire today: no pool, `keepers` and `control` included, is granted
 anything beyond the writer and in-scope requests below.
 
-- **K1 (Append admission):** Only the genesis `writer` may append, only while
+- **K1 (Append admission):** Only the genesis `writer` (its key, under a
+  certificate of the segment's cell and pool, else `NotInScope`) may append, only while
   unfenced, starting at `accepted + 1` (after verifying any held prefix matches
   exactly, else `Conflict`), with a valid `SignKind::Batch` `BatchSeal` whose
   chain matches the fold over the ciphertext records. Every record's
   `masking` must be its sealed bytes' byte 0 (`Malformed`).
 - **K2 (Monotone fence):** `fenced` transitions only `false -> true`. `Fence`
-  is the writer's at any time; an in-scope caller (same cell and pool as the
+  is the writer's (key and in-scope certificate, as in K1) at any time; an in-scope caller (same cell and pool as the
   segment) may fence after writer silence `>= q` (`quiet_ms`). Once fenced,
   only `Repair` (authenticated by `BatchSeal`s under `segment_key`, records
   checked as in K1) may extend records. Every `Fenced` reply carries a

@@ -83,7 +83,9 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
   - **Writer and reader requests** reach a keeper only from a certificate of
     the keeper's own cell; any other cell's connection is closed. Each request
     is then authorized by the segment: its writer key, or a caller whose pool
-    is the segment's pool (`NotInScope` otherwise).
+    is the segment's pool (`NotInScope` otherwise). The writer key counts
+    only under a certificate of the segment's own cell and pool: the right
+    key under another cell's or pool's certificate is refused `NotInScope`.
   - **Keeper-only requests:** the keeper wire has none (repair is the
     fencing writer's, and fence replies are signed in the keeper's own
     reply), and no admin surface, so neither `keepers` nor `control` is

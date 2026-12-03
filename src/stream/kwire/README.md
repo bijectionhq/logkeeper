@@ -21,9 +21,9 @@ Each physical frame carries:
 ## Live tags
 
 - `0x20` (`SEGMENT_REQUEST`): length-prefixed canonical `SegRequest` bytes
-  encoded by `stream::log::wire` (`wire::VERSION = 0xFF`).
+  encoded by `stream::log::wire` (`wire::VERSION = 0xF1`).
 - `0xa0` (`SEGMENT_REPLY`): length-prefixed canonical `SegReply` bytes
-  encoded by `stream::log::wire` (`wire::VERSION = 0xFF`).
+  encoded by `stream::log::wire` (`wire::VERSION = 0xF1`).
 - `0xff` (`CONTINUATION`): fragments a logical message exceeding one physical
   frame. Each fragment carries `total_len (u64) ‖ offset (u64) ‖ logical_crc32 (u32) ‖ chunk`.
   The receiver verifies bounds, contiguous offsets, common length/CRC, and final

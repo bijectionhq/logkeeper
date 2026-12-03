@@ -8,6 +8,8 @@
 //! - **Genesis**: in-scope caller, well-formed genesis (three members in three
 //!   distinct zones), valid predecessor evidence, this keeper a member under
 //!   its own zone. Tombstoned or fenced id refuses (`Fenced`).
+//! - **Writer key**: authorizes only under a certificate of the genesis's
+//!   own cell and pool (`in_scope`), else `NotInScope`.
 //! - **Append**: only the genesis writer's key, never after `fenced`, at
 //!   `accepted + 1` (retries of held positions must carry identical bytes),
 //!   with a valid `BatchSeal` (`SignKind::Batch`). On `Append` and `Repair`
@@ -748,8 +750,14 @@ impl Segments {
             }
             Some(Slot::Live(live)) => live,
         };
-        let writer = caller.key == live.genesis.writer;
         let scoped = in_scope(caller, &live.genesis);
+        // The writer key authorizes only under a certificate of the
+        // segment's own cell and pool (IDEAL L7): a reissued or foreign
+        // certificate carrying the same key is not the writer.
+        if caller.key == live.genesis.writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        let writer = caller.key == live.genesis.writer;
         match request {
             SegRequest::Genesis { .. } => unreachable!("handled above"),
             SegRequest::Append {
@@ -1168,6 +1176,28 @@ mod tests {
         assert!(matches!(k1.step(&w, 10, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
         // Non-writer refused
         assert_eq!(k1.step(&other, 10, req.clone()).0, SegReply::Refused(SegRefusal::NotWriter));
+        // The writer's key under a certificate of another pool or cell is
+        // not the writer: Append, Fence and Repair refuse `NotInScope`.
+        let other_cell = Caller {
+            cell: CellId::new("c2").unwrap(),
+            ..caller(1, "p1")
+        };
+        for foreign in [caller(1, "p2"), other_cell] {
+            let SegRequest::Append { records, seal, .. } = req.clone() else {
+                unreachable!()
+            };
+            for request in [
+                req.clone(),
+                SegRequest::Fence { segment: g1.id() },
+                SegRequest::Repair { segment: g1.id(), at: Lsn(1), records, seals: vec![seal] },
+            ] {
+                assert_eq!(k2.step(&foreign, 10, request).0, SegReply::Refused(SegRefusal::NotInScope));
+            }
+        }
+        assert_eq!(k2.state(g1.id()).unwrap().accepted, Lsn(0));
+        assert!(!k2.state(g1.id()).unwrap().fenced);
+        // The same key in the segment's cell and pool is the writer.
+        assert!(matches!(k1.step(&w, 10, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
         // Forged checkpoint seal refused on append (SignKind::Checkpoint != SignKind::Batch)
         let bad_append = SegRequest::Append {
             segment: g1.id(),
