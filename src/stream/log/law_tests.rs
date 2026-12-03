@@ -1,0 +1,324 @@
+//! The keeper laws K2 to K7 (`rules.rs`, `verification/formal-inventory.md`)
+//! checked over random runs of the shipped step function: a writer that
+//! appends (some batches never reach this keeper), retries with other bytes
+//! or masking bits, beacons and trims; outsiders that append, fence,
+//! repair (genuine or forged) and drop; time that passes and expires. After
+//! every step the keeper's state is checked against a model of what it
+//! may hold, and the persisted events replay to the same state.
+
+use bytes::Bytes;
+use journal_contract::next::log::{
+    BatchSeal, CellId, DbId, DbRef, Digest32, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
+    Predecessor, Record, SegmentGenesis,
+};
+
+use super::keeper::{Caller, SegRefusal, SegReply, SegRequest, SegState, Segments, TestWriter};
+
+struct Gen(u64);
+
+impl Gen {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+}
+
+const QUIET: u64 = 100;
+const EXPIRY: u64 = QUIET * 60;
+
+fn caller(key: u8) -> Caller {
+    Caller {
+        key: [key; 32],
+        cell: CellId::new("c").unwrap(),
+        pool: PoolId::new("p").unwrap(),
+    }
+}
+
+fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
+    SegmentGenesis {
+        format: LOG_FORMAT,
+        db: DbRef {
+            cell: CellId::new("c").unwrap(),
+            pool: PoolId::new("p").unwrap(),
+            db: DbId(1),
+        },
+        writer: [1; 32],
+        writer_node: NodeId(1),
+        segment_key: TestWriter::key(1),
+        base: Lsn(base),
+        predecessor: Predecessor::Root {
+            digest: [0; 32],
+            through: Lsn(base - 1),
+            chain: Digest32::default(),
+        },
+        members: ["a", "b", "c"]
+            .iter()
+            .zip(1..)
+            .map(|(zone, k)| Member {
+                keeper: KeeperId(k),
+                zone: (*zone).to_owned(),
+                key: journal_contract::next::log::test_fence_signer(KeeperId(k)).public_key(),
+            })
+            .collect(),
+        masking_base: Lsn(masking_base),
+        nonce,
+    }
+}
+
+/// What the writer wrote: every record and the seal of every batch.
+struct Written {
+    records: Vec<Record>,
+    seals: Vec<BatchSeal>,
+}
+
+impl Written {
+    fn at(&self, base: u64, position: u64) -> &Record {
+        &self.records[(position - base) as usize]
+    }
+}
+
+/// One random run against one keeper. Returns how many steps changed
+/// `accepted`, so the caller can tell the runs exercised something.
+fn run(seed: u64) -> usize {
+    let mut g = Gen::new(seed);
+    let base = 1 + g.below(5);
+    let masking_base = g.below(base);
+    let g0 = genesis(base, masking_base, u128::from(seed));
+    let id = g0.id();
+    let mut keeper = Segments::new(KeeperId(1), "a", QUIET, 16)
+        .with_expiry(EXPIRY)
+        .unwrap();
+    let mut writer = TestWriter::new(1, &g0);
+    let mut written = Written {
+        records: Vec::new(),
+        seals: Vec::new(),
+    };
+    let mut log = Vec::new();
+    let mut now = 0;
+    let (reply, events) = keeper.step(
+        &caller(1),
+        now,
+        SegRequest::Genesis {
+            genesis: g0.clone(),
+        },
+    );
+    assert_eq!(reply, SegReply::Created);
+    log.extend(events);
+
+    let mut before = keeper.state(id).unwrap();
+    let mut dropped = false;
+    let mut moved = 0;
+    // The floor the highest trim asked for allows (K6a).
+    let mut trimmed_to = base - 1;
+    for step in 0..120 {
+        now += g.below(QUIET * 3);
+        if g.one_in(40) {
+            now += EXPIRY;
+        }
+        let request = match g.below(12) {
+            // The writer's next batch; one in four never reaches this keeper.
+            0..=3 => {
+                let n = 1 + g.below(3) as usize;
+                let records: Vec<Record> = (0..n)
+                    .map(|i| {
+                        let bytes = Bytes::from(format!("{seed}/{step}/{i}"));
+                        if g.one_in(3) {
+                            Record::masking(bytes)
+                        } else {
+                            Record::plain(bytes)
+                        }
+                    })
+                    .collect();
+                written.records.extend(records.iter().cloned());
+                let commit = Lsn(base - 1 + g.below(written.records.len() as u64 + 1));
+                let request = writer.append(records, commit);
+                if let SegRequest::Append { seal, .. } = &request {
+                    written.seals.push(*seal);
+                }
+                if g.one_in(4) {
+                    continue;
+                }
+                request
+            }
+            // A retry of a held position with other bytes or a flipped bit.
+            4 if !written.records.is_empty() => {
+                let at = base + g.below(written.records.len() as u64);
+                let mut record = written.at(base, at).clone();
+                if g.one_in(2) {
+                    record.masking = !record.masking;
+                } else {
+                    record.bytes = Bytes::from_static(b"other");
+                }
+                let seal = *written.seals.iter().find(|s| s.last.0 >= at).unwrap();
+                SegRequest::Append {
+                    segment: id,
+                    at: Lsn(at),
+                    records: vec![record],
+                    seal,
+                }
+            }
+            5 => SegRequest::Fence { segment: id },
+            // Repair of everything the writer wrote past this keeper,
+            // sometimes with one record forged.
+            6 => {
+                let state = keeper.state(id).unwrap();
+                let from = state.accepted.0 + 1;
+                let end = base - 1 + written.records.len() as u64;
+                if from > end {
+                    continue;
+                }
+                let mut records: Vec<Record> =
+                    (from..=end).map(|p| written.at(base, p).clone()).collect();
+                if g.one_in(3) {
+                    let i = g.below(records.len() as u64) as usize;
+                    records[i].masking = !records[i].masking;
+                }
+                SegRequest::Repair {
+                    segment: id,
+                    at: Lsn(from),
+                    records,
+                    seals: written.seals.clone(),
+                }
+            }
+            7 => SegRequest::Trim {
+                segment: id,
+                through: Lsn(g.below(base + written.records.len() as u64 + 2)),
+            },
+            8 => match written.seals.last() {
+                Some(seal) => SegRequest::Beacon {
+                    segment: id,
+                    seal: *seal,
+                },
+                None => continue,
+            },
+            9 if g.one_in(4) => SegRequest::Drop { segment: id },
+            10 => SegRequest::Genesis {
+                genesis: g0.clone(),
+            },
+            _ => SegRequest::Query { segment: id },
+        };
+        let who = if g.one_in(5) { 2 } else { 1 };
+        let kind = std::mem::discriminant(&request);
+        let is_repair = matches!(request, SegRequest::Repair { .. });
+        let trim = match &request {
+            SegRequest::Trim { through, .. } if who == 1 => Some(through.0),
+            _ => None,
+        };
+        let (reply, events) = keeper.step(&caller(who), now, request);
+        log.extend(events);
+        let after = keeper.state(id).unwrap();
+
+        // K6(c): a tombstone is permanent.
+        if dropped {
+            assert!(
+                after.fenced && after.accepted == before.accepted,
+                "tombstone moved"
+            );
+            if kind
+                == std::mem::discriminant(&SegRequest::Genesis {
+                    genesis: g0.clone(),
+                })
+            {
+                assert_eq!(reply, SegReply::Refused(SegRefusal::Fenced));
+            }
+            continue;
+        }
+        if keeper.genesis_of(id).is_none() {
+            // Dropped now (by `Drop` after a fence, or by expiry).
+            dropped = true;
+            // K6(b): expiry only takes an empty segment; drop only a fenced one.
+            assert!(before.accepted.0 == base - 1 || before.fenced);
+            assert_eq!(after.accepted, before.accepted);
+            before = after;
+            continue;
+        }
+
+        // K2: fenced is monotone; once fenced, only repair moves accepted.
+        assert!(!before.fenced || after.fenced, "unfenced");
+        if before.fenced && after.accepted != before.accepted {
+            assert!(is_repair, "accepted moved on a fenced segment by {reply:?}");
+        }
+        if !before.fenced && after.accepted != before.accepted {
+            assert!(
+                !is_repair && who == 1,
+                "only the writer's append moves an unfenced segment"
+            );
+        }
+        assert!(after.accepted >= before.accepted);
+        if after.accepted != before.accepted {
+            moved += 1;
+            // K1, K5: a stored batch ends at a writer seal of these records.
+            let tip = after.tip.expect("a stored batch keeps its seal");
+            assert_eq!(tip.last, after.accepted);
+            assert!(written.seals.contains(&tip));
+        }
+
+        // K3: every held position holds what the writer wrote there.
+        let read = keeper
+            .step(
+                &caller(1),
+                now,
+                SegRequest::Read {
+                    segment: id,
+                    from: Lsn(after.floor.0 + 1),
+                    max: 1 << 16,
+                },
+            )
+            .0;
+        let SegReply::Records { records, .. } = read else {
+            panic!("expected records, got {read:?}");
+        };
+        assert_eq!(records.len() as u64, after.accepted.0 - after.floor.0);
+        for (at, record) in &records {
+            assert_eq!(record, written.at(base, at.0), "position {at:?} changed");
+        }
+
+        // K4: the highest masking position at or below accepted, or the base.
+        let expect = (base..=after.accepted.0)
+            .rev()
+            .find(|p| written.at(base, *p).masking)
+            .unwrap_or(masking_base);
+        assert_eq!(after.last_masking.0, expect);
+        assert!(after.last_masking >= before.last_masking);
+
+        // K6(a): trim never passes the floor it was given.
+        if let Some(through) = trim {
+            trimmed_to = trimmed_to.max(through.min(before.accepted.0));
+        }
+        assert_eq!(after.floor.0, trimmed_to, "floor");
+
+        // K7: commit_seen is monotone.
+        assert!(after.commit >= before.commit);
+
+        before = after;
+    }
+
+    // Replay restores what the run left (commit is volatile).
+    let mut restarted = Segments::new(KeeperId(1), "a", QUIET, 16)
+        .with_expiry(EXPIRY)
+        .unwrap();
+    for event in log {
+        restarted.replay(event, 0);
+    }
+    let (a, b) = (restarted.state(id).unwrap(), keeper.state(id).unwrap());
+    let shape = |s: SegState| (s.fenced, s.accepted, s.last_masking, s.floor);
+    assert_eq!(shape(a), shape(b));
+    moved
+}
+
+#[test]
+fn keeper_laws_hold_over_random_runs() {
+    let moved: usize = (0..300).map(run).sum();
+    assert!(moved > 600, "the runs stored too little: {moved}");
+}

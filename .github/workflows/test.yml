@@ -68,29 +68,14 @@ jobs:
           vargo build --release
       - name: Verify the stream areas with Verus
         if: matrix.check == 'verus'
+        # log_rules (the r4 keeper and writer laws) is unverified: add it
+        # here once a Verus run passes (verification/formal-inventory.md).
         run: |
           toolchain=$(find ~/verus -maxdepth 2 -name rust-toolchain.toml | head -1)
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain") \
           VERUS_Z3_PATH=$HOME/verus/source/z3 \
             python3 verification/verus/run.py --verus ~/verus/source/target-verus/release/verus \
-              stream_chain stream_keeper stream_proposer stream_wal stream_writer
-      - name: Verify the kernel areas with Verus
-        if: matrix.check == 'verus'
-        run: |
-          areas=()
-          # Enable each registered area when its lane lands the manifest.
-          for area in kernel_authority kernel_keeper kernel_seal kernel_holder kernel_outcome stream_repair time_stamp contract_spec history_rules history_merkle history_encoding stream_accept_wire stream_durable stream_checkpoint stream_wal_replay; do
-            if [[ -f "verification/verus/$area/area.json" ]]; then
-              areas+=("$area")
-            fi
-          done
-          if ((${#areas[@]})); then
-            toolchain=$(find ~/verus -maxdepth 2 -name rust-toolchain.toml | head -1)
-            RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain") \
-            VERUS_Z3_PATH=$HOME/verus/source/z3 \
-              python3 verification/verus/run.py --verus ~/verus/source/target-verus/release/verus \
-                "${areas[@]}"
-          fi
+              stream_frame
 
       - name: Install Lean
         if: matrix.check == 'lean'

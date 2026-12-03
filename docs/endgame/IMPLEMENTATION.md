@@ -290,10 +290,14 @@ read.
   pair.
 - **Verus.** `stream_frame` covers the frame checks. The `history_*` and
   `kernel_authority` areas went with the rev-3 attest library; the link
-  floor is the `spike` area's. **Open:** the r4 keeper (`log/keeper.rs`)
-  and the r4 proof verifier (`history/src/proof.rs`) have no Verus area.
-  Rust tests cover append, fence, fence certificates, repair, masking,
-  expiry and proofs.
+  floor is the `spike` area's. `log_rules` states the r4 keeper and
+  writer laws (K1 to K8, the query combination Q, the writer rule and
+  self-seal W) over `log/rules.rs`, the pure rules the keeper's step
+  function and the writer decide through; it is **unverified** (written
+  without a Verus run, not in CI), and K8 is pending the coverage
+  manifest. Rust tests check every law today (`rules::tests`, the random
+  runs of `log/law_tests.rs`). **Open:** a Verus run of `log_rules`, and a
+  Verus area for the r4 proof verifier (`history/src/proof.rs`).
 - **Lean.** `verification/lean/Logkeeper/Attest` (with its `attest_exec`
   executable and `Attest/Exec.lean`, the JSONL reference verifier of the
   deleted W4 differential gate) models the rev-3 attest proofs: rosters,

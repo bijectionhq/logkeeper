@@ -1333,3 +1333,43 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         assert_eq!(zones.len(), 3);
     }
 }
+
+/// W (SPEC r4 §2.3, the writer rule): a node appends nothing to a segment
+/// before it observed its own head CAS naming it succeed. A CAS loser and a
+/// reader of the head are refused locally, and no keeper hears of it.
+#[tokio::test(start_paused = true)]
+async fn no_append_before_the_writers_own_cas() {
+    let world = World::new(Q);
+    let db = world.db(47);
+    let (winner, loser) = (world.log(1), world.log(2));
+    let cold = winner.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let won = winner
+        .seal(&db, cold.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    assert!(matches!(
+        loser
+            .seal(&db, cold.version, Next::Hot { writer: key(2) })
+            .await,
+        Err(LogError::Moved { .. })
+    ));
+    let segment = hot(&won);
+    assert_eq!(
+        loser
+            .append(&segment, Lsn(1), vec![rec(b"x")])
+            .await
+            .map(|a| a.end),
+        Err(LogError::NotWriter)
+    );
+    for keeper in members(&segment) {
+        let state = world.keepers.state(keeper, segment.id).unwrap();
+        assert_eq!(state.accepted, segment.genesis.floor());
+    }
+    assert_eq!(
+        winner
+            .append(&segment, Lsn(1), vec![rec(b"a")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(1))
+    );
+}

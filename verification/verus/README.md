@@ -51,11 +51,11 @@ python3 verification/link/run.py
 The area READMEs describe the checked production functions and Lean mappings.
 
 Areas: [`stream_frame`](stream_frame/README.md) (the keeper wire's
-frames). The areas of the rev-3 keeper kernel, proposer, writer, WAL,
+frames) and [`log_rules`](log_rules/README.md) (the r4 segment keeper and
+writer laws K1 to K8, Q and W; **unverified**, written without a Verus
+run). The areas of the rev-3 keeper kernel, proposer, writer, WAL,
 repairers, signed time and the rev-3 contract model were deleted with that
 code in phase 2; `history_encoding`, `history_merkle`, `history_rules` and
 `kernel_authority` went with the rev-3 attest library when the r4 history
 proofs (`history/src/proof.rs`) replaced it. The r4 proof verifier has no
-Verus area yet. The r4 segment keeper (`src/stream/log/keeper.rs`) has no Verus
-area yet; its append, fence and masking rules are covered by Rust tests.
-
+Verus area yet.

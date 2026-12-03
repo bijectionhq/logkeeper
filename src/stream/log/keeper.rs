@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::epoch::EpochScope;
+use super::rules;
 
 use std::sync::Arc;
 
@@ -339,7 +340,7 @@ impl Live {
     /// Notes a verified seal's commit index.
     fn note(&mut self, seal: &BatchSeal) {
         if seal.commit > self.commit || self.signed.is_none() {
-            self.commit = self.commit.max(seal.commit);
+            self.commit = Lsn(rules::commit_after(self.commit.0, seal.commit.0));
             self.signed = Some(*seal);
         }
     }
@@ -394,15 +395,15 @@ impl Live {
     /// Checks `records` at `at` against held positions and returns the
     /// suffix that extends `accepted`, or a refusal.
     fn extension(&self, at: Lsn, records: &[Record]) -> Result<usize, SegRefusal> {
-        if at.0 > self.accepted.0 + 1 {
+        let Some(held) = rules::held_prefix(self.accepted.0, at.0, records.len() as u64) else {
             return Err(SegRefusal::Gap {
                 accepted: self.accepted,
             });
-        }
+        };
         if at < self.genesis.base {
             return Err(SegRefusal::Malformed);
         }
-        let held = usize::try_from(self.accepted.0 + 1 - at.0).unwrap_or(usize::MAX);
+        let held = usize::try_from(held).expect("at most records.len()");
         for (i, record) in records.iter().take(held).enumerate() {
             let position = Lsn(at.0 + i as u64);
             match self.held(position) {
@@ -415,7 +416,7 @@ impl Live {
                 _ => {}
             }
         }
-        Ok(held.min(records.len()))
+        Ok(held)
     }
 
     /// Lays `records` after `accepted`, stored on `day`, with the seals of
@@ -437,10 +438,12 @@ impl Live {
 
     fn lay(&mut self, held: Vec<Held>, chains: Vec<Option<Digest32>>, seals: &[BatchSeal]) {
         for (held, chain) in held.into_iter().zip(chains) {
+            self.last_masking = Lsn(rules::masking_step(
+                self.last_masking.0,
+                self.accepted.0,
+                held.masking,
+            ));
             self.accepted = Lsn(self.accepted.0 + 1);
-            if held.masking {
-                self.last_masking = self.accepted;
-            }
             *self.days.entry(held.day).or_default() += 1;
             self.records.push_back(held);
             self.chains.push_back(chain);
@@ -709,8 +712,14 @@ impl Segments {
             }
             self.young.pop_front();
             if let Some(Slot::Live(live)) = self.slots.get(&id)
-                && live.created == created
-                && live.accepted == live.genesis.floor()
+                && rules::expires(
+                    now_ms,
+                    created,
+                    self.expiry_ms,
+                    live.created == created,
+                    live.accepted.0,
+                    live.genesis.floor().0,
+                )
             {
                 let accepted = live.accepted;
                 let chain = live.chain_at(accepted);
@@ -941,7 +950,7 @@ impl Segments {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                if live.fenced {
+                if !rules::may_store(false, live.fenced) {
                     return refused(SegRefusal::Fenced);
                 }
                 live.last_heard = now_ms;
@@ -969,10 +978,19 @@ impl Segments {
                 let Some(chains) = live.chains_after(&new) else {
                     return refused(SegRefusal::Forged);
                 };
-                if chains.last() != Some(&seal.chain) || !live.verifies(&seal) {
+                let from = Lsn(at.0 + skip as u64);
+                let chain_extends = chains.last() == Some(&seal.chain);
+                let seal_valid = chain_extends && live.verifies(&seal);
+                if !rules::admits_append(
+                    writer,
+                    live.fenced,
+                    live.accepted.0,
+                    from.0,
+                    chain_extends,
+                    seal_valid,
+                ) {
                     return refused(SegRefusal::Forged);
                 }
-                let from = Lsn(live.accepted.0 + 1);
                 live.extend(new.clone(), &[seal], self.day);
                 (
                     SegReply::Accepted {
@@ -1007,18 +1025,16 @@ impl Segments {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
                 }
-                if !writer && !live.fenced {
-                    let silent = now_ms.saturating_sub(live.last_heard);
-                    if silent < self.quiet_ms {
-                        return refused(SegRefusal::NotSilent {
-                            remaining_ms: self.quiet_ms - silent,
-                        });
-                    }
+                let silent = now_ms.saturating_sub(live.last_heard);
+                let wait = rules::fence_wait(writer, live.fenced, silent, self.quiet_ms);
+                if wait > 0 {
+                    return refused(SegRefusal::NotSilent { remaining_ms: wait });
                 }
-                let events = if live.fenced {
+                let was = live.fenced;
+                live.fenced = rules::fenced_after(was, true);
+                let events = if was {
                     Vec::new()
                 } else {
-                    live.fenced = true;
                     vec![Event::Fenced { segment: id }]
                 };
                 let state = live.state();
@@ -1034,7 +1050,7 @@ impl Segments {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
                 }
-                if !live.fenced {
+                if !rules::may_store(true, live.fenced) {
                     return refused(SegRefusal::NotFenced);
                 }
                 let skip = match live.extension(at, &records) {
@@ -1050,19 +1066,23 @@ impl Segments {
                 let Some(chains) = live.chains_after(&new) else {
                     return refused(SegRefusal::Forged);
                 };
-                let from = Lsn(live.accepted.0 + 1);
+                let from = Lsn(at.0 + skip as u64);
+                let len = new.len() as u64;
                 let covered: Vec<BatchSeal> = seals
                     .into_iter()
                     .filter(|seal| {
-                        seal.last >= from
-                            && chains.get((seal.last.0 - from.0) as usize) == Some(&seal.chain)
-                            && live.verifies(seal)
+                        let chain_matches = seal.last >= from
+                            && chains.get((seal.last.0 - from.0) as usize) == Some(&seal.chain);
+                        let seal_valid = chain_matches && live.verifies(seal);
+                        rules::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
                     })
                     .collect();
-                let Some(top) = covered.iter().map(|seal| seal.last).max() else {
+                let top = covered.iter().map(|seal| seal.last.0).max();
+                let Some(kept) = rules::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
+                else {
                     return refused(SegRefusal::Forged);
                 };
-                new.truncate((top.0 - from.0 + 1) as usize);
+                new.truncate(kept as usize);
                 live.extend(new.clone(), &covered, self.day);
                 (
                     SegReply::State(live.state()),
@@ -1147,10 +1167,11 @@ impl Segments {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                let through = through.min(live.accepted);
-                if through <= live.floor {
+                let Some(through) = rules::trim_floor(live.floor.0, live.accepted.0, through.0)
+                    .map(Lsn)
+                else {
                     return (SegReply::State(live.state()), Vec::new());
-                }
+                };
                 let chain = live.chain_at(through);
                 live.trim(through, chain);
                 (

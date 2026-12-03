@@ -1,75 +1,87 @@
 # Formal verification inventory
 
-2026-11-30. This inventory lists what is machine-checked for the writer-driven journal, what
-is only modeled, and what remains. The design is [`target-journal.md`](target-journal.md),
-and section 16 there describes each method. CI runs every check below in the `proofs` job
-(section 12.5).
+2026-12-03, revision 4. This inventory lists what is machine-checked for the r4 log
+(`docs/endgame/SPEC-r4-authority.md` §2 and §7, `docs/endgame/CONTRACT.md` rev 4), what is
+written but not yet checked, and what remains. The rev-3 rows (J1 to J6, C1 to C6, R1, R2) and
+the Verus areas they cited (`stream_keeper`, `stream_writer`, `stream_proposer`,
+`stream_chain`, `stream_wal`) and their Lean link equivalences were deleted with the rev-3
+code in phase 2; they remain in the git history.
 
 ## Status vocabulary
 
 | Status | Meaning |
 | --- | --- |
 | **Shipped-verified** | Verus proves the shipped Rust function against laws, and each control that mutates the shipped source fails at its declared law. |
-| **Shipped-linked** | As above, and the function's Verus spec is regenerated into Lean and proved equivalent to the named Lean definition (`verification/link`). |
-| **Modeled** | General Lean theorem or bounded TLC result over a model; no production link. |
-| **Replayed** | The shipped keeper's effects, recorded by the seeded simulator, satisfy the Lean model. |
+| **Unverified** | The Verus spec and law are written over the shipped function but have never been run. Rust tests check the law today. |
+| **Pending** | The spec is written; the shipped code it governs has not landed, so the function is a stub (`external_body`) and nothing calls it. |
+| **Not started** | Named, with no spec or model yet. |
+| **Tested** | Checked by Rust unit, property or integration tests only. |
 | **Premise** | Stated assumption, not proved. |
-
-## Proof stack
-
-| Layer | Tool | Scope |
-| --- | --- | --- |
-| Reference | Lean 4.35 (`verification/lean`) | `Kernel`, `DurableAcceptor`, `PrefixAgreement` and `JournalRefinement`, plus `Stream*` for the journal, I/O automaton, writer, head, reconfiguration, WAL, read, recovery and proposer. Standard axioms only. |
-| Bounded models | TLC 2.19 (`119-stream-journal`, `117-shared-wal`, `118-holds-vs-grace`, `29-read-index`) | `StreamJournal.tla` with ten scenarios, each with witnesses and negative controls. |
-| Production refinement | Verus `0.2026.11.20.9da409b`, Z3 4.16 (`verification/verus`) | Five areas. |
-| Verus to Lean | `verification/link` | 38 equivalences, with 39 controls on both sides. |
-| Conformance | `check_journal_wire.py`, seeded simulation, `journal_contract::conformance` | Wire tables, shipped keeper and writer under faults, linearizability. |
-| Trace replay | `lean/run_stream_traces.py` | Every keeper effect of the seeded simulation, replayed in Lean, with 45 mutation controls. |
 
 ## Verus areas
 
-| Area | Verified functions | Controls | Production code |
-| --- | ---: | ---: | --- |
-| `stream_keeper` | 36 | 21 | `keeper/rules.rs`: create, seal, sync, append, trim, check, read, delete, discard and quota decisions |
-| `stream_writer` | 23 | 17 | `writer/decision.rs`: acknowledgement, seal ranking by `(synced, tail, chain_tail)`, sync start, publication bounds, head freshness and quorum |
-| `stream_proposer` | 20 | 7 | `proposer/`: ticket matching, the two-majority rule for `Reconfigure`, seal quorum over named ensembles and the `Fenced` report |
-| `stream_chain` | 19 | 10 | `keeper/chain.rs`: link continuation, the publication cut, signing only committed facts, admission and stale seals |
-| `stream_wal` | 93 | 15 | WAL, pack and index byte formats and layout |
+| Area | Status | Production code |
+| --- | --- | --- |
+| [`stream_frame`](verus/stream_frame/README.md) | Shipped-verified | `src/stream/kwire/layout.rs`: frame fields, length and checksum |
+| [`log_rules`](verus/log_rules/README.md) | **Unverified** | `src/stream/log/rules.rs`: the r4 keeper step's and writer's rules |
 
-## Properties
+## r4 segment keeper laws (`log_rules`)
+
+Each law is a pure function in `src/stream/log/rules.rs` that the keeper's step function
+(`Segments::step`, `src/stream/log/keeper.rs`) or the writer (`Log`, `src/stream/log/mod.rs`)
+decides through, a Verus spec on it, a law in `verification/verus/log_rules/laws.rs`, and Rust
+tests. `law_tests` is `src/stream/log/law_tests.rs`: 300 random runs of the shipped step
+function (appends that skip this keeper, conflicting retries, fences, genuine and forged
+repairs, trims, beacons, drops and expiry), checking K2 to K7 after every step and replay at
+the end.
+
+| ID | Law | Rules | Status | Rust tests |
+| --- | --- | --- | --- | --- |
+| K1 | An append is admitted iff the caller holds the writer key, ¬`fenced`, `at = accepted + 1`, the records chain onto the keeper's last, and the batch seal verifies | `admits_append`, `held_prefix` | **Unverified** | `rules::tests::k1_*`, `keeper::tests::appends_come_only_from_the_writer_and_stop_at_the_fence`, `law_tests` |
+| K2 | `fenced` is monotone; once fenced, no append is admitted and only repair changes `accepted` | `fenced_after`, `may_store`, `fence_wait` | **Unverified** | `rules::tests::k2_*`, `law_tests` |
+| K3 | A held position never changes bytes or masking bit | `held_prefix` (stores land above `accepted`); the byte comparison is Rust only | **Unverified** (Verus half), Tested | `law_tests` |
+| K4 | `last_masking` is the highest masking position ≤ `accepted`, or `masking_base`; monotone; survives trim | `masking_step` | **Unverified** | `rules::tests::k4_*`, `law_tests` |
+| K5 | Repair is accepted only as a chain-consistent continuation covered by a valid writer seal, never diverging from the keeper's prefix | `seal_covers`, `repair_keeps` | **Unverified** | `rules::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
+| K6 | Trim removes only at or below the floor given; expiry applies only to an empty, never-appended segment; tombstones are permanent | `trim_floor`, `expires`; tombstones Rust only | **Unverified** (trim, expiry), Tested (tombstones) | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
+| K7 | `commit_seen` is monotone | `commit_after` | **Unverified** | `rules::tests::k7_*`, `law_tests` |
+| K8 | A keeper calls `forget_epoch(day)` only when a coverage manifest of that day exists and every segment entry is dropped or trimmed through ≥ its max held position | `entry_covers`, `may_forget_epoch` (stub) | **Pending**, unverified: the manifest change has not landed; `SegmentStore::release_epochs` does not call it yet | `rules::tests::k8_*` |
+| Q | The query combination is a pure function of the quorum (SPEC r4 §2.5): `fenced` = any; `target` = max `accepted`; `commit` = max(min `accepted`, max `commit_seen`); `last_masking` = max over records ≤ `target` | `summary_of`, `summary_join`, `answer` (used by `combine`) | **Unverified** | `rules::tests::q_combination_is_the_spec_table` |
+| W1 | The writer appends nothing before it observed its own head CAS succeed | `installs`, `writer_may_append` | **Unverified** | `rules::tests::w_*`, `tests::no_append_before_the_writers_own_cas` |
+| W2 | The writer self-seals on `Fenced`, `NotFound` or `Expired` | `break_on`, `needs_reseal` | **Unverified** | `rules::tests::w_*`, `tests::partial_fence_liveness_writer_self_seals_and_readers_answer`, `tests::an_expired_empty_segment_makes_the_writer_self_seal` |
+
+Notes on the statements as shipped:
+
+- **Q, `commit`.** The shipped combination caps `commit` at `target`
+  (`min(max(min accepted, max commit_seen), target)`); SPEC r4 §2.5 states it uncapped. The
+  cap only lowers a value above `target`, which a fresh read would not use (it answers once
+  `commit ≥ target`), so T2 is unaffected. The law states the shipped form.
+- **K4 and K7 on a tombstone.** A tombstone answers `last_masking = 0` and
+  `commit = accepted` (`keeper::tombstone`), so across a drop the reported values are not
+  monotone. Readers never answer from a fenced responder, so this does not reach T2; the laws
+  are stated over live segments.
+- **K1 and the retry path.** A batch that overlaps held positions is compared there (K3) and
+  only its suffix above `accepted` is admitted by K1; a batch wholly held is acknowledged
+  without storing.
+
+## Other r4 properties
 
 | ID | Property | Status | Evidence |
 | --- | --- | --- | --- |
-| J1 | Committed records are contiguous and immutable; one record per LSN | Modeled, shipped-verified for the keeper rules | `StreamJournal`, `StreamReconfiguration` (`committed_entries_agree_across_reconfiguration`), `stream_keeper` |
-| J2 | A fenced epoch cannot commit; seals cover acknowledged appends | Modeled, shipped-linked | `StreamJournal`, TLC `rules`, `protocol`, `takeover`; `link_may_seal`, `link_covers`, `link_acknowledged` |
-| J3 | Seal ranks by `(synced, tail, chain_tail)`, which is prefix order within an epoch | Shipped-linked | `StreamReconfiguration.rank_is_prefix_order`; `link_outranks` against `SealRankBelow` |
-| J4 | Head is linearizable | Modeled, shipped-linked | `StreamJournal`, `StreamHead`; Study 29; `link_fresh_sample`, `link_eligible_sample`, `link_head_quorum` |
-| J5 | A reply is durable before it is sent; frames demultiplex exactly | Modeled | TLC `wal`; `StreamWAL`; Study 117 bridge |
-| J6 | WAL, pack and index bytes round-trip and reject torn or corrupt input | Shipped-verified, shipped-linked | `stream_wal` (byte laws), `link_frame_wire` and the other `StreamWAL` equivalences |
-| C1 | One committed link per chain index; no fork across a `Reconfigure` | Modeled | `StreamReconfiguration`; TLC `reconfigure`, `takeover` |
-| C2 | A `Reconfigure` commits on a majority of both ensembles | Shipped-verified, modeled | `stream_proposer`; Lean `linkIncoming`; TLC `takeover` (`link-outgoing-only` control) |
-| C3 | A certificate contains a genuine share; a head is signed only by a member holding its leaves | Modeled, shipped-verified | `StreamReconfiguration`; `stream_chain` |
-| C4 | The admission guarantees two copies in the new ensemble | Modeled | `StreamReconfiguration.two_copies_after_change`; TLC `reconfigure` (`no-barrier` control) |
-| C5 | A seal behind a committed `Reconfigure` is stale | Shipped-verified | `stream_chain`, TLC `takeover` (`EPromise`) |
-| C6 | An append is `Fenced` only when no keeper may hold it | Shipped-verified | `stream_proposer` |
-| R1 | Keeper effects of the seeded simulation refine Study 119 | Replayed | `run_stream_traces.py` |
-| R2 | Stream I/O guards (append head, issued positions, capacity discard) | Modeled | `StreamIO`, `run_stream_io_controls.py` |
+| F1 | Keeper wire frames reject torn or corrupt input | Shipped-verified | `stream_frame` |
+| T1, T2 | One writer at a time; fresh reads are linearizable (SPEC r4 §7) | Not restated | The TLA+ findings in SPEC r4 §7.2; the Lean and TLC models below are rev-3 |
+
+## Models not yet restated for r4
+
+The Lean package (`verification/lean`: `Kernel`, `DurableAcceptor`, `PrefixAgreement`,
+`JournalRefinement`, `Stream*`), the TLC studies (`119-stream-journal`, `117-shared-wal`,
+`118-holds-vs-grace`, `29-read-index`) and the trace replay model the writer-driven rev-3
+journal. None is linked to r4 code; restating them for the segment chain is open
+(`verification/README.md`).
 
 ## Premises stated, not proved
 
-Cryptographic hash and signature security (SHA-256 collision resistance at 128 bits for stream
-IDs; Ed25519); filesystem and directory sync semantics (qualified per deployment, section 15.1
-of the spec); fewer than a majority of an ensemble's keys stolen; bounded clock error for timed
-originals; independent AZ failure; Tokio fairness; one well-formed TLS identity per keeper and
+Cryptographic hash and signature security (SHA-256 collision resistance; Ed25519 for batch
+seals and fence certificates); filesystem and directory sync semantics; a strongly consistent
+conditional put on the head register (`A-obj-cas`); fewer than a quorum of a segment's members
+lost outside a declared loss; Tokio fairness; one well-formed TLS identity per keeper and
 client.
-
-## Not covered
-
-- Replacement proofs. `StreamReplacement.lean`, the TLA `replacement` scenario and the
-  `Replace` rows of the trace checker model the earlier `Replace` request. They still check, but
-  the shipped journal reconfigures through `Reconfigure` links, which `StreamReconfiguration`
-  and the `reconfigure` and `takeover` scenarios cover.
-- Async socket handling, file metadata crash points and arbitrary combinations of faults are
-  outside the bounded simulation.
-- A Verus proof of `Writer::reconfigure` and the repairer's control flow; the simulation and
-  the writer tests cover them.

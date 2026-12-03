@@ -18,6 +18,8 @@ pub mod admission;
 pub mod epoch;
 pub mod hints;
 pub mod keeper;
+#[cfg(test)]
+mod law_tests;
 pub mod memory;
 pub mod net;
 #[cfg(feature = "stream")]
@@ -25,6 +27,7 @@ pub mod node;
 pub mod port;
 pub mod recovery;
 pub mod register;
+pub mod rules;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -325,21 +328,50 @@ fn random_nonce() -> u128 {
     uuid::Uuid::new_v4().as_u128()
 }
 
-/// Combines one quorum of query answers (SPEC r4 §2.5).
-fn combine(states: &[SegState], fenced: bool) -> Query {
-    let target = states.iter().map(|s| s.accepted).max().unwrap_or(Lsn(0));
-    let held = states.iter().map(|s| s.accepted).min().unwrap_or(Lsn(0));
-    let seen = states.iter().map(|s| s.commit).max().unwrap_or(Lsn(0));
-    let masking = states
+/// Combines one quorum of query answers (SPEC r4 §2.5): a pure function
+/// of the answers ([`rules::answer`]); `fenced` if any responder is.
+fn combine(states: &[SegState]) -> Query {
+    let answer = |s: &SegState| rules::Answer {
+        fenced: s.fenced,
+        accepted: s.accepted.0,
+        commit_seen: s.commit.0,
+        last_masking: s.last_masking.0,
+    };
+    let Some((first, rest)) = states.split_first() else {
+        return Query {
+            fenced: false,
+            target: Lsn(0),
+            commit: Lsn(0),
+            last_masking: Lsn(0),
+        };
+    };
+    let summary = rest
         .iter()
-        .map(|s| s.last_masking)
-        .max()
-        .unwrap_or(Lsn(0));
+        .fold(rules::summary_of(answer(first)), |summary, s| {
+            rules::summary_join(summary, answer(s))
+        });
+    let combined = rules::answer(summary);
     Query {
-        fenced,
-        target,
-        commit: held.max(seen).min(target),
-        last_masking: masking.min(target),
+        fenced: combined.fenced,
+        target: Lsn(combined.target),
+        commit: Lsn(combined.commit),
+        last_masking: Lsn(combined.last_masking),
+    }
+}
+
+/// What a member's reply to an append means to the writer.
+fn member_answer(
+    reply: &Result<Result<SegReply, PortError>, oneshot::error::RecvError>,
+    last: Lsn,
+) -> rules::MemberAnswer {
+    match reply {
+        Ok(Ok(SegReply::Accepted { accepted, .. })) if *accepted >= last => {
+            rules::MemberAnswer::Accepted
+        }
+        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => rules::MemberAnswer::Fenced,
+        Ok(Ok(SegReply::Refused(SegRefusal::NotFound))) => rules::MemberAnswer::NotFound,
+        Ok(Ok(SegReply::Refused(SegRefusal::Expired))) => rules::MemberAnswer::Expired,
+        _ => rules::MemberAnswer::Other,
     }
 }
 
@@ -749,7 +781,11 @@ impl Log {
                 writer.stop.cancel();
             }
         }
-        if let Some((segment, signer)) = prepared {
+        // W: a writer appends only to a segment it installed, and installs
+        // only after it observed its own CAS succeed.
+        if let Some((segment, signer)) = prepared
+            && rules::installs(true, won)
+        {
             self.install(segment, signer);
         }
         Ok(Versioned {
@@ -774,11 +810,9 @@ impl Log {
     /// Whether the writer must self-seal its segment: a member fenced it or
     /// was lost.
     pub fn needs_reseal(&self, segment: SegmentId) -> bool {
-        self.inner
-            .writers
-            .lock()
-            .get(&segment)
-            .is_some_and(|w| w.state.lock().broken.is_some() || w.degraded.load(Ordering::Relaxed))
+        self.inner.writers.lock().get(&segment).is_some_and(|w| {
+            rules::needs_reseal(w.state.lock().broken.is_some(), w.degraded.load(Ordering::Relaxed))
+        })
     }
 
     /// A loser fences its own prepared segment: hygiene, never safety (its
@@ -1212,11 +1246,10 @@ impl Log {
         }
         let (last, receivers) = {
             let mut state = writer.state.lock();
-            if let Some(error) = &state.broken {
-                return Err(error.clone());
-            }
-            if writer.degraded.load(Ordering::Relaxed) {
-                return Err(LogError::Unavailable);
+            // W: only an installed writer (found above) that no member broke.
+            let degraded = writer.degraded.load(Ordering::Relaxed);
+            if !rules::writer_may_append(true, state.broken.is_some(), degraded) {
+                return Err(state.broken.clone().unwrap_or(LogError::Unavailable));
             }
             if at != state.next {
                 return Err(LogError::Gap {
@@ -1253,18 +1286,17 @@ impl Log {
         let mut fenced = false;
         let mut expired = false;
         while let Some((keeper, reply)) = pending.next().await {
-            match reply {
-                Ok(Ok(SegReply::Accepted {
-                    accepted: held,
-                    witnessed_us,
-                })) if held >= last => acks.push((keeper, witnessed_us)),
-                Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => fenced = true,
+            match rules::break_on(member_answer(&reply, last)) {
+                None => {
+                    if let Ok(Ok(SegReply::Accepted { witnessed_us, .. })) = reply {
+                        acks.push((keeper, witnessed_us));
+                    }
+                }
+                Some(rules::Break::Fenced) => fenced = true,
                 // An expired segment (`NotFound` or its tombstone): the
                 // writer self-seals as for a fence (SPEC r4 §5.5).
-                Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
-                    expired = true
-                }
-                _ => writer.degraded.store(true, Ordering::Relaxed),
+                Some(rules::Break::Expired) => expired = true,
+                Some(rules::Break::Degraded) => writer.degraded.store(true, Ordering::Relaxed),
             }
             if acks.len() >= QUORUM {
                 break;
@@ -1275,15 +1307,14 @@ impl Log {
             tokio::spawn(async move {
                 while let Some((_, reply)) = pending.next().await {
                     let Some(writer) = rest.upgrade() else { return };
-                    match reply {
-                        Ok(Ok(SegReply::Accepted { .. })) => {}
-                        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => {
-                            writer.mark(LogError::Fenced)
+                    // A late answer: any `Accepted` counts as no break.
+                    match rules::break_on(member_answer(&reply, Lsn(0))) {
+                        None => {}
+                        Some(rules::Break::Fenced) => writer.mark(LogError::Fenced),
+                        Some(rules::Break::Expired) => writer.mark(LogError::Expired),
+                        Some(rules::Break::Degraded) => {
+                            writer.degraded.store(true, Ordering::Relaxed)
                         }
-                        Ok(Ok(SegReply::Refused(
-                            SegRefusal::Expired | SegRefusal::NotFound,
-                        ))) => writer.mark(LogError::Expired),
-                        _ => writer.degraded.store(true, Ordering::Relaxed),
                     }
                 }
             });
@@ -1353,11 +1384,12 @@ impl Log {
             }
             let unfenced: Vec<SegState> = states.iter().copied().filter(|s| !s.fenced).collect();
             if unfenced.len() >= QUORUM {
-                return Ok(combine(&unfenced, false));
+                return Ok(combine(&unfenced));
             }
         }
         if states.len() >= QUORUM {
-            return Ok(combine(&states, true));
+            // Fewer than a quorum is unfenced, so some responder is fenced.
+            return Ok(combine(&states));
         }
         Err(if out_of_scope >= QUORUM {
             LogError::NotInScope

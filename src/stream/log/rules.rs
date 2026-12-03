@@ -1,0 +1,717 @@
+//! The keeper's and the writer's rules as pure functions over scalars
+//! (SPEC r4 §2, §7.2). [`super::keeper`] and [`super::Log`] decide through
+//! them, so each law names one function a Verus spec states pre- and
+//! postconditions over (`verification/verus/log_rules`).
+//!
+//! Positions are the `u64` inside `Lsn`. What these functions cannot see
+//! (record bytes, chain digests, Ed25519 seals) reaches them as the boolean
+//! the caller computed: `chain_extends`, `seal_valid`.
+//!
+//! | Law | Function |
+//! | --- | --- |
+//! | K1 append | [`admits_append`], [`held_prefix`] |
+//! | K2 fence | [`fenced_after`], [`may_store`], [`fence_wait`] |
+//! | K3 write-once | [`held_prefix`] (new records start at `accepted + 1`) |
+//! | K4 masking | [`masking_step`] |
+//! | K5 repair | [`seal_covers`], [`repair_keeps`] |
+//! | K6 trim, expiry | [`trim_floor`], [`expires`] |
+//! | K7 commit | [`commit_after`] |
+//! | K8 epoch release (pending) | [`entry_covers`], [`may_forget_epoch`] |
+//! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
+//! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+// ---- K1, K3: append ------------------------------------------------------
+
+/// K1: an append's new records, starting at `first`, are admitted iff the
+/// caller holds the writer key, the segment is not fenced, `first` is
+/// `accepted + 1`, the records chain onto the keeper's last record, and the
+/// batch seal verifies.
+#[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures
+    admitted == (writer && !fenced && first as int == accepted as int + 1
+        && chain_extends && seal_valid)
+))]
+pub fn admits_append(
+    writer: bool,
+    fenced: bool,
+    accepted: u64,
+    first: u64,
+    chain_extends: bool,
+    seal_valid: bool,
+) -> bool {
+    writer && !fenced && accepted < u64::MAX && first == accepted + 1 && chain_extends && seal_valid
+}
+
+/// K1, K3: how many of `len` records offered at `at` fall on positions
+/// this keeper already holds (`≤ accepted`); `None` is a gap. The rest
+/// start exactly at `accepted + 1`, so a store never lands on a held
+/// position: held positions are only compared, never written.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Some(held) => at as int <= accepted as int + 1
+            && held <= len
+            && held as int == if accepted as int + 1 - at as int <= len as int {
+                accepted as int + 1 - at as int
+            } else {
+                len as int
+            }
+            && (held < len ==> at as int + held as int == accepted as int + 1),
+        None => at as int > accepted as int + 1,
+    }
+))]
+pub fn held_prefix(accepted: u64, at: u64, len: u64) -> Option<u64> {
+    if at > accepted {
+        if at - accepted > 1 {
+            return None;
+        }
+        return Some(0);
+    }
+    let below = accepted - at;
+    if below >= len {
+        Some(len)
+    } else {
+        Some(below + 1)
+    }
+}
+
+// ---- K2: fence -----------------------------------------------------------
+
+/// K2: `fenced` after a step that `fence`s or not. Monotone: once set it
+/// stays set.
+#[cfg_attr(verus_keep_ghost, verus_spec(after => ensures
+    after == (fenced || fence),
+    fenced ==> after,
+))]
+pub fn fenced_after(fenced: bool, fence: bool) -> bool {
+    fenced || fence
+}
+
+/// K2: whether a step may store records: an append only while unfenced, a
+/// repair only once fenced. Once fenced, only repair moves `accepted`.
+#[cfg_attr(verus_keep_ghost, verus_spec(may => ensures
+    may == (repair == fenced),
+    fenced ==> (may == repair),
+))]
+pub fn may_store(repair: bool, fenced: bool) -> bool {
+    repair == fenced
+}
+
+/// SPEC r4 §2.6: how much longer a fencer must wait here, in ms; zero
+/// admits. The writer and a fence of a fenced segment never wait; anyone
+/// else waits until the writer has been silent for `quiet_ms`.
+#[cfg_attr(verus_keep_ghost, verus_spec(wait => ensures
+    (wait == 0) == (writer || fenced || silent_ms >= quiet_ms),
+    wait != 0 ==> wait == quiet_ms - silent_ms,
+))]
+pub fn fence_wait(writer: bool, fenced: bool, silent_ms: u64, quiet_ms: u64) -> u64 {
+    if writer || fenced || silent_ms >= quiet_ms {
+        0
+    } else {
+        quiet_ms - silent_ms
+    }
+}
+
+// ---- K4: masking ---------------------------------------------------------
+
+/// K4: `last_masking` after laying one record at `accepted + 1`: that
+/// position if the record masks, else unchanged. Monotone; trim never
+/// calls it, so trimming never lowers it.
+#[cfg_attr(verus_keep_ghost, verus_spec(after =>
+    requires
+        last <= accepted,
+        accepted < u64::MAX,
+    ensures
+        masking ==> after == accepted + 1,
+        !masking ==> after == last,
+        after >= last,
+        after <= accepted + 1,
+))]
+pub fn masking_step(last: u64, accepted: u64, masking: bool) -> u64 {
+    if masking { accepted + 1 } else { last }
+}
+
+// ---- K5: repair ----------------------------------------------------------
+
+/// K5: whether the writer seal ending at `last` covers repair records laid
+/// from `from` (`len` of them): it ends within them, its chain digest is
+/// the one this keeper's own chain reaches there, and it verifies.
+#[cfg_attr(verus_keep_ghost, verus_spec(covers => ensures
+    covers == (from <= last && (last - from) < len && chain_matches && seal_valid),
+    covers ==> from as int <= last as int && (last as int) < from as int + len as int,
+))]
+pub fn seal_covers(from: u64, len: u64, last: u64, chain_matches: bool, seal_valid: bool) -> bool {
+    from <= last && last - from < len && chain_matches && seal_valid
+}
+
+/// K5: how many of `len` repair records laid from `from` are kept: those
+/// through `top`, the highest covering seal. Only on a fenced segment, as
+/// the continuation of this keeper's prefix (`from = accepted + 1`), and
+/// never past a seal.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Some(kept) => fenced
+            && from as int == accepted as int + 1
+            && top == Some((from + kept - 1) as u64)
+            && 1 <= kept && kept <= len,
+        None => !fenced || from as int != accepted as int + 1 || match top {
+            Some(t) => t < from || t - from >= len,
+            None => true,
+        },
+    }
+))]
+pub fn repair_keeps(
+    fenced: bool,
+    accepted: u64,
+    from: u64,
+    len: u64,
+    top: Option<u64>,
+) -> Option<u64> {
+    if !fenced || accepted == u64::MAX || from != accepted + 1 {
+        return None;
+    }
+    match top {
+        Some(top) if top >= from && top - from < len => Some(top - from + 1),
+        _ => None,
+    }
+}
+
+// ---- K6: trim and expiry -------------------------------------------------
+
+/// K6(a): the floor a `trim(through)` moves to, if it moves: never above
+/// `through` (nor above `accepted`), and only upward.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Some(to) => floor < to && to <= through && to <= accepted
+            && (to == through || to == accepted),
+        None => through <= floor || accepted <= floor,
+    }
+))]
+pub fn trim_floor(floor: u64, accepted: u64, through: u64) -> Option<u64> {
+    let to = if through < accepted {
+        through
+    } else {
+        accepted
+    };
+    if to <= floor { None } else { Some(to) }
+}
+
+/// K6(b): keeper expiry drops a segment only if it is still the one created
+/// then, has never been appended to (`accepted` is still its genesis floor,
+/// and `accepted` never decreases), and is at least `expiry_ms` old.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (same_creation && accepted == genesis_floor
+        && now_ms >= created_ms && now_ms - created_ms >= expiry_ms),
+    out ==> accepted == genesis_floor,
+))]
+pub fn expires(
+    now_ms: u64,
+    created_ms: u64,
+    expiry_ms: u64,
+    same_creation: bool,
+    accepted: u64,
+    genesis_floor: u64,
+) -> bool {
+    same_creation
+        && accepted == genesis_floor
+        && now_ms >= created_ms
+        && now_ms - created_ms >= expiry_ms
+}
+
+// ---- K7: commit ----------------------------------------------------------
+
+/// K7: `commit_seen` after a verified seal offering `offered`: monotone.
+#[cfg_attr(verus_keep_ghost, verus_spec(after => ensures
+    after >= seen,
+    after >= offered,
+    after == seen || after == offered,
+))]
+pub fn commit_after(seen: u64, offered: u64) -> u64 {
+    if offered > seen { offered } else { seen }
+}
+
+// ---- K8: epoch release (pending) -----------------------------------------
+
+/// One segment's entry in a coverage manifest of one epoch day: whether
+/// the segment was dropped, how far it was trimmed, and the highest
+/// position this keeper held of that day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    pub dropped: bool,
+    pub trimmed_through: u64,
+    pub max_held: u64,
+}
+
+/// K8: an entry covers its segment's records of the day: dropped, or
+/// trimmed through at least the highest position held of it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (entry.dropped || entry.trimmed_through >= entry.max_held)
+))]
+pub fn entry_covers(entry: Coverage) -> bool {
+    entry.dropped || entry.trimmed_through >= entry.max_held
+}
+
+/// K8 (pending): a keeper may call `forget_epoch(day)` only when a coverage
+/// manifest of `day` exists and every entry covers. Not yet called: the
+/// coverage manifest is another change, and the keeper's release goes
+/// through it once that lands. Verus trusts this body until then.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == match manifest {
+        Some(m) => forall|i: int| 0 <= i < m@.len()
+            ==> (#[trigger] m@[i]).dropped || m@[i].trimmed_through >= m@[i].max_held,
+        None => false,
+    }
+))]
+pub fn may_forget_epoch(manifest: Option<&[Coverage]>) -> bool {
+    manifest.is_some_and(|entries| entries.iter().copied().all(entry_covers))
+}
+
+// ---- Q: query ------------------------------------------------------------
+
+/// One keeper's query answer (SPEC r4 §2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub fenced: bool,
+    pub accepted: u64,
+    pub commit_seen: u64,
+    pub last_masking: u64,
+}
+
+/// A quorum's answers folded so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// Any responder fenced.
+    pub fenced: bool,
+    /// Min `accepted`.
+    pub held: u64,
+    /// Max `accepted`.
+    pub target: u64,
+    /// Max `commit_seen`.
+    pub seen: u64,
+    /// Max `last_masking`.
+    pub masking: u64,
+}
+
+/// The combined answer of a quorum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Combined {
+    pub fenced: bool,
+    pub target: u64,
+    pub commit: u64,
+    pub last_masking: u64,
+}
+
+/// Q: the summary of one answer.
+#[cfg_attr(verus_keep_ghost, verus_spec(s => ensures
+    s.fenced == a.fenced && s.held == a.accepted && s.target == a.accepted
+        && s.seen == a.commit_seen && s.masking == a.last_masking
+))]
+pub fn summary_of(a: Answer) -> Summary {
+    Summary {
+        fenced: a.fenced,
+        held: a.accepted,
+        target: a.accepted,
+        seen: a.commit_seen,
+        masking: a.last_masking,
+    }
+}
+
+/// Q: folds one more answer in: `fenced` is any, `held` the min accepted,
+/// `target` the max accepted, `seen` and `masking` the max.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.fenced == (s.fenced || a.fenced),
+    out.held == if a.accepted < s.held { a.accepted } else { s.held },
+    out.target == if a.accepted > s.target { a.accepted } else { s.target },
+    out.seen == if a.commit_seen > s.seen { a.commit_seen } else { s.seen },
+    out.masking == if a.last_masking > s.masking { a.last_masking } else { s.masking },
+))]
+pub fn summary_join(s: Summary, a: Answer) -> Summary {
+    Summary {
+        fenced: s.fenced || a.fenced,
+        held: if a.accepted < s.held {
+            a.accepted
+        } else {
+            s.held
+        },
+        target: if a.accepted > s.target {
+            a.accepted
+        } else {
+            s.target
+        },
+        seen: if a.commit_seen > s.seen {
+            a.commit_seen
+        } else {
+            s.seen
+        },
+        masking: if a.last_masking > s.masking {
+            a.last_masking
+        } else {
+            s.masking
+        },
+    }
+}
+
+/// Q: the answer of a quorum's summary (SPEC r4 §2.5): `commit` is the
+/// higher of min `accepted` and max `commit_seen`, and `last_masking` the
+/// max among records at or below `target`. Both are capped at `target`,
+/// so the answer is a position in the history it is at.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.fenced == s.fenced,
+    out.target == s.target,
+    out.commit == {
+        let c = if s.held > s.seen { s.held } else { s.seen };
+        if c < s.target { c } else { s.target }
+    },
+    out.last_masking == if s.masking < s.target { s.masking } else { s.target },
+    out.commit <= out.target && out.last_masking <= out.target,
+))]
+pub fn answer(s: Summary) -> Combined {
+    let commit = if s.held > s.seen { s.held } else { s.seen };
+    Combined {
+        fenced: s.fenced,
+        target: s.target,
+        commit: if commit < s.target { commit } else { s.target },
+        last_masking: if s.masking < s.target {
+            s.masking
+        } else {
+            s.target
+        },
+    }
+}
+
+// ---- W: writer -----------------------------------------------------------
+
+/// What one member answered a writer's append.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberAnswer {
+    /// `Accepted` through the batch's last position.
+    Accepted,
+    Fenced,
+    NotFound,
+    Expired,
+    /// Anything else: a refusal, a short ack, a lost call.
+    Other,
+}
+
+/// Why a writer stops appending to its segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Break {
+    /// A member fenced the segment.
+    Fenced,
+    /// A member no longer holds it (`NotFound`, or its tombstone `Expired`).
+    Expired,
+    /// A member failed or answered out of turn.
+    Degraded,
+}
+
+/// W: the writer installs a segment (and so may append to it) only after
+/// it observed its own CAS naming it succeed.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (prepared && cas_won),
+    out ==> cas_won,
+))]
+pub fn installs(prepared: bool, cas_won: bool) -> bool {
+    prepared && cas_won
+}
+
+/// W: the writer may append only to a segment it installed, and only while
+/// no member broke it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (installed && !broken && !degraded),
+))]
+pub fn writer_may_append(installed: bool, broken: bool, degraded: bool) -> bool {
+    installed && !broken && !degraded
+}
+
+/// W: what an answer does to the writer. `Fenced`, `NotFound` and
+/// `Expired` break it so that it self-seals.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (answer == MemberAnswer::Accepted) == out.is_none(),
+    answer == MemberAnswer::Fenced ==> out == Some(Break::Fenced),
+    (answer == MemberAnswer::NotFound || answer == MemberAnswer::Expired)
+        ==> out == Some(Break::Expired),
+    answer == MemberAnswer::Other ==> out == Some(Break::Degraded),
+))]
+pub fn break_on(answer: MemberAnswer) -> Option<Break> {
+    match answer {
+        MemberAnswer::Accepted => None,
+        MemberAnswer::Fenced => Some(Break::Fenced),
+        MemberAnswer::NotFound | MemberAnswer::Expired => Some(Break::Expired),
+        MemberAnswer::Other => Some(Break::Degraded),
+    }
+}
+
+/// W: the writer self-seals once broken or degraded.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (broken || degraded),
+))]
+pub fn needs_reseal(broken: bool, degraded: bool) -> bool {
+    broken || degraded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator: the laws are checked over many
+    /// inputs without a property-testing dependency.
+    pub(crate) struct Gen(u64);
+
+    impl Gen {
+        pub(crate) fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        pub(crate) fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        pub(crate) fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+        pub(crate) fn bool(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+        /// Small values, and some near the ends of `u64`.
+        fn pos(&mut self) -> u64 {
+            match self.below(8) {
+                0 => u64::MAX - self.below(3),
+                1 => self.below(3),
+                _ => self.below(40),
+            }
+        }
+    }
+
+    #[test]
+    fn k1_append_admitted_iff_every_condition() {
+        let mut g = Gen::new(1);
+        for _ in 0..20_000 {
+            let (w, f, c, s) = (g.bool(), g.bool(), g.bool(), g.bool());
+            let accepted = g.pos();
+            let first = if g.bool() {
+                accepted.wrapping_add(1)
+            } else {
+                g.pos()
+            };
+            let expect = w && !f && u128::from(first) == u128::from(accepted) + 1 && c && s;
+            assert_eq!(admits_append(w, f, accepted, first, c, s), expect);
+        }
+    }
+
+    #[test]
+    fn k1_k3_new_records_start_just_above_accepted() {
+        let mut g = Gen::new(2);
+        for _ in 0..20_000 {
+            let (accepted, at, len) = (g.pos(), g.pos(), g.below(50));
+            let (a, t, l) = (i128::from(accepted), i128::from(at), i128::from(len));
+            match held_prefix(accepted, at, len) {
+                None => assert!(t > a + 1),
+                Some(held) => {
+                    assert!(t <= a + 1);
+                    assert_eq!(i128::from(held), (a + 1 - t).min(l));
+                    if held < len {
+                        assert_eq!(t + i128::from(held), a + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn k2_fenced_is_monotone_and_only_repair_stores_after_it() {
+        for (fenced, fence) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(fenced_after(fenced, fence), fenced || fence);
+            assert!(!fenced || fenced_after(fenced, fence));
+        }
+        assert!(may_store(false, false) && !may_store(true, false));
+        assert!(!may_store(false, true) && may_store(true, true));
+        let mut g = Gen::new(3);
+        for _ in 0..10_000 {
+            let (w, f, silent, quiet) = (g.bool(), g.bool(), g.pos(), g.pos());
+            let wait = fence_wait(w, f, silent, quiet);
+            assert_eq!(wait == 0, w || f || silent >= quiet);
+            if wait != 0 {
+                assert_eq!(wait, quiet - silent);
+            }
+        }
+    }
+
+    #[test]
+    fn k4_last_masking_is_the_highest_masking_position_or_the_base() {
+        let mut g = Gen::new(4);
+        for _ in 0..2_000 {
+            let base = g.below(20);
+            let masking_base = g.below(base + 1);
+            let (mut accepted, mut last) = (base, masking_base);
+            let mut highest = None;
+            for _ in 0..g.below(30) {
+                let masking = g.below(4) == 0;
+                let before = last;
+                last = masking_step(last, accepted, masking);
+                accepted += 1;
+                if masking {
+                    highest = Some(accepted);
+                }
+                assert!(last >= before && last <= accepted);
+                assert_eq!(last, highest.unwrap_or(masking_base));
+            }
+        }
+    }
+
+    #[test]
+    fn k5_repair_keeps_only_a_sealed_continuation_of_a_fenced_prefix() {
+        let mut g = Gen::new(5);
+        for _ in 0..20_000 {
+            let (fenced, accepted, len) = (g.bool(), g.pos(), g.below(40));
+            let from = if g.bool() {
+                accepted.wrapping_add(1)
+            } else {
+                g.pos()
+            };
+            let top = g.bool().then(|| from.wrapping_add(g.below(50)));
+            match repair_keeps(fenced, accepted, from, len, top) {
+                Some(kept) => {
+                    assert!(fenced && u128::from(from) == u128::from(accepted) + 1);
+                    assert!(kept >= 1 && kept <= len);
+                    assert_eq!(top, Some(from + (kept - 1)));
+                }
+                None => assert!(
+                    !fenced
+                        || u128::from(from) != u128::from(accepted) + 1
+                        || top.is_none_or(|t| t < from || t - from >= len)
+                ),
+            }
+            let last = g.pos();
+            let (c, s) = (g.bool(), g.bool());
+            let covers = seal_covers(from, len, last, c, s);
+            assert_eq!(
+                covers,
+                from <= last && u128::from(last) < u128::from(from) + u128::from(len) && c && s
+            );
+        }
+    }
+
+    #[test]
+    fn k6_trim_never_passes_through_and_expiry_needs_an_old_empty_segment() {
+        let mut g = Gen::new(6);
+        for _ in 0..20_000 {
+            let (floor, accepted, through) = (g.pos(), g.pos(), g.pos());
+            match trim_floor(floor, accepted, through) {
+                Some(to) => assert!(floor < to && to <= through && to <= accepted),
+                None => assert!(through.min(accepted) <= floor),
+            }
+            let (now, created, expiry) = (g.pos(), g.pos(), g.pos());
+            let (same, acc, gf) = (g.bool(), g.below(3), g.below(3));
+            assert_eq!(
+                expires(now, created, expiry, same, acc, gf),
+                same && acc == gf && now.checked_sub(created).is_some_and(|age| age >= expiry)
+            );
+        }
+    }
+
+    #[test]
+    fn k7_commit_seen_is_monotone() {
+        let mut g = Gen::new(7);
+        let mut seen = 0;
+        for _ in 0..10_000 {
+            let offered = g.pos();
+            let after = commit_after(seen, offered);
+            assert!(after >= seen && after >= offered);
+            assert!(after == seen || after == offered);
+            seen = after;
+        }
+    }
+
+    #[test]
+    fn k8_a_day_may_be_forgotten_only_under_a_covering_manifest() {
+        assert!(!may_forget_epoch(None));
+        assert!(may_forget_epoch(Some(&[])));
+        let trimmed = Coverage {
+            dropped: false,
+            trimmed_through: 9,
+            max_held: 9,
+        };
+        let short = Coverage {
+            trimmed_through: 8,
+            ..trimmed
+        };
+        let dropped = Coverage {
+            dropped: true,
+            ..short
+        };
+        assert!(entry_covers(trimmed) && entry_covers(dropped) && !entry_covers(short));
+        assert!(may_forget_epoch(Some(&[trimmed, dropped])));
+        assert!(!may_forget_epoch(Some(&[trimmed, short, dropped])));
+    }
+
+    /// Q against the SPEC r4 §2.5 table, over every quorum of two or three.
+    #[test]
+    fn q_combination_is_the_spec_table() {
+        let mut g = Gen::new(8);
+        for _ in 0..20_000 {
+            let n = 2 + g.below(2) as usize;
+            let answers: Vec<Answer> = (0..n)
+                .map(|_| {
+                    let accepted = g.below(20);
+                    Answer {
+                        fenced: g.below(4) == 0,
+                        accepted,
+                        commit_seen: g.below(25),
+                        last_masking: g.below(accepted + 1),
+                    }
+                })
+                .collect();
+            let s = answers[1..]
+                .iter()
+                .fold(summary_of(answers[0]), |s, a| summary_join(s, *a));
+            let out = answer(s);
+            let target = answers.iter().map(|a| a.accepted).max().unwrap();
+            let held = answers.iter().map(|a| a.accepted).min().unwrap();
+            let seen = answers.iter().map(|a| a.commit_seen).max().unwrap();
+            let masking = answers.iter().map(|a| a.last_masking).max().unwrap();
+            assert_eq!(out.fenced, answers.iter().any(|a| a.fenced));
+            assert_eq!(out.target, target);
+            assert_eq!(out.commit, held.max(seen).min(target));
+            assert_eq!(out.last_masking, masking.min(target));
+            assert!(
+                out.commit >= held,
+                "a position the whole quorum holds is committed"
+            );
+            // The fold is order-independent: a pure function of the set.
+            let r = answers[..n - 1]
+                .iter()
+                .rev()
+                .fold(summary_of(answers[n - 1]), |s, a| summary_join(s, *a));
+            assert_eq!(answer(r), out);
+        }
+    }
+
+    #[test]
+    fn w_only_an_installed_unbroken_writer_appends_and_refusals_self_seal() {
+        assert!(!installs(true, false) && !installs(false, true) && installs(true, true));
+        for (i, b, d) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            assert_eq!(writer_may_append(i, b, d), i && !b && !d);
+        }
+        assert_eq!(break_on(MemberAnswer::Accepted), None);
+        assert_eq!(break_on(MemberAnswer::Fenced), Some(Break::Fenced));
+        assert_eq!(break_on(MemberAnswer::NotFound), Some(Break::Expired));
+        assert_eq!(break_on(MemberAnswer::Expired), Some(Break::Expired));
+        assert_eq!(break_on(MemberAnswer::Other), Some(Break::Degraded));
+        for answer in [
+            MemberAnswer::Fenced,
+            MemberAnswer::NotFound,
+            MemberAnswer::Expired,
+        ] {
+            let broken = break_on(answer).is_some();
+            assert!(needs_reseal(broken, false) && !writer_may_append(true, broken, false));
+        }
+    }
+}

@@ -1,0 +1,223 @@
+{
+  "summary": "UNVERIFIED (no Verus run yet). The r4 keeper laws K1 to K8, the query combination Q and the writer laws W over the shipped pure rules of the segment step function.",
+  "flags": [
+    "--crate-type=lib",
+    "--no-external-by-default",
+    "--verify-module",
+    "rules",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 31,
+  "controls": {
+    "append-after-fence": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    writer && !fenced && accepted < u64::MAX",
+          "replace": "    writer && accepted < u64::MAX"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "admits_append",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "store-lands-on-a-held-position": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        Some(below + 1)\n",
+          "replace": "        Some(below)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "held_prefix",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "fence-unset": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    fenced || fence\n",
+          "replace": "    fence\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "fenced_after",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "masking-lowered": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    if masking { accepted + 1 } else { last }",
+          "replace": "    if masking { accepted } else { last }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "masking_step",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "repair-unfenced": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    if !fenced || accepted == u64::MAX",
+          "replace": "    if accepted == u64::MAX"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "repair_keeps",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "trim-past-through": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    let to = if through < accepted {",
+          "replace": "    let to = if through > accepted {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "trim_floor",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "expire-a-written-segment": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    same_creation\n        && accepted == genesis_floor\n        && now_ms >= created_ms",
+          "replace": "    same_creation\n        && now_ms >= created_ms"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "expires",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "commit-regresses": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    if offered > seen { offered } else { seen }",
+          "replace": "    offered"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "commit_after",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "query-fenced-needs-all": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        fenced: s.fenced || a.fenced,",
+          "replace": "        fenced: s.fenced && a.fenced,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "summary_join",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "query-commit-uncapped": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        commit: if commit < s.target { commit } else { s.target },",
+          "replace": "        commit,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "answer",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "not-found-does-not-self-seal": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        MemberAnswer::Accepted => None,",
+          "replace": "        MemberAnswer::Accepted | MemberAnswer::NotFound => None,"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        MemberAnswer::NotFound | MemberAnswer::Expired => Some(Break::Expired),",
+          "replace": "        MemberAnswer::Expired => Some(Break::Expired),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "break_on",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "install-before-cas": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    prepared && cas_won\n}",
+          "replace": "    prepared\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "installs",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    }
+  }
+}

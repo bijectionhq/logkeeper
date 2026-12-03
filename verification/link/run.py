@@ -509,9 +509,6 @@ def main(argv=None):
         if not LEAN_NAME.fullmatch(name):
             parser.error(f"{flag} must be a dotted Lean module name")
     adapter = args.generators
-    stock = LINK / "legacy_generators.py"
-    if adapter is None and args.namespace == DEFAULT_NAMESPACE and stock.is_file():
-        adapter = stock
     generators = load_generators(Path(adapter).resolve()) if adapter and adapter != "none" else None
     project = Project(root, LINK, args.package.resolve(), args.namespace, args.root_import, generators)
     check_project(project, args.lake, args.emit, args.check_coverage)

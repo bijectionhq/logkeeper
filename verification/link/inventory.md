@@ -17,12 +17,33 @@ New coverage rows can live in `areas/<area>/inventory.md`.
 | Rust source | Symbol | Lean counterpart | Coverage |
 | --- | --- | --- | --- |
 
-### Stream journal
+## Keeper frame
 
 | Rust source | Declaration | Lean counterpart | Coverage |
-|---|---|---|---|
-
-## Stream WAL
-
-| Source | Declaration | Reference | Status |
 | --- | --- | --- | --- |
+| `verification/verus/stream_frame/laws.rs` | `take_splits_exactly` | — | Local |
+| `verification/verus/stream_frame/laws.rs` | `reject_torn_or_corrupt_frame` | — | Local |
+
+## Segment keeper and writer rules (r4, unverified)
+
+No Lean counterpart yet: the r4 Lean model of the segment keeper is not
+written (`formal-inventory.md`).
+
+| Rust source | Declaration | Lean counterpart | Coverage |
+| --- | --- | --- | --- |
+| `verification/verus/log_rules/laws.rs` | `k1_admitted_append_meets_every_condition` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k3_stores_land_above_accepted` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k2_fence_is_permanent_and_stops_appends` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k2_outsiders_wait_for_silence` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `highest_masking` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k4_last_masking_is_the_highest_masking_position` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k5_repair_is_a_sealed_continuation` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k5_cover_needs_chain_and_seal` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k6_trim_stays_at_or_below_through` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k6_expiry_needs_an_empty_segment` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k7_commit_seen_is_monotone` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k8_forget_needs_a_covering_manifest` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `q_two` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `q_three` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `w_no_append_before_own_cas` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `w_self_seal_on_fenced_not_found_or_expired` | — | Local |

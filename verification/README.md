@@ -19,7 +19,7 @@ Run every check from the repository root. CI runs them in the `proofs` job of
 | Check | Command |
 | --- | --- |
 | Wire tables against the kernel wire (`src/stream/kwire`) | `python3 verification/check_journal_wire.py` |
-| Verus production proofs | `python3 verification/verus/run.py --verus $VERUS stream_chain stream_keeper stream_proposer stream_wal stream_writer` |
+| Verus production proofs | `python3 verification/verus/run.py --verus $VERUS stream_frame` (`log_rules` is unverified: [`formal-inventory.md`](formal-inventory.md)) |
 | Verus to Lean correspondence | `python3 verification/link/run.py` |
 | Lean package, TLA+ scenarios and their controls | `python3 verification/119-stream-journal/run.py` |
 | Keeper effects replayed in Lean | `python3 verification/lean/run_stream_traces.py --seeds 500` |

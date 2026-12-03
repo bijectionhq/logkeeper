@@ -42,10 +42,10 @@ files. An adapter may also export `IMPORTS` and `LINKS`. Each `LINKS` entry give
 a theorem and generated definition relative to `--namespace`, followed by the
 fully qualified Lean reference. `AUXILIARY_CHECKS` uses the same format for
 supporting theorems audited alongside the equivalences. `CONTROLS` can add
-mutation entries by area. The stock invocation
-uses [the Logkeeper adapter](legacy_generators.py) for the existing WAL and
-Append projections. Use `--generators none` for a registry of translated specs
-only.
+mutation entries by area. Without `--generators` (or with
+`--generators none`) the registry holds translated specs only; the
+Logkeeper adapter for the rev-3 WAL and Append projections was deleted with
+that code in phase 2.
 
 For host-specific representations, the adapter may provide `SHAPES` and
 `ENUMS` using the stock mapping format. `AREA_SHAPES` and `AREA_ENUMS` map an
