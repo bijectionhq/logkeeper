@@ -1,30 +1,9 @@
-//! Keeper signing keys and round shares.
-//!
-//! A keeper signs one Merkle root per WAL round over the committed statements
-//! of that round (`attest::sign_round`). A share is that signature plus one
-//! statement's path; a certificate (`attest::Certificate`) is shares over one
-//! statement from a majority of the segment's ensemble.
+//! Ed25519 keys: a writer's segment key signs its batch seals.
 
 use ring::{
     rand::SystemRandom,
     signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
 };
-
-use crate::{Digest, KeeperId, ProofError};
-
-/// Distinct signers a certificate of a data segment needs: a majority of
-/// its `DATA_VOTERS = 3` members.
-pub const CERTIFICATE_SIGNERS: usize = 2;
-
-/// One keeper's round signature plus the path of one statement in that round.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Share {
-    pub keeper: KeeperId,
-    pub round_size: u32,
-    pub index: u32,
-    pub path: Vec<Digest>,
-    pub signature: [u8; 64],
-}
 
 /// Whether `signature` is `key`'s Ed25519 signature of `message`.
 pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
@@ -33,15 +12,15 @@ pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) ->
         .is_ok()
 }
 
-/// A keeper's private history key.
+/// A private Ed25519 key (a writer's segment key).
 pub struct Signer(Ed25519KeyPair);
 
 impl Signer {
     /// Parses a PKCS#8 v1 or v2 Ed25519 private key.
-    pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, ProofError> {
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Option<Self> {
         Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
+            .ok()
             .map(Self)
-            .map_err(|_| ProofError::Encoding)
     }
 
     /// The key of a 32-byte Ed25519 seed.

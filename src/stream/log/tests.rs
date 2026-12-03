@@ -824,7 +824,7 @@ fn the_chain_leaf_is_the_history_record_digest() {
     for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"))] {
         assert_eq!(
             journal_contract::next::log::leaf_digest(&record),
-            journal_history::attest::record_digest(&record.bytes, record.masking)
+            journal_history::record_digest(&record)
         );
     }
 }

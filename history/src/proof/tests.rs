@@ -1,0 +1,397 @@
+//! History proofs over a hand-built history: geneses, writer seals and
+//! head values laid out as `Log::seal` and the writer lay them out.
+
+use bytes::Bytes;
+use journal_contract::next::log::{
+    BatchSeal, CellId, DbId, DbRef, Digest32, EMPTY_CHAIN, Head, KeeperId, LOG_FORMAT, Lsn, Member,
+    NodeId, PoolId, Predecessor, Record, SegmentGenesis, SegmentId, Signature, chain_base,
+    chain_fold, root_digest,
+};
+
+use super::*;
+use crate::Signer;
+
+fn db() -> DbRef {
+    DbRef {
+        cell: CellId::new("cell").unwrap(),
+        pool: PoolId::new("pool").unwrap(),
+        db: DbId(7),
+    }
+}
+
+fn members(first: u128) -> Vec<Member> {
+    ["a", "b", "c"]
+        .into_iter()
+        .zip(first..)
+        .map(|(zone, keeper)| Member {
+            keeper: KeeperId(keeper),
+            zone: zone.to_owned(),
+        })
+        .collect()
+}
+
+fn rec(bytes: &'static [u8]) -> Record {
+    Record::plain(Bytes::from_static(bytes))
+}
+
+/// One segment as its writer built it.
+struct Seg {
+    genesis: SegmentGenesis,
+    signer: Signer,
+    records: Vec<Record>,
+}
+
+impl Seg {
+    fn new(writer: u8, base: u64, predecessor: Predecessor) -> Self {
+        let signer = Signer::from_seed(&[writer; 32]);
+        let genesis = SegmentGenesis {
+            format: LOG_FORMAT,
+            db: db(),
+            writer: [writer; 32],
+            writer_node: NodeId(u128::from(writer)),
+            segment_key: signer.public_key(),
+            base: Lsn(base),
+            predecessor,
+            members: members(u128::from(writer) * 10),
+            masking_base: Lsn(0),
+            nonce: u128::from(writer),
+        };
+        Self {
+            genesis,
+            signer,
+            records: Vec::new(),
+        }
+    }
+
+    fn id(&self) -> SegmentId {
+        self.genesis.id()
+    }
+
+    /// The chain digest at `at` (`base − 1` up to the last record).
+    fn chain(&self, at: u64) -> Digest32 {
+        let n = (at + 1 - self.genesis.base.0) as usize;
+        chain_fold(chain_base(self.id()), &self.records[..n])
+    }
+
+    fn end(&self) -> u64 {
+        self.genesis.base.0 - 1 + self.records.len() as u64
+    }
+
+    /// The writer's seal of the batch ending at `last`.
+    fn seal(&self, last: u64) -> BatchSeal {
+        self.seal_with(&self.signer, last)
+    }
+
+    fn seal_with(&self, signer: &Signer, last: u64) -> BatchSeal {
+        let chain = self.chain(last);
+        let commit = Lsn(last);
+        BatchSeal {
+            last: Lsn(last),
+            chain,
+            commit,
+            signature: Signature(signer.sign(&BatchSeal::message(
+                self.id(),
+                Lsn(last),
+                &chain,
+                commit,
+            ))),
+        }
+    }
+
+    /// The successor link at the current end, as a seal records it.
+    fn ended(&self) -> Predecessor {
+        let end = self.end();
+        Predecessor::Segment {
+            id: self.id(),
+            end: Lsn(end),
+            members: self.genesis.members.clone(),
+            chain: self.chain(end),
+            seal: (end >= self.genesis.base.0).then(|| self.seal(end)),
+        }
+    }
+
+    /// A proof of the record at `at`, sealed by the batch ending at
+    /// `sealed`, with leaf steps up to `sealed`.
+    fn proof(&self, at: u64, sealed: u64, walk: Vec<SegmentGenesis>, anchor: Anchor) -> InclusionProof {
+        let i = (at - self.genesis.base.0) as usize;
+        let j = (sealed - self.genesis.base.0) as usize;
+        InclusionProof {
+            position: Lsn(at),
+            record: self.records[i].clone(),
+            segment: self.genesis.clone(),
+            before: self.chain(at - 1),
+            steps: leaf_steps(&self.records[i + 1..=j]),
+            seal: self.seal(sealed),
+            walk,
+            anchor,
+        }
+    }
+
+    /// Leaf steps after `at` to the end.
+    fn rest(&self, after: u64) -> Vec<Step> {
+        let i = (after + 1 - self.genesis.base.0) as usize;
+        leaf_steps(&self.records[i..])
+    }
+}
+
+fn root_pred(through: u64, chain: Digest32) -> Predecessor {
+    Predecessor::Root {
+        digest: root_digest(b"root"),
+        through: Lsn(through),
+        chain,
+    }
+}
+
+/// S1 (writer 1, records 1..=3) failed over to S2 (writer 2, records 4..=5).
+fn failover() -> (Seg, Seg) {
+    let mut s1 = Seg::new(1, 1, root_pred(0, EMPTY_CHAIN));
+    s1.records = vec![rec(b"a"), Record::masking(Bytes::from_static(b"m")), rec(b"c")];
+    let mut s2 = Seg::new(2, 4, s1.ended());
+    s2.records = vec![rec(b"d"), rec(b"e")];
+    (s1, s2)
+}
+
+fn cold(through: u64, chain: Digest32) -> Head {
+    Head::Cold {
+        root: Bytes::from_static(b"root"),
+        through: Lsn(through),
+        chain,
+        last_masking: Lsn(0),
+    }
+}
+
+#[test]
+fn a_record_of_the_hot_segment_verifies() {
+    let mut s = Seg::new(1, 1, root_pred(0, EMPTY_CHAIN));
+    s.records = vec![rec(b"a"), rec(b"b"), rec(b"c")];
+    let head = Head::hot(s.genesis.clone());
+    for (at, sealed) in [(1, 2), (2, 2), (3, 3)] {
+        let proof = s.proof(at, sealed, vec![], Anchor::Segment);
+        assert_eq!(
+            proof.verify(&db(), &head),
+            Ok(Verified {
+                position: Lsn(at),
+                segment: s.id(),
+                anchor: Anchor::Segment,
+            })
+        );
+    }
+}
+
+#[test]
+fn records_verify_after_a_failover_across_two_segments() {
+    let (s1, s2) = failover();
+    let head = Head::hot(s2.genesis.clone());
+    // In S1, reached by the walk S2 → S1.
+    let proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    assert!(proof.verify(&db(), &head).is_ok());
+    // In S2, the head's own segment.
+    let proof = s2.proof(4, 5, vec![], Anchor::Segment);
+    assert!(proof.verify(&db(), &head).is_ok());
+    // A third segment: the walk goes S3 → S2 → S1.
+    let s3 = Seg::new(3, 6, s2.ended());
+    let head = Head::hot(s3.genesis.clone());
+    let proof = s1.proof(1, 3, vec![s2.genesis.clone(), s1.genesis.clone()], Anchor::Segment);
+    assert!(proof.verify(&db(), &head).is_ok());
+}
+
+#[test]
+fn records_below_a_root_verify_by_the_root_chain() {
+    let (s1, s2) = failover();
+    let root_chain = s2.chain(5);
+    // Cold at 5: a record in S2, and one in S1 that crosses into S2.
+    let head = cold(5, root_chain);
+    let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
+    proof.steps.extend(s2.rest(4));
+    assert!(proof.verify(&db(), &head).is_ok());
+    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
+    proof.steps.push(Step::Genesis(Box::new(s2.genesis.clone())));
+    proof.steps.extend(s2.rest(3));
+    assert!(proof.verify(&db(), &head).is_ok());
+    // The same proof against `End` with that root.
+    let end = Head::End {
+        end: Lsn(5),
+        root: Some(Bytes::from_static(b"root")),
+        chain: root_chain,
+        successor: None,
+        lost: false,
+        last_masking: Lsn(0),
+    };
+    assert!(proof.verify(&db(), &end).is_ok());
+    // Woken again: the root is reached by the walk from S3's genesis.
+    let s3 = Seg::new(3, 6, root_pred(5, root_chain));
+    assert!(proof.verify(&db(), &Head::hot(s3.genesis.clone())).is_ok());
+    // An end without a root anchors nothing.
+    let bare = Head::End {
+        end: Lsn(5),
+        root: None,
+        chain: root_chain,
+        successor: None,
+        lost: false,
+        last_masking: Lsn(0),
+    };
+    assert_eq!(proof.verify(&db(), &bare), Err(ProofError::NoAnchor));
+}
+
+#[test]
+fn a_forged_seal_is_refused() {
+    let (s1, s2) = failover();
+    let head = Head::hot(s2.genesis.clone());
+    let mut proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    proof.seal.signature.0[0] ^= 1;
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Seal));
+    // A seal over another chain digest, re-signed by nobody.
+    let mut proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    proof.seal.chain[0] ^= 1;
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Seal));
+}
+
+#[test]
+fn a_seal_by_another_writer_is_refused() {
+    let (s1, s2) = failover();
+    let head = Head::hot(s2.genesis.clone());
+    // S2's writer signs S1's chain: a valid signature, by the wrong key.
+    let mut proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    proof.seal = s1.seal_with(&s2.signer, 3);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Seal));
+}
+
+#[test]
+fn a_segment_the_head_does_not_reach_is_refused() {
+    let (s1, s2) = failover();
+    // A losing sealer's prepared segment from S1: its writer signed
+    // records, but no head ever named it.
+    let mut lost = Seg::new(9, 4, s1.ended());
+    lost.records = vec![rec(b"never")];
+    let head = Head::hot(s2.genesis.clone());
+    let proof = lost.proof(4, 4, vec![], Anchor::Segment);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Unreachable));
+    let proof = lost.proof(4, 4, vec![lost.genesis.clone()], Anchor::Segment);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Unreachable));
+    // A walk entry that is not the predecessor the link names.
+    let proof = s1.proof(2, 3, vec![s2.genesis.clone()], Anchor::Segment);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Unreachable));
+    // A cold head reaches no segment.
+    let proof = s2.proof(4, 5, vec![], Anchor::Segment);
+    assert_eq!(
+        proof.verify(&db(), &cold(5, s2.chain(5))),
+        Err(ProofError::Unreachable)
+    );
+}
+
+#[test]
+fn a_record_past_the_recorded_end_is_refused() {
+    let (mut s1, s2) = failover();
+    // S1's writer signed a fourth record that reached only a minority;
+    // the failover recorded E = 3.
+    s1.records.push(rec(b"minority"));
+    let head = Head::hot(s2.genesis.clone());
+    let proof = s1.proof(4, 4, vec![s1.genesis.clone()], Anchor::Segment);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::BeyondEnd));
+}
+
+#[test]
+fn a_flipped_masking_bit_is_refused() {
+    let (s1, s2) = failover();
+    let head = Head::hot(s2.genesis.clone());
+    let mut proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    assert!(proof.record.masking);
+    proof.record.masking = false;
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Chain));
+    // Below a root too.
+    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
+    proof.record.masking = false;
+    assert_eq!(
+        proof.verify(&db(), &cold(3, s1.chain(3))),
+        Err(ProofError::Chain)
+    );
+}
+
+#[test]
+fn a_chain_that_is_not_a_prefix_of_the_root_is_refused() {
+    let (s1, s2) = failover();
+    // The root's chain at 5 is S2's, but the proof stops in S1.
+    let proof = s1.proof(2, 3, vec![], Anchor::Root);
+    assert_eq!(
+        proof.verify(&db(), &cold(5, s2.chain(5))),
+        Err(ProofError::Chain)
+    );
+    // A root over another history at the same `through`.
+    let mut other = Seg::new(2, 4, s1.ended());
+    other.records = vec![rec(b"d"), rec(b"x")];
+    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
+    proof.steps.push(Step::Genesis(Box::new(s2.genesis.clone())));
+    proof.steps.extend(s2.rest(3));
+    assert_eq!(
+        proof.verify(&db(), &cold(5, other.chain(5))),
+        Err(ProofError::Chain)
+    );
+    // A root whose `through` is below the record.
+    let proof = s2.proof(5, 5, vec![], Anchor::Root);
+    assert_eq!(
+        proof.verify(&db(), &cold(4, s2.chain(4))),
+        Err(ProofError::Chain)
+    );
+}
+
+#[test]
+fn a_root_the_head_does_not_reach_is_refused() {
+    let (s1, s2) = failover();
+    // The history: S1, S2, parked at 5, woken into S3.
+    let root_chain = s2.chain(5);
+    let s3 = Seg::new(3, 6, root_pred(5, root_chain));
+    let head = Head::hot(s3.genesis.clone());
+    // An orphan root: a losing parker's, over the minority segment `lost`
+    // that continued S1 at 4 and 5. A valid root value: its chain is
+    // `lost`'s chain at 5, every record writer-sealed.
+    let mut lost = Seg::new(9, 4, s1.ended());
+    lost.records = vec![rec(b"d"), rec(b"forged")];
+    let orphan = cold(5, lost.chain(5));
+    let mut proof = lost.proof(5, 5, vec![], Anchor::Root);
+    proof.steps.clear();
+    // The orphan root, were it the head, would vouch for it...
+    assert!(proof.verify(&db(), &orphan).is_ok());
+    // ...but the current head reaches only its own root.
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Chain));
+    assert_eq!(proof.verify(&db(), &cold(5, root_chain)), Err(ProofError::Chain));
+    // Hopping through the orphan's segment into the head's chain fails too.
+    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
+    proof.steps.push(Step::Genesis(Box::new(lost.genesis.clone())));
+    proof.steps.extend(lost.rest(3));
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Chain));
+}
+
+#[test]
+fn another_database_is_refused() {
+    let (s1, s2) = failover();
+    let head = Head::hot(s2.genesis.clone());
+    let proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    let mut other = db();
+    other.db = DbId(8);
+    assert_eq!(proof.verify(&other, &head), Err(ProofError::Genesis));
+}
+
+#[test]
+fn proofs_round_trip_their_bytes() {
+    let (s1, s2) = failover();
+    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
+    proof.steps.push(Step::Genesis(Box::new(s2.genesis.clone())));
+    proof.steps.extend(s2.rest(3));
+    let bytes = proof.bytes();
+    assert!(bytes.starts_with(PROOF_TAG));
+    assert_eq!(InclusionProof::decode(&bytes), Ok(proof.clone()));
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(InclusionProof::decode(&trailing), Err(ProofError::Encoding));
+    assert_eq!(
+        InclusionProof::decode(&bytes[..bytes.len() - 1]),
+        Err(ProofError::Encoding)
+    );
+    // The decoded proof still verifies.
+    assert!(
+        InclusionProof::decode(&bytes)
+            .unwrap()
+            .verify(&db(), &cold(5, s2.chain(5)))
+            .is_ok()
+    );
+}

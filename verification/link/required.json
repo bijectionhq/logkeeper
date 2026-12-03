@@ -1,28 +1,8 @@
 {
   "required": {
-    "history_merkle": [
-      "link_consistency_roots",
-      "link_inclusion_root",
-      "link_split"
-    ],
-    "history_rules": [
-      "link_head_fits",
-      "link_page_positions",
-      "link_pick_survivor",
-      "link_quorum",
-      "link_roster_step",
-      "link_step_rule"
-    ],
-    "kernel_authority": [
-      "link_cut_ok",
-      "link_domain_ok",
-      "link_epoch_at",
-      "link_gov",
-      "link_majority",
-      "link_named_ensembles",
-      "link_rank",
-      "link_valid_next",
-      "link_voters"
+    "spike": [
+      "link_scored_requests",
+      "link_step"
     ]
   },
   "pending": {}
