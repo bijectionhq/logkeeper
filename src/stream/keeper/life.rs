@@ -41,8 +41,9 @@ mod tests {
 
 use journal_history::kernel::Genesis;
 
-use super::{checkpoint::PackedEntry, kernel::Life, sigma::StoredEntry};
-use crate::stream::kwire::Certified;
+use super::{
+    chain::authenticated::StoreImage, checkpoint::PackedEntry, kernel::Life, sigma::StoredEntry,
+};
 
 /// The kernel metadata and the physical representation of its accepted log.
 /// The separate store fields carry the history layer's opaque attachment and
@@ -57,7 +58,7 @@ pub(super) struct Image {
 
 #[derive(Clone, Default)]
 pub(super) struct Store {
-    pub certified: Option<Certified>,
+    pub certified: StoreImage,
     pub departed_genesis: Option<Genesis>,
 }
 

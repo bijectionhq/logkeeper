@@ -94,6 +94,7 @@ mod keeper_kernel {
     };
 
     use crate::stream::keeper::{
+        chain::authenticated::Chain,
         kernel::{Delta, Life, LogEntry, LogView, Record},
         ledger::LeafFill,
         life::Image,
@@ -193,9 +194,25 @@ mod keeper_kernel {
                 .collect()
         }
 
-        pub fn apply(&mut self, delta: Delta<Bytes>, certified: Option<Certified>) {
+        pub fn history_chain(&self) -> io::Result<Chain> {
+            let Life::Live(state) = &self.meta else {
+                return Err(invalid("copy has no committed log"));
+            };
+            let (head, cutting_link) = self.committed_cut();
+            let links = self.committed().iter().filter_map(|entry| match entry {
+                Entry::Link(link) => Some(link),
+                Entry::Record(_) => None,
+            });
+            Chain::new(&state.genesis, links, head, cutting_link).map_err(io::Error::other)
+        }
+
+        pub fn apply(
+            &mut self,
+            delta: Delta<Bytes>,
+            certified: Option<Certified>,
+        ) -> io::Result<()> {
             match delta {
-                Delta::None => return,
+                Delta::None => return Ok(()),
                 Delta::Join(state) => self.meta = Life::Live(state),
                 Delta::Depart { chain, .. } => {
                     self.store.departed_genesis = self.genesis().cloned();
@@ -222,9 +239,6 @@ mod keeper_kernel {
                             state.synced = synced;
                             state.cut = cut;
                             state.floor = floor;
-                            if let Some(certified) = certified {
-                                self.store.certified = Some(certified);
-                            }
                         }
                         Delta::Trim { floor } => state.floor = floor,
                         _ => unreachable!("handled above"),
@@ -246,6 +260,11 @@ mod keeper_kernel {
                     }
                 }
             }
+            if let Some(certified) = certified {
+                let chain = self.history_chain()?;
+                self.store.certified.store_certified(&chain, certified);
+            }
+            Ok(())
         }
 
         /// Extend the derived ledger when the committed cut grows. A later trim

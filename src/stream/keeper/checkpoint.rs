@@ -922,13 +922,15 @@ mod keeper_kernel_rows {
     use bytes::Bytes;
     use journal_history::{
         LinkIndex, Lsn, StreamId,
-        kernel::{Ballot, Entry, Guard, Tenure},
+        attest::{Certificate, CertifiedLink},
+        kernel::{Ballot, Entry, Genesis, Guard, Tenure},
     };
     use parking_lot::Mutex;
 
     use crate::stream::{
         codec::invalid,
         keeper::{
+            chain::authenticated::StoreImage,
             checkpoint_bytes::{
                 SnapshotMetadata, decode_snapshot_metadata, encode_snapshot_metadata,
                 snapshot_frame_header,
@@ -938,7 +940,7 @@ mod keeper_kernel_rows {
             sigma::{Images, StoredEntry},
             wal_bytes::{decode_frame_body, decode_frame_header},
         },
-        kwire::{Certified, codec},
+        kwire::{Certified, Reply, codec},
     };
 
     const LIVE: u8 = 0;
@@ -946,6 +948,7 @@ mod keeper_kernel_rows {
     const GONE: u8 = 2;
     const EXTENT: usize = 8;
     const PAYLOAD_ROW: &[u8] = &[0];
+    const LINKS_ONLY: u8 = 0xff;
     #[derive(Clone)]
     pub(in crate::stream::keeper) struct PackedEntry {
         file: Arc<Mutex<File>>,
@@ -1060,7 +1063,7 @@ mod keeper_kernel_rows {
                     None => write_frame(writer, &[0])?,
                 }
             }
-            let attachment = encode_entries(stream, Vec::new(), image.store.certified.as_ref())?;
+            let attachment = encode_store(stream, genesis, &image.store.certified)?;
             write_frame(writer, &attachment)?;
             match &image.meta {
                 Life::Live(_) => {
@@ -1136,6 +1139,55 @@ mod keeper_kernel_rows {
         }
     }
 
+    fn encode_store(stream: StreamId, genesis: &Genesis, store: &StoreImage) -> io::Result<Bytes> {
+        let links = store.links().cloned().collect::<Vec<_>>();
+        if let Some(head) = store.head() {
+            let attachment = Certified {
+                head: head.clone(),
+                links,
+            };
+            return encode_entries(stream, Vec::new(), Some(&attachment));
+        }
+        if links.is_empty() {
+            return encode_entries(stream, Vec::new(), None);
+        }
+        // The original Accept row requires a head. Use a tagged Chain frame
+        // when only link evidence is present, leaving existing rows readable.
+        let frame = codec::encode_reply(&Reply::Chain {
+            genesis: genesis.clone(),
+            links,
+            certified: None,
+        })?;
+        let mut row = Vec::with_capacity(1 + frame.len());
+        row.push(LINKS_ONLY);
+        row.extend_from_slice(&frame);
+        Ok(Bytes::from(row))
+    }
+
+    fn decode_store(
+        stream: StreamId,
+        genesis: &Genesis,
+        frame: Bytes,
+    ) -> io::Result<(Option<Certificate>, Vec<CertifiedLink>)> {
+        if frame.first() == Some(&LINKS_ONLY) {
+            return match codec::decode_reply(frame.slice(1..))? {
+                Reply::Chain {
+                    genesis: found,
+                    links,
+                    certified: None,
+                } if &found == genesis => Ok((None, links)),
+                _ => Err(invalid("LKKEEP06 invalid links-only snapshot attachment")),
+            };
+        }
+        let (empty, certified) = decode_entries(stream, frame)?;
+        if !empty.is_empty() {
+            return Err(invalid("LKKEEP06 invalid snapshot attachment"));
+        }
+        Ok(certified.map_or((None, Vec::new()), |certified| {
+            (Some(certified.head), certified.links)
+        }))
+    }
+
     fn read_entry(
         stream: StreamId,
         reader: &mut impl Read,
@@ -1203,11 +1255,8 @@ mod keeper_kernel_rows {
                 }
                 let promised = read_ballot(stream, &mut rows, &mut left)?;
                 let synced = read_ballot(stream, &mut rows, &mut left)?;
-                let (empty, certified) = decode_entries(stream, read_frame(&mut rows, &mut left)?)?;
-                if !empty.is_empty() {
-                    return Err(invalid("LKKEEP06 invalid snapshot attachment"));
-                }
-                image.store.certified = certified;
+                let (head, links) =
+                    decode_store(stream, &genesis, read_frame(&mut rows, &mut left)?)?;
                 let mut entries = Vec::new();
                 let mut packed = Vec::new();
                 for _ in 0..count {
@@ -1232,11 +1281,15 @@ mod keeper_kernel_rows {
                     });
                     image.entries = entries;
                     image.packed = packed;
+                    if head.is_some() || !links.is_empty() {
+                        let chain = image.history_chain()?;
+                        image.store.certified = StoreImage::from_durable_parts(&chain, head, links);
+                    }
                     if !image.material_complete() {
                         return Err(invalid("LKKEEP06 snapshot omitted retained record data"));
                     }
                 } else if tag == DEPARTED && floor == 0 && promised.is_none() && synced.is_none() {
-                    let links = entries
+                    let accepted = entries
                         .into_iter()
                         .map(|entry| match entry {
                             Entry::Link(link) => Ok(link),
@@ -1246,10 +1299,11 @@ mod keeper_kernel_rows {
                         })
                         .collect::<io::Result<_>>()?;
                     image.meta = Life::Departed(DepartedChain {
-                        links,
+                        links: accepted,
                         committed_links: LinkIndex(cut),
                     });
                     image.store.departed_genesis = Some(genesis);
+                    image.store.certified = StoreImage::from_departed_snapshot(head, links);
                 } else {
                     return Err(invalid("LKKEEP06 invalid snapshot lifecycle"));
                 }

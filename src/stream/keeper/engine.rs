@@ -517,8 +517,7 @@ mod kernel_path {
     use crate::stream::{
         codec::invalid,
         keeper::{
-            attest::{self, Chain, HistoryKeyring, RoundShare},
-            chain::authenticated::StoreImage,
+            attest::{self, HistoryKeyring, RoundShare},
             checkpoint::{load_images, snapshot_bytes, snapshot_images},
             kernel::{KReply, Life, Record, service_refusal},
             ledger::{LeafCoverage, LeafFill, Ledger06, may_discard},
@@ -1041,15 +1040,12 @@ mod kernel_path {
         let mut views = Vec::new();
         for job in jobs {
             let (stream, image, delivery) = signing_view(job);
-            let Some(genesis) = image.genesis() else {
+            if image.genesis().is_none() {
                 continue;
-            };
-            let (head, cutting_link) = image.committed_cut();
-            let links = image.committed().iter().filter_map(|entry| match entry {
-                Entry::Link(link) => Some(link),
-                Entry::Record(_) => None,
-            });
-            let chain = Chain::new(genesis, links, head, cutting_link).map_err(io::Error::other)?;
+            }
+            let chain = image.history_chain()?;
+            let head = chain.head;
+            let cutting_link = chain.committed_link;
             let cached = cache.shares.entry(stream).or_default();
             let signed = cached.signed_through(&chain, keeper, keys);
             let want_head = cached.observed(&chain).is_empty();
@@ -1152,29 +1148,21 @@ mod kernel_path {
                         return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
                     }
                 };
-                let (mut links, certified) =
-                    image
-                        .store
-                        .certified
-                        .as_ref()
-                        .map_or((Vec::new(), None), |attached| {
-                            (
-                                attached
-                                    .links
-                                    .iter()
-                                    .filter(|link| link.link.index > from)
-                                    .cloned()
-                                    .collect(),
-                                Some(attached.head.clone()),
-                            )
-                        });
-                if let Some(shares) = cache.shares.get(&stream) {
-                    links.extend(shares.links(&StoreImage::default(), from));
-                }
+                let store = &image.store.certified;
+                let links = cache.shares.get(&stream).map_or_else(
+                    || {
+                        store
+                            .links()
+                            .filter(|link| link.link.index > from)
+                            .cloned()
+                            .collect()
+                    },
+                    |shares| shares.links(store, from),
+                );
                 Reply::Chain {
                     genesis: genesis.clone(),
                     links,
-                    certified,
+                    certified: store.head().cloned(),
                 }
             }
             Request::Leaves { stream, from, max } => {
@@ -1883,6 +1871,115 @@ mod kernel_tests {
     }
 
     #[test]
+    fn snapshot_preserves_link_evidence_and_accept_keeps_the_highest_stored_head() -> io::Result<()>
+    {
+        use std::io::Seek;
+
+        use journal_history::{
+            LinkIndex,
+            attest::{CertifiedLink, Committed},
+        };
+
+        use crate::stream::{
+            keeper::{
+                checkpoint::{load_images, snapshot_images},
+                kernel::{Delta, Sigma},
+                sigma::Images,
+            },
+            kwire::Certified,
+        };
+
+        let genesis = genesis();
+        let stream = genesis.stream_id().unwrap();
+        let ballot = Ballot {
+            epoch: 1,
+            identity: genesis.creator,
+            proposal: 1,
+            tenure: Tenure::Writer,
+        };
+        let mut image = Image {
+            meta: Life::Live(Sigma {
+                genesis,
+                promised: Some(ballot),
+                synced: Some(ballot),
+                cut: 2,
+                floor: Lsn(1),
+            }),
+            entries: vec![
+                Entry::Link(Link {
+                    epoch: 1,
+                    at: Lsn(0),
+                    kind: LinkKind::Seal {
+                        proposal: ballot.proposal,
+                        tenure: ballot.tenure,
+                    },
+                }),
+                Entry::Record(Record::Payload(Bytes::from_static(b"record"))),
+            ],
+            ..Image::default()
+        };
+        let chain = image.history_chain()?;
+        let index = LinkIndex(1);
+        let head = |size| Certificate {
+            statement: Committed {
+                stream,
+                size,
+                root: [8; 32],
+                link: index,
+                digest: chain.digest(index).unwrap(),
+            },
+            shares: Vec::new(),
+        };
+        let link = CertifiedLink {
+            link: chain.link(index).unwrap().clone(),
+            root: [3; 32],
+            shares: Vec::new(),
+        };
+        let accept = || Delta::Accept {
+            start: 2,
+            entries: Vec::new(),
+            synced: Some(ballot),
+            cut: 2,
+            floor: Lsn(1),
+        };
+        image.apply(
+            accept(),
+            Some(Certified {
+                head: head(2),
+                links: vec![link.clone()],
+            }),
+        )?;
+        assert!(image.store.certified.head().is_none());
+
+        let mut file = tempfile::tempfile()?;
+        snapshot_images(&Images::from([(stream, image)]), &mut file)?;
+        file.rewind()?;
+        let (mut reopened, _) = load_images(Some(file))?;
+        let image = reopened.get_mut(&stream).unwrap();
+        assert_eq!(
+            image.store.certified.links().collect::<Vec<_>>(),
+            vec![&link]
+        );
+        assert!(image.store.certified.head().is_none());
+
+        for size in [1, 0] {
+            image.apply(
+                accept(),
+                Some(Certified {
+                    head: head(size),
+                    links: Vec::new(),
+                }),
+            )?;
+        }
+        assert_eq!(image.store.certified.head(), Some(&head(1)));
+        assert_eq!(
+            image.store.certified.links().collect::<Vec<_>>(),
+            vec![&link]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn page_checks_pack_after_an_earlier_publication_in_the_round() -> io::Result<()> {
         use super::kernel_path::{Cache, dispatch};
         use crate::stream::{
@@ -2019,7 +2116,8 @@ mod kernel_tests {
         } = store;
         assert!(matches!(meta, Life::Absent));
         assert!(entries.is_empty() && packed.is_empty());
-        assert!(certified.is_none() && departed_genesis.is_none());
+        assert!(certified.head().is_none() && certified.links().next().is_none());
+        assert!(departed_genesis.is_none());
     }
 
     #[tokio::test]

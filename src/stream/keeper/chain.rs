@@ -275,6 +275,20 @@ pub(crate) mod authenticated {
             store
         }
 
+        /// A departed copy retains its stored evidence after dropping its log.
+        pub(in crate::stream::keeper) fn from_departed_snapshot(
+            head: Option<Certificate>,
+            links: Vec<CertifiedLink>,
+        ) -> Self {
+            Self {
+                head,
+                links: links
+                    .into_iter()
+                    .map(|link| (link.link.index, link))
+                    .collect(),
+            }
+        }
+
         fn store_head(&mut self, chain: &Chain, head: Certificate) {
             let incoming = &head.statement;
             if chain.contains_statement(incoming)

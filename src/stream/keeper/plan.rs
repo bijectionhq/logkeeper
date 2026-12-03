@@ -320,7 +320,7 @@ mod keeper_kernel {
                 plan.round.entries.push_back((stream, logged));
                 let image = images.entry(stream).or_default();
                 let old_cut = image.committed().len();
-                image.apply(delta, certified);
+                image.apply(delta, certified)?;
                 if image.committed().len() > old_cut {
                     plan.sign.push(AfterSync::Committed {
                         stream,
@@ -461,7 +461,7 @@ mod keeper_kernel {
         if matches!(delta, Delta::None) {
             return Err(invalid("LKKEEP06 WAL operation is not replayable"));
         }
-        image.apply(delta, certified);
+        image.apply(delta, certified)?;
         if !image.material_complete() {
             return Err(invalid("LKKEEP06 WAL operation misses durable material"));
         }
