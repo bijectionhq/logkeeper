@@ -208,7 +208,7 @@ seal(next) = fence and recover → prepare next → CAS(head)
 | S3 | If `h = Cold{R}`: there is nothing to fence; `E = R.through` | A parked database has no segment |
 | S4 | If `h = End{…}`: no seal. `End` is terminal | — |
 | S5 | `next = Hot{S′, w′}`: `S′`'s genesis exists on at least a quorum of its members, with `writer = w′`, `scope` = this pool, `base = E + 1`, `predecessor` = `S` and `E` (or `R`), and `masking_base` = `last_masking` at `E` | The successor continues exactly at the recorded end |
-| S6 | `next = Cold{R′}`: `R′` is written, with its pages and keyring. From `Hot`: **`R′.through = E`** exactly. From `Cold{R}`: `R′.through ≥ R.through` (a catalog-only root such as a cold `Restored` consumes positions with no segment; the next genesis has `base = R′.through + 1`) | A parked database must lose nothing and invent nothing; positions stay monotone |
+| S6 | `next = Cold{R′}`: `R′` is written, with its pages and keyring. **From `Hot`:** `R′.through = E` exactly. **From `Cold{R}`** (a catalog CAS, such as a cold restore): `R′.through = R.through + n` exactly, where `n` is the number of records folded into `R′` (1 for `Restored`), with `last_masking` updated to match. The next genesis has `base = R′.through + 1` | A parked database must lose nothing and invent nothing; positions stay dense and monotone |
 | S7 | `next = End{…}`: `end = E`; for a pool move, `successor.root` is written with `through = E` | The successor pool rebuilds its head from this value alone |
 | S8 | `CAS(head, If-Match: e, next)` | **The only decision** |
 
@@ -528,6 +528,7 @@ GC replaces the reclamation ledger, grants, root leases and the collection grace
 | Fork edges live in the lineage manifest, written by CAS, edge before root | §3.3 fork |
 | Every uploaded file carries a **tenure tag** `(db, segment)`: the segment of the writer that created or commissioned it | Storage |
 | A reader that finds a file missing restarts on the newest root | T3 |
+| **Root before Announce.** A root object is written before the `Publish`/`Announce` record that names it is appended. A crash in between leaves only an orphan root, which tenure tags collect (§6.3); an announced root always exists | Storage (writer seam) |
 
 ### 6.2 The order
 
