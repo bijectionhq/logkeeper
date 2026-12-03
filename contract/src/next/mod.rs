@@ -139,8 +139,8 @@ pub trait Journal: Reader {
     /// The same session can re-seal its epoch. Another session needs a higher epoch.
     /// Seals remain available after an end and return the final size.
     /// A quiet guard may return `Active` for a competing Writer promise before
-    /// the requested interval or genesis quiet period has elapsed. First promises
-    /// and exact retries are exempt.
+    /// the requested quiet interval has elapsed. First promises and exact retries
+    /// are exempt.
     fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>>;
 
     /// Appends a contiguous batch under the caller's seal. Retained retries must match

@@ -31,7 +31,7 @@ so a witnessed epoch also meets the Lean model's latest-seal bound. The
 quota fold relates the batch byte total to every successive prefix.
 The reference read refuses strictly below its committed floor and returns
 that floor. A competing Writer's quiet refusal returns the requested guard
-duration while both the request and genesis quiet thresholds remain unmet.
+duration while the requested quiet interval remains unmet.
 
 ```sh
 python3 verification/verus/run.py --verus "$LK_TOOLS/verus" contract_spec

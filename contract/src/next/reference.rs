@@ -25,6 +25,10 @@ use tokio::time::Instant;
 
 pub use crate::spec::Limits;
 
+/// Default quiet interval used by reference test fixtures.
+#[cfg(test)]
+pub(super) const REFERENCE_QUIET_MS: u64 = 10_000;
+
 /// A reference journal sharing one in-memory state across its handles.
 #[derive(Clone, Default)]
 pub struct MemoryJournal(Arc<Engine>);
