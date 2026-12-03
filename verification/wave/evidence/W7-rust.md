@@ -1,46 +1,36 @@
 # W7-rust gate
 
-- Commit: `142b918907eac526453744d410f9819b0212abd1`
+- Commit: `ddbd06c088e665b240e659668b6fa37fdd79bfd7`
 - Host: `sachas-mini-2`
 - Result: **passed**
 - Worktree changes: none
-- Logs: `verification/wave/.results/W7/142b918907eac526453744d410f9819b0212abd1/W7-rust-nvy96pue/`
+- Logs: `verification/wave/.results/W7/ddbd06c088e665b240e659668b6fa37fdd79bfd7/W7-rust-ijjpj6ge/`
 
 | Command | Exit | Duration | Outcome | Log |
 | --- | ---: | ---: | --- | --- |
-| `cargo test --locked --workspace --features testing` | 0 | 890.27 s | pass | `01.log` |
-| `cd verification/lean && /Users/sachaichbiah/.elan/bin/lake build` | 0 | 53.82 s | pass | `02.log` |
-| `/Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/audit_axioms.py` | 0 | 8.17 s | pass | `03.log` |
-| `/Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/verus/run.py --verus /Users/sachaichbiah/code/codesign-agents/tools/verus stream_repair time_stamp kernel_keeper stream_append_batch stream_append_wire stream_chain stream_keeper stream_proposer stream_wal stream_wal_replay stream_writer` | 0 | 431.13 s | pass | `04.log` |
-| `/Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/link/run.py --lake /Users/sachaichbiah/.elan/bin/lake` | 0 | 563.17 s | pass | `05.log` |
-| `cargo test --locked --features testing --lib -- stream::repair` | 0 | 23.13 s | pass | `06.log` |
-| `cargo test --locked --features testing --lib -- stream::placement` | 0 | 0.16 s | pass | `07.log` |
-| `cargo test --locked --features testing --lib -- stream::stamp` | 0 | 0.10 s | pass | `08.log` |
-| `LK_DECIDE_TRACE=/private/tmp/logkeeper-w7-rust-closing.xKNhQx/source/verification/wave/.results/W7/142b918907eac526453744d410f9819b0212abd1/W7-rust-nvy96pue/repair-decisions.jsonl cargo test --locked --features testing --lib -- stream::keeper::simulation::repair --test-threads=1 --skip control_` | 0 | 30.13 s | pass | `09.log` |
-| `LK_DECIDE_TRACE=/private/tmp/logkeeper-w7-rust-closing.xKNhQx/source/verification/wave/.results/W7/142b918907eac526453744d410f9819b0212abd1/W7-rust-nvy96pue/repair-decisions.jsonl cargo test --locked --features testing --lib -- stream::keeper::simulation::reconfigure --test-threads=1 --skip control_` | 0 | 31.80 s | pass | `10.log` |
-| `cargo test --locked --features testing --lib -- control_nk1 --test-threads=1` | 0 | 1.67 s | pass | `11.log` |
-| `/Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/run_decide_replay.py` | 0 | 3.35 s | pass | `12.log` |
-| `test -s /private/tmp/logkeeper-w7-rust-closing.xKNhQx/source/verification/wave/.results/W7/142b918907eac526453744d410f9819b0212abd1/W7-rust-nvy96pue/repair-decisions.jsonl` | 0 | 0.01 s | pass | `13.log` |
-| `/Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/run_decide_replay.py /private/tmp/logkeeper-w7-rust-closing.xKNhQx/source/verification/wave/.results/W7/142b918907eac526453744d410f9819b0212abd1/W7-rust-nvy96pue/repair-decisions.jsonl` | 0 | 0.26 s | pass | `14.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --workspace --features testing` | 0 | 2555.66 s | pass | `01.log` |
+| `cd verification/lean && /Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.elan/bin/lake build` | 0 | 10.54 s | pass | `02.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/audit_axioms.py` | 0 | 7.53 s | pass | `03.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/verus/run.py --verus /Users/sachaichbiah/code/codesign-agents/tools/verus stream_repair time_stamp kernel_keeper stream_append_batch stream_append_wire stream_chain stream_keeper stream_proposer stream_wal stream_wal_replay stream_writer` | 0 | 268.82 s | pass | `04.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/link/run.py --lake /Users/sachaichbiah/.elan/bin/lake` | 0 | 394.04 s | pass | `05.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::repair` | 0 | 11.80 s | pass | `06.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::placement` | 0 | 0.17 s | pass | `07.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::stamp` | 0 | 0.12 s | pass | `08.log` |
+| `LK_DECIDE_TRACE=/Users/sachaichbiah/code/kernel-wave/w7-repair/verification/wave/.results/W7/ddbd06c088e665b240e659668b6fa37fdd79bfd7/W7-rust-ijjpj6ge/repair-decisions.jsonl /Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::keeper::simulation::repair --test-threads=1 --skip control_` | 0 | 87.53 s | pass | `09.log` |
+| `LK_DECIDE_TRACE=/Users/sachaichbiah/code/kernel-wave/w7-repair/verification/wave/.results/W7/ddbd06c088e665b240e659668b6fa37fdd79bfd7/W7-rust-ijjpj6ge/repair-decisions.jsonl /Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- stream::keeper::simulation::reconfigure --test-threads=1 --skip control_` | 0 | 15.26 s | pass | `10.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- control_nr --test-threads=1` | 0 | 0.18 s | pass | `11.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh cargo test --locked --features testing --lib -- control_nk --test-threads=1` | 0 | 1.07 s | pass | `12.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/run_decide_replay.py` | 0 | 2.61 s | pass | `13.log` |
+| `test -s /Users/sachaichbiah/code/kernel-wave/w7-repair/verification/wave/.results/W7/ddbd06c088e665b240e659668b6fa37fdd79bfd7/W7-rust-ijjpj6ge/repair-decisions.jsonl` | 0 | 0.01 s | pass | `14.log` |
+| `/Users/sachaichbiah/code/lk-kernel-wave/heavy.sh /Users/sachaichbiah/.local/share/mise/installs/python/3.13/bin/python3 verification/lean/run_decide_replay.py /Users/sachaichbiah/code/kernel-wave/w7-repair/verification/wave/.results/W7/ddbd06c088e665b240e659668b6fa37fdd79bfd7/W7-rust-ijjpj6ge/repair-decisions.jsonl` | 0 | 2.78 s | pass | `15.log` |
+| `git grep -nE '(^\|[^[:alnum:]_])(Ballot\|idle_ms\|spare\|due\|majority)([^[:alnum:]_]\|$)\|(^\|[^[:alnum:]_])epoch(\(\))?[[:space:]]*(<\|>\|==\|!=\|\.(cmp\|partial_cmp)\()\|(<[[:space:]]+\|>[[:space:]]+\|==\|!=)[[:space:]]*([[:alnum:]_]+\.)?epoch([^[:alnum:]_]\|$)' -- src/stream/repair/pass.rs` | 1 | 0.01 s | pass | `16.log` |
+| `git grep -nE 'JournalError::Fenced[[:space:]]*\{\|(^\|[^[:alnum:]_])(majority\|voters\|gov\|rank)[[:space:]]*\(\|(^\|[^[:alnum:]_])(Link\|KReply)::' -- src/stream/repair ':(exclude)src/stream/repair/decide.rs' ':(exclude)src/stream/repair/tests.rs'` | 1 | 0.02 s | pass | `17.log` |
+| `git grep -nE 'match[[:space:]]+assessment\.decide\(' -- src/stream/repair/pass.rs` | 0 | 0.01 s | pass | `18.log` |
 
-## Closing verdicts
+## Audit results
 
-- All applicable commands in the table passed from a clean checkout of the landed release. The commands held one wave semaphore slot. The launcher waited for 30 GiB free before starting each heavy command.
-- Workspace Cargo passed 637 tests with one ignored, including both H3 cases and the native signed-keeper repair of a parked stream. The Lean axiom audit checked 5,579 theorems across 78 modules.
-- Verus verified 28 repair functions, eight stamp functions, and 133 keeper functions. NR1–NR10, both NT1 mutations, NK10, and NK13 failed at their declared proof checks. The linker accepted 109 equivalences and rejected 229 controls at their declared theorems.
-- Lean matched the 24 model fixtures and 1,549 decisions recorded by the two registered Rust simulation commands. It rejected the wrong-epoch control. The separate targeted trace also included the two topology controls, for 1,553 matched decisions.
-
-## Structural repair gate
-
-Owner ruling `b7456098` replaces the size check with a source review and decision replay. The structural audit and replay ran from the same clean, landed `142b9189` checkout. The repair policy, pass, and Lean replay sources match the versions on `main` at the audit.
-
-- Source inspection found no `Ballot`, epoch comparison, `idle_ms`, `spare`, `due`, or majority logic in `pass.rs`. The pass forwards the policy-selected epoch to `Custodian::start` and reports the restored epoch. The identifier scan is recorded in `W7-structural-audit.log` next to the saved closing-run logs.
-- `Repairer::act` dispatches each custody action from `Assessment::decide`. The adapter calls the Verus-checked Rust `decide` and records its result for `Logkeeper.Takeover.decideRepair` in Lean. Early reports for missing authority or a failed assessment and effect outcomes such as completed discards are execution results.
-- The clarity review found the pass already spells out discovery, assessment, retries, and effect dispatch. The prior review had separated discard eligibility from dispatch before the pass landed. No further expansion was needed.
-- `run_decide_replay.py` matched 24 model fixtures and rejected the wrong-epoch control. It then matched all 1,549 decisions from the closing Rust simulations.
-
-The archived `15.log` is the retired size check from the original runner invocation. The shared runner still registers it. The W7 report requests the registration update from `w80-gate`.
-
-## Production timestamp bound recheck
-
-The standalone [time_stamp gate](W7-time-stamp.md) records the clean post-landing run for `history/src/stamp.rs::accept_bound` and the two NT1 controls.
+- Workspace Cargo passed 664 tests with one ignored. The Lean axiom audit checked 5,579 theorems. The linker accepted 110 equivalences and rejected 231 controls at their declared theorems.
+- `stream_repair` verified the shipped `spare` and `fits`. NR1–NR10 and the CS-S12 mutation failed at their declared proof checks. The simulator also excluded both Departed and Gone keeper rows.
+- `time_stamp` verified canonical statement encoding, exact authenticated members, and the interval extrema. Both NT1 controls, both NT2 bounds mutations, and the NT3 member-substitution mutation failed at their declared checks.
+- The simulator controls NR1–NR10, NK5, NK6, NK8, NK10, and NK13 observed the expected failures. Lean matched 24 model fixtures and 1,549 decisions recorded from the Rust simulations, and rejected the wrong-epoch control.
+- Both policy scans returned no matches. The dispatch scan found `Repairer::act` matching `Assessment::decide`.
