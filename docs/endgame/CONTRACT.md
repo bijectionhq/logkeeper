@@ -1,13 +1,13 @@
 # The Logkeeper ↔ RTDB contract after the cutover
 
-2026-12-03. This is the interface the RTDB adapter (`rtdb-journal-logkeeper`) codes against. It is `journal_contract::next` (`contract/src/next/mod.rs`) with the changes below. It is a hard cutover with no backward compatibility: the legacy `journal_contract::Journal` (`contract/src/lib.rs:202`) and its types are deleted.
+2026-12-03, revision 2 (follows `SPEC.md` revision 3, P1). This is the interface the RTDB adapter (`rtdb-journal-logkeeper`) codes against. It is `journal_contract::next` (`contract/src/next/mod.rs`) with the changes below. It is a hard cutover with no backward compatibility: the legacy `journal_contract::Journal` (`contract/src/lib.rs:202`) and its types are deleted.
 
 This file belongs with `SPEC.md`, which governs it. Each change cites the section of `SPEC.md` that forces it.
 
 ## 1. What stays exactly as it is
 
-- **Types:** `StreamId`, `Epoch`, `Lsn`, `Page`, `Mode::{Linearizable, Acknowledged}`, `Tenure::{Writer, Custody}`, `Guard::{None, Quiet{ms}}`.
-- **Operations:** `Reader::head`, `Reader::read`, `Journal::create`, `seal`, `append`, `trim`, `end`, with the semantics documented in `contract/src/next/mod.rs:120-176`.
+- **Types:** `StreamId`, `Epoch`, `Lsn`, `Page`, `Mode::{Linearizable, Acknowledged}`, `Tenure::{Writer, Custody}`. `Guard` is deleted (§10).
+- **Operations:** `Reader::head`, `Reader::read`, `Journal::create`, `append`, `trim`, with the semantics documented in `contract/src/next/mod.rs:120-176`. `seal` becomes `claim`, and `end` gains `dispose` (§10).
 - **Refusal classes:** `Fenced{current, tenure}`, `Active{quiet_ms}`, `Conflict{head}`, `Trimmed{floor}`, `TooLarge{max}`, `Full`, `NotFound`, `Ended{size}`, `Unavailable` (maybe took effect), `Corrupted`.
 
 ## 2. A stream is a virtual log
@@ -29,13 +29,15 @@ pub struct GenesisSpec {
     pub writer_scope: Scope,         // who may seal Writer tenures and append (SPEC §10.3)
     pub reader_scope: Scope,         // who may read
     pub quota_bytes: u64,            // must satisfy K·U + overhead ≤ quota_bytes (SPEC §11.1)
-    pub quiet_ms: u64,               // the q_W guard for this stream
+    pub quiet_ms: u64,               // q_W; keepers refuse a genesis with quiet_ms < Q_cell (a cell constant ≥ Λ/(1−ρ))
+    pub config: StreamConfig,        // { share, read_fanout }, changeable later by a holder-committed Config record
     pub max_record_bytes: u32,
     pub max_batch_bytes: u32,
     pub durability: Durability,      // §6
 }
 
 pub enum Durability { Quorum, Archived }
+pub struct StreamConfig { pub share: ShareKey, pub read_fanout: u16 }
 
 impl Genesis { pub fn new(journal: JournalId, spec: GenesisSpec) -> Genesis; pub fn stream_id(&self) -> StreamId; }
 ```
@@ -89,6 +91,10 @@ The call returns the head at the boundary. A caller outside the new `writer_scop
 pub struct View {
     /* existing fields */
     pub writer: Option<KeyDigest>,   // the key that sealed the current tenure
+    pub holder_node: Option<NodeId>, // node id from that claimer's certificate; a hint for redirects, decides nothing
+    pub released: bool,              // the current tenure committed a release
+    pub released_to: Option<NodeId>, // the addressee of that release, if any
+    pub writer_scope: Scope,
     pub archived: Lsn,               // §6
 }
 ```
@@ -107,13 +113,42 @@ pub struct View {
 - **`trim(through)`:** RTDB passes its own trim bound, which is the older of its two newest `Announce` positions (SPEC §5.5). Logkeeper trims and forgets whole segments behind it by itself.
 - **`end(size)` is how an incarnation dies.** After `End`, every `seal`, `append` and `extend` refuses `Ended{size}`, and `head` reports `ended: true`.
   - Drop and restore fence the old incarnation this way (SPEC §10.4).
-  - To end a stream whose holder is gone, claim it with a guarded `seal` first, then `end`.
+  - To end a stream whose holder is gone, `claim` it first, then `end`.
 
 ## 8. Fresh reads
 
 `head(stream, Mode::Linearizable)` is `head_lin` (SPEC §6.6). Called after admission, it gives the cut for a fresh read. Because it reflects `End`, a reader never serves a dropped incarnation as current.
 
+## 10. Claim, release and end (OD-SP5, OD-SP11, OD-SP15)
+
+```rust
+/// One claim kind. A keeper grants the promise iff, atomically:
+///   fence (epoch > every promise it holds)
+///   ∧ scope (Writer: certificate in writer_scope; Custody: role steward in the genesis cell)
+///   ∧ (the current tenure committed a release, addressed to this caller or to nobody
+///      ∨ that tenure has been quiet for the genesis q_W at this keeper).
+/// Otherwise `Active{quiet_ms}`. Returns the head, including adopted records.
+fn claim(&self, stream: StreamId, epoch: Epoch, kind: Tenure) -> BoxFuture<'_, Result<Lsn>>;
+
+/// The tenure's own end, committed at a quorum and recorded by keepers. Irrevocable:
+/// the caller must close its Λ view and stop appending before sending it, and must
+/// never serve again under this tenure, even on an ambiguous outcome.
+fn release(&self, stream: StreamId, epoch: Epoch, to: Option<NodeId>) -> BoxFuture<'_, Result<()>>;
+
+/// Terminal. `dispose: true` is the final deletion grant for the incarnation (SPEC 5.8).
+fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn, dispose: bool) -> BoxFuture<'_, Result<()>>;
+
+/// Signed time: f + 1 members of a verified anchor-set ensemble sign a fresh challenge (L1-T).
+fn stamp(&self, challenge: [u8; 32]) -> BoxFuture<'_, Result<Stamp>>;
+```
+
+**What a `Custody` tenure may do.** It never appends data. An `Extend` it commits must keep `writer_scope`, `reader_scope`, `params` and `durability`, and may change only the members.
+
+**What a `Writer` tenure may do.** An `Extend` it commits may change scopes (a pool move) or the journal (a cell move).
+
 ## 9. Removed from the contract
+
+- `Guard`, `Guard::None`, `expect`, and the separate guarded and unguarded seals.
 
 - the legacy `journal_contract::Journal`, `Identity`, `Genesis(Bytes)` construction by callers;
 - the `Reconfigure`, `StartMove` and `Operator::reconfigure` family;

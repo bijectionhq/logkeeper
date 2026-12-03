@@ -1,6 +1,6 @@
 # Endgame design, unified
 
-**`SPEC.md` governs.** It is the single readable statement of this design, adopted by the owner on 2026-12-03, with OD-SP1 to OD-SP4 applied. Where this README or an annex disagrees with it, `SPEC.md` wins. Its §16.2 lists the clauses overridden.
+**`SPEC.md` governs** (revision 3, the unified primitive design, adopted 2026-12-03). Where this README or an annex disagrees with it, `SPEC.md` wins. Its section 9 and Appendix A list the decisions and the clauses they override. The wave plan in §H is superseded by the hard cutover; see `IMPLEMENTATION.md`.
 
 2026-12-02. This file unifies the converged guarantee list and the five converged boundary designs into one design:
 

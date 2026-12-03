@@ -46,6 +46,21 @@ The design is `README.md`, revision 2. The five boundary files are annexes, and 
   - **OD-SP4:** data journals use three voters (1/1/1). The region anchor journal uses five (2/2/1). There is a per-database `ack_after_archive` option.
   - **Consequence:** README §H is re-planned (EG-W5, W7, W8, W9, W11, W12), with gates G-SP1 to G-SP4, controls NC-SP* and fault classes FC-REGISTRY and FC-ZONE+1. The binder, per-database leaves, the issuer's route view and five-voter data segments are deletion targets. A lane working from the earlier text stops that work and reports what it has landed.
 
+- **OD-SP5 to OD-SP22: adopted on 2026-12-03.** The owner instructed implementing "the best design in the abstract" as a hard cutover. The unified design (`drafts/unified/UNIFIED.md`) became `SPEC.md` revision 3, with every section 9 recommendation and section 11 resolution applied, and defaults set for O1 to O8 (`SPEC.md` header). The headline changes:
+  - **OD-SP5:** release is a keeper fact, and there is one claim kind.
+  - **OD-SP6, OD-SP7:** no placer; candidates come from `rank`, and the standby is computed.
+  - **OD-SP8:** one hint table.
+  - **OD-SP9:** the name lifecycle is intent first.
+  - **OD-SP10:** two reconcilers, one for Logkeeper and one for RTDB.
+  - **OD-SP11:** a steward role.
+  - **OD-SP13:** a managed private CA.
+  - **OD-SP14:** pool task roles, with storage domains.
+  - **OD-SP15:** the key primitive.
+  - **OD-SP16:** an ingress mode.
+  - **OD-SP17:** the loglet and many cells are deferred.
+  - **OD-SP21:** the ledger is a register object.
+  - **OD-SP22:** format floors.
+
 ## Left to the owner
 - **OD-EG13: relaunching lanes that report DONE under their old briefs.** The coordinator applies this lane by lane, only when an audit finds a gap.
 - **Owner steps OS-1 to OS-27 (README §G).** These are infrastructure, and they are the owner's acts.
