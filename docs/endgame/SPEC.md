@@ -53,8 +53,18 @@ Logkeeper provides a totally ordered, durable, fenced log per database
   RPCs. If genesis fails, `K_S` is deleted.
 - **Append & read encryption inside `Log`:**
   - `Log::append` seals each record payload under `K_S` using AES-256-GCM
-    (`ring`) with a fresh random 96-bit nonce and AAD
-    `payload_aad(segment, position, masking) = "logkeeper/payload/v1\0" ‖ segment u128 ‖ position u64 ‖ masking u8`.
+    (`ring`) with a fresh random 96-bit nonce. The sealed record is
+    `masking u8 ‖ nonce (12) ‖ ct ‖ tag (16)`, and the masking bit is also in
+    the AAD `payload_aad(segment, position, masking) = "logkeeper/payload/v2\0" ‖ segment u128 ‖ position u64 ‖ masking u8`.
+  - **Masking bit:** the leaf is the plain `ciphertext_leaf(sealed) =
+    SHA-256(sealed)`, so the leading masking byte is bound by every leaf,
+    batch seal, checkpoint and inclusion proof without `K_S`. `Record` keeps
+    its `masking` field (plaintext records share the type), but on the log
+    it must equal `sealed[0]` (`Record::masking_matches_sealed`); the
+    segment wire, the WAL and proofs carry only the sealed bytes and derive
+    the bit from byte 0 (`Record::sealed`). Keepers refuse a mismatch on
+    `Append` and `Repair` (`Malformed`), readers on open (`Corrupted`), and
+    `InclusionProof` with `ProofError::Masking`. Law K4 counts this bit.
   - Keepers store ciphertext only, never see plaintext, and hold no key-home or
     KMS credentials.
   - Readers (`read`, `feed`, recovery) fetch `K_S` from `SegmentKeys::get` and
@@ -90,7 +100,7 @@ Each segment is named by `SegmentId` = first 16 bytes of
 `SHA-256("logkeeper/segment/v17\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 13`; older formats are refused)
+- `format: u16` (`LOG_FORMAT = 14`; older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
 - `writer_node: NodeId`
@@ -115,23 +125,42 @@ O(1) size across arbitrary park/wake cycles and daily `D_seg` rolls.
 
 ### 2.2 Keeper State Machine & Laws
 
-Keepers persist events to `<data>/segments/segments.wal` (`MAGIC = b"LKSEGW14"`,
+Keepers persist events to `<data>/segments/segments.wal` (`MAGIC = b"LKSEGW15"`,
 CRC-32 framed, `fsync` / `F_FULLFSYNC` before reply) and serve `SegRequest` over
-mTLS 1.3 (`kwire` v2, `wire::VERSION = 0xFF`):
+mTLS 1.3 (`kwire` v2, `wire::VERSION = 0xF1`).
+
+**Identity (IDEAL L7).** A peer's identity is `{cell, pool, node}`, read from
+the URI SANs of its certificate; any role SAN is ignored. `keepers` and
+`control` are reserved pools: a keeper is a certificate of pool `keepers`,
+and no database lives in either reserved pool (a genesis naming one is
+refused). A keeper closes any connection whose certificate names another
+cell. Segment requests are then authorized by the writer key (the genesis's
+`writer`, the digest of the writer's certificate key) or by the genesis's
+`{cell, pool}` (`in_scope`: the certificate's cell and pool equal the
+segment's, which is never reserved). Fence replies verify only under a
+`keepers`-pool certificate, and node attestations only under a certificate of
+the database's cell and pool. There are no keeper-only or admin RPCs on the
+keeper wire today: no pool, `keepers` and `control` included, is granted
+anything beyond the writer and in-scope requests below.
 
 - **K1 (Append admission):** Only the genesis `writer` may append, only while
   unfenced, starting at `accepted + 1` (after verifying any held prefix matches
   exactly, else `Conflict`), with a valid `SignKind::Batch` `BatchSeal` whose
-  chain matches the fold over the ciphertext records.
-- **K2 (Monotone fence):** `fenced` transitions only `false -> true`. Non-writer
-  `Fence` requires writer silence `>= q` (`quiet_ms`). Once fenced, only `Repair`
-  (authenticated by `BatchSeal`s under `segment_key`) may extend records. Every
-  `Fenced` reply carries a `SignKind::Fenced` `SignedFenced` signature under the
-  keeper's CA identity key.
+  chain matches the fold over the ciphertext records. Every record's
+  `masking` must be its sealed bytes' byte 0 (`Malformed`).
+- **K2 (Monotone fence):** `fenced` transitions only `false -> true`. `Fence`
+  is the writer's at any time; an in-scope caller (same cell and pool as the
+  segment) may fence after writer silence `>= q` (`quiet_ms`). Once fenced,
+  only `Repair` (authenticated by `BatchSeal`s under `segment_key`, records
+  checked as in K1) may extend records. Every `Fenced` reply carries a
+  `SignKind::Fenced` `SignedFenced` signature under the keeper's CA identity
+  key (a `keepers`-pool certificate).
 - **K3 (Immutability):** Once a position is accepted, its stored record never
   changes.
 - **K4 (`last_masking`):** The highest masking position `<= accepted`, or
-  `masking_base` if none.
+  `masking_base` if none. A position's masking bit is its sealed record's
+  byte 0, which the leaf and so the writer's seal bind: a repairer cannot
+  flip it at a lagging keeper.
 - **K5 (Repair):** Only fenced segments accept `Repair`, and only with a valid
   writer `BatchSeal` chain extending `accepted`.
 - **K6 (Trim & empty expiry):** `Trim` advances `floor` at most to `min(through,
@@ -267,7 +296,9 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v12\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v13\0"`):
+- **Masking:** `proof.record.masking` must equal the sealed record's byte 0
+  (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
   or `Anchor::Root` (newest verified `Checkpoint` / root reachable from the
   head).
@@ -316,13 +347,14 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 13` | `<= 12` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 14` | `<= 13` |
+| Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
 | `HeadRecord` tag | `"logkeeper/head/v13\0"` | `<= v12` |
-| `InclusionProof` tag | `"logkeeper/proof/v12\0"` | `<= v11` |
+| `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `wire::VERSION = 0xFF` | `<= 0xFE` |
-| Keeper WAL magic | `b"LKSEGW14"` | `<= LKSEGW13` |
+| Segment wire / WAL version | `wire::VERSION = 0xF1` (exact match) | every other value (`0xF2..=0xFF` were used before) |
+| Keeper WAL magic | `b"LKSEGW15"` | `<= LKSEGW14` |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 14` | `<= 13` |
