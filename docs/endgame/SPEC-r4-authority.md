@@ -245,7 +245,7 @@ Each table follows revision 3's convention: "Safe by" names what makes a crash o
 | Step | Operation | Safe by |
 | --- | --- | --- |
 | 1 | Read the head: `Cold{R}` | S0 |
-| 2 | Choose `members` by hash (§5.4). Create `due/<pool>/<h>/<t>/orphan/<S′>` and `due/<pool>/<h>/<t>/awake/<db>` (orphaned-awake timer, §5.5) | Hygiene timers, create-only. **Timer before decision (§5.5):** the `awake` timer exists before the CAS it covers, so a waker that wins and then crashes always leaves one. If the CAS loses, the timer is harmless: it re-reads the head when it fires |
+| 2 | Choose `members` by hash (§5.4). Create `due/<pool>/<h>/<t>/awake/<db>` (orphaned-awake timer, §5.5), and, when the head is `Hot{S}`, `orphan/<S>` for the segment this seal fences. `seal` creates `S′` inside the call, so no timer names `S′`: a losing waker's empty `S′` is expired by its keepers (§5.5, keeper expiry) | Hygiene timers, create-only. **Timer before decision (§5.5):** the `awake` timer exists before the CAS it covers, so a waker that wins and then crashes always leaves one. If the CAS loses, the timer is harmless: it re-reads the head when it fires |
 | 3 | Genesis `S′` on the members: `writer = me`, `base = R.through + 1`, `predecessor = Root{R}`, `masking_base = R.last_masking` | S5. Nothing is appended yet (the writer rule) |
 | 4 | CAS `Cold{R} → Hot{S′, me}` | **The decision.** Two wakers: one wins |
 | 5a | Won: install `R` and start appending | T1 |
@@ -493,7 +493,8 @@ Within a pool, IAM cannot tell one node from another, so any node of a pool can 
 
 | Kind | Armed at | On fire |
 | --- | --- | --- |
-| `orphan/<S>` | Before a wake's or failover's genesis | Fence `S`; drop it unless the head names it |
+| `orphan/<S>` | Before any seal over `Hot{S}` (failover, takeover, self-seal) | Fence `S`; re-read the head and fail over if it still names `S`. A sealed `S` is not dropped: it is the tail of the failover above it |
+| *(keeper expiry)* | Keeper-local, no timer | A segment with zero records and no append since genesis for an idle period of **hours** (≫ `q`) is dropped, leaving a tombstone `{id, fenced: true, accepted: base − 1}`. Replaces `orphan/<S′>`. Bounded by activity (L9). A writer that meets `NotFound` or the tombstone on its first append treats it as `Fenced` and self-seals; no data is at risk since `E = base − 1` |
 | `awake/<db>` | Before a wake's CAS (timer before decision) | Re-read the head. `Hot` and the writer silent: request failover then park. Writer alive: re-arm later (a new key), delete this one. Not `Hot` (the wake lost, or the database parked or ended): delete it |
 | `unbound/<db>`, `fork/<C>` | Before create or fork | §3.3 |
 | `dispose/<db>` | Before a drop | Disposal (§6.4) |
