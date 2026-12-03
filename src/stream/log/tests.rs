@@ -909,3 +909,76 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
         Feed::History { floor: Lsn(3) }
     );
 }
+
+/// The conformance export: a history of the Log (wake, appends, a fresh
+/// read, a failover, a park) recorded, written as JSONL, read back and
+/// checked as `contract/replay` checks it.
+#[cfg(feature = "stream")]
+#[tokio::test(start_paused = true)]
+async fn an_exported_history_replays_and_checks() {
+    use journal_contract::conformance::log_history::{Call, Recorder, VERSION, check};
+
+    let world = World::new(Q);
+    let db = world.db(44);
+    let (a, b) = (world.log(1), world.log(2));
+    let recorder = Recorder::new();
+    let cold = recorder
+        .create(&a, &db, Bytes::from_static(b"r"))
+        .await
+        .unwrap();
+    let woke = recorder
+        .seal(&a, &db, cold.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    let s1 = hot(&woke);
+    recorder
+        .append(&a, &s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    recorder
+        .fresh(&db, async {
+            match b.fresh(&db).await? {
+                Fresh::Hot { query, .. } => Ok(query.target),
+                Fresh::Settled(head) => Ok(head.value.recorded()),
+            }
+        })
+        .await
+        .unwrap();
+    drop(a);
+    tokio::time::sleep(Q * 2).await;
+    let failed_over = recorder
+        .seal(&b, &db, woke.version, Next::Hot { writer: key(2) })
+        .await
+        .unwrap();
+    let s2 = hot(&failed_over);
+    recorder
+        .append(&b, &s2, Lsn(3), vec![rec(b"c")])
+        .await
+        .unwrap();
+    recorder
+        .seal(
+            &b,
+            &db,
+            failed_over.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r3"),
+                through: Lsn(3),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut export = format!("{{\"version\":{VERSION}}}\n");
+    for call in recorder.calls() {
+        export.push_str(&serde_json::to_string(&call).unwrap());
+        export.push('\n');
+    }
+    let calls: Vec<Call> = export
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(calls, recorder.calls());
+    assert_eq!(check(&calls), Ok(()));
+}
