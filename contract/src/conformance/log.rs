@@ -1012,21 +1012,30 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             Err(LogError::UnprovenLoss)
         );
     }
-    // A quorum still answers here: nothing is lost, and the seal records
-    // the recovered end on a quorum certificate, not a loss.
-    let ended = log
-        .seal(&db, woke.version, end(true, Some(evidence(2))))
+    // A quorum still answers here: nothing is lost. The declaration is
+    // refused (`NotLost`) and nothing is written; the head stays `Hot`.
+    assert_eq!(
+        log.seal(&db, woke.version, end(true, Some(evidence(2)))).await,
+        Err(LogError::NotLost)
+    );
+    let still = log.head(&db).await.unwrap().unwrap();
+    assert_eq!(still.version, woke.version, "nothing written");
+    // The caller fails over normally instead: same database, no loss.
+    let failed_over = harness
+        .node(2)
+        .seal(
+            &db,
+            woke.version,
+            Next::Hot {
+                writer: harness.key(2),
+            },
+        )
         .await
         .unwrap();
     assert!(matches!(
-        ended.value,
-        Head::End {
-            lost: false,
-            basis: RootBasis::Segment { .. },
-            ..
-        }
+        &failed_over.value,
+        Head::Hot { genesis, .. } if matches!(genesis.predecessor, Predecessor::Segment { .. })
     ));
-    assert_eq!(ended.value.check_basis(&*harness.verifier()), Ok(()));
 }
 
 /// Polls two futures to completion together (no runtime dependency).

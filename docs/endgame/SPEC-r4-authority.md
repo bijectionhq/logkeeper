@@ -361,7 +361,7 @@ Two of a segment's three keepers lost before a flush is a **declared loss (settl
 | --- | --- | --- |
 | 1 | Operator-only step (§9 Q11). Evidence: the two lost keepers' instances are terminated, so their NVMe cannot return | Without that evidence the old quorum could return and serve (§9 Q11) |
 | 2 | Choose the newest root `R` (`through = r`). Create `D′`'s edge in the lineage manifest, then `head/<pool>/<D′> = Cold{ForkRoot{parent: D, root: R, cap: none}}` | As fork steps 2–5 |
-| 3 | CAS `Hot{S} → End{end: r, successor: {pool, D′}, lost: evidence}` | The CAS without a quorum fence is the declared exception to S2 |
+| 3 | CAS `Hot{S} → End{end: r, successor: {pool, D′}, lost: evidence}` | The CAS without a quorum fence is the declared exception to S2. If the fence reaches a quorum after all, nothing is lost: the seal refuses (`NotLost`, "quorum reachable") and writes nothing, and the owner runs a normal failover of `D` instead (no `D′`, no rebind) |
 | 4 | CAS `name/<pool>/<name>: Bound{D} → Bound{D′}` | Tokens and cursors of `D` answer `Gone` |
 | 5 | Timer `due/…/fence/<S>` retries `fence(S)` until it succeeds or the members are gone | Hygiene, given step 1's evidence |
 

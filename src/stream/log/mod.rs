@@ -648,6 +648,10 @@ impl Log {
                     writer.mark(LogError::Fenced);
                 }
                 match self.fence_recover(segment).await {
+                    // A quorum answered: nothing is lost. The declaration
+                    // is refused and nothing is written; the caller seals
+                    // or fails over normally (same database).
+                    Ok(_) if declared_loss => return Err(LogError::NotLost),
                     Ok(Recovered {
                         end,
                         masking,

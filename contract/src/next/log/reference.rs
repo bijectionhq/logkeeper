@@ -406,9 +406,11 @@ impl LogApi for MemoryLog {
                         return Err(LogError::UnprovenLoss);
                     }
                     // The reference's fence always reaches a quorum, so a
-                    // declared loss loses nothing: it records the
-                    // recovered end, not a loss.
-                    let lost = false;
+                    // declared loss loses nothing: it is refused and
+                    // nothing is written (the segment stays fenced).
+                    if lost {
+                        return Err(LogError::NotLost);
+                    }
                     Head::End {
                         end,
                         root: given.or_else(|| match &current {

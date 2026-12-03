@@ -1732,6 +1732,11 @@ pub enum LogError {
     /// `End{lost}` without evidence (or evidence without `lost`), or
     /// evidence that does not cover a lost quorum of the segment.
     UnprovenLoss,
+    /// `End{lost: true}` whose fence reached a quorum: nothing is lost, so
+    /// the declaration is refused and nothing is written (wire code
+    /// `not-lost`, "quorum reachable"). The segment is fenced; the caller
+    /// runs a normal seal or failover of the same database instead.
+    NotLost,
     /// Cold re-root: the new root must move past `through` (S6, split).
     StaleRoot {
         through: Lsn,
@@ -1787,7 +1792,10 @@ pub enum LogError {
 
 impl fmt::Display for LogError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, formatter)
+        match self {
+            LogError::NotLost => formatter.write_str("not-lost: quorum reachable"),
+            other => fmt::Debug::fmt(other, formatter),
+        }
     }
 }
 
