@@ -12,7 +12,7 @@ This file belongs with `SPEC.md`, which governs it. Each change cites the sectio
 
 ## 2. A stream is a virtual log
 
-- **`StreamId` names the virtual log.** It is the stream id of the first segment's genesis, and it never changes (SPEC §5.1).
+- **`StreamId` names the virtual log.** It is the digest of the log's root genesis (the caller's `GenesisSpec` with the journal, before any ensemble is chosen), and it never changes. It is **not** the first segment's own stream id: a segment id includes its ensemble, which the caller cannot know before I/O (IMPLEMENTATION I1). RTDB must treat it as opaque.
 - **Positions are virtual.** `Lsn`s run on across segments. RTDB never sees segment boundaries: `head`, `read`, `append`, `trim` and `end` all take virtual positions.
 - **Logkeeper moves segments by itself.** Keeper loss, drain, overload, and (for idle streams) custody all extend the log without any RTDB call (SPEC §5.3, §5.6). An extend run by the holder's session is invisible to RTDB, apart from a brief write pause.
 - **RTDB calls extend only to change placement** (§4).
