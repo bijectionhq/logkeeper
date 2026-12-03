@@ -167,7 +167,7 @@ the fixture's 2 equivalences and 4 mutations.
 
 The spike succeeded, so the D.4 area owners will attempt the whole-function
 stretch links. The D.4 Gate column defines the required acceptance links.
-See the [kernel design, section D.4](../kernel/README.md).
+Section D.4 of the rev-3 kernel design (`verification/kernel`, deleted on 2026-12-04; see the git history) defined that column.
 
 ## Stream journal
 

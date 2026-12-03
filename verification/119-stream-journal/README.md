@@ -126,7 +126,7 @@ designated invariant.
 
 ## Unified kernel scenarios
 
-The [kernel design](../kernel/README.md) has its own `KernelSpec` in
+The rev-3 kernel design (`verification/kernel`, deleted on 2026-12-04) has its own `KernelSpec` in
 [StreamJournal.tla](StreamJournal.tla). The default Study 119 run includes it.
 Use `python3 verification/119-stream-journal/run.py --kernel-only` for the
 kernel baselines, witnesses, and controls, or pass `--scenario` with a name
@@ -164,7 +164,7 @@ temporal property.
 A guarded Writer promise uses the requested quiet interval. Custody uses the
 genesis interval. A fresh keeper and an identical ballot retry pass the
 quiet check. While the Writer guard blocks a higher ballot, the keeper
-returns `Busy` and preserves its promise. See the [joint RTDB decision](../kernel/DECISIONS.md#joint-decisions-with-rtdb-2026-12-02-rtdb-kernel-design-b9-applied-as-recommended).
+returns `Busy` and preserves its promise. See the joint RTDB decision of 2026-12-02 (B9) in the deleted `verification/kernel/DECISIONS.md` (git history).
 
 
 ## Shared checkpoint boundary and append latency

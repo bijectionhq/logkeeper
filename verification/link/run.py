@@ -273,7 +273,8 @@ def audit_registry(project, areas, require_floor):
     missing = (required | pending) - names
     unpaired = {theorem: sides - found for theorem, found in coverage.items() if found != sides}
     errors = []
-    logkeeper = project.namespace == DEFAULT_NAMESPACE and (project.root / "verification/kernel/DECISIONS.md").is_file()
+    # In the Logkeeper checkout (not a vendored host), the D.4 floor must be present.
+    logkeeper = project.namespace == DEFAULT_NAMESPACE and (project.root / "verification/link/run.py").is_file()
     if (require_floor or logkeeper) and not (required | pending):
         errors.append(f"D.4 gate link floor is absent from {manifest}")
     if missing:
