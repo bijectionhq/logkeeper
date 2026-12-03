@@ -94,8 +94,8 @@
     "name": "lean-kernel_keeper-discard_admits",
     "theorem": "link_discard_admits",
     "file": "verification/lean/Logkeeper/Kernel/Keeper.lean",
-    "find": "else if ctx.member \u2208 members (gov state.genesis state.log state.log.length) then",
-    "replace": "else if ctx.member \u2209 members (gov state.genesis state.log state.log.length) then"
+    "find": "else if ctx.keeper \u2208 keeperIds (gov state.genesis state.log state.log.length) then",
+    "replace": "else if ctx.keeper \u2209 keeperIds (gov state.genesis state.log state.log.length) then"
   },
   {
     "name": "verus-kernel_keeper-authorized",

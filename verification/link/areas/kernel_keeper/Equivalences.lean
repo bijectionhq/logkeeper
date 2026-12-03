@@ -30,11 +30,6 @@ private def requestGuard : Kernel.Guard → Option Nat
   | .none => none
   | .quiet ms => some ms
 
-private def cappedGuard (guard : Kernel.Guard) (quiet : Nat) : Kernel.Guard :=
-  match guard with
-  | .none => .none
-  | .quiet ms => .quiet (min ms quiet)
-
 private def ballot (rep : IdentityRep) (b : Kernel.Ballot) : Ballot :=
   ⟨b.epoch, rep b.identity, b.proposal, tenure b.tenure⟩
 
@@ -82,15 +77,12 @@ private theorem fencedPromise (rep : IdentityRep) (injective : PreservesIdentity
 theorem link_guard_admits (rep : IdentityRep) (injective : PreservesIdentity rep)
     (promised : Option Kernel.Ballot) (b : Kernel.Ballot) (guard : Kernel.Guard) (idle quiet : Nat) :
     spec_guard_admits (promised.map (ballot rep)) (ballot rep b) (requestGuard guard) idle quiet ↔
-      Kernel.GuardAdmits promised b (cappedGuard guard quiet) idle quiet := by
+      Kernel.GuardAdmits promised b guard idle quiet := by
   have none : optionNone (promised.map (ballot rep)) ↔ promised = none := by
     cases promised <;> simp [optionNone]
   simp only [spec_guard_admits, Kernel.GuardAdmits, none, confirmedPromise rep injective, or_assoc]
   cases h : b.tenure <;> cases guard <;>
-    simp [ballot, tenure, h, requestGuard, spec_writer_guard, cappedGuard, or_assoc]
-  rename_i ms
-  have deadline : min ms quiet ≤ idle ↔ ms ≤ idle ∨ quiet ≤ idle := by omega
-  rw [deadline]
+    simp [ballot, tenure, h, requestGuard, spec_writer_guard, or_assoc]
 
 theorem link_join_case {Payload : Type} (genesis : Kernel.Genesis) (r : Kernel.JoinRole) (ctx : Kernel.Ctx)
     (allowed : Kernel.Keeper.joinAdmits ctx.class) :
@@ -103,14 +95,13 @@ theorem link_promise_admits {Payload : Type} (rep : IdentityRep) (injective : Pr
     (state : Kernel.Sigma Payload) (ctx : Kernel.Ctx) (b : Kernel.Ballot) (guard : Kernel.Guard) :
     spec_promise_admits (state.promised.map (ballot rep)) (ballot rep b) (requestGuard guard)
       (context rep ctx) state.params.quietMs ↔
-      (Kernel.Keeper.promise true state b (cappedGuard guard state.params.quietMs) ctx).2.2 = true := by
+      (Kernel.Keeper.promise true state b guard ctx).2.2 = true := by
   rw [spec_promise_admits, link_authorized rep injective, fencedPromise rep injective]
   change (_ ∧ spec_guard_admits _ _ _ ctx.idleMs _) ↔ _
   rw [link_guard_admits rep injective]
   by_cases authorized : Kernel.Authorized ctx b <;>
     by_cases fenced : Kernel.FenceAdmits state.promised b <;>
-    by_cases quiet : Kernel.GuardAdmits state.promised b (cappedGuard guard state.params.quietMs)
-      ctx.idleMs state.params.quietMs <;>
+    by_cases quiet : Kernel.GuardAdmits state.promised b guard ctx.idleMs state.params.quietMs <;>
     simp [Kernel.Keeper.promise, Kernel.Keeper.reply, authorized, fenced, quiet]
 
 theorem link_accept_admits {Payload : Type} [DecidableEq Payload]
@@ -190,13 +181,13 @@ theorem link_observe_activity {Payload : Type} (rep : IdentityRep) (injective : 
 
 theorem link_discard_admits {Payload : Type} (rep : IdentityRep) (injective : PreservesIdentity rep)
     (state : Kernel.Sigma Payload) (ctx : Kernel.Ctx) (b : Kernel.Ballot) :
-    let named := ctx.member ∈ Kernel.members (Kernel.gov state.genesis state.log state.log.length)
+    let named := ctx.keeper ∈ Kernel.keeperIds (Kernel.gov state.genesis state.log state.log.length)
     discard_admits (ballot rep b) (state.promised.map (ballot rep)) (decide named) (context rep ctx) ↔
       (Kernel.Keeper.discard state b ctx).2.1 = .departed := by
   dsimp
   rw [discard_admits, link_authorized rep injective, fencedPromise rep injective]
   by_cases allowed : Kernel.Authorized ctx b <;> by_cases fenced : Kernel.FenceAdmits state.promised b <;>
-    by_cases named : ctx.member ∈ Kernel.members (Kernel.gov state.genesis state.log state.log.length) <;>
+    by_cases named : ctx.keeper ∈ Kernel.keeperIds (Kernel.gov state.genesis state.log state.log.length) <;>
     simp [Kernel.Keeper.discard, Kernel.Keeper.reply, allowed, fenced, named]
 
 private def suffix {Payload : Type} (admit : Bool → Bool → Bool → Prop)

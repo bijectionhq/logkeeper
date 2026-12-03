@@ -589,13 +589,13 @@ theorem promised_grant (s : Sigma Payload) (b : Ballot) (guard : Guard) (ctx : C
     · simp [(promise_refusal_order s b guard ctx).2.1 auth fence, reply] at answer
   · simp [(promise_refusal_order s b guard ctx).1 auth, reply] at answer
 
-/-- A competing Writer Promise uses the quiet duration carried by the
-request. The existing promise and distinct ballot exclude the KK12 cases. -/
+/-- A competing Writer Promise requires either the requested quiet interval
+or the genesis quiet interval. KK12 exempts first promises and exact retries. -/
 theorem competing_writer_promise_requires_idle (s : Sigma Payload) (b old : Ballot) (ms : Nat) (ctx : Ctx)
     (prior : s.promised = some old) (competing : old ≠ b) (writer : b.tenure = .writer)
     {synced : Option Ballot} {len cut floor : Nat}
     (answer : (step (.live s) (.promise b (.quiet ms)) ctx).2.1 = .promised synced len cut floor) :
-    ms ≤ ctx.idleMs := by
+    ms ≤ ctx.idleMs ∨ s.params.quietMs ≤ ctx.idleMs := by
   have active : (step (.live s) (.promise b (.quiet ms)) ctx).2.2 = true := by
     rw [(promised_grant s b (.quiet ms) ctx answer).2]
   have admitted := ((promise_admits s b (.quiet ms) ctx).mp active).2.2
@@ -607,10 +607,11 @@ theorem writer_promise_active_iff (s : Sigma Payload) (b : Ballot) (ms : Nat) (c
     (writer : b.tenure = .writer) {reported : Nat} :
     let result := step (.live s) (.promise b (.quiet ms)) ctx
     result.2.1 = .active reported ↔ reported = ms ∧ Authorized ctx b ∧ FenceAdmits s.promised b ∧
-      s.promised ≠ none ∧ s.promised ≠ some b ∧ ctx.idleMs < ms ∧ result.1 = .live s ∧ result.2.2 = false := by
+      s.promised ≠ none ∧ s.promised ≠ some b ∧ ctx.idleMs < ms ∧ ctx.idleMs < s.params.quietMs ∧
+      result.1 = .live s ∧ result.2.2 = false := by
   dsimp only
   have refusedBound : ¬GuardAdmits s.promised b (.quiet ms) ctx.idleMs s.params.quietMs ↔
-      s.promised ≠ none ∧ s.promised ≠ some b ∧ ctx.idleMs < ms := by
+      s.promised ≠ none ∧ s.promised ≠ some b ∧ ctx.idleMs < ms ∧ ctx.idleMs < s.params.quietMs := by
     simp [GuardAdmits, writer, not_or]
   have refusals := promise_refusal_order s b (.quiet ms) ctx
   by_cases authorized : Authorized ctx b
@@ -619,8 +620,8 @@ theorem writer_promise_active_iff (s : Sigma Payload) (b : Ballot) (ms : Nat) (c
       · rw [promise_eq_grant s b (.quiet ms) ctx authorized fence quiet]
         simp
       · rw [refusals.2.2 authorized fence quiet]
-        obtain ⟨prior, distinct, recent⟩ := refusedBound.mp quiet
-        simp [reply, guardRefusal, writer, authorized, fence, prior, distinct, recent, eq_comm]
+        obtain ⟨prior, distinct, recent, belowGenesis⟩ := refusedBound.mp quiet
+        simp [reply, guardRefusal, writer, authorized, fence, prior, distinct, recent, belowGenesis, eq_comm]
     · rw [refusals.2.1 authorized fence]
       simp [reply, fence]
   · rw [refusals.1 authorized]
@@ -2365,14 +2366,14 @@ theorem delivery_origin {g : Genesis} {s : System Payload} {d : Delivery Payload
           · exact advance (ih earlierReply)
       | _ => exact advance (ih recorded)
 
-/-- A durable competing Writer grant witnesses the requested elapsed time
-at the keeper that issued the reply. -/
+/-- A durable competing Writer grant witnesses the request or genesis
+quiet interval at the keeper that issued the reply. -/
 theorem competing_writer_delivery_requires_idle {g : Genesis} {s : System Payload} {d : Delivery Payload}
     (reached : Reachable g s) (recorded : d ∈ s.delivered) {state : Sigma Payload} {b old : Ballot}
     (live : d.before = .live state) (prior : state.promised = some old) (competing : old ≠ b)
     (writer : b.tenure = .writer) {ms : Nat} (requested : d.message.request = .promise b (.quiet ms))
     {synced : Option Ballot} {len cut floor : Nat} (granted : d.answer = .promised synced len cut floor) :
-    ms ≤ d.message.context.idleMs := by
+    ms ≤ d.message.context.idleMs ∨ state.params.quietMs ≤ d.message.context.idleMs := by
   obtain ⟨before, _, _, delivered, _⟩ := delivery_origin reached recorded
   have observedBefore : d.before = before.images d.message.context.keeper := congrArg Delivery.before delivered
   have observedReply : d.answer = (Keeper.step (before.images d.message.context.keeper)
@@ -2398,7 +2399,7 @@ theorem writer_active_delivery {g : Genesis} {s : System Payload} {d : Delivery 
   | absent | gone | departed => simp [live, Keeper.step, Keeper.stepWithGuard, Keeper.reply] at active
   | live image =>
       rw [live] at active
-      obtain ⟨quiet, _, _, _, _, idle, kept, inactive⟩ :=
+      obtain ⟨quiet, _, _, _, _, idle, _, kept, inactive⟩ :=
         (Keeper.writer_promise_active_iff image b ms d.message.context writer).mp active
       refine ⟨quiet, idle, ?_, ?_⟩
       · have result : d.after = (Keeper.step life d.message.request d.message.context).1 :=

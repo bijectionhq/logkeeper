@@ -114,7 +114,7 @@ def GuardAdmits (promised : Option Ballot) (b : Ballot) (guard : Guard)
   promised = none ∨ promised = some b ∨
     match b.tenure, guard with
     | .writer, .none => True
-    | .writer, .quiet ms => ms ≤ idleMs
+    | .writer, .quiet ms => ms ≤ idleMs ∨ quietMs ≤ idleMs
     | .custody, _ => quietMs ≤ idleMs
 
 instance (promised : Option Ballot) (b : Ballot) (guard : Guard) (idleMs quietMs : Nat) :

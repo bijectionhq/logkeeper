@@ -284,6 +284,26 @@ fn names(ensemble: &[(Member, Zone)], member: Member) -> bool {
     false
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
+    exists|i: int| 0 <= i < ensemble@.len() && (#[trigger] ensemble@[i]).0.keeper.0 == keeper.0
+)))]
+fn names_keeper(ensemble: &[(Member, Zone)], keeper: KeeperId) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= ensemble.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] ensemble@[j]).0.keeper.0 != keeper.0,
+        decreases ensemble.len() - i,
+    ))]
+    while i < ensemble.len() {
+        if ensemble[i].0.keeper.0 == keeper.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
     pub open spec fn spec_same_ballot(left: Ballot, right: Ballot) -> bool {
@@ -1000,7 +1020,8 @@ mod rules {
                         out == spec_ballot_refusal(state, b, ctx)
                     } else {
                         match (log.prefix_at(state, log.history().len() as u64, state.floor), log.links_after(state.cut, LinkIndex(0))) {
-                            (Some((prefix, _)), Some((links, committed))) if !spec_member(ctx, prefix.ensemble) =>
+                            (Some((prefix, _)), Some((links, committed))) if !(exists|i: int|
+                                0 <= i < prefix.ensemble.len() && (#[trigger] prefix.ensemble[i]).0.keeper.0 == ctx.keeper.0) =>
                                 out.1 is Departed && !out.2 && match out.0 {
                                     Delta::Depart { promised, chain } => promised == b && chain.links@ == links
                                         && chain.committed_links.0 == committed,
@@ -1226,7 +1247,7 @@ mod rules {
                 if !discard_admits(
                     b,
                     state.promised,
-                    names(&accepted.ensemble, ctx.member()),
+                    names_keeper(&accepted.ensemble, ctx.keeper),
                     ctx,
                 ) {
                     return unchanged(KReply::InvalidLink);
@@ -2751,6 +2772,20 @@ mod transition {
             let names_self = &log[..2];
             assert_eq!(
                 step(&current, names_self, KRequest::Discard { b }, writer).1,
+                KReply::InvalidLink
+            );
+            let former_history_key = Ctx {
+                key: [99; 32],
+                ..writer
+            };
+            assert_eq!(
+                step(
+                    &current,
+                    names_self,
+                    KRequest::Discard { b },
+                    former_history_key,
+                )
+                .1,
                 KReply::InvalidLink
             );
         }
