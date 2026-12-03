@@ -56,7 +56,7 @@ As IDEAL §12, which is enforced in code. In this file:
 | Operation | Act | Cost |
 | --- | --- | --- |
 | Write | `append` | 1 keeper round trip |
-| Fresh read | `query` the segment | 1 keeper round trip, shared by concurrent reads |
+| Fresh read | `query` the segment | 1 keeper round trip, shared by concurrent reads. A read may join only a query round **sent after that read was invoked**; reusing earlier responses breaks T2(i) (TLA+, 16 steps) |
 | Wake | genesis, then CAS | 1 keeper round trip + 1 conditional put. Floor about 10–30 ms (**a measurement**, not a gate) |
 | Park, planned move, failover, keeper loss, drop | `seal(next)` | 1 keeper round trip (fence) + 1 conditional put, plus a flush for park and pool move |
 | Restore | `append(Restored)` (hot) or CAS to a catalog-only root (cold) | 1 keeper round trip, or 1 conditional put |
@@ -580,7 +580,7 @@ Edge before root; retirements before listing edges; pending edges block GC; tenu
 **Statement.** For each database:
 - (a) every acknowledged record `(S, p)` is in `history`: `S` is in `chain` and `p ≤ E(S)`, or `S` is the current head's segment;
 - (b) `history` is a single sequence: no two segments of `chain` share a position;
-- (c) at any time, records can commit on at most one segment of the database, namely the current `Hot` head's segment.
+- (c) no record accepted by a keeper after that keeper's fence counts toward the record's commit, and every record committed on a sealed segment `S` is at or below `E(S)`. (A record *can* still commit on a fenced segment, after the successor's CAS, from unfenced members; it is then `≤ E`, so it is in `history`. Do not test that a writer cannot ack after a quorum fence.)
 
 **Premises:** L1 (keepers admit appends only from `genesis.writer`, and never after `fenced`); L2 (`A-obj-cas`); S2 (fence at a quorum, recover, re-replicate, before CAS); S5 to S7 (`base = E + 1`, `through = E`); the writer rule (no append before the writer's own CAS); quorum intersection (any two 2-of-3 subsets meet).
 
@@ -589,7 +589,8 @@ Edge before root; retirements before listing edges; pending edges block GC; tenu
 2. **Each `E` is fixed once:** it is written into the next head value. Re-replication puts `(base .. E]` on a quorum before the CAS, so the successor can read it.
 3. **(a):** an acknowledged `(S, p)` is accepted by a quorum `A`. The seal that replaced `S` fenced a quorum `F`; `A ∩ F ≠ ∅`, and that keeper accepted `p` before it was fenced (a fenced keeper accepts nothing), so `max accepted over F ≥ p`, so `E ≥ p`.
 4. **(b):** `base(S′) = E(S) + 1` (S5), and a `Cold` root has `through = E` (S6). Positions are written once per segment.
-5. **(c):** a segment that is not the head's has been fenced at a quorum (S2), or is a loser's segment, which its writer never appended to (the writer rule). A commit needs a quorum, which meets every fenced quorum, so no record can commit on a fenced segment.
+5. **(c):** a fenced keeper accepts nothing more, so only records it accepted before its fence count. Any record committed on `S` was accepted by a quorum `A`; the seal's fence certificate covers a quorum `F`; `A ∩ F` holds a keeper that accepted it before fencing, so its signed `accepted ≥ p`, and `E = max accepted over F ≥ p`. Counterexample to the stronger claim: `k1` fenced; `k2` accepts 1, then fenced; `k3` accepts 1; position 1 is on `{k2, k3}` and may be acked after the CAS, safely, as `E ≥ 1`.
+6. **Fence certificate (TLA+ gap, 14 steps without it).** Batch seals do not protect `E`: a buggy fencer could record `E` below a fenced keeper's `accepted` and CAS `Cold`/`End`, losing an ack. Each keeper signs its `Fenced{segment, accepted, chain at accepted}` reply with its keeper key; every seal's next value (Hot genesis, `Cold`, `End`, `adopt`) carries a quorum of signed replies, and `E` (or `through`) must equal their max `accepted`, with the chain matching. The successor writer, history-proof verifiers and the pool-move receiver check it. Declared loss carries a minority certificate plus evidence.
 
 **Declared loss** is the one CAS without S2. T1 holds through it only under its precondition: the lost members are destroyed, so `S` can never again reach a quorum.
 
