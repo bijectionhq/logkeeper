@@ -316,6 +316,29 @@ theorem reported_fence_requires_known_seal (state : State Payload) (promise : Ba
     · simp at reported
   exact List.any_eq_true.mp witnessed
 
+theorem reported_activity_witness (state : State Payload) (quietMs : Nat)
+    (reported : report state = some (.active quietMs)) :
+    ∃ ensemble ∈ required state, ∃ keeper ∈ Outcome.keepers ensemble,
+      votes state keeper = some (.active quietMs) := by
+  have classified : Outcome.classify state.ballot (required state) (votes state) false = .active quietMs := by
+    cases phase : state.phase <;> simp only [report, phase] at reported
+    · split at reported
+      · simp at reported
+      · split at reported
+        · split at reported <;> simp at reported
+        · rename_i duration actual
+          cases reported
+          exact actual
+        · simp at reported
+        · split at reported <;> simp at reported
+    · simp at reported
+    · simp at reported
+  have evidence := Outcome.definite_requires_quorum state.ballot (required state) (votes state) false
+  rw [classified] at evidence
+  obtain ⟨ensemble, named, _, duration⟩ := evidence
+  obtain ⟨keeper, member, voted⟩ := Outcome.activity_duration_witness duration
+  exact ⟨ensemble, named, keeper, member, voted⟩
+
 #print axioms winner_rank_maximal
 #print axioms seal_needs_majorities
 #print axioms contact_carries_guard

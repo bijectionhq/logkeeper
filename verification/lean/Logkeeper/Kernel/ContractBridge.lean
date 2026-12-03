@@ -1219,6 +1219,112 @@ theorem attributed_tape_windows (x : Logkeeper.Contract.Observed)
   have started := ordered_tape_bounds tape monotone (fun frame _ => Nat.zero_le frame.point) invoked
   exact fun frame member => ⟨started frame member, invoked frame member, returned frame member⟩
 
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem frame_adopted_is_effective {x : Logkeeper.Contract.Observed}
+    {frame : Logkeeper.Contract.KernelFrame} (adopted : frame.Adopted x) : frame.Effective := by
+  unfold Logkeeper.Contract.KernelFrame.Adopted Logkeeper.Contract.adopted at adopted
+  split at adopted
+  · contradiction
+  · rename_i epoch traced
+    split at adopted
+    · rename_i eligible
+      have uncertain := (Bool.and_eq_true_iff.mp
+        (Bool.and_eq_true_iff.mp eligible).1).1
+      cases request : frame.work.call.op with
+      | obs observation => simp [Logkeeper.Contract.Call.adoptionEpoch, request] at traced
+      | «mut» mutation =>
+        cases result : frame.work.call.result <;>
+          simp [Logkeeper.Contract.KernelFrame.Effective, request, result, Logkeeper.Contract.Response.unknown]
+        simpa [result, Logkeeper.Contract.Response.unknown] using uncertain
+    · contradiction
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem frame_action_cases {x : Logkeeper.Contract.Observed} {frame : Logkeeper.Contract.KernelFrame}
+    (used : frame.after.state ∈ Logkeeper.Contract.actions x.limits x.calls
+      frame.before.state frame.work.call frame.atom) :
+    frame.Ordinary x ∨ (frame.Effective ∧ frame.Adopted x) := by
+  unfold Logkeeper.Contract.actions at used
+  rcases List.mem_append.mp used with ordinary | adoption
+  · apply Or.inl
+    cases pending : frame.before.state.adoptingBefore with
+    | none =>
+      refine ⟨?_, by simp [pending]⟩
+      simpa only [pending, Option.mem_toList] using ordinary
+    | some lower =>
+      simp only [pending, Option.mem_toList] at ordinary
+      split at ordinary
+      · rename_i higher
+        obtain ⟨admissible, closed⟩ := Option.filter_eq_some_iff.mp ordinary
+        refine ⟨admissible, ?_⟩
+        intro earlier exactEarlier
+        have same := Option.some.inj (pending.symm.trans exactEarlier)
+        subst earlier
+        exact ⟨higher, Option.isNone_iff_eq_none.mp closed⟩
+      · contradiction
+  · have applied : frame.Adopted x := Option.mem_toList.mp adoption
+    exact .inr ⟨frame_adopted_is_effective applied, applied⟩
+
+noncomputable def projectTimelineCut {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn) (cut : Nat × Nat) :
+    Logkeeper.Contract.Stream :=
+  if !createdAt cut then .absent
+  else if inside : cut.1 < timeline.stop then
+    .live (projectLive (abs (timeline.state (cut.1 + 1))) (timeline.eventCut cut.1 cut.2 inside) (floorAt cut))
+  else
+    .live (projectLive (abs (timeline.state timeline.stop)) (timeline.tipAt timeline.stop (Nat.le_refl _)) (floorAt cut))
+
+/-- A replayed public tape uses cuts of the actual driver execution.
+Every action is checked only at its attributed cut. -/
+noncomputable def kernel_laws_of_replayed_execution {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) (x : Logkeeper.Contract.Observed)
+    (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn)
+    {cuts : List AttributedCut} {frames : List Logkeeper.Contract.KernelFrame} {final : Logkeeper.Contract.Node}
+    (replayed : replayAttributed (Logkeeper.Contract.initial x.limits x.calls) cuts = some (frames, final))
+    (wellFormed : Logkeeper.Contract.wellFormed x.calls = true) (complete : final.finished = true)
+    (ordered : frames.Pairwise (fun left right =>
+      left.point < right.point ∨ (left.point = right.point ∧ left.ordinal < right.ordinal)))
+    (projected : ∀ frame ∈ frames, frame.after.state.stream =
+      projectTimelineCut timeline createdAt floorAt (frame.point, frame.ordinal))
+    (finalProjected : final.state.stream = projectTimelineCut timeline createdAt floorAt (timeline.stop, 0))
+    (invoked : ∀ frame ∈ frames, frame.work.call.invocation ≤ frame.point)
+    (returned : ∀ frame ∈ frames, frame.work.call.result.unknown = false →
+      frame.point ≤ frame.work.call.response)
+    (matched : ∀ frame ∈ frames, frame.after.state ∈ Logkeeper.Contract.actions x.limits x.calls
+      frame.before.state frame.work.call frame.atom)
+    (hint : ∀ call ∈ x.calls, ∀ m e, call.op = .mut m → m.epoch = some e →
+      Logkeeper.Contract.fenceHint x.calls call e = true) : Logkeeper.Contract.KernelLaws x := by
+  let atCut := projectTimelineCut timeline createdAt floorAt
+  have tape := replay_attributed_tape replayed
+  refine {
+    committed := fun cut => (atCut cut).log
+    floorAt := fun cut => (atCut cut).floor
+    sealAt := fun cut => (atCut cut).sealed
+    endAt := fun cut => (atCut cut).ended
+    frames, final, wellFormed, tape
+    coversCalls := complete
+    chronological := ordered
+    cut := ?_
+    finalCut := (timeline.stop, 0)
+    finalProjection := ?_
+    okWithin := attributed_tape_windows x tape ordered invoked returned
+    holderOrAdopted := ?_
+    definite := ?_
+    fenceHint := hint
+    shadow := ?_ }
+  · intro frame member
+    rw [projected frame member]
+    exact ⟨rfl, rfl, rfl, rfl⟩
+  · rw [finalProjected]
+    exact ⟨rfl, rfl, rfl, rfl⟩
+  · intro frame member _
+    exact (frame_action_cases (matched frame member)).imp_right And.right
+  · intro frame member ⟨mutation, reason, operation, result, certain⟩
+    refine (frame_action_cases (matched frame member)).resolve_right fun ⟨effective, _⟩ => ?_
+    simp [Logkeeper.Contract.KernelFrame.Effective, operation, result, certain] at effective
+  · intro frame member ⟨observation, operation⟩
+    refine (frame_action_cases (matched frame member)).resolve_right fun ⟨effective, _⟩ => ?_
+    simp [Logkeeper.Contract.KernelFrame.Effective, operation] at effective
+
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) :
@@ -1752,6 +1858,33 @@ theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Obs
   simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Response.unknown,
     Logkeeper.Contract.Mut.epoch, Logkeeper.Contract.fenceHint, Logkeeper.Contract.guarded, inert,
     projection, guard]
+
+/-- The reported interval is taken from a real keeper vote. Confirmation
+determines whether the guarded Writer may expose that refusal at this cut. -/
+theorem projected_reported_writer_activity_ordinary [PayloadSize Logkeeper.Contract.Bytes]
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} {machine : Seal.State Logkeeper.Contract.Bytes}
+    (reached : Reachable g s) (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (live : Logkeeper.Contract.Live) (requested quietMs : Nat) (view : Observe.View)
+    (writer : machine.ballot.tenure = .writer) (policy : machine.guard = .quiet requested)
+    (reported : Seal.report machine = some (.active quietMs))
+    (receipts : ∀ keeper, Seal.votes machine keeper = some (.active quietMs) →
+      ∃ d ∈ s.delivered, d.message.context.keeper = keeper ∧
+        d.message.request = .promise machine.ballot machine.guard ∧ d.answer = .active quietMs)
+    (projection : frame.before.state.stream = .live live) (authorized : frame.work.call.session.mayWrite = true)
+    (authority : view.epoch = live.sealed.map Prod.fst)
+    (op : frame.work.call.op = .mut (.seal machine.ballot.epoch (.quiet requested)))
+    (resolved : resolveConfirmedWriterActivity machine.ballot.epoch quietMs (some view) = .err (.active quietMs))
+    (returned : frame.work.call.result = .err (.active quietMs))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  obtain ⟨_, _, keeper, _, voted⟩ := Seal.reported_activity_witness machine quietMs reported
+  obtain ⟨delivery, recorded, _, sent, answer⟩ := receipts keeper voted
+  rw [policy] at sent
+  obtain ⟨same, idle, _, _⟩ := writer_active_delivery reached recorded writer sent answer
+  subst quietMs
+  exact projected_confirmed_writer_activity_ordinary x frame live machine.ballot.epoch requested view
+    projection authorized (Nat.lt_of_le_of_lt (Nat.zero_le _) idle) authority op resolved returned whole inert
+    outsideAdoption
 
 private theorem projected_trim_success (limits : Logkeeper.Contract.Limits) (session : Logkeeper.Contract.Session)
     (live : Logkeeper.Contract.Live) (ballot : Ballot) (through : Lsn)
