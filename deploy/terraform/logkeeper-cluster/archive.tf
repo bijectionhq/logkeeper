@@ -66,10 +66,10 @@ resource "aws_s3_bucket_policy" "archive" {
         Condition = { StringNotEquals = { "s3:if-none-match" = "*" } }
       },
       {
-        Sid       = "KeepHistory"
-        Effect    = "Deny"
-        Principal = "*"
-        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Sid         = "KeepHistory"
+        Effect      = "Deny"
+        Principal   = "*"
+        Action      = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
         NotResource = "${local.archive_arn}/archive/*/*/records/*"
       },
       {

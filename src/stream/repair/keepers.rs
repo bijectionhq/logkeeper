@@ -19,7 +19,7 @@ use crate::stream::kwire::{CopyStatus, KReply, KRequest, LIST_MAX, Refusal, Repl
 
 use super::plan::{Listed, Probe};
 
-/// The bound on every keeper call made by the pool manager and custodian.
+/// The bound on every keeper call the reconciler makes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn call(transport: &dyn Transport, keeper: KeeperId, request: Request) -> Option<Reply> {
@@ -29,24 +29,38 @@ async fn call(transport: &dyn Transport, keeper: KeeperId, request: Request) -> 
     }
 }
 
-/// Keeper-wide liveness, shared by the pool manager (which probes) and the
-/// custodian (which reads). One entry per keeper, never per stream.
+/// Keeper-wide liveness, shared by the roster class (which probes) and the
+/// custody, deploy and drill classes (which read). One entry per keeper,
+/// never per stream. Hints only.
 #[derive(Default)]
 pub(crate) struct Health {
     silent_since: Mutex<BTreeMap<KeeperId, Instant>>,
+    answering_since: Mutex<BTreeMap<KeeperId, Instant>>,
     overloaded: Mutex<BTreeSet<KeeperId>>,
 }
 
 impl Health {
     pub(crate) fn answered(&self, keeper: KeeperId) {
         self.silent_since.lock().remove(&keeper);
+        self.answering_since
+            .lock()
+            .entry(keeper)
+            .or_insert_with(Instant::now);
     }
 
     pub(crate) fn unanswered(&self, keeper: KeeperId) {
+        self.answering_since.lock().remove(&keeper);
         self.silent_since
             .lock()
             .entry(keeper)
             .or_insert_with(Instant::now);
+    }
+
+    /// How long `keeper` has answered every probe; 0 when it does not.
+    pub(crate) fn answering_for_ms(&self, keeper: KeeperId) -> u64 {
+        self.answering_since.lock().get(&keeper).map_or(0, |since| {
+            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
     }
 
     pub(crate) fn silent_for_ms(&self, keeper: KeeperId) -> u64 {
@@ -58,6 +72,7 @@ impl Health {
     /// Forget keepers that are no longer in the pool.
     pub(crate) fn retain(&self, keepers: &BTreeSet<KeeperId>) {
         self.silent_since.lock().retain(|keeper, _| keepers.contains(keeper));
+        self.answering_since.lock().retain(|keeper, _| keepers.contains(keeper));
         self.overloaded.lock().retain(|keeper| keepers.contains(keeper));
     }
 

@@ -3,8 +3,9 @@
 //!
 //! Membership never changes inside a segment (SPEC §5.3). Every placement
 //! decision here produces the ensemble of a *successor* segment, which a
-//! writer or the custodian installs with `StartExtend`. Everything in this
-//! file is pure and deterministic: no I/O, clocks or randomness.
+//! holder or the reconciler's custody class installs with `Extend`.
+//! Everything in this file is pure and deterministic: no I/O, clocks or
+//! randomness.
 //!
 //! **Layout (OD-SP4, IMPLEMENTATION I10).** An ensemble of `n` voters holds
 //! at most `zone_cap(n) = n / 2` members per zone, which is exactly what
@@ -192,7 +193,7 @@ pub(crate) enum MemberStatus {
     Retired,
     /// The roster names the keeper with a different key than the segment.
     Rekeyed,
-    /// The keeper breaches a per-keeper limit; only the custodian sets this.
+    /// The keeper breaches a per-keeper limit; only the custody class sets this.
     Overloaded,
 }
 

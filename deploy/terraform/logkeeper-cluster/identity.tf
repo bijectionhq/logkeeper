@@ -1,10 +1,14 @@
 # Certificates name {node, cell, pool, role} and never a database
-# (SPEC §10, IMPLEMENTATION §2.5):
+# (SPEC P6, IMPLEMENTATION §2.5):
 #   urn:logkeeper:node:<uuid>  urn:logkeeper:cell:<cell>
-#   urn:logkeeper:pool:<pool>  urn:logkeeper:role:<node|pool|repairer|keeper>
-#   urn:logkeeper:journal:<032x>  (pool role only)
-# Keepers and the pool manager mint their own keys and request their own
-# certificates. Keys never leave the machine that uses them.
+#   urn:logkeeper:pool:<pool>  urn:logkeeper:role:<node|steward|repairer|keeper>
+#   urn:logkeeper:journal:<032x>  (steward role only)
+# The steward role (OD-SP11) is the reconciler's: Custody claims on any
+# segment of its cell, with scope-preserving extends only; Writer claims on
+# its journal's own log (roster records); floors and forgetting. It never
+# appends data or changes a scope. Keepers and the reconciler mint their own
+# keys and request their own certificates. Keys never leave the machine
+# that uses them.
 
 locals {
   # Server and client authentication: keepers serve and call each other.
@@ -13,7 +17,9 @@ locals {
     signing_algorithm = var.pki.signing_algorithm
     template_arn      = "arn:${local.partition}:acm-pca:::template/EndEntityCertificate/V1"
   }
-  pool_pki = merge(local.keeper_pki, {
+  # Client authentication only: the reconciler calls keepers and serves
+  # nothing but its metrics.
+  steward_pki = merge(local.keeper_pki, {
     template_arn = "arn:${local.partition}:acm-pca:::template/EndEntityClientAuthCertificate/V1"
   })
 }
@@ -53,14 +59,22 @@ resource "aws_iam_role_policy" "keeper" {
         Resource = var.pki.ca_arn
       },
       {
-        # A keeper publishes the identity it minted on its disk, and nothing else.
+        # A keeper publishes the identity it minted on its disk and the
+        # binary its host last started, and nothing else.
         Effect   = "Allow"
         Action   = "ec2:CreateTags"
         Resource = "arn:${local.partition}:ec2:${local.region}:${local.account}:instance/*"
         Condition = {
-          StringEquals             = { "aws:ResourceTag/LogkeeperJournal" = var.journal.id }
-          "ForAllValues:StringEquals" = { "aws:TagKeys" = ["LogkeeperId"] }
+          StringEquals                = { "aws:ResourceTag/LogkeeperJournal" = var.journal.id }
+          "ForAllValues:StringEquals" = { "aws:TagKeys" = ["LogkeeperId", "LogkeeperRunning"] }
         }
+      },
+      {
+        # The host reads its pin (set by the reconciler's deploy class) and
+        # the target binary; it never writes either.
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = [aws_ssm_parameter.keeper_image.arn, "${local.pins_arn}/*"]
       },
       {
         Effect = "Allow"

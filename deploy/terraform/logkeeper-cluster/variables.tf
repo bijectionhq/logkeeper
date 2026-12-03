@@ -58,7 +58,7 @@ variable "private_subnet_ids" {
 
 variable "keepers_per_zone" {
   description = <<-EOT
-    Bounds of each zone's group. The pool manager sets the desired count
+    Bounds of each zone's group. The reconciler's roster class sets the desired count
     inside them. `min` must exceed the per-zone cap of an ensemble (1 for
     data journals, 2 for the anchor journal) so a lost keeper always has a
     replacement in its zone.
@@ -87,7 +87,7 @@ variable "discovery" {
 }
 
 variable "client_security_group_ids" {
-  description = "Security groups permitted to connect to TCP 5448: nodes and workers of the cell's pools, the pool manager and repairers."
+  description = "Security groups permitted to connect to TCP 5448: nodes and workers of the cell's pools, the reconciler and repairers."
   type        = set(string)
 
   validation {
@@ -113,7 +113,7 @@ variable "image_repository_name" {
 }
 
 variable "image_digest" {
-  description = "Immutable Logkeeper multi-platform image index digest shared by every keeper in the pool."
+  description = "Immutable Logkeeper multi-platform image index digest every keeper of the pool converges to. A change rolls keepers in place, one at a time, through the reconciler's deploy class; no instance is replaced."
   type        = string
 
   validation {
@@ -163,37 +163,64 @@ variable "limits" {
   }
 }
 
-variable "pool_manager" {
+variable "reconciler" {
   description = <<-EOT
-    The journal's pool manager and custodian (`logkeeper pool`), one ECS
-    service with desired count 1 (more is safe: custody claims fence each
-    other). `image` is the digest-pinned pool image built from
-    deploy/pool/Dockerfile. The segment watermarks are per keeper.
+    The journal's Logkeeper reconciler (`logkeeper reconcile`, SPEC §5.11):
+    classes roster, custody, deploy and drill, run by `replicas` ECS tasks
+    without election (every act is safe to duplicate; custody and drill work
+    is partitioned among the running tasks). `image` is the digest-pinned
+    reconcile image built from deploy/reconcile/Dockerfile. The segment
+    watermarks are per keeper. Each class has its own token bucket.
   EOT
   type = object({
     cluster_arn        = string
     subnet_ids         = list(string)
     security_group_ids = set(string)
     image              = string
+    replicas           = optional(number, 2)
     cpu                = optional(number, 512)
     memory             = optional(number, 1024)
     silent_after_secs  = optional(number, 60)
     segments_high      = optional(number, 200000)
     segments_low       = optional(number, 150000)
     segments_target    = optional(number, 100000)
-    extends_per_sec    = optional(number, 200)
+    snapshot_every     = optional(number, 1024)
+    deploy_settle_secs = optional(number, 120)
+    drill_period_secs  = optional(number, 3600)
+    drill_per_round    = optional(number, 4)
+    budgets = optional(object({
+      roster_per_sec  = optional(number, 20)
+      roster_burst    = optional(number, 100)
+      custody_per_sec = optional(number, 200)
+      custody_burst   = optional(number, 200)
+      deploy_per_sec  = optional(number, 0.0166667)
+      drill_per_sec   = optional(number, 0.1)
+      drill_burst     = optional(number, 8)
+    }), {})
   })
 
   validation {
-    condition     = can(regex("@sha256:[0-9a-f]{64}$", var.pool_manager.image))
-    error_message = "Pin the pool image by digest."
+    condition     = can(regex("@sha256:[0-9a-f]{64}$", var.reconciler.image))
+    error_message = "Pin the reconcile image by digest."
+  }
+
+  validation {
+    condition     = var.reconciler.replicas >= 2
+    error_message = "Run at least two reconciler replicas (SPEC §6.1)."
   }
 
   validation {
     condition = (
-      var.pool_manager.segments_target <= var.pool_manager.segments_low &&
-      var.pool_manager.segments_low < var.pool_manager.segments_high
+      var.reconciler.segments_target <= var.reconciler.segments_low &&
+      var.reconciler.segments_low < var.reconciler.segments_high
     )
     error_message = "Use segments_target <= segments_low < segments_high."
+  }
+
+  validation {
+    condition = alltrue([
+      for rate in values(var.reconciler.budgets) : rate > 0
+    ]) && var.reconciler.snapshot_every > 0 && var.reconciler.drill_period_secs > 0
+    error_message = "Every budget, snapshot_every and drill_period_secs must be positive."
   }
 }

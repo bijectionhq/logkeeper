@@ -3,8 +3,9 @@
 The module deploys one journal's keeper pool in the caller's VPC: one Auto
 Scaling group per availability zone over at least three zones, keepers on
 EC2 NVMe instance store, a Cloud Map service under the region's
-`keepers.<region>.internal` namespace, the journal's pool manager on ECS, and
-(once per region) the archive bucket. A region runs one module instance per
+`keepers.<region>.internal` namespace, the journal's Logkeeper reconciler on
+ECS (`logkeeper reconcile`, two or more replicas), and (once per region) the
+archive bucket. A region runs one module instance per
 cell data journal and one for the region anchor journal.
 
 | Journal kind (`journal.kind`) | Voters per segment | Most per zone | Streams |
@@ -16,9 +17,18 @@ The module exports this as `placement` (and both kinds as
 `placement_profiles`). Logkeeper fills in each segment's ensemble from the
 roster; RTDB never chooses keepers.
 
-Nothing in normal operation needs an operator: the pool manager enrolls new
-keepers, retires and drains leaving ones, replaces lost ones and sheds load
-off overloaded ones by extending segments (SPEC §5.6). The operator
+Nothing in normal operation needs an operator. The reconciler (SPEC §5.11,
+OD-SP10) runs four classes, each with its own token bucket:
+
+| Class | What it does |
+| --- | --- |
+| `roster` | Enrolls new keepers, retires and drains leaving ones, replaces lost ones, sets each zone's desired count, and snapshots the journal's roster |
+| `custody` | Under its steward certificate: `claim(Custody)` → `extend` onto healthy keepers with both scopes unchanged → `release`, for every log that names a lost, retired or overloaded keeper |
+| `deploy` | Rolls the keeper binary in place, one keeper at a time |
+| `drill` | Verifies sampled archive slices, and runs seal-and-extend drills on idle, released logs |
+
+Replicas run without election: every act is safe to duplicate, and custody
+and drill work is partitioned among the running tasks. The operator
 bootstraps each journal once.
 
 ## Build the image
@@ -43,13 +53,13 @@ Each platform image executes the staged binary during assembly and requires its 
 The image test also compares the revision reported by each packaged executable with its image label.
 Use a Docker image store with multi-platform support and build runners that can execute both architectures, using emulation if needed. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
 
-Build the pool manager image from the same context, with `deploy/pool/fleet.sh`, `deploy/pool/entrypoint.sh` and `deploy/terraform/logkeeper-cluster/pki.sh` copied into it, and pin its digest in `pool_manager.image`:
+Build the reconcile image from the same context, with `deploy/reconcile/fleet.sh`, `deploy/reconcile/entrypoint.sh` and `deploy/terraform/logkeeper-cluster/pki.sh` copied into it, and pin its digest in `reconciler.image`:
 
 ```sh
-cp deploy/pool/fleet.sh deploy/pool/entrypoint.sh deploy/terraform/logkeeper-cluster/pki.sh "$context"
+cp deploy/reconcile/fleet.sh deploy/reconcile/entrypoint.sh deploy/terraform/logkeeper-cluster/pki.sh "$context"
 docker buildx build --platform linux/arm64,linux/amd64 \
   --build-arg "LOGKEEPER_REVISION=$(cat "$context/revision")" \
-  -f deploy/pool/Dockerfile -t "$POOL_IMAGE" --push "$context"
+  -f deploy/reconcile/Dockerfile -t "$RECONCILE_IMAGE" --push "$context"
 ```
 
 After both variants pass, set `RELEASE_IMAGE` to the tagged image in Logkeeper's private ECR repository in the module's region and account, and authenticate Docker to that registry.
@@ -68,16 +78,21 @@ Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Diges
 
 Certificates name a node, its cell and pool, and its role, never a database:
 `urn:logkeeper:node:<uuid>`, `urn:logkeeper:cell:<cell>`,
-`urn:logkeeper:pool:<pool>`, `urn:logkeeper:role:<node|pool|repairer|keeper>`,
-and for the `pool` role `urn:logkeeper:journal:<032x>`.
+`urn:logkeeper:pool:<pool>`, `urn:logkeeper:role:<node|steward|repairer|keeper>`,
+and for the `steward` role `urn:logkeeper:journal:<032x>`.
 
 - **Keepers** mint their UUID, TLS key and Ed25519 history key on their
   instance store at first boot, issue their own certificate from the region's
   Private CA (template `EndEntityCertificate/V1`: they serve and call each
   other), and tag their instance `LogkeeperId=<uuid>`. Keys never leave the
   disk. A lost disk is a new keeper.
-- **The pool manager** issues itself a `pool` certificate for its journal at
-  every start (`deploy/pool/entrypoint.sh`).
+- **The reconciler** issues itself a `steward` certificate (OD-SP11) for its
+  cell, the keeper pool and its journal at every start
+  (`deploy/reconcile/entrypoint.sh`). Keepers admit it for `Custody` claims
+  on the cell's segments, whose extends must keep both scopes; for `Writer`
+  claims on the journal's own log (roster records and snapshots); and for
+  `RaiseCreateFloor` and `Forget`. It never appends data or changes a scope:
+  a compromised steward can fence parked logs of its cell, nothing more.
 - **Nodes and workers** get certificates from their cell's issuer (SPEC §10),
   outside this module. Keepers admit them by the `writer_scope` and
   `reader_scope` in each segment's genesis; there are no allowlists.
@@ -95,21 +110,21 @@ module "data_journal" {
   keepers_per_zone  = { min = 3, max = 64 }       # min must exceed the zone cap
   discovery         = { namespace_id = aws_service_discovery_private_dns_namespace.keepers.id,
                         namespace_name = "keepers.${var.region}.internal" }
-  client_security_group_ids = [var.node_sg, var.pool_sg]
+  client_security_group_ids = [var.node_sg, var.reconcile_sg]
   ami_id            = var.al2023_ami
   image_repository_name = "logkeeper"
   image_digest      = var.keeper_digest
   pki               = var.region_pki
   archive_bucket    = { name = "logkeeper-archive-${var.region}", create = false }
-  pool_manager      = { cluster_arn = var.ecs_cluster, subnet_ids = var.pool_subnets,
-                        security_group_ids = [var.pool_sg], image = var.pool_image }
+  reconciler        = { cluster_arn = var.ecs_cluster, subnet_ids = var.reconcile_subnets,
+                        security_group_ids = [var.reconcile_sg], image = var.reconcile_image }
 }
 ```
 
 ## Initialize a journal
 
 Once the groups have launched their first keepers (the launch hooks hold them
-in `Pending:Wait` until the pool manager completes them), bootstrap the
+in `Pending:Wait` until the reconciler completes them), bootstrap the
 journal with an operator role that has `journal_init.initializer_policy_arn`:
 
 ```sh
@@ -121,56 +136,88 @@ terraform apply -refresh-only
 The script picks `voters` keepers that published their identity, spread one
 per zone before any zone gets a second and never more than the cap (1/1/1 or
 2/2/1), registers them in discovery and runs `logkeeper journal init` with a
-`pool` certificate. It publishes the anchor to SSM, and for the anchor
+`steward` certificate. It publishes the anchor to SSM, and for the anchor
 journal into the region's anchor set (`/logkeeper/<region>/anchors/<journal>`).
 Keep the bootstrap directory until the anchor is published; rerunning with
 it resumes.
 
 ## Keeper lifecycle
 
-The pool manager (`logkeeper pool`) reconciles every `tick_secs` and on every
-lifecycle notice:
+The reconciler (`logkeeper reconcile`) observes, plans and acts every
+`tick_secs` and on every lifecycle notice. Its `roster` class:
 
-- **Launch.** It registers the keeper's address under its UUID, checks its
+- **Launch.** Registers the keeper's address under its UUID, checks its
   possession of its keys, appends `Enroll` and completes the launch hook. A
   failed possession check abandons the launch. New segments find the keeper
   through placement; nothing moves to it.
-- **Scale-out and scale-in.** It sets each zone's desired count from the
-  zone's live segments per keeper (`segments_target`), within
-  `keepers_per_zone`. To shrink, it retires the least-loaded keeper of the
-  zone; one drain per zone at a time.
-- **Drain.** It appends `Retire`, raises the keeper's `create_floor` past it,
-  and the custodian extends every segment that names the keeper onto healthy
-  keepers at once, rate-limited (`extends_per_sec`). Live writers extend their
-  own segments. Once every copy on the keeper is gone or forgotten, it
+- **Scale-out and scale-in.** Sets each zone's desired count from the zone's
+  live segments per keeper (`segments_target`), within `keepers_per_zone`.
+  To shrink, it retires the least-loaded keeper of the zone; one drain per
+  zone at a time. It is the only decider of the keeper count.
+- **Drain.** Appends `Retire` and raises the keeper's `create_floor` past it;
+  the `custody` class extends every log that names the keeper onto healthy
+  keepers, behind live segments at the custody budget. Live holders extend
+  their own logs. Once every copy on the keeper is gone or forgotten, it
   deregisters and terminates the instance. Every keeper is protected from
   scale-in, so nothing else terminates an undrained keeper.
 - **Loss.** A keeper silent for `silent_after_secs` is retired, swept the same
-  way and its instance replaced by a new identity. Data acknowledged on its
-  segments survives on the other members and, below the archive cut, in the
-  archive.
+  way and its instance replaced by a new identity. Each surviving keeper
+  enumerates its own copies that name the lost one; parked logs are released,
+  so the steward's claim is granted at once. Data acknowledged on the lost
+  keeper's segments survives on the other members and, below the archive
+  cut, in the archive.
 - **Breach.** A keeper above `segments_high` live segments sheds idle
   segments down to `segments_low`. Nothing else moves a segment.
+- **Roster snapshot.** Every `snapshot_every` roster records, it extends the
+  journal's own log onto the same members and appends the folded roster as
+  the new segment's first record, so roster readers fold from there instead
+  of from position 1. Nothing is trimmed.
 
-## Replace a release
+## Roll a keeper release
 
-Publish a new image digest and apply: the launch template changes, and new
-keepers use it. Roll the pool by retiring old keepers a few at a time (the
-pool manager drains each before terminating it); new keepers launch with the
-new release. Same-format releases may instead restart in place.
+Publish a new image digest and apply. Only the SSM parameter
+`keeper_image_parameter` changes: the launch template, and so every instance,
+stays as it is. The reconciler's `deploy` class then rolls the pool in place:
+
+1. It waits until every serving keeper runs what it is pinned to and has
+   answered for `deploy_settle_secs`.
+2. It picks the first keeper behind the target, zone by zone, whose live
+   copies all have their other voters answering and enrolled, and writes its
+   pin (`<pins path>/<instance id>`).
+3. The host's `logkeeper-pin.timer` sees the pin, pulls the image and
+   restarts the keeper process in place. Its identity, keys and data are on
+   the instance store and survive the restart. The host tags the instance
+   `LogkeeperRunning=<image>`.
+4. Once the keeper has answered for `deploy_settle_secs`, the next one.
+
+At most one keeper restarts at a time. New instances boot on the target. A
+lost or silent keeper holds the rollout until the roster class replaces it.
+
+## Drills
+
+Each `drill_period_secs`, the `drill` class samples `drill_per_round`
+segments across the pool (the replicas split them). For each it verifies the
+archived leaves, terminal and a sample of records against the segment's
+genesis (`logkeeper_drill_corrupt_total` pages), then runs the custody path
+on the log if, and only if, it is released: a steward claim, an extend onto
+the same members, and a release. This proves the path a keeper loss depends
+on before it is needed (`logkeeper_drill_failed_total`).
 
 ## Monitor
 
-Scrape each keeper's `metrics_listen` as `job="logkeeper"` and the pool
-manager (port 9548) as `job="logkeeper-pool"`. Load
+Scrape each keeper's `metrics_listen` as `job="logkeeper"` and each
+reconciler replica (port 9548) as `job="logkeeper-reconcile"`. Load
 `deploy/prometheus/logkeeper-alerts.yml` and `deploy/grafana/logkeeper.json`.
 
 | Signal | Check |
 | --- | --- |
 | Durable sync latency | p50, p95 and p99 per keeper and zone from the WAL group commit. Alert on deviations from the qualified baseline and on sync errors. |
 | `Full` refusals | By stream on the writer; check the reported floor and the consumer's trim progress. |
-| Keepers lost, draining, overloaded | `logkeeper_pool_keepers_{lost,draining,overloaded}`. |
-| Custody | `logkeeper_custody_extends_total`, `..._held_total` (left to live writers), `..._unreachable_total` (no majority: page), `..._degraded_total` (zone cap unsatisfiable). |
+| Keepers lost, draining, overloaded | `logkeeper_roster_keepers_{lost,draining,overloaded}`. |
+| Custody | `logkeeper_custody_extends_total`, `..._held_total` (left to live holders), `..._unreachable_total` (no majority: page), `..._degraded_total` (zone cap unsatisfiable). |
+| Deploy | `logkeeper_deploy_keepers_behind`. |
+| Drills | `logkeeper_drill_{verified,corrupt,unavailable}_total` (archive) and `logkeeper_drill_{extends,skipped,failed}_total` (custody path). |
+| Budgets | `logkeeper_reconcile_{acts,throttled,failed}_total{class}`. |
 | Archive | Unarchived bytes per keeper; a long object-storage outage bounds commits through RTDB's unflushed budget. |
 
 ## Qualify fsync

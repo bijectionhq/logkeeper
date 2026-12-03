@@ -1,8 +1,10 @@
-//! The pool manager's view of the machines: instances, their lifecycle
-//! hooks, per-zone capacity and service discovery.
+//! The reconciler's view of the machines: keeper instances, their lifecycle
+//! hooks, per-zone capacity, service discovery, pinned and running keeper
+//! binaries, and the reconciler's own replicas.
 //!
-//! The manager never talks to a cloud API itself. [`CommandFleet`] runs one
-//! configured executable (`deploy/pool/fleet.sh` on AWS) with three verbs:
+//! The reconciler never talks to a cloud API itself. [`CommandFleet`] runs
+//! one configured executable (`deploy/reconcile/fleet.sh` on AWS) with three
+//! verbs:
 //!
 //! - `inventory`: print one JSON object, [`Inventory`];
 //! - `wait SECONDS`: return when a lifecycle notice arrives or after the
@@ -17,7 +19,7 @@ use journal_contract::BoxFuture;
 use journal_history::KeeperId;
 use serde::{Deserialize, Serialize};
 
-use super::plan::{Instance, Lifecycle, ZoneCapacity};
+use super::plan::{Instance, Lifecycle, Partition, ZoneCapacity};
 
 /// One machine of the journal's keeper pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +33,10 @@ pub(crate) struct FleetInstance {
 pub(crate) struct Inventory {
     pub(crate) instances: Vec<FleetInstance>,
     pub(crate) zones: BTreeMap<String, ZoneCapacity>,
+    /// The keeper binary the owner wants everywhere (deploy class).
+    pub(crate) target: Option<String>,
+    /// The running reconciler replicas of this scope, and this one.
+    pub(crate) partition: Partition,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -43,11 +49,14 @@ pub(crate) enum FleetAction {
     CompleteLaunch { instance: String, proceed: bool },
     /// Keep the terminate hook waiting.
     Heartbeat { instance: String },
-    /// Terminate an instance the manager drained; `replace` keeps the
+    /// Terminate an instance the roster class drained; `replace` keeps the
     /// desired capacity so the group launches a new identity.
     Terminate { instance: String, replace: bool },
     CompleteTerminate { instance: String },
     SetDesired { zone: String, desired: u32 },
+    /// Pin the keeper binary of one instance; its host supervisor restarts
+    /// the keeper in place when the pin differs from what it runs.
+    Pin { instance: String, version: String },
 }
 
 pub(crate) trait Fleet: Send + Sync {
@@ -95,6 +104,13 @@ impl CommandFleet {
 struct RawInventory {
     instances: Vec<RawInstance>,
     zones: BTreeMap<String, RawZone>,
+    #[serde(default)]
+    target: Option<String>,
+    /// This replica's id (on ECS, its task ARN).
+    #[serde(default)]
+    me: Option<String>,
+    #[serde(default)]
+    reconcilers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +124,10 @@ struct RawInstance {
     /// The Auto Scaling lifecycle state, e.g. `Pending:Wait`, `InService`,
     /// `Terminating:Wait`.
     lifecycle: String,
+    #[serde(default)]
+    pinned: Option<String>,
+    #[serde(default)]
+    running: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -122,7 +142,7 @@ fn lifecycle(state: &str) -> Option<Lifecycle> {
         "InService" => Some(Lifecycle::InService),
         "Terminating" => Some(Lifecycle::Terminating),
         // Standby, detaching, warmed pools and terminated instances hold no
-        // hook the manager completes; leave them out.
+        // hook the reconciler completes; leave them out.
         _ => None,
     }
 }
@@ -144,6 +164,8 @@ fn parse_inventory(bytes: &[u8]) -> io::Result<Inventory> {
                     zone: raw.zone,
                     keeper,
                     lifecycle,
+                    pinned: raw.pinned.filter(|value| !value.is_empty()),
+                    running: raw.running.filter(|value| !value.is_empty()),
                 },
                 address: raw.address,
             })
@@ -162,7 +184,15 @@ fn parse_inventory(bytes: &[u8]) -> io::Result<Inventory> {
             )
         })
         .collect();
-    Ok(Inventory { instances, zones })
+    Ok(Inventory {
+        instances,
+        zones,
+        target: raw.target.filter(|value| !value.is_empty()),
+        partition: Partition {
+            me: raw.me.filter(|value| !value.is_empty()),
+            replicas: raw.reconcilers.into_iter().filter(|value| !value.is_empty()).collect(),
+        },
+    })
 }
 
 impl Fleet for CommandFleet {

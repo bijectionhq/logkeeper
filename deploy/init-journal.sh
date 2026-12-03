@@ -2,9 +2,9 @@
 # Bootstrap a journal once, on the first keepers its groups launched:
 # choose `voters` keepers laid out under the per-zone cap (1/1/1 for a data
 # journal, 2/2/1 for the region anchor journal), register them in service
-# discovery, run `logkeeper journal init` with a pool certificate for the
-# journal, and publish the anchor. From then on the pool manager enrolls,
-# drains and replaces keepers on its own.
+# discovery, run `logkeeper journal init` with a steward certificate for the
+# journal, and publish the anchor. From then on the reconciler (`logkeeper
+# reconcile`) enrolls, drains, replaces and rolls keepers on its own.
 set -euo pipefail
 umask 077
 
@@ -38,11 +38,12 @@ if [[ ! -e $work ]]; then
         exit 1
     fi
     mkdir -- "$work"
-    # The initializer acts as the journal's pool: it may create the journal's
-    # segments (Join) and claim its first tenure.
+    # The initializer acts as the journal's steward (OD-SP11): it may create
+    # the journal's own log (Join) and claim its first Writer tenure, whose
+    # writer scope is the steward's {cell, keeper pool}.
     id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr 'A-Z' 'a-z')
     sans=$(jq -er --arg id "$id" '.identity |
-        "URI:urn:logkeeper:node:\($id),URI:urn:logkeeper:cell:\(.cell),URI:urn:logkeeper:pool:\(.pool),URI:urn:logkeeper:role:pool,URI:urn:logkeeper:journal:\(.journal)"' <<< "$init")
+        "URI:urn:logkeeper:node:\($id),URI:urn:logkeeper:cell:\(.cell),URI:urn:logkeeper:pool:\(.pool),URI:urn:logkeeper:role:steward,URI:urn:logkeeper:journal:\(.journal)"' <<< "$init")
     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/private-key.pem" 2>/dev/null
     pki_issue "$(jq -ec '.identity.pki' <<< "$init")" "$work" "$work/private-key.pem" "$id" "$sans" "$work/certificate.pem"
     pki_verify "$work/certificate.pem" "$work/private-key.pem" "$ca" sslclient "urn:logkeeper:node:$id"

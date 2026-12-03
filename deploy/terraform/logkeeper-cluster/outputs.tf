@@ -10,7 +10,7 @@ output "placement" {
     zone. Region anchor journal: 5 voters, at most 2 per zone, and no
     database or activation streams.
   EOT
-  value = local.placement
+  value       = local.placement
 }
 
 output "placement_profiles" {
@@ -43,14 +43,24 @@ output "journal_init" {
     port                   = local.port
     anchor_parameter       = aws_ssm_parameter.anchor.name
     anchor_set_parameter   = one([for p in aws_ssm_parameter.anchor_set : p.name])
-    identity               = local.pool_identity
+    identity               = local.reconcile_identity
     initializer_policy_arn = aws_iam_policy.journal_initializer.arn
   }
 }
 
-output "pool_queue_url" {
-  description = "The queue of this pool's lifecycle notices."
-  value       = aws_sqs_queue.pool.url
+output "lifecycle_queue_url" {
+  description = "The queue of this pool's lifecycle notices, which wake the reconciler."
+  value       = aws_sqs_queue.lifecycle.url
+}
+
+output "keeper_image_parameter" {
+  description = "The SSM parameter holding the target keeper binary. The reconciler's deploy class pins keepers to it one at a time."
+  value       = aws_ssm_parameter.keeper_image.name
+}
+
+output "reconcile_service" {
+  description = "The reconciler's ECS service (SPEC §5.11: classes roster, custody, deploy, drill)."
+  value       = aws_ecs_service.reconcile.name
 }
 
 output "ca_certificate" {

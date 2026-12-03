@@ -26,7 +26,7 @@ tests:
           - exp_labels: {severity: critical, job: logkeeper, instance: k1}
             exp_annotations:
               summary: "Keeper k1 does not answer scrapes"
-              description: "Prometheus cannot scrape k1. Check the process and its metrics_listen. Writers route around one keeper; the pool manager extends its segments away once it stays silent."
+              description: "Prometheus cannot scrape k1. Check the process and its metrics_listen. Writers route around one keeper; the reconciler's custody class extends its segments away once it stays silent."
 
   - name: LogkeeperFsyncSlow
     interval: 1m
@@ -158,7 +158,7 @@ tests:
           - exp_labels: {severity: critical, job: logkeeper, instance: k1}
             exp_annotations:
               summary: "Keeper k1 found corrupt data"
-              description: "A checksum or structure check failed on the keeper's own files. Stop it and run `logkeeper keeper verify`; the pool manager extends its segments onto healthy keepers."
+              description: "A checksum or structure check failed on the keeper's own files. Stop it and run `logkeeper keeper verify`; the reconciler's custody class extends its segments onto healthy keepers."
 
   - name: LogkeeperCertificationLagging
     interval: 1m

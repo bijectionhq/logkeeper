@@ -1,5 +1,5 @@
 [Unit]
-Description=Logkeeper stream journal keeper
+Description=Logkeeper stream journal keeper (binary from its pin, else the pool target)
 Requires=docker.service
 After=docker.service network-online.target
 Wants=network-online.target

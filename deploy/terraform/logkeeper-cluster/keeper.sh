@@ -67,7 +67,8 @@ keeper_sans() {
 }
 
 # The identity, TLS key and history key live only on the instance store. A
-# lost disk is a new keeper: a new identity, enrolled by the pool manager.
+# lost disk is a new keeper: a new identity, enrolled by the reconciler's
+# roster class.
 prepare_keeper() {
     local store=$1 runtime=$2 deployment=$3 ca=$4
     local state="$store/keeper" pending="$store/.pending" id uri pki existing sans instance zone
@@ -113,8 +114,8 @@ prepare_keeper() {
 
     # Make the identity durable before publishing or serving it.
     sync -f "$store"
-    # Publish the identity on the instance; the pool manager reads it, checks
-    # possession of the keys and enrolls the keeper.
+    # Publish the identity on the instance; the reconciler's roster class
+    # reads it, checks possession of the keys and enrolls the keeper.
     instance=$(imds instance-id)
     zone=$(imds placement/availability-zone)
     aws ec2 create-tags --resources "$instance" --tags "Key=LogkeeperId,Value=$id" >/dev/null
@@ -140,25 +141,71 @@ prepare_keeper() {
     echo "Keeper $id in $zone"
 }
 
+# The file where the host records the binary it last started. Outside the
+# service's RuntimeDirectory, so the pin check can read it between restarts.
+running_file=/run/logkeeper-running
+
+ssm_value() {
+    local value
+    value=$(aws ssm get-parameter --name "$1" --query Parameter.Value --output text 2>/dev/null || true)
+    [[ -n $value && $value != None ]] && printf '%s\n' "$value"
+}
+
+# The keeper binary for this instance: its pin, set by the reconciler's deploy
+# class one keeper at a time, else the pool's target (a new instance boots on
+# the target; a target change alone restarts nothing).
+desired_image() {
+    local deployment=$1 instance
+    instance=$(imds instance-id)
+    ssm_value "$(jq -er '.pins_path' "$deployment")/$instance" ||
+        ssm_value "$(jq -er '.image_target' "$deployment")" ||
+        fail "No pinned or target keeper image"
+}
+
+pull_image() {
+    local deployment=$1 image=$2 scratch=$3 registry auth
+    registry=$(jq -er '.registry' "$deployment")
+    [[ ${image%%/*} == "$registry" && $image =~ @sha256:[0-9a-f]{64}$ ]] ||
+        fail "Expected a digest-pinned image from $registry"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        auth=$(mktemp -d "$scratch/docker.XXXXXX")
+        aws ecr get-login-password | docker --config "$auth" login --username AWS --password-stdin "$registry"
+        docker --config "$auth" pull "$image"
+        rm -rf "$auth"
+    fi
+}
+
+# Run by logkeeper-pin.timer: when this instance's pin names another binary
+# than the running one, pull it, then restart the keeper in place. Its
+# identity, keys and data live on the instance store and survive the
+# restart; the reconciler pins a keeper only while every segment it hosts has
+# its other voters healthy, and only one keeper at a time.
+check_pin() {
+    local deployment=/etc/logkeeper/deployment.json region instance pin running scratch
+    region=$(jq -er '.region' "$deployment")
+    export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
+    systemctl is-active --quiet logkeeper.service || return 0
+    instance=$(imds instance-id)
+    pin=$(ssm_value "$(jq -er '.pins_path' "$deployment")/$instance") || return 0
+    running=$(cat "$running_file" 2>/dev/null || true)
+    [[ $pin != "$running" ]] || return 0
+    scratch=$(mktemp -d /run/logkeeper-pin.XXXXXX)
+    pull_image "$deployment" "$pin" "$scratch"
+    rm -rf "$scratch"
+    echo "Restarting the keeper on $pin (was ${running:-unknown})"
+    systemctl restart logkeeper.service
+}
+
 start_keeper() {
     local store=/mnt/logkeeper runtime=/run/logkeeper deployment=/etc/logkeeper/deployment.json
-    local region registry image auth discovery
+    local region image discovery instance
     # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
     source /usr/local/lib/logkeeper/pki.sh
 
     region=$(jq -er '.region' "$deployment")
     export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
-    registry=$(jq -er '.registry' "$deployment")
-    image=$(jq -er '.image' "$deployment")
-    [[ ${image%%/*} == "$registry" && $image =~ @sha256:[0-9a-f]{64}$ ]] ||
-        fail "Expected a digest-pinned image from $registry"
-
-    if ! docker image inspect "$image" >/dev/null 2>&1; then
-        auth=$(mktemp -d "$runtime/docker.XXXXXX")
-        aws ecr get-login-password | docker --config "$auth" login --username AWS --password-stdin "$registry"
-        docker --config "$auth" pull "$image"
-        rm -rf "$auth"
-    fi
+    image=$(desired_image "$deployment")
+    pull_image "$deployment" "$image" "$runtime"
 
     mount_instance_store "$store"
     prepare_keeper "$store" "$runtime" "$deployment" /etc/logkeeper/ca.pem
@@ -169,6 +216,12 @@ start_keeper() {
     chmod 0750 "$runtime"
     chmod 0440 "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
 
+    # Publish the binary this host starts: the reconciler's deploy class
+    # compares it with the pin and the target.
+    printf '%s\n' "$image" > "$running_file"
+    instance=$(imds instance-id)
+    aws ec2 create-tags --resources "$instance" --tags "Key=LogkeeperRunning,Value=$image" >/dev/null
+
     exec docker run --rm --name logkeeper --pull never --read-only --cap-drop ALL \
         --security-opt no-new-privileges --publish 5448:5448 \
         --mount "type=bind,source=$store/keeper/data,target=/var/lib/logkeeper" \
@@ -178,5 +231,9 @@ start_keeper() {
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-    start_keeper
+    case "${1:-}" in
+        --check-pin) check_pin ;;
+        "") start_keeper ;;
+        *) fail "Usage: $0 [--check-pin]" ;;
+    esac
 fi

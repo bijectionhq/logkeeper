@@ -159,7 +159,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(increase(logkeeper_custody_unreachable_total{job=\"logkeeper-pool\"}[15m]))",
+          "expr": "max(increase(logkeeper_custody_unreachable_total{job=\"logkeeper-reconcile\"}[15m]))",
           "refId": "A"
         }
       ]
@@ -212,7 +212,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(increase(logkeeper_custody_degraded_total{job=\"logkeeper-pool\"}[15m]))",
+          "expr": "max(increase(logkeeper_custody_degraded_total{job=\"logkeeper-reconcile\"}[15m]))",
           "refId": "A"
         }
       ]
@@ -265,7 +265,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_pool_keepers_draining{job=\"logkeeper-pool\"})",
+          "expr": "max(logkeeper_roster_keepers_draining{job=\"logkeeper-reconcile\"})",
           "refId": "A"
         }
       ]
@@ -318,7 +318,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_pool_keepers_lost{job=\"logkeeper-pool\"})",
+          "expr": "max(logkeeper_roster_keepers_lost{job=\"logkeeper-reconcile\"})",
           "refId": "A"
         }
       ]
@@ -875,7 +875,7 @@
     },
     {
       "type": "row",
-      "title": "Repair",
+      "title": "Reconciler",
       "collapsed": false,
       "id": 21,
       "gridPos": {
@@ -922,7 +922,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(logkeeper_custody_extends_total{job=\"logkeeper-pool\"}[5m])",
+          "expr": "rate(logkeeper_custody_extends_total{job=\"logkeeper-reconcile\"}[5m])",
           "legendFormat": "custody extends/s",
           "refId": "A"
         },
@@ -931,7 +931,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(logkeeper_custody_held_total{job=\"logkeeper-pool\"}[5m])",
+          "expr": "rate(logkeeper_custody_held_total{job=\"logkeeper-reconcile\"}[5m])",
           "legendFormat": "held by writer/s",
           "refId": "B"
         },
@@ -940,7 +940,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_custody_sweeps_active{job=\"logkeeper-pool\"}",
+          "expr": "logkeeper_custody_sweeps_active{job=\"logkeeper-reconcile\"}",
           "legendFormat": "sweeps active",
           "refId": "C"
         },
@@ -949,7 +949,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_pool_keepers_lost{job=\"logkeeper-pool\"}",
+          "expr": "logkeeper_roster_keepers_lost{job=\"logkeeper-reconcile\"}",
           "legendFormat": "keepers lost",
           "refId": "D"
         }
@@ -957,7 +957,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Reconfigurations by outcome",
+      "title": "Reconciler acts by class",
       "id": 23,
       "datasource": {
         "type": "prometheus",
@@ -991,8 +991,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (outcome) (increase(logkeeper_reconfigurations_total{job=\"logkeeper-pool\"}[1h]))",
-          "legendFormat": "{{outcome}}",
+          "expr": "max by (class) (increase(logkeeper_reconcile_acts_total{job=\"logkeeper-reconcile\"}[1h]))",
+          "legendFormat": "{{class}}",
           "refId": "A"
         }
       ]

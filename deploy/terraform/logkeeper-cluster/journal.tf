@@ -55,7 +55,7 @@ resource "aws_iam_policy" "journal_initializer" {
         Effect    = "Allow"
         Action    = "acm-pca:IssueCertificate"
         Resource  = var.pki.ca_arn
-        Condition = { StringEquals = { "acm-pca:TemplateArn" = local.pool_pki.template_arn } }
+        Condition = { StringEquals = { "acm-pca:TemplateArn" = local.steward_pki.template_arn } }
       },
       {
         Effect   = "Allow"

@@ -38,6 +38,10 @@ locals {
   repository   = "${local.registry}/${var.image_repository_name}"
   registry_arn = "arn:${local.partition}:ecr:${local.region}:${local.account}:repository/${var.image_repository_name}"
   keeper_image = "${local.repository}@${var.image_digest}"
+  # Deploy class (SPEC §5.11 step 5): the owner's target binary, and one pin
+  # per keeper instance that the reconciler sets one keeper at a time.
+  pins_path = "/logkeeper/${local.region}/journals/${var.journal.id}/keepers"
+  pins_arn  = "arn:${local.partition}:ssm:${local.region}:${local.account}:parameter${local.pins_path}"
   # Keepers resolve as <keeper uuid>.<journal>.<namespace>.
   discovery_domain = "${var.journal.id}.${var.discovery.namespace_name}"
   keeper_pool      = "keepers"
@@ -103,13 +107,27 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   to_port           = 443
 }
 
+# The keeper binary the owner wants on every keeper of the pool. Changing
+# `image_digest` changes only this parameter: the launch template stays the
+# same, no instance is replaced, and the reconciler's deploy class rolls the
+# keepers in place one at a time (instance-store data survives a process
+# restart). New instances boot on the target.
+resource "aws_ssm_parameter" "keeper_image" {
+  name           = "/logkeeper/${local.region}/journals/${var.journal.id}/keeper-image"
+  description    = "The digest-pinned keeper image every keeper of the pool converges to"
+  type           = "String"
+  insecure_value = local.keeper_image
+}
+
 locals {
   # Common to every keeper of the pool. The keeper's identity, zone and
-  # address come from its own disk and instance metadata.
+  # address come from its own disk and instance metadata; its binary from
+  # its pin, else the target.
   keeper_deployment = {
     region         = local.region
     registry       = local.registry
-    image          = local.keeper_image
+    image_target   = aws_ssm_parameter.keeper_image.name
+    pins_path      = local.pins_path
     pki            = local.keeper_pki
     listen         = "0.0.0.0:${local.port}"
     journal        = var.journal.id
@@ -158,18 +176,22 @@ resource "aws_launch_template" "keeper" {
       { path = "/usr/local/lib/logkeeper/pki.sh", permissions = "0644", content = file("${path.module}/pki.sh") },
       { path = "/usr/local/sbin/logkeeper-keeper", permissions = "0755", content = file("${path.module}/keeper.sh") },
       { path = "/etc/systemd/system/logkeeper.service", permissions = "0644", content = file("${path.module}/logkeeper.service") },
+      { path = "/etc/systemd/system/logkeeper-pin.service", permissions = "0644", content = file("${path.module}/logkeeper-pin.service") },
+      { path = "/etc/systemd/system/logkeeper-pin.timer", permissions = "0644", content = file("${path.module}/logkeeper-pin.timer") },
     ]
     runcmd = [
       ["systemctl", "daemon-reload"],
       ["systemctl", "enable", "--now", "logkeeper.service"],
+      ["systemctl", "enable", "--now", "logkeeper-pin.timer"],
     ]
   })}")
 
   tag_specifications {
     resource_type = "instance"
+    # The running binary is the `LogkeeperRunning` tag the host sets, not a
+    # launch-template value: a deploy never changes the template.
     tags = {
       Name             = "${var.name}-keeper"
-      LogkeeperImage   = local.keeper_image
       LogkeeperJournal = var.journal.id
     }
   }
@@ -194,8 +216,9 @@ resource "aws_launch_template" "keeper" {
   }
 }
 
-# One group per zone. Every keeper is protected from scale-in: only the pool
-# manager terminates a keeper, and only once it is drained (or lost).
+# One group per zone. Every keeper is protected from scale-in: only the
+# reconciler's roster class terminates a keeper, and only once it is drained
+# (or lost). It is the only decider of the keeper count (R8).
 resource "aws_autoscaling_group" "keeper" {
   for_each                         = local.zones
   name                             = "${var.name}-keepers-${each.key}"
@@ -223,7 +246,7 @@ resource "aws_autoscaling_group" "keeper" {
     lifecycle_transition    = "autoscaling:EC2_INSTANCE_LAUNCHING"
     default_result          = "ABANDON"
     heartbeat_timeout       = 1800
-    notification_target_arn = aws_sqs_queue.pool.arn
+    notification_target_arn = aws_sqs_queue.lifecycle.arn
     role_arn                = aws_iam_role.lifecycle.arn
   }
 
@@ -232,7 +255,7 @@ resource "aws_autoscaling_group" "keeper" {
     lifecycle_transition    = "autoscaling:EC2_INSTANCE_TERMINATING"
     default_result          = "CONTINUE"
     heartbeat_timeout       = 1800
-    notification_target_arn = aws_sqs_queue.pool.arn
+    notification_target_arn = aws_sqs_queue.lifecycle.arn
     role_arn                = aws_iam_role.lifecycle.arn
   }
 
@@ -243,15 +266,15 @@ resource "aws_autoscaling_group" "keeper" {
   }
 
   lifecycle {
-    # The pool manager owns the desired count.
+    # The reconciler's roster class owns the desired count.
     ignore_changes = [desired_capacity]
   }
 }
 
-# Lifecycle notices wake the pool manager; it reads instance states from the
+# Lifecycle notices wake the reconciler; it reads instance states from the
 # groups themselves, so a lost notice costs one tick.
-resource "aws_sqs_queue" "pool" {
-  name                       = "logkeeper-pool-${var.name}"
+resource "aws_sqs_queue" "lifecycle" {
+  name                       = "logkeeper-lifecycle-${var.name}"
   message_retention_seconds  = 86400
   visibility_timeout_seconds = 30
   receive_wait_time_seconds  = 20
@@ -278,13 +301,13 @@ resource "aws_iam_role_policy" "lifecycle" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["sqs:SendMessage", "sqs:GetQueueUrl"]
-      Resource = aws_sqs_queue.pool.arn
+      Resource = aws_sqs_queue.lifecycle.arn
     }]
   })
 }
 
-# Service discovery: the pool manager registers each keeper's address under
-# its UUID. A record is a hint and confers no vote.
+# Service discovery: the reconciler's roster class registers each keeper's
+# address under its UUID. A record is a hint and confers no vote.
 resource "aws_service_discovery_service" "keeper" {
   name = var.journal.id
 
