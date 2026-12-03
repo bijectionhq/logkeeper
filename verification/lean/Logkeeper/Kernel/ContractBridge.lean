@@ -1492,6 +1492,22 @@ theorem projected_record_put_ordinary (x : Logkeeper.Contract.Observed)
     active writer requester authorized available atTail openStream room
   exact ⟨by simp [Logkeeper.Contract.ordinary, put, projection, added, after], by simp [outsideAdoption]⟩
 
+private theorem can_adopt_issued_call (state : Logkeeper.Contract.State) (call : Logkeeper.Contract.Call)
+    (ballot : Ballot) (requester : call.session.holder = holder ballot)
+    (uncertain : call.result.unknown = true)
+    (recorded : (ballot.epoch, holder ballot) ∈ state.installed)
+    (withinEpoch : ∀ epoch, state.returnedEpoch = some epoch → epoch ≤ ballot.epoch) :
+    state.canAdopt call ballot.epoch = true := by
+  have listed : (state.installed.any fun installed =>
+      decide (installed = (ballot.epoch, call.session.holder))) = true := by
+    rw [requester]
+    exact List.any_eq_true.mpr ⟨_, recorded, decide_eq_true rfl⟩
+  have beforeReturn : (state.returnedEpoch.all fun epoch => Nat.ble epoch ballot.epoch) = true := by
+    cases returned : state.returnedEpoch with
+    | none => rfl
+    | some epoch => exact Nat.ble_eq.mpr (withinEpoch epoch returned)
+  simp [Logkeeper.Contract.State.canAdopt, uncertain, listed, beforeReturn]
+
 /-- Adoption uses the issuing ballot to validate the unknown put and then
 restores the visible authority until the adopting Seal takes effect. -/
 theorem projected_record_put_adopted (x : Logkeeper.Contract.Observed)
@@ -1511,16 +1527,8 @@ theorem projected_record_put_adopted (x : Logkeeper.Contract.Observed)
     (after : frame.after.state = {frame.before.state with
       stream := .live (Logkeeper.Contract.Spec.addRecord live (ballot.epoch, bytes))
       adoptingBefore := some (max (frame.before.state.adoptingBefore.getD 0) ballot.epoch)}) : frame.Adopted x := by
-  have listed : (frame.before.state.installed.any fun installed =>
-      decide (installed = (ballot.epoch, frame.work.call.session.holder))) = true := by
-    rw [requester]
-    exact List.any_eq_true.mpr ⟨_, recorded, decide_eq_true rfl⟩
-  have beforeReturn : (frame.before.state.returnedEpoch.all fun epoch => Nat.ble epoch ballot.epoch) = true := by
-    cases returned : frame.before.state.returnedEpoch with
-    | none => rfl
-    | some epoch => exact Nat.ble_eq.mpr (withinEpoch epoch returned)
-  have canAdopt : frame.before.state.canAdopt frame.work.call ballot.epoch = true := by
-    simp [Logkeeper.Contract.State.canAdopt, uncertain, listed, beforeReturn]
+  have canAdopt := can_adopt_issued_call frame.before.state frame.work.call ballot
+    requester uncertain recorded withinEpoch
   let temporary := {live with sealed := some (ballot.epoch, holder ballot)}
   have added := projected_record_put_success x.limits frame.work.call.session temporary ballot bytes position
     rfl writer requester authorized available atTail openStream room
@@ -1638,6 +1646,22 @@ theorem projected_create_ended_ordinary [PayloadSize Logkeeper.Contract.Bytes]
     Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.Refusal.matches, Logkeeper.Contract.Mut.epoch,
     Logkeeper.Contract.guarded, inert]
 
+private theorem projected_seal_success (limits : Logkeeper.Contract.Limits) (session : Logkeeper.Contract.Session)
+    (live : Logkeeper.Contract.Live) (ballot : Ballot) (policy : Guard)
+    (requester : session.holder = holder ballot) (authorized : session.authorized = true)
+    (canSeal : ∀ current owner, live.sealed = some (current, owner) →
+      current < ballot.epoch ∨ (current = ballot.epoch ∧ owner = holder ballot)) :
+    (Logkeeper.Contract.Spec.decide limits (.live live) session (.seal ballot.epoch (guard policy))).success =
+      some (.position live.head, .live {live with sealed := some (ballot.epoch, holder ballot)}) := by
+  have admitted : Logkeeper.Contract.Spec.decideSeal live.sealed session ballot.epoch = true := by
+    cases sealed : live.sealed with
+    | none => simp [Logkeeper.Contract.Spec.decideSeal, authorized]
+    | some authority =>
+      obtain ⟨current, owner⟩ := authority
+      simpa [Logkeeper.Contract.Spec.decideSeal, sealed, authorized, requester] using canSeal current owner sealed
+  have sealed := Logkeeper.Contract.seal_admitted (limits := limits) (guard := guard policy) admitted
+  rwa [requester] at sealed
+
 /-- A published Seal installs its ballot at the inherited head. A higher
 Seal can also close the preceding block of adopted mutations. -/
 theorem projected_seal_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
@@ -1655,19 +1679,40 @@ theorem projected_seal_ordinary (x : Logkeeper.Contract.Observed) (frame : Logke
       (.live {live with sealed := some (ballot.epoch, holder ballot)}) frame.work.call)
     (closesAdoption : ∀ lower, frame.before.state.adoptingBefore = some lower → lower < ballot.epoch) :
     frame.Ordinary x := by
-  have admitted : Logkeeper.Contract.Spec.decideSeal live.sealed frame.work.call.session ballot.epoch = true := by
-    cases sealed : live.sealed with
-    | none => simp [Logkeeper.Contract.Spec.decideSeal, authorized]
-    | some authority =>
-      obtain ⟨current, owner⟩ := authority
-      simpa [Logkeeper.Contract.Spec.decideSeal, sealed, authorized, requester] using canSeal current owner sealed
-  have sealed := Logkeeper.Contract.seal_admitted (limits := x.limits) (guard := guard policy) admitted
-  rw [requester] at sealed
+  have sealed := projected_seal_success x.limits frame.work.call.session live ballot policy
+    requester authorized canSeal
   have base : Logkeeper.Contract.ordinary x.limits x.calls frame.before.state frame.work.call frame.atom =
       some frame.after.state := by
     simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, sealed,
       Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck, Nat.ble_eq.mpr acknowledged, after]
   refine ⟨base, fun lower pending => ⟨?_, ?_⟩⟩
+  · simp [Logkeeper.Contract.Call.sealEpoch, op, Nat.blt_eq.mpr (closesAdoption lower pending)]
+  · simp [after, Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch,
+      Logkeeper.Contract.Stream.sealed, op]
+
+/-- A recovered Seal installs the same authority even when its original
+call did not return a definite result. -/
+theorem projected_uncertain_seal_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot) (policy : Guard)
+    (projection : frame.before.state.stream = .live live)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (canSeal : ∀ current owner, live.sealed = some (current, owner) →
+      current < ballot.epoch ∨ (current = ballot.epoch ∧ owner = holder ballot))
+    (op : frame.work.call.op = .mut (.seal ballot.epoch (guard policy)))
+    (uncertain : frame.work.call.result.unknown = true) (whole : frame.atom = .whole)
+    (after : frame.after.state = frame.before.state.install
+      (.live {live with sealed := some (ballot.epoch, holder ballot)}) frame.work.call)
+    (closesAdoption : ∀ lower, frame.before.state.adoptingBefore = some lower → lower < ballot.epoch) :
+    frame.Ordinary x := by
+  have sealed := projected_seal_success x.limits frame.work.call.session live ballot policy
+    requester authorized canSeal
+  refine ⟨?_, fun lower pending => ⟨?_, ?_⟩⟩
+  · cases result : frame.work.call.result with
+    | ok value => simp [result, Logkeeper.Contract.Response.unknown] at uncertain
+    | err reason =>
+      rw [result] at uncertain
+      simp [Logkeeper.Contract.ordinary, whole, op, result, uncertain, projection, sealed, after]
   · simp [Logkeeper.Contract.Call.sealEpoch, op, Nat.blt_eq.mpr (closesAdoption lower pending)]
   · simp [after, Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch,
       Logkeeper.Contract.Stream.sealed, op]
@@ -1708,6 +1753,19 @@ theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Obs
     Logkeeper.Contract.Mut.epoch, Logkeeper.Contract.fenceHint, Logkeeper.Contract.guarded, inert,
     projection, guard]
 
+private theorem projected_trim_success (limits : Logkeeper.Contract.Limits) (session : Logkeeper.Contract.Session)
+    (live : Logkeeper.Contract.Live) (ballot : Ballot) (through : Lsn)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : session.holder = holder ballot) (authorized : session.authorized = true)
+    (within : through ≤ live.head) :
+    (Logkeeper.Contract.Spec.decide limits (.live live) session (.trim ballot.epoch through)).success =
+      some (.unit, .live {live with floor := max live.floor (through + 1)}) := by
+  have canWrite : session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed session ballot.epoch = true := by
+    simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
+  exact Logkeeper.Contract.trim_admitted (by simp [Logkeeper.Contract.Spec.decideTrim, canWrite, holds, within])
+
 /-- A published trim advances just the projected floor under the same
 confirmed writer, even after the history has reached its terminal size. -/
 theorem projected_trim_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
@@ -1721,18 +1779,77 @@ theorem projected_trim_ordinary (x : Logkeeper.Contract.Observed) (frame : Logke
     (after : frame.after.state = {frame.before.state with
       stream := .live {live with floor := max live.floor (through + 1)}})
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
-  have canWrite : frame.work.call.session.mayWrite = true := by
-    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
-  have holds : Logkeeper.Contract.Spec.holds live.sealed frame.work.call.session ballot.epoch = true := by
-    simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
-  have position : Logkeeper.Contract.Spec.Scalar.trimPastHead through live.head = false := by
-    exact Bool.eq_false_iff.mpr fun tooFar => Nat.not_lt_of_ge within (Nat.blt_eq.mp tooFar)
+  have success := projected_trim_success x.limits frame.work.call.session live ballot through
+    active writer requester authorized within
   refine ⟨?_, by simp [outsideAdoption]⟩
-  simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, Logkeeper.Contract.Spec.decide,
-    Logkeeper.Contract.Spec.writerRefusals, canWrite, holds, Logkeeper.Contract.Spec.forbid,
-    Logkeeper.Contract.Spec.rejectWhen, position, Logkeeper.Contract.Spec.decideWith,
-    Logkeeper.Contract.Spec.Scalar.floorAfterTrim, Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck,
-    Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, success,
+    Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck, Logkeeper.Contract.State.install,
+    Logkeeper.Contract.Call.sealEpoch, after]
+
+/-- A trim's effect is independent of whether the caller received its acknowledgement. -/
+theorem projected_uncertain_trim_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot) (through : Lsn)
+    (projection : frame.before.state.stream = .live live)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true) (within : through ≤ live.head)
+    (op : frame.work.call.op = .mut (.trim ballot.epoch through))
+    (uncertain : frame.work.call.result.unknown = true) (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live {live with floor := max live.floor (through + 1)}})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have success := projected_trim_success x.limits frame.work.call.session live ballot through
+    active writer requester authorized within
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  cases result : frame.work.call.result with
+  | ok value => simp [result, Logkeeper.Contract.Response.unknown] at uncertain
+  | err reason =>
+    rw [result] at uncertain
+    simp [Logkeeper.Contract.ordinary, whole, op, result, uncertain, projection, success,
+      Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
+
+/-- An inherited trim uses its issuing Writer and changes only the
+floor while the adopting Seal is pending. -/
+theorem projected_trim_adopted (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot) (through : Lsn)
+    (projection : frame.before.state.stream = .live live) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (uncertain : frame.work.call.result.unknown = true)
+    (recorded : (ballot.epoch, holder ballot) ∈ frame.before.state.installed)
+    (withinEpoch : ∀ epoch, frame.before.state.returnedEpoch = some epoch → epoch ≤ ballot.epoch)
+    (within : through ≤ live.head)
+    (op : frame.work.call.op = .mut (.trim ballot.epoch through)) (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live {live with floor := max live.floor (through + 1)}
+      adoptingBefore := some (max (frame.before.state.adoptingBefore.getD 0) ballot.epoch)}) :
+    frame.Adopted x := by
+  have canAdopt := can_adopt_issued_call frame.before.state frame.work.call ballot
+    requester uncertain recorded withinEpoch
+  let temporary := {live with sealed := some (ballot.epoch, holder ballot)}
+  have success := projected_trim_success x.limits frame.work.call.session temporary ballot through
+    rfl writer requester authorized within
+  have override : frame.before.state.overrideHolder ballot.epoch frame.work.call.session.holder = .live temporary := by
+    simp [Logkeeper.Contract.State.overrideHolder, projection, requester, temporary]
+  simp [Logkeeper.Contract.KernelFrame.Adopted, Logkeeper.Contract.adopted, Logkeeper.Contract.Call.adoptionEpoch,
+    op, canAdopt, Logkeeper.Contract.adoptionDecision, whole, override, success,
+    Logkeeper.Contract.State.restoreHolder, projection, temporary, Logkeeper.Contract.Stream.sealed, after]
+
+private theorem projected_end_success (limits : Logkeeper.Contract.Limits) (session : Logkeeper.Contract.Session)
+    (live : Logkeeper.Contract.Live) (ballot : Ballot) (size : Lsn)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : session.holder = holder ballot) (authorized : session.authorized = true)
+    (atHead : size = live.head) (ended : live.ended = none ∨ live.ended = some size) :
+    (Logkeeper.Contract.Spec.decide limits (.live live) session (.endStream ballot.epoch size)).success =
+      some (.unit, .live {live with ended := some size}) := by
+  have canWrite : session.mayWrite = true := by
+    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
+  have holds : Logkeeper.Contract.Spec.holds live.sealed session ballot.epoch = true := by
+    simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
+  rcases ended with ended | ended <;>
+    simp [Logkeeper.Contract.Spec.decide, Logkeeper.Contract.Spec.writerRefusals,
+      canWrite, holds, Logkeeper.Contract.Spec.forbid, Logkeeper.Contract.Spec.rejectWhen,
+      Logkeeper.Contract.Spec.Scalar.equalSize, ended, atHead, Logkeeper.Contract.Spec.decideWith]
 
 /-- Committing End or acknowledging the same terminal size preserves the
 writer's authority and the exact head. -/
@@ -1747,17 +1864,63 @@ theorem projected_end_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkee
     (returned : frame.work.call.result = .ok .unit) (whole : frame.atom = .whole)
     (after : frame.after.state = {frame.before.state with stream := .live {live with ended := some size}})
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
-  have canWrite : frame.work.call.session.mayWrite = true := by
-    simp [Logkeeper.Contract.Session.mayWrite, authorized, requester, holder, tenure, writer]
-  have holds : Logkeeper.Contract.Spec.holds live.sealed frame.work.call.session ballot.epoch = true := by
-    simp [Logkeeper.Contract.Spec.holds, Logkeeper.Contract.Spec.Scalar.holds, active, requester, holder, tenure, writer]
+  have success := projected_end_success x.limits frame.work.call.session live ballot size
+    active writer requester authorized atHead ended
   refine ⟨?_, by simp [outsideAdoption]⟩
-  rcases ended with ended | ended <;>
-    simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, Logkeeper.Contract.Spec.decide,
-      Logkeeper.Contract.Spec.writerRefusals, canWrite, holds, Logkeeper.Contract.Spec.forbid,
-      Logkeeper.Contract.Spec.rejectWhen, Logkeeper.Contract.Spec.Scalar.equalSize, ended, atHead,
-      Logkeeper.Contract.Spec.decideWith, Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck,
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, projection, success,
+    Logkeeper.Contract.guarded, Logkeeper.Contract.mutationAck, Logkeeper.Contract.State.install,
+    Logkeeper.Contract.Call.sealEpoch, after]
+
+/-- An unanswered End can be placed at its committed cut under the issuing
+Writer. A terminal acknowledgement is optional when its caller lost the reply. -/
+theorem projected_uncertain_end_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot) (size : Lsn)
+    (projection : frame.before.state.stream = .live live)
+    (active : live.sealed = some (ballot.epoch, holder ballot)) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true) (atHead : size = live.head)
+    (ended : live.ended = none ∨ live.ended = some size)
+    (op : frame.work.call.op = .mut (.endStream ballot.epoch size))
+    (uncertain : frame.work.call.result.unknown = true) (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with stream := .live {live with ended := some size}})
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have success := projected_end_success x.limits frame.work.call.session live ballot size
+    active writer requester authorized atHead ended
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  cases result : frame.work.call.result with
+  | ok value => simp [result, Logkeeper.Contract.Response.unknown] at uncertain
+  | err reason =>
+    rw [result] at uncertain
+    simp [Logkeeper.Contract.ordinary, whole, op, result, uncertain, projection, success,
       Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch, after]
+
+/-- An adopted End preserves the visible Seal until the adopting call takes
+effect. Its original Writer supplies the terminal decision at the same head. -/
+theorem projected_end_adopted (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live) (ballot : Ballot) (size : Lsn)
+    (projection : frame.before.state.stream = .live live) (writer : ballot.tenure = .writer)
+    (requester : frame.work.call.session.holder = holder ballot)
+    (authorized : frame.work.call.session.authorized = true)
+    (uncertain : frame.work.call.result.unknown = true)
+    (recorded : (ballot.epoch, holder ballot) ∈ frame.before.state.installed)
+    (withinEpoch : ∀ epoch, frame.before.state.returnedEpoch = some epoch → epoch ≤ ballot.epoch)
+    (atHead : size = live.head) (ended : live.ended = none ∨ live.ended = some size)
+    (op : frame.work.call.op = .mut (.endStream ballot.epoch size))
+    (whole : frame.atom = .whole)
+    (after : frame.after.state = {frame.before.state with
+      stream := .live {live with ended := some size}
+      adoptingBefore := some (max (frame.before.state.adoptingBefore.getD 0) ballot.epoch)}) :
+    frame.Adopted x := by
+  have canAdopt := can_adopt_issued_call frame.before.state frame.work.call ballot
+    requester uncertain recorded withinEpoch
+  let temporary := {live with sealed := some (ballot.epoch, holder ballot)}
+  have success := projected_end_success x.limits frame.work.call.session temporary ballot size
+    rfl writer requester authorized atHead ended
+  have override : frame.before.state.overrideHolder ballot.epoch frame.work.call.session.holder = .live temporary := by
+    simp [Logkeeper.Contract.State.overrideHolder, projection, requester, temporary]
+  simp [Logkeeper.Contract.KernelFrame.Adopted, Logkeeper.Contract.adopted, Logkeeper.Contract.Call.adoptionEpoch,
+    op, canAdopt, Logkeeper.Contract.adoptionDecision, whole, override, success,
+    Logkeeper.Contract.State.restoreHolder, projection, temporary, Logkeeper.Contract.Stream.sealed, after]
 
 /-- The public driver may report a definite Seal fence after a confirmed
 publication supplies the excluding ballot. -/
