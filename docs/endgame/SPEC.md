@@ -18,6 +18,16 @@
 - **O7 (decided by the owner):** point-in-time restore to any committed position within a per-database history window. Default 7 days, 1 day on a free tier, at most 35 days (`W_max`). Named snapshots beyond the window are `Hold`s.
 - **O8:** a replica key bucket plus a multi-Region KMS key, confirmed.
 
+**Owner decisions, 2026-12-03:**
+- **Erase scope.** The default is the issuing database plus its descendants. A **family-wide erase** is a decided API, implemented after M4: one verb across the whole lineage family, authorized only with the lineage root's authority. The control plane exposes it with that check.
+- **Pins never outlive `W_max` (35 d).** Every `Hold` and named pin expires within `W_max` and counts against a quota. Long-term snapshots are **parked forks**: billed for the bytes they keep, reached by erasure, and never holding the parent's floor. Paid holds are removed from the open list.
+- **Erasure is verified.** An erase is complete only after a targeted check confirms that the subject's iid is gone from every candidate page. A weekly sampled sweep runs as well. A miss is an incident.
+- **Feature freeze until M4.** Only fixes for real holes land until M4 is green: in-place restore, erasure through dropped ancestors, the masking bit (CONTRACT §5a) and `ForkBasis.cap`.
+- **Queued after M4** (IDEAL.md draft 4 §6):
+  - RTDB erasure moves to shared-keyring successors (no notices, no fork wake-ups), then to page keys with GGM puncture.
+  - Logkeeper seals log records at rest under daily epoch keys held in the key home. An epoch key is deleted once its epoch is trimmed from every keeper.
+  - Keeper selection becomes a hash over self-advertised keeper members, with no central roster dependency (scale law L9).
+
 The process record (proposals, critiques, red team) is in `drafts/unified/`.
 
 
@@ -583,7 +593,7 @@ A wrong or forged entry costs at most `quarantine_TTL_max` of availability for o
 - **Serve.** P3 `changes` over P2 pages and `rtdb$batches` for positions at or below the newest `Announce`; above it, over the P1 slice (CF-1, `A3:609`).
 - **Where.** Any node of the pool, chosen by `rank` like a read. A consumer at the head waits by the holder's push when the database is awake, or by `head_lin` polling with backoff when it is not.
 - **Never wakes.** A feed request never claims. Only a write wakes a database.
-- **Pins.** A cursor pins nothing in P1 (OD-ST5). Its floor is `historyFloor`. A consumer that needs a longer floor uses an explicit `Hold{FeedCursor}`, which is a GC root.
+- **Pins.** A cursor pins nothing in P1 (OD-ST5). Its floor is `historyFloor`. A consumer that needs a longer floor uses an explicit `Hold{FeedCursor}`, which is a GC root and, like every pin, expires within `W_max`.
 - **Refusal.** A cursor below `historyFloor` is refused with a typed `historyFloor` refusal.
 
 ---
