@@ -3111,7 +3111,9 @@ def HolderLocalEvent.machine : HolderLocalEvent Payload → Holder.Event Payload
 
 def HolderLocalEvent.enabled (state : ImplState Payload) (holder : Holder.State Payload) :
     HolderLocalEvent Payload → Prop
-  | .endRetry ticket size => (Holder.proposeEnd holder ticket size).1.issued = holder.issued
+  | .endRetry ticket size => (Holder.proposeEnd holder ticket size).1.issued = holder.issued ∧
+      holder.waiting.lookup ticket = none
+  | .reseal ticket => holder.waiting.lookup ticket = none
   | .trimmed through replies => ∀ keeper floor, (keeper, floor) ∈ replies →
       ∃ reply ∈ state.kernel.delivered, reply.message.context.keeper = keeper ∧
         reply.message.request = .trim holder.ballot through ∧ reply.answer = .trimmed floor
@@ -3207,7 +3209,7 @@ private theorem holder_local_frame (state : ImplState Payload) (holder : Holder.
         · exact .ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | endRetry ticket size =>
       change HolderLocalFrame holder (Holder.proposeEnd holder ticket size).1
-      apply HolderLocalFrame.ofLanes _ _ enabled _ _ _ _
+      apply HolderLocalFrame.ofLanes _ _ enabled.1 _ _ _ _
       all_goals
         unfold Holder.proposeEnd
         repeat' first | rfl | exact Nat.le_refl _ | split
@@ -3794,6 +3796,7 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
   | submit {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
       (present : state.holders b = some holder) (sealed : holder.sealCut ≤ Holder.published holder)
       (ticket : Nat) (first : Lsn) (batch : List Payload)
+      (unused : holder.waiting.lookup ticket = none)
       (discipline : WriterDiscipline (state.submit session actor b holder ticket first batch).writers) :
       ImplNext g state (state.submit session actor b holder ticket first batch)
   | issueMove {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
@@ -3805,6 +3808,7 @@ inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → P
         (destination.link holder.ballot.epoch (Holder.head holder)))
   | issueEnd {state} (session actor : Nat) (b : Ballot) (holder : Holder.State Payload)
       (present : state.holders b = some holder) (ticket : Nat) (size : Lsn)
+      (unused : holder.waiting.lookup ticket = none)
       (changed : (Holder.proposeEnd holder ticket size).1.issued ≠ holder.issued)
       (discipline : WriterDiscipline (.issue session actor holder.ballot :: state.writers)) :
       ImplNext g state (state.issueLink session actor b holder (Holder.proposeEnd holder ticket size).1
@@ -3886,11 +3890,11 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
   | accepted b holder present reply inFlight receipt =>
       exact impl_accept_refines safe b holder present reply inFlight receipt.request receipt.answer receipt.active
         receipt.routed receipt.notRenewal receipt.pending receipt.through
-  | submit session actor b holder present _ ticket first batch discipline =>
+  | submit session actor b holder present _ ticket first batch _ discipline =>
       exact impl_submit_refines safe session actor b holder present ticket first batch discipline
   | issueMove session actor b holder present destination holding changed discipline =>
       exact impl_issue_move_refines safe session actor b holder present destination holding changed discipline
-  | issueEnd session actor b holder present ticket size changed discipline =>
+  | issueEnd session actor b holder present ticket size _ changed discipline =>
       exact impl_issue_end_refines safe session actor b holder present ticket size changed discipline
   | localHolder b holder present event enabled => exact impl_holder_local_refines safe b holder present event enabled
   | holderRequest actor b holder present ctx event =>
