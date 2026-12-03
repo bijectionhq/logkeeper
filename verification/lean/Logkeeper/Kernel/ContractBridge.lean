@@ -3258,6 +3258,36 @@ private theorem enumerate_rejects {limits history}
   rw [rejected] at accepted
   contradiction
 
+private def partialTrimHistory (readReply : Response) (laterFloor : Lsn) : History :=
+  [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
+   ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,
+   ⟨author 1, 4, 5, .mut (.append 1 1 [[17]]), .ok (.position 1)⟩,
+   ⟨author 1, 6, 7, .mut (.trim 1 1), .err .unavailable⟩,
+   ⟨author 2, 8, 9, .obs (.read 1 1), readReply⟩,
+   ⟨author 2, 10, 11, .obs (.head .linearizable),
+     .ok (.view ⟨1, laterFloor, some 1, some .writer, false, false, some 1⟩)⟩]
+
+private def singleTrimRead : Option History := do
+  let (trimReply, localFloor, confirmed) := TraceCheck.Adoption.singleTrimShadow
+  let (_, view) ← confirmed
+  match trimReply with
+  | .trimmed _ => some (partialTrimHistory (.err (.trimmed localFloor)) view.floor)
+  | _ => none
+
+/-- Publishing the floor of a single keeper exposes the effect of an
+uncertain Trim which a later quorum can exclude from its linearizable Head. -/
+theorem single_keeper_trimmed_page_is_not_linearizable :
+    singleTrimRead = some (partialTrimHistory (.err (.trimmed 2)) 1) ∧
+      ¬ Linearizable testLimits (partialTrimHistory (.err (.trimmed 2)) 1) := by
+  refine ⟨?_, enumerate_rejects (by decide)⟩
+  rw [singleTrimRead, TraceCheck.Adoption.single_trim_floor_is_local]
+  rfl
+
+theorem uncertain_single_keeper_trimmed_page_is_linearizable :
+    Linearizable testLimits (partialTrimHistory (.err .unavailable) 1) := by
+  let node := initial testLimits (partialTrimHistory (.err .unavailable) 1)
+  exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
 private def staleActivityHistory (response : Logkeeper.Contract.Response) : Logkeeper.Contract.History :=
   [⟨author 1, 0, 1, .mut (.create 0), .ok (.stream 0)⟩,
    ⟨author 1, 2, 3, .mut (.seal 1 .none), .ok (.position 0)⟩,

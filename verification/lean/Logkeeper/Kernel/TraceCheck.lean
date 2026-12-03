@@ -861,6 +861,72 @@ private def firstHead : Model :=
   let granted := play joined (request 2 (.promise (b 1) .none))
   play granted (request 2 (.accept (b 1) 0 [seal₁, row] 2 1))
 
+/-- A reply-lost Trim can raise one physical floor while a later
+linearizable Observe completes on the other two keepers. -/
+def singleTrimShadow : KReply Nat × Lsn × Option (KeeperId × Observe.View) :=
+  let trim := request 0 (.trim (b 1) 1)
+  let after := play firstHead trim
+  let localFloor := match after.images 0 with
+    | .live image => image.floor
+    | _ => 0
+  ((deliveredBy firstHead trim).answer, localFloor, Observe.result (readBy after [1, 2] headReader))
+
+theorem single_trim_floor_is_local :
+    singleTrimShadow =
+      (.trimmed 2, 2, some (2, ⟨2, 1, 1, some 1, some .writer, false, false, 1⟩)) := rfl
+
+private theorem first_head_reached : Reachable genesis firstHead := by
+  let voteB := request 1 (.accept (b 1) 1 [row] 1 1)
+  let agreed := play observed voteB
+  let publishRecord k := request k (.accept (b 1) 2 [] 2 1)
+  let publishedLeft := play agreed (publishRecord 0)
+  let publishedBoth := play publishedLeft (publishRecord 1)
+  let enrolled := play publishedBoth (request 2 (.join genesis .create))
+  let granted := play enrolled (request 2 (.promise (b 1) .none))
+  have sealInObserved : Chosen genesis observed (b 1) [seal₁] :=
+    chosen_of_deliveries (s := voted₁) (t := observed) (fun d present =>
+      List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+        (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ present))))) first_is_chosen
+  have voteOnSeal : AcceptedCopy observed (member 1) (b 1) [seal₁] :=
+    ⟨deliveredBy publishedA (publish 1), by decide, rfl, 0, [seal₁], 1, 1, 1, _, rfl, rfl, rfl, List.prefix_rfl⟩
+  have votedBoth := played before_adoption voteB
+    ⟨rfl, by decide, List.prefix_rfl, by decide, ⟨b 1, sealInObserved, Nat.le_refl _⟩,
+      Or.inr voteOnSeal, by decide⟩
+  let left := deliveredBy issued putRequest
+  let right := deliveredBy observed voteB
+  have recordChosen : Chosen genesis agreed (b 1) [seal₁, row] := by
+    refine .extend (play_keeps_choice voteB sealInObserved) (Nat.le_refl _) ?_
+    intro ensemble found
+    change ensemble ∈ [genesis.members] at found
+    have same := List.mem_singleton.mp found
+    subst ensemble
+    exact two_members _
+      ⟨[seal₁, row], ⟨left, by decide, rfl, 1, [row], 1, 1, 2, _, rfl, rfl, rfl, rfl, rfl⟩, List.prefix_rfl⟩
+      ⟨[seal₁, row], ⟨right, by decide, rfl, 1, [row], 1, 1, 2, _, rfl, rfl, rfl, rfl, rfl⟩, List.prefix_rfl⟩
+  have acceptedLeft : AcceptedCopy agreed (member 0) (b 1) [seal₁, row] :=
+    ⟨left, by decide, rfl, 1, [row], 1, 1, 2, _, rfl, rfl, rfl, List.prefix_rfl⟩
+  have releasedLeft : Reachable genesis publishedLeft :=
+    played votedBoth (publishRecord 0)
+      ⟨rfl, by decide, List.prefix_rfl, by decide, ⟨b 1, recordChosen, Nat.le_refl _⟩,
+        Or.inr acceptedLeft, by decide⟩
+  have acceptedRight : AcceptedCopy publishedLeft (member 1) (b 1) [seal₁, row] :=
+    ⟨right, by decide, rfl, 1, [row], 1, 1, 2, _, rfl, rfl, rfl, List.prefix_rfl⟩
+  have releasedBoth : Reachable genesis publishedBoth :=
+    played releasedLeft (publishRecord 1)
+      ⟨rfl, by decide, List.prefix_rfl, by decide,
+        ⟨b 1, play_keeps_choice (publishRecord 0) recordChosen, Nat.le_refl _⟩, Or.inr acceptedRight, by decide⟩
+  have enrolledThird : Reachable genesis enrolled := played releasedBoth _ rfl
+  have grantedThird : Reachable genesis granted := played enrolledThird _ trivial
+  have stable := play_keeps_choice (request 2 (.promise (b 1) .none))
+    (play_keeps_choice (request 2 (.join genesis .create))
+      (play_keeps_choice (publishRecord 1) (play_keeps_choice (publishRecord 0) recordChosen)))
+  exact played grantedThird _ (accepted_from_zero _ _ _ _ _ rfl rfl (by decide)
+    ⟨b 1, stable, Nat.le_refl _⟩)
+
+theorem single_trim_floor_has_reachable_origin :
+    Reachable genesis (play firstHead (request 0 (.trim (b 1) 1))) :=
+  played first_head_reached _ trivial
+
 private def secondHead : Model :=
   let next := Entry.record 18
   let issued := firstHead.issue (b 1) next
