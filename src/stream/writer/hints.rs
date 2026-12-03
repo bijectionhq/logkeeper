@@ -1,12 +1,13 @@
 //! The session's view of the archive and the region's anchors
-//! (IMPLEMENTATION §2.6, §4.4): the root object (I2), the hint register, the
-//! verified archive cut, the verified-terminal walk, the AR5 hop check and
-//! the roster snapshot pointers (SPEC §5.11).
+//! (IMPLEMENTATION §2.6, §4.4): the root object (I2; read only, keepers
+//! write it, §8.7), the hint register, the verified archive cut, the
+//! verified-terminal walk, the AR5 hop check and the roster snapshot
+//! pointers (SPEC §5.11).
 //! Every object name, format and check lives in `crate::stream::archive` and
 //! `journal_history::attest`; this is only the session's adapter onto
 //! [`Archive`] and [`Verifier`] and the walker's [`HintSource`].
 
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 use journal_contract::{BoxFuture, StreamId};
 use journal_history::{Lsn, kernel::Genesis};
@@ -36,29 +37,6 @@ impl ArchiveHints {
 
     pub(crate) fn enabled(&self) -> bool {
         self.archive.is_some()
-    }
-
-    /// The newest root attempt of `log`, if any (I7: attempts stay dense).
-    pub(crate) async fn root_attempt(&self, log: StreamId) -> io::Result<Option<u32>> {
-        match &self.archive {
-            Some(archive) => Ok(archive.latest_root(log).await?.map(|(attempt, _)| attempt)),
-            None => Ok(None),
-        }
-    }
-
-    /// I2: create `archive/<log>/root/<attempt>` with `s0` create-only, or
-    /// adopt the genesis another creator placed first. Without an archive
-    /// the caller's `s0` stands.
-    pub(crate) async fn create_root(
-        &self,
-        log: StreamId,
-        attempt: u32,
-        s0: &Genesis,
-    ) -> io::Result<Genesis> {
-        match &self.archive {
-            Some(archive) => archive.create_root(log, attempt, s0).await,
-            None => Ok(s0.clone()),
-        }
     }
 
     /// The positions the roster snapshot pointers of the journal log `log`

@@ -93,6 +93,16 @@ pub(super) fn write_request_body(out: &mut Encoder, request: &Request) -> io::Re
             out.u128(stream.0)?;
             out.u32(*for_ms)?;
         }
+        Request::Create {
+            stream,
+            genesis,
+            supersedes,
+        } => {
+            out.u8(18)?;
+            out.u128(stream.0)?;
+            write_genesis(out, genesis)?;
+            out.option(supersedes.as_ref(), |out, segment| out.u128(segment.0))?;
+        }
     }
     Ok(())
 }
@@ -151,6 +161,11 @@ pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
         17 => Request::Shed {
             stream: StreamId(input.u128()?),
             for_ms: input.u32()?,
+        },
+        18 => Request::Create {
+            stream: StreamId(input.u128()?),
+            genesis: read_genesis(&mut input)?,
+            supersedes: input.option(|input| Ok(StreamId(input.u128()?)))?,
         },
         _ => return Err(invalid("unknown kwire request tag")),
     };
@@ -434,6 +449,10 @@ pub(super) fn write_reply_body(out: &mut Encoder, reply: &Reply) -> io::Result<(
             out.u8(0xaa)?;
             out.u32(*for_ms)?;
         }
+        Reply::Rooted { genesis } => {
+            out.u8(0xab)?;
+            write_genesis(out, genesis)?;
+        }
     }
     Ok(())
 }
@@ -488,6 +507,9 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
         },
         0xaa => Reply::Shedding {
             for_ms: input.u32()?,
+        },
+        0xab => Reply::Rooted {
+            genesis: read_genesis(&mut input)?,
         },
         _ => return Err(invalid("unknown kwire reply tag")),
     };

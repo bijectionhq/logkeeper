@@ -15,10 +15,11 @@ pub struct Network {
     /// Mutually authenticated connections with this node's certificate.
     /// Every ballot's identity is `transport.identity_id()`.
     pub transport: Arc<dyn Transport>,
-    /// The region's archive bucket: hints, root objects and the archive cut.
-    /// Without it, walks start only from the session cache and the anchors,
-    /// `create` cannot decide `s₀` create-only (I2) and `Durability::Archived`
-    /// appends are refused `Unavailable`.
+    /// The region's archive bucket, read only: hints, root objects and the
+    /// archive cut. Nodes never write it; keepers write the root on `Create`
+    /// (IMPLEMENTATION §8.7). Without it, walks start only from the session
+    /// cache and the anchors, and `Durability::Archived` appends are refused
+    /// `Unavailable`.
     pub store: Option<Arc<dyn ObjectStore>>,
     /// Each journal's anchor: its own log's first segment and initial roster.
     pub anchors: Vec<Anchor>,

@@ -104,6 +104,20 @@ pub enum Request {
         stream: StreamId,
         for_ms: u32,
     },
+    /// `Join` of a log's first segment (`base = 0`, no `prev`), with the
+    /// root decided by this keeper (I2 as revised in IMPLEMENTATION §8.7).
+    /// A keeper with an archive store first writes the log's root attempt
+    /// create-only through its own store: the latest attempt if none
+    /// exists, the next one if `supersedes` names the latest attempt's
+    /// segment (the creator saw a majority of it answer `Expired`, I7).
+    /// When the root names another first segment the keeper answers
+    /// `Rooted` and joins nothing; otherwise it joins as for `Join`. A
+    /// keeper without an archive store only joins. Admitted as `Join`.
+    Create {
+        stream: StreamId,
+        genesis: Genesis,
+        supersedes: Option<StreamId>,
+    },
 }
 
 impl Request {
@@ -184,6 +198,11 @@ pub enum Reply {
     /// when the keeper's mark table is full.
     Shedding {
         for_ms: u32,
+    },
+    /// Definite answer to `Create`: the log's root names this other first
+    /// segment. The creator joins it instead.
+    Rooted {
+        genesis: Genesis,
     },
     Refused(Refusal),
 }

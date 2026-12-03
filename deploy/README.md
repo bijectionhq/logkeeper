@@ -97,6 +97,20 @@ and for the `steward` role `urn:logkeeper:journal:<032x>`.
   outside this module. Keepers admit them by the `writer_scope` and
   `reader_scope` in each segment's genesis; there are no allowlists.
 
+**Archive bucket access.** Only keepers write the archive bucket. A log's
+root object (`archive/<log>/root/<attempt>`) is written create-only by the
+keepers of its first segment when they answer `Create`, through their own
+archive store, not by the creating node (IMPLEMENTATION §8.7). RTDB nodes
+therefore need no write permission on the archive bucket, for `create` or
+anything else. Read access (`s3:GetObject` and `s3:ListBucket` on
+`archive/*`) is optional: it lets a node start walks from hint and root
+objects and serve `Durability::Archived` appends. Without it `create`
+still works, walks start from the session cache and the anchors, and
+`Durability::Archived` appends are refused `Unavailable`. Keepers that run
+the archive driver (`[archive]`) need `PutObject` with `If-None-Match: *`
+on `archive/*`; a keeper without it joins first segments without writing
+their root, so a cell's keepers should agree on it.
+
 ## Inputs
 
 ```hcl

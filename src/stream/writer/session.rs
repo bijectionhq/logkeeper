@@ -204,14 +204,6 @@ fn keepers(segment: &Segment) -> Vec<KeeperId> {
         .collect()
 }
 
-fn store_error(error: io::Error) -> JournalError {
-    if error.kind() == io::ErrorKind::InvalidData {
-        JournalError::Corrupted
-    } else {
-        JournalError::Unavailable
-    }
-}
-
 /// One node's handle. Clones share a proposal and every log's session state.
 #[derive(Clone)]
 pub struct Keepers(Arc<Session>);
@@ -565,45 +557,62 @@ impl Keepers {
         let state = self.log(log);
         let mut fresh = false;
         let mut created = None;
-        // I7: join the newest root attempt first; move on only after a
-        // majority of its members answer `Expired`.
-        let mut attempt = self
-            .0
-            .hints
-            .root_attempt(log)
-            .await
-            .map_err(store_error)?
-            .unwrap_or(0);
-        for _ in 0..PLACEMENTS {
-            let roster = self.journal_roster(root.journal(), fresh).await?;
-            let members = placement::place(roster.entries.iter(), log, DATA_VOTERS, &[])
-                .ok_or(JournalError::Unavailable)?;
-            let s0 = first_segment(&root, members, roster.at).ok_or(JournalError::Unavailable)?;
-            // I2: one first segment per log, decided create-only.
-            let s0 = self
-                .0
-                .hints
-                .create_root(log, attempt, &s0)
-                .await
-                .map_err(store_error)?;
+        // I2 and I7, decided by the keepers (IMPLEMENTATION §8.7): each
+        // member of `s₀` writes the log's root through its own archive store
+        // before it joins, and answers `Rooted` with the root's genesis when
+        // the root names another one. The session joins that genesis, and
+        // re-places only after a majority of it answers `Expired`, naming it
+        // in `supersedes`. The session never touches the archive bucket.
+        let mut adopted: Option<Genesis> = None;
+        let mut supersedes = None;
+        let mut placements = 0;
+        for _ in 0..PLACEMENTS * 2 + 1 {
+            let (s0, from_root) = match adopted.take() {
+                Some(root_genesis) => (root_genesis, true),
+                None => {
+                    if placements == PLACEMENTS {
+                        break;
+                    }
+                    placements += 1;
+                    let roster = self.journal_roster(root.journal(), fresh).await?;
+                    let members = placement::place(roster.entries.iter(), log, DATA_VOTERS, &[])
+                        .ok_or(JournalError::Unavailable)?;
+                    let s0 = first_segment(&root, members, roster.at)
+                        .ok_or(JournalError::Unavailable)?;
+                    (s0, false)
+                }
+            };
             let segment = Segment::new(s0).ok_or(JournalError::Corrupted)?;
             if segment.genesis.log_id() != log {
                 return Err(JournalError::Corrupted);
             }
-            match create::join(self.0.transport.clone(), segment.id, &segment.genesis).await {
+            match create::join(
+                self.0.transport.clone(),
+                segment.id,
+                &segment.genesis,
+                supersedes,
+            )
+            .await
+            {
                 Ok(Joined::Joined) => {
                     created = Some(segment);
                     break;
                 }
-                // This attempt's s₀ can never be created: the next attempt
-                // re-places it on a fresh roster.
+                // Another placement won the root: join it.
+                Ok(Joined::Rooted(root_genesis)) => {
+                    adopted = Some(root_genesis);
+                    supersedes = None;
+                }
+                // This s₀ can never be created: re-place on a fresh roster,
+                // and ask the keepers for the next root attempt.
                 Ok(Joined::Expired) => {
                     fresh = true;
-                    attempt = attempt.checked_add(1).ok_or(JournalError::Unavailable)?;
+                    supersedes = Some(segment.id);
                 }
-                Err(JournalError::Unavailable) => {
-                    // s₀ may already be forgotten behind later segments:
-                    // creation is idempotent while the log is not ended.
+                Err(JournalError::Unavailable) if from_root => {
+                    // The root's s₀ may already be forgotten behind later
+                    // segments: creation is idempotent while the log is not
+                    // ended, and the walk starts from it.
                     state.learn(&segment);
                     break;
                 }

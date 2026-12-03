@@ -912,7 +912,7 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
   and `spec_fork_ok` in the kernel harnesses; the differential oracle's
   genesis encoders.
 
-### 8.4 Certificate renewal in place (SPEC P6, O1)
+### 8.5 Certificate renewal in place (SPEC P6, O1)
 
 - **I11. A node renews its certificate in place, over the same key.**
   `Keepers::renew(&self, identity: NodeIdentity) -> io::Result<()>`
@@ -970,3 +970,41 @@ the pointer needs none, and it is checked by reading the record it names.
   fold. The AR5 `JournalProof` still folds from position 1 (§8.2 item 5).
   The collector deletes pointers only with the log's archive; there is one
   per `snapshot_every` roster records.
+
+### 8.7 Keepers write the archive root (supersedes the writer in I2)
+
+- **I12. The root is written by keepers, never by callers.** Before, the
+  creating session wrote `archive/<log>/root/<attempt>` create-only with
+  the caller's credentials before any `Join`. Now the creator sends
+  `Request::Create{stream, genesis, supersedes}` (kwire tag 18) to each
+  member of `s₀`, and each member that runs an archive store decides the
+  root through its own store (`Archive::decide_root`) before it joins:
+  attempt `0` if there is none; nothing if the latest attempt already
+  holds `s₀`; attempt `a + 1` if the latest attempt's segment id is
+  `supersedes`; otherwise it answers `Reply::Rooted{genesis}` (tag `0xab`,
+  definite) with the latest attempt's genesis and joins nothing. The
+  creator joins a `Rooted` genesis, and names a segment in `supersedes` only
+  after a majority of its members answered `Expired` (I7). Members of one
+  `s₀` all write the same bytes, so losing that race is harmless: the
+  write is create-only and content-checked. Walkers find the first segment
+  exactly as before (`root/<attempt>`, `chosen_root`).
+- **Why the creator still says `supersedes`.** A keeper cannot see another
+  segment's create floors, so it cannot tell a creator that re-places after
+  `Expired` from a rival that placed concurrently on a newer roster. The
+  rival must join the existing root (one `s₀` per log), the re-placer must
+  get the next attempt; `supersedes` is the creator's claim, trusted as the
+  successor rule always was, and admitted only from a caller that
+  `Genesis::admits_create` admits. Before writing, a keeper also checks
+  that the genesis is a first segment of the stream named, and that it is
+  a member.
+- **Admission and failure.** A store error answers `Busy` (not definite;
+  nothing joined). A keeper without an archive store treats `Create` as
+  `Join`, as does `KernelKeeper::call` for in-process callers. Plain
+  `KRequest::Join` of a first segment is still admitted (journal anchors
+  use it) and writes no root.
+- **Callers need no permission on the archive bucket for create.** The
+  session's `ArchiveHints::{root_attempt, create_root}` are deleted; the
+  session reads roots only when walking, and only if it has a store.
+  The bucket's writers are now keepers alone, which also ends root
+  squatting by nodes (`deploy/README.md`, "Archive bucket access").
+

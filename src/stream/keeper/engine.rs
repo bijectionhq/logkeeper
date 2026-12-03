@@ -967,6 +967,18 @@ mod kernel_path {
             caller: Caller,
             request: Request,
         ) -> Result<Reply, TransportError> {
+            // The transport server decides a first segment's root before it
+            // gets here (`transport::serve_connection`); without an archive
+            // store `Create` is a plain `Join`.
+            let request = match request {
+                Request::Create {
+                    stream, genesis, ..
+                } => Request::kernel(
+                    stream,
+                    crate::stream::keeper::kernel::KRequest::Join { genesis },
+                ),
+                request => request,
+            };
             let (response, receive) = oneshot::channel();
             self.work
                 .send(Work::Request {
@@ -1656,7 +1668,8 @@ mod kernel_path {
             Request::Kernel { .. }
             | Request::RaiseCreateFloor { .. }
             | Request::Forget { .. }
-            | Request::Shed { .. } => {
+            | Request::Shed { .. }
+            | Request::Create { .. } => {
                 unreachable!("planned by the kernel")
             }
         };

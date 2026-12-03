@@ -36,7 +36,7 @@ use std::{
 use futures::{StreamExt, stream::FuturesOrdered};
 use journal_contract::BoxFuture;
 use journal_history::{
-    KeeperId,
+    KeeperId, Lsn,
     attest::{RosterEntry, stamp::Stamp},
     kernel::{
         Caller, CellId, IdentityId, JournalId, KeyDigest, Member, NodeId, PoolId, Role, Scope,
@@ -76,7 +76,7 @@ use super::{
         metrics,
     },
     kwire::{
-        ALPN, Reply, Request, Transport, TransportError,
+        ALPN, KReply, KRequest, Reply, Request, Transport, TransportError,
         codec::{read_reply, read_request, write_reply, write_request},
     },
 };
@@ -896,6 +896,8 @@ impl Config {
                 Ok(())
             });
         }
+        // The archive store also decides first segments' roots (`Create`).
+        let mut roots = None;
         if let Some(section) = &self.archive {
             let store = match &section.bucket {
                 Some(bucket) => crate::stream::archive::bucket_store(bucket).await?,
@@ -908,6 +910,10 @@ impl Config {
                 archive_config.follower_delay = Duration::from_millis(ms);
             }
             let archive = Arc::new(Archive::keeper(store, id, archive_config));
+            roots = Some(Roots {
+                archive: Arc::clone(&archive),
+                keeper: id,
+            });
             let mut driver = ArchiveDriver::default();
             if let Some(secs) = section.period_secs {
                 driver.period = Duration::from_secs(secs.max(1));
@@ -937,8 +943,9 @@ impl Config {
                     };
                     let acceptor = acceptor.clone();
                     let keeper = keeper.clone();
+                    let roots = roots.clone();
                     connections.spawn(async move {
-                        let _ = serve_connection(socket, acceptor, keeper).await;
+                        let _ = serve_connection(socket, acceptor, keeper, roots).await;
                     });
                 }
             }
@@ -951,6 +958,66 @@ impl Config {
     }
 }
 
+/// This keeper's archive store, which writes the root of every log whose
+/// first segment it is asked to join (IMPLEMENTATION §8.7).
+#[derive(Clone)]
+struct Roots {
+    archive: Arc<Archive>,
+    keeper: KeeperId,
+}
+
+/// One request: `Create` decides the root first, everything else goes to
+/// the keeper as is.
+async fn answer(
+    keeper: &KernelKeeper,
+    roots: Option<&Roots>,
+    caller: Caller,
+    request: Request,
+) -> Result<Reply, TransportError> {
+    let Request::Create {
+        stream,
+        genesis,
+        supersedes,
+    } = request
+    else {
+        return keeper.call(caller, request).await;
+    };
+    if let Some(roots) = roots {
+        // Only an admitted creator, on a well-formed first segment that
+        // names this keeper, gets a root written. The kernel re-checks all
+        // of it, and the rest of `Join`'s admission, when it joins.
+        let first = genesis.prev.is_none()
+            && genesis.base == Lsn(0)
+            && genesis.stream_id().ok() == Some(stream);
+        if !first {
+            return Ok(Reply::kernel(KReply::InvalidLink));
+        }
+        if !genesis.admits_create(&caller) {
+            return Ok(Reply::kernel(KReply::Unauthorized));
+        }
+        if !genesis
+            .members
+            .iter()
+            .any(|(member, _)| member.keeper == roots.keeper)
+        {
+            return Ok(Reply::kernel(KReply::NotMember));
+        }
+        match roots
+            .archive
+            .decide_root(genesis.log_id(), &genesis, supersedes)
+            .await
+        {
+            Ok(root) if root == genesis => {}
+            Ok(root) => return Ok(Reply::Rooted { genesis: root }),
+            // Not definite: the creator retries, and nothing was joined.
+            Err(_) => return Ok(Reply::kernel(KReply::Busy)),
+        }
+    }
+    keeper
+        .call(caller, Request::kernel(stream, KRequest::Join { genesis }))
+        .await
+}
+
 /// One authenticated connection: derive the caller once, then decide its
 /// requests concurrently (the keeper groups them into rounds) and answer
 /// them in order.
@@ -958,6 +1025,7 @@ async fn serve_connection(
     socket: TcpStream,
     acceptor: TlsAcceptor,
     keeper: KernelKeeper,
+    roots: Option<Roots>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
@@ -992,8 +1060,11 @@ async fn serve_connection(
                 request = requests.recv(), if open && running.len() < SERVER_PIPELINE => match request {
                     Some(request) => {
                         let keeper = keeper.clone();
+                        let roots = roots.clone();
                         let caller = caller.clone();
-                        running.push_back(async move { keeper.call(caller, request).await });
+                        running.push_back(async move {
+                            answer(&keeper, roots.as_ref(), caller, request).await
+                        });
                     }
                     None => open = false,
                 },
