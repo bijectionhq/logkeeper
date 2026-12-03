@@ -2098,20 +2098,23 @@ theorem projected_uncertain_seal_ordinary (x : Logkeeper.Contract.Observed)
 
 /-- A guarded Writer's proposed Activity is public only if the
 in-call confirmation still permits this epoch to be installed. -/
-def resolveConfirmedWriterActivity (epoch quietMs : Nat) (confirmation : Option Observe.View) :
-    Logkeeper.Contract.Response :=
-  match confirmation with
-  | none => .err .unavailable
-  | some view =>
-    if view.epoch.all (fun current => current < epoch) then .err (.active quietMs)
+def resolveConfirmedWriterActivity (epoch : Nat) (policy : Guard) (quietMs : Nat)
+    (confirmation : Option Observe.View) : Logkeeper.Contract.Response :=
+  match policy, confirmation with
+  | .quiet requested, some view =>
+    if quietMs == requested && view.epoch.all (fun current => current < epoch) then .err (.active quietMs)
     else .err .unavailable
+  | _, _ => .err .unavailable
 
-private theorem resolved_writer_activity_eligible {epoch quietMs : Nat} {view : Observe.View}
-    (resolved : resolveConfirmedWriterActivity epoch quietMs (some view) = .err (.active quietMs)) :
+private theorem resolved_writer_activity_eligible {epoch quietMs : Nat} {policy : Guard} {view : Observe.View}
+    (resolved : resolveConfirmedWriterActivity epoch policy quietMs (some view) = .err (.active quietMs)) :
     view.epoch.all (fun current => decide (current < epoch)) = true := by
-  by_cases eligible : view.epoch.all (fun current => decide (current < epoch)) = true
-  · exact eligible
-  · simp [resolveConfirmedWriterActivity, eligible] at resolved
+  cases policy with
+  | none => simp [resolveConfirmedWriterActivity] at resolved
+  | quiet requested =>
+    by_cases eligible : view.epoch.all (fun current => decide (current < epoch)) = true
+    · exact eligible
+    · simp [resolveConfirmedWriterActivity, eligible] at resolved
 
 theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Observed)
     (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live)
@@ -2120,7 +2123,7 @@ theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Obs
     (authorized : frame.work.call.session.mayWrite = true) (positive : 0 < quietMs)
     (authority : view.epoch = live.sealed.map Prod.fst)
     (op : frame.work.call.op = .mut (.seal epoch (.quiet quietMs)))
-    (resolved : resolveConfirmedWriterActivity epoch quietMs (some view) = .err (.active quietMs))
+    (resolved : resolveConfirmedWriterActivity epoch (.quiet quietMs) quietMs (some view) = .err (.active quietMs))
     (returned : frame.work.call.result = .err (.active quietMs))
     (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
@@ -2147,8 +2150,8 @@ theorem confirmed_activity_authority_at_driver_cut [PayloadSize Logkeeper.Contra
     (knownCommitted : Committed g (abs (timeline.state invocation)) known)
     {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
     (pinned : Observe.sampleTarget sampling = some target)
-    (answered : Observe.confirmed reader caller target = some (keeper, view)) {epoch quietMs : Nat}
-    (resolved : resolveConfirmedWriterActivity epoch quietMs (some view) = .err (.active quietMs)) :
+    (answered : Observe.confirmed reader caller target = some (keeper, view)) {epoch quietMs : Nat} {policy : Guard}
+    (resolved : resolveConfirmedWriterActivity epoch policy quietMs (some view) = .err (.active quietMs)) :
     ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
       let state := abs (timeline.state position)
       let history := Keeper.committedLog image
@@ -2180,7 +2183,7 @@ theorem projected_reported_writer_activity_ordinary [PayloadSize Logkeeper.Contr
     (projection : frame.before.state.stream = .live live) (authorized : frame.work.call.session.mayWrite = true)
     (authority : view.epoch = live.sealed.map Prod.fst)
     (op : frame.work.call.op = .mut (.seal machine.ballot.epoch (.quiet requested)))
-    (resolved : resolveConfirmedWriterActivity machine.ballot.epoch quietMs (some view) = .err (.active quietMs))
+    (resolved : resolveConfirmedWriterActivity machine.ballot.epoch (.quiet requested) quietMs (some view) = .err (.active quietMs))
     (returned : frame.work.call.result = .err (.active quietMs))
     (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
     (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
@@ -2214,7 +2217,7 @@ theorem reported_writer_activity_at_driver_cut [PayloadSize Logkeeper.Contract.B
     (receipts : ∀ source, Seal.votes machine source = some (.active quietMs) →
       ∃ d ∈ (abs (timeline.state response)).delivered, d.message.context.keeper = source ∧
         d.message.request = .promise machine.ballot machine.guard ∧ d.answer = .active quietMs)
-    (resolved : resolveConfirmedWriterActivity machine.ballot.epoch quietMs (some view) = .err (.active quietMs)) :
+    (resolved : resolveConfirmedWriterActivity machine.ballot.epoch (.quiet requested) quietMs (some view) = .err (.active quietMs)) :
     ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
       let state := abs (timeline.state position)
       let history := Keeper.committedLog image
@@ -2777,8 +2780,15 @@ theorem uncertain_retired_ensemble_activity_is_linearizable :
 
 theorem confirmed_retired_ensemble_activity_is_linearizable :
     let successor : Observe.View := ⟨3, 0, 1, some 3, some .writer, false, false, 0⟩
-    Linearizable testLimits (staleActivityHistory (resolveConfirmedWriterActivity 2 40 (some successor))) :=
+    Linearizable testLimits (staleActivityHistory (resolveConfirmedWriterActivity 2 (.quiet 40) 40 (some successor))) :=
   uncertain_retired_ensemble_activity_is_linearizable
+
+theorem guarded_writer_activity_rejects_mismatched_duration :
+    let before : Observe.View := ⟨1, 0, 1, some 1, some .writer, false, false, 0⟩
+    resolveConfirmedWriterActivity 2 (.quiet 40) 41 (some before) = .err .unavailable ∧
+      resolveConfirmedWriterActivity 2 .none 40 (some before) = .err .unavailable ∧
+      resolveConfirmedWriterActivity 2 (.quiet 40) 40 (some before) = .err (.active 40) :=
+  ⟨rfl, rfl, rfl⟩
 
 #eval check testLimits retiredEnsembleHistory
 
