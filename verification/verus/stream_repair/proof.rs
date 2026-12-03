@@ -18,6 +18,8 @@ pub struct JournalId(pub u128);
 #[derive(Clone, Copy)]
 pub struct KeeperId(pub u128);
 #[derive(Clone, Copy)]
+pub struct StreamId(pub u128);
+#[derive(Clone, Copy)]
 pub struct LinkIndex(pub u64);
 #[derive(Clone, Copy)]
 pub struct Lsn(pub u64);
@@ -31,6 +33,9 @@ pub mod authority;
 
 #[path = "../../../src/stream/repair/decide.rs"]
 mod production;
+
+#[path = "../../../src/stream/placement.rs"]
+mod placement;
 
 mod laws;
 

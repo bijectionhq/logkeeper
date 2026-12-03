@@ -32,7 +32,19 @@ pub(crate) enum Due {
     Rotate(usize),
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl Due {
+        pub(crate) open spec fn spec_slot(self) -> usize {
+            match self {
+                Self::Lost(slot) | Self::Rotate(slot) => slot,
+            }
+        }
+    }
+}
+
 impl Due {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == self.spec_slot()))]
     pub(crate) fn slot(self) -> usize {
         match self {
             Self::Lost(slot) | Self::Rotate(slot) => slot,

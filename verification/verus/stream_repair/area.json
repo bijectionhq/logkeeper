@@ -5,7 +5,9 @@
     "--verify-module",
     "production",
     "--verify-module",
-    "laws"
+    "laws",
+    "--verify-module",
+    "placement::kernel"
   ],
   "min_verified_functions": 28,
   "controls": {
@@ -180,6 +182,23 @@
           "file": "src/stream/repair/decide.rs",
           "function": "spare_is_eligible",
           "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 27
+    },
+    "CS-S12-ignore-unavailable-spare": {
+      "mutate": [
+        {
+          "file": "src/stream/placement.rs",
+          "find": "            if unavailable[j].0 == replacement.keeper.0 {",
+          "replace": "            if unavailable[j].0 == replacement.keeper.0 && j == unavailable.len() {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/placement.rs",
+          "function": "fits",
+          "category": "invariant not satisfied at end of loop body"
         }
       ],
       "min_verified_functions": 27
