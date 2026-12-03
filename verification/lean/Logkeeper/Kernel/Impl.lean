@@ -4292,6 +4292,123 @@ theorem ImplNext.writer_events_persist {g : Genesis} {state after : ImplState Pa
       ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder,
       Bool.false_eq_true, ite_false, queue_keeps_writer_events, List.suffix_rfl]
 
+private theorem ImplNext.delivery_frame {g : Genesis} {before after : ImplState Payload}
+    (edge : ImplNext g before after) :
+    (before.kernel.delivered = after.kernel.delivered ∧ after.transport.replies ⊆ before.transport.replies) ∨
+    ∃ packet, after = before.networkStep (.deliver packet) := by
+  have queuedDeliveries (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+      (state.queue packet).kernel.delivered = state.kernel.delivered := by
+    cases packet <;> rfl
+  have queuedReplies (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+      (state.queue packet).transport.replies = state.transport.replies := by
+    cases packet <;> rfl
+  have sent (transport : DriverTransport Payload) (packet : Option (TaggedRequest Payload)) :
+      ((packet.map transport.send).getD transport).replies = transport.replies := by
+    cases packet <;> rfl
+  have spent (transport : DriverTransport Payload) (reply : TaggedReply Payload) :
+      (transport.spend reply).replies ⊆ transport.replies := by
+    intro other seen
+    exact List.mem_of_mem_erase seen
+  have driven (driver : HolderDriver Payload) (ctx : Ctx) (maxEntries : Nat) :
+      (driver.drive ctx maxEntries).kernel.delivered = driver.kernel.delivered := by
+    unfold HolderDriver.drive
+    dsimp only
+    split <;> rfl
+  cases edge <;> try exact .inl ⟨rfl, List.Subset.refl _⟩
+  case network event pending =>
+    cases event with
+    | deliver packet => exact .inr ⟨packet, rfl⟩
+    | spend reply => exact .inl ⟨rfl, spent _ reply⟩
+    | drop | duplicate | restart | lose | wipe => exact .inl ⟨rfl, List.Subset.refl _⟩
+  case submit session actor ballot holder present sealed ticket first batch unused discipline =>
+    exact .inl ⟨(issue_records_keeps_frame before.kernel holder.ballot
+      (records ((Holder.submit holder ticket first batch).1.issued.drop holder.issued.length))).2.1.symm,
+      List.Subset.refl _⟩
+  all_goals
+    apply Or.inl
+    simp only [ImplState.observeContact, ImplState.observeReply, ImplState.sealContact, ImplState.sealReply,
+      ImplState.renewInstallation, ImplState.recordSealEvent, ImplState.receiveInstallation,
+      ImplState.expireInstallation, ImplState.receiveAccepted, ImplState.holderRequest, ImplState.holderReply,
+      ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder, ImplState.holderDrive,
+      ImplState.driveInstallation, Bool.false_eq_true, eq_self, ite_false, ite_true, queuedDeliveries, queuedReplies, driven, sent,
+      spent, List.Subset.refl, true_and]
+
+private def observerSampleAt (state : ImplState Payload) (actor : Nat) (known : List Link)
+    (keeper : KeeperId) : Option Observe.Sample :=
+  (state.observers actor).bind fun reader =>
+    if reader.known = known then Observe.samples reader keeper else none
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem new_sample_after_observe_advance {before after : ImplState Payload}
+    {actor updated : Nat} {known : List Link} {keeper : KeeperId} {sample : Observe.Sample}
+    (reader : Observe.State) (event : Observe.Event Payload)
+    (active : before.observers updated = some reader)
+    (changed : after.observers = System.replace before.observers updated (some (Observe.advance reader event).1))
+    (absent : observerSampleAt before actor known keeper ≠ some sample)
+    (present : observerSampleAt after actor known keeper = some sample) :
+    actor = updated ∧ reader.known = known ∧ ∃ rpc idle, event = .reply rpc keeper (sample.onWire idle) := by
+  by_cases sameActor : actor = updated
+  · subst updated
+    by_cases sameBasis : reader.known = known
+    · have saved : Observe.samples (Observe.advance reader event).1 keeper = some sample := by
+        simpa [observerSampleAt, changed, System.replace, Observe.advance_keeps_known, sameBasis] using present
+      rcases Observe.advance_sample_origin reader event keeper sample saved with prior | reported
+      · exact False.elim (absent (by simp [observerSampleAt, active, sameBasis, prior]))
+      · exact ⟨rfl, sameBasis, reported⟩
+    · simp [observerSampleAt, changed, System.replace, Observe.advance_keeps_known, sameBasis] at present
+  · exact False.elim (absent (by simpa [observerSampleAt, changed, System.replace, sameActor] using present))
+
+private theorem ImplNext.new_observer_sample {g : Genesis} {before after : ImplState Payload}
+    (edge : ImplNext g before after) {actor : Nat} {known : List Link} {keeper : KeeperId} {sample : Observe.Sample}
+    (absent : observerSampleAt before actor known keeper ≠ some sample)
+    (present : observerSampleAt after actor known keeper = some sample) :
+    ∃ (reply : TaggedReply Payload) (reader : Observe.State) (idle : Nat),
+      reply ∈ before.transport.replies ∧ reply.tag.actor = actor ∧
+      reply.delivery.message.context.keeper = keeper ∧ reply.delivery.answer = sample.onWire idle ∧
+      before.observers actor = some reader ∧ reader.known = known ∧ after = before.observeReply actor reader reply := by
+  have unmodified (same : after.observers = before.observers) : False := by
+    apply absent
+    simpa only [observerSampleAt, same] using present
+  have queuing (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+      (state.queue packet).observers = state.observers := by cases packet <;> rfl
+  cases edge <;> try exact False.elim (unmodified rfl)
+  case network event available => cases event <;> exact False.elim (unmodified rfl)
+  case beginObserve updated basis mode retries vacant verified =>
+    by_cases same : actor = updated
+    · simp [observerSampleAt, ImplState.beginObserve, System.replace, same, Observe.start, Observe.samples] at present
+    · exact False.elim (absent (by simpa [observerSampleAt, ImplState.beginObserve, System.replace, same] using present))
+  case observeRelocate updated reader basis retries active locating verified =>
+    by_cases same : actor = updated
+    · simp [observerSampleAt, ImplState.relocateObserve, System.replace, same, Observe.restart_no_sample] at present
+    · exact False.elim (absent (by simpa [observerSampleAt, ImplState.relocateObserve, System.replace, same] using present))
+  case observeContact updated ctx reader active =>
+    obtain ⟨_, _, _, _, impossible⟩ :=
+      new_sample_after_observe_advance reader (.contact ctx.keeper) active rfl absent present
+    contradiction
+  case observeReply updated reader active reply received recipient =>
+    let event := Observe.Event.reply reply.tag.ticket reply.delivery.message.context.keeper reply.delivery.answer
+    obtain ⟨rfl, basis, _, idle, recorded⟩ :=
+      new_sample_after_observe_advance reader event active rfl absent present
+    have fields := Observe.Event.reply.inj recorded
+    exact ⟨reply, reader, idle, received, recipient, fields.2.1, fields.2.2, active, basis, rfl⟩
+  case observeEvaluate updated reader active =>
+    obtain ⟨_, _, _, _, impossible⟩ :=
+      new_sample_after_observe_advance reader .evaluate active rfl absent present
+    contradiction
+  case observeExpire updated reader active rpc keeper =>
+    obtain ⟨_, _, _, _, impossible⟩ :=
+      new_sample_after_observe_advance reader (.expired rpc keeper) active rfl absent present
+    contradiction
+  case observeExhaust updated reader active =>
+    obtain ⟨_, _, _, _, impossible⟩ :=
+      new_sample_after_observe_advance reader .exhaust active rfl absent present
+    contradiction
+  all_goals
+    apply False.elim (unmodified ?_)
+    simp only [ImplState.sealContact, ImplState.sealReply, ImplState.renewInstallation, ImplState.recordSealEvent,
+      ImplState.receiveInstallation, ImplState.expireInstallation, ImplState.holderRequest,
+      ImplState.holderReply, ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder, Bool.false_eq_true, eq_self, ite_false, queuing]
+
 inductive ImplReachable (g : Genesis) : ImplState Payload → Prop
   | initial (formed : g.WellFormed) : ImplReachable g ImplState.initial
   | next {state after} : ImplReachable g state → ImplNext g state after → ImplReachable g after
@@ -4305,6 +4422,60 @@ theorem ImplReachable.inv {g : Genesis} {state : ImplState Payload}
 theorem impl_laws {g : Genesis} {state : ImplState Payload}
     (execution : ImplReachable g state) : Reachable g (abs state) :=
   execution.inv.reachable
+
+/-- Every sample in a reachable observer's slot belongs to that round's
+contacts, including after Locate and retry. -/
+theorem ImplReachable.observer_slots_contacted {g : Genesis} {final : ImplState Payload}
+    (reached : ImplReachable g final) :
+    ∀ actor reader, final.observers actor = some reader → Observe.SlotsContacted reader := by
+  induction reached with
+  | initial _ =>
+    intro actor reader active
+    contradiction
+  | @next before after _ edge prior =>
+    have unchanged (same : after.observers = before.observers) :
+        ∀ actor reader, after.observers actor = some reader → Observe.SlotsContacted reader := by
+      intro actor reader active
+      rw [same] at active
+      exact prior actor reader active
+    have update (actor : Nat) (reader : Observe.State) (ready : Observe.SlotsContacted reader)
+        (written : after.observers = System.replace before.observers actor (some reader)) :
+        ∀ source sample, after.observers source = some sample → Observe.SlotsContacted sample := by
+      intro source sample linked
+      rw [written, System.replace] at linked
+      by_cases same : source = actor
+      · have exactReader : reader = sample := Option.some.inj (by simpa only [ite_eq_left same] using linked)
+        exact exactReader ▸ ready
+      · exact prior source sample (by simpa only [ite_eq_right same] using linked)
+    have queuing (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+        (state.queue packet).observers = state.observers := by cases packet <;> rfl
+    cases edge <;> try exact unchanged rfl
+    case network event available => cases event <;> exact unchanged rfl
+    case beginObserve actor known mode retries vacant verified =>
+      exact update actor _ (Observe.start_slots_contacted g known mode retries) rfl
+    case observeRelocate actor reader known retries active locating verified =>
+      exact update actor _ (Observe.restart_slots_contacted reader known retries) rfl
+    case observeContact actor ctx reader active =>
+      exact update actor _ (Observe.advance_preserves_slot_contacts reader
+        (.contact ctx.keeper : Observe.Event Payload) (prior actor reader active)) rfl
+    case observeReply actor reader active reply received recipient =>
+      exact update actor _ (Observe.advance_preserves_slot_contacts reader
+        (.reply reply.tag.ticket reply.delivery.message.context.keeper reply.delivery.answer) (prior actor reader active)) rfl
+    case observeEvaluate actor reader active =>
+      exact update actor _ (Observe.advance_preserves_slot_contacts reader
+        (.evaluate : Observe.Event Payload) (prior actor reader active)) rfl
+    case observeExpire actor reader active rpc keeper =>
+      exact update actor _ (Observe.advance_preserves_slot_contacts reader
+        (.expired rpc keeper : Observe.Event Payload) (prior actor reader active)) rfl
+    case observeExhaust actor reader active =>
+      exact update actor _ (Observe.advance_preserves_slot_contacts reader
+        (.exhaust : Observe.Event Payload) (prior actor reader active)) rfl
+    all_goals
+      apply unchanged
+      simp only [ImplState.sealContact, ImplState.sealReply, ImplState.renewInstallation, ImplState.recordSealEvent,
+        ImplState.receiveInstallation, ImplState.expireInstallation, ImplState.holderRequest,
+        ImplState.holderReply, ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder,
+        Bool.false_eq_true, eq_self, ite_false, queuing]
 
 /-- Event positions are driver sequence numbers. They order invocation,
 delivery, and return even when wall-clock readings coincide. -/
@@ -4753,6 +4924,162 @@ theorem DriverTimeline.observe_window {g : Genesis} (timeline : DriverTimeline g
   refine ⟨contacted, abs (timeline.state position), image, ?_, ?_, live, snapshot⟩
   · exact timeline.between invoked (Nat.le_trans (Nat.le_of_lt responded) bounded)
   · exact timeline.between (Nat.le_of_lt responded) bounded
+
+private theorem DriverTimeline.entered {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} {property : ImplState Payload → Prop} (ordered : invocation ≤ response)
+    (absent : ¬ property (timeline.state invocation)) (present : property (timeline.state response)) :
+    ∃ position, invocation ≤ position ∧ position < response ∧
+      ¬ property (timeline.state position) ∧ property (timeline.state (position + 1)) := by
+  induction response with
+  | zero =>
+    have start : invocation = 0 := Nat.eq_zero_of_le_zero ordered
+    exact False.elim (absent (start ▸ present))
+  | succ previous prior =>
+    by_cases earlier : invocation ≤ previous
+    · by_cases already : property (timeline.state previous)
+      · obtain ⟨position, started, returned, before, after⟩ := prior earlier already
+        exact ⟨position, started, Nat.lt_trans returned (Nat.lt_succ_self _), before, after⟩
+      · exact ⟨previous, earlier, Nat.lt_succ_self _, already, present⟩
+    · have start : invocation = previous + 1 := by omega
+      exact False.elim (absent (start ▸ present))
+
+/-- A new recorded delivery within a window identifies the driver's actual
+network event and the keeper image that produced it. -/
+theorem DriverTimeline.delivery_at {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} (ordered : invocation ≤ response) (bounded : response ≤ timeline.stop)
+    {delivery : Delivery Payload} (absent : delivery ∉ (timeline.state invocation).kernel.delivered)
+    (present : delivery ∈ (timeline.state response).kernel.delivered) :
+    ∃ (position : Nat) (packet : TaggedRequest Payload), invocation ≤ position ∧ position < response ∧
+      timeline.state (position + 1) = (timeline.state position).networkStep (.deliver packet) ∧
+      delivery = Delivery.step packet.message ((timeline.state position).kernel.images packet.message.context.keeper) := by
+  obtain ⟨position, started, returned, before, after⟩ := timeline.entered
+    (property := fun state => delivery ∈ state.kernel.delivered) ordered absent present
+  rcases (timeline.advance position (Nat.lt_of_lt_of_le returned bounded)).delivery_frame with same | ⟨packet, delivered⟩
+  · exact False.elim (before (same.1.symm ▸ after))
+  · rw [delivered] at after
+    exact ⟨position, packet, started, returned, delivered, (List.mem_cons.mp after).resolve_right before⟩
+
+/-- A new tagged reply identifies its delivered packet even if an earlier
+request generated the identical untagged response. -/
+theorem DriverTimeline.tagged_reply_at {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} (ordered : invocation ≤ response) (bounded : response ≤ timeline.stop)
+    {reply : TaggedReply Payload} (absent : reply ∉ (timeline.state invocation).transport.replies)
+    (present : reply ∈ (timeline.state response).transport.replies) :
+    ∃ (position : Nat) (packet : TaggedRequest Payload), invocation ≤ position ∧ position < response ∧
+      timeline.state (position + 1) = (timeline.state position).networkStep (.deliver packet) ∧
+      reply = ⟨packet.tag, Delivery.step packet.message
+        ((timeline.state position).kernel.images packet.message.context.keeper)⟩ := by
+  obtain ⟨position, started, returned, before, after⟩ := timeline.entered
+    (property := fun state => reply ∈ state.transport.replies) ordered absent present
+  rcases (timeline.advance position (Nat.lt_of_lt_of_le returned bounded)).delivery_frame with same | ⟨packet, delivered⟩
+  · exact False.elim (before (same.2 after))
+  · rw [delivered] at after
+    exact ⟨position, packet, started, returned, delivered, (List.mem_cons.mp after).resolve_right before⟩
+
+/-- The selected samples refer to replies that were present when the
+read driver received them. The transport invariant binds those replies to
+real deliveries and the window excludes earlier duplicate traffic. -/
+theorem DriverTimeline.read_matches_of_recorded_replies {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response : Nat} (bounded : response ≤ timeline.stop) {reader : Observe.State}
+    (received : ∀ keeper sample, Observe.samples reader keeper = some sample →
+      keeper ∈ reader.contacted ∧ ∃ (receivedAt : Nat) (reply : TaggedReply Payload),
+        invocation ≤ receivedAt ∧ receivedAt ≤ response ∧
+        reply ∈ (timeline.state receivedAt).transport.replies ∧
+        reply ∉ (timeline.state invocation).transport.replies ∧
+        reply.delivery.message.context.keeper = keeper ∧
+        (∃ caller, reply.delivery.message.request = .observe caller reader.known.length) ∧
+        reply.delivery.answer = sample.onWire reply.delivery.message.context.idleMs) :
+    timeline.ReadMatches invocation response reader := by
+  intro keeper sample recorded
+  obtain ⟨contacted, receivedAt, reply, afterStart, within, sent, fresh, recipient, request, answer⟩ :=
+    received keeper sample recorded
+  have atReceipt := Nat.le_trans within bounded
+  obtain ⟨position, packet, started, beforeReceipt, delivered, sameReply⟩ :=
+    timeline.tagged_reply_at afterStart atReceipt fresh sent
+  have exactReply := congrArg TaggedReply.delivery sameReply
+  refine ⟨contacted, position, reply.delivery, started, Nat.lt_of_lt_of_le beforeReceipt within,
+    recipient, request, ?_, ?_, answer⟩
+  · have message := congrArg Delivery.message exactReply
+    change reply.delivery.message = packet.message at message
+    have keeperExact : packet.message.context.keeper = keeper :=
+      (congrArg (fun m => m.context.keeper) message).symm.trans recipient
+    simpa only [message, keeperExact, abs] using exactReply
+  · change (timeline.state (position + 1)).kernel = (timeline.state position).kernel.deliver reply.delivery.message
+    rw [delivered]
+    have message := congrArg Delivery.message exactReply
+    change reply.delivery.message = packet.message at message
+    rw [message]
+    rfl
+
+/-- Each sample of an actual observer comes from a tagged reply handled in
+that call. A Locate with a new verified basis clears all older samples. -/
+theorem DriverTimeline.observe_sample_reply_at {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response actor : Nat} (ordered : invocation ≤ response) (bounded : response ≤ timeline.stop)
+    {final : Observe.State} (vacant : (timeline.state invocation).observers actor = none)
+    (finished : (timeline.state response).observers actor = some final) {keeper : KeeperId} {sample : Observe.Sample}
+    (sampled : Observe.samples final keeper = some sample) :
+    ∃ (position : Nat) (reply : TaggedReply Payload) (reader : Observe.State) (idle : Nat),
+      invocation ≤ position ∧ position < response ∧
+      reply ∈ (timeline.state position).transport.replies ∧ reply.tag.actor = actor ∧
+      reply.delivery.message.context.keeper = keeper ∧ reply.delivery.answer = sample.onWire idle ∧
+      (timeline.state position).observers actor = some reader ∧ reader.known = final.known ∧
+      timeline.state (position + 1) = (timeline.state position).observeReply actor reader reply := by
+  have empty : observerSampleAt (timeline.state invocation) actor final.known keeper ≠ some sample := by
+    simp [observerSampleAt, vacant]
+  have recorded : observerSampleAt (timeline.state response) actor final.known keeper = some sample := by
+    simp [observerSampleAt, finished, sampled]
+  obtain ⟨position, started, returned, before, after⟩ := timeline.entered
+    (property := fun state => observerSampleAt state actor final.known keeper = some sample) ordered empty recorded
+  obtain ⟨reply, reader, idle, receipt⟩ :=
+    (timeline.advance position (Nat.lt_of_lt_of_le returned bounded)).new_observer_sample before after
+  exact ⟨position, reply, reader, idle, started, returned, receipt⟩
+
+/-- The caller's read driver supplies a fresh actor tag and matches
+replies to the Observe request issued for the reader's verified basis. -/
+structure DriverTimeline.ObserveRouting {g : Genesis} (timeline : DriverTimeline g Payload)
+    (actor invocation response : Nat) : Prop where
+  fresh : ∀ reply ∈ (timeline.state invocation).transport.replies, reply.tag.actor ≠ actor
+  query : ∀ position reply reader, invocation ≤ position → position < response →
+    (timeline.state position).observers actor = some reader →
+    timeline.state (position + 1) = (timeline.state position).observeReply actor reader reply →
+    ∃ caller, reply.delivery.message.request = .observe caller reader.known.length
+
+theorem DriverTimeline.ObserveRouting.through {g : Genesis} {timeline : DriverTimeline g Payload}
+    {actor invocation earlier response : Nat} (routing : timeline.ObserveRouting actor invocation response)
+    (within : earlier ≤ response) : timeline.ObserveRouting actor invocation earlier :=
+  ⟨routing.fresh, fun position reply reader started received active advanced =>
+    routing.query position reply reader started (Nat.lt_of_lt_of_le received within) active advanced⟩
+
+theorem DriverTimeline.ReadMatches.through {g : Genesis} {timeline : DriverTimeline g Payload}
+    {invocation earlier response : Nat} {reader : Observe.State} (matched : timeline.ReadMatches invocation earlier reader)
+    (within : earlier ≤ response) : timeline.ReadMatches invocation response reader := by
+  intro keeper sample sampled
+  obtain ⟨contacted, position, receipt, started, received, rest⟩ := matched keeper sample sampled
+  exact ⟨contacted, position, receipt, started, Nat.lt_of_lt_of_le received within, rest⟩
+
+/-- Actual observer samples identify the recorded keeper deliveries
+inside the public call under the driver's ticket routing. -/
+theorem DriverTimeline.read_matches_of_sampled_observer {g : Genesis} (timeline : DriverTimeline g Payload)
+    {invocation response actor : Nat} (ordered : invocation ≤ response) (bounded : response ≤ timeline.stop)
+    {final : Observe.State} (vacant : (timeline.state invocation).observers actor = none)
+    (finished : (timeline.state response).observers actor = some final)
+    (routing : timeline.ObserveRouting actor invocation response) :
+    timeline.ReadMatches invocation response final := by
+  apply timeline.read_matches_of_recorded_replies bounded
+  intro keeper sample sampled
+  obtain ⟨position, reply, reader, idle, started, returned, received, actorTag, recipient, answer,
+      active, basis, advanced⟩ := timeline.observe_sample_reply_at ordered bounded vacant finished sampled
+  obtain ⟨caller, query⟩ := routing.query position reply reader started returned active advanced
+  have sent : reply.delivery.message.request = .observe caller final.known.length := by
+    simpa only [basis] using query
+  have during := Nat.le_trans (Nat.le_of_lt returned) bounded
+  have safe := (timeline.reached during).inv
+  have knownReply := safe.transport.recorded reply received
+  have exactReply := observed_receipt_uses_context_idle safe.reachable knownReply caller sent sample answer
+  have newReply : reply ∉ (timeline.state invocation).transport.replies := fun prior => routing.fresh reply prior actorTag
+  have contacts := (timeline.reached bounded).observer_slots_contacted actor final finished
+  exact ⟨Observe.sample_comes_from_contacted_keeper contacts sampled, position, reply, started, Nat.le_of_lt returned,
+    received, newReply, recipient, ⟨caller, sent⟩, exactReply⟩
 
 /-- A later Seal recovers at least the retained floor of an earlier Head
 when its Promise round includes the Head's confirming ensemble. -/

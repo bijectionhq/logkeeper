@@ -1849,6 +1849,40 @@ theorem confirmed_head_at_driver_cut {g : Genesis} (timeline : DriverTimeline g 
   exact ⟨position, image, started, returned, live, committed, cut, project_confirmed_view_exact reached committed
     session target.ballot verified sizeAgrees view image.floor head floor metadata⟩
 
+/-- Both rounds of a linearizable Head can be attributed directly from the
+observer states the driver reached. The reply projection uses the same
+committed keeper image and owner that supplied the result. -/
+theorem confirmed_head_from_observer_states {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    {actor invocation sampledAt response : Nat}
+    (started : invocation ≤ sampledAt) (ordered : sampledAt ≤ response) (bounded : response ≤ timeline.stop)
+    (vacant : (timeline.state invocation).observers actor = none) {sampling reader : Observe.State}
+    (sampled : (timeline.state sampledAt).observers actor = some sampling)
+    (confirmed : (timeline.state response).observers actor = some reader)
+    (routing : timeline.ObserveRouting actor invocation response)
+    {known : List (Entry Logkeeper.Contract.Bytes)} (knows : reader.known = links known)
+    (knownCommitted : Committed g (abs (timeline.state invocation)) known)
+    {caller : Option Ballot} {target : Observe.Target} {keeper : KeeperId} {view : Observe.View}
+    (mode : reader.mode = .linearizable caller)
+    (phase : (reader = sampling ∧ reader.phase = .sampling) ∨ reader.phase = .confirming target)
+    (pinned : Observe.sampleTarget sampling = some target)
+    (completed : (Observe.advance (Payload := Logkeeper.Contract.Bytes) reader .evaluate).2 =
+      [.complete (.ok keeper view)])
+    (session : Logkeeper.Contract.Session)
+    (sizeAgrees : ∀ bytes : Logkeeper.Contract.Bytes, PayloadSize.byteSize bytes = bytes.length) :
+    ∃ (position : Nat) (image : Sigma Logkeeper.Contract.Bytes),
+      let state := abs (timeline.state position)
+      let history := Keeper.committedLog image
+      invocation ≤ position ∧ position < response ∧ state.images keeper = .live image ∧
+      Committed g state history ∧ view.cut = history.length ∧
+      projectConfirmedView target.ballot session view =
+        Logkeeper.Contract.Spec.view (projectLive state history image.floor) session := by
+  have first := timeline.read_matches_of_sampled_observer started (Nat.le_trans ordered bounded)
+    vacant sampled (routing.through ordered)
+  have final := timeline.read_matches_of_sampled_observer (Nat.le_trans started ordered) bounded
+    vacant confirmed routing
+  exact confirmed_head_at_driver_cut timeline bounded (first.through ordered) final knows knownCommitted
+    mode phase pinned completed session sizeAgrees
+
 /-- An acknowledged read can expose a shorter committed view under the
 current history. Its seal and retained bytes come from the same prefix. -/
 theorem projected_acknowledged_view_permitted {g : Genesis} {s : System Logkeeper.Contract.Bytes}
