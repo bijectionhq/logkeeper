@@ -787,6 +787,36 @@ pub struct Config {
     /// node configuration and never forgets an epoch.
     #[serde(default)]
     pub hints: Option<HintConfig>,
+    /// The keeper's fence key: a PKCS#8 Ed25519 private key that signs its
+    /// `Fenced` replies (fence certificates, SPEC r4 §7.1). Default
+    /// `<data>/fence.key`; a missing file is created with a fresh key
+    /// (mode 0600). The public key is printed at start and advertised in
+    /// the keeper's hint; node configurations name it as `fence_key`.
+    #[serde(default)]
+    pub fence_key: Option<PathBuf>,
+}
+
+/// Loads the keeper's fence key, creating it when the file is absent.
+pub fn load_fence_key(path: &Path) -> io::Result<journal_contract::next::log::Signer> {
+    use journal_contract::next::log::Signer;
+    match std::fs::read(path) {
+        Ok(pkcs8) => Signer::from_pkcs8(&pkcs8).ok_or_else(|| invalid("fence_key is not a PKCS#8 Ed25519 key")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (signer, pkcs8) = Signer::generate();
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(path)?;
+            io::Write::write_all(&mut file, &pkcs8)?;
+            file.sync_all()?;
+            Ok(signer)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Where and how a keeper advertises itself.
@@ -858,6 +888,18 @@ impl Config {
         }
         let acceptor = identity.acceptor()?;
         let keeper = journal_contract::next::log::KeeperId(id.0);
+        let fence_key = Arc::new(load_fence_key(
+            &self
+                .fence_key
+                .clone()
+                .unwrap_or_else(|| self.data.join("fence.key")),
+        )?);
+        let fence_public = fence_key.public_key();
+        eprintln!(
+            "keeper {} fence_key {}",
+            self.keeper,
+            fence_public.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let cache = Arc::new(EpochCache::new(keys, keeper));
         let segments = Arc::new(
             SegmentStore::open(
@@ -868,6 +910,7 @@ impl Config {
                     quiet_ms: self.quiet_ms,
                     capacity: self.capacity,
                     expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
+                    fence_key: Some(Arc::clone(&fence_key)),
                 },
                 Arc::clone(&cache),
             )
@@ -889,6 +932,7 @@ impl Config {
                 keeper,
                 zone: self.zone.clone(),
                 address: hints.advertise,
+                fence_key: fence_public,
                 state: HintState::Serving,
                 ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
                 capacity: self.capacity,

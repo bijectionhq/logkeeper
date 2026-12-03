@@ -1,4 +1,5 @@
-//! Ed25519 keys: a writer's segment key signs its batch seals.
+//! Ed25519 keys. A writer's segment key signs its batch seals; a keeper's
+//! fence key signs its fence replies (`SignedFenced`).
 
 use ring::{
     rand::SystemRandom,
@@ -12,7 +13,7 @@ pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) ->
         .is_ok()
 }
 
-/// A private Ed25519 key (a writer's segment key).
+/// A private Ed25519 key: a writer's segment key, or a keeper's fence key.
 pub struct Signer(Ed25519KeyPair);
 
 impl Signer {
@@ -57,4 +58,14 @@ impl std::fmt::Debug for Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Signer").field(&self.public_key()).finish()
     }
+}
+
+/// A keeper's deterministic fence key for tests and in-memory worlds (the
+/// reference log, in-process keepers). Never use it for a real keeper.
+pub fn test_fence_signer(keeper: super::KeeperId) -> Signer {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"logkeeper/test-fence-key\0");
+    hasher.update(keeper.0.to_be_bytes());
+    Signer::from_seed(&hasher.finalize().into())
 }

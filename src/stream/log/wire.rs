@@ -6,7 +6,8 @@
 
 use bytes::Bytes;
 use journal_contract::next::log::{
-    BATCH_SEAL_BYTES, BatchSeal, Lsn, Record, SegmentGenesis, SegmentId,
+    BATCH_SEAL_BYTES, BatchSeal, KeeperId, Lsn, Record, SegmentGenesis, SegmentId, Signature,
+    SignedFenced,
 };
 
 use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState, Unreadable};
@@ -14,11 +15,13 @@ use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState, Unreadabl
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF3 for the
-/// epoch format (phase 4: the `Punctured` refusal, epoch-labelled and
-/// sealed `Accepted` events, `Trimmed` with its chain). 0xF2 (phase 2) and
-/// phase 1 bodies (which began with their tag) are refused.
-pub const VERSION: u8 = 0xF3;
+/// The first byte of every segment wire body and WAL event: 0xF4 for the
+/// fence-certificate format (a state carries the keeper's fence signature;
+/// geneses carry member fence keys and predecessor certificates). 0xF3
+/// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
+/// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
+/// (which began with their tag) are refused.
+pub const VERSION: u8 = 0xF4;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -96,6 +99,16 @@ impl Out {
         self.lsn(s.floor);
         self.option_seal(&s.tip);
         self.option_seal(&s.signed);
+        match &s.fence {
+            None => self.u8(0),
+            Some(fence) => {
+                self.u8(1);
+                self.0.extend_from_slice(&fence.keeper.0.to_be_bytes());
+                self.lsn(fence.accepted);
+                self.0.extend_from_slice(&fence.chain);
+                self.0.extend_from_slice(&fence.signature.0);
+            }
+        }
     }
 }
 
@@ -197,6 +210,16 @@ impl<'a> In<'a> {
             floor: self.lsn()?,
             tip: self.option_seal()?,
             signed: self.option_seal()?,
+            fence: match self.u8()? {
+                0 => None,
+                1 => Some(SignedFenced {
+                    keeper: KeeperId(u128::from_be_bytes(self.take(16)?.try_into().ok()?)),
+                    accepted: self.lsn()?,
+                    chain: self.take(32)?.try_into().ok()?,
+                    signature: Signature(self.take(64)?.try_into().ok()?),
+                }),
+                _ => return None,
+            },
         })
     }
     fn done<T>(self, value: T) -> Option<T> {
@@ -724,6 +747,7 @@ mod tests {
                 .map(|(z, k)| Member {
                     keeper: KeeperId(k),
                     zone: (*z).to_owned(),
+                    key: [k as u8; 32],
                 })
                 .collect(),
             masking_base: Lsn(0),
@@ -746,6 +770,12 @@ mod tests {
             floor: Lsn(1),
             tip: Some(seal(4)),
             signed: None,
+            fence: Some(SignedFenced {
+                keeper: KeeperId(2),
+                accepted: Lsn(4),
+                chain: [6; 32],
+                signature: Signature([5; 64]),
+            }),
         };
         for request in [
             SegRequest::Genesis { genesis: genesis() },

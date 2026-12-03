@@ -3,9 +3,9 @@
 
 use bytes::Bytes;
 use journal_contract::next::log::{
-    BatchSeal, CellId, DbId, DbRef, Digest32, EMPTY_CHAIN, Head, KeeperId, LOG_FORMAT, Lsn, Member,
-    NodeId, PoolId, Predecessor, Record, SegmentGenesis, SegmentId, Signature, chain_base,
-    chain_fold, root_digest,
+    BatchSeal, CellId, DbId, DbRef, Digest32, EMPTY_CHAIN, FenceCertificate, Head, KeeperId,
+    LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record, SealedEnd, SegmentGenesis,
+    SegmentId, Signature, SignedFenced, chain_base, chain_fold, root_digest, test_fence_signer,
 };
 
 use super::*;
@@ -26,6 +26,7 @@ fn members(first: u128) -> Vec<Member> {
         .map(|(zone, keeper)| Member {
             keeper: KeeperId(keeper),
             zone: zone.to_owned(),
+            key: test_fence_signer(KeeperId(keeper)).public_key(),
         })
         .collect()
 }
@@ -67,6 +68,10 @@ impl Seg {
         self.genesis.id()
     }
 
+    fn clone_genesis(&self) -> SegmentGenesis {
+        self.genesis.clone()
+    }
+
     /// The chain digest at `at` (`base − 1` up to the last record).
     fn chain(&self, at: u64) -> Digest32 {
         let n = (at + 1 - self.genesis.base.0) as usize;
@@ -98,6 +103,33 @@ impl Seg {
         }
     }
 
+    /// Two members' signed fence replies at the current end.
+    fn fence(&self) -> FenceCertificate {
+        let end = self.end();
+        FenceCertificate {
+            replies: self.genesis.members[..2]
+                .iter()
+                .map(|m| {
+                    SignedFenced::sign(
+                        &test_fence_signer(m.keeper),
+                        self.id(),
+                        m.keeper,
+                        Lsn(end),
+                        self.chain(end),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The head's `sealed` for a park or end at the current end.
+    fn sealed(&self) -> Option<SealedEnd> {
+        Some(SealedEnd {
+            genesis: self.genesis.clone(),
+            certificate: self.fence(),
+        })
+    }
+
     /// The successor link at the current end, as a seal records it.
     fn ended(&self) -> Predecessor {
         let end = self.end();
@@ -107,6 +139,7 @@ impl Seg {
             members: self.genesis.members.clone(),
             chain: self.chain(end),
             seal: (end >= self.genesis.base.0).then(|| self.seal(end)),
+            fence: self.fence(),
         }
     }
 
@@ -151,11 +184,24 @@ fn failover() -> (Seg, Seg) {
     (s1, s2)
 }
 
+/// A cold head with no fence certificate (a re-root, a fork, a create).
 fn cold(through: u64, chain: Digest32) -> Head {
     Head::Cold {
         root: Bytes::from_static(b"root"),
         through: Lsn(through),
         chain,
+        sealed: None,
+        last_masking: Lsn(0),
+    }
+}
+
+/// A cold head parked from `seg` at its end: with its fence certificate.
+fn parked(seg: &Seg) -> Head {
+    Head::Cold {
+        root: Bytes::from_static(b"root"),
+        through: Lsn(seg.end()),
+        chain: seg.chain(seg.end()),
+        sealed: seg.sealed(),
         last_masking: Lsn(0),
     }
 }
@@ -200,7 +246,7 @@ fn records_below_a_root_verify_by_the_root_chain() {
     let (s1, s2) = failover();
     let root_chain = s2.chain(5);
     // Cold at 5: a record in S2, and one in S1 that crosses into S2.
-    let head = cold(5, root_chain);
+    let head = parked(&s2);
     let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
     proof.steps.extend(s2.rest(4));
     assert!(proof.verify(&db(), &head).is_ok());
@@ -213,6 +259,7 @@ fn records_below_a_root_verify_by_the_root_chain() {
         end: Lsn(5),
         root: Some(Bytes::from_static(b"root")),
         chain: root_chain,
+        sealed: s2.sealed(),
         successor: None,
         lost: false,
         last_masking: Lsn(0),
@@ -226,6 +273,7 @@ fn records_below_a_root_verify_by_the_root_chain() {
         end: Lsn(5),
         root: None,
         chain: root_chain,
+        sealed: s2.sealed(),
         successor: None,
         lost: false,
         last_masking: Lsn(0),
@@ -394,4 +442,49 @@ fn proofs_round_trip_their_bytes() {
             .verify(&db(), &cold(5, s2.chain(5)))
             .is_ok()
     );
+}
+
+#[test]
+fn a_link_whose_end_is_not_its_fence_certificates_is_refused() {
+    let (s1, s2) = failover();
+    // A buggy fencer recorded E = 2, below the quorum's max accepted 3:
+    // the successor carries a certificate whose max is 3.
+    let mut early = Seg::new(2, 3, s1.ended());
+    if let Predecessor::Segment {
+        end, chain, seal, ..
+    } = &mut early.genesis.predecessor
+    {
+        *end = Lsn(2);
+        *chain = s1.chain(2);
+        *seal = Some(s1.seal(2));
+    }
+    let head = Head::hot(early.genesis.clone());
+    let proof = s1.proof(2, 2, vec![s1.genesis.clone()], Anchor::Segment);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Fence));
+    // A forged keeper signature on the link.
+    let mut forged = s2.clone_genesis();
+    if let Predecessor::Segment { fence, .. } = &mut forged.predecessor {
+        fence.replies[1].signature.0[0] ^= 1;
+    }
+    let proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    assert_eq!(
+        proof.verify(&db(), &Head::hot(forged)),
+        Err(ProofError::Fence)
+    );
+    // Fewer than a quorum on the link.
+    let mut thin = s2.clone_genesis();
+    if let Predecessor::Segment { fence, .. } = &mut thin.predecessor {
+        fence.replies.truncate(1);
+    }
+    assert_eq!(proof.verify(&db(), &Head::hot(thin)), Err(ProofError::Fence));
+    // A parked head whose `through` is below its certificate's max.
+    let mut low = parked(&s2);
+    if let Head::Cold { through, chain, .. } = &mut low {
+        *through = Lsn(4);
+        *chain = s2.chain(4);
+    }
+    let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
+    proof.steps.clear();
+    assert!(proof.verify(&db(), &cold(4, s2.chain(4))).is_ok());
+    assert_eq!(proof.verify(&db(), &low), Err(ProofError::Fence));
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
-    CellId, DbId, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
+    CellId, DbId, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId, test_fence_signer,
 };
 use parking_lot::Mutex;
 
@@ -42,6 +42,12 @@ struct Inner {
     expiry_ms: u64,
 }
 
+/// An in-process keeper's fence key: the deterministic test key, whose
+/// public half its `Member.key` names.
+fn fence_key(keeper: KeeperId) -> Arc<journal_contract::next::log::Signer> {
+    Arc::new(test_fence_signer(keeper))
+}
+
 /// A set of in-process keepers, one per `(keeper, zone)` given.
 #[derive(Clone)]
 pub struct MemoryKeepers(Arc<Inner>);
@@ -54,6 +60,7 @@ impl MemoryKeepers {
             .map(|k| Member {
                 keeper: KeeperId(k),
                 zone: format!("z{}", (k - 1) % zones),
+                key: test_fence_signer(KeeperId(k)).public_key(),
             })
             .collect();
         let keepers = members
@@ -62,7 +69,8 @@ impl MemoryKeepers {
                 (
                     m.keeper,
                     Mutex::new(Keeper {
-                        segments: Segments::new(m.keeper, m.zone.clone(), quiet_ms, usize::MAX),
+                        segments: Segments::new(m.keeper, m.zone.clone(), quiet_ms, usize::MAX)
+                            .with_fence_key(fence_key(m.keeper)),
                         wal: Vec::new(),
                     }),
                 )
@@ -89,7 +97,8 @@ impl MemoryKeepers {
                 inner.quiet_ms,
                 usize::MAX,
             )
-            .with_expiry(expiry_ms)?;
+            .with_expiry(expiry_ms)?
+            .with_fence_key(fence_key(*keeper));
         }
         inner.expiry_ms = expiry_ms;
         Ok(Self(Arc::new(inner)))
@@ -142,7 +151,8 @@ impl MemoryKeepers {
                 usize::MAX,
             )
             .with_expiry(self.0.expiry_ms)
-            .expect("checked by with_expiry");
+            .expect("checked by with_expiry")
+            .with_fence_key(fence_key(keeper));
             for event in k.wal.clone() {
                 segments.replay(event, now);
             }

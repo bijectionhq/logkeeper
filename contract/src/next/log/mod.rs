@@ -27,13 +27,15 @@ use sha2::{Digest, Sha256};
 
 pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record};
 
+mod keys;
 mod reference;
 
+pub use keys::{Signer, test_fence_signer, verify_signature};
 pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 3;
+pub const LOG_FORMAT: u16 = 4;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -61,15 +63,19 @@ pub struct DbRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeeperId(pub u128);
 
-/// One member of a segment, with the zone its certificate names.
+/// One member of a segment, with the zone its certificate names and its
+/// fence key: the Ed25519 public key it signs fence replies with
+/// ([`SignedFenced`]). The genesis fixes all three, so a fence certificate
+/// is checked against the genesis alone.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Member {
     pub keeper: KeeperId,
     pub zone: String,
+    pub key: [u8; 32],
 }
 
-/// A segment's id: `SHA-256("logkeeper/segment/v7" ‖ canonical genesis)`,
+/// A segment's id: `SHA-256("logkeeper/segment/v8" ‖ canonical genesis)`,
 /// first 16 bytes. It commits to every field of the genesis.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,12 +108,16 @@ pub enum Predecessor {
     /// of the batch that ends at `end` (`None` only for an empty
     /// predecessor, whose `end` is its `base − 1`): `E` is bound to what
     /// the old writer signed, so the new writer can check it (step 0).
+    /// `fence` is the quorum's signed fence replies: `end` is their max
+    /// `accepted` and `chain` its chain, so `E` is bound to what the
+    /// keepers held (SPEC r4 §7.1 step 6).
     Segment {
         id: SegmentId,
         end: Lsn,
         members: Vec<Member>,
         chain: Digest32,
         seal: Option<BatchSeal>,
+        fence: FenceCertificate,
     },
 }
 
@@ -138,7 +148,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v7\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v8\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -151,6 +161,7 @@ fn put_members(out: &mut Vec<u8>, members: &[Member]) {
     for member in members.iter().take(usize::from(u8::MAX)) {
         out.extend_from_slice(&member.keeper.0.to_be_bytes());
         put_str(out, &member.zone);
+        out.extend_from_slice(&member.key);
     }
 }
 
@@ -192,6 +203,7 @@ impl<'a> Cursor<'a> {
                 Some(Member {
                     keeper: KeeperId(self.u128()?),
                     zone: self.string()?,
+                    key: self.array()?,
                 })
             })
             .collect()
@@ -218,8 +230,9 @@ impl SegmentGenesis {
     /// writer node u128, segment key 32 bytes, base u64, predecessor (u8 0
     /// Empty | 1 digest 32 bytes, through u64, chain 32 bytes | 2 id u128,
     /// end u64, members,
-    /// chain 32 bytes, seal u8 0 | 1 and its 112 bytes), members (u8 count;
-    /// keeper u128, zone u8 length and UTF-8), masking base u64, nonce u128.
+    /// chain 32 bytes, seal u8 0 | 1 and its 112 bytes, fence certificate),
+    /// members (u8 count; keeper u128, zone u8 length and UTF-8, key 32
+    /// bytes), masking base u64, nonce u128.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&self.format.to_be_bytes());
@@ -246,6 +259,7 @@ impl SegmentGenesis {
                 members,
                 chain,
                 seal,
+                fence,
             } => {
                 out.push(2);
                 out.extend_from_slice(&id.0.to_be_bytes());
@@ -259,6 +273,7 @@ impl SegmentGenesis {
                         seal.put(&mut out);
                     }
                 }
+                fence.put(&mut out);
             }
         }
         put_members(&mut out, &self.members);
@@ -299,6 +314,7 @@ impl SegmentGenesis {
                         1 => Some(BatchSeal::read(input)?),
                         _ => return None,
                     },
+                    fence: FenceCertificate::read(input)?,
                 },
                 _ => return None,
             },
@@ -529,6 +545,178 @@ impl BatchSeal {
     }
 }
 
+const FENCED_TAG: &[u8] = b"logkeeper/fenced/v1\0";
+
+/// One keeper's signed fence reply: it is fenced for `segment`, and holds
+/// `(base .. accepted]` with chain digest `chain` at `accepted`. Signed
+/// under the member's fence key (`Member.key`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SignedFenced {
+    pub keeper: KeeperId,
+    pub accepted: Lsn,
+    pub chain: Digest32,
+    pub signature: Signature,
+}
+
+impl SignedFenced {
+    /// The signed message: `"logkeeper/fenced/v1\0" ‖ segment u128 ‖
+    /// keeper u128 ‖ accepted u64 ‖ chain 32 bytes`.
+    pub fn message(segment: SegmentId, keeper: KeeperId, accepted: Lsn, chain: &Digest32) -> Vec<u8> {
+        let mut out = FENCED_TAG.to_vec();
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&keeper.0.to_be_bytes());
+        out.extend_from_slice(&accepted.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out
+    }
+
+    /// `keeper`'s signed reply.
+    pub fn sign(
+        signer: &Signer,
+        segment: SegmentId,
+        keeper: KeeperId,
+        accepted: Lsn,
+        chain: Digest32,
+    ) -> Self {
+        Self {
+            keeper,
+            accepted,
+            chain,
+            signature: Signature(signer.sign(&Self::message(segment, keeper, accepted, &chain))),
+        }
+    }
+}
+
+/// The fence replies a seal's fence collected (SPEC r4 §7.1 step 6): `E`
+/// is their max `accepted`, with its chain. A quorum of them binds `E` to
+/// what the keepers held, so a fencer cannot record an `E` below an
+/// acknowledged record.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FenceCertificate {
+    pub replies: Vec<SignedFenced>,
+}
+
+impl FenceCertificate {
+    /// Canonical bytes: u8 count, then per reply keeper u128, accepted u64,
+    /// chain 32 bytes, signature 64 bytes.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.push(u8::try_from(self.replies.len()).unwrap_or(u8::MAX));
+        for reply in self.replies.iter().take(usize::from(u8::MAX)) {
+            out.extend_from_slice(&reply.keeper.0.to_be_bytes());
+            out.extend_from_slice(&reply.accepted.0.to_be_bytes());
+            out.extend_from_slice(&reply.chain);
+            out.extend_from_slice(&reply.signature.0);
+        }
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        let count = usize::from(input.u8()?);
+        let replies = (0..count)
+            .map(|_| {
+                Some(SignedFenced {
+                    keeper: KeeperId(input.u128()?),
+                    accepted: Lsn(input.u64()?),
+                    chain: input.array()?,
+                    signature: Signature(input.array()?),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { replies })
+    }
+
+    /// Checks every reply against `segment`'s genesis: each from a distinct
+    /// member, signed under its key, its chain the segment's base chain
+    /// when it holds nothing. Returns the max `accepted` and its chain
+    /// (the floor and base chain when there is no reply), and whether the
+    /// replies form a quorum. `InvalidFence` if any check fails or two
+    /// replies at the max disagree on the chain.
+    pub fn check(&self, segment: &SegmentRef) -> LogResult<(Lsn, Digest32, bool)> {
+        let genesis = &segment.genesis;
+        let base_chain = chain_base(segment.id);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut end = (genesis.floor(), base_chain);
+        for reply in &self.replies {
+            let member = genesis
+                .members
+                .iter()
+                .find(|m| m.keeper == reply.keeper)
+                .ok_or(LogError::InvalidFence)?;
+            let message = SignedFenced::message(segment.id, reply.keeper, reply.accepted, &reply.chain);
+            if !seen.insert(reply.keeper)
+                || reply.accepted < genesis.floor()
+                || (reply.accepted == genesis.floor() && reply.chain != base_chain)
+                || !verify_signature(&member.key, &message, &reply.signature.0)
+            {
+                return Err(LogError::InvalidFence);
+            }
+            if reply.accepted > end.0 {
+                end = (reply.accepted, reply.chain);
+            }
+        }
+        if self
+            .replies
+            .iter()
+            .any(|r| r.accepted == end.0 && r.chain != end.1)
+        {
+            return Err(LogError::InvalidFence);
+        }
+        Ok((end.0, end.1, seen.len() >= QUORUM))
+    }
+
+    /// Whether this certificate admits recording `end` with `chain` for
+    /// `segment`: a quorum whose max `accepted` is `end` with chain
+    /// `chain`; or, for a declared loss (`lost`), valid replies from fewer
+    /// than a quorum, with `end = base − 1` and the base chain.
+    pub fn admits(&self, segment: &SegmentRef, end: Lsn, chain: &Digest32, lost: bool) -> LogResult<()> {
+        let (max, at, quorum) = self.check(segment)?;
+        let ok = if lost {
+            // A loss is declared only when no quorum answered: a quorum
+            // certificate always binds `E` to its max.
+            !quorum && end == segment.genesis.floor() && *chain == chain_base(segment.id)
+        } else {
+            quorum && end == max && *chain == at
+        };
+        if ok { Ok(()) } else { Err(LogError::InvalidFence) }
+    }
+
+    /// The recovered end and its chain, unchecked: the max `accepted`.
+    pub fn end(&self) -> Option<(Lsn, Digest32)> {
+        self.replies
+            .iter()
+            .max_by_key(|r| r.accepted)
+            .map(|r| (r.accepted, r.chain))
+    }
+}
+
+/// The segment a park or an end sealed, with the fence certificate of that
+/// seal: carried by `Head::Cold`, `Head::End` and `adopt`, so a reader of
+/// the head alone can check the recorded end.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SealedEnd {
+    pub genesis: SegmentGenesis,
+    pub certificate: FenceCertificate,
+}
+
+impl SealedEnd {
+    /// Whether a head may record `end` with `chain` on this sealed segment
+    /// ([`FenceCertificate::admits`]); `lost` for a declared loss.
+    pub fn admits(&self, end: Lsn, chain: &Digest32, lost: bool) -> LogResult<()> {
+        self.certificate
+            .admits(&SegmentRef::new(self.genesis.clone()), end, chain, lost)
+    }
+
+    /// Whether a head value read back (`Cold`, `End`, or `adopt`'s input)
+    /// may record `end` with `chain`: a quorum certificate of exactly that
+    /// end, or a declared loss's (nothing recovered: `end = base − 1`).
+    pub fn admits_recorded(&self, end: Lsn, chain: &Digest32) -> LogResult<()> {
+        self.admits(end, chain, false)
+            .or_else(|_| self.admits(end, chain, true))
+    }
+}
+
 /// SHA-256 of a root reference's bytes (`Predecessor::Root.digest`).
 pub fn root_digest(root: &[u8]) -> [u8; 32] {
     Sha256::digest(root).into()
@@ -556,10 +744,16 @@ pub enum Head {
     /// `chain` is the history's chain digest at `through`: the trust anchor
     /// of history proofs below the root (CONTRACT §8). A park from `Hot`
     /// checks it against the recovered chain at `E`.
+    ///
+    /// `sealed` is the segment a park from `Hot` sealed, with its fence
+    /// certificate: `through` is the certificate's `E` and `chain` its
+    /// chain. `None` after `create`, a cold re-root (no fence) or an
+    /// `adopt` without one (a fork).
     Cold {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
+        sealed: Option<SealedEnd>,
         last_masking: Lsn,
     },
     /// Terminal. `end` is the recorded end of the history. `root`, when
@@ -577,10 +771,14 @@ pub enum Head {
     /// segment's, the parked root's, or the segment's base chain on a
     /// declared loss). History proofs anchor on it only when `root` is
     /// present.
+    ///
+    /// `sealed` is the segment the seal fenced, with its certificate (a
+    /// minority one for a declared loss), or the parked root's.
     End {
         end: Lsn,
         root: Option<Bytes>,
         chain: Digest32,
+        sealed: Option<SealedEnd>,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
         last_masking: Lsn,
@@ -635,7 +833,32 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v3\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v4\0";
+
+fn put_sealed(out: &mut Vec<u8>, sealed: &Option<SealedEnd>) {
+    match sealed {
+        None => out.push(0),
+        Some(sealed) => {
+            out.push(1);
+            put_bytes(out, &sealed.genesis.bytes());
+            sealed.certificate.put(out);
+        }
+    }
+}
+
+fn read_sealed(input: &mut Cursor<'_>) -> Option<Option<SealedEnd>> {
+    match input.u8()? {
+        0 => Some(None),
+        1 => {
+            let len = input.u32()? as usize;
+            Some(Some(SealedEnd {
+                genesis: SegmentGenesis::decode(input.take(len)?)?,
+                certificate: FenceCertificate::read(input)?,
+            }))
+        }
+        _ => None,
+    }
+}
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -645,9 +868,11 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 impl HeadRecord {
     /// Tag, format u16, db, version u64, nonce u128, then the value: u8 1
     /// Hot (genesis u32-length-prefixed, writer 32 bytes), 2 Cold (root
-    /// u32-length-prefixed, through u64, chain 32 bytes, last masking u64),
-    /// 3 End (end u64, root u8 0 | 1 u32-length-prefixed, chain 32 bytes,
-    /// successor u8 0 | 1 pool and db u128, lost u8, last masking u64).
+    /// u32-length-prefixed, through u64, chain 32 bytes, sealed, last
+    /// masking u64), 3 End (end u64, root u8 0 | 1 u32-length-prefixed,
+    /// chain 32 bytes, sealed, successor u8 0 | 1 pool and db u128, lost u8,
+    /// last masking u64). `sealed` is u8 0, or 1, the genesis
+    /// u32-length-prefixed and the fence certificate.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = HEAD_TAG.to_vec();
         out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
@@ -666,18 +891,21 @@ impl HeadRecord {
                 root,
                 through,
                 chain,
+                sealed,
                 last_masking,
             } => {
                 out.push(2);
                 put_bytes(&mut out, root);
                 out.extend_from_slice(&through.0.to_be_bytes());
                 out.extend_from_slice(chain);
+                put_sealed(&mut out, sealed);
                 out.extend_from_slice(&last_masking.0.to_be_bytes());
             }
             Head::End {
                 end,
                 root,
                 chain,
+                sealed,
                 successor,
                 lost,
                 last_masking,
@@ -692,6 +920,7 @@ impl HeadRecord {
                     }
                 }
                 out.extend_from_slice(chain);
+                put_sealed(&mut out, sealed);
                 match successor {
                     None => out.push(0),
                     Some((pool, db)) => {
@@ -733,6 +962,7 @@ impl HeadRecord {
                     root: Bytes::copy_from_slice(input.take(len)?),
                     through: Lsn(input.u64()?),
                     chain: input.array()?,
+                    sealed: read_sealed(&mut input)?,
                     last_masking: Lsn(input.u64()?),
                 }
             }
@@ -747,6 +977,7 @@ impl HeadRecord {
                     _ => return None,
                 },
                 chain: input.array()?,
+                sealed: read_sealed(&mut input)?,
                 successor: match input.u8()? {
                     0 => None,
                     1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
@@ -1010,6 +1241,11 @@ pub enum LogError {
     ChainMismatch {
         chain: Digest32,
     },
+    /// A fence certificate does not hold: a signature that does not verify
+    /// under the member's key, a reply from a non-member or a repeated one,
+    /// fewer than a quorum (outside a declared loss), or an `E` or chain
+    /// other than the certificate's max `accepted` and its chain.
+    InvalidFence,
     /// Below the segment's trim floor. `floor` is the highest trimmed
     /// position: the first readable one is `floor + 1`.
     Trimmed {
@@ -1084,9 +1320,11 @@ pub trait LogApi: Send + Sync {
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
-    /// Creates the head as `Cold{root, through, chain, last_masking}`,
-    /// create-only (`chain` is the history's chain digest at `through`, as
-    /// the old `End.chain` or the fork's parent cut records it):
+    /// Creates the head as `Cold{root, through, chain, sealed,
+    /// last_masking}`, create-only (`chain` is the history's chain digest at
+    /// `through`, as the old `End.chain` or the fork's parent cut records it;
+    /// `sealed` is the old `End.sealed`, checked by [`SealedEnd::admits`]:
+    /// `InvalidFence` otherwise):
     /// a pool move's successor rebuilt from the old pool's `End{root, end}`
     /// (`through = end`), or a fork (`root` is a `ForkRoot` covering its
     /// cut). `Exists` if a head is there, which a repair forward treats as
@@ -1097,6 +1335,7 @@ pub trait LogApi: Send + Sync {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
+        sealed: Option<SealedEnd>,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
@@ -1139,8 +1378,10 @@ pub trait LogApi: Send + Sync {
     ) -> BoxFuture<'a, LogResult<Page>>;
 
     /// Fence at a quorum, recover the end and re-replicate it to a quorum.
-    /// Returns the recovered end. A minority refuses (`Unavailable`).
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Lsn>>;
+    /// Returns the quorum's signed fence replies: the recovered end is their
+    /// [`FenceCertificate::end`]. A minority refuses (`Unavailable`).
+    fn fence<'a>(&'a self, segment: &'a SegmentRef)
+    -> BoxFuture<'a, LogResult<FenceCertificate>>;
 
     /// Writer only: keepers may forget records at or below `through` (a
     /// root's `through`). `last_masking` survives.
@@ -1305,6 +1546,24 @@ mod tests {
         Member {
             keeper: KeeperId(keeper),
             zone: zone.to_owned(),
+            key: test_fence_signer(KeeperId(keeper)).public_key(),
+        }
+    }
+
+    fn certificate(segment: SegmentId, replies: &[(u128, u64, Digest32)]) -> FenceCertificate {
+        FenceCertificate {
+            replies: replies
+                .iter()
+                .map(|&(k, accepted, chain)| {
+                    SignedFenced::sign(
+                        &test_fence_signer(KeeperId(k)),
+                        segment,
+                        KeeperId(k),
+                        Lsn(accepted),
+                        chain,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -1331,6 +1590,7 @@ mod tests {
                     commit: Lsn(9),
                     signature: Signature([7; 64]),
                 }),
+                fence: certificate(SegmentId(9), &[(1, 10, [6; 32]), (2, 9, [8; 32])]),
             },
             members: vec![member(4, "a"), member(5, "b"), member(6, "c")],
             masking_base: Lsn(3),
@@ -1374,12 +1634,17 @@ mod tests {
                 root: Bytes::from_static(b"root"),
                 through: Lsn(9),
                 chain: [3; 32],
+                sealed: None,
                 last_masking: Lsn(4),
             },
             Head::End {
                 end: Lsn(9),
                 root: Some(Bytes::from_static(b"r")),
                 chain: [4; 32],
+                sealed: Some(SealedEnd {
+                    genesis: g.clone(),
+                    certificate: certificate(g.id(), &[(4, 9, [4; 32])]),
+                }),
                 successor: Some((PoolId::new("q").unwrap(), DbId(3))),
                 lost: true,
                 last_masking: Lsn(7),
@@ -1388,6 +1653,7 @@ mod tests {
                 end: Lsn(0),
                 root: None,
                 chain: EMPTY_CHAIN,
+                sealed: None,
                 successor: None,
                 lost: false,
                 last_masking: Lsn(0),
@@ -1401,6 +1667,56 @@ mod tests {
             };
             assert_eq!(HeadRecord::decode(&record.bytes()), Some(record.clone()));
         }
+    }
+
+    #[test]
+    fn a_fence_certificate_binds_e_to_its_max_accepted() {
+        let segment = SegmentRef::new(genesis());
+        let id = segment.id;
+        let base = chain_base(id);
+        let at = [9; 32];
+        let quorum = certificate(id, &[(4, 12, at), (5, 11, [1; 32])]);
+        assert_eq!(quorum.check(&segment), Ok((Lsn(12), at, true)));
+        assert_eq!(quorum.admits(&segment, Lsn(12), &at, false), Ok(()));
+        // A seal whose E is below the certificate's max is refused.
+        assert_eq!(
+            quorum.admits(&segment, Lsn(11), &at, false),
+            Err(LogError::InvalidFence)
+        );
+        assert_eq!(
+            quorum.admits(&segment, Lsn(12), &[1; 32], false),
+            Err(LogError::InvalidFence)
+        );
+        // A forged signature, a non-member, a repeated keeper.
+        let mut forged = quorum.clone();
+        forged.replies[1].signature.0[3] ^= 1;
+        assert_eq!(forged.check(&segment), Err(LogError::InvalidFence));
+        let mut tampered = quorum.clone();
+        tampered.replies[0].accepted = Lsn(13);
+        assert_eq!(tampered.check(&segment), Err(LogError::InvalidFence));
+        let outsider = certificate(id, &[(4, 12, at), (1, 12, at)]);
+        assert_eq!(outsider.check(&segment), Err(LogError::InvalidFence));
+        let twice = certificate(id, &[(4, 12, at), (4, 12, at)]);
+        assert_eq!(twice.check(&segment), Err(LogError::InvalidFence));
+        // Another segment's replies.
+        let elsewhere = certificate(SegmentId(1), &[(4, 12, at), (5, 12, at)]);
+        assert_eq!(elsewhere.check(&segment), Err(LogError::InvalidFence));
+        // Two replies at the max must agree on the chain.
+        let split = certificate(id, &[(4, 12, at), (5, 12, [2; 32])]);
+        assert_eq!(split.check(&segment), Err(LogError::InvalidFence));
+        // Fewer than a quorum: refused, except for a declared loss.
+        let minority = certificate(id, &[(6, 12, at)]);
+        assert_eq!(
+            minority.admits(&segment, Lsn(12), &at, false),
+            Err(LogError::InvalidFence)
+        );
+        assert_eq!(minority.admits(&segment, Lsn(10), &base, true), Ok(()));
+        assert_eq!(FenceCertificate::default().admits(&segment, Lsn(10), &base, true), Ok(()));
+        assert_eq!(
+            quorum.admits(&segment, Lsn(10), &base, true),
+            Err(LogError::InvalidFence),
+            "a quorum answered: no loss"
+        );
     }
 
     #[test]

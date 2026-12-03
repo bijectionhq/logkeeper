@@ -41,6 +41,9 @@ pub struct KeeperHint {
     pub zone: String,
     /// `host:port` of its segment wire.
     pub address: String,
+    /// Its fence key: the Ed25519 public key it signs fence replies with.
+    /// A genesis naming the keeper records it as `Member.key`.
+    pub fence_key: [u8; 32],
     /// Genesis formats it reads.
     pub formats: Vec<u16>,
     pub state: HintState,
@@ -56,7 +59,7 @@ pub struct KeeperHint {
     pub epochs: BTreeMap<String, u32>,
 }
 
-const TAG: &[u8] = b"logkeeper/keeper-hint/v1\0";
+const TAG: &[u8] = b"logkeeper/keeper-hint/v2\0";
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&u16::try_from(s.len()).unwrap_or(u16::MAX).to_be_bytes());
@@ -96,6 +99,7 @@ impl KeeperHint {
         keeper: KeeperId,
         zone: impl Into<String>,
         address: impl Into<String>,
+        fence_key: [u8; 32],
         cell: &str,
         state: HintState,
         expires_at_ms: u64,
@@ -106,6 +110,7 @@ impl KeeperHint {
             keeper,
             zone: zone.into(),
             address: address.into(),
+            fence_key,
             formats: vec![LOG_FORMAT],
             state,
             expires_at_ms,
@@ -120,7 +125,8 @@ impl KeeperHint {
         }
     }
 
-    /// Canonical bytes: the tag, keeper u128, zone, address, formats
+    /// Canonical bytes: the tag, keeper u128, zone, address, fence key 32
+    /// bytes, formats
     /// (u16 count, u16 each), state u8, expiry u64, free u64, day u32,
     /// epochs (u16 count, then pool and day u32 each). Strings are u16
     /// length and UTF-8.
@@ -129,6 +135,7 @@ impl KeeperHint {
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
         put_str(&mut out, &self.zone);
         put_str(&mut out, &self.address);
+        out.extend_from_slice(&self.fence_key);
         out.extend_from_slice(&u16::try_from(self.formats.len()).unwrap_or(0).to_be_bytes());
         for format in &self.formats {
             out.extend_from_slice(&format.to_be_bytes());
@@ -153,6 +160,7 @@ impl KeeperHint {
         let keeper = KeeperId(input.u128()?);
         let zone = input.str()?;
         let address = input.str()?;
+        let fence_key = input.take(32)?.try_into().ok()?;
         let formats = (0..input.u16()?)
             .map(|_| input.u16())
             .collect::<Option<Vec<_>>>()?;
@@ -171,6 +179,7 @@ impl KeeperHint {
             keeper,
             zone,
             address,
+            fence_key,
             formats,
             state,
             expires_at_ms,
@@ -276,6 +285,7 @@ pub fn keeper_set(hints: &[KeeperHint], now_ms: u64) -> KeeperSet {
             .map(|hint| Member {
                 keeper: hint.keeper,
                 zone: hint.zone.clone(),
+                key: hint.fence_key,
             })
             .collect(),
     )
@@ -308,6 +318,8 @@ pub struct Advertiser {
     pub keeper: KeeperId,
     pub zone: String,
     pub address: String,
+    /// The keeper's fence public key.
+    pub fence_key: [u8; 32],
     pub state: HintState,
     /// How long a hint stays live; republish well within it.
     pub ttl_ms: u64,
@@ -327,6 +339,7 @@ impl Advertiser {
             self.keeper,
             self.zone.clone(),
             self.address.clone(),
+            self.fence_key,
             &self.cell,
             self.state,
             now_ms.saturating_add(self.ttl_ms),
@@ -452,6 +465,7 @@ mod tests {
             keeper: KeeperId(keeper),
             zone: zone.into(),
             address: format!("10.0.0.{keeper}:5448"),
+            fence_key: [keeper as u8; 32],
             formats: vec![LOG_FORMAT],
             state: HintState::Serving,
             expires_at_ms: 10_000,

@@ -43,7 +43,7 @@ use journal_contract::next::log::{
     Appended, BatchSeal, drop_admitted, Feed, feed_via, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
     LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM,
     Query, Record, SegmentGenesis, SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base,
-    chain_step, root_digest, EMPTY_CHAIN,
+    chain_step, root_digest, EMPTY_CHAIN, FenceCertificate, SealedEnd,
 };
 use journal_history::Signer;
 
@@ -164,6 +164,8 @@ struct Recovered {
     masking: Lsn,
     chain: Digest32,
     seal: Option<BatchSeal>,
+    /// The fence quorum's signed replies: `end` is their max `accepted`.
+    certificate: FenceCertificate,
 }
 
 type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
@@ -470,7 +472,7 @@ impl Log {
 
     /// Creates `head = Cold{root, through: 0}` create-only.
     pub async fn create(&self, db: &DbRef, root: Bytes) -> LogResult<Versioned<Head>> {
-        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, Lsn(0)).await
+        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, None, Lsn(0)).await
     }
 
     /// Creates `head = Cold{root, through, last_masking}` create-only: a pool
@@ -482,9 +484,14 @@ impl Log {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
+        sealed: Option<SealedEnd>,
         last_masking: Lsn,
     ) -> LogResult<Versioned<Head>> {
         self.scoped(db)?;
+        // The pool-move receiver checks the old end's fence certificate.
+        if let Some(sealed) = &sealed {
+            sealed.admits_recorded(through, &chain)?;
+        }
         let record = HeadRecord {
             db: db.clone(),
             version: HeadVersion(1),
@@ -493,6 +500,7 @@ impl Log {
                 root,
                 through,
                 chain,
+                sealed,
                 last_masking: last_masking.min(through),
             },
         };
@@ -547,24 +555,33 @@ impl Log {
         // S1 to S4: fence and recover.
         let declared_loss = matches!(next, Next::End { lost: true, .. });
         let mut recovered = true;
-        let (end, masking, recovered_chain, predecessor, hot) = match &current.head {
+        let (end, masking, recovered_chain, sealed, predecessor, hot) = match &current.head {
             Head::End { .. } => return Err(LogError::Ended),
             Head::Cold {
                 root,
                 through,
                 chain,
+                sealed,
                 last_masking,
-            } => (
-                *through,
-                *last_masking,
-                *chain,
-                Predecessor::Root {
-                    digest: root_digest(root),
-                    through: *through,
-                    chain: *chain,
-                },
-                None,
-            ),
+            } => {
+                // A cold head's recorded end must hold before anything
+                // continues from it.
+                if let Some(sealed) = sealed {
+                    sealed.admits_recorded(*through, chain)?;
+                }
+                (
+                    *through,
+                    *last_masking,
+                    *chain,
+                    sealed.clone(),
+                    Predecessor::Root {
+                        digest: root_digest(root),
+                        through: *through,
+                        chain: *chain,
+                    },
+                    None,
+                )
+            }
             Head::Hot { genesis, .. } => {
                 let segment = &SegmentRef::new(genesis.clone());
                 if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
@@ -576,26 +593,40 @@ impl Log {
                         masking,
                         chain,
                         seal,
+                        certificate,
                     }) => (
                         end,
                         masking,
                         chain,
+                        Some(SealedEnd {
+                            genesis: segment.genesis.clone(),
+                            certificate: certificate.clone(),
+                        }),
                         Predecessor::Segment {
                             id: segment.id,
                             end,
                             members: segment.genesis.members.clone(),
                             chain,
                             seal,
+                            fence: certificate,
                         },
                         Some(segment.clone()),
                     ),
-                    // The declared exception to S2: no quorum fence.
+                    // The declared exception to S2: no quorum fence. The
+                    // minority that answered signs what it holds.
                     Err(LogError::Unavailable) if declared_loss => {
                         recovered = false;
+                        let certificate = self.fence_minority(segment).await;
+                        let (end, chain) = (segment.genesis.floor(), chain_base(segment.id));
+                        certificate.admits(segment, end, &chain, true)?;
                         (
-                            segment.genesis.floor(),
+                            end,
                             segment.genesis.masking_base,
-                            chain_base(segment.id),
+                            chain,
+                            Some(SealedEnd {
+                                genesis: segment.genesis.clone(),
+                                certificate,
+                            }),
                             Predecessor::Empty,
                             Some(segment.clone()),
                         )
@@ -653,6 +684,9 @@ impl Log {
                     root,
                     through,
                     chain,
+                    // From Hot, the fenced segment and its certificate; a
+                    // cold re-root is fenced by nothing.
+                    sealed: if hot.is_some() { sealed } else { None },
                     last_masking: last_masking.max(masking).min(through),
                 }
             }
@@ -668,6 +702,7 @@ impl Log {
                     _ => None,
                 }),
                 chain: recovered_chain,
+                sealed,
                 successor,
                 lost,
                 // The recovered segment's, or the parked root's (`masking`
@@ -772,6 +807,7 @@ impl Log {
             end,
             chain,
             seal,
+            fence,
             ..
         } = &genesis.predecessor
         else {
@@ -780,6 +816,8 @@ impl Log {
         if *id != old.id {
             return Err(LogError::Corrupted);
         }
+        // `E` is the fence quorum's max `accepted`, with its chain.
+        fence.admits(old, *end, chain, false)?;
         let bound = match seal {
             None => *end == old.genesis.floor() && *chain == chain_base(old.id),
             Some(seal) => {
@@ -996,6 +1034,15 @@ impl Log {
                 _ => return Err(LogError::Corrupted),
             }
         };
+        // The fence certificate: the quorum's signed replies. `E` and its
+        // chain must be exactly the certificate's (SPEC r4 §7.1 step 6).
+        let certificate = FenceCertificate {
+            replies: fenced
+                .iter()
+                .filter_map(|(keeper, state)| state.signed_fenced(*keeper))
+                .collect(),
+        };
+        certificate.admits(segment, end, &chain, false)?;
         let mut holding = fenced.iter().filter(|(_, s)| s.accepted == end).count();
         for (keeper, state) in fenced.iter().filter(|(_, s)| s.accepted < end) {
             if holding >= QUORUM {
@@ -1036,7 +1083,34 @@ impl Log {
             masking,
             chain,
             seal,
+            certificate,
         })
+    }
+
+    /// A declared loss's certificate: the signed fence replies of whatever
+    /// members still answer (fewer than a quorum).
+    async fn fence_minority(&self, segment: &SegmentRef) -> FenceCertificate {
+        let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
+            self.call(
+                m.keeper,
+                SegRequest::Fence {
+                    segment: segment.id,
+                },
+            )
+        }))
+        .await;
+        FenceCertificate {
+            replies: segment
+                .genesis
+                .members
+                .iter()
+                .zip(replies)
+                .filter_map(|(member, reply)| match reply {
+                    Ok(SegReply::Fenced(state)) => state.signed_fenced(member.keeper),
+                    _ => None,
+                })
+                .collect(),
+        }
     }
 
     /// Copies `(from_accepted, end]` from `source` to the fenced `target`.
@@ -1104,12 +1178,12 @@ impl Log {
 
     /// Fence `segment` and recover its end (for hygiene timers and tests;
     /// a seal fences by itself).
-    pub async fn fence(&self, segment: &SegmentRef) -> LogResult<Lsn> {
+    pub async fn fence(&self, segment: &SegmentRef) -> LogResult<FenceCertificate> {
         self.scoped(segment.db())?;
         if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
             writer.mark(LogError::Fenced);
         }
-        Ok(self.fence_recover(segment).await?.end)
+        Ok(self.fence_recover(segment).await?.certificate)
     }
 
     // ---- append -------------------------------------------------------
@@ -1704,9 +1778,10 @@ impl LogApi for Log {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
+        sealed: Option<SealedEnd>,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        Box::pin(Log::adopt(self, db, root, through, chain, last_masking))
+        Box::pin(Log::adopt(self, db, root, through, chain, sealed, last_masking))
     }
 
     fn seal<'a>(
@@ -1747,7 +1822,10 @@ impl LogApi for Log {
         Box::pin(Log::read(self, segment, from, max))
     }
 
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Lsn>> {
+    fn fence<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, LogResult<FenceCertificate>> {
         Box::pin(Log::fence(self, segment))
     }
 

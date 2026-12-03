@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use journal_contract::conformance::log::{LogHarness, run};
 use journal_contract::next::log::{
-    Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
+    Answer, CellId, DbId, DbRef, FenceCertificate, Head, SignedFenced, test_fence_signer, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
     Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
@@ -767,9 +767,11 @@ async fn a_malicious_repairer_cannot_inject_records() {
 }
 
 /// Step 0: the new writer checks the recorded end against what the old
-/// writer signed. A genesis whose `E` is below a commit index the old
-/// writer signed, or whose `E` is not bound to the old writer's seal there,
-/// is refused before the new writer appends.
+/// writer signed and what the fence quorum signed. A genesis whose `E` is
+/// below its fence certificate's max `accepted`, whose certificate carries
+/// a forged keeper signature or fewer than a quorum, whose `E` is below a
+/// commit index the old writer signed, or whose `E` is not bound to the old
+/// writer's seal there, is refused before the new writer appends.
 #[tokio::test(start_paused = true)]
 async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     let world = World::new(Q);
@@ -794,7 +796,12 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     );
 
     let sealer = world.log(2);
-    assert_eq!(sealer.fence(&segment).await, Ok(Lsn(3)));
+    let certificate = sealer.fence(&segment).await.unwrap();
+    assert_eq!(certificate.end().map(|(end, _)| end), Some(Lsn(3)));
+    assert_eq!(
+        certificate.check(&segment).map(|(end, _, quorum)| (end, quorum)),
+        Ok((Lsn(3), true))
+    );
     let port = world.keepers.port(key(2), NodeId(2), cell(), pool());
     let Ok(SegReply::Records { seals, .. }) = port
         .call(
@@ -810,7 +817,9 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
         panic!("a read of the predecessor")
     };
     let seal_at = |p: u64| *seals.iter().find(|s| s.last == Lsn(p)).unwrap();
-    let successor = |end: u64, seal: journal_contract::next::log::BatchSeal| {
+    let with_fence = |end: u64,
+                      seal: journal_contract::next::log::BatchSeal,
+                      fence: FenceCertificate| {
         let mut genesis = hot(&head).genesis;
         genesis.base = Lsn(end + 1);
         genesis.nonce += 1;
@@ -820,12 +829,47 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
             members: segment.genesis.members.clone(),
             chain: seal.chain,
             seal: Some(seal),
+            fence,
         };
         genesis
     };
-    // A buggy fencer's E = 1, below the signed commit 3: refused.
+    let successor = |end: u64, seal| with_fence(end, seal, certificate.clone());
+    // A buggy fencer's E = 1, below the certificate's max 3: refused.
     assert_eq!(
         sealer.admit(&successor(1, seal_at(1)), &segment).await,
+        Err(LogError::InvalidFence)
+    );
+    // A forged keeper signature, or fewer than a quorum: refused.
+    let mut forged = certificate.clone();
+    forged.replies[0].signature.0[0] ^= 1;
+    assert_eq!(
+        sealer.admit(&with_fence(3, seal_at(3), forged), &segment).await,
+        Err(LogError::InvalidFence)
+    );
+    let mut minority = certificate.clone();
+    minority.replies.truncate(1);
+    assert_eq!(
+        sealer.admit(&with_fence(3, seal_at(3), minority), &segment).await,
+        Err(LogError::InvalidFence)
+    );
+    // Keepers that signed `accepted = 1` (they lost the tail): the
+    // certificate admits E = 1, but the old writer signed commit 3.
+    let lost_tail = FenceCertificate {
+        replies: m[..2]
+            .iter()
+            .map(|k| {
+                SignedFenced::sign(
+                    &test_fence_signer(*k),
+                    segment.id,
+                    *k,
+                    Lsn(1),
+                    seal_at(1).chain,
+                )
+            })
+            .collect(),
+    };
+    assert_eq!(
+        sealer.admit(&with_fence(1, seal_at(1), lost_tail), &segment).await,
         Err(LogError::Corrupted)
     );
     // E = 3 bound to the seal at 1: refused.
@@ -1147,6 +1191,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         keeper,
         zone: zone.to_owned(),
         address: String::new(),
+        fence_key: journal_contract::next::log::test_fence_signer(keeper).public_key(),
         formats: vec![journal_contract::next::log::LOG_FORMAT],
         state: HintState::Serving,
         expires_at_ms: 2_000,

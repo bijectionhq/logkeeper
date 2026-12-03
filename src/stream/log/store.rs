@@ -55,6 +55,9 @@ pub struct StoreSettings {
     pub quiet_ms: u64,
     pub capacity: usize,
     pub expiry_ms: u64,
+    /// The keeper's fence key: it signs `Fenced` replies. `None` leaves
+    /// them unsigned (they then count toward no fence certificate).
+    pub fence_key: Option<Arc<journal_contract::next::log::Signer>>,
 }
 
 impl StoreSettings {
@@ -65,6 +68,7 @@ impl StoreSettings {
             quiet_ms,
             capacity: 1 << 20,
             expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
+            fence_key: None,
         }
     }
 }
@@ -131,6 +135,9 @@ impl SegmentStore {
         let mut segments = Segments::new(settings.keeper, &settings.zone, settings.quiet_ms, settings.capacity)
             .with_expiry(settings.expiry_ms)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if let Some(key) = &settings.fence_key {
+            segments = segments.with_fence_key(Arc::clone(key));
+        }
         if bytes.is_empty() {
             file.write_all(MAGIC)?;
             durability::sync_file(&file)?;
@@ -485,6 +492,7 @@ mod tests {
                 .map(|k| Member {
                     keeper: KeeperId(k),
                     zone: format!("z{k}"),
+                    key: [k as u8; 32],
                 })
                 .collect(),
             masking_base: Lsn(0),
@@ -830,6 +838,7 @@ mod tests {
             keeper: KeeperId(keeper),
             zone: format!("z{keeper}"),
             address: String::new(),
+            fence_key: [0; 32],
             state: HintState::Serving,
             ttl_ms: 60_000,
             capacity: 64,

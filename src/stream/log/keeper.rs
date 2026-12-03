@@ -32,9 +32,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::epoch::EpochScope;
 
+use std::sync::Arc;
+
 use journal_contract::next::log::{
     BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis,
-    SegmentId, chain_base, chain_step,
+    SegmentId, SignedFenced, Signer, chain_base, chain_step,
 };
 
 /// Whether `seal` is the segment writer's signature for `segment`.
@@ -139,6 +141,20 @@ pub struct SegState {
     pub tip: Option<BatchSeal>,
     /// The writer-signed seal with the highest commit index seen here.
     pub signed: Option<BatchSeal>,
+    /// On a `Fenced` reply: this keeper's signed fence reply over
+    /// `accepted` and the chain digest there ([`SignedFenced`]). `None` on
+    /// other replies, from a keeper without a fence key, and on a
+    /// tombstone whose chain is unknown.
+    pub fence: Option<SignedFenced>,
+}
+
+impl SegState {
+    /// The signed fence reply of `keeper`, if this state carries one for
+    /// its own `accepted`.
+    pub fn signed_fenced(&self, keeper: KeeperId) -> Option<SignedFenced> {
+        self.fence
+            .filter(|f| f.keeper == keeper && f.accepted == self.accepted)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,6 +314,7 @@ impl Live {
             floor: self.floor,
             tip: self.tip,
             signed: self.signed,
+            fence: None,
         }
     }
 
@@ -441,8 +458,10 @@ impl Live {
 enum Slot {
     Live(Box<Live>),
     /// A dropped segment: kept so a late append or genesis refuses (Q2).
+    /// `chain` is the chain digest at `accepted`, when it was known.
     Tombstone {
         accepted: Lsn,
+        chain: Option<Digest32>,
     },
 }
 
@@ -463,6 +482,10 @@ pub struct Segments {
     slots: HashMap<SegmentId, Slot>,
     /// The epoch records stored now are labelled with.
     day: u32,
+    /// This keeper's fence key: it signs every `Fenced` reply of a live
+    /// segment ([`SignedFenced`]). Without one, fence replies are unsigned
+    /// and count toward no fence certificate.
+    fence_key: Option<Arc<Signer>>,
 }
 
 /// The default keeper expiry: six hours.
@@ -480,6 +503,7 @@ fn tombstone(accepted: Lsn) -> SegState {
         floor: accepted,
         tip: None,
         signed: None,
+        fence: None,
     }
 }
 
@@ -506,7 +530,31 @@ impl Segments {
             young: VecDeque::new(),
             slots: HashMap::new(),
             day: 0,
+            fence_key: None,
         }
+    }
+
+    /// Sets this keeper's fence key (its public half is `Member.key` in
+    /// every genesis naming this keeper).
+    pub fn with_fence_key(mut self, key: Arc<Signer>) -> Self {
+        self.fence_key = Some(key);
+        self
+    }
+
+    /// A state as a `Fenced` reply, signed over `accepted` and `chain`
+    /// (the chain digest there) when the keeper has a fence key and knows
+    /// the chain.
+    fn fenced(
+        fence_key: Option<&Signer>,
+        keeper: KeeperId,
+        id: SegmentId,
+        mut state: SegState,
+        chain: Option<Digest32>,
+    ) -> SegReply {
+        if let (Some(key), Some(chain)) = (fence_key, chain) {
+            state.fence = Some(SignedFenced::sign(key, id, keeper, state.accepted, chain));
+        }
+        SegReply::Fenced(state)
     }
 
     /// Sets the epoch the next stored records are labelled with: the
@@ -616,7 +664,8 @@ impl Segments {
                 && live.accepted == live.genesis.floor()
             {
                 let accepted = live.accepted;
-                self.slots.insert(id, Slot::Tombstone { accepted });
+                let chain = live.chain_at(accepted);
+                self.slots.insert(id, Slot::Tombstone { accepted, chain });
                 events.push(Event::Dropped { segment: id });
             }
         }
@@ -643,7 +692,7 @@ impl Segments {
     pub fn state(&self, segment: SegmentId) -> Option<SegState> {
         match self.slots.get(&segment)? {
             Slot::Live(live) => Some(live.state()),
-            Slot::Tombstone { accepted } => Some(tombstone(*accepted)),
+            Slot::Tombstone { accepted, .. } => Some(tombstone(*accepted)),
         }
     }
 
@@ -731,12 +780,12 @@ impl Segments {
                 }
             }
             Event::Dropped { segment } => {
-                let accepted = match self.slots.get(&segment) {
-                    Some(Slot::Live(live)) => live.accepted,
-                    Some(Slot::Tombstone { accepted }) => *accepted,
-                    None => Lsn(0),
+                let (accepted, chain) = match self.slots.get(&segment) {
+                    Some(Slot::Live(live)) => (live.accepted, live.chain_at(live.accepted)),
+                    Some(Slot::Tombstone { accepted, chain }) => (*accepted, *chain),
+                    None => (Lsn(0), None),
                 };
-                self.slots.insert(segment, Slot::Tombstone { accepted });
+                self.slots.insert(segment, Slot::Tombstone { accepted, chain });
             }
         }
     }
@@ -785,12 +834,20 @@ impl Segments {
         let id = request.segment();
         let live = match self.slots.get_mut(&id) {
             None => return refused(SegRefusal::NotFound),
-            Some(Slot::Tombstone { accepted }) => {
-                let accepted = *accepted;
+            Some(Slot::Tombstone { accepted, chain }) => {
+                let (accepted, chain) = (*accepted, *chain);
                 return match request {
-                    SegRequest::Fence { .. }
-                    | SegRequest::Query { .. }
-                    | SegRequest::Drop { .. } => {
+                    SegRequest::Fence { .. } => (
+                        Self::fenced(
+                            self.fence_key.as_deref(),
+                            self.keeper,
+                            id,
+                            tombstone(accepted),
+                            chain,
+                        ),
+                        Vec::new(),
+                    ),
+                    SegRequest::Query { .. } | SegRequest::Drop { .. } => {
                         (SegReply::Fenced(tombstone(accepted)), Vec::new())
                     }
                     SegRequest::Append { .. } | SegRequest::Beacon { .. } => {
@@ -891,7 +948,12 @@ impl Segments {
                     live.fenced = true;
                     vec![Event::Fenced { segment: id }]
                 };
-                (SegReply::Fenced(live.state()), events)
+                let state = live.state();
+                let chain = live.chain_at(state.accepted);
+                (
+                    Self::fenced(self.fence_key.as_deref(), self.keeper, id, state, chain),
+                    events,
+                )
             }
             SegRequest::Repair {
                 at, records, seals, ..
@@ -1029,10 +1091,12 @@ impl Segments {
                     return refused(SegRefusal::NotFenced);
                 }
                 let state = live.state();
+                let chain = live.chain_at(state.accepted);
                 self.slots.insert(
                     id,
                     Slot::Tombstone {
                         accepted: state.accepted,
+                        chain,
                     },
                 );
                 (
@@ -1162,6 +1226,7 @@ mod tests {
                 .map(|(zone, k)| Member {
                     keeper: KeeperId(k),
                     zone: (*zone).to_owned(),
+                    key: journal_contract::next::log::test_fence_signer(KeeperId(k)).public_key(),
                 })
                 .collect(),
             masking_base: Lsn(0),

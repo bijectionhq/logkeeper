@@ -13,6 +13,7 @@ serde = ["dep:serde", "bytes/serde"]
 
 [dependencies]
 bytes = "1"
+ring = "0.17"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"], optional = true }
 

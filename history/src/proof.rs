@@ -7,9 +7,12 @@
 //! - `End` with a root: `end` and the root's chain digest.
 //!
 //! **The walk.** Each genesis names its predecessor: `Segment{id, end, chain,
-//! seal}` or `Root{through, chain}`. A segment id is the digest of its
-//! genesis, so a verifier holding the head's genesis authenticates every
-//! older genesis by walking these links.
+//! seal, fence}` or `Root{through, chain}`. A segment id is the digest of
+//! its genesis, so a verifier holding the head's genesis authenticates every
+//! older genesis by walking these links. Each `Segment` link's `end` and
+//! `chain` must be its fence certificate's: a quorum of the old segment's
+//! members signed `accepted = end` at the max, with that chain. A `Cold` or
+//! `End` head's `sealed` certificate is checked the same way.
 //!
 //! **A proof of the record at `p` in segment `S` is valid iff:**
 //! - (a) its chain digest is covered by a batch seal of `S`'s writer: the
@@ -30,8 +33,8 @@
 //! chain through [`Step::Genesis`] hops.
 
 use journal_contract::next::log::{
-    BatchSeal, DbRef, Digest32, Head, Lsn, Predecessor, Record, SegmentGenesis, SegmentId,
-    chain_base, leaf_digest,
+    BatchSeal, DbRef, Digest32, FenceCertificate, Head, Lsn, Predecessor, Record, SegmentGenesis,
+    SegmentId, SegmentRef, chain_base, leaf_digest,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -116,6 +119,10 @@ pub enum ProofError {
     Unreachable,
     /// The record is past its segment's recorded end `E`.
     BeyondEnd,
+    /// A recorded end's fence certificate does not hold: a forged or
+    /// outside keeper signature, fewer than a quorum, or an `E` or chain
+    /// other than the certificate's.
+    Fence,
     /// The head has no anchor for this proof (`End` without a root, or a
     /// root anchor that the walk does not end at).
     NoAnchor,
@@ -130,6 +137,7 @@ impl std::fmt::Display for ProofError {
             Self::Chain => "the chain does not reach the anchor's digest",
             Self::Unreachable => "the segment is not reachable from the head",
             Self::BeyondEnd => "the record is past its segment's recorded end",
+            Self::Fence => "a recorded end's fence certificate does not hold",
             Self::NoAnchor => "the head has no anchor for this proof",
         })
     }
@@ -194,6 +202,7 @@ impl InclusionProof {
         let mut chain = step(&self.before, &leaf_digest(&self.record));
         let mut at = self.position;
         let mut current = segment;
+        let mut current_genesis = &self.segment;
         let mut sealed = self.seal.last == at && self.seal.chain == chain;
         let mut rooted = root.is_some_and(|r| r.through == at && r.chain == chain);
         for next in &self.steps {
@@ -210,8 +219,19 @@ impl InclusionProof {
                         return Err(ProofError::Genesis);
                     }
                     let continues = match &genesis.predecessor {
-                        Predecessor::Segment { id, end, chain: c, .. } => {
-                            *id == current && *end == at && *c == chain
+                        Predecessor::Segment {
+                            id,
+                            end,
+                            chain: c,
+                            fence,
+                            ..
+                        } => {
+                            if *id == current && *end == at && *c == chain {
+                                fenced(fence, current_genesis, *end, c)?;
+                                true
+                            } else {
+                                false
+                            }
                         }
                         Predecessor::Root { through, chain: c, .. } => {
                             *through == at && *c == chain
@@ -222,6 +242,7 @@ impl InclusionProof {
                         return Err(ProofError::Chain);
                     }
                     current = genesis.id();
+                    current_genesis = genesis;
                     chain = chain_base(current);
                 }
             }
@@ -259,7 +280,17 @@ impl InclusionProof {
     ) -> Result<(Option<Lsn>, Option<RootAt>), ProofError> {
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
-            Head::Cold { through, chain, .. } => {
+            Head::Cold {
+                through,
+                chain,
+                sealed,
+                ..
+            } => {
+                if let Some(sealed) = sealed {
+                    sealed
+                        .admits_recorded(*through, chain)
+                        .map_err(|_| ProofError::Fence)?;
+                }
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
                         None,
@@ -275,8 +306,14 @@ impl InclusionProof {
                 end,
                 root: Some(_),
                 chain,
+                sealed,
                 ..
             } => {
+                if let Some(sealed) = sealed {
+                    sealed
+                        .admits_recorded(*end, chain)
+                        .map_err(|_| ProofError::Fence)?;
+                }
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
                         None,
@@ -298,7 +335,14 @@ impl InclusionProof {
         let mut current = top;
         let mut end = None;
         for genesis in &self.walk {
-            let Predecessor::Segment { id, end: e, .. } = &current.predecessor else {
+            let Predecessor::Segment {
+                id,
+                end: e,
+                chain,
+                fence,
+                ..
+            } = &current.predecessor
+            else {
                 return Err(ProofError::Unreachable);
             };
             if genesis.id() != *id {
@@ -307,6 +351,8 @@ impl InclusionProof {
             if genesis.db != *db {
                 return Err(ProofError::Genesis);
             }
+            // The recorded end is the fence quorum's max `accepted`.
+            fenced(fence, genesis, *e, chain)?;
             end = Some(*e);
             current = genesis;
         }
@@ -420,6 +466,19 @@ impl InclusionProof {
             anchor,
         })
     }
+}
+
+/// A link's recorded `end` and `chain` against its fence certificate over
+/// the sealed segment `genesis`.
+fn fenced(
+    fence: &FenceCertificate,
+    genesis: &SegmentGenesis,
+    end: Lsn,
+    chain: &Digest32,
+) -> Result<(), ProofError> {
+    fence
+        .admits(&SegmentRef::new(genesis.clone()), end, chain, false)
+        .map_err(|_| ProofError::Fence)
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) {

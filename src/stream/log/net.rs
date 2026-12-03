@@ -116,6 +116,7 @@ mod tests {
             .map(|k| Member {
                 keeper: KeeperId(k),
                 zone: format!("z{k}"),
+                key: journal_contract::next::log::test_fence_signer(KeeperId(k)).public_key(),
             })
             .collect()
     }
@@ -128,6 +129,9 @@ mod tests {
         for m in members() {
             let mut settings = StoreSettings::new(m.keeper, m.zone.clone(), QUIET_MS);
             settings.capacity = 64;
+            settings.fence_key = Some(Arc::new(journal_contract::next::log::test_fence_signer(
+                m.keeper,
+            )));
             let keys: Arc<dyn EpochKeys> = keys.clone();
             let store = SegmentStore::open(
                 &dir.join(format!("{}", m.keeper.0)),
