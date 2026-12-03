@@ -961,7 +961,8 @@ pub struct KeyHomeConfig {
     pub key_prefix: String,
     /// The domain KMS key that wraps the epoch keys.
     pub kms_key_arn: String,
-    /// Its replica in the secondary bucket's region.
+    /// Its replica in the secondary bucket's region, which unwraps while
+    /// the primary's region is unavailable.
     pub kms_replica_arn: String,
 }
 
@@ -1022,8 +1023,8 @@ impl KeyHomeConfig {
     }
 
     /// The key home's `EpochKeys` for the keeper of `cell`: `keyhome`'s
-    /// `KeyHomeEpochKeys` over the two buckets and `AwsKms` with the domain
-    /// context, behind `DomainEpochKeys`.
+    /// `KeyHomeEpochKeys` over the two buckets and `AwsKms` on the key and
+    /// its replica with the domain context, behind `DomainEpochKeys`.
     #[cfg(feature = "key-home")]
     pub async fn open(
         &self,
@@ -1047,13 +1048,23 @@ impl KeyHomeConfig {
         let home = KeyHome::open(&self.key_home_domain, primary, secondary)
             .await
             .map_err(|error| invalid(format!("the key home does not open: {error}")))?;
-        let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(primary_region.to_owned()))
-            .load()
-            .await;
-        let kms = AwsKms::new(
-            aws_sdk_kms::Client::new(&aws),
+        let client = |region: &str| {
+            let region = aws_config::Region::new(region.to_owned());
+            async move {
+                let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .region(region)
+                    .load()
+                    .await;
+                aws_sdk_kms::Client::new(&aws)
+            }
+        };
+        // Wraps under the primary key; unwraps through the replica while
+        // the primary's region is unavailable.
+        let kms = AwsKms::with_replica(
+            client(primary_region).await,
             self.kms_key_arn.clone(),
+            client(secondary_region).await,
+            self.kms_replica_arn.clone(),
             self.key_home_domain.clone(),
         );
         let keys = KeyHomeEpochKeys::new(Arc::new(home), Arc::new(kms));

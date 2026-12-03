@@ -32,6 +32,14 @@ changes of the move:
   forget may be served until its lease (`L_KEY`) lapses, and the forget is
   complete once every such lease has lapsed (it expected the other
   process's live lease to refuse at once).
+- `AwsKms::with_replica` holds a multi-Region key and its replica: it wraps
+  under the primary, and unwraps with the primary, falling back to the
+  replica (one blob, the same encryption context) on availability errors
+  only (unreachable, timeouts, `KMSInternalException`,
+  `DependencyTimeoutException`, `KeyUnavailableException`, throttling),
+  never on access, key-state or integrity refusals. `AwsKms::new` keeps
+  one key and no fallback. KMS errors now carry the SDK's full error
+  context in their message.
 
 **Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
 for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build

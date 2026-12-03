@@ -273,7 +273,10 @@ lane plan are in git history before `fe21f682`.
     It opens `keyhome::KeyHome` over two `ObjectStoreBucket`s (the primary
     in `kms_key_arn`'s region, the secondary in `kms_replica_arn`'s,
     declared unversioned) and serves `keyhome::KeyHomeEpochKeys` with
-    `AwsKms` on `kms_key_arn` under the domain's encryption context. Needs
+    `AwsKms` under the domain's encryption context: it wraps under
+    `kms_key_arn` and unwraps there, falling back to `kms_replica_arn`
+    (the same ciphertext and context) only when the primary is
+    unavailable, never on an access or integrity refusal. Needs
     the `key-home` feature (release builds use `--all-features`); without
     it the config is refused.
   - `{"local_dev": DIR}`, development only: `LocalEpochKeys` in a
@@ -489,10 +492,9 @@ are not persisted).
   - **`LocalEpochKeys`** keeps keys on the keeper's host; it is for
     development only and chosen by name (`local_dev`). Production keepers
     use the key home (`epoch_keys.key_home`).
-  - **Key home KMS failover.** `AwsKms` wraps and unwraps under
-    `kms_key_arn` only: `kms_replica_arn` places the secondary bucket and
-    is granted in IAM, but no keeper unwraps through the replica while the
-    primary region's KMS is down.
+  - **Key home KMS failover** covers unwraps only: while the primary
+    region's KMS is unavailable a keeper reads existing epoch keys through
+    the replica, but cannot create a new day's key.
   - **Key home metrics.** `keyhome` reports a refused secondary repair
     through `tracing` (`keyhome_secondary_repair_stuck_total`); the keeper
     installs no `tracing` subscriber, so it is not exported.
