@@ -126,7 +126,7 @@ pub struct View {
 
 ## 5a. Masking records and `last_masking`
 
-RTDB's fast read path must know whether any record below the head changes answers at older cuts (erases, revocations, key destruction, floor raises). Logkeeper carries one opaque bit per record and nothing else: it never learns which rows.
+RTDB's fast read path must know whether any record below the head changes answers at older cuts (erases, custody revocations and transfers, key destruction; floor raises such as `HistoryWindow` are not masking). Logkeeper carries one opaque bit per record and nothing else: it never learns which rows. **Leakage:** the cell operator can infer each database's rate of masking events, but not what they concern (`5-security-tenancy-and-elastic-cells.md` §1.2).
 
 ```rust
 pub struct Record { pub bytes: Bytes, pub masking: bool }   // `masking` is in clear in the frame header

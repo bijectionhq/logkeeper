@@ -128,6 +128,8 @@ Settled ones are used unchanged: LK A-crash, A-identity, A-writers as narrowed b
 
 Not assumed: no clock comparison decides an access verdict beyond narrowing (AC5); route content is never trusted (EA2).
 
+**Leakage to the cell operator: the masking bit.** Logkeeper stores a masking class bit with every record (CONTRACT §5a), so that a reader can serve an exact cut from its mirrored head while the journal runs ahead of it. Whoever runs the keepers can therefore infer, per database, the rate of erasures, custody revocations and transfers, and key-destruction events. The bit does not reveal which rows, tables or custody groups those records concern: record bodies stay sealed under the database's unit generation, and plain row writes, flush announcements and floor raises (`HistoryWindow`) carry the same class.
+
 ### 1.3 Interfaces with the settled kernels
 
 | Settled item | How this boundary uses it | Change |
