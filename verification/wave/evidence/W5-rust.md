@@ -3,6 +3,7 @@
 - Commit: `c3fb33985bd84901c477f145c8d59e37975a7a55`
 - Host: `sachas-mini-2`
 - Result: **passed**
+- Worktree changes: none
 - Logs: `verification/wave/.results/W5/c3fb33985bd84901c477f145c8d59e37975a7a55/W5-rust-4c1qsjns/`
 
 | Command | Exit | Duration | Outcome | Log |
