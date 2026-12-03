@@ -151,7 +151,7 @@ pub(crate) fn vote_refusal<P>(reply: &KReply<P>) -> Vote {
         KReply::Fenced {
             promised: Some(ballot),
         } => Vote::Fenced(*ballot),
-        KReply::Active { quiet_ms } => Vote::Active {
+        KReply::Active { quiet_ms, .. } => Vote::Active {
             quiet_ms: *quiet_ms,
         },
         KReply::Unauthorized => Vote::Unauthorized,
@@ -349,7 +349,10 @@ mod tests {
             tenure: Tenure::Custody,
             ..writer
         };
-        let activity = |quiet_ms| Vote::refusal(&KReply::<()>::Active { quiet_ms });
+        let activity = |quiet_ms| Vote::refusal(&KReply::<()>::Active {
+            quiet_ms,
+            holder_node: None,
+        });
         let busy = Vote::refusal(&KReply::<()>::Busy);
         let classify_votes = |requested, votes: [Option<Vote>; 3]| {
             blocked(

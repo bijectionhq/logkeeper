@@ -2,7 +2,7 @@ use bytes::Bytes;
 use journal_contract::{
     conformance::next::history::{Call, Op, linearizable},
     next::{
-        CellId, Epoch, Genesis, Guard, JournalError, JournalId, KeyDigest, Lsn, Mode, Page,
+        CellId, Epoch, Genesis, JournalError, JournalId, KeyDigest, Lsn, Mode, NodeId, Page,
         Placement, PoolId, Result, Scope, StreamId, Tenure, View,
     },
     spec::{Limits, Mut, Obs, Session, Value},
@@ -58,7 +58,9 @@ struct WireSession {
     proposal: u128,
     tenure: WireTenure,
     key: KeyDigest,
+    node: u128,
     scope: WireScope,
+    steward: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -109,26 +111,15 @@ fn decode_op(op: &Json, stream: StreamId) -> io::Result<Op> {
             },
         )
         .into(),
-        "seal" => {
-            let guard = match op.get("guard") {
-                None | Some(Json::Null) => Guard::None,
-                Some(guard) => match field::<String>(guard, "kind")?.as_str() {
-                    "none" => Guard::None,
-                    "quiet" => Guard::Quiet {
-                        ms: field(guard, "ms")?,
-                    },
-                    _ => return Err(invalid("unknown writer seal guard")),
-                },
-            };
-            Mut::Seal(epoch()?, guard).into()
-        }
+        "claim" => Mut::Claim(epoch()?, field::<WireTenure>(op, "tenure")?.into()).into(),
+        "release" => Mut::Release(epoch()?, field::<Option<u128>>(op, "to")?.map(NodeId)).into(),
         "append" => {
             let records: Vec<Vec<u8>> = field(op, "records")?;
             let records = records.into_iter().map(Bytes::from).collect();
             Mut::Append(epoch()?, Lsn(field(op, "at")?), records).into()
         }
         "trim" => Mut::Trim(epoch()?, Lsn(field(op, "through")?)).into(),
-        "end" => Mut::End(epoch()?, Lsn(field(op, "size")?)).into(),
+        "end" => Mut::End(epoch()?, Lsn(field(op, "size")?), field(op, "dispose")?).into(),
         "head" => Obs::Head(match field::<String>(op, "mode")?.as_str() {
             "linearizable" => Mode::Linearizable,
             "acknowledged" => Mode::Acknowledged,
@@ -155,6 +146,10 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
             ended: field(value, "ended")?,
             retained_bytes: field(value, "retained_bytes")?,
             writer: field(value, "writer")?,
+            holder_node: field::<Option<u128>>(value, "holder_node")?.map(NodeId),
+            released: field(value, "released")?,
+            released_to: field::<Option<u128>>(value, "released_to")?.map(NodeId),
+            writer_scope: field::<WireScope>(value, "writer_scope")?.try_into()?,
             archived: Lsn(field(value, "archived")?),
         })),
         "page" => Ok(Value::Page(Page {
@@ -191,10 +186,10 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
     })
 }
 
-/// Checks one version 2 JSONL row and returns the Rust verdict.
+/// Checks one version 3 JSONL row and returns the Rust verdict.
 pub fn replay_jsonl(line: &str) -> io::Result<bool> {
     let history: History = serde_json::from_str(line)?;
-    if history.version != 2 {
+    if history.version != 3 {
         return Err(invalid("unsupported contract history version"));
     }
     let stream = StreamId(history.stream);
@@ -206,7 +201,9 @@ pub fn replay_jsonl(line: &str) -> io::Result<bool> {
                 session: Session {
                     proposal: call.session.proposal,
                     key: call.session.key,
+                    node: NodeId(call.session.node),
                     scope: call.session.scope.try_into()?,
+                    steward: call.session.steward,
                 },
                 tenure: call.session.tenure.into(),
                 invocation: call.invocation,
@@ -217,7 +214,7 @@ pub fn replay_jsonl(line: &str) -> io::Result<bool> {
         })
         .collect();
     let calls = calls?;
-    // The limits are informative in version 2: the checker takes them from
+    // The limits are informative in version 3: the checker takes them from
     // the created genesis. A row whose envelope disagrees is malformed.
     let limits = Limits {
         max_record_bytes: history.limits.max_record,

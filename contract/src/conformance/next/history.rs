@@ -42,9 +42,13 @@ impl Op {
             Self::Mutation(Mut::Create(_)) => {
                 panic!("record creation with Recorder::create and the genesis")
             }
-            Self::Mutation(Mut::Seal(epoch, guard)) => {
-                let call = journal.seal(stream, *epoch, *guard);
+            Self::Mutation(Mut::Claim(epoch, kind)) => {
+                let call = journal.claim(stream, *epoch, *kind);
                 Box::pin(async move { call.await.map(Value::Position) })
+            }
+            Self::Mutation(Mut::Release(epoch, to)) => {
+                let call = journal.release(stream, *epoch, *to);
+                Box::pin(async move { call.await.map(|()| Value::Unit) })
             }
             Self::Mutation(Mut::Append(epoch, at, records)) => {
                 let call = journal.append(stream, *epoch, *at, records.clone());
@@ -54,8 +58,8 @@ impl Op {
                 let call = journal.trim(stream, *epoch, *through);
                 Box::pin(async move { call.await.map(|()| Value::Unit) })
             }
-            Self::Mutation(Mut::End(epoch, size)) => {
-                let call = journal.end(stream, *epoch, *size);
+            Self::Mutation(Mut::End(epoch, size, dispose)) => {
+                let call = journal.end(stream, *epoch, *size, *dispose);
                 Box::pin(async move { call.await.map(|()| Value::Unit) })
             }
             Self::Mutation(Mut::Extend(epoch, to)) => {
@@ -88,10 +92,11 @@ pub struct Call {
 }
 
 impl Call {
+    /// The holder this call acts as: a claim names its own kind.
     fn holder(&self) -> Holder {
-        match self.tenure {
-            Tenure::Writer => self.session.holder(),
-            Tenure::Custody => Holder::Custody(self.session.proposal),
+        match self.op {
+            Op::Mutation(Mut::Claim(_, kind)) => self.session.holder_of(kind),
+            _ => self.session.holder_of(self.tenure),
         }
     }
 
@@ -99,10 +104,11 @@ impl Call {
         self.result.as_ref().is_err_and(spec::unknown)
     }
 
-    fn seal(&self) -> Option<Epoch> {
-        match self.op {
-            Op::Mutation(Mut::Seal(epoch, _)) => Some(epoch),
-            _ => None,
+    /// The epoch this call claims, if it is a claim.
+    fn claim(&self) -> Option<Epoch> {
+        match &self.op {
+            Op::Mutation(mutation) => mutation.claim(),
+            Op::Observation(_) => None,
         }
     }
 
@@ -165,9 +171,6 @@ fn split(calls: &[Call], limits: &Limits, rules: Rules) -> Option<Vec<Step>> {
         if call.invocation > call.response {
             return None;
         }
-        if call.tenure == Tenure::Custody && (call.seal().is_none() || !call.unknown()) {
-            return None;
-        }
         if let (Op::Observation(Obs::Head(Mode::Acknowledged)), Ok(Value::View(v))) =
             (&call.op, &call.result)
             && calls.iter().any(|other| {
@@ -217,7 +220,7 @@ fn split(calls: &[Call], limits: &Limits, rules: Rules) -> Option<Vec<Step>> {
                     && calls.iter().any(|other| {
                         other.invocation < call.response
                             && other.tenure == *tenure
-                            && other.seal() == Some(*current)
+                            && other.claim() == Some(*current)
                     })
             }
             _ => false,
@@ -408,7 +411,7 @@ impl Search {
 
         let may_place = state
             .adopted
-            .is_none_or(|adopted| call.seal().is_some_and(|epoch| epoch > adopted));
+            .is_none_or(|adopted| call.claim().is_some_and(|epoch| epoch > adopted));
         let unknown = call.unknown();
         let skipped = unknown && state.stopped.contains(step.source);
         let mut candidates = Vec::with_capacity(3);
@@ -427,7 +430,7 @@ impl Search {
                         && let Some(mut next) = state.changed(delta)
                     {
                         next.adopted = None;
-                        next.returned_seal = next.returned_seal.max(call.seal());
+                        next.returned_seal = next.returned_seal.max(call.claim());
                         next.note_archived(call);
                         candidates.push(next);
                     }
@@ -440,7 +443,10 @@ impl Search {
                         candidates.push(next);
                     }
                 }
-                Err(error) if state.adopted.is_none() && permits_refusal(step, decision, error) => {
+                Err(error)
+                    if state.adopted.is_none()
+                        && permits_refusal(&state.stream, step, decision, error) =>
+                {
                     candidates.push(state.clone());
                 }
                 Err(_) => {}
@@ -451,7 +457,7 @@ impl Search {
             if self.rules.effects
                 && self.rules.adoption
                 && !skipped
-                && call.seal().is_none()
+                && call.claim().is_none()
                 && let Some(epoch) = mutation.epoch()
                 && (!self.rules.returned_seals || state.returned_seal.is_none_or(|e| e <= epoch))
                 && state
@@ -485,7 +491,7 @@ impl Search {
     }
 }
 
-fn permits_refusal(step: &Step, decision: Decision, error: &JournalError) -> bool {
+fn permits_refusal(stream: &Stream, step: &Step, decision: Decision, error: &JournalError) -> bool {
     match error {
         JournalError::Fenced { .. } => {
             step.fence_hint
@@ -495,8 +501,10 @@ fn permits_refusal(step: &Step, decision: Decision, error: &JournalError) -> boo
                     .any(|reason| matches!(reason, JournalError::Fenced { .. }))
         }
         JournalError::Active { quiet_ms } => match &step.call.op {
-            Op::Mutation(mutation) => spec::permits_active(mutation, &decision, *quiet_ms),
-            Op::Observation(_) => false,
+            Op::Mutation(Mut::Claim(..)) => {
+                spec::permits_active(stream, &step.call.session, &decision, *quiet_ms)
+            }
+            Op::Mutation(_) | Op::Observation(_) => false,
         },
         JournalError::Conflict { .. } if matches!(&step.call.op, Op::Mutation(Mut::Append(_, _, records)) if records.is_empty()) => {
             true
@@ -621,7 +629,9 @@ mod tests {
     };
     use bytes::Bytes;
 
-    use crate::conformance::next::{LIMITS, fixture_genesis, fixture_key, session};
+    use crate::conformance::next::{
+        LIMITS, fixture_genesis, fixture_key, fixture_node, fixture_scope, session,
+    };
 
     fn genesis() -> Genesis {
         fixture_genesis(30, LIMITS)
@@ -663,7 +673,7 @@ mod tests {
             call(
                 FIRST(),
                 2,
-                Mut::Seal(Epoch(1), crate::next::Guard::None),
+                Mut::Claim(Epoch(1), Tenure::Writer),
                 Ok(Value::Position(Lsn(0))),
             ),
         ]
@@ -679,29 +689,32 @@ mod tests {
             ended: false,
             retained_bytes: Some(0),
             writer: Some(fixture_key(epoch as usize - 1)),
+            holder_node: Some(fixture_node(epoch as usize - 1)),
+            released: false,
+            released_to: None,
+            writer_scope: fixture_scope(),
             archived: Lsn(0),
         }))
     }
 
     #[test]
-    fn active_requires_an_admissible_guarded_seal_and_its_duration() {
+    fn active_requires_an_unreleased_tenure_and_the_genesis_quiet() {
+        let quiet = crate::spec::REFERENCE_QUIET_MS;
         let mut history = setup();
-        let guarded = Mut::Seal(Epoch(2), crate::next::Guard::Quiet { ms: 1_000 });
         history.push(call(
             SECOND(),
             4,
-            guarded.clone(),
-            Err(JournalError::Active { quiet_ms: 1_000 }),
+            Mut::Claim(Epoch(2), Tenure::Writer),
+            Err(JournalError::Active { quiet_ms: quiet }),
         ));
         history.push(call(FIRST(), 6, Obs::Head(Mode::Linearizable), view(1)));
         assert!(linearizable(&history));
 
-        history[2].result = Err(JournalError::Active { quiet_ms: 999 });
+        history[2].result = Err(JournalError::Active {
+            quiet_ms: quiet.saturating_sub(1),
+        });
         assert!(!linearizable(&history));
-        history[2].result = Err(JournalError::Active { quiet_ms: 1_000 });
-        history[2].op = Mut::Seal(Epoch(2), crate::next::Guard::None).into();
-        assert!(!linearizable(&history));
-        history[2].op = guarded.into();
+        history[2].result = Err(JournalError::Active { quiet_ms: quiet });
         history[2].session.scope = crate::conformance::next::fixture_reader_scope();
         assert!(!linearizable(&history));
     }
@@ -776,14 +789,14 @@ mod tests {
             call(
                 SECOND(),
                 6,
-                Mut::Seal(Epoch(2), crate::next::Guard::None),
+                Mut::Claim(Epoch(2), Tenure::Writer),
                 earlier_higher_seal,
             ),
             call(SECOND(), 8, Obs::Head(Mode::Linearizable), view(2)),
             call(
                 THIRD(),
                 10,
-                Mut::Seal(Epoch(3), crate::next::Guard::None),
+                Mut::Claim(Epoch(3), Tenure::Writer),
                 Ok(Value::Position(Lsn(1))),
             ),
         ]);
@@ -818,20 +831,18 @@ mod tests {
 
     #[test]
     fn retired_ensemble_fence_cannot_exclude_a_still_publishing_holder() {
-        use crate::next::Guard;
-
         let mut history = setup();
         history.extend([
             call(
                 THIRD(),
                 4,
-                Mut::Seal(Epoch(3), Guard::None),
+                Mut::Claim(Epoch(3), Tenure::Writer),
                 Err(JournalError::Unavailable),
             ),
             call(
                 SECOND(),
                 6,
-                Mut::Seal(Epoch(2), Guard::None),
+                Mut::Claim(Epoch(2), Tenure::Writer),
                 Err(JournalError::Fenced {
                     current: Epoch(3),
                     tenure: Tenure::Writer,

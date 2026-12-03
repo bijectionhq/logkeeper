@@ -6,7 +6,7 @@ use vstd::prelude::*;
 use super::{
     CreateDecision, EndDecision, Holder, SealDecision, TrimDecision, append_last,
     append_state_refusals, arg_ok, decide_create, decide_end, decide_seal, decide_trim,
-    finish_success, holds, overlap_count, quota_admits,
+    finish_success, overlap_count, quota_admits,
 };
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,9 @@ pub(crate) struct Limits {
 #[derive(Clone, Copy)]
 pub(crate) enum Mutation {
     Create(u128),
-    Seal {
+    /// A claim of `holder`'s kind at `epoch`. Release and quiet admission
+    /// is decided by the shell from keeper facts the model does not keep.
+    Claim {
         epoch: u64,
         holder: Holder,
     },
@@ -48,8 +50,12 @@ pub(crate) enum Mutation {
         epoch: u64,
         size: u64,
     },
-    /// Continue the log on a new segment at the head, under the caller's seal.
+    /// Continue the log on a new segment at the head, under the caller's tenure.
     Extend {
+        epoch: u64,
+    },
+    /// The tenure's own end, under the caller's tenure.
+    Release {
         epoch: u64,
     },
 }
@@ -57,7 +63,8 @@ pub(crate) enum Mutation {
 #[derive(Clone, Copy)]
 pub(crate) struct Caller {
     pub(crate) authorized: bool,
-    pub(crate) proposal: u128,
+    /// The tenure this session holds or claims: its proposal and kind.
+    pub(crate) holder: Holder,
     pub(crate) adopted: Option<u64>,
 }
 
@@ -85,12 +92,14 @@ pub(crate) enum Value {
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     Create,
-    Seal(u64, Holder),
+    Claim(u64, Holder),
     Append { from: u64, skip: usize, epoch: u64 },
     Trim(u64),
     End(u64),
     /// A new segment starts at the given virtual head.
     Extend(u64),
+    /// The current tenure, at this epoch, committed its release.
+    Release(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +144,7 @@ verus! {
     }
 
     pub(crate) open spec fn holding(sealed: Option<(u64, Holder)>, caller: Caller, epoch: u64) -> bool {
-        caller.adopted == Some(epoch) || sealed == Some((epoch, Holder::Session(caller.proposal)))
+        caller.adopted == Some(epoch) || sealed == Some((epoch, caller.holder))
     }
 
     pub(crate) open spec fn last(at: u64, count: usize) -> Option<u64> {
@@ -199,7 +208,7 @@ verus! {
             _ => match state {
                 None => Expected { refusals: authorization.push(Refusal::NotFound), success: None },
                 Some(s) => match mutation {
-                    Mutation::Seal { epoch, holder } => {
+                    Mutation::Claim { epoch, holder } => {
                         let refused = match s.sealed {
                             Some((sealed, current)) => sealed > epoch || (sealed == epoch && current != holder),
                             None => false,
@@ -208,8 +217,12 @@ verus! {
                             Some((sealed, _)) => epoch > sealed,
                             None => true,
                         };
-                        answer(authorization + reject_when(fence_reason(s.sealed, epoch), refused),
-                            Value::Position(s.head), if install { Some(Change::Seal(epoch, holder)) } else { None })
+                        let ended = match s.ended {
+                            Some(size) => seq![Refusal::Ended(size)],
+                            None => Seq::empty(),
+                        };
+                        answer(authorization + reject_when(fence_reason(s.sealed, epoch), refused) + ended,
+                            Value::Position(s.head), if install { Some(Change::Claim(epoch, holder)) } else { None })
                     },
                     Mutation::Trim { epoch, through } => {
                         let fenced = reject_when(fence_reason(s.sealed, epoch), !holding(s.sealed, caller, epoch));
@@ -238,6 +251,14 @@ verus! {
                         };
                         answer(authorization + fenced + ended, Value::Position(s.head),
                             Some(Change::Extend(s.head)))
+                    },
+                    Mutation::Release { epoch } => {
+                        let fenced = reject_when(fence_reason(s.sealed, epoch), !holding(s.sealed, caller, epoch));
+                        let ended = match s.ended {
+                            Some(size) => seq![Refusal::Ended(size)],
+                            None => Seq::empty(),
+                        };
+                        answer(authorization + fenced + ended, Value::Unit, Some(Change::Release(epoch)))
                     },
                     _ => Expected { refusals: Seq::empty(), success: None },
                 },
@@ -293,11 +314,11 @@ fn fenced(sealed: Option<(u64, Holder)>, epoch: u64) -> Refusal {
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == holding(sealed, caller, epoch)))]
 fn held(sealed: Option<(u64, Holder)>, caller: Caller, epoch: u64) -> bool {
     let adopted = matches!(caller.adopted, Some(adopted) if adopted == epoch);
-    let sealed_proposal = match sealed {
-        Some((epoch, Holder::Session(proposal))) => Some((epoch, proposal)),
-        _ => None,
+    let current = match sealed {
+        Some((sealed_epoch, holder)) => sealed_epoch == epoch && same_holder(holder, caller.holder),
+        None => false,
     };
-    adopted || holds(sealed_proposal, epoch, caller.proposal)
+    adopted || current
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -363,7 +384,7 @@ pub(crate) fn decide(
         };
     };
     match mutation {
-        Mutation::Seal { epoch, holder } => {
+        Mutation::Claim { epoch, holder } => {
             let comparable = match state.sealed {
                 Some((epoch, current)) => {
                     Some((epoch, if same_holder(current, holder) { 1 } else { 0 }))
@@ -375,9 +396,12 @@ pub(crate) fn decide(
                     reasons.push(fenced(state.sealed, epoch));
                     None
                 }
-                SealDecision::Install => Some(Change::Seal(epoch, holder)),
+                SealDecision::Install => Some(Change::Claim(epoch, holder)),
                 SealDecision::Same => None,
             };
+            if let Some(size) = state.ended {
+                reasons.push(Refusal::Ended(size));
+            }
             finish(reasons, Value::Position(head), change)
         }
         Mutation::Append {
@@ -467,6 +491,17 @@ pub(crate) fn decide(
                 reasons.push(Refusal::Ended(size));
             }
             finish(reasons, Value::Position(head), Some(Change::Extend(head)))
+        }
+        Mutation::Release { epoch } => {
+            reject(
+                &mut reasons,
+                fenced(state.sealed, epoch),
+                !held(state.sealed, caller, epoch),
+            );
+            if let Some(size) = state.ended {
+                reasons.push(Refusal::Ended(size));
+            }
+            finish(reasons, Value::Unit, Some(Change::Release(epoch)))
         }
         Mutation::Create(_) => unreachable!(),
     }

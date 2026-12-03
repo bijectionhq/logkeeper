@@ -10,7 +10,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::next::StreamId;
 use journal_history::{
     KeeperId,
-    kernel::{Ensemble, QUIET_MIN_MS},
+    kernel::{Ensemble, Q_CELL_MS},
 };
 
 
@@ -23,7 +23,7 @@ use crate::stream::{
     },
 };
 
-pub(crate) const LANE_TIMEOUT_MS: u64 = QUIET_MIN_MS / 5;
+pub(crate) const LANE_TIMEOUT_MS: u64 = Q_CELL_MS / 5;
 pub(crate) const LANE_TIMEOUT: Duration = Duration::from_millis(LANE_TIMEOUT_MS);
 
 /// A reply that suggests the keeper lost its copy or is unreachable.

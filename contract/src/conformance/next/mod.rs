@@ -8,7 +8,8 @@ use super::{Schedule, expect, one, within};
 use crate::{
     next::{
         CellId, Durability, Epoch, Genesis, GenesisSpec, Journal, JournalError::*, JournalId,
-        KeyDigest, Limits, Lsn, Mode, Placement, PoolId, Result, Scope, StreamId, Tenure,
+        KeyDigest, Limits, Lsn, Mode, NodeId, Placement, PoolId, Result, Scope, StreamConfig,
+        StreamId, Tenure,
     },
     spec::{Mut, Obs, Session, Value},
     timer::Sleep,
@@ -57,6 +58,7 @@ pub fn fixture_genesis(nonce: u128, limits: Limits) -> Genesis {
             reader_scope: fixture_reader_scope(),
             quota_bytes: limits.quota_bytes,
             quiet_ms: crate::spec::REFERENCE_QUIET_MS,
+            config: StreamConfig::default(),
             max_record_bytes: u32::try_from(limits.max_record_bytes).unwrap_or(u32::MAX),
             max_batch_bytes: u32::try_from(limits.max_append_bytes).unwrap_or(u32::MAX),
             durability: Durability::Quorum,
@@ -71,9 +73,16 @@ pub fn fixture_key(index: usize) -> KeyDigest {
     key
 }
 
-/// Three writers in `fixture_scope` with keys `fixture_key(0..3)`, a fresh
-/// handle from writer 0's key, and a node in `fixture_reader_scope` (key
-/// `fixture_key(3)`) exposed through a Journal handle to probe authorization.
+/// A fixture node id; distinct indexes are distinct nodes, and node `index`
+/// holds key `fixture_key(index)`.
+pub fn fixture_node(index: usize) -> NodeId {
+    NodeId(index as u128 + 1)
+}
+
+/// Three writers in `fixture_scope` with keys `fixture_key(0..3)` and nodes
+/// `fixture_node(0..3)`, a fresh handle from writer 0's key and node, and a
+/// node in `fixture_reader_scope` (key `fixture_key(3)`, node
+/// `fixture_node(3)`) exposed through a Journal handle to probe authorization.
 pub struct Clients {
     pub writers: [Arc<dyn Journal>; 3],
     pub restart: Arc<dyn Journal>,
@@ -120,8 +129,8 @@ pub async fn run_with_clock<Timer, Move>(
         async {
             c1_activation_race(&clients, &genesis).await;
             c2_commissioning_race(&clients, &genesis).await;
-            c3_competing_seal(&clients, &genesis).await;
-            c4_reseal_after_unavailable(&clients, &genesis).await;
+            c3_claim_after_release(&clients, &genesis).await;
+            c4_reclaim_after_unavailable(&clients, &genesis).await;
             c5_handoff_exactness(&clients, &genesis).await;
             c6_lossless_cut(&clients, &genesis, &sleep).await;
             c7_move_during_append(&clients, &genesis, &move_stream).await;
@@ -170,7 +179,7 @@ async fn c1_activation_race(clients: &Clients, genesis: &impl Fn(u128) -> Genesi
     let stream = clients.create(genesis, 1).await;
     let attempt = |index, epoch, record| async move {
         let writer = clients.writer(index);
-        writer.seal(stream, epoch, crate::next::Guard::None).await?;
+        writer.claim(stream, epoch, Tenure::Writer).await?;
         writer.append(stream, epoch, Lsn(1), one(record)).await
     };
     let (a, b) = together(attempt(0, Epoch(1), b"a"), attempt(1, Epoch(2), b"b")).await;
@@ -190,10 +199,11 @@ async fn c1_activation_race(clients: &Clients, genesis: &impl Fn(u128) -> Genesi
                 won,
                 "C1 acknowledged bytes differ from the committed record"
             ),
-            Err(Fenced { .. } | Conflict { .. }) => {
+            // A claim over the other's unreleased tenure is refused Active.
+            Err(Fenced { .. } | Conflict { .. } | Active { .. }) => {
                 assert!(!won, "C1 definitely refused bytes were committed");
             }
-            // A seal that sent Accept before the other promise can lose its reply.
+            // A claim that sent Accept before the other promise can lose its reply.
             Err(Unavailable) => {}
             other => panic!("C1 activation race: {other:?}"),
         }
@@ -206,14 +216,14 @@ async fn c2_commissioning_race(clients: &Clients, genesis: &impl Fn(u128) -> Gen
         together(
             clients
                 .writer(0)
-                .seal(stream, Epoch(1), crate::next::Guard::None),
+                .claim(stream, Epoch(1), Tenure::Writer),
             clients
                 .writer(1)
-                .seal(stream, Epoch(1), crate::next::Guard::None),
+                .claim(stream, Epoch(1), Tenure::Writer),
         ),
         clients
             .writer(2)
-            .seal(stream, Epoch(1), crate::next::Guard::None),
+            .claim(stream, Epoch(1), Tenure::Writer),
     )
     .await;
     let outcomes = [a, b, c];
@@ -235,7 +245,7 @@ async fn c2_commissioning_race(clients: &Clients, genesis: &impl Fn(u128) -> Gen
             "C2 recovery",
             clients
                 .writer(0)
-                .seal(stream, Epoch(2), crate::next::Guard::None)
+                .claim(stream, Epoch(2), Tenure::Writer)
                 .await,
             Ok(Lsn(0)),
         );
@@ -261,28 +271,27 @@ async fn c2_commissioning_race(clients: &Clients, genesis: &impl Fn(u128) -> Gen
     }
 }
 
-async fn c3_competing_seal(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+async fn c3_claim_after_release(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let stream = clients.create(genesis, 3).await;
     let (writer, competitor) = (clients.writer(0), clients.writer(1));
     expect(
-        "C3 initial seal",
-        writer
-            .seal(stream, Epoch(1), crate::next::Guard::None)
-            .await,
+        "C3 initial claim",
+        writer.claim(stream, Epoch(1), Tenure::Writer).await,
         Ok(Lsn(0)),
     );
     expect(
-        "C3 competing seal",
-        competitor
-            .seal(stream, Epoch(4), crate::next::Guard::None)
-            .await,
+        "C3 release",
+        writer.release(stream, Epoch(1), None).await,
+        Ok(()),
+    );
+    expect(
+        "C3 claim after release",
+        competitor.claim(stream, Epoch(4), Tenure::Writer).await,
         Ok(Lsn(0)),
     );
-    let Err(Fenced { current, tenure }) = writer
-        .seal(stream, Epoch(2), crate::next::Guard::None)
-        .await
+    let Err(Fenced { current, tenure }) = writer.claim(stream, Epoch(2), Tenure::Writer).await
     else {
-        panic!("C3 competing seal did not fence the older request");
+        panic!("C3 claim did not fence the older request");
     };
     expect(
         "C3 witnessed fencing epoch",
@@ -290,15 +299,20 @@ async fn c3_competing_seal(clients: &Clients, genesis: &impl Fn(u128) -> Genesis
         (Epoch(4), Tenure::Writer),
     );
     expect(
+        "C3 addressed release",
+        competitor.release(stream, current, Some(fixture_node(0))).await,
+        Ok(()),
+    );
+    expect(
         "C3 next epoch",
         writer
-            .seal(stream, Epoch(current.0 + 1), crate::next::Guard::None)
+            .claim(stream, Epoch(current.0 + 1), Tenure::Writer)
             .await,
         Ok(Lsn(0)),
     );
 }
 
-async fn c4_reseal_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
+async fn c4_reclaim_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let genesis = genesis(4);
     let stream = genesis.stream_id();
     let scope = genesis.spec().writer_scope.clone();
@@ -321,7 +335,7 @@ async fn c4_reseal_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) 
     );
     for (op, expected) in [
         (
-            Mut::Seal(Epoch(1), crate::next::Guard::None),
+            Mut::Claim(Epoch(1), Tenure::Writer),
             Value::Position(Lsn(0)),
         ),
         (
@@ -331,23 +345,23 @@ async fn c4_reseal_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) 
     ] {
         expect("C4 setup", call(op.into()).await, Ok(expected));
     }
-    let lost = Mut::Seal(Epoch(1), crate::next::Guard::None).into();
+    let lost = Mut::Claim(Epoch(1), Tenure::Writer).into();
     recorder
         .call(stream, session(0), Tenure::Writer, lost, async {
             let _ = writer
-                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .claim(stream, Epoch(1), Tenure::Writer)
                 .await;
             Err(Unavailable)
         })
         .await
         .unwrap_err();
     expect(
-        "C4 re-seal after Unavailable",
-        call(Mut::Seal(Epoch(1), crate::next::Guard::None).into()).await,
+        "C4 re-claim after Unavailable",
+        call(Mut::Claim(Epoch(1), Tenure::Writer).into()).await,
         Ok(Value::Position(Lsn(1))),
     );
     let view = writer.head(stream, Mode::Linearizable).await.unwrap();
-    assert!(view.mine, "C4 re-seal fenced its own session");
+    assert!(view.mine, "C4 re-claim fenced its own session");
     recorder.check("C4 lost reply");
 }
 
@@ -355,9 +369,9 @@ async fn c5_handoff_exactness(clients: &Clients, genesis: &impl Fn(u128) -> Gene
     let stream = clients.create(genesis, 5).await;
     let (writer, next) = (clients.writer(0), clients.writer(1));
     expect(
-        "C5 initial seal",
+        "C5 initial claim",
         writer
-            .seal(stream, Epoch(1), crate::next::Guard::None)
+            .claim(stream, Epoch(1), Tenure::Writer)
             .await,
         Ok(Lsn(0)),
     );
@@ -367,8 +381,13 @@ async fn c5_handoff_exactness(clients: &Clients, genesis: &impl Fn(u128) -> Gene
         Ok(Lsn(1)),
     );
     expect(
+        "C5 addressed release",
+        writer.release(stream, Epoch(1), Some(fixture_node(1))).await,
+        Ok(()),
+    );
+    expect(
         "C5 handoff exactness",
-        next.seal(stream, Epoch(2), crate::next::Guard::None).await,
+        next.claim(stream, Epoch(2), Tenure::Writer).await,
         Ok(Lsn(1)),
     );
     expect(
@@ -394,15 +413,15 @@ async fn c6_lossless_cut<Timer: Future<Output = ()>>(
     let stream = clients.create(genesis, 6).await;
     let (writer, next) = (clients.writer(0), clients.writer(1));
     expect(
-        "C6 initial seal",
+        "C6 initial claim",
         writer
-            .seal(stream, Epoch(1), crate::next::Guard::None)
+            .claim(stream, Epoch(1), Tenure::Writer)
             .await,
         Ok(Lsn(0)),
     );
     expect(
         "lossless end",
-        writer.end(stream, Epoch(1), Lsn(1)).await,
+        writer.end(stream, Epoch(1), Lsn(1), false).await,
         Err(Conflict { head: Lsn(0) }),
     );
     expect(
@@ -415,10 +434,10 @@ async fn c6_lossless_cut<Timer: Future<Output = ()>>(
         writer.trim(stream, Epoch(1), Lsn(2)).await,
         Err(Conflict { head: Lsn(1) }),
     );
-    expect("C6 end", writer.end(stream, Epoch(1), Lsn(1)).await, Ok(()));
+    expect("C6 end", writer.end(stream, Epoch(1), Lsn(1), false).await, Ok(()));
     expect(
         "C6 idempotent end",
-        writer.end(stream, Epoch(1), Lsn(1)).await,
+        writer.end(stream, Epoch(1), Lsn(1), false).await,
         Ok(()),
     );
     expect(
@@ -432,15 +451,15 @@ async fn c6_lossless_cut<Timer: Future<Output = ()>>(
         Err(Ended { size: Lsn(1) }),
     );
     expect(
-        "C6 seal after end",
-        next.seal(stream, Epoch(2), crate::next::Guard::None).await,
-        Ok(Lsn(1)),
+        "C6 claim after end",
+        next.claim(stream, Epoch(2), Tenure::Writer).await,
+        Err(Ended { size: Lsn(1) }),
     );
     let observed = next.head(stream, Mode::Linearizable).await.unwrap();
     assert!(observed.ended, "C6 ended view");
     expect(
         "C6 trim after end",
-        next.trim(stream, Epoch(2), Lsn(1)).await,
+        writer.trim(stream, Epoch(1), Lsn(1)).await,
         Ok(()),
     );
     let page = within(
@@ -469,9 +488,9 @@ async fn c7_move_during_append<Move: Future<Output = Result<()>>>(
     let writer = clients.writer(0);
     for stream in [plain, moving] {
         expect(
-            "C7 initial seal",
+            "C7 initial claim",
             writer
-                .seal(stream, Epoch(1), crate::next::Guard::None)
+                .claim(stream, Epoch(1), Tenure::Writer)
                 .await,
             Ok(Lsn(0)),
         );
@@ -529,16 +548,16 @@ async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let stream = clients.create(genesis, 9).await;
     let (writer, restart, reader) = (clients.writer(0), &*clients.restart, &*clients.unauthorized);
     expect(
-        "same session seal",
+        "same session claim",
         writer
-            .seal(stream, Epoch(1), crate::next::Guard::None)
+            .claim(stream, Epoch(1), Tenure::Writer)
             .await,
         Ok(Lsn(0)),
     );
     expect(
         "restarted session is fenced",
         restart
-            .seal(stream, Epoch(1), crate::next::Guard::None)
+            .claim(stream, Epoch(1), Tenure::Writer)
             .await,
         Err(Fenced {
             current: Epoch(1),
@@ -553,7 +572,7 @@ async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     expect(
         "reader cannot mutate",
         reader
-            .seal(stream, Epoch(2), crate::next::Guard::None)
+            .claim(stream, Epoch(2), Tenure::Writer)
             .await,
         Err(Unauthorized),
     );
@@ -569,7 +588,7 @@ async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     );
     expect(
         "reader cannot mutate",
-        reader.end(stream, Epoch(1), Lsn(0)).await,
+        reader.end(stream, Epoch(1), Lsn(0), false).await,
         Err(Unauthorized),
     );
     expect(
@@ -596,9 +615,14 @@ async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let v = writer.head(stream, Mode::Linearizable).await.unwrap();
     assert!(v.mine, "writer confirmation: {v:?}");
     expect(
+        "release before handoff",
+        writer.release(stream, Epoch(1), None).await,
+        Ok(()),
+    );
+    expect(
         "handoff",
         restart
-            .seal(stream, Epoch(2), crate::next::Guard::None)
+            .claim(stream, Epoch(2), Tenure::Writer)
             .await,
         Ok(Lsn(0)),
     );
@@ -611,7 +635,7 @@ async fn size_and_quota(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let writer = clients.writer(0);
     let epoch = Epoch(1);
     writer
-        .seal(stream, epoch, crate::next::Guard::None)
+        .claim(stream, epoch, Tenure::Writer)
         .await
         .unwrap();
     expect(
@@ -693,7 +717,9 @@ fn session_in(index: usize, scope: &Scope) -> Session {
     Session {
         proposal: index as u128 + 1,
         key: fixture_key(index),
+        node: fixture_node(index),
         scope: scope.clone(),
+        steward: false,
     }
 }
 
@@ -751,6 +777,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
     let recorder = Recorder::default();
     let mut schedule = Schedule(seed);
     let mut owner = 0;
+    let mut owner_epoch = Epoch(1);
     let mut head = Lsn(1);
     expect(
         "seeded creation",
@@ -761,7 +788,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
     );
     for (op, expected) in [
         (
-            Mut::Seal(Epoch(1), crate::next::Guard::None),
+            Mut::Claim(Epoch(1), Tenure::Writer),
             Value::Position(Lsn(0)),
         ),
         (
@@ -788,17 +815,29 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
         schedule.shuffle(&mut challengers);
         let [first, second] = challengers;
         let old_owner = owner;
+        // A planned handoff: the owner releases to nobody, then both
+        // challengers race at once (CONTRACT §10). Repeating it is idempotent.
+        let release = Op::from(Mut::Release(owner_epoch, None));
+        let _ = recorder
+            .call(
+                stream,
+                session(owner),
+                Tenure::Writer,
+                release.clone(),
+                release.call(clients.writer(owner), stream),
+            )
+            .await;
         let results = round(
             clients,
             &recorder,
             stream,
             &scope,
             [
-                (first, Mut::Seal(epoch, crate::next::Guard::None).into()),
-                (second, Mut::Seal(epoch, crate::next::Guard::None).into()),
+                (first, Mut::Claim(epoch, Tenure::Writer).into()),
+                (second, Mut::Claim(epoch, Tenure::Writer).into()),
                 (
                     owner,
-                    Mut::Append(Epoch(phase), Lsn(head.0 + 1), one(b"old")).into(),
+                    Mut::Append(owner_epoch, Lsn(head.0 + 1), one(b"old")).into(),
                 ),
                 (first, Obs::Head(Mode::Linearizable).into()),
                 (second, Obs::Read(head, 2).into()),
@@ -814,6 +853,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
             }
         }) {
             owner = challengers[index];
+            owner_epoch = epoch;
             head = head.max(size);
             if let Ok(Value::Position(ack)) = results[2] {
                 head = head.max(ack);

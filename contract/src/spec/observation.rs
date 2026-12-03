@@ -257,14 +257,16 @@ pub(super) mod projected {
             seals: &live.state.seals,
             retained: live.state.retained,
             proposal: session.proposal,
-            // Proposals are fresh per handle: only the sealing session's
-            // proposal can match a `Holder::Session`.
-            may_write: true,
+            // Proposals are fresh per handle: only the claiming session's
+            // proposal can match a `Holder::Session`. A released tenure no
+            // longer holds the view.
+            may_write: live.released().is_none(),
         }
     }
 
     pub(in crate::spec) fn view(stream: &Stream, session: &Session) -> Option<View> {
-        let head = super::view(&state(stream.live()?, session));
+        let live = stream.live()?;
+        let head = super::view(&state(live, session));
         Some(View {
             head: Lsn(head.cut.head),
             floor: Lsn(head.cut.floor),
@@ -279,8 +281,12 @@ pub(super) mod projected {
             mine: head.mine,
             ended: head.cut.ended,
             retained_bytes: head.retained,
-            writer: stream.live()?.writer(),
-            archived: stream.live()?.archived(),
+            writer: live.writer(),
+            holder_node: live.holder_node(),
+            released: live.released().is_some(),
+            released_to: live.released().flatten(),
+            writer_scope: live.tail().writer_scope.clone(),
+            archived: live.archived(),
         })
     }
 
@@ -317,6 +323,18 @@ pub(super) mod projected {
             if !writer_ok
                 || reported.archived > reported.head
                 || reported.archived < live.acked()
+                || reported.released_to.is_some() && !reported.released
+            {
+                return false;
+            }
+            // `head_lin` reports the current tenure's claimer, release and
+            // the tail's writer scope. Like keys, node ids come from
+            // certificates, so only their presence is compared.
+            if matches!(observation, Obs::Head(Mode::Linearizable))
+                && (reported.holder_node.is_some() != live.holder_node().is_some()
+                    || reported.released != live.released().is_some()
+                    || reported.released_to != live.released().flatten()
+                    || reported.writer_scope != live.tail().writer_scope)
             {
                 return false;
             }

@@ -93,21 +93,22 @@ pub fn decide_seal(sealed: Option<(u64, u128)>, epoch: u64, proposal: u128) -> S
     }
 }
 
+/// Claim admission's third conjunct (CONTRACT §10): a claim that would
+/// replace the current tenure is refused `Active{q_W}` unless that tenure
+/// committed a release this caller may take, or was quiet for `q_W`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == match guard_ms {
-        Some(ms) if competing && idle_ms < ms && idle_ms < genesis_quiet_ms => Some(ms),
-        _ => None,
-    }
+    ensures out == if competing && !released && idle_ms < quiet_ms { Some(quiet_ms) } else { None }
 ))]
-pub(crate) fn guard_refusal(
+pub(crate) fn claim_refusal(
     competing: bool,
-    guard_ms: Option<u64>,
+    released: bool,
     idle_ms: u64,
-    genesis_quiet_ms: u64,
+    quiet_ms: u64,
 ) -> Option<u64> {
-    match guard_ms {
-        Some(ms) if competing && idle_ms < ms && idle_ms < genesis_quiet_ms => Some(ms),
-        _ => None,
+    if competing && !released && idle_ms < quiet_ms {
+        Some(quiet_ms)
+    } else {
+        None
     }
 }
 
@@ -639,28 +640,31 @@ mod observation;
 #[cfg(not(verus_keep_ghost))]
 mod model {
     use super::{
-        Holder, advances_floor, append_last, arg_ok, committed, decision,
+        Holder, advances_floor, append_last, arg_ok, claim_refusal, committed, decision,
         delta::{self, LiveDelta, LiveState},
-        effects_core, guard_refusal, identical, observation, overlap_count, read_trimmed,
-        same_bytes,
+        effects_core, identical, observation, overlap_count, read_trimmed, same_bytes,
     };
     use crate::next::{
-        Epoch, Genesis, GenesisSpec, Guard, JournalError, JournalId, KeyDigest, Lsn,
-        MAX_APPEND_RECORDS, Mode, Page, Placement, Result, Scope, StreamId, Tenure, View,
+        Epoch, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest, Lsn, MAX_APPEND_RECORDS,
+        Mode, NodeId, Page, Placement, Result, Scope, StreamId, Tenure, View,
     };
     use bytes::Bytes;
 
     /// The quiet period of the conformance fixtures' geneses.
     pub(crate) const REFERENCE_QUIET_MS: u64 = 10_000;
 
-    /// One handle's session: a fresh proposal, the node key that
-    /// authenticates it, and the scope its certificate names (CONTRACT §5).
+    /// One handle's session: a fresh proposal, and what its certificate
+    /// names: the node key that authenticates it, the node id, the scope,
+    /// and whether its role is steward (CONTRACT §5, §10).
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Session {
         pub proposal: u128,
         pub key: KeyDigest,
+        pub node: NodeId,
         pub scope: Scope,
+        /// Role steward: may claim Custody tenures in its cell.
+        pub steward: bool,
     }
 
     impl Holder {
@@ -670,11 +674,45 @@ mod model {
                 Self::Custody(_) => Tenure::Custody,
             }
         }
+
+        pub fn proposal(self) -> u128 {
+            match self {
+                Self::Session(proposal) | Self::Custody(proposal) => proposal,
+            }
+        }
     }
 
     impl Session {
+        /// The session's Writer holder.
         pub fn holder(&self) -> Holder {
             Holder::Session(self.proposal)
+        }
+
+        /// The session's holder for a claim of `kind`.
+        pub fn holder_of(&self, kind: Tenure) -> Holder {
+            match kind {
+                Tenure::Writer => Holder::Session(self.proposal),
+                Tenure::Custody => Holder::Custody(self.proposal),
+            }
+        }
+
+        /// The holder this session acts as for `mutation` on `stream`: the
+        /// claimed kind for a claim, else the tenure it currently holds.
+        pub fn acting(&self, stream: &Stream, mutation: &Mut) -> Holder {
+            if let Mut::Claim(_, kind) = mutation {
+                return self.holder_of(*kind);
+            }
+            stream
+                .live()
+                .and_then(Live::sealed)
+                .map(|(_, holder)| holder)
+                .filter(|holder| holder.proposal() == self.proposal)
+                .unwrap_or_else(|| self.holder())
+        }
+
+        /// A steward of `scope`'s cell.
+        fn stewards(&self, scope: &Scope) -> bool {
+            self.steward && self.scope.cell == scope.cell
         }
     }
 
@@ -711,10 +749,12 @@ mod model {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Mut {
         Create(Genesis),
-        Seal(Epoch, Guard),
+        Claim(Epoch, Tenure),
         Append(Epoch, Lsn, Vec<Bytes>),
+        Release(Epoch, Option<NodeId>),
         Trim(Epoch, Lsn),
-        End(Epoch, Lsn),
+        /// `end(size, dispose)`.
+        End(Epoch, Lsn, bool),
         Extend(Epoch, Placement),
     }
 
@@ -722,11 +762,20 @@ mod model {
         pub fn epoch(&self) -> Option<Epoch> {
             match *self {
                 Self::Create(_) => None,
-                Self::Seal(epoch, _)
+                Self::Claim(epoch, _)
                 | Self::Append(epoch, ..)
+                | Self::Release(epoch, _)
                 | Self::Trim(epoch, ..)
                 | Self::End(epoch, ..)
                 | Self::Extend(epoch, ..) => Some(epoch),
+            }
+        }
+
+        /// The epoch a claim requests.
+        pub fn claim(&self) -> Option<Epoch> {
+            match *self {
+                Self::Claim(epoch, _) => Some(epoch),
+                _ => None,
             }
         }
     }
@@ -777,14 +826,24 @@ mod model {
             }
         }
 
-        fn readable(&self, scope: &Scope) -> bool {
-            self.writer_scope == *scope || self.reader_scope == *scope
+        fn readable(&self, session: &Session) -> bool {
+            self.writer_scope == session.scope
+                || self.reader_scope == session.scope
+                || session.stewards(&self.writer_scope)
         }
 
         /// `admits_claim` for a Writer ballot at `epoch`.
         fn claimable(&self, scope: &Scope, epoch: Epoch) -> bool {
             self.writer_scope == *scope
                 || (epoch.0 == self.epoch_floor && self.prev_writer_scope.as_ref() == Some(scope))
+        }
+
+        /// `admits_claim` for a ballot of the session's `holder` kind.
+        fn admits(&self, session: &Session, holder: Holder, epoch: Epoch) -> bool {
+            match holder {
+                Holder::Session(_) => self.claimable(&session.scope, epoch),
+                Holder::Custody(_) => session.stewards(&self.writer_scope),
+            }
         }
     }
 
@@ -795,14 +854,19 @@ mod model {
         Live(Live),
     }
 
-    /// A live virtual log: the committed state of its records and seals,
-    /// its segments in order, and the key behind each seal.
+    /// A live virtual log: the committed state of its records and claims,
+    /// its segments in order, who claimed each tenure, and the current
+    /// tenure's release.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Live {
         pub(super) state: LiveState<Bytes>,
         root: Genesis,
         segments: Vec<Segment>,
-        keys: Vec<(Holder, KeyDigest)>,
+        keys: Vec<(Holder, KeyDigest, NodeId)>,
+        /// The committed release of the tenure at that epoch.
+        released: Option<(Epoch, Option<NodeId>)>,
+        /// `End` carried the final deletion grant.
+        disposed: bool,
         /// The least archive cut any observation may report: the highest
         /// position acknowledged under `Durability::Archived`.
         acked: u64,
@@ -815,6 +879,8 @@ mod model {
                 segments: vec![Segment::first(&root)],
                 root,
                 keys: Vec::new(),
+                released: None,
+                disposed: false,
                 acked: 0,
             }
         }
@@ -853,6 +919,11 @@ mod model {
             self.state.ended.map(Lsn)
         }
 
+        /// Whether `End` carried the deletion grant.
+        pub fn disposed(&self) -> bool {
+            self.disposed
+        }
+
         pub fn sealed(&self) -> Option<(Epoch, Holder)> {
             self.state
                 .seals
@@ -860,18 +931,38 @@ mod model {
                 .map(|&(epoch, holder)| (Epoch(epoch), holder))
         }
 
-        /// The key that sealed the current tenure.
+        /// The key that claimed the current tenure.
         pub fn writer(&self) -> Option<KeyDigest> {
             let (_, holder) = self.sealed()?;
-            self.key_of(holder)
+            self.claimer(holder).map(|(key, _)| key)
         }
 
-        fn key_of(&self, holder: Holder) -> Option<KeyDigest> {
+        /// The node id that claimed the current tenure.
+        pub fn holder_node(&self) -> Option<NodeId> {
+            let (_, holder) = self.sealed()?;
+            self.claimer(holder).map(|(_, node)| node)
+        }
+
+        /// `Some(to)` when the current tenure committed a release to `to`.
+        pub fn released(&self) -> Option<Option<NodeId>> {
+            let (epoch, _) = self.sealed()?;
+            self.released
+                .filter(|(released, _)| *released == epoch)
+                .map(|(_, to)| to)
+        }
+
+        /// Whether the current tenure's release lets `session` claim at once.
+        pub fn released_for(&self, session: &Session) -> bool {
+            self.released()
+                .is_some_and(|to| to.is_none_or(|node| node == session.node))
+        }
+
+        fn claimer(&self, holder: Holder) -> Option<(KeyDigest, NodeId)> {
             self.keys
                 .iter()
                 .rev()
-                .find(|(sealed, _)| *sealed == holder)
-                .map(|(_, key)| *key)
+                .find(|(sealed, ..)| *sealed == holder)
+                .map(|&(_, key, node)| (key, node))
         }
 
         /// The archive cut a reference journal reports: it has no colder
@@ -899,11 +990,12 @@ mod model {
         }
 
         /// Read admission: `writer_scope ∪ reader_scope` of every segment
-        /// from the one holding `from` to the tail, or the sealing session.
+        /// from the one holding `from` to the tail (stewards of the cell
+        /// included), or the session holding the current tenure.
         pub fn may_read(&self, session: &Session, from: Option<Lsn>) -> bool {
             if self
                 .sealed()
-                .is_some_and(|(_, holder)| holder == session.holder())
+                .is_some_and(|(_, holder)| holder.proposal() == session.proposal)
             {
                 return true;
             }
@@ -913,7 +1005,7 @@ mod model {
             };
             self.segments[start.saturating_sub(1)..]
                 .iter()
-                .all(|segment| segment.readable(&session.scope))
+                .all(|segment| segment.readable(session))
         }
 
         pub fn page(&self, from: Lsn, max: usize) -> Page {
@@ -952,11 +1044,14 @@ mod model {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Delta {
         Created(Genesis),
-        /// A seal and the key of the session that installed it.
-        Sealed(Epoch, Holder, KeyDigest),
+        /// A claim, and the key and node id of the session that made it.
+        Claimed(Epoch, Holder, KeyDigest, NodeId),
         Appended(Lsn, Vec<(Epoch, Bytes)>),
+        /// The tenure at this epoch committed its release.
+        Released(Epoch, Option<NodeId>),
         Floor(Lsn),
-        Ended(Lsn),
+        /// `End` at this size, with or without the deletion grant.
+        Ended(Lsn, bool),
         /// The log continues on a new segment starting at its head.
         Extended(Segment),
     }
@@ -973,25 +1068,27 @@ mod model {
                 self.refusals.push(error);
             }
         }
+
+        fn refuse(&mut self, error: JournalError) {
+            self.add(error);
+            self.success = None;
+        }
     }
 
     pub(crate) fn unknown(error: &JournalError) -> bool {
         matches!(error, JournalError::Unavailable | JournalError::Corrupted)
     }
 
-    /// All legal replies and the effect of success. Decisions never change the input state.
+    /// All legal replies and the effect of success. Decisions never change
+    /// the input state. Claim admission's release-or-quiet conjunct depends
+    /// on keeper clocks, so it is applied by [`decide_reference`] and allowed
+    /// by [`permits_active`].
     pub fn decide(stream: &Stream, caller: &Session, mutation: &Mut) -> Decision {
-        decide_as(stream, caller, caller.holder(), mutation, None)
-    }
-
-    fn seal_guard(mutation: &Mut) -> Option<u64> {
-        match mutation {
-            Mut::Seal(_, Guard::Quiet { ms }) => Some(*ms),
-            _ => None,
-        }
+        decide_as(stream, caller, caller.acting(stream, mutation), mutation, None)
     }
 
     /// Selects the reference's first witnessed refusal or its successful change.
+    /// `idle_ms` is how long the current tenure has been quiet.
     pub(crate) fn decide_reference(
         stream: &Stream,
         caller: &Session,
@@ -1001,30 +1098,44 @@ mod model {
         let decision = decide(stream, caller, mutation);
         let sealed = stream.live().and_then(Live::sealed);
         let Some((value, change)) = decision.success else {
-            // Only a seal installed by the reference can witness Fenced.
+            // Only a claim installed by the reference can witness Fenced.
             let refusal = decision.refusals.into_iter().find(|error| {
                 !matches!(error, JournalError::Fenced { current, tenure }
                     if !sealed.is_some_and(|(epoch, holder)| epoch == *current && holder.tenure() == *tenure))
             });
             return Err(refusal.unwrap_or(JournalError::Unavailable));
         };
-        let competing = sealed.is_some() && matches!(change, Some(Delta::Sealed(..)));
-        let quiet_ms = stream
-            .live()
-            .map_or(REFERENCE_QUIET_MS, |live| live.root().spec().quiet_ms);
-        if let Some(quiet_ms) = guard_refusal(competing, seal_guard(mutation), idle_ms, quiet_ms)
-        {
-            return Err(JournalError::Active { quiet_ms });
+        if let Some(live) = stream.live() {
+            let competing = sealed.is_some() && matches!(change, Some(Delta::Claimed(..)));
+            let quiet_ms = live.root().spec().quiet_ms;
+            if let Some(quiet_ms) =
+                claim_refusal(competing, live.released_for(caller), idle_ms, quiet_ms)
+            {
+                return Err(JournalError::Active { quiet_ms });
+            }
         }
         Ok((value, change))
     }
 
-    /// Histories omit keeper promises and clocks. A competing promise may
-    /// already exist when no seal has committed, with as little as zero idle time.
+    /// Histories omit keeper clocks: a claim that would replace a tenure
+    /// not released to its caller may be refused `Active` with the genesis
+    /// `q_W`, after any quiet.
     #[cfg(feature = "conformance")]
-    pub(crate) fn permits_active(mutation: &Mut, decision: &Decision, quiet_ms: u64) -> bool {
-        let installs = matches!(decision.success, Some((_, Some(Delta::Sealed(..)))));
-        guard_refusal(installs, seal_guard(mutation), 0, u64::MAX) == Some(quiet_ms)
+    pub(crate) fn permits_active(
+        stream: &Stream,
+        caller: &Session,
+        decision: &Decision,
+        quiet_ms: u64,
+    ) -> bool {
+        let Some(live) = stream.live() else {
+            return false;
+        };
+        let installs = matches!(decision.success, Some((_, Some(Delta::Claimed(..)))));
+        let competing = installs && live.sealed().is_some();
+        let genesis_quiet = live.root().spec().quiet_ms;
+        quiet_ms == genesis_quiet
+            && claim_refusal(competing, live.released_for(caller), 0, genesis_quiet)
+                == Some(quiet_ms)
     }
 
     pub(crate) fn read_start<'a>(
@@ -1054,15 +1165,20 @@ mod model {
         Ok(current)
     }
 
-    /// Who may attempt the mutation at all (SPEC §10.3, CONTRACT §5). A
+    /// Who may attempt the mutation at all (SPEC P1, CONTRACT §5, §10). A
     /// refusal here is `Unauthorized`, which is definite.
     ///
     /// - `create`: a node in the root's `writer_scope`.
-    /// - `seal`: `admits_claim` on the tail segment.
-    /// - `append`, `trim`, `end`: the session holding the seal, or a node
-    ///   that could claim the tail (who then sees `Fenced`).
-    /// - `extend`: as `append`, and the caller may create on the successor:
-    ///   it lies in the tail's or the new `writer_scope`.
+    /// - `claim`: `admits_claim` on the tail segment: Writer in
+    ///   `writer_scope` (or the predecessor's at `epoch_floor`), Custody for
+    ///   a steward of the tail's cell.
+    /// - `append`, `trim`, `end`: a Writer tenure only; the session holding
+    ///   it, or a node that could claim the tail (who then sees `Fenced`).
+    /// - `release`: the holding session of either kind, or a node that could
+    ///   claim that kind.
+    /// - `extend`: as `release`. A Writer caller must lie in the tail's or
+    ///   the new `writer_scope`; a Custody extend keeps the journal and both
+    ///   scopes.
     fn authorized(
         stream: &Stream,
         caller: &Session,
@@ -1076,29 +1192,32 @@ mod model {
         let Some(live) = stream.live() else {
             return true;
         };
-        if matches!(holder, Holder::Custody(_)) {
-            // Custody is the journal's pool manager (`Role::Pool`).
-            return true;
-        }
         let tail = live.tail();
+        let custody = matches!(holder, Holder::Custody(_));
+        let reaches =
+            |epoch: Epoch| adopted == Some(epoch) || live.holds(holder, epoch) || tail.admits(caller, holder, epoch);
         match mutation {
             Mut::Create(_) => unreachable!(),
-            Mut::Seal(epoch, _) => tail.claimable(&caller.scope, *epoch),
-            Mut::Append(epoch, ..) | Mut::Trim(epoch, _) | Mut::End(epoch, _) => {
-                adopted == Some(*epoch)
-                    || live.holds(holder, *epoch)
-                    || tail.claimable(&caller.scope, *epoch)
+            Mut::Claim(epoch, _) => tail.admits(caller, holder, *epoch),
+            Mut::Append(epoch, ..) | Mut::Trim(epoch, _) | Mut::End(epoch, ..) => {
+                !custody && reaches(*epoch)
             }
+            Mut::Release(epoch, _) => reaches(*epoch),
             Mut::Extend(epoch, to) => {
-                (adopted == Some(*epoch)
-                    || live.holds(holder, *epoch)
-                    || tail.claimable(&caller.scope, *epoch))
-                    && (tail.writer_scope == caller.scope || to.writer_scope == caller.scope)
+                reaches(*epoch)
+                    && if custody {
+                        to.journal == tail.journal
+                            && to.writer_scope == tail.writer_scope
+                            && to.reader_scope == tail.reader_scope
+                    } else {
+                        tail.writer_scope == caller.scope || to.writer_scope == caller.scope
+                    }
             }
         }
     }
 
-    /// Evaluates an external custody seal, or adoption under a previously installed writer seal.
+    /// Evaluates a mutation as `holder`, or adoption under a previously
+    /// installed claim.
     pub(crate) fn decide_as(
         stream: &Stream,
         caller: &Session,
@@ -1114,7 +1233,11 @@ mod model {
         let plan = decision::decide(
             plan_limits(&limits),
             stream.live().map(plan_state),
-            plan_caller(authorized(stream, caller, holder, mutation, adopted), caller, adopted),
+            plan_caller(
+                authorized(stream, caller, holder, mutation, adopted),
+                holder,
+                adopted,
+            ),
             plan_mutation(&limits, stream, holder, mutation),
         );
         let mut decision = Decision {
@@ -1162,7 +1285,69 @@ mod model {
             };
             decision.add(error);
         }
+        if let Some(live) = stream.live() {
+            tenure_rules(live, holder, mutation, adopted, &mut decision);
+        }
         decision
+    }
+
+    /// The rules the shared plan does not model: a released tenure is over,
+    /// and `End`'s deletion grant is part of the terminal.
+    fn tenure_rules(
+        live: &Live,
+        holder: Holder,
+        mutation: &Mut,
+        adopted: Option<Epoch>,
+        decision: &mut Decision,
+    ) {
+        let released_here = |epoch: Epoch| {
+            live.released.filter(|(released, _)| *released == epoch)
+        };
+        match mutation {
+            // A released tenure serves again only through a new claim.
+            Mut::Claim(epoch, _)
+                if live.holds(holder, *epoch) && released_here(*epoch).is_some() =>
+            {
+                decision.refuse(JournalError::Fenced {
+                    current: *epoch,
+                    tenure: holder.tenure(),
+                });
+            }
+            Mut::Release(epoch, to) if live.holds(holder, *epoch) => {
+                match released_here(*epoch) {
+                    // Irrevocable: repeating the same release is idempotent.
+                    Some((_, previous)) if previous == *to => {
+                        if let Some((_, delta)) = &mut decision.success {
+                            *delta = None;
+                        }
+                    }
+                    Some(_) => decision.refuse(JournalError::Fenced {
+                        current: *epoch,
+                        tenure: holder.tenure(),
+                    }),
+                    None => {}
+                }
+            }
+            Mut::Append(epoch, ..)
+            | Mut::Trim(epoch, _)
+            | Mut::End(epoch, ..)
+            | Mut::Extend(epoch, _)
+                if (adopted == Some(*epoch) || live.holds(holder, *epoch))
+                    && released_here(*epoch).is_some() =>
+            {
+                decision.refuse(JournalError::Fenced {
+                    current: *epoch,
+                    tenure: holder.tenure(),
+                });
+            }
+            _ => {}
+        }
+        if let Mut::End(_, size, dispose) = mutation
+            && live.ended() == Some(*size)
+            && live.disposed != *dispose
+        {
+            decision.refuse(JournalError::Ended { size: *size });
+        }
     }
 
     fn plan_limits(limits: &Limits) -> decision::Limits {
@@ -1172,10 +1357,10 @@ mod model {
         }
     }
 
-    fn plan_caller(authorized: bool, session: &Session, adopted: Option<Epoch>) -> decision::Caller {
+    fn plan_caller(authorized: bool, holder: Holder, adopted: Option<Epoch>) -> decision::Caller {
         decision::Caller {
             authorized,
-            proposal: session.proposal,
+            holder,
             adopted: adopted.map(|epoch| epoch.0),
         }
     }
@@ -1199,7 +1384,7 @@ mod model {
         use decision::Mutation;
         match mutation {
             Mut::Create(genesis) => Mutation::Create(genesis.stream_id().0),
-            Mut::Seal(epoch, _) => Mutation::Seal {
+            Mut::Claim(epoch, _) => Mutation::Claim {
                 epoch: epoch.0,
                 holder,
             },
@@ -1229,11 +1414,12 @@ mod model {
                     added_bytes: records[skip..].iter().map(|r| r.len() as u128).sum(),
                 }
             }
+            Mut::Release(epoch, _) => Mutation::Release { epoch: epoch.0 },
             Mut::Trim(epoch, through) => Mutation::Trim {
                 epoch: epoch.0,
                 through: through.0,
             },
-            Mut::End(epoch, size) => Mutation::End {
+            Mut::End(epoch, size, _) => Mutation::End {
                 epoch: epoch.0,
                 size: size.0,
             },
@@ -1255,7 +1441,9 @@ mod model {
                 };
                 Delta::Created(genesis.clone())
             }
-            Change::Seal(epoch, holder) => Delta::Sealed(Epoch(epoch), holder, caller.key),
+            Change::Claim(epoch, holder) => {
+                Delta::Claimed(Epoch(epoch), holder, caller.key, caller.node)
+            }
             Change::Append { from, skip, epoch } => {
                 let Mut::Append(_, _, records) = mutation else {
                     unreachable!()
@@ -1269,8 +1457,19 @@ mod model {
                         .collect(),
                 )
             }
+            Change::Release(epoch) => {
+                let Mut::Release(_, to) = mutation else {
+                    unreachable!()
+                };
+                Delta::Released(Epoch(epoch), *to)
+            }
             Change::Trim(floor) => Delta::Floor(Lsn(floor)),
-            Change::End(size) => Delta::Ended(Lsn(size)),
+            Change::End(size) => {
+                let Mut::End(_, _, dispose) = mutation else {
+                    unreachable!()
+                };
+                Delta::Ended(Lsn(size), *dispose)
+            }
             Change::Extend(head) => {
                 let Mut::Extend(epoch, to) = mutation else {
                     unreachable!()
@@ -1303,11 +1502,21 @@ mod model {
         };
         let change = match delta {
             Delta::Created(_) => return false,
-            Delta::Sealed(epoch, holder, key) => {
+            Delta::Claimed(epoch, holder, key, node) => {
                 if !delta::apply(&mut live.state, LiveDelta::Seal(epoch.0, holder)) {
                     return false;
                 }
-                live.keys.push((holder, key));
+                live.keys.push((holder, key, node));
+                return true;
+            }
+            Delta::Released(epoch, to) => {
+                if live.state.ended.is_some()
+                    || live.sealed().map(|(sealed, _)| sealed) != Some(epoch)
+                    || live.released().is_some()
+                {
+                    return false;
+                }
+                live.released = Some((epoch, to));
                 return true;
             }
             Delta::Extended(segment) => {
@@ -1346,7 +1555,13 @@ mod model {
                     removed,
                 }
             }
-            Delta::Ended(size) => LiveDelta::End(size.0),
+            Delta::Ended(size, dispose) => {
+                if !delta::apply(&mut live.state, LiveDelta::End(size.0)) {
+                    return false;
+                }
+                live.disposed = dispose;
+                return true;
+            }
         };
         delta::apply(&mut live.state, change)
     }
@@ -1397,23 +1612,23 @@ mod model {
         let live = stream.live();
         let limits = live.map_or_else(Limits::default, Live::limits);
         let state = live.map(plan_state);
-        let projected = plan_caller(
-            authorized(stream, caller, caller.holder(), mutation, None),
-            caller,
-            None,
-        );
+        let holder = caller.acting(stream, mutation);
         let Mut::Append(epoch, at, records) = mutation else {
-            return effects_core::single(
-                plan_limits(&limits),
-                state,
-                projected,
-                plan_mutation(&limits, stream, caller.holder(), mutation),
-            )
-            .map(|change| delta_from_plan(stream, caller, mutation, change))
-            .into_iter()
-            .collect();
+            return decide_as(stream, caller, holder, mutation, None)
+                .success
+                .and_then(|(_, delta)| delta)
+                .into_iter()
+                .collect();
         };
         let Some(live) = live else { return Vec::new() };
+        if live.released().is_some() && live.holds(holder, *epoch) {
+            return Vec::new();
+        }
+        let projected = plan_caller(
+            authorized(stream, caller, holder, mutation, None),
+            holder,
+            None,
+        );
         let skip = overlap_count(live.head().0, at.0, records.len());
         let original = committed::slice(&live.state.log, at.0.saturating_sub(1), skip);
         let facts: Vec<_> = records

@@ -182,22 +182,3 @@ pub(crate) fn append(
     }
     placed
 }
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires state matches Some(live) ==> live.head < u64::MAX,
-    ensures out == match spec_decide(limits, state, caller, mutation).success {
-        Some(success) => success.change,
-        None => None,
-    },
-))]
-pub(crate) fn single(
-    limits: Limits,
-    state: Option<State>,
-    caller: Caller,
-    mutation: Mutation,
-) -> Option<Change> {
-    match decide(limits, state, caller, mutation).success {
-        Some(success) => success.change,
-        None => None,
-    }
-}

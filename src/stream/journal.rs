@@ -90,7 +90,7 @@ pub mod kernel {
         use std::{io, time::Duration};
 
         use bytes::Bytes;
-        use journal_contract::next::{Epoch, Guard, Journal, JournalError, Mode, Reader, Tenure};
+        use journal_contract::next::{Epoch, Journal, JournalError, Mode, Reader, Tenure};
         use journal_history::{
             JournalId, KeeperId, Lsn, StreamId,
             attest::{RosterEntry, RosterRecord},
@@ -110,7 +110,8 @@ pub mod kernel {
         }
 
         /// The operator writes roster records to a journal's own log through
-        /// an ordinary session: seal, read the folded roster, append.
+        /// an ordinary session: claim, read the folded roster, append,
+        /// release to nobody so the next writer is granted at once.
         pub struct Operator {
             keepers: Keepers,
             journal: JournalId,
@@ -139,7 +140,7 @@ pub mod kernel {
 
             pub async fn end(&self, size: Lsn) -> io::Result<()> {
                 let log = journal_log(&self.keepers, self.journal)?;
-                let (epoch, _) = match seal(&self.keepers, log).await {
+                let (epoch, _) = match claim(&self.keepers, log).await {
                     Ok(sealed) => sealed,
                     Err(error)
                         if matches!(
@@ -151,13 +152,15 @@ pub mod kernel {
                     }
                     Err(error) => return Err(error),
                 };
-                let result = match self.keepers.end(log, epoch, size).await {
+                // A journal log is never disposed: its roster outlives it.
+                match self.keepers.end(log, epoch, size, false).await {
                     Ok(()) => Ok(()),
                     Err(JournalError::Ended { size: current }) if current == size => Ok(()),
-                    Err(error) => Err(io::Error::other(error)),
-                };
-                let _ = self.keepers.release(log).await;
-                result
+                    Err(error) => {
+                        let _ = Journal::release(&self.keepers, log, epoch, None).await;
+                        Err(io::Error::other(error))
+                    }
+                }
             }
         }
 
@@ -177,7 +180,7 @@ pub mod kernel {
                 record: RosterRecord,
             ) -> io::Result<Lsn> {
                 let log = journal_log(self, journal)?;
-                let (epoch, head) = seal(self, log).await?;
+                let (epoch, head) = claim(self, log).await?;
                 let result = async {
                     let roster = self
                         .journal_roster(journal, true)
@@ -206,7 +209,7 @@ pub mod kernel {
                         .map_err(io::Error::other)
                 }
                 .await;
-                let _ = self.release(log).await;
+                let _ = Journal::release(self, log, epoch, None).await;
                 result
             }
         }
@@ -217,8 +220,10 @@ pub mod kernel {
                 .ok_or_else(|| invalid("no anchor for this journal"))
         }
 
-        /// Seal the journal log at an epoch above every seal seen.
-        async fn seal(keepers: &Keepers, log: StreamId) -> io::Result<(Epoch, Lsn)> {
+        /// Claim the journal log at an epoch above every claim seen. A claim
+        /// refused `Active` (an unreleased holder within `q_W`) is retried
+        /// after the quiet it names.
+        async fn claim(keepers: &Keepers, log: StreamId) -> io::Result<(Epoch, Lsn)> {
             let view = keepers
                 .head(log, Mode::Acknowledged)
                 .await
@@ -232,15 +237,18 @@ pub mod kernel {
                             .ok_or_else(|| invalid("journal epoch is exhausted"))?,
                     );
                     let ballot = keepers.ballot(epoch, Tenure::Writer);
-                    match keepers.chain_seal(log, ballot, Guard::None).await {
+                    match keepers.chain_claim(log, ballot).await {
                         Ok(sealed) => return Ok((epoch, sealed.head)),
                         Err(JournalError::Fenced { current, .. }) => last = current.max(epoch),
+                        Err(JournalError::Active { quiet_ms }) => {
+                            tokio::time::sleep(Duration::from_millis(quiet_ms)).await;
+                        }
                         Err(error) => return Err(io::Error::other(error)),
                     }
                 }
             })
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "journal seal timed out"))?
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "journal claim timed out"))?
         }
     }
 

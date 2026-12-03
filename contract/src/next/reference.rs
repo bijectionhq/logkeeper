@@ -1,6 +1,6 @@
 use super::{
-    BoxFuture, Epoch, Genesis, Guard, Journal, JournalError, KeyDigest, Lsn, Mode, Page,
-    Placement, Reader, Result, Scope, StreamId, View, storage::Storage,
+    BoxFuture, Epoch, Genesis, Journal, JournalError, KeyDigest, Lsn, Mode, NodeId, Page,
+    Placement, Reader, Result, Scope, Stamp, StreamId, Tenure, View, storage::Storage,
 };
 use crate::spec::{self, Delta, Mut, Session, Stream, Value};
 use bytes::Bytes;
@@ -31,7 +31,9 @@ pub use crate::spec::Limits;
 /// `extend` starts a new segment at the head with the new placement's
 /// scopes, and positions never reset. Limits come from each log's genesis.
 /// It has no colder tier, so `View.archived` is the head and an append under
-/// `Durability::Archived` is acknowledged as soon as it commits.
+/// `Durability::Archived` is acknowledged as soon as it commits. It has no
+/// anchor signers, so `stamp` is `Unavailable`. Claim admission measures
+/// quiet from the log's last tenure activity on this process's clock.
 #[derive(Clone, Default)]
 pub struct MemoryJournal(Arc<Engine>);
 
@@ -56,19 +58,53 @@ impl FileJournal {
     }
 }
 
+/// What a node certificate names, for a reference handle (CONTRACT §5).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Principal {
+    /// The certificate's key digest: the tenure key of its claims.
+    pub key: KeyDigest,
+    /// The node id its SAN names.
+    pub node: NodeId,
+    pub scope: Scope,
+    /// Role steward: may claim Custody tenures in its cell.
+    pub steward: bool,
+}
+
+impl Principal {
+    /// A node (role `node`) in `scope`.
+    pub fn node(key: KeyDigest, node: NodeId, scope: Scope) -> Self {
+        Self {
+            key,
+            node,
+            scope,
+            steward: false,
+        }
+    }
+
+    /// A steward of `scope`'s cell.
+    pub fn steward(key: KeyDigest, node: NodeId, scope: Scope) -> Self {
+        Self {
+            key,
+            node,
+            scope,
+            steward: true,
+        }
+    }
+}
+
 macro_rules! handles {
     ($journal:ty) => {
         impl $journal {
-            /// Opens a fresh session for the node key `caller`, whose
-            /// certificate names `scope`. Admission follows each segment's
-            /// `writer_scope` and `reader_scope` (CONTRACT §5).
-            pub fn handle(&self, caller: KeyDigest, scope: Scope) -> impl Journal + use<> {
-                self.0.handle(caller, scope)
+            /// Opens a fresh session for `caller`. Admission follows each
+            /// segment's `writer_scope` and `reader_scope` and the caller's
+            /// role (CONTRACT §5, §10).
+            pub fn handle(&self, caller: Principal) -> impl Journal + use<> {
+                self.0.handle(caller)
             }
 
-            /// Opens a read-only view for the node key `caller` in `scope`.
-            pub fn reader(&self, caller: KeyDigest, scope: Scope) -> impl Reader + use<> {
-                self.0.handle(caller, scope)
+            /// Opens a read-only view for `caller`.
+            pub fn reader(&self, caller: Principal) -> impl Reader + use<> {
+                self.0.handle(caller)
             }
         }
     };
@@ -131,7 +167,7 @@ impl Engine {
         }
     }
 
-    fn handle(self: &Arc<Self>, key: KeyDigest, scope: Scope) -> Handle {
+    fn handle(self: &Arc<Self>, caller: Principal) -> Handle {
         let sequence = self
             .next_session
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -141,8 +177,10 @@ impl Engine {
             engine: Arc::clone(self),
             session: Session {
                 proposal,
-                key,
-                scope,
+                key: caller.key,
+                node: caller.node,
+                scope: caller.scope,
+                steward: caller.steward,
             },
         }
     }
@@ -150,7 +188,7 @@ impl Engine {
     fn mutate(&self, stream: StreamId, caller: &Session, mutation: &Mut) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         inner.available()?;
-        let idle_ms = if matches!(mutation, Mut::Seal(_, Guard::Quiet { .. })) {
+        let idle_ms = if matches!(mutation, Mut::Claim(..)) {
             let touched = inner
                 .activity
                 .get(&stream)
@@ -165,14 +203,14 @@ impl Engine {
             spec::decide_reference(inner.stream(stream), caller, mutation, idle_ms)?;
 
         let Some(delta) = change else {
-            if matches!(mutation, Mut::Seal(..)) {
+            if matches!(mutation, Mut::Claim(..)) {
                 inner.activity.insert(stream, Instant::now());
             }
             return Ok(value);
         };
         let activity = matches!(
             &delta,
-            Delta::Sealed(..) | Delta::Appended(..) | Delta::Ended(_)
+            Delta::Claimed(..) | Delta::Appended(..) | Delta::Ended(..)
         );
 
         if let Some(storage) = &mut inner.storage
@@ -303,13 +341,22 @@ impl Journal for Handle {
         })
     }
 
-    fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>> {
+    fn claim(&self, stream: StreamId, epoch: Epoch, kind: Tenure) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
-            match self.mutate(stream, Mut::Seal(epoch, guard))? {
+            match self.mutate(stream, Mut::Claim(epoch, kind))? {
                 Value::Position(head) => Ok(head),
-                _ => unreachable!("a seal returns the head"),
+                _ => unreachable!("a claim returns the head"),
             }
         })
+    }
+
+    fn release(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        to: Option<NodeId>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { self.mutate(stream, Mut::Release(epoch, to)).map(drop) })
     }
 
     fn append(
@@ -331,11 +378,17 @@ impl Journal for Handle {
         Box::pin(async move { self.mutate(stream, Mut::Trim(epoch, through)).map(drop) })
     }
 
-    fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { self.mutate(stream, Mut::End(epoch, size)).map(drop) })
+    fn end(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        size: Lsn,
+        dispose: bool,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { self.mutate(stream, Mut::End(epoch, size, dispose)).map(drop) })
     }
 
-    /// Starts a new segment at the head under the caller's seal. The
+    /// Starts a new segment at the head under the caller's tenure. The
     /// reference keeps one record sequence, so only the admission scopes and
     /// the epoch floor of the tail change.
     fn extend(&self, stream: StreamId, epoch: Epoch, to: Placement) -> BoxFuture<'_, Result<Lsn>> {
@@ -345,5 +398,9 @@ impl Journal for Handle {
                 _ => unreachable!("an extend returns the head"),
             }
         })
+    }
+
+    fn stamp(&self, _challenge: [u8; 32]) -> BoxFuture<'_, Result<Stamp>> {
+        Box::pin(async { Err(JournalError::Unavailable) })
     }
 }

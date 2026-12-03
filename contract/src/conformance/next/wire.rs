@@ -1,15 +1,17 @@
-//! Version 2 JSONL exporter. Strings in this format are fixed operation names;
+//! Version 3 JSONL exporter. Strings in this format are fixed operation names;
 //! all history payloads, positions and identities are integer fields. Byte
 //! strings (genesis bytes, node keys, scope names) are arrays of integers.
 //!
-//! Version 2 follows the endgame contract: `create` carries the canonical
-//! genesis bytes (limits, scopes and durability come from them), a session
-//! carries its node key and certificate scope, `extend` is an operation, and
-//! a view reports the tenure's writer key and the archive cut.
+//! Version 3 follows revision 3 of the contract: `create` carries the
+//! canonical genesis bytes (limits, scopes, quiet, config and durability come
+//! from them), a session carries its node key, node id, certificate scope and
+//! steward role, `claim` names its tenure kind, `release` names its addressee,
+//! `end` carries `dispose`, and a view reports the tenure's writer key and
+//! node, its release, the tail's writer scope and the archive cut.
 
 use super::history::{Call, Op, limits_of};
 use crate::{
-    next::{Guard, JournalError, Mode, Result, Scope, StreamId, Tenure},
+    next::{JournalError, Mode, Result, Scope, StreamId, Tenure},
     spec::{Mut, Obs, Value},
 };
 use std::{
@@ -82,14 +84,18 @@ fn operation(out: &mut String, op: &Op) -> fmt::Result {
             scope(out, &to.reader_scope);
             out.write_char('}')
         }
-        Op::Mutation(Mut::Seal(epoch, guard)) => match guard {
-            Guard::None => write!(out, "{{\"kind\":\"seal\",\"epoch\":{}}}", epoch.0),
-            Guard::Quiet { ms } => write!(
-                out,
-                "{{\"kind\":\"seal\",\"epoch\":{},\"guard\":{{\"kind\":\"quiet\",\"ms\":{ms}}}}}",
-                epoch.0,
-            ),
-        },
+        Op::Mutation(Mut::Claim(epoch, kind)) => write!(
+            out,
+            "{{\"kind\":\"claim\",\"epoch\":{},\"tenure\":{}}}",
+            epoch.0,
+            tenure(*kind)
+        ),
+        Op::Mutation(Mut::Release(epoch, to)) => write!(
+            out,
+            "{{\"kind\":\"release\",\"epoch\":{},\"to\":{}}}",
+            epoch.0,
+            Optional(to.map(|node| node.0))
+        ),
         Op::Mutation(Mut::Append(epoch, at, records)) => {
             write!(
                 out,
@@ -104,9 +110,9 @@ fn operation(out: &mut String, op: &Op) -> fmt::Result {
             "{{\"kind\":\"trim\",\"epoch\":{},\"through\":{}}}",
             epoch.0, through.0
         ),
-        Op::Mutation(Mut::End(epoch, size)) => write!(
+        Op::Mutation(Mut::End(epoch, size, dispose)) => write!(
             out,
-            "{{\"kind\":\"end\",\"epoch\":{},\"size\":{}}}",
+            "{{\"kind\":\"end\",\"epoch\":{},\"size\":{},\"dispose\":{dispose}}}",
             epoch.0, size.0
         ),
         Op::Observation(Obs::Head(mode)) => {
@@ -134,7 +140,7 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
         Ok(Value::View(v)) => {
             write!(
                 out,
-                "{{\"kind\":\"view\",\"head\":{},\"floor\":{},\"epoch\":{},\"tenure\":{},\"mine\":{},\"ended\":{},\"retained_bytes\":{},\"archived\":{},\"writer\":",
+                "{{\"kind\":\"view\",\"head\":{},\"floor\":{},\"epoch\":{},\"tenure\":{},\"mine\":{},\"ended\":{},\"retained_bytes\":{},\"archived\":{},\"holder_node\":{},\"released\":{},\"released_to\":{},\"writer_scope\":",
                 v.head.0,
                 v.floor.0,
                 Optional(v.epoch.map(|epoch| epoch.0)),
@@ -143,7 +149,12 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
                 v.ended,
                 Optional(v.retained_bytes),
                 v.archived.0,
+                Optional(v.holder_node.map(|node| node.0)),
+                v.released,
+                Optional(v.released_to.map(|node| node.0)),
             )?;
+            scope(out, &v.writer_scope);
+            out.push_str(",\"writer\":");
             match &v.writer {
                 Some(key) => bytes(out, key),
                 None => out.push_str("null"),
@@ -205,7 +216,7 @@ pub fn export_jsonl(stream: StreamId, calls: &[Call], verdict: bool) -> String {
     let mut out = String::new();
     write!(
         &mut out,
-        "{{\"version\":2,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
+        "{{\"version\":3,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
         stream.0, limits.max_record_bytes, limits.max_append_bytes, limits.quota_bytes,
     ).unwrap();
     comma_separated(&mut out, &replay_order, |out, call| {
@@ -215,12 +226,13 @@ pub fn export_jsonl(stream: StreamId, calls: &[Call], verdict: bool) -> String {
             call.session.proposal, tenure(call.tenure),
         ).unwrap();
         bytes(out, &call.session.key);
+        write!(out, ",\"node\":{}", call.session.node.0).unwrap();
         out.push_str(",\"scope\":");
         scope(out, &call.session.scope);
         write!(
             out,
-            "}},\"invocation\":{},\"response\":{},\"op\":",
-            call.invocation, call.response,
+            ",\"steward\":{}}},\"invocation\":{},\"response\":{},\"op\":",
+            call.session.steward, call.invocation, call.response,
         )
         .unwrap();
         operation(out, &call.op).unwrap();

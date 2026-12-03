@@ -68,7 +68,9 @@ mod machine {
 
     use journal_history::{
         KeeperId, Lsn,
-        kernel::{Ballot, Genesis, KeyDigest, Link, LinkKind, Tenure, authority::named_segments},
+        kernel::{
+            Ballot, Genesis, KeyDigest, Link, LinkKind, NodeId, Tenure, authority::named_segments,
+        },
     };
 
     use crate::stream::{
@@ -102,6 +104,14 @@ mod machine {
         /// The tenure key of the committed newest seal, when a copy synced to
         /// that seal's ballot reported it.
         pub(crate) writer: Option<KeyDigest>,
+        /// The node that claimed the committed newest seal (`Ballot::node`),
+        /// when a copy synced to that seal's ballot reported it. A redirect
+        /// hint (SPEC P1); it decides nothing.
+        pub(crate) holder_node: Option<NodeId>,
+        /// The tenure of the committed newest seal committed a `Release`.
+        pub(crate) released: bool,
+        /// That release's addressee, if it named one.
+        pub(crate) released_to: Option<NodeId>,
         /// Some copy holds an accepted entry: the segment is on the chain
         /// (`on_chain`, annex 2 §2.2).
         pub(crate) on_chain: bool,
@@ -111,6 +121,12 @@ mod machine {
     }
 
     impl ObservedView {
+        /// The current tenure released the log to `node` or to anyone: a
+        /// claim by `node` is admitted without waiting for `q_W`.
+        pub(crate) fn released_for(&self, node: NodeId) -> bool {
+            self.released && self.released_to.is_none_or(|to| to == node)
+        }
+
         /// The successor of a committed `Extend`, if any.
         pub(crate) fn committed_next(&self) -> Option<&Genesis> {
             self.named
@@ -174,16 +190,20 @@ mod machine {
 
         fn view(&self, known: &Known, caller: Option<Ballot>) -> Option<ObservedView> {
             let mut last_seal = None;
+            let mut release = None;
             let mut ended = false;
             let mut length = 0u64;
             for link in self.committed_chain(known) {
                 length += 1;
-                match link.kind {
+                match &link.kind {
                     LinkKind::Seal { proposal, tenure } => {
-                        last_seal = Some((link.epoch, proposal, tenure))
+                        last_seal = Some((link.epoch, *proposal, *tenure));
+                        // A seal opens a tenure and clears any release.
+                        release = None;
                     }
-                    LinkKind::End => ended = true,
-                    LinkKind::Extend { .. } => {}
+                    LinkKind::Release { to } => release = Some(*to),
+                    LinkKind::End { .. } => ended = true,
+                    LinkKind::Config { .. } | LinkKind::Extend { .. } => {}
                 }
             }
             let base = known.base();
@@ -199,10 +219,9 @@ mod machine {
                 last_seal == Some((ballot.epoch, ballot.proposal, ballot.tenure))
             };
             let mine = caller.is_some_and(|ballot| self.eligible(Some(ballot)) && sealed(ballot));
-            let writer = self
-                .synced
-                .filter(|ballot| sealed(*ballot))
-                .map(|ballot| ballot.identity);
+            let claimer = self.synced.filter(|ballot| sealed(*ballot));
+            let writer = claimer.map(|ballot| ballot.identity);
+            let holder_node = claimer.map(|ballot| ballot.node);
             Some(ObservedView {
                 cut: self.cut,
                 head,
@@ -213,6 +232,9 @@ mod machine {
                 ended,
                 retained_bytes: self.retained_bytes,
                 writer,
+                holder_node,
+                released: release.is_some(),
+                released_to: release.flatten(),
                 on_chain: self.len > 0,
                 named: Vec::new(),
             })

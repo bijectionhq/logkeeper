@@ -229,7 +229,7 @@ mod machine {
     use journal_history::{
         KeeperId, LinkIndex, Lsn, StreamId,
         kernel::{
-            Ballot, Entry, Genesis, Guard, Link, LinkKind, Tenure,
+            Ballot, Entry, Genesis, Link, LinkKind, Tenure,
             authority::{Prefix, rank},
         },
     };
@@ -488,7 +488,6 @@ mod machine {
     pub(crate) struct Seal<P> {
         known: Known,
         ballot: Ballot,
-        guard: Guard,
         leaf_of: LeafOf<P>,
         lanes: BTreeMap<KeeperId, Lane<P>>,
         holder: Option<Holder<P>>,
@@ -498,11 +497,10 @@ mod machine {
     }
 
     impl<P: AsRef<[u8]> + Clone> Seal<P> {
-        pub(crate) fn new(known: Known, ballot: Ballot, guard: Guard, leaf_of: LeafOf<P>) -> Self {
+        pub(crate) fn new(known: Known, ballot: Ballot, leaf_of: LeafOf<P>) -> Self {
             Self {
                 known,
                 ballot,
-                guard,
                 leaf_of,
                 lanes: BTreeMap::new(),
                 holder: None,
@@ -551,10 +549,7 @@ mod machine {
                     });
                     sends.push((
                         member.keeper,
-                        KRequest::Promise {
-                            b: self.ballot,
-                            guard: self.guard,
-                        },
+                        KRequest::Promise { b: self.ballot },
                     ));
                 }
             }
@@ -688,7 +683,6 @@ mod machine {
                 self.known.genesis.clone(),
                 self.known.id,
                 self.ballot,
-                self.guard,
                 seed,
                 inherited,
                 floor,
@@ -772,8 +766,8 @@ pub(crate) mod machine_tests {
     use journal_history::{
         JournalId, KeeperId, Lsn,
         kernel::{
-            Ballot, CellId, DATA_VOTERS, Durability, Genesis, Member, Params, PoolId, Scope,
-            Tenure,
+            Ballot, CellId, DATA_VOTERS, Durability, Genesis, Member, NodeId, Params, PoolId,
+            Scope, StreamConfig, Tenure,
         },
     };
 
@@ -802,6 +796,7 @@ pub(crate) mod machine_tests {
             writer_scope: scope(),
             reader_scope: scope(),
             durability: Durability::Quorum,
+            config: StreamConfig::default(),
         }
     }
 
@@ -819,6 +814,7 @@ pub(crate) mod machine_tests {
         Ballot {
             epoch,
             identity: [4; 32],
+            node: NodeId(4),
             proposal: epoch as u128 + 9,
             tenure: Tenure::Writer,
         }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    next::{FileJournal, JournalError, KeyDigest, MemoryJournal, Page, Reader, View},
+    next::{FileJournal, JournalError, MemoryJournal, NodeId, Page, Principal, Reader, View},
     test_support::{Scratch, block_on, panics_at},
 };
 
@@ -8,12 +8,18 @@ fn genesis(nonce: u128) -> Genesis {
     fixture_genesis(nonce, LIMITS)
 }
 
-fn identity(index: usize) -> KeyDigest {
-    fixture_key(index)
+/// Writer `index`'s certificate in the fixture scope.
+fn identity(index: usize) -> Principal {
+    Principal::node(fixture_key(index), fixture_node(index), fixture_scope())
+}
+
+/// The reader node's certificate.
+fn reader() -> Principal {
+    Principal::node(fixture_key(3), fixture_node(3), fixture_reader_scope())
 }
 
 fn clients(
-    handle: impl Fn(KeyDigest) -> Arc<dyn Journal>,
+    handle: impl Fn(Principal) -> Arc<dyn Journal>,
     unauthorized: Arc<dyn Journal>,
 ) -> Clients {
     Clients {
@@ -26,8 +32,8 @@ fn clients(
 fn memory() -> Clients {
     let store = MemoryJournal::new();
     clients(
-        |identity| Arc::new(store.handle(identity, fixture_scope())),
-        Arc::new(store.handle(identity(3), fixture_reader_scope())),
+        |identity| Arc::new(store.handle(identity)),
+        Arc::new(store.handle(reader())),
     )
 }
 
@@ -45,8 +51,8 @@ fn file_reference_next_conforms() {
     let dir = Scratch::new();
     let store = FileJournal::open(dir.path().join("contract")).unwrap();
     block_on(suite(clients(
-        |identity| Arc::new(store.handle(identity, fixture_scope())),
-        Arc::new(store.handle(identity(3), fixture_reader_scope())),
+        |identity| Arc::new(store.handle(identity)),
+        Arc::new(store.handle(reader())),
     )));
 }
 
@@ -149,11 +155,11 @@ impl Journal for Broken {
         })
     }
 
-    fn seal(
+    fn claim(
         &self,
         stream: StreamId,
         epoch: Epoch,
-        guard: crate::next::Guard,
+        kind: Tenure,
     ) -> crate::BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
             if self.on(stream, 4, Fault::ResealReelects)
@@ -168,7 +174,7 @@ impl Journal for Broken {
                     tenure: Tenure::Writer,
                 });
             }
-            let result = self.journal.seal(self.target(stream), epoch, guard).await;
+            let result = self.journal.claim(self.target(stream), epoch, kind).await;
             match result {
                 Err(Fenced { .. }) if self.on(stream, 2, Fault::BothSealersWin) => Ok(Lsn(0)),
                 Err(Fenced { tenure, .. }) if self.on(stream, 3, Fault::RequestedFenceEpoch) => {
@@ -212,6 +218,15 @@ impl Journal for Broken {
         })
     }
 
+    fn release(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        to: Option<NodeId>,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        self.journal.release(self.target(stream), epoch, to)
+    }
+
     fn trim(
         &self,
         stream: StreamId,
@@ -221,11 +236,17 @@ impl Journal for Broken {
         self.journal.trim(self.target(stream), epoch, through)
     }
 
-    fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> crate::BoxFuture<'_, Result<()>> {
+    fn end(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        size: Lsn,
+        dispose: bool,
+    ) -> crate::BoxFuture<'_, Result<()>> {
         if self.on(stream, 6, Fault::EndIgnoresHead) {
             return Box::pin(ready(Ok(())));
         }
-        self.journal.end(self.target(stream), epoch, size)
+        self.journal.end(self.target(stream), epoch, size, dispose)
     }
 
     fn extend(
@@ -235,6 +256,10 @@ impl Journal for Broken {
         to: crate::next::Placement,
     ) -> crate::BoxFuture<'_, Result<Lsn>> {
         self.journal.extend(self.target(stream), epoch, to)
+    }
+
+    fn stamp(&self, challenge: [u8; 32]) -> crate::BoxFuture<'_, Result<crate::next::Stamp>> {
+        self.journal.stamp(challenge)
     }
 }
 
@@ -319,7 +344,7 @@ fn control_nc_f_lone_record_byte_limit() {
 
 #[test]
 fn control_ns3() {
-    broken("C4 re-seal after Unavailable", Fault::ResealReelects);
+    broken("C4 re-claim after Unavailable", Fault::ResealReelects);
 }
 
 #[test]
@@ -344,8 +369,8 @@ fn control_nc_f_fenced_after_commit() {
                 .create(writer, session(0), genesis(30))
                 .await
                 .unwrap();
-            let seal = Mut::Seal(Epoch(1), crate::next::Guard::None).into();
-            record(&recorder, stream, writer, 0, seal).await.unwrap();
+            let claim = Mut::Claim(Epoch(1), Tenure::Writer).into();
+            record(&recorder, stream, writer, 0, claim).await.unwrap();
             let invocation = recorder.begin();
             let records = one(b"a");
             writer
@@ -356,9 +381,18 @@ fn control_nc_f_fenced_after_commit() {
             record(
                 &recorder,
                 stream,
+                writer,
+                0,
+                Mut::Release(Epoch(1), None).into(),
+            )
+            .await
+            .unwrap();
+            record(
+                &recorder,
+                stream,
                 competitor,
                 1,
-                Mut::Seal(Epoch(2), crate::next::Guard::None).into(),
+                Mut::Claim(Epoch(2), Tenure::Writer).into(),
             )
             .await
             .unwrap();
@@ -404,7 +438,7 @@ fn control_nc_f_non_prefix_unavailable() {
                 stream,
                 writer,
                 0,
-                Mut::Seal(Epoch(1), crate::next::Guard::None).into(),
+                Mut::Claim(Epoch(1), Tenure::Writer).into(),
             )
             .await
             .unwrap();

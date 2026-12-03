@@ -9,10 +9,10 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use journal_contract::next::{Lsn, Result};
+use journal_contract::next::{Lsn, NodeId, Result};
 use journal_history::{
     KeeperId,
-    kernel::{Ballot, Entry, Genesis, Guard},
+    kernel::{Ballot, Entry, Genesis},
 };
 use parking_lot::RwLock;
 use tokio::{
@@ -58,7 +58,9 @@ const UNAVAILABLE: ProposedRefusal = ProposedRefusal {
 pub(super) enum Command {
     Append { at: Lsn, records: Vec<Bytes> },
     Trim { through: Lsn },
-    End { size: Lsn },
+    End { size: Lsn, dispose: bool },
+    /// Commit `Release{to}`; the tenure closes once it is committed.
+    Release { to: Option<NodeId> },
     Publish,
     /// Extend onto `next` (a placement; the holder binds base and prev).
     Extend { next: Genesis },
@@ -73,7 +75,12 @@ impl Command {
                 records,
             },
             Self::Trim { through } => HolderEvent::Trim { ticket, through },
-            Self::End { size } => HolderEvent::End { ticket, size },
+            Self::End { size, dispose } => HolderEvent::End {
+                ticket,
+                size,
+                dispose,
+            },
+            Self::Release { to } => HolderEvent::Release { ticket, to },
             Self::Publish => HolderEvent::Publish { ticket },
             Self::Extend { next } => HolderEvent::StartExtend { ticket, next },
         }
@@ -89,8 +96,6 @@ enum Request {
 pub(super) trait Observer: Send + Sync + 'static {
     /// The tenure now writes `segment` (after an extend).
     fn switched(&self, segment: &Segment);
-    /// `segment` holds a chosen entry: it is witnessed, so a hint may name it.
-    fn witnessed(&self, segment: &Segment);
 }
 
 #[derive(Clone)]
@@ -104,7 +109,6 @@ impl HolderHandle {
     pub(super) fn start(
         calls: KernelCalls,
         ballot: Ballot,
-        guard: Guard,
         tail: Segment,
         holder: Holder<Bytes>,
         incidents: Option<mpsc::Sender<KeeperId>>,
@@ -116,12 +120,10 @@ impl HolderHandle {
             calls,
             holder,
             ballot,
-            guard,
             requests: receive,
             incidents,
             tail: tail.clone(),
             observer,
-            witness: None,
             waiters: BTreeMap::new(),
         }));
         Self {
@@ -167,13 +169,10 @@ struct Task {
     calls: KernelCalls,
     holder: Holder<Bytes>,
     ballot: Ballot,
-    guard: Guard,
     requests: mpsc::UnboundedReceiver<Request>,
     incidents: Option<mpsc::Sender<KeeperId>>,
     tail: Arc<RwLock<Segment>>,
     observer: Arc<dyn Observer>,
-    /// A successor not yet witnessed by a chosen entry.
-    witness: Option<Segment>,
     waiters: BTreeMap<u64, Waiter>,
 }
 
@@ -213,7 +212,7 @@ impl Task {
         let Some(extension) = self.holder.take_extension() else {
             return true;
         };
-        let Some(successor) = Holder::successor(&extension, self.ballot, self.guard, leaf_of)
+        let Some(successor) = Holder::successor(&extension, self.ballot, leaf_of)
         else {
             for queued in extension.queued {
                 if let Some(waiter) = self.waiters.remove(&queued.ticket) {
@@ -232,7 +231,6 @@ impl Task {
         self.holder = successor;
         *self.tail.write() = segment.clone();
         self.observer.switched(&segment);
-        self.witness = Some(segment);
         // The first Accept on the successor carries Seal(b).
         let effects = self.holder.advance(HolderEvent::Round(RoundEvent::Start));
         if !self.apply(effects, false) {
@@ -315,13 +313,6 @@ async fn run(mut task: Task) {
         }
         if !task.switch() {
             return;
-        }
-        if let Some(segment) = task.witness.take() {
-            if task.holder.published_entries().is_empty() {
-                task.witness = Some(segment);
-            } else {
-                task.observer.witnessed(&segment);
-            }
         }
         if let Some(ticket) = expired
             && let Some(waiter) = task.waiters.remove(&ticket)

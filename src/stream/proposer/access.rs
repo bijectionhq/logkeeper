@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use journal_contract::next::{Epoch, Guard, JournalError, Lsn, StreamId};
+use journal_contract::next::{Epoch, JournalError, Lsn, StreamId};
 use journal_history::kernel::{Ballot, Ensemble};
 
 use crate::stream::{
@@ -62,14 +62,21 @@ pub(crate) fn confirm_refusal(
     JournalError::Unavailable
 }
 
-pub(crate) fn confirm_writer_activity(
+/// `Active` is definite only with the genesis `q_W` and an observed older
+/// tenure that is not released to the claimer (OD-SP5): the claim then
+/// changed nothing. Anything else is `Unavailable`, so the caller retries.
+pub(crate) fn confirm_claim_activity(
     requested: Ballot,
-    guard: Guard,
     quiet_ms: u64,
+    genesis_quiet_ms: u64,
     observed: Option<&ObservedView>,
 ) -> JournalError {
-    if matches!(guard, Guard::Quiet { ms } if ms == quiet_ms)
-        && observed.is_some_and(|view| view.epoch.is_none_or(|epoch| epoch < requested.epoch))
+    if quiet_ms == genesis_quiet_ms
+        && observed.is_some_and(|view| {
+            view.epoch.is_some_and(|epoch| epoch < requested.epoch)
+                && !view.ended
+                && !view.released_for(requested.node)
+        })
     {
         JournalError::Active { quiet_ms }
     } else {

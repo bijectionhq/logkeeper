@@ -4,15 +4,23 @@
 //! A walk starts at a *witnessed* hint: a segment some of whose keepers hold
 //! an accepted entry is on the chain, because records reach a successor only
 //! after its `Extend` is chosen (H1). Hint sources, in order: the session's
-//! cache, the per-segment hint objects under the log's archive prefix, then
-//! the log's root object (`s₀`). The walk needs no signature check.
+//! cache, the log's archive hint register, then the log's root object
+//! (`s₀`). When every source is forgotten or unwitnessed, the walk starts
+//! from the verified-terminal walk over the archive (AR5): from `s₀`, follow
+//! each certified archived terminal whose successor's journal is anchored
+//! and whose members are bound, to the first segment still at its keepers.
 //!
-//! `ChainSeal(b, guard)`: from the start, hop over every segment whose
-//! `Extend` is committed; seal the first that has none. If the adopted log
-//! there ends with an accepted `Extend{n}`, the seal commits it together
-//! with `Seal(b)` and the walk continues on `n`. Otherwise that segment is
-//! the tail. A refusal from any segment is reported before any `Accept` to
-//! a later one.
+//! Every hop over a committed `Extend` is checked under the region's anchor
+//! set (AR5: `chain_link_ok` on the predecessor's certified chain and the
+//! successor's anchor binding). A hop whose proof fails is refused; a hop
+//! whose terminal is not certified yet keeps the keepers' majority evidence.
+//!
+//! `ChainClaim(b)`: from the start, hop over every segment whose `Extend` is
+//! committed; claim the first that has none. If the adopted log there ends
+//! with an accepted `Extend{n}`, the claim commits it together with
+//! `Seal(b)` and the walk continues on `n`. Otherwise that segment is the
+//! tail. A refusal from any segment is reported before any `Accept` to a
+//! later one.
 //!
 //! `ChainObserve(mode)` runs the same walk read-only. `Acknowledged`
 //! follows committed `Extend`s; `Linearizable` also probes every successor
@@ -26,7 +34,7 @@ use journal_contract::{BoxFuture, StreamId};
 use journal_history::{
     LinkIndex, Lsn,
     attest::Leaf,
-    kernel::{Ballot, Genesis, Guard},
+    kernel::{Ballot, Genesis},
 };
 
 use crate::stream::{
@@ -71,16 +79,33 @@ impl Segment {
     }
 }
 
-/// The archive's hint objects for one log (`archive/<log>/hints/…`, `root`).
-/// Hints are untrusted: absent, stale or wrong costs only time.
+/// Whether a hop over a committed `Extend` may be taken (AR5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HopCheck {
+    /// Certified and bound, or not certified yet: take the hop.
+    Take,
+    /// A supplied proof fails: refuse the walk.
+    Refuse,
+}
+
+/// The archive's hint objects for one log (`archive/<log>/hint`, `root`)
+/// and the region's anchors. Hints are untrusted: absent, stale or wrong
+/// costs only time.
 pub(crate) trait HintSource: Send + Sync {
     /// Witnessed segments' geneses, newest (highest base) first.
     fn hints(&self, log: StreamId) -> BoxFuture<'_, Vec<Genesis>>;
     /// The log's first segment, from the create-only root object (I2).
     fn root(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>>;
+    /// AR5: the verified-terminal walk from `s₀` over the archive, to the
+    /// first segment whose terminal is not archived (or the ended one).
+    fn located(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>>;
+    /// AR5: check the hop `pred` → `next` across `pred`'s committed
+    /// `Extend{next}`.
+    fn hop<'a>(&'a self, pred: &'a Segment, next: &'a Genesis) -> BoxFuture<'a, HopCheck>;
 }
 
-/// No archive: walks start at the cache or a caller-supplied segment.
+/// No archive and no anchors: walks start at the cache or a caller-supplied
+/// segment and rest on keeper majorities.
 pub(crate) struct NoHints;
 
 impl HintSource for NoHints {
@@ -90,6 +115,24 @@ impl HintSource for NoHints {
 
     fn root(&self, _log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
         Box::pin(async { None })
+    }
+
+    fn located(&self, _log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
+        Box::pin(async { None })
+    }
+
+    fn hop<'a>(&'a self, _pred: &'a Segment, _next: &'a Genesis) -> BoxFuture<'a, HopCheck> {
+        Box::pin(async { HopCheck::Take })
+    }
+}
+
+/// One checked hop: the successor segment, or `Unavailable` when its proof
+/// fails or it does not certify.
+async fn hop(hints: &dyn HintSource, pred: &Segment, next: &Genesis) -> Result<Segment, Failure> {
+    let segment = Segment::new(next.clone()).ok_or(Failure::Unavailable)?;
+    match hints.hop(pred, next).await {
+        HopCheck::Take => Ok(segment),
+        HopCheck::Refuse => Err(Failure::Unavailable),
     }
 }
 
@@ -161,10 +204,22 @@ async fn witness(
     {
         return found;
     }
-    // Every source is unknown, forgotten or unwitnessed. A log whose every
-    // hint lies below the forget horizon needs the archive's verified
-    // terminal chain (AR5), which this walker does not read.
-    Err(Failure::Unavailable)
+    // Every source is unknown, forgotten or unwitnessed: every hint lies
+    // below the forget horizon. The verified-terminal walk (AR5) locates the
+    // first segment still at its keepers; it is on the chain by its
+    // certified predecessor, so it needs no witnessed entry.
+    let segment = start
+        .hints
+        .located(start.log)
+        .await
+        .and_then(Segment::new)
+        .filter(|segment| segment.genesis.log_id() == start.log)
+        .ok_or(Failure::Unavailable)?;
+    match observe(transport, &segment, ObserveMode::Acknowledged).await {
+        Observed::View(view) => Ok((segment, view)),
+        Observed::Refused(failure) => Err(failure),
+        Observed::Missing => Err(Failure::Unavailable),
+    }
 }
 
 async fn witnessed(
@@ -186,12 +241,12 @@ async fn witnessed(
     }
 }
 
-/// Run `ChainSeal(b, guard)` from `start` to the tail.
-pub(crate) async fn chain_seal(
+/// Run `ChainClaim(b)` from `start` to the tail. Each keeper decides the
+/// claim itself (OD-SP5): fence, scope, and release-or-quiet.
+pub(crate) async fn chain_claim(
     transport: Arc<dyn Transport>,
     start: Start<'_>,
     ballot: Ballot,
-    guard: Guard,
 ) -> Result<ChainSealed, Failure> {
     let (mut current, view) = witness(&transport, &start).await?;
     let mut view = Some(view);
@@ -199,7 +254,7 @@ pub(crate) async fn chain_seal(
     for _ in 0..MAX_HOPS {
         // Step 2: hop over a committed Extend without sealing (VS3).
         if let Some(next) = view.as_ref().and_then(ObservedView::committed_next) {
-            current = Segment::new(next.clone()).ok_or(Failure::Unavailable)?;
+            current = hop(start.hints, &current, next).await?;
             walked.push(current.clone());
             view = match observe(&transport, &current, ObserveMode::Acknowledged).await {
                 Observed::View(view) => Some(view),
@@ -213,7 +268,7 @@ pub(crate) async fn chain_seal(
         // Step 3: seal this segment.
         let mut calls = KernelCalls::new(transport.clone(), current.id);
         calls.certify(current.id, current.genesis.members.clone());
-        let mut seal = Seal::new(current.known(), ballot, guard, leaf_of);
+        let mut seal = Seal::new(current.known(), ballot, leaf_of);
         match drive_round(&mut calls, |event| seal.advance(event)).await {
             RoundStop::Resolved(SealOutcome::Sealed {
                 holder,
@@ -223,7 +278,7 @@ pub(crate) async fn chain_seal(
                 extended,
             }) => {
                 if let Some(next) = extended {
-                    current = Segment::new(next).ok_or(Failure::Unavailable)?;
+                    current = hop(start.hints, &current, &next).await?;
                     walked.push(current.clone());
                     view = None;
                     continue;
@@ -261,7 +316,7 @@ pub(crate) async fn chain_observe(
             return Err(Failure::Unavailable);
         }
         if let Some(next) = view.committed_next() {
-            let next = Segment::new(next.clone()).ok_or(Failure::Unavailable)?;
+            let next = hop(start.hints, &current, next).await?;
             view = acknowledged(&transport, &next).await?;
             current = next;
             walked.push(current.clone());

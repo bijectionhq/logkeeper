@@ -123,16 +123,17 @@ pub(crate) enum HolderRequest {
     End,
     Trim,
     StartExtend,
+    Release,
 }
 
 /// Publication and round events maintain an existing ballot. This gate
 /// applies to requests that initiate a mutation under that ballot: a Custody
-/// tenure only extends (annex 2 §2.4).
+/// tenure only extends and releases (annex 2 §2.4, OD-SP11).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (!custody || request is StartExtend),
+    out == (!custody || request is StartExtend || request is Release),
 ))]
 pub(crate) fn admits_request(custody: bool, request: HolderRequest) -> bool {
-    !custody || matches!(request, HolderRequest::StartExtend)
+    !custody || matches!(request, HolderRequest::StartExtend | HolderRequest::Release)
 }
 
 /// H2: `Extend` is issued in the current segment only after a majority of the
@@ -177,7 +178,7 @@ mod machine {
     use journal_history::{
         KeeperId, Lsn, StreamId,
         kernel::{
-            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind, Prev, Tenure,
+            Ballot, Ensemble, Entry, Genesis, Link, LinkKind, NodeId, Prev, Tenure,
             authority::Prefix,
         },
     };
@@ -238,6 +239,13 @@ mod machine {
         End {
             ticket: Ticket,
             size: Lsn,
+            dispose: bool,
+        },
+        /// Commit `Release{to}` at the head (OD-SP5). Irrevocable: the holder
+        /// stops writing as soon as it issues the link.
+        Release {
+            ticket: Ticket,
+            to: Option<NodeId>,
         },
         Trim {
             ticket: Ticket,
@@ -267,6 +275,8 @@ mod machine {
     pub(crate) enum Success {
         Appended(Lsn),
         Ended,
+        /// The tenure's `Release` committed; the holder is closed.
+        Released,
         Trimmed,
         Published(Lsn),
         /// The `Extend` committed at this virtual position; the log continues
@@ -400,6 +410,7 @@ mod machine {
     enum Operation {
         Append { span: Range<u64>, last: Lsn },
         End { index: u64 },
+        Release { index: u64 },
         Trim { through: Lsn },
         Publish { cut: u64, round: u64 },
     }
@@ -410,7 +421,6 @@ mod machine {
         genesis: Genesis,
         id: StreamId,
         ballot: Ballot,
-        guard: Guard,
         issued: Vec<KernelEntry<P>>,
         prefix: Prefix,
         records: Vec<u64>,
@@ -436,7 +446,6 @@ mod machine {
             genesis: Genesis,
             id: StreamId,
             ballot: Ballot,
-            guard: Guard,
             seed: Vec<KernelEntry<P>>,
             inherited: u64,
             floor: Lsn,
@@ -448,7 +457,6 @@ mod machine {
                 genesis,
                 id,
                 ballot,
-                guard,
                 issued: Vec::new(),
                 records: Vec::new(),
                 first_own_lsn: Lsn(0),
@@ -486,7 +494,6 @@ mod machine {
         pub(crate) fn successor(
             extension: &Extension<P>,
             ballot: Ballot,
-            guard: Guard,
             leaf_of: LeafOf<P>,
         ) -> Option<Self> {
             let base = extension.next.base;
@@ -502,7 +509,6 @@ mod machine {
                 extension.next.clone(),
                 extension.id,
                 ballot,
-                guard,
                 vec![Entry::Link(seal)],
                 0,
                 Lsn(base.0.checked_add(1)?),
@@ -556,12 +562,38 @@ mod machine {
                     matches!(
                         entry,
                         Entry::Link(Link {
-                            kind: LinkKind::End,
+                            kind: LinkKind::End { .. },
                             ..
                         })
                     )
                 })
                 .then_some(size)
+        }
+
+        /// The issued `Release` of this tenure: its entry index and addressee.
+        /// An adopted prefix may end with an earlier tenure's release, at a
+        /// lower epoch; only this ballot's own counts.
+        fn issued_release(&self) -> Option<(u64, Option<NodeId>)> {
+            self.issued.iter().enumerate().find_map(|(index, entry)| match entry {
+                Entry::Link(Link {
+                    epoch,
+                    kind: LinkKind::Release { to },
+                    ..
+                }) if *epoch == self.ballot.epoch => Some((index as u64, *to)),
+                _ => None,
+            })
+        }
+
+        /// After its `Release` is issued the tenure writes nothing more:
+        /// `Fenced` at its own ballot once the release is published,
+        /// `Unavailable` while it may still be lost.
+        fn released_refusal(&self) -> Option<Failure> {
+            let (index, _) = self.issued_release()?;
+            Some(if end_committed_at(index, self.published) {
+                Failure::Fenced(self.ballot)
+            } else {
+                Failure::Unavailable
+            })
         }
 
         /// The successor named by a committed `Extend` in this segment.
@@ -704,6 +736,9 @@ mod machine {
             if self.closed {
                 return Err(Failure::Unavailable);
             }
+            if let Some(failure) = self.released_refusal() {
+                return Err(failure);
+            }
             let head = self.prefix.head;
             let published = self.published_head();
             let count = records.len() as u64;
@@ -792,21 +827,23 @@ mod machine {
             Ok(())
         }
 
-        fn end(&mut self, ticket: Ticket, size: Lsn) -> Result<(), Failure> {
+        fn end(&mut self, ticket: Ticket, size: Lsn, dispose: bool) -> Result<(), Failure> {
             if self.closed || self.extending.active() {
                 return Err(Failure::Unavailable);
             }
-            if let Some(index) = self.issued.iter().position(|entry| {
-                matches!(
-                    entry,
-                    Entry::Link(Link {
-                        kind: LinkKind::End,
-                        ..
+            if let Some((index, issued)) =
+                self.issued
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, entry)| match entry {
+                        Entry::Link(Link {
+                            kind: LinkKind::End { dispose },
+                            ..
+                        }) => Some((index as u64, *dispose)),
+                        _ => None,
                     })
-                )
-            }) {
-                let index = index as u64;
-                if self.prefix.terminal == Some(size) {
+            {
+                if self.prefix.terminal == Some(size) && issued == dispose {
                     self.waiting.insert(ticket, Operation::End { index });
                     return Ok(());
                 }
@@ -817,6 +854,9 @@ mod machine {
                 } else {
                     Failure::Unavailable
                 });
+            }
+            if let Some(failure) = self.released_refusal() {
+                return Err(failure);
             }
             if self.prefix.terminal.is_some()
                 || !self.installed()
@@ -836,7 +876,7 @@ mod machine {
             let link = Link {
                 epoch: self.ballot.epoch,
                 at: size,
-                kind: LinkKind::End,
+                kind: LinkKind::End { dispose },
             };
             if !self.issue(Entry::Link(link)) {
                 return Err(Failure::Unavailable);
@@ -845,9 +885,51 @@ mod machine {
             Ok(())
         }
 
+        /// Issue `Release{to}` at the head (OD-SP5). Repeating the same
+        /// release waits on the issued link; a different addressee is refused,
+        /// since a release is irrevocable. Pending appends must resolve first:
+        /// the release closes the tenure's view at the head it names.
+        fn release(&mut self, ticket: Ticket, to: Option<NodeId>) -> Result<(), Failure> {
+            if self.closed || self.extending.active() {
+                return Err(Failure::Unavailable);
+            }
+            if let Some((index, issued)) = self.issued_release() {
+                if issued == to {
+                    self.waiting.insert(ticket, Operation::Release { index });
+                    return Ok(());
+                }
+                return Err(self.released_refusal().unwrap_or(Failure::Unavailable));
+            }
+            if let Some(size) = self.committed_end() {
+                return Err(Failure::Ended { size });
+            }
+            if self.prefix.terminal.is_some()
+                || !self.installed()
+                || self.waiting.values().any(|operation| {
+                    matches!(operation, Operation::Append { .. } | Operation::End { .. })
+                })
+            {
+                return Err(Failure::Unavailable);
+            }
+            let index = self.len();
+            let link = Link {
+                epoch: self.ballot.epoch,
+                at: self.prefix.head,
+                kind: LinkKind::Release { to },
+            };
+            if !self.issue(Entry::Link(link)) {
+                return Err(Failure::Unavailable);
+            }
+            self.waiting.insert(ticket, Operation::Release { index });
+            Ok(())
+        }
+
         fn trim(&mut self, ticket: Ticket, through: Lsn) -> Result<(), Failure> {
             if self.closed {
                 return Err(Failure::Unavailable);
+            }
+            if let Some(failure) = self.released_refusal() {
+                return Err(failure);
             }
             if through > self.published_head() {
                 return Err(if through > self.prefix.head {
@@ -876,6 +958,9 @@ mod machine {
             if let Some(size) = self.committed_end() {
                 return Err(Failure::Ended { size });
             }
+            if let Some(failure) = self.released_refusal() {
+                return Err(failure);
+            }
             if self.closed
                 || self.extending.active()
                 || self.prefix.terminal.is_some()
@@ -888,6 +973,9 @@ mod machine {
             }
             let at = self.prefix.head;
             next.base = at;
+            // The config in force at the `Extend` (genesis config folded with
+            // its `Config` links), never the caller's.
+            next.config = self.prefix.config().clone();
             next.prev = Some(Prev {
                 log: self.genesis.log_id(),
                 stream: self.id,
@@ -928,10 +1016,7 @@ mod machine {
                 ));
                 sends.push((
                     member.keeper,
-                    KRequest::Promise {
-                        b: self.ballot,
-                        guard: Guard::None,
-                    },
+                    KRequest::Promise { b: self.ballot },
                 ));
             }
             self.extending = Extending::Joining {
@@ -989,10 +1074,7 @@ mod machine {
                     ));
                     sends.push((
                         keeper,
-                        KRequest::Promise {
-                            b: ballot,
-                            guard: Guard::None,
-                        },
+                        KRequest::Promise { b: ballot },
                     ));
                 }
                 Some(KReply::Expired) => {
@@ -1162,10 +1244,7 @@ mod machine {
                 lane.vote = None;
                 sends.push((
                     member.keeper,
-                    KRequest::Promise {
-                        b: self.ballot,
-                        guard: self.guard,
-                    },
+                    KRequest::Promise { b: self.ballot },
                 ));
             }
         }
@@ -1380,6 +1459,9 @@ mod machine {
                 Operation::End { index } => {
                     end_committed_at(*index, self.published).then_some(Ok(Success::Ended))
                 }
+                Operation::Release { index } => {
+                    end_committed_at(*index, self.published).then_some(Ok(Success::Released))
+                }
                 Operation::Trim { through } => self
                     .quorum_floor(through.0.saturating_add(1))
                     .then_some(Ok(Success::Trimmed)),
@@ -1403,6 +1485,10 @@ mod machine {
                 .collect();
             for (ticket, result) in resolved {
                 let operation = self.waiting.remove(&ticket).unwrap();
+                if matches!(operation, Operation::Release { .. }) && result.is_ok() {
+                    // The tenure is over: nothing more is sent under it.
+                    self.closed = true;
+                }
                 if let Operation::Append { span, .. } = &operation {
                     if matches!(result, Err(Failure::Fenced(_) | Failure::Unauthorized)) {
                         self.withheld =
@@ -1465,6 +1551,10 @@ mod machine {
                     }
                     Operation::End { index } if index < adopted => Ok(Success::Ended),
                     Operation::End { index } if index >= successor => Err(Failure::Fenced(by)),
+                    Operation::Release { index } if index < adopted => Ok(Success::Released),
+                    Operation::Release { index } if index >= successor => {
+                        Err(Failure::Fenced(by))
+                    }
                     _ => self
                         .outcome(&operation)
                         .unwrap_or(Err(Failure::Unavailable)),
@@ -1489,6 +1579,7 @@ mod machine {
             let request = match &event {
                 HolderEvent::Submit { ticket, .. } => Some((HolderRequest::Submit, *ticket)),
                 HolderEvent::End { ticket, .. } => Some((HolderRequest::End, *ticket)),
+                HolderEvent::Release { ticket, .. } => Some((HolderRequest::Release, *ticket)),
                 HolderEvent::Trim { ticket, .. } => Some((HolderRequest::Trim, *ticket)),
                 HolderEvent::StartExtend { ticket, .. } => {
                     Some((HolderRequest::StartExtend, *ticket))
@@ -1542,8 +1633,17 @@ mod machine {
                         return vec![resolve(ticket, Err(failure))];
                     }
                 }
-                HolderEvent::End { ticket, size } => {
-                    if let Err(failure) = self.end(ticket, size) {
+                HolderEvent::End {
+                    ticket,
+                    size,
+                    dispose,
+                } => {
+                    if let Err(failure) = self.end(ticket, size, dispose) {
+                        return vec![resolve(ticket, Err(failure))];
+                    }
+                }
+                HolderEvent::Release { ticket, to } => {
+                    if let Err(failure) = self.release(ticket, to) {
                         return vec![resolve(ticket, Err(failure))];
                     }
                 }

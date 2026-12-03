@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, error::Error, fs, io::Write, path::Path, sync::
 use journal_history::{
     JournalId, KeeperId, Lsn,
     attest::Anchor,
-    kernel::{Params, QUIET_MIN_MS},
+    kernel::{Params, Q_CELL_MS},
 };
 use logkeeper::stream::{
     journal::kernel::{self, Operator, RosterOperation},
@@ -89,7 +89,7 @@ async fn init(flags: &BTreeMap<&str, &str>) -> CommandResult<()> {
     let limits = Limits::default();
     let params = Params {
         n: voters,
-        quiet_ms: QUIET_MIN_MS,
+        quiet_ms: Q_CELL_MS,
         quota_bytes: limits.stream_quota_bytes,
         max_record_bytes: limits.max_record_bytes,
         max_batch_bytes: limits.round_bytes_per_stream.try_into()?,

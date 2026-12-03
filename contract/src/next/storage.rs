@@ -1,4 +1,4 @@
-use super::{CellId, Genesis, JournalId, PoolId, Scope};
+use super::{CellId, Genesis, JournalId, NodeId, PoolId, Scope};
 use crate::{
     Epoch, Lsn, MAX_APPEND_RECORDS, StreamId,
     spec::{self, Delta, Holder, Segment, Stream},
@@ -12,9 +12,10 @@ use std::{
     path::Path,
 };
 
-/// Version 2: limits live in each log's genesis, seals carry the node key,
+/// Version 3: claims carry their kind, node key and node id; releases and
+/// `End`'s deletion grant are persisted. Limits live in each log's genesis
 /// and `extend` persists the new segment.
-const MAGIC: &[u8; 8] = b"JKREFN02";
+const MAGIC: &[u8; 8] = b"JKREFN03";
 const HEADER_SIZE: usize = 32;
 const FRAME_HEADER_SIZE: usize = 48;
 const GENERATION_TAG: u8 = 0;
@@ -122,11 +123,12 @@ impl Storage {
         let mut body = Vec::new();
         body.put_u8(match delta {
             Delta::Created(_) => 1,
-            Delta::Sealed(..) => 2,
+            Delta::Claimed(..) => 2,
             Delta::Appended(..) => 3,
             Delta::Floor(_) => 4,
-            Delta::Ended(_) => 5,
+            Delta::Ended(..) => 5,
             Delta::Extended(_) => 6,
+            Delta::Released(..) => 7,
         });
         body.put_u128_le(stream.0);
         match delta {
@@ -135,13 +137,29 @@ impl Storage {
                 body.put_u32_le(bytes.len() as u32);
                 body.put_slice(&bytes);
             }
-            Delta::Sealed(epoch, Holder::Session(proposal), key) => {
+            Delta::Claimed(epoch, holder, key, node) => {
                 body.put_u64_le(epoch.0);
-                body.put_u128_le(*proposal);
+                body.put_u8(match holder {
+                    Holder::Session(_) => 0,
+                    Holder::Custody(_) => 1,
+                });
+                body.put_u128_le(holder.proposal());
                 body.put_slice(key);
+                body.put_u128_le(node.0);
             }
-            Delta::Sealed(_, Holder::Custody(_), _) => {
-                return Err(invalid("reference journals have no custody sessions"));
+            Delta::Released(epoch, to) => {
+                body.put_u64_le(epoch.0);
+                match to {
+                    None => body.put_u8(0),
+                    Some(node) => {
+                        body.put_u8(1);
+                        body.put_u128_le(node.0);
+                    }
+                }
+            }
+            Delta::Ended(size, dispose) => {
+                body.put_u64_le(size.0);
+                body.put_u8(u8::from(*dispose));
             }
             Delta::Appended(at, records) => {
                 body.put_u64_le(at.0);
@@ -152,7 +170,7 @@ impl Storage {
                     body.put_slice(bytes);
                 }
             }
-            Delta::Floor(floor) | Delta::Ended(floor) => body.put_u64_le(floor.0),
+            Delta::Floor(floor) => body.put_u64_le(floor.0),
             Delta::Extended(segment) => {
                 body.put_u64_le(segment.base.0);
                 body.put_u128_le(segment.journal.0);
@@ -225,12 +243,19 @@ fn decode(mut body: Bytes) -> Option<(StreamId, Delta)> {
         }
         2 => {
             let epoch = Epoch(body.try_get_u64_le().ok()?);
+            let kind = body.try_get_u8().ok()?;
             let proposal = body.try_get_u128_le().ok()?;
+            let holder = match kind {
+                0 => Holder::Session(proposal),
+                1 => Holder::Custody(proposal),
+                _ => return None,
+            };
             if body.len() < 32 {
                 return None;
             }
             let key = body.split_to(32)[..].try_into().ok()?;
-            Delta::Sealed(epoch, Holder::Session(proposal), key)
+            let node = NodeId(body.try_get_u128_le().ok()?);
+            Delta::Claimed(epoch, holder, key, node)
         }
         3 => {
             let at = Lsn(body.try_get_u64_le().ok()?);
@@ -250,7 +275,24 @@ fn decode(mut body: Bytes) -> Option<(StreamId, Delta)> {
             Delta::Appended(at, records)
         }
         4 => Delta::Floor(Lsn(body.try_get_u64_le().ok()?)),
-        5 => Delta::Ended(Lsn(body.try_get_u64_le().ok()?)),
+        5 => {
+            let size = Lsn(body.try_get_u64_le().ok()?);
+            let dispose = match body.try_get_u8().ok()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            Delta::Ended(size, dispose)
+        }
+        7 => {
+            let epoch = Epoch(body.try_get_u64_le().ok()?);
+            let to = match body.try_get_u8().ok()? {
+                0 => None,
+                1 => Some(NodeId(body.try_get_u128_le().ok()?)),
+                _ => return None,
+            };
+            Delta::Released(epoch, to)
+        }
         6 => {
             let base = Lsn(body.try_get_u64_le().ok()?);
             let journal = JournalId(body.try_get_u128_le().ok()?);
@@ -280,15 +322,15 @@ fn valid_delta(state: &Stream, delta: &Delta, generation: u64) -> bool {
     if generation == 0 {
         return false;
     }
+    let ours = |holder: Holder| holder.proposal() >> 64 == u128::from(generation);
     let seal = state.live().and_then(|live| live.sealed());
     match delta {
-        Delta::Sealed(_, Holder::Session(proposal), _) => proposal >> 64 == u128::from(generation),
+        Delta::Claimed(_, holder, ..) => ours(*holder),
         Delta::Appended(at, records) => {
-            let Some((epoch, Holder::Session(proposal))) = seal else {
+            let Some((epoch, holder @ Holder::Session(proposal))) = seal else {
                 return false;
             };
-            if proposal >> 64 != u128::from(generation) || records.iter().any(|(e, _)| *e != epoch)
-            {
+            if !ours(holder) || records.iter().any(|(e, _)| *e != epoch) {
                 return false;
             }
             let mutation = spec::Mut::Append(
@@ -302,17 +344,21 @@ fn valid_delta(state: &Stream, delta: &Delta, generation: u64) -> bool {
             let session = spec::Session {
                 proposal,
                 key: live.writer().unwrap_or_default(),
+                node: live.holder_node().unwrap_or(NodeId(0)),
                 scope: live.tail().writer_scope.clone(),
+                steward: false,
             };
             spec::decide(state, &session, &mutation)
                 .success
                 .is_some_and(|(_, admitted)| admitted.as_ref() == Some(delta))
         }
-        Delta::Floor(_) | Delta::Ended(_) | Delta::Extended(_) => {
-            matches!(seal, Some((_, Holder::Session(p))) if p >> 64 == u128::from(generation))
+        Delta::Floor(_) | Delta::Ended(..) => {
+            matches!(seal, Some((_, holder @ Holder::Session(_))) if ours(holder))
+        }
+        Delta::Released(..) | Delta::Extended(_) => {
+            matches!(seal, Some((_, holder)) if ours(holder))
         }
         Delta::Created(_) => true,
-        Delta::Sealed(_, Holder::Custody(_), _) => false,
     }
 }
 

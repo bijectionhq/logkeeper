@@ -1,31 +1,35 @@
-//! The session's view of the archive (IMPLEMENTATION §2.6, §4.4): the root
-//! object (I2), witnessed-segment hints and the verified archive cut. Every
-//! object name, format and check lives in `crate::stream::archive`; this is
-//! only the session's adapter onto [`Archive`] and the walker's
-//! [`HintSource`].
+//! The session's view of the archive and the region's anchors
+//! (IMPLEMENTATION §2.6, §4.4): the root object (I2), the hint register, the
+//! verified archive cut, the verified-terminal walk and the AR5 hop check.
+//! Every object name, format and check lives in `crate::stream::archive` and
+//! `journal_history::attest`; this is only the session's adapter onto
+//! [`Archive`] and [`Verifier`] and the walker's [`HintSource`].
 
 use std::{io, sync::Arc};
 
 use journal_contract::{BoxFuture, StreamId};
 use journal_history::{Lsn, kernel::Genesis};
 
+use super::verify::{Hop, Verifier};
 use crate::stream::{
     archive::{Archive, ObjectStore},
-    proposer::chain::{HintSource, Segment},
+    proposer::chain::{HintSource, HopCheck, Segment},
 };
 
-/// Hint objects read per walk, newest first.
-const HINTS_READ: usize = 8;
+/// Archived terminals a verified-terminal walk follows at most.
+const MAX_TERMINALS: usize = 4096;
 
 #[derive(Clone)]
 pub(crate) struct ArchiveHints {
     archive: Option<Arc<Archive>>,
+    verifier: Option<Arc<Verifier>>,
 }
 
 impl ArchiveHints {
-    pub(crate) fn new(store: Option<Arc<dyn ObjectStore>>) -> Self {
+    pub(crate) fn new(store: Option<Arc<dyn ObjectStore>>, verifier: Option<Arc<Verifier>>) -> Self {
         Self {
             archive: store.map(|store| Arc::new(Archive::reader(store))),
+            verifier,
         }
     }
 
@@ -33,25 +37,26 @@ impl ArchiveHints {
         self.archive.is_some()
     }
 
-    /// I2: create `archive/<log>/root` with `s0` create-only, or adopt the
-    /// genesis another creator placed first. Without an archive the caller's
-    /// `s0` stands.
-    pub(crate) async fn create_root(&self, log: StreamId, s0: &Genesis) -> io::Result<Genesis> {
+    /// The newest root attempt of `log`, if any (I7: attempts stay dense).
+    pub(crate) async fn root_attempt(&self, log: StreamId) -> io::Result<Option<u32>> {
         match &self.archive {
-            Some(archive) => archive.create_root(log, s0).await,
-            None => Ok(s0.clone()),
+            Some(archive) => Ok(archive.latest_root(log).await?.map(|(attempt, _)| attempt)),
+            None => Ok(None),
         }
     }
 
-    /// Record a witnessed successor: `archive/<log>/hints/<base>-<seg>`.
-    /// Policy only; a failure delays forgetting. First segments have no hint
-    /// (the root object names them).
-    pub(crate) async fn create_hint(&self, log: StreamId, segment: &Segment) -> io::Result<()> {
+    /// I2: create `archive/<log>/root/<attempt>` with `s0` create-only, or
+    /// adopt the genesis another creator placed first. Without an archive
+    /// the caller's `s0` stands.
+    pub(crate) async fn create_root(
+        &self,
+        log: StreamId,
+        attempt: u32,
+        s0: &Genesis,
+    ) -> io::Result<Genesis> {
         match &self.archive {
-            Some(archive) if segment.genesis.prev.is_some() => {
-                archive.create_hint(log, &segment.genesis).await
-            }
-            _ => Ok(()),
+            Some(archive) => archive.create_root(log, attempt, s0).await,
+            None => Ok(s0.clone()),
         }
     }
 
@@ -72,6 +77,33 @@ impl ArchiveHints {
             .await
             .unwrap_or(Lsn(0))
     }
+
+    /// AR5: from `s₀`, follow each archived terminal verified under its
+    /// segment's members whose successor's journal is anchored and whose
+    /// members are bound to that journal's roster.
+    async fn terminal_walk(&self, log: StreamId) -> Option<Genesis> {
+        let archive = self.archive.as_ref()?;
+        let verifier = self.verifier.as_ref()?;
+        let (_, mut genesis) = archive.latest_root(log).await.ok()??;
+        if genesis.prev.is_some() || genesis.log_id() != log || !verifier.anchored(&genesis) {
+            return None;
+        }
+        for _ in 0..MAX_TERMINALS {
+            let Some(terminal) = archive.terminal(log, &genesis).await.ok()? else {
+                // Not archived yet: the segment is still at its keepers.
+                return Some(genesis);
+            };
+            let Some(next) = terminal.next() else {
+                // The log's End: the ended segment answers the walk.
+                return Some(genesis);
+            };
+            if !verifier.anchored(next) || verifier.bound(next).await != Some(true) {
+                return None;
+            }
+            genesis = next.clone();
+        }
+        None
+    }
 }
 
 impl HintSource for ArchiveHints {
@@ -80,20 +112,31 @@ impl HintSource for ArchiveHints {
             let Some(archive) = &self.archive else {
                 return Vec::new();
             };
-            let Ok(names) = archive.hint_names(log).await else {
-                return Vec::new();
-            };
-            let mut hints = Vec::new();
-            for (base, segment) in names.into_iter().take(HINTS_READ) {
-                if let Ok(Some(genesis)) = archive.hint(log, base, segment).await {
-                    hints.push(genesis);
-                }
-            }
-            hints
+            // The register holds the newest witnessed successor (P4).
+            archive.hint(log).await.ok().flatten().into_iter().collect()
         })
     }
 
     fn root(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
-        Box::pin(async move { self.archive.as_ref()?.root(log).await.ok()? })
+        Box::pin(async move {
+            let (_, genesis) = self.archive.as_ref()?.latest_root(log).await.ok()??;
+            Some(genesis)
+        })
+    }
+
+    fn located(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
+        Box::pin(self.terminal_walk(log))
+    }
+
+    fn hop<'a>(&'a self, pred: &'a Segment, next: &'a Genesis) -> BoxFuture<'a, HopCheck> {
+        Box::pin(async move {
+            let Some(verifier) = &self.verifier else {
+                return HopCheck::Take;
+            };
+            match verifier.hop(&pred.genesis, pred.id, next).await {
+                Hop::Verified | Hop::Uncertified => HopCheck::Take,
+                Hop::Invalid => HopCheck::Refuse,
+            }
+        })
     }
 }

@@ -6,8 +6,13 @@
 //! - **Segment cache.** Every segment a walk, an extend or a backward step
 //!   meets is cached by base. The newest cached segment is the first hint of
 //!   the next walk; the archive's hint objects and root object follow.
-//! - **Tenure.** A seal is a chain seal; the resulting holder handle keeps
-//!   the tenure across extends (its own or the placement watch's).
+//! - **Tenure.** A claim is a chain claim (OD-SP5: one claim kind; each
+//!   keeper grants it on fence, scope, and release-or-quiet); the resulting
+//!   holder handle keeps the tenure across extends (its own or the placement
+//!   watch's) until it releases, ends or is fenced.
+//! - **AR5.** Every hop over a committed `Extend` is checked under the
+//!   region's anchor set, and a walk whose hints are all forgotten starts
+//!   from the verified-terminal walk over the archive.
 //! - **Trim.** The tail trims at `through`; every older unforgotten segment
 //!   with positions at or below `through` is trimmed in the background.
 //! - **Archive.** `View.archived` is the archive cut; `Durability::Archived`
@@ -20,7 +25,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -29,8 +34,8 @@ use std::{
 use bytes::Bytes;
 use futures::future::join_all;
 use journal_contract::next::{
-    BoxFuture, Durability, Epoch, Genesis as Root, Guard, Journal, JournalError, JournalId, Lsn,
-    Mode, Page, Placement, Reader, Result, Scope, StreamId, Tenure, View,
+    BoxFuture, Durability, Epoch, Genesis as Root, Journal, JournalError, JournalId, Lsn, Mode,
+    NodeId, Page, Placement, Reader, Result, Scope, Stamp, StreamId, Tenure, View,
 };
 use journal_history::{
     KeeperId,
@@ -41,7 +46,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{hints::ArchiveHints, network::Network, roster::Roster};
+use super::{hints::ArchiveHints, network::Network, roster::Roster, verify::Verifier};
 use crate::stream::{
     keeper::kernel::{KReply, KRequest},
     kwire::Transport,
@@ -73,7 +78,7 @@ const PLACEMENTS: usize = 3;
 const MAX_BACK: usize = 64;
 const ROSTER_PAGE: usize = 256;
 
-/// The result of a chain seal, for the custodian and pool manager.
+/// The result of a chain claim, for the steward.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Sealed {
     pub tail: Genesis,
@@ -117,6 +122,8 @@ pub fn successor_genesis(
         writer_scope,
         reader_scope,
         durability: tail.durability,
+        // The holder rebinds it to the config in force at its `Extend`.
+        config: tail.config.clone(),
     }
 }
 
@@ -141,6 +148,7 @@ fn placed(
         writer_scope,
         reader_scope,
         durability: tail.durability,
+        config: tail.config.clone(),
     }
 }
 
@@ -164,6 +172,7 @@ fn first_segment(root: &Root, members: Ensemble, roster_at: Lsn) -> Option<Genes
         writer_scope: spec.writer_scope.clone(),
         reader_scope: spec.reader_scope.clone(),
         durability: spec.durability,
+        config: spec.config.clone(),
     })
 }
 
@@ -211,6 +220,8 @@ pub(crate) struct Session {
     journal: JournalId,
     transport: Arc<dyn Transport>,
     hints: ArchiveHints,
+    /// AR5 under the region's anchor set; `None` without anchors.
+    verifier: Option<Arc<Verifier>>,
     journals: HashMap<JournalId, Journaled>,
     rosters: AsyncMutex<HashMap<JournalId, CachedRoster>>,
     proposal: u128,
@@ -280,33 +291,15 @@ impl Log {
     }
 }
 
-/// Learns segment switches and witnessed successors from a tenure.
+/// Learns segment switches from a tenure. The hint register is written by
+/// the successor's keepers (J5), never by the session.
 struct LogObserver {
-    session: Weak<Session>,
-    log: StreamId,
     state: Arc<Log>,
 }
 
 impl Observer for LogObserver {
     fn switched(&self, segment: &Segment) {
         self.state.learn(segment);
-    }
-
-    fn witnessed(&self, segment: &Segment) {
-        let Some(session) = self.session.upgrade() else {
-            return;
-        };
-        let hints = session.hints.clone();
-        let log = self.log;
-        let segment = segment.clone();
-        let shutdown = session.shutdown.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = shutdown.cancelled() => {}
-                // Policy: a failure only delays forgetting.
-                _ = hints.create_hint(log, &segment) => {}
-            }
-        });
     }
 }
 
@@ -332,10 +325,12 @@ impl Keepers {
                 ))
             })
             .collect();
+        let verifier = Verifier::new(network.transport.clone(), &network.anchors).map(Arc::new);
         Self(Arc::new(Session {
             journal,
+            hints: ArchiveHints::new(network.store, verifier.clone()),
+            verifier,
             transport: network.transport,
-            hints: ArchiveHints::new(network.store),
             journals,
             rosters: AsyncMutex::default(),
             proposal: fresh_nonce(),
@@ -354,14 +349,21 @@ impl Keepers {
         self.0.journal
     }
 
-    /// This node's ballot at `epoch`: the tenure key is the node's key digest.
+    /// This node's ballot at `epoch`: the tenure key is the node's key
+    /// digest and `node` the node id its certificate names (`holder_node`).
     pub fn ballot(&self, epoch: Epoch, tenure: Tenure) -> Ballot {
         Ballot {
             epoch: epoch.0,
             identity: self.0.transport.identity_id(),
+            node: self.node(),
             proposal: self.0.proposal,
             tenure,
         }
+    }
+
+    /// The node id this handle's certificate names.
+    pub fn node(&self) -> NodeId {
+        self.0.transport.node_id()
     }
 
     /// The log id of `journal`'s own log (roster records), from its anchor.
@@ -458,6 +460,15 @@ impl Keepers {
         let state = self.log(log);
         let mut fresh = false;
         let mut created = None;
+        // I7: join the newest root attempt first; move on only after a
+        // majority of its members answer `Expired`.
+        let mut attempt = self
+            .0
+            .hints
+            .root_attempt(log)
+            .await
+            .map_err(store_error)?
+            .unwrap_or(0);
         for _ in 0..PLACEMENTS {
             let roster = self.journal_roster(root.journal(), fresh).await?;
             let members = placement::place(roster.entries.iter(), log, DATA_VOTERS, &[])
@@ -467,7 +478,7 @@ impl Keepers {
             let s0 = self
                 .0
                 .hints
-                .create_root(log, &s0)
+                .create_root(log, attempt, &s0)
                 .await
                 .map_err(store_error)?;
             let segment = Segment::new(s0).ok_or(JournalError::Corrupted)?;
@@ -479,9 +490,12 @@ impl Keepers {
                     created = Some(segment);
                     break;
                 }
-                // The root object pins s₀; re-placing helps only while the
-                // object is absent (no archive) or was ours.
-                Ok(Joined::Expired) => fresh = true,
+                // This attempt's s₀ can never be created: the next attempt
+                // re-places it on a fresh roster.
+                Ok(Joined::Expired) => {
+                    fresh = true;
+                    attempt = attempt.checked_add(1).ok_or(JournalError::Unavailable)?;
+                }
                 Err(JournalError::Unavailable) => {
                     // s₀ may already be forgotten behind later segments:
                     // creation is idempotent while the log is not ended.
@@ -503,11 +517,11 @@ impl Keepers {
         Ok(log)
     }
 
-    // ---- seal -----------------------------------------------------------
+    // ---- claim ----------------------------------------------------------
 
-    /// `ChainSeal(b, guard)` and install the tenure. Used for Writer seals
-    /// and by the custodian for Custody seals.
-    pub async fn chain_seal(&self, log: StreamId, ballot: Ballot, guard: Guard) -> Result<Sealed> {
+    /// `ChainClaim(b)` and install the tenure (OD-SP5). Used for Writer
+    /// claims and by the steward for Custody claims.
+    pub async fn chain_claim(&self, log: StreamId, ballot: Ballot) -> Result<Sealed> {
         let state = self.log(log);
         let mut elections = state.elections.lock().await;
         let current = state
@@ -536,18 +550,17 @@ impl Keepers {
             }
             SealRoute::Elect => {}
         }
-        let sealed = match chain::chain_seal(
+        let sealed = match chain::chain_claim(
             self.0.transport.clone(),
             self.start(log, &state),
             ballot,
-            guard,
         )
         .await
         {
             Ok(sealed) => sealed,
             Err(failure) => {
                 drop(elections);
-                return Err(self.seal_refusal(log, &state, ballot, guard, failure).await);
+                return Err(self.claim_refusal(log, &state, ballot, failure).await);
             }
         };
         state.learn_all(&sealed.walked);
@@ -568,8 +581,6 @@ impl Keepers {
             return Err(JournalError::Ended { size });
         }
         let observer = Arc::new(LogObserver {
-            session: Arc::downgrade(&self.0),
-            log,
             state: state.clone(),
         });
         let incidents =
@@ -577,7 +588,6 @@ impl Keepers {
         let handle = HolderHandle::start(
             sealed.calls,
             ballot,
-            guard,
             sealed.tail,
             sealed.holder,
             incidents,
@@ -587,12 +597,11 @@ impl Keepers {
         Ok(result)
     }
 
-    async fn seal_refusal(
+    async fn claim_refusal(
         &self,
         log: StreamId,
         state: &Log,
         ballot: Ballot,
-        guard: Guard,
         failure: Failure,
     ) -> JournalError {
         match failure {
@@ -614,12 +623,22 @@ impl Keepers {
                 },
                 Err(_) => JournalError::Unavailable,
             },
-            Failure::Active { quiet_ms } if ballot.tenure == Tenure::Writer => {
+            // `Active` changed nothing; it is reported only with the genesis
+            // `q_W` and an observed older tenure not released to this node.
+            Failure::Active { quiet_ms } => {
                 let observed = self
                     .observe_tail(log, state, ObserveMode::Linearizable(Some(ballot)))
                     .await
                     .ok();
-                access::confirm_writer_activity(ballot, guard, quiet_ms, observed.as_ref())
+                let genesis_quiet_ms = state
+                    .tail()
+                    .map_or(u64::MAX, |tail| tail.genesis.params.quiet_ms);
+                access::confirm_claim_activity(
+                    ballot,
+                    quiet_ms,
+                    genesis_quiet_ms,
+                    observed.as_ref(),
+                )
             }
             failure => contract_error(failure),
         }
@@ -639,15 +658,45 @@ impl Keepers {
         }
     }
 
-    /// Leave the tenure on purpose (a planned move, drain or park). The next
-    /// claimer may seal unguarded.
-    pub async fn release(&self, log: StreamId) -> Result<()> {
+    /// Commit `Release{to}` under this session's open tenure at `epoch`, of
+    /// either kind (OD-SP5). Irrevocable: the holder stops writing when it
+    /// issues the link and closes once the release is committed; the session
+    /// retires the ballot. A claim by `to` (or anyone, for `None`) is then
+    /// granted without waiting for `q_W`.
+    async fn release_log(&self, log: StreamId, epoch: Epoch, to: Option<NodeId>) -> Result<()> {
         let state = self.log(log);
-        let mut elections = state.elections.lock().await;
-        if let Some(holder) = state.holder.write().take() {
-            elections.retire(holder.ballot(), None);
+        let open = state.holder.read().clone().filter(|holder| {
+            let ballot = holder.ballot();
+            ballot.epoch == epoch.0 && ballot == self.ballot(epoch, ballot.tenure)
+        });
+        let Some(holder) = open else {
+            let ballot = self.ballot(epoch, Tenure::Writer);
+            return Err(self.idle_refusal(log, &state, ballot).await);
+        };
+        let ballot = holder.ballot();
+        match holder.invoke(Command::Release { to }).await {
+            Ok(Success::Released) => {
+                let mut elections = state.elections.lock().await;
+                elections.retire(ballot, None);
+                let mut current = state.holder.write();
+                if current.as_ref().is_some_and(|open| open.ballot() == ballot) {
+                    *current = None;
+                }
+                Ok(())
+            }
+            Ok(_) => Err(JournalError::Unavailable),
+            Err(refusal) => Err(self.refusal(log, &state, ballot, refusal, None).await),
         }
-        Ok(())
+    }
+
+    /// L1-T: `f + 1` anchor-set signers over `challenge`.
+    async fn stamp_challenge(&self, challenge: [u8; 32]) -> Result<Stamp> {
+        let verifier = self.0.verifier.as_ref().ok_or(JournalError::Unavailable)?;
+        tokio::time::timeout(RPC_TIMEOUT * 2, verifier.stamp(challenge))
+            .await
+            .ok()
+            .flatten()
+            .ok_or(JournalError::Unavailable)
     }
 
     // ---- mutations ------------------------------------------------------
@@ -849,7 +898,7 @@ impl Keepers {
 
     async fn contract_view(&self, log: StreamId, state: &Log, view: ObservedView) -> Result<View> {
         let tail = state.tail().ok_or(JournalError::Unavailable)?;
-        let (floor, retained) = self.log_floor(state, tail, &view).await;
+        let (floor, retained) = self.log_floor(state, tail.clone(), &view).await;
         let archived = self.archived(log, state, ARCHIVE_TTL).await;
         Ok(View {
             head: view.head,
@@ -860,6 +909,10 @@ impl Keepers {
             ended: view.ended,
             retained_bytes: Some(retained),
             writer: view.writer,
+            holder_node: view.holder_node,
+            released: view.released,
+            released_to: view.released_to,
+            writer_scope: tail.genesis.writer_scope.clone(),
             archived,
         })
     }
@@ -1046,7 +1099,8 @@ impl Session {
 
 /// Trim an older segment through `through` under `ballot`: directly when
 /// this tenure still holds its promise there (its own extend), else after a
-/// `Seal` (allowed after a terminal, guard `None`).
+/// `Seal` (a keeper admits a promise on a segment with a committed terminal
+/// without the release-or-quiet check).
 async fn trim_segment(
     transport: &Arc<dyn Transport>,
     segment: &Segment,
@@ -1080,7 +1134,7 @@ async fn trim_segment(
     {
         return false;
     }
-    let mut seal = Seal::new(segment.known(), ballot, Guard::None, leaf_of);
+    let mut seal = Seal::new(segment.known(), ballot, leaf_of);
     match run_round(transport.clone(), segment.id, |event| seal.advance(event)).await {
         RoundStop::Resolved(SealOutcome::Sealed { .. }) => trimmed(&trims().await),
         _ => false,
@@ -1108,13 +1162,22 @@ impl Journal for Keepers {
         Box::pin(self.create_log(genesis))
     }
 
-    fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>> {
+    fn claim(&self, stream: StreamId, epoch: Epoch, kind: Tenure) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
-            let ballot = self.ballot(epoch, Tenure::Writer);
-            self.chain_seal(stream, ballot, guard)
+            let ballot = self.ballot(epoch, kind);
+            self.chain_claim(stream, ballot)
                 .await
                 .map(|sealed| sealed.head)
         })
+    }
+
+    fn release(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        to: Option<NodeId>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.release_log(stream, epoch, to))
     }
 
     fn append(
@@ -1146,9 +1209,18 @@ impl Journal for Keepers {
         Box::pin(self.trim_log(stream, epoch, through))
     }
 
-    fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> BoxFuture<'_, Result<()>> {
+    fn end(
+        &self,
+        stream: StreamId,
+        epoch: Epoch,
+        size: Lsn,
+        dispose: bool,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            match self.mutate(stream, epoch, Command::End { size }).await? {
+            match self
+                .mutate(stream, epoch, Command::End { size, dispose })
+                .await?
+            {
                 Success::Ended => Ok(()),
                 _ => Err(JournalError::Unavailable),
             }
@@ -1192,5 +1264,9 @@ impl Journal for Keepers {
             }
             Err(JournalError::Unavailable)
         })
+    }
+
+    fn stamp(&self, challenge: [u8; 32]) -> BoxFuture<'_, Result<Stamp>> {
+        Box::pin(self.stamp_challenge(challenge))
     }
 }
