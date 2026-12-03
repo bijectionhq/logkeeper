@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use journal_contract::{BoxFuture, Identity};
+use journal_contract::{BoxFuture, Identity, Lsn, StreamId};
 use journal_history::{
     Digest, KeeperId, Signer,
     attest::{Anchor, RosterEntry},
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     clock::StampClock,
+    faults::Faults,
     media::{Media, Slot},
     options::Principals,
     socket::{self, Endpoint, Roles, Routes},
@@ -30,7 +31,7 @@ use crate::stream::{
         engine::{Caller, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs},
         kernel::IdentityClass,
     },
-    kwire::{Reply, Request, Transport, TransportError, codec},
+    kwire::{Certified, Reply, Request, Transport, TransportError, codec},
     stamp::issue_stamp,
     testing::pki::Pki,
     transport::{Credentials, identity_id, valid_client_uri},
@@ -47,6 +48,7 @@ pub(super) struct Backend {
     endpoints: Endpoints,
     keepers: HashMap<KeeperId, Running>,
     clocks: HashMap<KeeperId, Arc<StampClock>>,
+    faults: Arc<Faults>,
 }
 
 struct Running {
@@ -70,7 +72,12 @@ impl Drop for Running {
 }
 
 impl Backend {
-    pub(super) fn new(media: &Media, using_tls: bool, principals: &Principals) -> io::Result<Self> {
+    pub(super) fn new(
+        media: &Media,
+        using_tls: bool,
+        principals: &Principals,
+        faults: Arc<Faults>,
+    ) -> io::Result<Self> {
         let pki = using_tls
             .then(|| Pki::open(&media.path().join("pki")).map(Mutex::new))
             .transpose()?;
@@ -104,6 +111,7 @@ impl Backend {
             endpoints: Arc::default(),
             keepers: HashMap::new(),
             clocks: HashMap::new(),
+            faults,
         })
     }
 
@@ -145,6 +153,7 @@ impl Backend {
             &slot.history_keys(media)?,
             tls_key,
             clock.map(|clock| (clock, slot.attestation_key(media))),
+            self.faults.clone(),
         )?);
         let identity = slot.identity(media);
         let data = slot.data(media);
@@ -301,6 +310,7 @@ struct FixtureOutputs {
     enrollment: RosterEntry,
     keys: HistoryKeys,
     stamp: Option<(Arc<StampClock>, Signer)>,
+    faults: Arc<Faults>,
 }
 
 impl FixtureOutputs {
@@ -310,6 +320,7 @@ impl FixtureOutputs {
         history_paths: &[PathBuf],
         tls_key: &[u8],
         clock: Option<(Arc<StampClock>, PathBuf)>,
+        faults: Arc<Faults>,
     ) -> io::Result<Self> {
         let keys = HistoryKeys::open(history_paths, tls_key)?;
         let stamp = clock
@@ -328,6 +339,7 @@ impl FixtureOutputs {
             enrollment,
             keys,
             stamp,
+            faults,
         })
     }
 }
@@ -350,6 +362,11 @@ impl Outputs for FixtureOutputs {
 
     fn history_keys(&self) -> Option<&HistoryKeys> {
         Some(&self.keys)
+    }
+
+    fn allow_store(&self, stream: StreamId, attachment: &Certified) -> bool {
+        self.faults
+            .allow_store(stream, Lsn(attachment.head.statement.size))
     }
 }
 

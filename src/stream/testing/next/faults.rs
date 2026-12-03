@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use journal_contract::BoxFuture;
+use journal_contract::{BoxFuture, Lsn, StreamId};
 use journal_history::{KeeperId, kernel::IdentityId};
 use parking_lot::Mutex;
 
@@ -15,6 +15,7 @@ use crate::stream::kwire::{Reply, Request, Transport, TransportError};
 #[derive(Default)]
 pub(super) struct Faults {
     routes: Mutex<Routes>,
+    suppressed_stores: Mutex<HashMap<StreamId, Option<Lsn>>>,
 }
 
 #[derive(Default)]
@@ -34,6 +35,28 @@ impl Faults {
 
     pub(super) fn heal(&self) {
         *self.routes.lock() = Routes::default();
+        self.suppressed_stores.lock().clear();
+    }
+
+    pub(super) fn suppress_store(&self, stream: StreamId) {
+        self.suppressed_stores.lock().entry(stream).or_default();
+    }
+
+    pub(super) fn allow_store(&self, stream: StreamId, head: Lsn) -> bool {
+        let mut stores = self.suppressed_stores.lock();
+        let Some(suppressed) = stores.get_mut(&stream) else {
+            return true;
+        };
+        *suppressed = (*suppressed).max(Some(head));
+        false
+    }
+
+    pub(super) fn suppressed_through(&self, stream: StreamId) -> Option<Lsn> {
+        self.suppressed_stores
+            .lock()
+            .get(&stream)
+            .copied()
+            .flatten()
     }
 
     fn reachable(&self, identity: IdentityId, keeper: KeeperId) -> Result<(), TransportError> {

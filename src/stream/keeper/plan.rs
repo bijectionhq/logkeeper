@@ -208,6 +208,8 @@ mod keeper_kernel {
         pub keeper: KeeperId,
         pub key: [u8; 32],
         pub learner_gaps: HashSet<StreamId>,
+        #[cfg(feature = "testing")]
+        pub outputs: Option<std::sync::Arc<dyn crate::stream::keeper::engine::Outputs>>,
         #[cfg(test)]
         pub sample_idle_once_per_round: bool,
     }
@@ -309,6 +311,17 @@ mod keeper_kernel {
             }
             activity.record(stream, input.now, active);
             if let Some(Change(logged, delta, certified, fill)) = change {
+                #[cfg(feature = "testing")]
+                let (logged, certified) = if certified.as_ref().is_some_and(|attachment| {
+                    input
+                        .outputs
+                        .as_ref()
+                        .is_some_and(|outputs| !outputs.allow_store(stream, attachment))
+                }) {
+                    (without_store(stream, logged)?, None)
+                } else {
+                    (logged, certified)
+                };
                 if let Some(fill) = fill {
                     plan.fills.push(fill);
                 }
@@ -344,6 +357,16 @@ mod keeper_kernel {
             plan.round.hold(response, Output::Reply(reply));
         }
         Ok(plan)
+    }
+
+    #[cfg(feature = "testing")]
+    fn without_store(stream: StreamId, logged: Bytes) -> io::Result<Bytes> {
+        let Entry06::Operation(body) = Entry06::decode(logged)? else {
+            return Err(invalid("LKKEEP06 certificate write requires an Accept"));
+        };
+        let (request, _, context) = decode_operation(stream, body)?;
+        // Replay keeps the same kernel request and the decision to omit its store write.
+        encode_operation(stream, &request, None, context).map(Bytes::from)
     }
 
     fn material_damaged(error: &io::Error) -> bool {
@@ -753,6 +776,8 @@ mod keeper_kernel {
                     keeper,
                     key: [1; 32],
                     learner_gaps: HashSet::new(),
+                    #[cfg(feature = "testing")]
+                    outputs: None,
                     sample_idle_once_per_round: false,
                 },
                 |_, _| unreachable!(),

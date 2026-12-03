@@ -32,6 +32,7 @@ use super::media::{Media, Slot};
 use super::options::Options;
 use crate::stream::{
     journal::verify_possession,
+    keeper::engine::KernelKeeper,
     kwire::{Reply, Request, Transport},
     placement::{MemberStatus, due},
     proposer::{
@@ -131,7 +132,7 @@ impl Cluster {
             Err(error) => return Err(error),
         };
         let faults: Arc<Faults> = Arc::default();
-        let backend = Backend::new(&media, tls, &options.principals)?;
+        let backend = Backend::new(&media, tls, &options.principals, faults.clone())?;
         let mut cluster = Self {
             options,
             media,
@@ -640,6 +641,74 @@ impl Cluster {
             self.slots[index].lost = true;
         }
         self.save_routes()
+    }
+
+    /// Append records while withholding this stream's certificate stores until `heal`.
+    pub async fn uncertified_tail(&self, stream: StreamId, records: u64) -> io::Result<Lsn> {
+        let writer = self.journal(HARNESS_WRITER)?;
+        if records == 0 {
+            return writer
+                .head(stream, Mode::Acknowledged)
+                .await
+                .map(|view| view.head)
+                .map_err(other);
+        }
+        self.faults.suppress_store(stream);
+        let epoch = self.next_epoch(stream).await?;
+        let mut last = writer
+            .seal(stream, epoch, Guard::None)
+            .await
+            .map_err(other)?;
+        for _ in 0..records {
+            let at = Lsn(last
+                .0
+                .checked_add(1)
+                .ok_or_else(|| other("stream is full"))?);
+            last = writer
+                .append(stream, epoch, at, vec![Bytes::from_static(b"x")])
+                .await
+                .map_err(other)?;
+        }
+        tokio::time::timeout(RPC_TIMEOUT * 2, async {
+            while self.faults.suppressed_through(stream) < Some(last) {
+                // Publish again under the same ballot after fetching the proof
+                // so the keeper takes the actual certificate store path.
+                if writer.verified_chain(stream).await.is_ok() {
+                    let _ = writer.seal(stream, epoch, Guard::None).await;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| other("the uncertified tail never reached the certificate store"))?;
+        Ok(last)
+    }
+
+    /// Alter the selected keeper's stored signature, preserving its statement.
+    pub async fn forge_certified_head(
+        &mut self,
+        keeper: KeeperId,
+        stream: StreamId,
+    ) -> io::Result<()> {
+        let index = self.index(keeper)?;
+        let running = self.backend.running(keeper);
+        if running {
+            self.stop(keeper).await?;
+        }
+        let slot = &self.slots[index];
+        let forged = KernelKeeper::forge_certified_head(
+            &slot.identity(&self.media),
+            &slot.data(&self.media),
+            keeper,
+            stream,
+        )
+        .await;
+        if running {
+            let restarted = self.restart(keeper).await;
+            forged.and(restarted)
+        } else {
+            forged
+        }
     }
 
     /// Fetch and authenticate the selected survivor's stored cut, even after quorum loss.

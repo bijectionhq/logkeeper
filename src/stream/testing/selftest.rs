@@ -324,7 +324,7 @@ async fn h8_conformance_runs_on_both_cluster_kinds() {
 }
 
 #[tokio::test]
-async fn h9_stored_certificate_survives_restart_after_majority_loss() {
+async fn h9_salvage_stops_at_the_stored_cut_and_rejects_a_persisted_forgery() {
     let mut cluster = kernel::Cluster::in_memory(kernel::Options::new([APP]).seed(9))
         .await
         .unwrap();
@@ -354,6 +354,12 @@ async fn h9_stored_certificate_survives_restart_after_majority_loss() {
     .await
     .expect("the published record should have a stored certificate");
 
+    let original = cluster.stored_certificate(survivor, stream).await.unwrap();
+    assert_eq!(cluster.uncertified_tail(stream, 2).await.unwrap(), Lsn(3));
+    assert_eq!(
+        writer.head(stream, Mode::Acknowledged).await.unwrap().head,
+        Lsn(3)
+    );
     let lost: Vec<_> = cluster
         .keepers()
         .into_iter()
@@ -362,6 +368,10 @@ async fn h9_stored_certificate_survives_restart_after_majority_loss() {
     cluster.lose(&lost).await.unwrap();
     cluster.stop(survivor).await.unwrap();
     cluster.restart(survivor).await.unwrap();
+    assert_eq!(
+        cluster.stored_certificate(survivor, stream).await.unwrap(),
+        original
+    );
     assert_eq!(
         cluster
             .stored_cut(survivor, stream, &proof)
@@ -383,6 +393,16 @@ async fn h9_stored_certificate_survives_restart_after_majority_loss() {
         writer.head(stream, Mode::Acknowledged).await,
         Err(NextError::Unavailable)
     );
+    cluster.stop(survivor).await.unwrap();
+    cluster
+        .forge_certified_head(survivor, stream)
+        .await
+        .unwrap();
+    cluster.restart(survivor).await.unwrap();
+    let forged = cluster.stored_certificate(survivor, stream).await.unwrap();
+    assert_eq!(forged.statement, original.statement);
+    assert_ne!(forged, original);
+    assert!(cluster.stored_cut(survivor, stream, &proof).await.is_err());
     cluster.shutdown().await.unwrap();
 }
 

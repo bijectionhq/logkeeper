@@ -572,6 +572,16 @@ mod kernel_path {
             None
         }
 
+        /// A fixture can withhold an accepted request's certificate store write.
+        #[cfg(feature = "testing")]
+        fn allow_store(
+            &self,
+            _stream: StreamId,
+            _attachment: &crate::stream::kwire::Certified,
+        ) -> bool {
+            true
+        }
+
         /// Freeze the planner's activity view for the ND21 simulation.
         #[cfg(test)]
         fn sample_idle_once_per_round(&self) -> bool {
@@ -615,6 +625,44 @@ mod kernel_path {
             outputs: Arc<dyn Outputs>,
         ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
             Self::open(identity, data, config, outputs, StoreMount::Reopen).await
+        }
+
+        /// Damage the signature on a stopped keeper's stored head and write
+        /// the normal checkpoint. The statement and kernel image stay intact.
+        #[cfg(feature = "testing")]
+        pub(crate) async fn forge_certified_head(
+            identity: &Path,
+            data: &Path,
+            keeper: KeeperId,
+            stream: StreamId,
+        ) -> io::Result<()> {
+            let (mut storage, mut images) = Engine::open(
+                identity,
+                data,
+                keeper,
+                StoreMount::Reopen,
+                load_images,
+                |images, stream, entry| apply_replayed(keeper, images, stream, entry),
+            )
+            .await?;
+            let store = &mut images
+                .get_mut(&stream)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such stored stream"))?
+                .store
+                .certified;
+            let mut proof = store.head().cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no stored certified head")
+            })?;
+            if proof.shares.is_empty() {
+                return Err(invalid("stored certified head has no signatures"));
+            }
+            for share in &mut proof.shares {
+                share.signature[0] ^= 0x80;
+            }
+            store.forge_head(proof);
+            storage
+                .checkpoint(|rows| snapshot_images(&images, rows))
+                .await
         }
 
         async fn open(
@@ -851,6 +899,10 @@ mod kernel_path {
                 };
                 let mut input = round_input(&self.config, now, free);
                 input.learner_gaps = learner_gaps;
+                #[cfg(feature = "testing")]
+                {
+                    input.outputs = Some(Arc::clone(&self.outputs));
+                }
                 #[cfg(test)]
                 {
                     input.sample_idle_once_per_round = self.outputs.sample_idle_once_per_round();
@@ -964,6 +1016,8 @@ mod kernel_path {
             keeper: config.keeper,
             key: config.key,
             learner_gaps: HashSet::new(),
+            #[cfg(feature = "testing")]
+            outputs: None,
             #[cfg(test)]
             sample_idle_once_per_round: false,
         }
@@ -2075,6 +2129,8 @@ mod kernel_tests {
                 keeper: KeeperId(1),
                 key: [1; 32],
                 learner_gaps: Default::default(),
+                #[cfg(feature = "testing")]
+                outputs: None,
                 sample_idle_once_per_round: false,
             },
             |images, request| dispatch(images, request, Arc::new(NoOutputs), &Cache::default()),

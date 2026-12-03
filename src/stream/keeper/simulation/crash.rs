@@ -552,6 +552,8 @@ mod kernel {
                 keeper: KEEPER,
                 key: [1; 32],
                 learner_gaps: Default::default(),
+                #[cfg(feature = "testing")]
+                outputs: None,
                 sample_idle_once_per_round: false,
             },
             |_, _| unreachable!("fixture sends only kernel requests"),
