@@ -6,9 +6,14 @@
 //!   uploads; the others follow after a delay each (the follower rule).
 //! - `recover_point`: AR4, `max(archive cut, max S_k)`.
 //! - `log_cut`: the monotone virtual-log archive cut (`View.archived`).
+//! - `successor_attempt`, `chosen_root`: the root rule (I2 with I7).
+//! - `records_reachable`, `disposal_granted`, `grant_matured`: the
+//!   collector's reachability and horizon (SPEC §5.5, §5.8, `H_arch`).
+
+use std::time::{Duration, SystemTime};
 
 use journal_history::attest::Link as Envelope;
-use journal_history::kernel::{Genesis, Link};
+use journal_history::kernel::{Genesis, Link, LinkKind, authority};
 use journal_history::{Digest, KeeperId, LinkIndex, Lsn, ProofError, StreamId};
 use sha2::{Digest as _, Sha256};
 
@@ -108,6 +113,66 @@ pub fn effective_rank(rank: usize, waited: u32, urgent: bool) -> usize {
 /// suffix above it.
 pub fn recover_point(archive_cut: Lsn, survivors: &[Lsn]) -> Lsn {
     survivors.iter().copied().fold(archive_cut, Lsn::max)
+}
+
+/// I7 on the root: the attempt a creator writes next after `expired`
+/// members of attempt `attempt`'s `n` answered `Join` with `Expired`, or
+/// `None` while no majority has. A majority of `Expired` is final (create
+/// floors only rise), so attempt `attempt` can never commit.
+pub fn successor_attempt(attempt: u32, n: u8, expired: usize) -> Option<u32> {
+    if authority::majority(n, expired) {
+        attempt.checked_add(1)
+    } else {
+        None
+    }
+}
+
+/// I2 with I7 for walkers: given each root attempt and whether a majority of
+/// its members observe its genesis (it is committed), the attempt to start
+/// from. At most one attempt is ever committed; taking the highest also
+/// skips attempts a crashed creator left behind.
+pub fn chosen_root(attempts: impl IntoIterator<Item = (u32, bool)>) -> Option<u32> {
+    attempts
+        .into_iter()
+        .filter(|(_, committed)| *committed)
+        .map(|(attempt, _)| attempt)
+        .max()
+}
+
+/// The archive's live roots, per log (SPEC §2 "GC root", restated for the
+/// cold tier):
+///
+/// - the root attempts and the hint register's value: where every walk
+///   starts;
+/// - from them, every segment's leaves and terminal: the signed history the
+///   verified walk (AR1, AR5) follows (G10);
+/// - the log floor: RTDB's trim bound (K = 2), so every position at or
+///   above it.
+///
+/// A records slice over `(from, to]` is reachable iff it holds a position at
+/// or above the floor. Positions below it were trimmed: no RTDB root,
+/// replay, install or salvage reaches them (T5).
+pub fn records_reachable(to: Lsn, floor: Lsn) -> bool {
+    to >= floor
+}
+
+/// The final deletion grant (SPEC §5.8, CONTRACT §10): a committed
+/// `End{dispose: true}` terminal. Once it is older than `H_arch`, nothing of
+/// the log is reachable.
+pub fn disposal_granted(terminal: Option<&Link>) -> bool {
+    terminal.is_some_and(|link| matches!(link.kind, LinkKind::End { dispose: true }))
+}
+
+/// Allowance for the store's clock against this process's clock when an
+/// object's creation time stands in for a log fact's time.
+pub const CLOCK_MARGIN: Duration = Duration::from_secs(300);
+
+/// Whether a grant evidenced by an object created at `created` (store clock)
+/// is older than `horizon` at `now` (local clock). The evidence is created
+/// only after the grant commits, so its age never overstates the grant's.
+pub fn grant_matured(created: SystemTime, now: SystemTime, horizon: Duration) -> bool {
+    now.duration_since(created)
+        .is_ok_and(|age| age >= horizon.saturating_add(CLOCK_MARGIN))
 }
 
 /// One segment's contribution to the virtual-log archive cut.

@@ -1,12 +1,23 @@
 //! The object-store port (`docs/endgame/IMPLEMENTATION.md` §4.4).
 //!
 //! Every archive object is created once with `If-None-Match: *` (EA6) and
-//! never overwritten. Only `records` slices and collected hints are deleted.
+//! never overwritten (P2, L2). This module and `s3.rs` are the only P2
+//! writer modules of the archive (R3). The hint register (`register.rs`) is
+//! built on create-only puts too, so no archive object needs a
+//! provider-version put.
+//!
+//! Deletes are the collector's alone (`collector.rs`, R5): trimmed records
+//! slices and dominated hint versions after `H_arch`, and every object of a
+//! log whose `End{dispose: true}` grant is older than `H_arch`.
+//!
 //! A store never decides anything: absent, slow or squatted objects cost
 //! time; byte comparison or certificate verification decides what counts.
+//! The one store fact the collector reads is an object's creation time,
+//! which only ever delays a delete (a re-created object is younger).
 
 use std::collections::BTreeMap;
 use std::io;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use journal_contract::BoxFuture;
@@ -43,8 +54,11 @@ pub trait ObjectStore: Send + Sync {
             Ok(keys)
         })
     }
-    /// Deletes `key`. Absent keys are not an error. Used only on `records`
-    /// slices and collected hints.
+    /// When the object under `key` was created, by the store's clock, or
+    /// `None` if it does not exist.
+    fn created(&self, key: &str) -> BoxFuture<'_, io::Result<Option<SystemTime>>>;
+    /// Deletes `key`. Absent keys are not an error. Called only by the
+    /// collector.
     fn delete(&self, key: &str) -> BoxFuture<'_, io::Result<()>>;
 }
 
@@ -52,7 +66,7 @@ pub trait ObjectStore: Send + Sync {
 /// tests and single-process deployments.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    objects: Mutex<BTreeMap<String, Bytes>>,
+    objects: Mutex<BTreeMap<String, (Bytes, SystemTime)>>,
 }
 
 impl MemoryStore {
@@ -78,14 +92,19 @@ impl ObjectStore for MemoryStore {
             if objects.contains_key(&key) {
                 return Ok(Put::Exists);
             }
-            objects.insert(key, bytes);
+            objects.insert(key, (bytes, SystemTime::now()));
             Ok(Put::Created)
         })
     }
 
     fn get(&self, key: &str) -> BoxFuture<'_, io::Result<Option<Bytes>>> {
         let key = key.to_owned();
-        Box::pin(async move { Ok(self.objects.lock().get(&key).cloned()) })
+        Box::pin(async move { Ok(self.objects.lock().get(&key).map(|(bytes, _)| bytes.clone())) })
+    }
+
+    fn created(&self, key: &str) -> BoxFuture<'_, io::Result<Option<SystemTime>>> {
+        let key = key.to_owned();
+        Box::pin(async move { Ok(self.objects.lock().get(&key).map(|(_, at)| *at)) })
     }
 
     fn list(&self, prefix: &str) -> BoxFuture<'_, io::Result<Vec<String>>> {

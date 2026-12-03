@@ -1,7 +1,12 @@
 //! The uploader and the confirm step (annex 2 §2.7, EA3′, D8).
 //!
 //! Per hosted segment, one pass:
-//! 1. **Hint.** A successor holding a committed entry creates its hint.
+//! 0. **Disposed logs.** Nothing is written for a log whose archive the
+//!    collector disposed (`collector.rs`): on first sight of a segment whose
+//!    committed terminal is `End{dispose: true}`, a log with no root attempt
+//!    left is taken as disposed.
+//! 1. **Hint.** A successor holding a committed entry advances the log's
+//!    hint register (`register.rs`); keepers are its only writer (R6).
 //! 2. **Confirm.** Slices already in the archive that start at the confirmed
 //!    cut are read and compared with this keeper's own committed bytes;
 //!    any matching object counts, whoever uploaded it (CS-F4).
@@ -34,8 +39,8 @@ use super::object::{
     encode_terminal, leaves_content, records_content, terminal_content,
 };
 use super::plan::{
-    CommittedView, MAX_SLICE_BYTES, effective_rank, envelopes, may_upload, slice_links,
-    terminal_links, upload_rank,
+    CommittedView, MAX_SLICE_BYTES, disposal_granted, effective_rank, envelopes, may_upload,
+    slice_links, terminal_links, upload_rank,
 };
 use super::store::Put;
 use super::{Archive, Upload, invalid};
@@ -84,23 +89,38 @@ impl Archive {
         let log = view.genesis.log_id();
         let me = self.me()?;
         let start = view.base.max(view.forgotten);
-        let upload = {
+        let (upload, fresh) = {
             let mut state = self.state.lock();
+            let fresh = !state.uploads.contains_key(&segment);
             let upload = state.uploads.entry(segment).or_insert_with(|| Upload {
                 confirmed: start,
                 terminal: false,
                 hinted: false,
                 waiting: None,
-                collected: Lsn(0),
             });
             // A forget below the cut implies it was confirmed (forget_leaves
             // requires it), including across a restart.
             upload.confirmed = upload.confirmed.max(start);
-            upload.clone()
+            (upload.clone(), fresh)
         };
 
+        // A disposed log's archive stays gone. The collector deletes root
+        // attempts before the `End` terminal, so on first sight (after a
+        // restart, say) no root attempt means a disposal at least reached
+        // its last steps.
+        if self.disposed(log) {
+            return Ok(Some(upload.confirmed));
+        }
+        if fresh
+            && disposal_granted(view.terminal.as_ref())
+            && self.root_attempts(log).await?.is_empty()
+        {
+            self.mark_disposed(log);
+            return Ok(Some(upload.confirmed));
+        }
+
         if view.genesis.prev.is_some() && view.witnessed() && !upload.hinted {
-            self.create_hint(log, &view.genesis).await?;
+            self.advance_hint(log, &view.genesis).await?;
             self.update(segment, |upload| upload.hinted = true);
         }
 
@@ -189,7 +209,9 @@ impl Archive {
             .await?;
         let mut names: Vec<_> = keys
             .iter()
-            .filter_map(|key| parse_slice(&prefix, key).map(|name| (name, key)))
+            .filter_map(|key| {
+                parse_slice(log, segment, SliceKind::Leaves, key).map(|name| (name, key))
+            })
             .filter(|(name, _)| name.to <= view.cut)
             .collect();
         // Longest jump first among slices starting at the cut.
@@ -252,14 +274,15 @@ impl Archive {
             .store
             .list_after(&prefix, &slice_cursor(log, segment, SliceKind::Records, from))
             .await?;
+        // Records slices are log-wide, in position order: stop past `from`.
         for key in &keys {
-            let Some(name) = parse_slice(&prefix, key) else {
+            let Some(name) = parse_slice(log, segment, SliceKind::Records, key) else {
                 continue;
             };
             if name.from > from {
                 break;
             }
-            if name.from != from || name.to != to {
+            if name.segment != segment || name.from != from || name.to != to {
                 continue;
             }
             if let Some(bytes) = self.store.get(key).await?
@@ -406,7 +429,7 @@ impl Archive {
 
 fn is_terminal(link: &Envelope) -> bool {
     use journal_history::kernel::LinkKind;
-    matches!(link.entry.kind, LinkKind::Extend { .. } | LinkKind::End)
+    matches!(link.entry.kind, LinkKind::Extend { .. } | LinkKind::End { .. })
 }
 
 /// The highest stored certificate in `(from, to]` for `segment`.

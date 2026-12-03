@@ -151,6 +151,8 @@ pub struct VerifiedTerminal {
     at: Lsn,
     epoch: u64,
     next: Option<Genesis>,
+    /// `End{dispose}`; `false` for an `Extend`.
+    dispose: bool,
     certificate: Certificate,
 }
 
@@ -176,6 +178,11 @@ impl VerifiedTerminal {
 
     pub fn ended(&self) -> bool {
         self.next.is_none()
+    }
+
+    /// The terminal is `End{dispose: true}`: the log's final deletion grant.
+    pub fn disposes(&self) -> bool {
+        self.next.is_none() && self.dispose
     }
 
     pub fn certificate(&self) -> &Certificate {
@@ -301,11 +308,14 @@ impl Archive {
         let mut out: Vec<(Lsn, Bytes)> = Vec::new();
         let mut next = from;
         // A slice holding `next` starts below it: scan from the base.
+        // Records slices are log-wide; this segment's are those it names.
         let keys = self.store.list(&prefix).await?;
         let mut names: Vec<_> = keys
             .iter()
-            .filter_map(|key| parse_slice(&prefix, key).map(|name| (name, key)))
-            .filter(|(name, _)| name.to >= from)
+            .filter_map(|key| {
+                parse_slice(log, segment, SliceKind::Records, key).map(|name| (name, key))
+            })
+            .filter(|(name, _)| name.segment == segment && name.to >= from)
             .collect();
         names.sort_by(|(a, _), (b, _)| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
         for (name, key) in names {
@@ -348,6 +358,18 @@ impl Archive {
         log: StreamId,
         segment: &Genesis,
     ) -> io::Result<Option<VerifiedTerminal>> {
+        Ok(self
+            .find_terminal(log, segment)
+            .await?
+            .map(|(_, terminal)| terminal))
+    }
+
+    /// The first terminal object of `segment` that verifies, with its key.
+    pub(super) async fn find_terminal(
+        &self,
+        log: StreamId,
+        segment: &Genesis,
+    ) -> io::Result<Option<(String, VerifiedTerminal)>> {
         let id = segment
             .stream_id()
             .map_err(|_| invalid("unencodable genesis"))?;
@@ -367,7 +389,7 @@ impl Archive {
             if let Some(terminal) =
                 verify_terminal(segment, id, object.at, &object.links, &object.certificate)
             {
-                return Ok(Some(terminal));
+                return Ok(Some((key, terminal)));
             }
         }
         Ok(None)
@@ -456,7 +478,9 @@ impl Archive {
             .await?;
         let mut names: Vec<_> = keys
             .iter()
-            .filter_map(|key| parse_slice(&prefix, key).map(|name| (name, key)))
+            .filter_map(|key| {
+                parse_slice(log, segment, SliceKind::Leaves, key).map(|name| (name, key))
+            })
             .collect();
         names.sort_by(|(a, _), (b, _)| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
         loop {
@@ -514,21 +538,23 @@ fn verify_terminal(
     }
     let terminal = links
         .iter()
-        .find(|link| matches!(link.entry.kind, LinkKind::Extend { .. } | LinkKind::End))?;
-    let next = match &terminal.entry.kind {
+        .find(|link| matches!(link.entry.kind, LinkKind::Extend { .. } | LinkKind::End { .. }))?;
+    let (next, dispose) = match &terminal.entry.kind {
         LinkKind::Extend { next } => {
             if !authority::extend_ok(genesis, segment, &terminal.entry, next) {
                 return None;
             }
-            Some((**next).clone())
+            (Some((**next).clone()), false)
         }
-        _ => None,
+        LinkKind::End { dispose } => (None, *dispose),
+        LinkKind::Seal { .. } => return None,
     };
     Some(VerifiedTerminal {
         segment,
         at,
         epoch: terminal.entry.epoch,
         next,
+        dispose,
         certificate: certificate.clone(),
     })
 }

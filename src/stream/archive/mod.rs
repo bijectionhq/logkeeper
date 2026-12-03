@@ -9,56 +9,74 @@
 //!   archived content with its own committed bytes (EA3′, X1: no signature
 //!   check in the keeper). The confirmed cut per segment is monotone and
 //!   feeds `ForgetFacts::{archived, archived_terminal}`. A member of a
-//!   successor segment creates the segment's create-only hint once it holds
-//!   a committed entry (J5).
-//! - **Hints and root** (`hint.rs`). `root` decides the log's first segment
-//!   create-only (I2); `hints/<base>-<seg>` are listed in descending base by
-//!   the chain walker. Hints are untrusted: the walker witnesses them.
+//!   successor segment advances the log's hint register once its segment
+//!   holds a committed entry (J5).
+//! - **Root** (`root.rs`). Create-only attempts `root/<attempt>` decide the
+//!   log's first segment (I2); a creator moves to the next attempt only
+//!   after a majority of the current one's members answer `Expired` (I7),
+//!   and walkers start from the highest committed attempt.
+//! - **Hint register** (`register.rs`). The archive `hint` is a P4 register
+//!   object (SPEC P4, OD-SP21 pattern): create-only versions named by their
+//!   value, read as the greatest valid version, monotone per process. Keepers
+//!   are its only writer. Hints are inert (T2): the walker witnesses them.
 //! - **Reader** (`reader.rs`, for repair, restore, forgetting and the
 //!   session's archive cut). It trusts no archive byte: slices verify by
 //!   content tag, link chaining, Merkle root and a `Committed` certificate
 //!   under the segment's members (AR1); terminals verify as AR5
 //!   (`VerifiedTerminal`, `locate_from_archive`).
-//! - **Collector** (`collector.rs`). The retention law: `records` slices go
-//!   once wholly below the log floor; hints once a later hint is below the
-//!   floor; leaves, terminals and the root stay with the log (G10).
+//! - **Collector** (`collector.rs`, LK's archive collector, R5). Deletes an
+//!   object only once it is unreachable from every live root of its log and
+//!   `H_arch` has passed: trimmed `records` slices and dominated hint
+//!   versions of live logs, and the whole archive of a log whose
+//!   `End{dispose: true}` grant is older than `H_arch` (SPEC §5.8).
 
 mod collector;
 mod frontier;
-mod hint;
 mod names;
 mod object;
 mod plan;
 mod reader;
+mod register;
+mod root;
 #[cfg(feature = "s3")]
 mod s3;
 mod store;
 mod uploader;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use journal_history::{KeeperId, Lsn, StreamId};
 use parking_lot::Mutex;
 
+pub use collector::Collection;
 pub use names::{
-    SliceKind, SliceName, content_tag, hint_name, log_prefix, root_name, segment_prefix,
-    slice_name, terminal_name,
+    SliceKind, SliceName, content_tag, hint_name, hint_prefix, log_prefix, records_prefix,
+    root_name, root_prefix, segment_prefix, slice_name, terminal_name,
 };
 pub use plan::{
-    CommittedView, MAX_SLICE_BYTES, MAX_SLICE_RECORDS, SegmentCut, effective_rank, envelopes,
-    log_cut, may_upload, recover_point, upload_rank,
+    CLOCK_MARGIN, CommittedView, MAX_SLICE_BYTES, MAX_SLICE_RECORDS, SegmentCut, chosen_root,
+    disposal_granted, effective_rank, envelopes, grant_matured, log_cut, may_upload,
+    records_reachable, recover_point, successor_attempt, upload_rank,
 };
 pub use reader::{Located, VerifiedSnapshot, VerifiedTerminal};
+pub use register::HintWrite;
 #[cfg(feature = "s3")]
 pub use s3::S3Store;
 pub use store::{MemoryStore, ObjectStore, Put};
 
+use collector::Horizon;
 use reader::Cursor;
+use register::HintValue;
 
-/// Archive tuning. Liveness only: no value here affects what is confirmed.
+/// `H_arch`'s default: a week. It must be at least RTDB's deletion and
+/// erasure horizon (SPEC §7).
+pub const DEFAULT_HORIZON: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Archive tuning. No value here affects what is confirmed; `horizon` only
+/// delays deletes.
 #[derive(Clone, Debug)]
 pub struct ArchiveConfig {
     /// A member of rendezvous rank `r` uploads a slice once `r` of these
@@ -66,6 +84,10 @@ pub struct ArchiveConfig {
     pub follower_delay: Duration,
     /// Segments processed concurrently by one `run_uploads` pass.
     pub parallel: usize,
+    /// `H_arch`: how long an object stays after it became unreachable, and
+    /// how old an `End{dispose: true}` grant must be before the log's archive
+    /// goes (SPEC §5.8, §7).
+    pub horizon: Duration,
 }
 
 impl Default for ArchiveConfig {
@@ -73,6 +95,7 @@ impl Default for ArchiveConfig {
         Self {
             follower_delay: Duration::from_secs(2),
             parallel: 16,
+            horizon: DEFAULT_HORIZON,
         }
     }
 }
@@ -95,6 +118,19 @@ struct State {
     cursors: HashMap<StreamId, Cursor>,
     /// Reader side: the monotone archive cut per virtual log.
     log_cuts: HashMap<StreamId, Lsn>,
+    /// Per log: the hint register's value as last read (monotone).
+    hints: HashMap<StreamId, HintValue>,
+    /// Collector, per log: the register value whose lower versions are gone.
+    hints_collected: HashMap<StreamId, (Lsn, StreamId)>,
+    /// Collector, per log: floors observed, for `H_arch`.
+    horizons: HashMap<StreamId, Horizon>,
+    /// Collector, per log: records slices wholly below this are gone.
+    collected: HashMap<StreamId, Lsn>,
+    /// Collector, per log: creation time of the archived `End{dispose: true}`
+    /// terminal, the grant's age bound.
+    grants: HashMap<StreamId, SystemTime>,
+    /// Logs whose archive this process saw disposed.
+    disposed: HashSet<StreamId>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,8 +144,6 @@ struct Upload {
     hinted: bool,
     /// The slice start this member is waiting on as a follower, and since when.
     waiting: Option<(Lsn, Instant)>,
-    /// `records` slices ending below this were collected.
-    collected: Lsn,
 }
 
 impl Archive {
@@ -123,7 +157,9 @@ impl Archive {
         }
     }
 
-    /// A read-only archive: hints, root, verified reads and archive cuts.
+    /// A read-only archive: the hint register, root attempts, verified reads
+    /// and archive cuts. It never writes the register (keepers do) and never
+    /// deletes.
     pub fn reader(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,

@@ -1,9 +1,10 @@
 //! The S3 implementation of [`ObjectStore`] (bucket `logkeeper-archive-<region>`,
 //! OS-L4). Create-only puts use `If-None-Match: *`; the bucket policy denies
 //! any `PutObject` without it, so no role can overwrite an archive object.
+//! Only keepers may delete (the collector runs in the keeper, R5).
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
@@ -114,6 +115,30 @@ impl ObjectStore for S3Store {
         after: &'a str,
     ) -> BoxFuture<'a, io::Result<Vec<String>>> {
         Box::pin(async move { self.list_from(prefix, Some(after)).await })
+    }
+
+    fn created(&self, key: &str) -> BoxFuture<'_, io::Result<Option<SystemTime>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            match self
+                .client
+                .head_object()
+                .bucket(&self.bucket)
+                .key(&key)
+                .send()
+                .await
+            {
+                // Objects are never overwritten, so `Last-Modified` is the
+                // creation time.
+                Ok(output) => match output.last_modified() {
+                    Some(at) => SystemTime::try_from(*at).map(Some).map_err(other),
+                    None => Err(io::Error::other("object without Last-Modified")),
+                },
+                Err(SdkError::ServiceError(service)) if service.err().is_not_found() => Ok(None),
+                Err(error) if status(&error) == Some(404) => Ok(None),
+                Err(error) => Err(other(error)),
+            }
+        })
     }
 
     fn delete(&self, key: &str) -> BoxFuture<'_, io::Result<()>> {
