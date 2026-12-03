@@ -196,12 +196,14 @@ is no compatibility path.
       Lost { genesis: Box<SegmentGenesis>, certificate, evidence, durable: Option<DurableRoot> }, // declared loss: minority certificate + LossEvidence; through = durable.through, else base − 1
       Reroot { prev: RootPrev },               // Cold → Cold: ≥ 1 leaf folded on prev
       Fork { parent: DbRef, from: ForkFrom, cap: Lsn }, // a fork child: no leaves; through = cap ≤ from's through
+      Flush(Box<FlushBasis>),                  // a flush root's own basis, stored in every flush root object
   }
   struct RootPrev { root: [u8; 32] /* root_digest(R) */, through, chain, basis: RootBasis, leaves: Vec<Digest32> }
   enum ForkFrom {
       Root(Box<RootPrev>),                    // a root Logkeeper already checked (parked, ended, a link's)
       Flush { durable: DurableRoot, segment: Box<SegmentGenesis>, walk: Vec<SegmentGenesis>, prior: Option<Box<RootPrev>> }, // an awake parent's flush root F
   }
+  struct FlushBasis { segment: Box<SegmentGenesis>, seal: BatchSeal /* durable context */, walk: Vec<SegmentGenesis>, prior: Option<Box<RootPrev>> }
   struct DurableRoot { root: [u8; 32] /* root_digest */, through: Lsn, chain: Digest32, seal: BatchSeal, last_masking: Lsn }
   ```
 
@@ -400,7 +402,7 @@ effect), `Corrupted`.
   with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
-  JSONL (header `{"version":12}`, one `Call` per line), and checks it
+  JSONL (header `{"version":13}`, one `Call` per line), and checks it
   (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
   `contract/replay` (`contract-check`) checks an export from stdin.
 
@@ -491,7 +493,10 @@ walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Uncommitted` (the
 head's own segment, `p` above `seal.commit` and no quorum certificate
 reaching it), `Basis`, `Fence`, `NoAnchor`, `ForkParent` (a fork's parent
 root is not the one it states, or more than `D_FORK` forks),
-`RootUnavailable` (an inherited record and no fetchable parent root).
+`RootUnavailable` (an inherited record and no fetchable parent root),
+`HistoryWindow` (the record is below the caller's read floor),
+`ChainTooLong` (more than 16 checkpoint roots in one database below a
+flush root).
 
 **Inherited records (forks).** A fork child's root basis is
 `Fork{parent, from, cap}`: `from` is `Root(RootPrev{root, through, chain,
@@ -506,8 +511,24 @@ For `Flush`, `F` is proved by the writer's seal; when the caller's
 `RootFetch` returns `F`, its `FetchedRoot.db` must be the parent and its
 bytes digest, `through` and chain `F`'s (`ForkParent`); without it, the
 seal alone proves `F`. The verifier then goes on into `prior`'s basis when
-it covers `p` (a walk that ended at a checkpoint names no prior root, so
-the parent's own forks below it are not followed). `proof.verify_with(&db, &head, verifier, roots)` verifies it: the
+it covers `p`. **Proofs do not stop at a checkpoint:** where a flush
+continuity ends at a checkpoint (`prior: None`) and the record belongs to
+an older database, the verifier fetches the checkpoint root through
+`RootFetch` (its database, digest, `through` and chain the checkpoint's)
+and continues from the basis the root object stores. **Every flush root
+stores its own basis**, `RootBasis::Flush(FlushBasis{segment, seal, walk,
+prior})`: the flushing Hot segment's genesis, the writer's durable seal at
+the root's `through`, and the continuity to the nearest checked root (a
+`Predecessor::Root` equal to `prior`, or the nearest checkpoint); it
+checks like `ForkFrom::Flush` without a root digest, so the object can
+hold it. RTDB writes it into every flush root, and `FetchedRoot.basis`
+returns it; its segment must be the checkpoint's. The descent goes on
+into its `prior` (a segment predecessor root, a fork parent, a re-root)
+or the next checkpoint root, at most `D_FORK = 8` forks and 16 checkpoint
+roots per database. A record of the database whose flush root the chain
+reaches needs nothing below the checkpoint. `proof.verify_with(&db, &head,
+verifier, roots, floor)` verifies it, refusing a record below the
+caller's `read_floor` (`HistoryWindow`): the
 caller supplies `roots: &dyn RootFetch`, which fetches the parent's
 immutable root object by digest and decodes its `through`, chain and basis
 (roots are RTDB's format). The verifier checks `FetchedRoot.db` is the parent, `root_digest(bytes)` is the

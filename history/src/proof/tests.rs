@@ -841,7 +841,7 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
     let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
     proof.steps.extend(s2.rest(4));
     let roots = Roots([(root_digest(b"parent-root"), parent_root.clone())].into());
-    assert!(proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &roots).is_ok());
+    assert!(proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &roots, Lsn(0)).is_ok());
     // Without the hook the parent root is unavailable.
     assert_eq!(
         proof.verify(&child, &head(fork(s2.chain(5))), ids()),
@@ -861,7 +861,7 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
         .into(),
     );
     assert_eq!(
-        proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &lying),
+        proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &lying, Lsn(0)),
         Err(ProofError::ForkParent)
     );
     // Bytes that do not digest to the named root.
@@ -877,7 +877,7 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
         .into(),
     );
     assert_eq!(
-        proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &swapped),
+        proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &swapped, Lsn(0)),
         Err(ProofError::ForkParent)
     );
     // A chain of forks deeper than D_FORK is refused; D_FORK deep is not.
@@ -911,10 +911,10 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
         (basis, Roots(map))
     };
     let (deep, roots) = nested(D_FORK);
-    assert!(proof.verify_with(&child, &head(deep), ids(), &roots).is_ok());
+    assert!(proof.verify_with(&child, &head(deep), ids(), &roots, Lsn(0)).is_ok());
     let (deeper, roots) = nested(D_FORK + 1);
     assert_eq!(
-        proof.verify_with(&child, &head(deeper), ids(), &roots),
+        proof.verify_with(&child, &head(deeper), ids(), &roots, Lsn(0)),
         Err(ProofError::ForkParent)
     );
 }
@@ -959,17 +959,17 @@ fn an_inherited_record_above_the_cap_is_refused() {
     // At the cap: its chain reaches the parent root at 5.
     let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
     proof.steps.extend(s2.rest(4));
-    assert!(proof.verify_with(&child, &head, ids(), &roots).is_ok());
+    assert!(proof.verify_with(&child, &head, ids(), &roots, Lsn(0)).is_ok());
     // Stopping at the child's cap does not reach the parent root.
     let short = s2.proof(4, 4, vec![], Anchor::Root);
     assert_eq!(
-        short.verify_with(&child, &head, ids(), &roots),
+        short.verify_with(&child, &head, ids(), &roots, Lsn(0)),
         Err(ProofError::Chain)
     );
     // Above the cap: not inherited.
     let above = s2.proof(5, 5, vec![], Anchor::Root);
     assert_eq!(
-        above.verify_with(&child, &head, ids(), &roots),
+        above.verify_with(&child, &head, ids(), &roots, Lsn(0)),
         Err(ProofError::BeyondEnd)
     );
 }
@@ -1052,13 +1052,13 @@ fn a_fork_from_an_awake_parents_flush_root() {
             .into(),
         )
     };
-    assert!(proof.verify_with(&child, &head, ids(), &fetched(db())).is_ok());
+    assert!(proof.verify_with(&child, &head, ids(), &fetched(db()), Lsn(0)).is_ok());
     let elsewhere = DbRef {
         db: DbId(77),
         ..db()
     };
     assert_eq!(
-        proof.verify_with(&child, &head, ids(), &fetched(elsewhere.clone())),
+        proof.verify_with(&child, &head, ids(), &fetched(elsewhere.clone()), Lsn(0)),
         Err(ProofError::ForkParent)
     );
     // Forged entries.
@@ -1107,4 +1107,176 @@ fn a_fork_from_an_awake_parents_flush_root() {
         Err(LogError::InvalidBasis),
         "a segment of another database"
     );
+}
+
+/// Fetches roots by database and digest.
+struct DbRoots(std::collections::HashMap<(DbRef, [u8; 32]), FetchedRoot>);
+
+impl RootFetch for DbRoots {
+    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        self.0.get(&(parent.clone(), *digest)).cloned()
+    }
+}
+
+/// Proofs do not stop at a checkpoint. G parks at 3; P forks G at cap 2,
+/// wakes into p1 (records 3, 4), flushes a checkpoint root at 4 (its object
+/// stores a `FlushBasis`), seals into p2 with that checkpoint, and flushes
+/// F at 6; C forks P from F (a `ForkFrom::Flush` whose continuity ends at
+/// the checkpoint). G's record at 2 verifies for C: the descent fetches the
+/// checkpoint root, continues from its stored basis to P's fork of G, and
+/// reaches G's root. Below the caller's read floor it is `HistoryWindow`.
+#[test]
+fn a_grandparent_record_verifies_through_a_checkpointed_flush_fork() {
+    use journal_contract::next::log::{Checkpoint, DurableRoot, FlushBasis, RootPrev};
+    let named = |n| DbRef {
+        db: DbId(n),
+        ..db()
+    };
+    let (g, p, c) = (named(1), named(2), named(3));
+    let mut g1 = Seg::new(1, 1, root_pred(0, EMPTY_CHAIN, RootBasis::Empty));
+    g1.genesis.db = g.clone();
+    g1.records = vec![rec(b"a"), rec(b"b"), rec(b"c")];
+    let g_root = RootPrev {
+        root: root_digest(b"G-root"),
+        through: Lsn(3),
+        chain: g1.chain(3),
+        basis: g1.basis_at(3),
+        leaves: Vec::new(),
+    };
+    let p_fork = RootBasis::Fork {
+        parent: g.clone(),
+        from: ForkFrom::Root(Box::new(g_root.clone())),
+        cap: Lsn(2),
+    };
+    let p_root = RootPrev {
+        root: root_digest(b"P-root"),
+        through: Lsn(2),
+        chain: g1.chain(2),
+        basis: p_fork.clone(),
+        leaves: Vec::new(),
+    };
+    let mut p1 = Seg::new(
+        2,
+        3,
+        Predecessor::Root {
+            digest: p_root.root,
+            through: p_root.through,
+            chain: p_root.chain,
+            basis: p_fork.clone(),
+        },
+    );
+    p1.genesis.db = p.clone();
+    p1.records = vec![rec(b"d"), rec(b"e")];
+    let checkpoint = DurableRoot {
+        root: root_digest(b"P-flush-4"),
+        through: Lsn(4),
+        chain: p1.chain(4),
+        seal: p1.durable(&p1.signer, 4),
+        last_masking: Lsn(0),
+    };
+    let mut p2 = Seg::new(
+        3,
+        5,
+        Predecessor::Segment {
+            id: p1.id(),
+            base: Lsn(3),
+            end: Lsn(4),
+            members: p1.genesis.members.clone(),
+            chain: p1.chain(4),
+            seal: Some(p1.seal(4)),
+            fence: p1.fence_at(4),
+            checkpoint: Some(Box::new(Checkpoint::of(checkpoint, &p1.genesis))),
+        },
+    );
+    p2.genesis.db = p.clone();
+    p2.records = vec![rec(b"f"), rec(b"g")];
+    assert!(p2.genesis.well_formed());
+    let f = DurableRoot {
+        root: root_digest(b"F"),
+        through: Lsn(6),
+        chain: p2.chain(6),
+        seal: p2.durable(&p2.signer, 6),
+        last_masking: Lsn(0),
+    };
+    let head = Head::Cold {
+        root: Bytes::from_static(b"C-root"),
+        through: Lsn(6),
+        chain: f.chain,
+        basis: RootBasis::Fork {
+            parent: p.clone(),
+            from: ForkFrom::Flush {
+                durable: f,
+                segment: Box::new(p2.genesis.clone()),
+                walk: Vec::new(),
+                prior: None,
+            },
+            cap: Lsn(6),
+        },
+        last_masking: Lsn(0),
+    };
+    assert_eq!(head.check_basis(ids()), Ok(()));
+    // The checkpoint root's object stores its FlushBasis.
+    let flush_basis = |seal| {
+        RootBasis::Flush(Box::new(FlushBasis {
+            segment: Box::new(p1.genesis.clone()),
+            seal,
+            walk: Vec::new(),
+            prior: Some(Box::new(p_root.clone())),
+        }))
+    };
+    let roots = |checkpoint_basis: RootBasis| {
+        DbRoots(
+            [
+                (
+                    (g.clone(), g_root.root),
+                    FetchedRoot {
+                        bytes: Bytes::from_static(b"G-root"),
+                        db: g.clone(),
+                        through: Lsn(3),
+                        chain: g1.chain(3),
+                        basis: g1.basis_at(3),
+                    },
+                ),
+                (
+                    (p.clone(), checkpoint.root),
+                    FetchedRoot {
+                        bytes: Bytes::from_static(b"P-flush-4"),
+                        db: p.clone(),
+                        through: Lsn(4),
+                        chain: p1.chain(4),
+                        basis: checkpoint_basis,
+                    },
+                ),
+            ]
+            .into(),
+        )
+    };
+    let good = roots(flush_basis(checkpoint.seal));
+    assert_eq!(flush_basis(checkpoint.seal).check(Lsn(4), &p1.chain(4), ids()), Ok(()));
+    // G's record at 2, its chain to G's root at 3.
+    let inherited = g1.proof(2, 3, vec![], Anchor::Root);
+    assert!(inherited.verify_with(&c, &head, ids(), &good, Lsn(1)).is_ok());
+    assert!(inherited.verify_with(&c, &head, ids(), &good, Lsn(2)).is_ok());
+    assert_eq!(
+        inherited.verify_with(&c, &head, ids(), &good, Lsn(3)),
+        Err(ProofError::HistoryWindow),
+        "below the read floor"
+    );
+    assert_eq!(
+        inherited.verify_with(&c, &head, ids(), &NoRoots, Lsn(0)),
+        Err(ProofError::RootUnavailable),
+        "the checkpoint root cannot be fetched"
+    );
+    // A checkpoint root whose stored basis does not hold.
+    let forged = roots(flush_basis(p1.durable(&Signer::from_seed(&[99; 32]), 4)));
+    assert_eq!(
+        inherited.verify_with(&c, &head, ids(), &forged, Lsn(0)),
+        Err(ProofError::Basis)
+    );
+    // P's own record at 3 needs nothing below the checkpoint: its chain
+    // crosses into p2 and reaches F.
+    let mut own = p1.proof(3, 4, vec![], Anchor::Root);
+    own.steps.push(Step::Genesis(Box::new(p2.genesis.clone())));
+    own.steps.extend(leaf_steps(&p2.records));
+    assert!(own.verify_with(&c, &head, ids(), &NoRoots, Lsn(0)).is_ok());
 }

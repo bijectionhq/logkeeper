@@ -18,9 +18,10 @@ use super::keeper::{
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xFD for the
-/// durable-context format (a checkpoint's seal is under
-/// `"logkeeper/durable/v1\0"`). 0xFC (the checkpoint format: a segment
+/// The first byte of every segment wire body and WAL event: 0xFE for the
+/// flush-basis format (a `RootBasis::Flush`, tag 5, names a flush root's
+/// segment, durable seal and continuity). 0xFD (the durable-context format:
+/// a checkpoint's seal is under `"logkeeper/durable/v1\0"`), 0xFC (the checkpoint format: a segment
 /// link carries an optional `Checkpoint`; a segment id is derived from its
 /// key and genesis digest), 0xFB (the
 /// fork-cap format: a `RootBasis::Fork` carries its `cap`), 0xFA (the
@@ -39,7 +40,7 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xFD;
+pub const VERSION: u8 = 0xFE;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;

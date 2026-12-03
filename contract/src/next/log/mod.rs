@@ -37,7 +37,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 11;
+pub const LOG_FORMAT: u16 = 12;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -227,7 +227,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v15\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v16\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -988,12 +988,214 @@ pub enum RootBasis {
         from: ForkFrom,
         cap: Lsn,
     },
+    /// A flush root's own basis ([`FlushBasis`]): what RTDB stores in each
+    /// flush root object, so a proof can continue below a checkpoint.
+    Flush(Box<FlushBasis>),
 }
 
 /// Most `Predecessor::Segment` links a [`ForkFrom::Flush`] continuity walk
 /// follows from the flushing segment to its prior root: the bound of
 /// successor floors' walks. Past it, `ChainTooLong`.
 pub const MAX_FORK_WALK: usize = 16;
+
+/// The continuity of a flushing segment of database `db` with its nearest
+/// checked root (a [`ForkFrom::Flush`]'s, a [`FlushBasis`]'s): following
+/// `Predecessor::Segment` links from `segment` (each link's quorum
+/// certificate admitting its `end` and chain; `walk` holds the older
+/// geneses, newest first, each of `db`), to the nearest link carrying a
+/// [`Checkpoint`] (`prior` is then `None`) or a `Predecessor::Root` equal
+/// to `prior` (which carries no leaves and checks on its own basis). At
+/// most [`MAX_FORK_WALK`] links (`ChainTooLong`); `InvalidBasis` on any
+/// mismatch, `InvalidFence` for a link certificate.
+fn flush_continues(
+    db: &DbRef,
+    segment: &SegmentGenesis,
+    walk: &[SegmentGenesis],
+    prior: Option<&RootPrev>,
+    verifier: &dyn IdentityVerifier,
+) -> LogResult<()> {
+    let parent = db;
+    if walk.len() > MAX_FORK_WALK {
+        return Err(LogError::chain_too_long(walk.len()));
+    }
+    if segment.db != *parent
+        || !segment.well_formed()
+        || prior.as_ref().is_some_and(|p| !p.leaves.is_empty())
+    {
+        return Err(LogError::InvalidBasis);
+    }
+    let mut current: &SegmentGenesis = segment;
+    let mut links = 0;
+    loop {
+        match &current.predecessor {
+            Predecessor::Root {
+                digest,
+                through,
+                chain,
+                basis,
+            } => {
+                let Some(prior) = prior else {
+                    return Err(LogError::InvalidBasis);
+                };
+                if links != walk.len()
+                    || *digest != prior.root
+                    || *through != prior.through
+                    || *chain != prior.chain
+                    || *basis != prior.basis
+                {
+                    return Err(LogError::InvalidBasis);
+                }
+                return prior.basis.check(prior.through, &prior.chain, verifier);
+            }
+            Predecessor::Segment {
+                id,
+                base,
+                end,
+                members,
+                chain,
+                fence,
+                checkpoint,
+                ..
+            } => {
+                links += 1;
+                if links > MAX_FORK_WALK {
+                    return Err(LogError::chain_too_long(links));
+                }
+                if base.0 == 0 {
+                    return Err(LogError::InvalidBasis);
+                }
+                fence.admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)?;
+                // The nearest checkpoint is a checked root: the
+                // walk ends here (`current` is well formed, so
+                // the checkpoint holds for this link).
+                if checkpoint.is_some() {
+                    return if links - 1 == walk.len() && prior.is_none() {
+                        Ok(())
+                    } else {
+                        Err(LogError::InvalidBasis)
+                    };
+                }
+                let Some(genesis) = walk.get(links - 1) else {
+                    return Err(LogError::InvalidBasis);
+                };
+                if genesis.id() != *id
+                    || genesis.base != *base
+                    || genesis.members != *members
+                    || genesis.db != *parent
+                    || !genesis.well_formed()
+                {
+                    return Err(LogError::InvalidBasis);
+                }
+                current = genesis;
+            }
+            Predecessor::Empty => return Err(LogError::InvalidBasis),
+        }
+    }
+}
+
+/// The basis a flush root carries (RTDB writes it into every flush root
+/// object; [`FetchedRoot::basis`] returns it): the root is the flushing
+/// Hot segment's state at its `through`, proved by the segment writer's
+/// durable seal there ([`BatchSeal::durable_message`]: `seal.last =
+/// through`, `seal.chain` the chain there, `commit ≥ through`, under
+/// `segment.segment_key`, `base ≤ through`), and the segment is
+/// continuous with its database's nearest checked root, as for
+/// [`ForkFrom::Flush`] ([`flush_continues`]): `walk` and `prior` name the
+/// way there, ending at a [`Checkpoint`] (`prior: None`) or a root. It
+/// carries no root digest, so a root object can hold its own basis. A
+/// proof walking down a database's history continues from it: to `prior`'s
+/// basis, or, at a checkpoint, to that checkpoint root's own `FlushBasis`
+/// (fetched by digest).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FlushBasis {
+    pub segment: Box<SegmentGenesis>,
+    pub seal: BatchSeal,
+    pub walk: Vec<SegmentGenesis>,
+    pub prior: Option<Box<RootPrev>>,
+}
+
+impl FlushBasis {
+    /// Whether a flush root may claim `through` with `chain` on this basis
+    /// (`InvalidBasis`, or the continuity's errors).
+    pub fn check(&self, through: Lsn, chain: &Digest32, verifier: &dyn IdentityVerifier) -> LogResult<()> {
+        let seal = &self.seal;
+        let segment = &self.segment;
+        let sealed = segment.base <= through
+            && seal.last == through
+            && seal.chain == *chain
+            && seal.commit >= through
+            && keys::verify_signature(
+                &segment.segment_key,
+                &BatchSeal::durable_message(segment.id(), seal.last, &seal.chain, seal.commit),
+                &seal.signature.0,
+            );
+        if !sealed {
+            return Err(LogError::InvalidBasis);
+        }
+        flush_continues(&segment.db, segment, &self.walk, self.prior.as_deref(), verifier)
+    }
+
+    /// The checkpoint the continuity ends at, with the id of the segment it
+    /// is a root of: the last walk genesis's (or the segment's) link, when
+    /// `prior` is `None`.
+    pub fn checkpoint(&self) -> Option<(SegmentId, &Checkpoint)> {
+        if self.prior.is_some() {
+            return None;
+        }
+        match &self.walk.last().unwrap_or(&self.segment).predecessor {
+            Predecessor::Segment {
+                id,
+                checkpoint: Some(checkpoint),
+                ..
+            } => Some((*id, checkpoint)),
+            _ => None,
+        }
+    }
+
+    /// Canonical bytes: the segment's genesis (u32 length and bytes), the
+    /// seal ([`BatchSeal::put`]), the walk (u8 count, each u32 length and
+    /// genesis bytes), the prior root (u8 0, or 1 and a previous root).
+    fn put(&self, out: &mut Vec<u8>) {
+        put_bytes(out, &self.segment.bytes());
+        self.seal.put(out);
+        out.push(u8::try_from(self.walk.len()).unwrap_or(u8::MAX));
+        for genesis in self.walk.iter().take(usize::from(u8::MAX)) {
+            put_bytes(out, &genesis.bytes());
+        }
+        match &self.prior {
+            None => out.push(0),
+            Some(prior) => {
+                out.push(1);
+                prior.put(out);
+            }
+        }
+    }
+
+    fn read(input: &mut Cursor<'_>, depth: usize) -> Option<Self> {
+        let genesis = |input: &mut Cursor<'_>| {
+            let len = input.u32()? as usize;
+            let mut inner = Cursor(input.take(len)?);
+            let genesis = SegmentGenesis::read_at(&mut inner, depth + 1)?;
+            inner.0.is_empty().then_some(genesis)
+        };
+        let segment = Box::new(genesis(input)?);
+        let seal = BatchSeal::read(input)?;
+        let count = usize::from(input.u8()?);
+        let walk = (0..count).map(|_| genesis(input)).collect::<Option<_>>()?;
+        let prior = match input.u8()? {
+            0 => None,
+            1 => Some(Box::new(RootPrev::read(input, depth)?)),
+            _ => return None,
+        };
+        Some(Self {
+            segment,
+            seal,
+            walk,
+            prior,
+        })
+    }
+}
 
 /// The parent root a [`RootBasis::Fork`] reads.
 #[allow(clippy::large_enum_variant)]
@@ -1052,83 +1254,8 @@ impl ForkFrom {
                 walk,
                 prior,
             } => {
-                if walk.len() > MAX_FORK_WALK {
-                    return Err(LogError::chain_too_long(walk.len()));
-                }
-                if segment.db != *parent
-                    || !segment.well_formed()
-                    || prior.as_ref().is_some_and(|p| !p.leaves.is_empty())
-                {
-                    return Err(LogError::InvalidBasis);
-                }
                 durable.check(segment)?;
-                let mut current: &SegmentGenesis = segment;
-                let mut links = 0;
-                loop {
-                    match &current.predecessor {
-                        Predecessor::Root {
-                            digest,
-                            through,
-                            chain,
-                            basis,
-                        } => {
-                            let Some(prior) = prior else {
-                                return Err(LogError::InvalidBasis);
-                            };
-                            if links != walk.len()
-                                || *digest != prior.root
-                                || *through != prior.through
-                                || *chain != prior.chain
-                                || *basis != prior.basis
-                            {
-                                return Err(LogError::InvalidBasis);
-                            }
-                            return prior.basis.check(prior.through, &prior.chain, verifier);
-                        }
-                        Predecessor::Segment {
-                            id,
-                            base,
-                            end,
-                            members,
-                            chain,
-                            fence,
-                            checkpoint,
-                            ..
-                        } => {
-                            links += 1;
-                            if links > MAX_FORK_WALK {
-                                return Err(LogError::chain_too_long(links));
-                            }
-                            if base.0 == 0 {
-                                return Err(LogError::InvalidBasis);
-                            }
-                            fence.admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)?;
-                            // The nearest checkpoint is a checked root: the
-                            // walk ends here (`current` is well formed, so
-                            // the checkpoint holds for this link).
-                            if checkpoint.is_some() {
-                                return if links - 1 == walk.len() && prior.is_none() {
-                                    Ok(())
-                                } else {
-                                    Err(LogError::InvalidBasis)
-                                };
-                            }
-                            let Some(genesis) = walk.get(links - 1) else {
-                                return Err(LogError::InvalidBasis);
-                            };
-                            if genesis.id() != *id
-                                || genesis.base != *base
-                                || genesis.members != *members
-                                || genesis.db != *parent
-                                || !genesis.well_formed()
-                            {
-                                return Err(LogError::InvalidBasis);
-                            }
-                            current = genesis;
-                        }
-                        Predecessor::Empty => return Err(LogError::InvalidBasis),
-                    }
-                }
+                flush_continues(parent, segment, walk, prior.as_deref(), verifier)
             }
         }
     }
@@ -1395,6 +1522,7 @@ impl RootBasis {
                 }
                 from.check(parent, verifier)
             }
+            RootBasis::Flush(flush) => flush.check(through, chain, verifier),
         }
     }
 
@@ -1587,6 +1715,10 @@ impl RootBasis {
                 from.put(out);
                 out.extend_from_slice(&cap.0.to_be_bytes());
             }
+            RootBasis::Flush(flush) => {
+                out.push(5);
+                flush.put(out);
+            }
         }
     }
 
@@ -1636,6 +1768,9 @@ impl RootBasis {
                 from: ForkFrom::read(input, depth)?,
                 cap: Lsn(input.u64()?),
             }),
+            5 if depth < MAX_REROOT_DEPTH => {
+                Some(RootBasis::Flush(Box::new(FlushBasis::read(input, depth)?)))
+            }
             _ => None,
         }
     }
@@ -1986,7 +2121,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v11\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v12\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -2931,6 +3066,23 @@ mod tests {
         let g = genesis();
         for head in [
             Head::hot(g.clone()),
+            Head::Cold {
+                root: Bytes::from_static(b"flush"),
+                through: Lsn(12),
+                chain: [3; 32],
+                basis: RootBasis::Flush(Box::new(FlushBasis {
+                    segment: Box::new(g.clone()),
+                    seal: BatchSeal {
+                        last: Lsn(12),
+                        chain: [3; 32],
+                        commit: Lsn(12),
+                        signature: Signature([1; 64]),
+                    },
+                    walk: vec![g.clone()],
+                    prior: None,
+                })),
+                last_masking: Lsn(4),
+            },
             Head::Cold {
                 root: Bytes::from_static(b"root"),
                 through: Lsn(9),
