@@ -200,10 +200,8 @@ lost or silent keeper holds the rollout until the roster class replaces it.
 Each `drill_period_secs`, the `drill` class samples `drill_per_round`
 segments across the pool (the replicas split them). For each it verifies the
 archived leaves, terminal and a sample of records against the segment's
-genesis (`logkeeper_drill_corrupt_total` pages), then runs the custody path
-on the log if, and only if, it is released: a steward claim, an extend onto
-the same members, and a release. This proves the path a keeper loss depends
-on before it is needed (`logkeeper_drill_failed_total`).
+genesis (`logkeeper_drill_corrupt_total` pages). The drill is read-only
+(SPEC §5.11): it never claims, extends or releases.
 
 ## Monitor
 

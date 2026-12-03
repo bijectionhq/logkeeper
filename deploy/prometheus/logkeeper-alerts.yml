@@ -139,15 +139,6 @@ groups:
           summary: "An archive drill found archived bytes that do not verify"
           description: "The drill class verified a sampled segment's archived leaves, terminal and records against its genesis and found a mismatch. The reconciler log names the segment. Restore and forgetting rely on these slices: stop forgetting below the archive cut until it is explained."
 
-      - alert: LogkeeperCustodyDrillFailing
-        expr: max(increase(logkeeper_drill_failed_total{job="logkeeper-reconcile"}[6h])) > 0
-        for: 6h
-        labels:
-          severity: warning
-        annotations:
-          summary: "Seal-and-extend drills on idle logs keep failing"
-          description: "The custody path (steward claim, scope-preserving extend, release) failed on a released log with every member healthy. A real keeper loss would leave parked heads unsealable. Check the steward certificate, keeper admission and placement."
-
       - alert: LogkeeperKeeperDeployStuck
         expr: max(logkeeper_deploy_keepers_behind{job="logkeeper-reconcile"}) > 0
         for: 6h

@@ -850,7 +850,8 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
    claimer waits `q_W` (liveness only).
 4. **Drill effects.** Lane D's drill class claims, extends onto the same
    members and releases released-to-nobody logs. SPEC §5.11 says the drill
-   has no effects; decide and either delete `Act::Drill` or amend SPEC.
+   has no effects. Resolved in 4646018: `Act::Drill` is deleted and the drill
+   only verifies the archive.
 5. **Roster reads.** `journal_roster` still folds from position 1 once per
    process (then incrementally); starting at the newest `Snapshot` needs a
    locator for it. A multi-segment journal log would need `JournalProof`
