@@ -1309,7 +1309,8 @@ mod custody {
                     );
                     assert!(matches!(
                         drive_round(&mut guarded_calls, |event| guarded.advance(event)).await,
-                        RoundStop::Resolved(SealOutcome::Refused(Failure::Unavailable))
+                        RoundStop::Resolved(SealOutcome::Refused(Failure::Active { quiet_ms }))
+                            if quiet_ms == QUIET / 2
                     ));
                 }
                 let mut calls = KernelCalls::new(driver(b), stream);
