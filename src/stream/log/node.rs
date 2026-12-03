@@ -19,7 +19,7 @@ use super::hints::{HintStore, S3Hints, keeper_set};
 use super::net::TransportPort;
 use super::register::{RegisterStore, S3Registers};
 use super::{KeeperSet, Log, LogConfig};
-use crate::stream::transport::{Discovery, NodeIdentity, connect};
+use crate::stream::transport::{Discovery, NodeIdentity, ReloadingIdentity, connect};
 
 /// One keeper a node may place segments on, from its configuration.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -163,6 +163,10 @@ pub struct NodeConfig {
     /// `D_seg`: maximum segment lifetime in seconds (default 86400 = 24 h).
     #[serde(default)]
     pub segment_lifetime_secs: Option<u64>,
+    /// Maximum records sealed under one segment key `K_S` before rolling
+    /// (default `2^30`).
+    #[serde(default)]
+    pub max_segment_records: Option<u64>,
     /// Production per-segment key home (`keys/<domain>/seg/<segment>`).
     #[serde(default)]
     pub segment_keys: Option<KeyHomeConfig>,
@@ -200,6 +204,9 @@ impl NodeConfig {
         }
         if let Some(secs) = self.segment_lifetime_secs {
             config.segment_lifetime = Duration::from_secs(secs);
+        }
+        if let Some(max) = self.max_segment_records {
+            config.max_segment_records = max;
         }
         config.validate().map_err(invalid)?;
         Ok(config)
@@ -280,22 +287,69 @@ impl NodeConfig {
         .map_err(invalid)
     }
 
-    /// The node's log over mTLS, with heads in S3 and per-segment keys from
-    /// the configured `segment_keys` key home.
+    /// The node's log over mTLS, with heads in S3, per-segment keys from
+    /// the configured `segment_keys` key home, and automatic identity hot
+    /// reload when the certificate/key/CA files change on disk (§0.3 item 2).
     pub async fn connect(&self) -> io::Result<(Log, Option<KeeperDirectory>)> {
-        let identity = NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
+        let reloading = Arc::new(ReloadingIdentity::load(
+            self.certificate.clone(),
+            self.private_key.clone(),
+            self.ca.clone(),
+        )?);
+        let identity = reloading.current();
+        let (cell, pool) = self.scope()?;
+        let scope = &identity.caller().scope;
+        if scope.cell != cell || scope.pool != pool {
+            return Err(invalid("the certificate names another cell or pool"));
+        }
         let keys_cfg = self
             .segment_keys
             .as_ref()
             .ok_or_else(|| invalid("node config requires segment_keys"))?;
         let segment_keys = keys_cfg.open().await?;
         let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
+        let discovery = Arc::new(HintDiscovery::new(self.keepers.iter().map(|hint| {
+            (
+                logkeeper_history::KeeperId(hint.keeper.as_u128()),
+                hint.address.clone(),
+            )
+        })));
+        let transport = connect(identity, discovery.clone());
+        let weak_transport = Arc::downgrade(&transport);
+        let watcher_id = Arc::clone(&reloading);
+        tokio::spawn(async move {
+            let period = Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(period).await;
+                let Some(transport) = weak_transport.upgrade() else {
+                    return;
+                };
+                if matches!(watcher_id.reload(), Ok(true)) {
+                    let _ = transport.renew(watcher_id.current());
+                }
+            }
+        });
+        let config = self.log_config()?;
+        let log = Log::new(
+            Arc::new(TransportPort::new(transport)),
+            registers,
+            segment_keys,
+            self.keeper_set()?,
+            cell,
+            pool,
+            config,
+            reloading,
+        )
+        .map_err(invalid)?;
         if !self.keeper_hints {
-            return Ok((self.connect_with(identity, registers, segment_keys)?, None));
+            return Ok((log, None));
         }
         let hints = Arc::new(S3Hints::from_env(self.bucket()?.to_owned()).await);
-        let (log, directory) =
-            self.connect_with_hints(identity, registers, segment_keys, hints)?;
+        let directory = KeeperDirectory {
+            cell: self.cell.clone(),
+            hints,
+            discovery,
+        };
         directory.refresh(&log).await?;
         Ok((log, Some(directory)))
     }

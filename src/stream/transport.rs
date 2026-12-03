@@ -274,11 +274,23 @@ impl NodeIdentity {
     }
 
     pub fn load_with_ca(cert: &Path, key: &Path, ca: &Path) -> io::Result<Self> {
-        let chain = certificates(cert)?;
-        let key = PrivateKeyDer::from_pem_file(key).map_err(display_error)?;
+        let cert_bytes = std::fs::read(cert)?;
+        let key_bytes = std::fs::read(key)?;
+        let ca_bytes = std::fs::read(ca)?;
+        Self::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)
+    }
+
+    /// Parse a PEM certificate chain, private key, and CA bundle from bytes.
+    pub fn from_pem_bytes(cert: &[u8], key: &[u8], ca: &[u8]) -> io::Result<Self> {
+        let chain = CertificateDer::pem_slice_iter(cert)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(display_error)?;
+        let key = PrivateKeyDer::from_pem_slice(key).map_err(display_error)?;
         let mut roots = RootCertStore::empty();
-        for certificate in certificates(ca)? {
-            roots.add(certificate).map_err(display_error)?;
+        for certificate in CertificateDer::pem_slice_iter(ca) {
+            roots
+                .add(certificate.map_err(display_error)?)
+                .map_err(display_error)?;
         }
         Self::new(chain, key, roots)
     }
@@ -408,6 +420,168 @@ impl NodeIdentity {
         CaIdentityVerifier {
             roots: Arc::clone(&self.roots),
         }
+    }
+}
+
+/// Hot-reloading wrapper around a node or keeper [`NodeIdentity`] (`IDEAL.md` §0.3 item 2).
+///
+/// Re-reads the PEM certificate, private key, and CA bundle whenever their bytes
+/// change on disk. Refuses any reload that fails to parse, fails TLS validation,
+/// or changes `(node, role, scope)`, keeping the last valid identity active.
+pub struct ReloadingIdentity {
+    cert: PathBuf,
+    key: PathBuf,
+    ca: PathBuf,
+    expected_node: KeeperId,
+    expected_role: Role,
+    expected_scope: Scope,
+    current: RwLock<IdentitySnapshot>,
+}
+
+struct IdentitySnapshot {
+    identity: NodeIdentity,
+    acceptor: Option<TlsAcceptor>,
+    fingerprint: [u8; 32],
+}
+
+fn pem_fingerprint(cert: &[u8], key: &[u8], ca: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in [cert, key, ca] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+impl ReloadingIdentity {
+    /// Load and validate the initial identity from disk.
+    pub fn load(cert: PathBuf, key: PathBuf, ca: PathBuf) -> io::Result<Self> {
+        let cert_bytes = std::fs::read(&cert)?;
+        let key_bytes = std::fs::read(&key)?;
+        let ca_bytes = std::fs::read(&ca)?;
+        let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
+        let acceptor = if matches!(identity.caller().role, Role::Keeper) {
+            Some(identity.acceptor()?)
+        } else {
+            let _ = identity.connector()?;
+            None
+        };
+        let expected_node = identity.node();
+        let expected_role = identity.caller().role;
+        let expected_scope = identity.caller().scope.clone();
+        let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
+        Ok(Self {
+            cert,
+            key,
+            ca,
+            expected_node,
+            expected_role,
+            expected_scope,
+            current: RwLock::new(IdentitySnapshot {
+                identity,
+                acceptor,
+                fingerprint,
+            }),
+        })
+    }
+
+    /// Snapshot of the currently active identity.
+    pub fn current(&self) -> NodeIdentity {
+        self.current.read().identity.clone()
+    }
+
+    /// The currently active TLS acceptor (keeper role only).
+    pub fn acceptor(&self) -> io::Result<TlsAcceptor> {
+        self.current
+            .read()
+            .acceptor
+            .clone()
+            .ok_or_else(|| invalid("a keeper serves with a keeper-role certificate"))
+    }
+
+    /// Check the certificate, private key, and CA files on disk; if their bytes
+    /// changed, validate and atomically swap the active identity.
+    ///
+    /// Returns `Ok(true)` if a new identity was installed, `Ok(false)` if the
+    /// files were unchanged, or `Err` if reading/validating failed (in which
+    /// case the previous valid identity remains active).
+    pub fn reload(&self) -> io::Result<bool> {
+        let cert_bytes = std::fs::read(&self.cert)?;
+        let key_bytes = std::fs::read(&self.key)?;
+        let ca_bytes = std::fs::read(&self.ca)?;
+        let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
+        if self.current.read().fingerprint == fingerprint {
+            return Ok(false);
+        }
+        let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
+        if identity.node() != self.expected_node
+            || identity.caller().role != self.expected_role
+            || identity.caller().scope != self.expected_scope
+        {
+            return Err(invalid(
+                "reloaded certificate must keep the same node, role, cell, and pool",
+            ));
+        }
+        let acceptor = if matches!(self.expected_role, Role::Keeper) {
+            Some(identity.acceptor()?)
+        } else {
+            let _ = identity.connector()?;
+            None
+        };
+        *self.current.write() = IdentitySnapshot {
+            identity,
+            acceptor,
+            fingerprint,
+        };
+        Ok(true)
+    }
+}
+
+impl crate::stream::log::identity::IdentitySigner for ReloadingIdentity {
+    fn keeper(&self) -> logkeeper_contract::next::log::KeeperId {
+        logkeeper_contract::next::log::KeeperId(self.expected_node.0)
+    }
+
+    fn sign(
+        &self,
+        kind: SignKind,
+        bytes: &[u8],
+    ) -> io::Result<crate::stream::log::identity::IdentitySignature> {
+        self.current.read().identity.sign(kind, bytes)
+    }
+}
+
+impl crate::stream::log::identity::IdentityVerifier for ReloadingIdentity {
+    fn verify_identity(
+        &self,
+        keeper: logkeeper_contract::next::log::KeeperId,
+        at_ms: u64,
+        kind: SignKind,
+        bytes: &[u8],
+        signature: &crate::stream::log::identity::IdentitySignature,
+    ) -> bool {
+        self.current
+            .read()
+            .identity
+            .identity_verifier()
+            .verify_identity(keeper, at_ms, kind, bytes, signature)
+    }
+
+    fn verify_node(
+        &self,
+        node: logkeeper_contract::next::log::KeeperId,
+        cell: &logkeeper_contract::next::log::CellId,
+        pool: &logkeeper_contract::next::log::PoolId,
+        at_ms: u64,
+        kind: SignKind,
+        bytes: &[u8],
+        signature: &crate::stream::log::identity::IdentitySignature,
+    ) -> bool {
+        self.current
+            .read()
+            .identity
+            .identity_verifier()
+            .verify_node(node, cell, pool, at_ms, kind, bytes, signature)
     }
 }
 
@@ -556,11 +730,8 @@ impl ServerCertVerifier for KeeperVerifier {
     }
 }
 
-fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
-    CertificateDer::pem_file_iter(path)
-        .map_err(display_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(display_error)
+fn default_identity_reload_ms() -> u64 {
+    1000
 }
 
 // ---------------------------------------------------------------------------
@@ -781,7 +952,7 @@ impl Client {
         if *renewed != self.caller {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a renewal names the same node, cell, pool, role and journal",
+                "a renewal names the same node, cell, pool and role",
             ));
         }
         // Build before swapping: a bad chain leaves the current one in use.
@@ -883,6 +1054,10 @@ pub struct Config {
     /// Advertise this keeper under `keeper/<cell>/` (liveness hints only).
     #[serde(default)]
     pub hints: Option<HintConfig>,
+    /// How often to check `certificate`, `private_key`, and `ca` for hot reload
+    /// (default 1000 ms, `IDEAL.md` §0.3 item 2).
+    #[serde(default = "default_identity_reload_ms")]
+    pub identity_reload_ms: u64,
 }
 
 /// Where and how a keeper advertises itself.
@@ -918,12 +1093,17 @@ impl Config {
     }
 
     /// Open the segment store (ciphertext only, zero keys) and serve the
-    /// segment wire on `listener` until `stop`.
+    /// segment wire on `listener` until `stop`, hot-reloading the identity
+    /// whenever its certificate, private key, or CA files change on disk.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
         use crate::stream::log::store::StoreSettings;
         self.sync_mode.install();
-        let identity =
-            NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
+        let reloading = Arc::new(ReloadingIdentity::load(
+            self.certificate.clone(),
+            self.private_key.clone(),
+            self.ca.clone(),
+        )?);
+        let identity = reloading.current();
         let id = KeeperId(self.keeper.as_u128());
         if identity.node() != id || !matches!(identity.caller().role, Role::Keeper) {
             return Err(invalid("configured keeper does not match its certificate"));
@@ -931,7 +1111,7 @@ impl Config {
         if self.zone.is_empty() || self.zone.len() > usize::from(u8::MAX) {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
-        let acceptor = identity.acceptor()?;
+        let _ = reloading.acceptor()?;
         let keeper = logkeeper_contract::next::log::KeeperId(id.0);
         let segments = Arc::new(SegmentStore::open(
             &self.data.join("segments"),
@@ -941,12 +1121,27 @@ impl Config {
                 quiet_ms: self.quiet_ms,
                 capacity: self.capacity,
                 expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
-                identity: Some(Arc::new(identity.clone())),
-                verifier: Some(Arc::new(identity.identity_verifier())),
+                identity: Some(Arc::clone(&reloading) as Arc<dyn crate::stream::log::identity::IdentitySigner>),
+                verifier: Some(Arc::clone(&reloading) as Arc<dyn crate::stream::log::identity::IdentityVerifier>),
             },
         )?);
 
         let mut background = JoinSet::new();
+        {
+            let reloading = Arc::clone(&reloading);
+            let stop = stop.clone();
+            let period = Duration::from_millis(self.identity_reload_ms.max(10));
+            background.spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok::<_, io::Error>(()),
+                        () = tokio::time::sleep(period) => {
+                            let _ = reloading.reload();
+                        }
+                    }
+                }
+            });
+        }
         if let Some(hints) = self.hints.clone() {
             use crate::stream::log::hints::{Advertiser, HintState, S3Hints};
             let bucket = hints
@@ -1010,7 +1205,9 @@ impl Config {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     };
-                    let acceptor = acceptor.clone();
+                    let Ok(acceptor) = reloading.acceptor() else {
+                        continue;
+                    };
                     let segments = Arc::clone(&segments);
                     connections.spawn(async move {
                         let _ = serve_connection(socket, acceptor, segments).await;
@@ -1270,5 +1467,245 @@ mod identity_tests {
             };
             assert!(forged.check(&segment, &verifier).is_err());
         }
+    }
+
+    fn ca_pem() -> (Issuer<'static, KeyPair>, String, RootCertStore) {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let pem = certificate.pem();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.der().clone()).unwrap();
+        (Issuer::new(params, key), pem, roots)
+    }
+
+    fn cert_pem(
+        issuer: &Issuer<'_, KeyPair>,
+        id: u128,
+        role: &str,
+        pool: &str,
+    ) -> (String, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        let uuid = uuid::Uuid::from_u128(id);
+        params.subject_alt_names = [
+            format!("urn:logkeeper:node:{uuid}"),
+            "urn:logkeeper:cell:c".into(),
+            format!("urn:logkeeper:pool:{pool}"),
+            format!("urn:logkeeper:role:{role}"),
+        ]
+        .into_iter()
+        .map(|uri| SanType::URI(uri.try_into().unwrap()))
+        .collect();
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let certificate = params.signed_by(&key, issuer).unwrap();
+        (certificate.pem(), key.serialize_pem())
+    }
+
+    #[test]
+    fn reloading_identity_swaps_on_file_change_and_rejects_corrupt_or_mismatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let ca_path = dir.path().join("ca.pem");
+
+        let (issuer, ca_pem_str, _) = ca_pem();
+        let (cert1, key1) = cert_pem(&issuer, 1, "keeper", "p");
+        std::fs::write(&ca_path, &ca_pem_str).unwrap();
+        std::fs::write(&cert_path, &cert1).unwrap();
+        std::fs::write(&key_path, &key1).unwrap();
+
+        let reloading =
+            ReloadingIdentity::load(cert_path.clone(), key_path.clone(), ca_path.clone()).unwrap();
+        let k1 = logkeeper_contract::next::log::KeeperId(1);
+        let sig1 = reloading.sign(SignKind::Fenced, b"before").unwrap();
+        assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"before", &sig1));
+        assert!(!reloading.reload().unwrap());
+
+        // Renewed cert + new key for the same keeper swaps cleanly.
+        let (cert2, key2) = cert_pem(&issuer, 1, "keeper", "p");
+        std::fs::write(&cert_path, &cert2).unwrap();
+        std::fs::write(&key_path, &key2).unwrap();
+        assert!(reloading.reload().unwrap());
+        let sig2 = reloading.sign(SignKind::Fenced, b"after").unwrap();
+        assert_ne!(sig1.chain, sig2.chain);
+        // Both old and new signatures verify against the cell CA.
+        assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"before", &sig1));
+        assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"after", &sig2));
+
+        // Corrupt / partial PEM on disk is refused and keeps sig2's active identity.
+        std::fs::write(&cert_path, "-----BEGIN CERTIFICATE-----\ntruncated").unwrap();
+        assert!(reloading.reload().is_err());
+        let sig_still = reloading.sign(SignKind::Fenced, b"still").unwrap();
+        assert_eq!(sig_still.chain, sig2.chain);
+
+        // Wrong node UUID, wrong role, or wrong pool are all refused, keeping sig2's identity.
+        for (bad_id, bad_role, bad_pool) in [(2, "keeper", "p"), (1, "node", "p"), (1, "keeper", "q")]
+        {
+            let (bad_cert, bad_key) = cert_pem(&issuer, bad_id, bad_role, bad_pool);
+            std::fs::write(&cert_path, &bad_cert).unwrap();
+            std::fs::write(&key_path, &bad_key).unwrap();
+            assert!(reloading.reload().is_err());
+            assert_eq!(
+                reloading.sign(SignKind::Fenced, b"unchanged").unwrap().chain,
+                sig2.chain
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
+        use crate::stream::log::keeper::{SegReply, SegRequest};
+        use crate::stream::log::net::TransportPort;
+        use crate::stream::log::port::KeeperPort;
+        use logkeeper_contract::next::log::{
+            CellId, DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
+            PoolId, Predecessor, SegmentGenesis,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("keeper.pem");
+        let key_path = dir.path().join("keeper.key");
+        let ca_path = dir.path().join("ca.pem");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let (issuer, ca_pem_str, roots) = ca_pem();
+        let (cert1, key1) = cert_pem(&issuer, 10, "keeper", "p");
+        std::fs::write(&ca_path, &ca_pem_str).unwrap();
+        std::fs::write(&cert_path, &cert1).unwrap();
+        std::fs::write(&key_path, &key1).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let cfg = Config {
+            keeper: uuid::Uuid::from_u128(10),
+            listen: addr,
+            metrics_listen: None,
+            data: data_dir,
+            zone: "z1".into(),
+            certificate: cert_path.clone(),
+            private_key: key_path.clone(),
+            ca: ca_path.clone(),
+            sync_mode: SyncMode::Fsync,
+            quiet_ms: 100,
+            capacity: 128,
+            segment_expiry_secs: 3600,
+            hints: None,
+            identity_reload_ms: 20,
+        };
+        let server = tokio::spawn(cfg.serve(listener, stop.clone()));
+
+        let client_id = keeper(&issuer, &roots, 99, "node");
+        let discovery = Arc::new(StaticDiscovery::new([(
+            KeeperId(10),
+            addr.to_string(),
+        )]));
+        let transport = connect(client_id.clone(), discovery);
+        let port = TransportPort::new(transport);
+        let verifier = client_id.identity_verifier();
+
+        let make_genesis = |nonce: u128| SegmentGenesis {
+            format: LOG_FORMAT,
+            db: DbRef {
+                cell: CellId::new("c").unwrap(),
+                pool: PoolId::new("p").unwrap(),
+                db: DbId(1),
+            },
+            writer: client_id.key_digest(),
+            writer_node: NodeId(99),
+            segment_key: [3; 32],
+            base: Lsn(1),
+            predecessor: Predecessor::Empty,
+            members: vec![
+                Member { keeper: ContractKeeperId(10), zone: "z1".into() },
+                Member { keeper: ContractKeeperId(11), zone: "z2".into() },
+                Member { keeper: ContractKeeperId(12), zone: "z3".into() },
+            ],
+            masking_base: Lsn(0),
+            nonce,
+        };
+
+        // 1. Before rotation: create & fence segment 1; capture its signed chain.
+        let g1 = make_genesis(1);
+        let s1 = g1.id();
+        assert!(matches!(
+            port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g1 }).await,
+            Ok(SegReply::Created)
+        ));
+        let Ok(SegReply::Fenced(state1)) =
+            port.call(ContractKeeperId(10), SegRequest::Fence { segment: s1 }).await
+        else {
+            panic!("expected fenced reply before rotation");
+        };
+        let first_sig = state1.fence.expect("signed fence reply before rotation");
+        assert!(first_sig.verifies(s1, &verifier));
+
+        // 2. Rotate keeper cert & key on disk (brand-new keypair for the same keeper UUID).
+        let (cert2, key2) = cert_pem(&issuer, 10, "keeper", "p");
+        std::fs::write(&cert_path, &cert2).unwrap();
+        std::fs::write(&key_path, &key2).unwrap();
+
+        // Wait for the watcher to pick up the new cert and verify a fresh Fence reply uses it.
+        let g2 = make_genesis(2);
+        let s2 = g2.id();
+        assert!(matches!(
+            port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g2 }).await,
+            Ok(SegReply::Created)
+        ));
+        let mut second_sig = None;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let Ok(SegReply::Fenced(state2)) =
+                port.call(ContractKeeperId(10), SegRequest::Fence { segment: s2 }).await
+            else {
+                continue;
+            };
+            if let Some(signed) = state2.fence
+                && signed.signature.chain != first_sig.signature.chain
+            {
+                second_sig = Some(signed);
+                break;
+            }
+        }
+        let second_sig = second_sig.expect("keeper hot-reloaded its identity and signed with the new chain");
+        assert!(second_sig.verifies(s2, &verifier));
+        // The pre-rotation fence signature still verifies.
+        assert!(first_sig.verifies(s1, &verifier));
+
+        // 3. A brand-new mTLS client connects after rotation and succeeds against the reloaded acceptor.
+        let fresh_client = connect(
+            client_id.clone(),
+            Arc::new(StaticDiscovery::new([(KeeperId(10), addr.to_string())])),
+        );
+        let fresh_port = TransportPort::new(fresh_client);
+        assert!(matches!(
+            fresh_port
+                .call(ContractKeeperId(10), SegRequest::Query { segment: s2 })
+                .await,
+            Ok(SegReply::State(s)) if s.fenced
+        ));
+        // Also verify the reloaded TLS acceptor actually serves `cert2` on a fresh handshake.
+        let connector = client_id.connector().unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("logkeeper").unwrap();
+        let tls = connector.connect(name, tcp).await.unwrap();
+        let presented = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_ref().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(presented, second_sig.signature.chain);
+
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
 }
