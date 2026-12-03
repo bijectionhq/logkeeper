@@ -23,6 +23,7 @@ pub mod net;
 #[cfg(feature = "stream")]
 pub mod node;
 pub mod port;
+pub mod recovery;
 pub mod register;
 pub mod store;
 #[cfg(test)]
@@ -223,6 +224,9 @@ struct WriterState {
     broken: Option<LogError>,
     beaconed: Lsn,
     last_activity: Instant,
+    /// Untrimmed appends by epoch: `(day, last position)` runs, oldest
+    /// first, the day from the earliest keeper witness of each batch.
+    epochs: std::collections::VecDeque<(u32, Lsn)>,
 }
 
 /// One segment this process writes: installed by its own winning CAS.
@@ -909,6 +913,7 @@ impl Log {
                 broken: None,
                 beaconed: floor,
                 last_activity: Instant::now(),
+                epochs: std::collections::VecDeque::new(),
             }),
             lanes,
             notify: Notify::new(),
@@ -1215,13 +1220,19 @@ impl Log {
             writer.mark(LogError::Expired);
         }
         if acks.len() >= QUORUM {
+            let witnessed = TimeWitness::of(acks);
             let mut state = writer.state.lock();
             state.commit = state.commit.max(last);
+            let day = epoch::day_of(witnessed.lo);
+            match state.epochs.back_mut() {
+                Some((held, end)) if *held >= day => *end = (*end).max(last),
+                _ => state.epochs.push_back((day, last)),
+            }
             drop(state);
             writer.notify.notify_one();
             Ok(Appended {
                 end: last,
-                witnessed: TimeWitness::of(acks),
+                witnessed,
             })
         } else {
             let error = if fenced {
@@ -1519,10 +1530,28 @@ impl Log {
         }))
         .await;
         if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
+            if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+                let mut state = writer.state.lock();
+                while state.epochs.front().is_some_and(|(_, end)| *end <= through) {
+                    state.epochs.pop_front();
+                }
+            }
             Ok(())
         } else {
             Err(LogError::Unavailable)
         }
+    }
+
+    /// The oldest epoch (day since the Unix epoch, by the keepers' clocks)
+    /// of a record this writer appended to `segment` and has not trimmed
+    /// (Q20). Keepers cannot forget that day's key while it is held, so a
+    /// writer whose oldest epoch is before today flushes and trims: at
+    /// least once per epoch, even when idle. `None` when nothing untrimmed
+    /// was appended here (or this process does not write `segment`).
+    pub fn oldest_epoch_held(&self, segment: SegmentId) -> Option<u32> {
+        let writer = self.inner.writers.lock().get(&segment).cloned()?;
+        let state = writer.state.lock();
+        state.epochs.front().map(|(day, _)| *day)
     }
 
     /// Drops a fenced segment the database no longer needs, keeping

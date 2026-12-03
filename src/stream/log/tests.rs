@@ -1189,3 +1189,98 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     }
     assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
 }
+
+/// Q20: the writer learns the oldest epoch it still pins on keepers, so it
+/// flushes and trims at least once per epoch.
+#[tokio::test]
+async fn the_writer_reports_the_oldest_epoch_it_pins_until_trimmed() {
+    use super::epoch::{DAY_US, day_of};
+    let world = World::new(Q);
+    let log = world.log(1);
+    let db = world.db(1);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let hot = log
+        .seal(&db, cold.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    let segment = hot.value.segment().unwrap();
+    assert_eq!(log.oldest_epoch_held(segment.id), None);
+    let first = log.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let day = day_of(first.witnessed.lo);
+    log.append(&segment, Lsn(2), vec![rec(b"b")]).await.unwrap();
+    for member in &segment.genesis.members {
+        world.keepers.skew(member.keeper, DAY_US);
+    }
+    let later = log.append(&segment, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    assert_eq!(day_of(later.witnessed.lo), day + 1);
+    assert_eq!(log.oldest_epoch_held(segment.id), Some(day), "an idle day-old record pins its epoch");
+    log.trim(&segment, Lsn(2)).await.unwrap();
+    assert_eq!(log.oldest_epoch_held(segment.id), Some(day + 1));
+    log.trim(&segment, Lsn(3)).await.unwrap();
+    assert_eq!(log.oldest_epoch_held(segment.id), None);
+}
+
+/// SPEC r4 §5.6, Q7: after a zone loss every affected writer self-seals
+/// onto the surviving zones, largest unflushed tail first, through
+/// admission.
+#[tokio::test]
+async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
+    use super::admission::Pacing;
+    use super::recovery::ResealQueue;
+    use std::collections::HashSet;
+
+    let mut world = World::new(Q);
+    world.keepers = MemoryKeepers::new(8, 4, u64::try_from(Q.as_millis()).unwrap());
+    let log = world.log(1);
+    let mut segments = Vec::new();
+    for n in 1..=8 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let hot = log
+            .seal(&db, cold.version, Next::Hot { writer: key(1) })
+            .await
+            .unwrap();
+        segments.push((db, hot.value.segment().unwrap()));
+    }
+    let lost = segments[0].1.genesis.members[0].zone.clone();
+    let dead: HashSet<KeeperId> = world
+        .keepers
+        .members()
+        .into_iter()
+        .filter(|m| m.zone == lost)
+        .map(|m| m.keeper)
+        .collect();
+    for keeper in &dead {
+        world.keepers.stop(*keeper);
+    }
+    // Fresh hints no longer name the lost zone's keepers.
+    log.set_keepers(KeeperSet::new(
+        world
+            .keepers
+            .members()
+            .into_iter()
+            .filter(|m| !dead.contains(&m.keeper))
+            .collect(),
+    ));
+    let affected: Vec<DbRef> = segments
+        .iter()
+        .filter(|(_, s)| s.genesis.members.iter().any(|m| dead.contains(&m.keeper)))
+        .map(|(db, _)| db.clone())
+        .collect();
+    assert!(!affected.is_empty());
+    let queue = ResealQueue::new(Pacing::per_second(100.0, 2, 2), Duration::from_millis(10));
+    let done = log
+        .reseal_paced(&queue, affected.clone(), |db| u64::try_from(db.db.0).unwrap() * 1000)
+        .await;
+    assert_eq!(done.len(), affected.len());
+    for (db, result) in done {
+        let head = result.unwrap();
+        let segment = head.value.segment().unwrap();
+        assert!(
+            segment.genesis.members.iter().all(|m| !dead.contains(&m.keeper)),
+            "{db:?} left the lost zone"
+        );
+        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        assert_eq!(zones.len(), 3);
+    }
+}
