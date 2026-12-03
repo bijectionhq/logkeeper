@@ -46,7 +46,12 @@ use parking_lot::{Mutex, RwLock};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{hints::ArchiveHints, network::Network, roster::Roster, verify::Verifier};
+use super::{
+    hints::ArchiveHints,
+    network::Network,
+    roster::Roster,
+    verify::{Hop, Verifier},
+};
 use crate::stream::{
     keeper::kernel::{KReply, KRequest},
     kwire::Transport,
@@ -77,6 +82,8 @@ const PLACEMENTS: usize = 3;
 /// Segments a backward step or a background trim visits at most.
 const MAX_BACK: usize = 64;
 const ROSTER_PAGE: usize = 256;
+/// Roster snapshot pointers a cold roster fold tries before position 1.
+const SNAPSHOT_TRIES: usize = 4;
 
 /// The result of a chain claim, for the steward.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -423,6 +430,79 @@ impl Keepers {
     /// (after `Expired`).
     pub async fn journal_roster(&self, journal: JournalId, fresh: bool) -> Result<Roster> {
         self.0.roster_of(self, journal, fresh).await
+    }
+
+    /// SPEC §5.11: the roster at the newest snapshot pointer of the journal
+    /// log `log` whose record reads back as a `Snapshot` on a verified
+    /// chain from `first` (the journal's anchored first segment). `None`
+    /// when no pointer survives: the fold then starts at position 1. A
+    /// lying pointer costs one read.
+    async fn roster_snapshot(&self, log: StreamId, first: &Segment) -> Option<Roster> {
+        let pointers = self.0.hints.snapshot_pointers(log).await;
+        for at in pointers.into_iter().take(SNAPSHOT_TRIES) {
+            let Ok(page) = self.read_log(log, at, 1, Duration::ZERO).await else {
+                continue;
+            };
+            let Some((found, bytes)) = page.records.into_iter().next() else {
+                continue;
+            };
+            if found != at {
+                continue;
+            }
+            let Ok(RosterRecord::Snapshot(entries)) = RosterRecord::decode(&bytes) else {
+                continue;
+            };
+            if !self.chain_verified(log, first, at).await {
+                continue;
+            }
+            return Some(Roster {
+                at,
+                entries,
+                snapshot_at: at,
+            });
+        }
+        None
+    }
+
+    /// AR5 across the segments of `log` up to the one holding `at`: walk
+    /// back from the tail to that segment, then on to `first` (each step
+    /// bound by `prev.stream`, the predecessor's genesis digest), and check
+    /// every hop over a committed `Extend` from `first` forward with the
+    /// verifier. A hop that is not yet certified is taken, as walks take it;
+    /// a refused hop refuses the snapshot. Without anchors the digests are
+    /// the whole check.
+    async fn chain_verified(&self, log: StreamId, first: &Segment, at: Lsn) -> bool {
+        let state = self.log(log);
+        let Ok(mut segment) = self.tail(log, &state).await else {
+            return false;
+        };
+        let mut path = Vec::new();
+        for _ in 0..MAX_BACK {
+            if segment.base() < at {
+                path.push(segment.clone());
+            }
+            if segment.genesis.prev.is_none() {
+                break;
+            }
+            let Some(older) = self.predecessor(&state, &segment).await else {
+                return false;
+            };
+            segment = older;
+        }
+        // `path` runs newest first from the holding segment to `first`.
+        if segment.genesis.prev.is_some() || segment.id != first.id || path.is_empty() {
+            return false;
+        }
+        let Some(verifier) = &self.0.verifier else {
+            return true;
+        };
+        for pair in path.windows(2) {
+            let (next, pred) = (&pair[0], &pair[1]);
+            if verifier.hop(&pred.genesis, pred.id, &next.genesis).await == Hop::Invalid {
+                return false;
+            }
+        }
+        true
     }
 
     /// The home journal's roster position and entries, read afresh (for the
@@ -1083,6 +1163,12 @@ impl Session {
             return Ok(cached.roster.clone());
         }
         let log = journaled.first.genesis.log_id();
+        // SPEC §5.11: a cold fold starts at the newest verified snapshot.
+        if cached.roster.at == Lsn(0)
+            && let Some(start) = keepers.roster_snapshot(log, &journaled.first).await
+        {
+            cached.roster = start;
+        }
         loop {
             let from = Lsn(cached.roster.at.0 + 1);
             let page = keepers

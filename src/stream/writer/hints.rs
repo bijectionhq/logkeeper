@@ -1,6 +1,7 @@
 //! The session's view of the archive and the region's anchors
 //! (IMPLEMENTATION §2.6, §4.4): the root object (I2), the hint register, the
-//! verified archive cut, the verified-terminal walk and the AR5 hop check.
+//! verified archive cut, the verified-terminal walk, the AR5 hop check and
+//! the roster snapshot pointers (SPEC §5.11).
 //! Every object name, format and check lives in `crate::stream::archive` and
 //! `journal_history::attest`; this is only the session's adapter onto
 //! [`Archive`] and [`Verifier`] and the walker's [`HintSource`].
@@ -57,6 +58,19 @@ impl ArchiveHints {
         match &self.archive {
             Some(archive) => archive.create_root(log, attempt, s0).await,
             None => Ok(s0.clone()),
+        }
+    }
+
+    /// The positions the roster snapshot pointers of the journal log `log`
+    /// claim, newest first; empty without an archive or on a store error
+    /// (the fold then starts at position 1). Hints only.
+    pub(crate) async fn snapshot_pointers(&self, log: StreamId) -> Vec<Lsn> {
+        match &self.archive {
+            Some(archive) => archive
+                .snapshot_pointers(log, Lsn(0))
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
         }
     }
 

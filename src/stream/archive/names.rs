@@ -3,7 +3,7 @@
 //! All under `archive/<log:032x>/`. Every name is injective in its fields
 //! (Verus `stream_archive` `slice_name_injective`): fixed-width decimal
 //! positions, fixed-width hex ids and digests, and distinct literal tags.
-//! No literal tag (`root`, `hint`, `records`) is 32 hex digits, so no tag
+//! No literal tag (`root`, `hint`, `records`, `snapshot`) is 32 hex digits, so no tag
 //! collides with a segment directory.
 //!
 //! | Object   | Name |
@@ -13,6 +13,7 @@
 //! | Leaves   | `<seg:032x>/leaves/<from:020>-<to:020>-<h:032x>` |
 //! | Records  | `records/<from:020>-<to:020>-<seg:032x>-<h:032x>` |
 //! | Terminal | `<seg:032x>/terminal-<h:032x>` |
+//! | Snapshot | `snapshot/<at:020>` (journal logs only, empty) |
 //!
 //! `h` is the first 16 bytes of the SHA-256 of the object's content section,
 //! so a squatter can only add objects, never occupy a name an honest
@@ -28,6 +29,9 @@
 //!   the collector finds every trimmed slice of a log with one listing that
 //!   stops at the floor, whichever segment uploaded it and whether or not
 //!   that segment is still hosted.
+//! - **Snapshot** pointers name a position of a journal log that holds a
+//!   roster `Snapshot` record (SPEC §5.11). The name is the whole claim and
+//!   a hint only: a reader reads the record back (`snapshot.rs`).
 
 use journal_history::{Digest, Lsn, StreamId};
 
@@ -85,6 +89,23 @@ pub fn parse_hint(log: StreamId, key: &str) -> Option<(Lsn, StreamId)> {
     let rest = key.strip_prefix(&hint_prefix(log))?;
     let (base, segment) = rest.split_once('-')?;
     Some((Lsn(parse_dec(base, 20)?), StreamId(parse_hex(segment)?)))
+}
+
+// -------------------------------------------------------------- snapshot
+
+/// `archive/<log>/snapshot/`: roster snapshot pointers of a journal log.
+pub fn snapshot_prefix(log: StreamId) -> String {
+    format!("{}snapshot/", log_prefix(log))
+}
+
+/// The pointer claiming a roster `Snapshot` at `at` of `log`.
+pub fn snapshot_name(log: StreamId, at: Lsn) -> String {
+    format!("{}{:020}", snapshot_prefix(log), at.0)
+}
+
+/// Parses a full snapshot pointer key: its position.
+pub fn parse_snapshot(log: StreamId, key: &str) -> Option<Lsn> {
+    Some(Lsn(parse_dec(key.strip_prefix(&snapshot_prefix(log))?, 20)?))
 }
 
 // ---------------------------------------------------------------- slices

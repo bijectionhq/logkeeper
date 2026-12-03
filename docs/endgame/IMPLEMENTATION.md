@@ -358,6 +358,7 @@ All under `archive/<log:032x>/` (I3). Every object is create-only
 | Records slice | `<seg:032x>/records/<from:020>-<to:020>-<h:032x>` | records above the floor at upload, RT-sealed frames only |
 | Terminal | `<seg:032x>/terminal-<h:032x>` | the terminal link with its certificate |
 | Hint | `hints/<base:020>-<seg:032x>` | the witnessed segment's genesis bytes |
+| Snapshot pointer | `snapshot/<at:020>` (journal logs only) | empty; claims a roster `Snapshot` record at `at` (§8.6) |
 
 Content naming means a squatter can only add objects; confirmation accepts
 any object for a range whose content matches the keeper's own committed
@@ -854,10 +855,12 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
    members and releases released-to-nobody logs. SPEC §5.11 says the drill
    has no effects. Resolved in 4646018: `Act::Drill` is deleted and the drill
    only verifies the archive.
-5. **Roster reads.** `journal_roster` still folds from position 1 once per
-   process (then incrementally); starting at the newest `Snapshot` needs a
-   locator for it. A multi-segment journal log would need `JournalProof`
-   over a chain of journal-log segments.
+5. **Roster reads.** Resolved for `journal_roster` by §8.6 (snapshot
+   pointers). Still open: the AR5 `JournalProof` (`writer/verify.rs`,
+   `attest`) folds the anchor segment's roster records from position 1 and
+   covers only that segment, so a journal log extended by custody leaves
+   `Verifier::bound` unable to prove a `roster_at` beyond the anchor
+   segment's end.
 6. **Root choice.** `writer/hints.rs` starts walks at `latest_root`, not at
    `chosen_root` over majority-witnessed attempts.
 7. **Docs.** §0 to §7 above, `docs/operator-guide.md`,
@@ -925,3 +928,45 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
   Live tenures, holders and sessions see nothing, and no holder releases
   because of a renewal (T_cert 24 h, renewed every 8 h). The keeper's own
   server certificate is not swapped in place by this change.
+
+### 8.6 Roster snapshot pointer (SPEC §5.11)
+
+`journal_roster` no longer folds a journal's roster from position 1 when
+the process starts. Chosen locator: **a create-only pointer object written
+by the reconciler**, not keeper state. Keepers never decode payloads, so a
+keeper-side "latest snapshot" would need a roster parser in the keeper;
+the pointer needs none, and it is checked by reading the record it names.
+
+- **Name.** `archive/<journal log>/snapshot/<at:020>`, empty, create-only
+  (`archive::names::snapshot_name`, `archive/snapshot.rs`:
+  `Archive::point_snapshot(log, at)`, `Archive::snapshot_pointers(log,
+  after) -> Vec<Lsn>` newest first, one LIST).
+- **Writer.** `Steward::snapshot` (roster class), after it releases the
+  journal tenure, points at the newest snapshot: the one it just appended,
+  or the newest one its fold already saw. Best effort and idempotent (R9):
+  a crash between append and pointer is repaired by the next check.
+- **Reader.** `Session::roster_of`, when the cached roster is cold
+  (`at == 0`), calls `Keepers::roster_snapshot(log, first)`: for at most
+  `SNAPSHOT_TRIES = 4` pointers, newest first, read the record at `at`
+  through the virtual log (`read_log`), require it to decode as
+  `RosterRecord::Snapshot`, and require `chain_verified(log, first, at)`.
+  The first that passes becomes `Roster{at, entries, snapshot_at: at}`
+  and the fold continues from `at + 1`; otherwise the fold starts at 1.
+  Warm caches keep folding incrementally and never LIST.
+- **Lying hint.** A pointer only selects where to start. A pointer past the
+  head, at a non-`Snapshot` record, or on an unverified chain is skipped.
+  A true but older pointer is still correct, because every `Snapshot`
+  restates the roster in force at its position. The worst a squatter can
+  do is cost `SNAPSHOT_TRIES` reads before the fold from 1.
+- **Across segments.** `chain_verified` walks back from the tail to the
+  segment holding `at`, then to the log's first segment, which must be the
+  journal's anchored `first` (each backward step is bound by
+  `prev.stream`, the predecessor's genesis digest). It then checks every
+  hop from `first` forward with `Verifier::hop` (AR5): `Invalid` refuses
+  the snapshot, while `Uncertified` is taken, as chain walks take it.
+  Without anchors the digest binding is the whole check, as for every
+  other walk.
+- **Not changed.** `RosterRecord::Snapshot`, its encoding and the attest
+  fold. The AR5 `JournalProof` still folds from position 1 (§8.2 item 5).
+  The collector deletes pointers only with the log's archive; there is one
+  per `snapshot_every` roster records.

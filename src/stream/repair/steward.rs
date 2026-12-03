@@ -272,6 +272,12 @@ impl Steward {
     /// segment to a roster proved from the anchor's own certified log
     /// (`JournalProof`), which an `Extend` would end. Returns whether a
     /// snapshot was written. Nothing is trimmed.
+    ///
+    /// After the release it points `archive/<journal log>/snapshot/<at>` at
+    /// the newest snapshot, new or not (SPEC §5.11): create-only, so a
+    /// crash between the append and the pointer is repaired by the next
+    /// check. Pointers are hints a reader verifies; a failed pointer write
+    /// costs readers a longer fold, never a wrong roster.
     pub(crate) async fn snapshot(&self, every: u64) -> io::Result<bool> {
         let journal = self.keepers.journal();
         let log = self
@@ -282,7 +288,7 @@ impl Steward {
         let epoch = Epoch(ballot.epoch);
         let result = async {
             if sealed.ended {
-                return Ok(false);
+                return Ok((false, Lsn(0)));
             }
             let roster = self
                 .keepers
@@ -293,7 +299,7 @@ impl Steward {
                 return Err(io::Error::other(JournalError::Unavailable));
             }
             if !plan::snapshot_due(roster.snapshot_at, sealed.head, every) {
-                return Ok(false);
+                return Ok((false, roster.snapshot_at));
             }
             let at = Lsn(sealed
                 .head
@@ -307,11 +313,18 @@ impl Steward {
             Journal::append(&*self.keepers, log, epoch, at, vec![bytes])
                 .await
                 .map_err(io::Error::other)?;
-            Ok(true)
+            Ok((true, at))
         }
         .await;
         let _ = Journal::release(&*self.keepers, log, epoch, None).await;
-        result
+        let (written, newest) = result?;
+        if newest > Lsn(0)
+            && let Some(archive) = &self.archive
+        {
+            // Best effort: the next check writes it again.
+            let _ = archive.point_snapshot(log, newest).await;
+        }
+        Ok(written)
     }
 
     /// A `Writer` claim on the journal log at an epoch above every one seen.

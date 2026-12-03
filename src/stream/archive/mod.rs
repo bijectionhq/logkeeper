@@ -24,6 +24,10 @@
 //!   content tag, link chaining, Merkle root and a `Committed` certificate
 //!   under the segment's members (AR1); terminals verify as AR5
 //!   (`VerifiedTerminal`, `locate_from_archive`).
+//! - **Snapshot pointers** (`snapshot.rs`). Create-only, empty objects
+//!   `snapshot/<at>` that the roster class writes after appending a roster
+//!   `Snapshot` record to its journal log (SPEC §5.11). Readers start the
+//!   roster fold at the newest one whose record reads back as a `Snapshot`.
 //! - **Collector** (`collector.rs`, LK's archive collector, R5). Deletes an
 //!   object only once it is unreachable from every live root of its log and
 //!   `H_arch` has passed: trimmed `records` slices and dominated hint
@@ -40,6 +44,7 @@ mod register;
 mod root;
 #[cfg(feature = "s3")]
 mod s3;
+mod snapshot;
 mod store;
 mod uploader;
 
