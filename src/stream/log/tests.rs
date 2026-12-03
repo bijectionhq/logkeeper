@@ -2108,6 +2108,55 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     assert_eq!(reader.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
 }
 
+/// §0.3 item 1 (single reader rule): a mixed quorum (1 fenced + 1 unfenced)
+/// must NEVER answer a fresh read. If the 3rd member is offline, `query`
+/// reports `fenced = true` (`Answer::Reread`) and `fresh` refuses to answer;
+/// once the 3rd (unfenced) member comes back, `query` waits for both unfenced
+/// members and answers from the all-unfenced quorum.
+#[tokio::test(start_paused = true)]
+async fn single_reader_rule_refuses_mixed_fenced_quorum_and_waits_for_third_member() {
+    let world = World::new(Q);
+    let db = world.db(64);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+    writer.append(&s1, Lsn(1), vec![rec(b"one")]).await.unwrap();
+    let m = members(&s1);
+
+    // Fence m[0] only (partial fence), and stop m[2] so only (m[0] fenced, m[1] unfenced) answer.
+    world.keepers.cut(key(1), m[0], true);
+    tokio::time::sleep(Q * 2).await;
+    let fencer = world.keepers.port(key(9), NodeId(9), cell(), pool());
+    let reply = fencer
+        .call(m[0], SegRequest::Fence { segment: s1.id })
+        .await
+        .unwrap();
+    assert!(matches!(reply, SegReply::Fenced(_)));
+    world.keepers.stop(m[2]);
+
+    let reader = world.log(3);
+    // Mixed quorum (m[0] fenced, m[1] unfenced) MUST report fenced = true -> Reread.
+    let q = reader.query(&s1).await.unwrap();
+    assert!(q.fenced, "mixed (fenced, unfenced) quorum must report fenced");
+    assert_eq!(q.answerable(Lsn(1)), Answer::Reread);
+    // `fresh` cannot answer from a mixed quorum while head is still s1.
+    assert_eq!(reader.fresh(&db).await, Err(LogError::Unavailable));
+
+    // Restart m[2] (unfenced): now an all-unfenced quorum (m[1], m[2]) exists
+    // and answers even though m[0] is still fenced!
+    world.keepers.restart(m[2]);
+    let q = reader.query(&s1).await.unwrap();
+    assert!(!q.fenced, "all-unfenced quorum (m[1], m[2]) answers");
+    assert_eq!(q.answerable(Lsn(1)), Answer::Serve { cut: Lsn(1) });
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot { query, .. } => {
+            assert!(!query.fenced);
+            assert_eq!(query.target, Lsn(1));
+        }
+        other => panic!("expected Fresh::Hot, got {other:?}"),
+    }
+}
+
 /// Final Decision (1): the writer ALSO rolls `K_S` at `max_segment_records`
 /// (`2^30` by default, AES-256-GCM random-nonce safety bound), in addition to `D_seg`.
 #[tokio::test(start_paused = true)]

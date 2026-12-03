@@ -1715,12 +1715,27 @@ impl Log {
     pub async fn fresh(&self, db: &DbRef) -> LogResult<Fresh> {
         let deadline = Instant::now() + self.inner.config.fresh_deadline;
         let mut pause = Duration::from_millis(1);
+        let mut last_head_version = None;
         loop {
             let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+            let same_head = last_head_version == Some(head.version);
+            last_head_version = Some(head.version);
             let segment = match &head.value {
                 Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
                 _ => return Ok(Fresh::Settled(head)),
             };
+            if same_head {
+                if Instant::now() >= deadline {
+                    return Err(LogError::Unavailable);
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(
+                    self.inner
+                        .config
+                        .beacon_interval
+                        .max(Duration::from_millis(1)),
+                );
+            }
             loop {
                 match self.query(&segment).await {
                     Ok(query) if query.fenced => break,
