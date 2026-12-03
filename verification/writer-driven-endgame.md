@@ -2,7 +2,8 @@
 
 > **Superseded** by [`docs/endgame/SPEC.md`](../docs/endgame/SPEC.md) (revision 3) and the
 > endgame hard cutover. Writer-driven reconfiguration (`Reconfigure`, `StartMove`), `Guard`
-> and the repairer are deleted. Kept as the design record.
+> and the repairer are deleted, and so are the Lean models and gates this file cites
+> (2026-12-04; see [`formal-inventory.md`](formal-inventory.md)). Kept as the design record.
 
 2026-11-29. This is the design spec for the owner-approved endgame:
 - chained authority;

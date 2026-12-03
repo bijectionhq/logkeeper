@@ -1,1 +1,0 @@
-{"version":1,"stream":23,"limits":{"max_record":8,"max_batch_bytes":4,"quota":16},"calls":[{"session":{"proposal":11,"tenure":"writer","authorized":true},"invocation":0,"response":1,"op":{"kind":"append","epoch":1,"at":1,"records":[[1,2,3,4,5,6,7,8,9]]},"result":{"kind":"too_large","max":8}}]}

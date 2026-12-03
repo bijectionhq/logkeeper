@@ -1,37 +1,13 @@
 # Expected results
 
-Lean 4.35.0 and TLC 2.19 from the pinned 1.7.4 release. Counts are for
+TLC 2.19 from the pinned 1.7.4 release. Counts are for
 the [stated bounds](README.md#tlc-model-and-bounds). Witness and control
 lengths count transitions after the initial state.
 
-## Lean
+## Lean (deleted)
 
-The Lake package builds with no `sorry`. These reports contain only standard
-axioms:
-- 21 stream-journal reports;
-- 24 I/O automaton reports;
-- 15 replacement reports;
-- 23 reconfiguration reports;
-- 20 WAL reports;
-- 11 writer reports;
-- four head reports;
-- one Study 117 bridge report.
-
-The reports include the two-keeper commit, capacity discard, split install and
-background checkpoint witnesses.
-
-| Control | Failing check |
-| --- | --- |
-| Append without complete Sync | `append_requires_sync` |
-| Two identities at the same promised epoch | `seal_tie_has_same_identity` |
-| Rank by the last record's epoch | `recovery_rank_is_synced_then_tail` |
-| Trim beyond the local head | `trim_below_head` |
-| Read through the accepted tail | `read_returns_exact_committed_records` |
-| Reuse a round from before invocation | `confirmed_round_is_fresh` |
-| Rank by the tail alone (reconfiguration) | `rank_is_prefix_order` |
-| Accept a cut that covers an uncommitted link (reconfiguration) | `cut_bounds_later_links` |
-| Commit `Reconfigure` on the outgoing majority alone (reconfiguration) | `committed_entries_agree_across_reconfiguration` |
-| Drop the joiner's admission (reconfiguration) | `two_copies_after_change` |
+The Lean reports and controls of this study were deleted with the rev-3 Lean package on
+2026-12-04; see the git history before commit `7fadebb4`.
 
 ## Passing TLC baselines
 

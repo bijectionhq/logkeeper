@@ -1,5 +1,10 @@
 # Logkeeper kernel: the unified design
 
+> **Historical.** A rev-3 design record. The Lean `Kernel`, `Contract`, `Takeover`,
+> `Liveness` and `Time` models, the import rules and the wave gates it names were deleted on
+> 2026-12-04. The current Lean model is [`Logkeeper.Ideal`](../lean/README.md) and the
+> current evidence is [`formal-inventory.md`](../formal-inventory.md).
+
 2026-12-02, revision 2. Snapshot: Logkeeper `521ad12d` (`/Users/sachaichbiah/code/lk-kernel-design`,
 read-only). Nothing was built.
 

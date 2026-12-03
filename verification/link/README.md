@@ -185,7 +185,7 @@ The writer links cover the recovery start and fallback epoch, append head and ta
 bounds, head sample freshness and eligibility, and the index and quorum decisions.
 The Lean statements apply these links to Sync agreement, exact fallback records,
 append sendability and confirmed sampling. They take reply provenance and the
-assigned byte slice from the async projection described in [the refinement notes](../lean/stream-async.md).
+assigned byte slice from the async projection described in the rev-3 refinement notes (`lean/stream-async.md`, deleted on 2026-12-04).
 
 The replacement links cover every projected Replace decision and the
 installation's ensemble and learner fields. The ensemble check also links

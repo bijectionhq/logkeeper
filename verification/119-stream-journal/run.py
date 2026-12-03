@@ -9,16 +9,8 @@ import sys
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
 from check_journal_wire import main as check_wire
-from study_tools import (
-    check_lean_mutation,
-    check_lean_theorems,
-    check_tla,
-    command_in,
-)
+from study_tools import check_tla
 
-LEAN = ROOT.parent / "lean"
-LAKE = Path.home() / ".elan/bin/lake"
-STUDY_117 = ROOT.parent / "117-shared-wal"
 JAVA = Path("/Users/sachaichbiah/cycle3/jdk/Contents/Home/bin/java")
 TLC = Path("/Users/sachaichbiah/cycle3/tools/formal/tla-1.7.4/tla2tools.jar")
 
@@ -311,90 +303,6 @@ def verify_tla(selected, *, kernel_only=False):
             run()
 
 
-def verify_lean(shared_wal):
-    results = ROOT / ".results"
-    build = results / "lean-build"
-    code, log, _ = command_in(LEAN, build, [str(LAKE), "build"])
-    if code:
-        raise SystemExit(f"Lean package failed to build. See {log}")
-
-    toolchain = (LEAN / "lean-toolchain").read_text().strip()
-    command = [str(LAKE), f"+{toolchain}", "-d", str(LEAN), "env", "lean"]
-    source = LEAN / "Logkeeper/Legacy/StreamJournal.lean"
-    check_lean_theorems(ROOT, command, source, count=21)
-    for model, count in (("StreamIO", 21), ("StreamIOWitness", 3),
-                         ("StreamReplacement", 15), ("StreamReconfiguration", 23),
-                         ("StreamWAL", 27),
-                         ("StreamWriter", 11), ("StreamHead", 4)):
-        check_lean_theorems(ROOT, command, LEAN / f"Logkeeper/Legacy/{model}.lean",
-                            count=count, case=f"lean-{model}")
-
-    controls = (
-        ("append-unsynced",
-         "def MayAppend (k : Keeper Payload) (epoch : Nat) : Prop := Synced k epoch",
-         "def MayAppend (k : Keeper Payload) (epoch : Nat) : Prop := k.promised = epoch ∧ True",
-         "exact admitted.2 -- synced guard"),
-        ("seal-tie",
-         "k.promised = epoch ∧ k.identity = identity",
-         "k.promised = epoch ∧ identity = identity",
-         "exact tied.2 -- identity guard"),
-        ("last-entry",
-         "def recoveryEpoch (vote : Vote (Record Payload)) : Nat := vote.ballot",
-         "def recoveryEpoch (vote : Vote (Record Payload)) : Nat := "
-         "(vote.history.getLast?.map Record.epoch).getD 0",
-         "rfl -- recovery key"),
-        ("trim-above",
-         "Synced k epoch ∧ through ≤ k.head",
-         "Synced k epoch ∧ through = through",
-         "exact admitted.2 -- trim guard"),
-        ("read-uncommitted",
-         "else some ⟨k.floor, k.head, ((k.history.take k.head).drop (start - 1)).take maxRecords⟩",
-         "else some ⟨k.floor, k.head, ((k.history.take k.tail).drop (start - 1)).take maxRecords⟩",
-         "exact ite_eq_right (Nat.not_lt_of_ge retainedFrom) -- read uses head"),
-        ("stale-round",
-         "def Fresh (call : Invocation) (round : CheckRound) : Prop :=\n  call.started ≤ round.opened",
-         "def Fresh (_call : Invocation) (_round : CheckRound) : Prop := True",
-         "exact confirmed.fresh -- fresh round guard"),
-    )
-    for name, old, new, failure in controls:
-        check_lean_mutation(ROOT, command, source, name, ((old, new),), failure)
-
-    reconfiguration = LEAN / "Logkeeper/Legacy/StreamReconfiguration.lean"
-    for name, old, new, failure in (
-        ("rank-tail-only",
-         "  tail a < tail b ∨ (tail a = tail b ∧ chainTail a < chainTail b)",
-         "  tail a < tail b",
-         "omega -- the rank key counts links"),
-        ("cut-ignores-next",
-         "chainHead ≤ ats.length ∧ atOf ats chainHead ≤ head ∧\n"
-         "    ∀ j, chainHead < j → j ≤ ats.length → head ≤ atOf ats j",
-         "chainHead ≤ ats.length ∧ atOf ats chainHead ≤ head ∧ True",
-         "cut.2.2 -- the cut covers no uncommitted link"),
-        ("link-outgoing-only",
-         "    (linkIncoming : Chosen (governedBy L incoming) epoch linked)\n",
-         "    (linkIncoming : True)\n",
-         "linkIncoming -- both majorities"),
-        ("no-admission",
-         "(admitted : holds d = true)",
-         "(admitted : True)",
-         "-- the joiner's copy"),
-    ):
-        check_lean_mutation(ROOT, command, reconfiguration, f"reconfiguration-{name}",
-                            ((old, new),), failure)
-
-    external = shared_wal / "SharedWAL.lean"
-    if not external.is_file():
-        raise SystemExit(f"Study 117 source unavailable at {external}. Pass --shared-wal.")
-    code, log, _ = command_in(ROOT, results / "lean-study-117", [
-        *command, f"--root={external.parent}", "-o", str(build / "SharedWAL.olean"),
-        str(external),
-    ])
-    if code:
-        raise SystemExit(f"Study 117 Lean module failed to build. See {log}")
-    bridge_command = [*command[:-1], "env", f"LEAN_PATH={build}:{LEAN / '.lake/build/lib/lean'}", "lean"]
-    check_lean_theorems(ROOT, bridge_command, ROOT / "WALBridge.lean", count=1, case="lean-wal-bridge")
-
-
 def verify_recovery_ballot():
     invariants = [("INVARIANT", law) for law in ("OneChosenValue", "SealRespectsCurrentLease")]
     for scenario, witness, switch, counterexample in (
@@ -433,28 +341,22 @@ def main():
     parser.add_argument("--scenario", choices=(*BASELINES, *KERNEL_BASELINES, *STANDALONE_TLA),
                         help="only check one TLC scenario")
     parser.add_argument("--kernel-only", action="store_true", help="only check the kernel TLC scenarios")
-    parser.add_argument("--lean-only", action="store_true", help="only build and check Lean")
     parser.add_argument("--recovery-ballot", action="store_true", help="only check the recovery and ordered-grant prototypes")
-    parser.add_argument("--shared-wal", type=Path, default=STUDY_117, help="Study 117 source directory")
     args = parser.parse_args()
     if args.kernel_only:
-        if args.scenario or args.lean_only or args.recovery_ballot:
+        if args.scenario or args.recovery_ballot:
             parser.error("--kernel-only runs independently")
         verify_tla(None, kernel_only=True)
         return
     if args.recovery_ballot:
-        if args.scenario or args.lean_only:
+        if args.scenario:
             parser.error("--recovery-ballot runs independently")
         verify_recovery_ballot()
         verify_ordered_grants()
         return
-    if args.lean_only and args.scenario:
-        parser.error("--lean-only and --scenario cannot be combined")
     if not args.scenario:
         check_wire()
-        verify_lean(args.shared_wal.resolve())
-    if not args.lean_only:
-        verify_tla(args.scenario)
+    verify_tla(args.scenario)
 
 
 if __name__ == "__main__":

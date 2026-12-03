@@ -5,106 +5,13 @@ authority, reconfiguration, the keeper protocol, the contract and the refinement
 keeper acknowledgement can become visible to a caller. The
 [expected results](EXPECTED.md) give the bounds, witnesses and controls.
 
-## Lean refinement
+## Lean refinement (deleted)
 
-[StreamJournal.lean](../lean/Logkeeper/StreamJournal.lean) uses arbitrary payloads
-and histories, natural-number event indices and exactly three keepers. Its
-ledger follows [PrefixAgreement](../lean/Logkeeper/PrefixAgreement.lean) and
-[DurableAcceptor](../lean/Logkeeper/DurableAcceptor.lean).
-
-| Ledger | Stream journal |
-| --- | --- |
-| Ballot | Epoch. Zero is an abstract bootstrap sentinel. Concrete epochs are embedded in the positive naturals. |
-| Prepared | The two durable first seals selected for an election. |
-| Report | The immutable snapshot from each of those seals. A same-identity retry preserves the election snapshot. |
-| Vote | The durable history image at a complete Sync or a successful Append. |
-| RankLE | Lexicographic order on the history's synced epoch and tail. Original entry epochs are ghost metadata. |
-| Chosen | An exact history prefix covered by two durable votes at one epoch. |
-
-Create, Seal, incomplete and complete Sync, synced floor installation,
-Append of one or more records, publication, Trim, Check, Read and Delete
-each have a keeper transition, matching the shipped keeper rules. An
-incomplete Sync stages durable data and a floor; the keeper's view does not
-change. Complete Sync publishes the history, its floor and a certified head.
-A staged floor can skip positions the writer already trimmed; their ghost
-records come from the seed. A delayed same-epoch complete Sync preserves the
-published history. Publication raises the head to a certified cut within
-the tail, with or without a retained record of the current epoch. Floor
-installation advances a synced keeper over a trimmed prefix it never
-received. Trim advances the floor and removes records from the retained
-view. Delete can tombstone a stream the keeper never created. The proof
-keeps trimmed records as ghost data for comparing histories across cuts.
-
-1. A chosen cut extends the previous chosen prefix as the head
-   advances. Taking the retained slice preserves contiguity and agreement
-   on the positions still retained.
-2. The seal winner contains every lower-epoch quorum choice, including a
-   choice whose second old vote arrives later. When complete Sync certifies
-   and publishes the adopted cut, a late lower-epoch quorum cannot extend
-   beyond the seal result.
-3. A fresh quorum Check samples a ready epoch. The earlier durable votes
-   remain visible at the eligible observations. Quorum overlap and
-   [Study 29](../29-read-index/ReadIndexProof.lean)'s cut argument put the
-   returned LSN inside the invocation window and above all prior
-   acknowledgements. The writer path covers the sampled tails with a certified
-   result. The non-writer path takes their maximum and requires quorum
-   head coverage. The cut argument uses observable single-record commit
-   cuts, including the logical cuts within a pipelined write.
-4. The append decision admits a fresh write at the next LSN for the sealed
-   identity. An identical retained retry reports success without adding a
-   record.
-5. The serving keeper's head covers a certified prefix. A read at or above
-   its floor returns exactly the requested slice of that prefix, including
-   records below another keeper's floor.
-
-The Lean execution supplies captured seal snapshots and quorum certificates
-for advertised cuts. The proof derives the ledger rules from those
-certificates and the keeper traces. A concrete witness creates, seals and
-syncs two keepers, then chooses a record while the third keeper is empty.
-
-[WALBridge.lean](WALBridge.lean) imports Study 117's SharedWAL source at
-`../117-shared-wal/SharedWAL.lean`. It specializes the
-reply-survival theorem to stream keeper images. A covered frame survives
-in the correct stream's recovered projection. The runner compiles Study
-117's source into Study 119's results directory.
-
-[StreamReconfiguration.lean](../lean/Logkeeper/StreamReconfiguration.lean)
-models the writer-driven endgame over entries
-([spec](../writer-driven-endgame.md) sections 3 to 5 and 4.8). Records and links
-are entries, and links take no LSN. Ranking by `(tail, chain_tail)` is prefix
-order within an epoch. Each configuration's execution refines
-[PrefixAgreement](../lean/Logkeeper/PrefixAgreement.lean) over entries, so a
-configuration has one record per LSN and one link per chain index. A
-`Reconfigure` link that commits on a majority of the outgoing and of the
-incoming ensemble composes the two executions, so every two commits are
-prefixes of one another across the link. The incoming execution only needs
-PrefixAgreement's rules for the ballots after the link's epoch. The module also
-proves these properties:
-- the publication cut bounds a head under link `k` by `at(k+1)`;
-- a certificate holds a genuine share when fewer than a majority of keys are
-  stolen;
-- the admission leaves two incoming copies of every earlier commit and transfers
-  the committed prefix to the incoming ensemble.
-
-Stream IDs are content-addressed. Their uniqueness, and the fact that a deleted
-ID is never recreated, rest on the hypothesis `CollisionResistant digest`. It is
-an explicit premise of each theorem, never an axiom.
-
-[StreamReplacement.lean](../lean/Logkeeper/StreamReplacement.lean) still
-describes the keeper's `Replace` request, which the Rust rules and
-`verification/link` bind to. It goes when `Replace` is deleted. It models one
-lost identity, two surviving identities, and one fresh learner. It proves fresh
-Seal quorum exclusion across both split orders, and preservation of an arbitrary
-acknowledged history when both survivors and the learner acquire the recovery
-seed. Composing the old and new fixed-ensemble executions requires a quorum
-certificate for that seed in the new execution.
-
-[StreamWAL.lean](../lean/Logkeeper/StreamWAL.lean) models arbitrary streams and
-decoded image entries within one checkpoint boundary. It verifies per-stream
-fragment completion, continuation across physical segments, and torn-tail replay.
-It models publishing the keeper-wide index after the extent pack is durable, then
-retiring the old files while newer entries keep arriving. Stream images can contain
-any retained and staged state.
+The Lean refinement of this study (`StreamJournal.lean`, the `Stream*` I/O, writer, head,
+WAL, replacement and reconfiguration models, and `WALBridge.lean`) modelled the rev-3
+writer-driven journal. It was deleted on 2026-12-04 with the rev-3 Lean package and remains
+in the git history before commit `7fadebb4`. The current Lean model is
+[`Logkeeper.Ideal`](../lean/README.md). This study now runs TLC only.
 
 ## TLC model and bounds
 
@@ -200,7 +107,6 @@ matters for leaves below the floor, which this model leaves out.
   that a trim quorum already discarded. The retention witness exercises this
   read at the third keeper. `RetentionReadCommitted` compares returned records
   with the chosen history and rejects a read that exposes the accepted tail.
-  The Lean proof derives the exact slice from that keeper's certified head.
 
 Open details include below-floor retries after the comparison bytes are
 discarded, propagation of floor and tombstones across keeper changes, and
@@ -213,12 +119,10 @@ S07's deployment ACL and consumer takeover policy are outside this model.
 python3 verification/119-stream-journal/run.py
 ```
 
-The runner uses the existing Lean 4.35.0 package and the pinned TLC 1.7.4
-jar. Use `--lean-only` or `--scenario protocol` for a subset. Pass
-`--shared-wal /path/to/117-shared-wal` when Study 117 is in a different
-checkout. The runner writes logs, generated TLC configurations and mutation
-sources to the ignored `.results/` directory. A control must fail at its
-designated theorem or invariant.
+The runner checks the wire tables and runs the pinned TLC 1.7.4 jar. Use
+`--scenario protocol` for a subset. The runner writes logs and generated TLC
+configurations to the ignored `.results/` directory. A control must fail at its
+designated invariant.
 
 ## Unified kernel scenarios
 
@@ -268,8 +172,8 @@ returns `Busy` and preserves its promise. See the [joint RTDB decision](../kerne
 The keeper's shared index changes the file-level representation of the
 durable WAL prefix. The model's durable image and the WAL bridge's
 per-stream projection still describe the same keeper effects. Study 119's
-WAL actions model record and reply durability. The Lean WAL projection models
-pack durability, index publication and retirement. The Rust keeper regressions
+WAL actions model record and reply durability. The (deleted) Lean WAL projection
+modelled pack durability, index publication and retirement. The Rust keeper regressions
 exercise the file syncs, directory syncs, rename and unlink.
 
 An isolated append still accepts before publishing. In the bounded schedule

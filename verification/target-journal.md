@@ -1,11 +1,13 @@
 # The writer-driven journal
 
-> **Superseded.** This describes the writer-driven journal that the endgame hard cutover
-> replaced. Logkeeper as built is [`docs/endgame/SPEC.md`](../docs/endgame/SPEC.md)
-> (revision 3, P1), [`docs/endgame/CONTRACT.md`](../docs/endgame/CONTRACT.md) and
-> [`docs/endgame/IMPLEMENTATION.md`](../docs/endgame/IMPLEMENTATION.md). `Reconfigure`,
+> **Historical.** This describes the rev-3 writer-driven journal that the endgame hard
+> cutover replaced; nothing here is current. Logkeeper is now specified by IDEAL §0 and
+> [`docs/endgame/SPEC-r4-authority.md`](../docs/endgame/SPEC-r4-authority.md). `Reconfigure`,
 > `StartMove`, `Guard`, the repairer, client allowlists, healthy-move rebalancing and timed
-> originals described here are deleted. Kept as the design record.
+> originals described here are deleted. The Lean models, trace and I/O runners, Lean
+> controls of Study 119 and the wave gates this file cites were deleted on 2026-12-04; the
+> current formal evidence is listed in [`formal-inventory.md`](formal-inventory.md). Kept as
+> the design record.
 
 2026-11-30. This is the specification of Logkeeper as built on `main`. It is the design of
 [`writer-driven-endgame.md`](writer-driven-endgame.md), with the changes that landed folded
