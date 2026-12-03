@@ -7,8 +7,8 @@ Logkeeper as built is [`docs/endgame/SPEC.md`](../docs/endgame/SPEC.md) (revisio
 are the design records of the writer-driven journal that the endgame cutover replaced.
 [`formal-inventory.md`](formal-inventory.md) lists what was machine-checked before it.
 
-**Status.** The cutover code has not been compiled, and none of the checks below has been
-run against it. Several still target deleted names (`Reconfigure`, the repairer identity
+**Status.** The cutover's compile pass has only begun (a workspace `cargo check` at
+`a90d002`), and none of the checks below has been run against the cutover code. Several still target deleted names (`Reconfigure`, the repairer identity
 class, `Guard`), and the Lean, TLA+ and differential models are not yet restated for the
 segment chain, claim and release, and the steward (IMPLEMENTATION §8.2). Restating them is
 part of the compile pass.
