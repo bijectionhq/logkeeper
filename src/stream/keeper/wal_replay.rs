@@ -17,6 +17,34 @@ pub(super) fn operation_body(bytes: &[u8]) -> Option<&[u8]> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const CONTEXT_BYTES: usize = 1 + 32 + 16 + 32 + 8 + 1;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out@ == seq![OPERATION_TAG] + context@ + request@,
+))]
+pub(super) fn encode_logged(context: &[u8; CONTEXT_BYTES], request: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(request.len().saturating_add(CONTEXT_BYTES + 1));
+    out.push(OPERATION_TAG);
+    out.extend_from_slice(context);
+    out.extend_from_slice(request);
+    out
+}
+
+/// Split the logged operation body after the entry tag has been consumed.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_some() == (body@.len() > CONTEXT_BYTES),
+    out matches Some((context, request)) ==>
+        context@ == body@.take(CONTEXT_BYTES as int)
+        && request@ == body@.skip(CONTEXT_BYTES as int),
+))]
+pub(super) fn split_logged(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    if body.len() <= CONTEXT_BYTES {
+        return None;
+    }
+    Some(body.split_at(CONTEXT_BYTES))
+}
+
 pub(super) enum Fragment {
     Middle,
     First,

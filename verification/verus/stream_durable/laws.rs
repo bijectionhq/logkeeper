@@ -1,9 +1,10 @@
 use super::{
     gate::{Cover, GateInput, GateState, Stage, advance_spec, all_covered, completion_step, cover_le,
         cover_published, gate_halt, ready_spec, release_spec, stage_code},
-    plan::{CONTEXT_BYTES, encode_logged, leaves_cover, ledger_complete, reserve_admits, split_logged},
+    plan::{leaves_cover, ledger_complete, reserve_admits},
     sigma::{activity_next, record_material_present},
-    wal_replay::{OPERATION_TAG, entry_complete, gone_after, operation_body},
+    wal_replay::{CONTEXT_BYTES, OPERATION_TAG, encode_logged, entry_complete, gone_after,
+        operation_body, split_logged},
 };
 use vstd::prelude::*;
 

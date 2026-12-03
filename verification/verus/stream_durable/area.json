@@ -223,14 +223,14 @@
       "defect": "drop the first request byte from the logged envelope",
       "mutate": [
         {
-          "file": "src/stream/keeper/plan.rs",
+          "file": "src/stream/keeper/wal_replay.rs",
           "find": "    out.extend_from_slice(request);",
           "replace": "    if !request.is_empty() {\n        out.extend_from_slice(&request[1..]);\n    }"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/keeper/plan.rs",
+          "file": "src/stream/keeper/wal_replay.rs",
           "function": "encode_logged",
           "category": "postcondition not satisfied"
         }

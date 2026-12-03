@@ -3,8 +3,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use super::wal_replay::OPERATION_TAG;
-
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == (!adds_record || reserve as int + wal_bytes as int <= free as int),
 ))]
@@ -17,34 +15,6 @@ pub(super) fn reserve_admits(adds_record: bool, free: u64, reserve: u64, wal_byt
 ))]
 pub(super) fn ledger_complete(first_missing: u64, floor: u64) -> bool {
     first_missing >= floor
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const CONTEXT_BYTES: usize = 1 + 32 + 16 + 32 + 8 + 1;
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out@ == seq![OPERATION_TAG] + context@ + request@,
-))]
-pub(super) fn encode_logged(context: &[u8; CONTEXT_BYTES], request: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(request.len().saturating_add(CONTEXT_BYTES + 1));
-    out.push(OPERATION_TAG);
-    out.extend_from_slice(context);
-    out.extend_from_slice(request);
-    out
-}
-
-/// Split the logged operation body after the entry tag has been consumed.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out.is_some() == (body@.len() > CONTEXT_BYTES),
-    out matches Some((context, request)) ==>
-        context@ == body@.take(CONTEXT_BYTES as int)
-        && request@ == body@.skip(CONTEXT_BYTES as int),
-))]
-pub(super) fn split_logged(body: &[u8]) -> Option<(&[u8], &[u8])> {
-    if body.len() <= CONTEXT_BYTES {
-        return None;
-    }
-    Some(body.split_at(CONTEXT_BYTES))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -125,7 +95,7 @@ pub(super) fn leaves_cover(through: u64, leaves_durable: u64) -> bool {
 mod keeper_kernel {
     use std::{collections::HashSet, io};
 
-    use super::{CONTEXT_BYTES, RoundPlan, encode_logged, reserve_admits, split_logged};
+    use super::{RoundPlan, reserve_admits};
     use bytes::{Buf, BufMut, Bytes};
     use journal_history::{
         KeeperId, Lsn, StreamId,
@@ -139,7 +109,7 @@ mod keeper_kernel {
         life::Image,
         sigma::{ActivityImage, Images, StoredEntry},
         wal::{FRAME_OVERHEAD, Output, SEGMENT_BYTES},
-        wal_replay::Entry06,
+        wal_replay::{CONTEXT_BYTES, Entry06, encode_logged, split_logged},
     };
     use crate::stream::{
         codec::invalid,
