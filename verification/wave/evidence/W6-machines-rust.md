@@ -1,6 +1,8 @@
 # W6-machines-rust gate
 
 - Commit: `7269396997c25725b7fcacb4dd305ddfaf637e0c`
+- Worktree changes: none
+- The tested commit was verified as an ancestor of `origin/main` before the registered run and again before recording this evidence.
 - Host: `sachas-mini-2`
 - Result: **passed across the registered run and Cargo continuation**
 - The registered run exited 1 when the disk guard deferred commands 06–09.
@@ -21,6 +23,6 @@
 
 ## Cargo continuation
 
-After disk space recovered, the four filtered Cargo commands ran through the same semaphore on the same landed commit. They exited 0 with 13 Seal tests, 5 Holder tests, 7 Observe tests, and 3 outcome tests. The continuation output is in `focus-continuation.log` in the same log directory. All four filters also passed directly on the Cargo binary from the closing workspace run while the continuation waited.
+The registered run started with an empty `git status --porcelain` and passed commands 01–05 and 10. The four deferred Cargo commands ran again through the wave semaphore on the same landed commit from a clean checkout. They exited 0 with 13 Seal tests, 5 Holder tests, 7 Observe tests, and 3 outcome tests. The continuation log in `focus-clean-continuation.log` records the tested commit, `Worktree changes: none` at the start, and an empty status after the last command.
 
 Workspace Cargo passed 641 tests with one ignored, including both new proposer regressions and both signed Writer controls. Lake and the audit passed for 5,579 theorems across 78 modules. All 11 Verus areas passed. The D.4 link floor was present. The linker accepted 110 equivalences, rejected all 231 controls at their declared theorems, and inventoried 202 harness declarations. NS1–NS3, NH1–NH4, NO1–NO7, and NB1 were rejected at their designated Verus or Lean link checks. Both new Observe floor-dropping controls were rejected at the joint frontier equivalence.
