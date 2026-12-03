@@ -214,6 +214,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         SegRequest::Trim {
             segment: one,
             through: Lsn(2),
+            seal: None,
         },
         SegRequest::Drop { segment: one },
         SegRequest::Fence { segment: two },
@@ -306,7 +307,7 @@ mod tests {
                 let a = &seeds[(g.next() % seeds.len() as u64) as usize];
                 let b = &seeds[(g.next() % seeds.len() as u64) as usize];
                 let mut input = mutate(a, b, || g.next());
-                if g.next() % 3 == 0 {
+                if g.next().is_multiple_of(3) {
                     input.extend_from_slice(b);
                 }
                 input
