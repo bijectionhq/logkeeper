@@ -487,7 +487,7 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 ### 5.9 Restore and declared-loss salvage
 
-**Restore** to a position or a system time (O7, R-COMPLETENESS-4). **As-of reads: the hold is lifted. Restore and fork at an arbitrary cut: HELD until EG-W4;** until then they land only on a retained `Announce` with `through ≤ at`, and the restore API reports the restorable points separately from the readable floor. It never advertises the window as the restore range.
+**Restore** to a system time (O7, R-COMPLETENESS-4; EG-W4). Restore and fork reach any cut `c` in the restorable range `[from, through]` (`from` = the readable floor, `through` = the head's system time), reported apart from the readable floor by `RestorePoints`. The holder's `fork_point(c)` flushes and pins the current root first when `c` is above the newest root's `t_through`, so `cap ≤ t_through(at)` always holds. The child's genesis carries `ForkBasis{parent, at, image, cap: Some(t_c)}` (CONTRACT §3); a fork at the head carries `cap: None`. Lifecycle request: `RestoreAt{name, as_of}`.
 
 **The history law.** RTDB storage is bitemporal, and compaction keeps every row version whose system-time end is newer than `now − history_window`. The current root read through `with_system_time_cap(t_c)` therefore answers every cut `c` with `t_c ≥ floor = now − history_window`. Restore and fork at `c` are a fork whose basis is (current root, cap `t_c`): no archive replay, no retained old roots, no `Hold`, and the parent is not woken for history. **The readable floor** is folded and monotone: `floor = max(previous floor, newest announced t_through − history_window)`. One accessor serves the read gate, definition eviction and compaction's drop test. Widening the window applies only going forward: history grows from the change, and days already behind the floor never come back. Narrowing applies at once. A fork or restore child inherits its parent's window at the pin, and may change it later with an ordinary `HistoryWindow` record. Until the compaction retention horizon exists (after EG-W3), compaction keeps every superseded version, so as-of reads are exact back to the floor.
 
@@ -495,7 +495,7 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 | Step | Operation | Safe by |
 | --- | --- | --- |
-| 0 | Check `t_c ≥ history_floor` of `inc` (or a `Hold`'s named snapshot). Otherwise refuse `basis-retired` before any write | Read only |
+| 0 | Check `t_c` is in `restorable_range` of `inc` (or a named pin). Otherwise refuse `basis-retired` before any write. Then `fork_point(t_c)` pins the current root covering `t_c` | Read only, then a 15-min hold |
 | 1 | P4 `put_if(name#n: Live(inc) → Restoring{from: inc, to: inc', cut: c})`, and arm the lifecycle item. `inc'` is chosen here | R7. A competing drop or restore fails the CAS |
 | 2 | Fork `inc → inc'` with basis (current root, cap `t_c`) (5.7, fork steps 1–3, then the genesis). Idempotent: the genesis is a function of the `Fork` record. No separate `Creating` state: `Restoring.to` binds `inc'`. The child's compaction materializes the capped image | L1, L2 |
 | 3 | Holder of `inc`, after a consistent read of `Restoring{from: inc}`: P1 `end(dispose = true)` | R5 |
@@ -665,7 +665,7 @@ Everything else is liveness or policy and decides nothing: `w_serve`, deadline `
 11. **A move across storage domains is a copy** whose cost grows with data size.
 12. **History is bounded by the window, and erasure reaches it.**
     - As-of reads reach any cut at or above the readable floor, within the database's `history_window` (default 7 days, 1 day on a free tier, at most `W_max` = 35 days). Named snapshots held by `Hold`s reach further back.
-    - Until EG-W4, restore and fork land only on retained roots.
+    - Restore and fork reach any cut in the restorable range (EG-W4).
     - Widening the window applies only going forward.
     - An `Erase` removes the rows from every version, so a read or restore before the erase sees them as absent.
     - The window costs storage: compaction keeps the row versions superseded within it.
