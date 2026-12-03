@@ -28,6 +28,10 @@ changes of the move:
   from both buckets whichever check refuses it, so no refused create leaves
   a key behind (before, a refusal on the first check left a key that a
   stopped destruction had not deleted).
+- The epoch-key test asserts the lease contract: a key cached before a
+  forget may be served until its lease (`L_KEY`) lapses, and the forget is
+  complete once every such lease has lapsed (it expected the other
+  process's live lease to refuse at once).
 
 **Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
 for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build

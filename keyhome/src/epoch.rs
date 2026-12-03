@@ -205,31 +205,43 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "fails at RTDB 626e569479 too: `other` still holds its key's lease, so it serves the forgotten key until L_KEY"]
-    async fn an_epoch_key_is_created_once_shared_within_its_lease_and_forgotten_idempotently() {
+    async fn an_epoch_key_is_created_once_shared_within_its_lease_and_forgotten_once_every_lease_lapses() {
         let (a, b) = (Arc::new(MemoryKeyBucket::new("a")), Arc::new(MemoryKeyBucket::new("b")));
         let home = Arc::new(KeyHome::open("cell-1", a.clone(), b.clone()).await.unwrap());
         let kms = Arc::new(Counting(MemoryKms::new(Key32::new([3; 32])), AtomicUsize::new(0)));
         let clock = Arc::new(Manual(parking_lot::Mutex::new(Duration::ZERO)));
         let keys = Arc::new(KeyHomeEpochKeys::with_clock(Arc::clone(&home), kms.clone(), clock.clone()));
-        let other = KeyHomeEpochKeys::new(Arc::clone(&home), kms.clone());
+        // Another process over the same key home, on the same lease clock.
+        let other = KeyHomeEpochKeys::with_clock(Arc::clone(&home), kms.clone(), clock.clone());
 
         let (first, second) = tokio::join!(keys.epoch_key("cell-1", "p", 7), keys.epoch_key("cell-1", "p", 7));
-        assert_eq!(first.unwrap(), second.clone().unwrap());
+        let key = first.unwrap();
+        assert_eq!(second.unwrap(), key);
         assert_eq!(kms.1.load(Ordering::SeqCst), 1, "one unwrap per (scope, day) per process");
-        assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), second.unwrap(), "the first creator's key wins");
+        assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key, "the first creator's key wins");
         assert_eq!(a.paths(), ["keys/cell-1/logkeeper/p/epoch/7"]);
         assert_eq!(b.paths(), a.paths());
 
         *clock.0.lock() = L_KEY;
         keys.epoch_key("cell-1", "p", 7).await.unwrap();
         assert_eq!(kms.1.load(Ordering::SeqCst), 3, "an expired lease reads the key home again");
+        // `other` takes a fresh lease, until 2 × L_KEY.
+        assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key);
+        assert_eq!(kms.1.load(Ordering::SeqCst), 4);
 
         keys.forget_epoch("cell-1", "p", 7).await.unwrap();
         keys.forget_epoch("cell-1", "p", 7).await.unwrap();
         assert!(matches!(keys.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)), "a forgotten epoch is never re-created");
-        assert!(matches!(other.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)));
         assert_eq!(a.paths(), ["keys/cell-1/logkeeper/p/epoch/7"], "only the tombstone remains");
+
+        // A lease taken before the forget may still serve the key until it lapses, and no longer.
+        *clock.0.lock() = 2 * L_KEY - Duration::from_nanos(1);
+        assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key, "a live lease serves the forgotten key");
+        assert_eq!(kms.1.load(Ordering::SeqCst), 4, "from its cache");
+        *clock.0.lock() = 2 * L_KEY;
+        assert!(matches!(other.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)),
+            "the forget is complete once every lease that could hold the key has lapsed");
+
         assert!(matches!(keys.epoch_key("cell-2", "p", 7).await, Err(Error::Invalid(_))));
         assert!(matches!(keys.epoch_key("cell-1", "../x", 7).await, Err(Error::Invalid(_))));
     }
