@@ -111,12 +111,18 @@ mod tests {
         }
     }
 
+    /// The keepers' identities, trusted by the log's verifier.
+    fn identities() -> Arc<crate::stream::log::identity::TestIdentities> {
+        static IDS: std::sync::OnceLock<Arc<crate::stream::log::identity::TestIdentities>> =
+            std::sync::OnceLock::new();
+        Arc::clone(IDS.get_or_init(Default::default))
+    }
+
     fn members() -> Vec<Member> {
         (1..=3)
             .map(|k| Member {
                 keeper: KeeperId(k),
                 zone: format!("z{k}"),
-                key: journal_contract::next::log::test_fence_signer(KeeperId(k)).public_key(),
             })
             .collect()
     }
@@ -129,9 +135,7 @@ mod tests {
         for m in members() {
             let mut settings = StoreSettings::new(m.keeper, m.zone.clone(), QUIET_MS);
             settings.capacity = 64;
-            settings.fence_key = Some(Arc::new(journal_contract::next::log::test_fence_signer(
-                m.keeper,
-            )));
+            settings.identity = Some(Arc::new(identities().issue(m.keeper)));
             let keys: Arc<dyn EpochKeys> = keys.clone();
             let store = SegmentStore::open(
                 &dir.join(format!("{}", m.keeper.0)),
@@ -171,6 +175,7 @@ mod tests {
             cell,
             pool,
             config,
+            identities(),
         )
         .unwrap()
     }

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
-    CellId, DbId, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId, test_fence_signer,
+    CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
+    identity::TestIdentities,
 };
 use parking_lot::Mutex;
 
@@ -40,12 +41,13 @@ struct Inner {
     epoch: tokio::time::Instant,
     quiet_ms: u64,
     expiry_ms: u64,
+    /// The keepers' test identities (stand-ins for CA-bound keys).
+    identities: Arc<TestIdentities>,
 }
 
-/// An in-process keeper's fence key: the deterministic test key, whose
-/// public half its `Member.key` names.
-fn fence_key(keeper: KeeperId) -> Arc<journal_contract::next::log::Signer> {
-    Arc::new(test_fence_signer(keeper))
+/// An in-process keeper's identity, as its fence-reply signer.
+fn identity(identities: &TestIdentities, keeper: KeeperId) -> Arc<dyn IdentitySigner> {
+    Arc::new(identities.issue(keeper))
 }
 
 /// A set of in-process keepers, one per `(keeper, zone)` given.
@@ -60,9 +62,9 @@ impl MemoryKeepers {
             .map(|k| Member {
                 keeper: KeeperId(k),
                 zone: format!("z{}", (k - 1) % zones),
-                key: test_fence_signer(KeeperId(k)).public_key(),
             })
             .collect();
+        let identities = Arc::new(TestIdentities::new());
         let keepers = members
             .iter()
             .map(|m| {
@@ -70,7 +72,7 @@ impl MemoryKeepers {
                     m.keeper,
                     Mutex::new(Keeper {
                         segments: Segments::new(m.keeper, m.zone.clone(), quiet_ms, usize::MAX)
-                            .with_fence_key(fence_key(m.keeper)),
+                            .with_identity(identity(&identities, m.keeper)),
                         wal: Vec::new(),
                     }),
                 )
@@ -83,6 +85,7 @@ impl MemoryKeepers {
             epoch: tokio::time::Instant::now(),
             quiet_ms,
             expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
+            identities,
         }))
     }
 
@@ -98,10 +101,15 @@ impl MemoryKeepers {
                 usize::MAX,
             )
             .with_expiry(expiry_ms)?
-            .with_fence_key(fence_key(*keeper));
+            .with_identity(identity(&inner.identities, *keeper));
         }
         inner.expiry_ms = expiry_ms;
         Ok(Self(Arc::new(inner)))
+    }
+
+    /// The verifier of these keepers' identities.
+    pub fn identities(&self) -> Arc<TestIdentities> {
+        self.0.identities.clone()
     }
 
     /// Every keeper with its zone.
@@ -152,7 +160,7 @@ impl MemoryKeepers {
             )
             .with_expiry(self.0.expiry_ms)
             .expect("checked by with_expiry")
-            .with_fence_key(fence_key(keeper));
+            .with_identity(identity(&self.0.identities, keeper));
             for event in k.wal.clone() {
                 segments.replay(event, now);
             }

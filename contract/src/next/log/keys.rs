@@ -59,13 +59,3 @@ impl std::fmt::Debug for Signer {
         f.debug_tuple("Signer").field(&self.public_key()).finish()
     }
 }
-
-/// A keeper's deterministic fence key for tests and in-memory worlds (the
-/// reference log, in-process keepers). Never use it for a real keeper.
-pub fn test_fence_signer(keeper: super::KeeperId) -> Signer {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"logkeeper/test-fence-key\0");
-    hasher.update(keeper.0.to_be_bytes());
-    Signer::from_seed(&hasher.finalize().into())
-}

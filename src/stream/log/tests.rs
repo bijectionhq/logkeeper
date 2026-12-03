@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use journal_contract::conformance::log::{LogHarness, run};
 use journal_contract::next::log::{
-    Answer, CellId, DbId, DbRef, FenceCertificate, Head, SignedFenced, test_fence_signer, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
+    Answer, CellId, DbId, DbRef, FenceCertificate, Head, SignedFenced, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
     Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
@@ -70,6 +70,7 @@ impl World {
             cell(),
             pool,
             self.config.clone(),
+            self.keepers.identities(),
         )
         .unwrap()
     }
@@ -103,6 +104,9 @@ impl LogHarness for World {
     }
     fn key(&self, n: u8) -> [u8; 32] {
         key(n)
+    }
+    fn verifier(&self) -> Arc<dyn journal_contract::next::log::IdentityVerifier> {
+        self.keepers.identities()
     }
 }
 
@@ -310,7 +314,7 @@ async fn losing_two_keepers_is_a_declared_loss() {
     // The loss carries its evidence and minority certificate, so any
     // reader re-checks it: the successor adopts on it.
     assert!(matches!(&basis, RootBasis::Lost { evidence, .. } if evidence.keepers == m[..2]));
-    assert_eq!(ended.value.check_basis(), Ok(()));
+    assert_eq!(ended.value.check_basis(&*world.keepers.identities()), Ok(()));
     let successor = world.db(3);
     writer
         .adopt(&successor, Bytes::from_static(b"r"), Lsn(0), chain, basis.clone(), Lsn(0))
@@ -416,11 +420,11 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         last_masking: Lsn(0),
     };
     assert_eq!(
-        end(RootBasis::sealed(&segment, Lsn(1), minority), false).check_basis(),
+        end(RootBasis::sealed(&segment, Lsn(1), minority), false).check_basis(&*world.keepers.identities()),
         Err(LogError::InvalidFence)
     );
-    assert_eq!(end(basis.clone(), true).check_basis(), Err(LogError::UnprovenLoss));
-    assert_eq!(end(basis, false).check_basis(), Ok(()));
+    assert_eq!(end(basis.clone(), true).check_basis(&*world.keepers.identities()), Err(LogError::UnprovenLoss));
+    assert_eq!(end(basis, false).check_basis(&*world.keepers.identities()), Ok(()));
 }
 
 /// T2: a reader never answers a target that is not committed. A record
@@ -916,7 +920,9 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     let certificate = sealer.fence(&segment).await.unwrap();
     assert_eq!(certificate.end().map(|(end, _)| end), Some(Lsn(3)));
     assert_eq!(
-        certificate.check(&segment).map(|(end, _, quorum)| (end, quorum)),
+        certificate
+            .check(&segment, &*world.keepers.identities())
+            .map(|(end, _, quorum)| (end, quorum)),
         Ok((Lsn(3), true))
     );
     let port = world.keepers.port(key(2), NodeId(2), cell(), pool());
@@ -958,9 +964,23 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     );
     // A forged keeper signature, or fewer than a quorum: refused.
     let mut forged = certificate.clone();
-    forged.replies[0].signature.0[0] ^= 1;
+    forged.replies[0].signature.signature[0] ^= 1;
     assert_eq!(
         sealer.admit(&with_fence(3, seal_at(3), forged), &segment).await,
+        Err(LogError::InvalidFence)
+    );
+    // A reply signed by a key the cell CA never issued for that keeper.
+    let mut impostor = certificate.clone();
+    impostor.replies[0] = SignedFenced::sign(
+        &crate::stream::log::identity::TestIdentities::untrusted(impostor.replies[0].keeper, 9),
+        segment.id,
+        Lsn(3),
+        seal_at(3).chain,
+        impostor.replies[0].at_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        sealer.admit(&with_fence(3, seal_at(3), impostor), &segment).await,
         Err(LogError::InvalidFence)
     );
     let mut minority = certificate.clone();
@@ -976,12 +996,13 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
             .iter()
             .map(|k| {
                 SignedFenced::sign(
-                    &test_fence_signer(*k),
+                    &world.keepers.identities().issue(*k),
                     segment.id,
-                    *k,
                     Lsn(1),
                     seal_at(1).chain,
+                    1_000,
                 )
+                .unwrap()
             })
             .collect(),
     };
@@ -1310,7 +1331,6 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         keeper,
         zone: zone.to_owned(),
         address: String::new(),
-        fence_key: journal_contract::next::log::test_fence_signer(keeper).public_key(),
         formats: vec![journal_contract::next::log::LOG_FORMAT],
         state: HintState::Serving,
         expires_at_ms: 2_000,

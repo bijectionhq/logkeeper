@@ -30,6 +30,8 @@ pub trait LogHarness {
     fn quiet(&self) -> Duration;
     /// The key digest of node `n`.
     fn key(&self, n: u8) -> [u8; 32];
+    /// The verifier of this world's keeper identities (fence replies).
+    fn verifier(&self) -> std::sync::Arc<dyn crate::next::log::IdentityVerifier>;
 }
 
 /// Runs every check.
@@ -390,7 +392,7 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     let certificate = log.fence(&segment).await.unwrap();
     assert_eq!(
         certificate
-            .check(&segment)
+            .check(&segment, &*harness.verifier())
             .map(|(end, _, quorum)| (end, quorum)),
         Ok((Lsn(1), true)),
         "a fence returns a quorum's signed replies, E their max"
@@ -767,7 +769,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         "an orphan root whose through is not the basis's end"
     );
     let mut forged = sealed.clone();
-    certificate_of(&mut forged).replies[0].signature.0[0] ^= 1;
+    certificate_of(&mut forged).replies[0].signature.signature[0] ^= 1;
     assert_eq!(
         log.adopt(&target, root.clone(), end, chain, forged, last_masking)
             .await,
@@ -812,7 +814,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         "a minority certificate outside a declared loss"
     );
     assert_eq!(
-        at_floor(sealed.clone()).check(Lsn(0), &base),
+        at_floor(sealed.clone()).check(Lsn(0), &base, &*harness.verifier()),
         Err(LogError::InvalidFence)
     );
     assert_eq!(log.head(&target).await, Ok(None));
@@ -1024,7 +1026,7 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             ..
         }
     ));
-    assert_eq!(ended.value.check_basis(), Ok(()));
+    assert_eq!(ended.value.check_basis(&*harness.verifier()), Ok(()));
 }
 
 /// Polls two futures to completion together (no runtime dependency).
@@ -1332,6 +1334,9 @@ mod tests {
         }
         fn key(&self, n: u8) -> [u8; 32] {
             [n; 32]
+        }
+        fn verifier(&self) -> Arc<dyn crate::next::log::IdentityVerifier> {
+            self.world.lock().unwrap().identities()
         }
     }
 

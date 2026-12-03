@@ -15,7 +15,7 @@
 use bytes::Bytes;
 use journal_contract::next::log::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
-    SegmentGenesis, SegmentId, chain_base, chain_step, test_fence_signer,
+    SegmentGenesis, SegmentId, chain_base, chain_step,
 };
 use journal_history::Signer;
 
@@ -53,7 +53,6 @@ fn genesis(nonce: u128) -> SegmentGenesis {
             .map(|(zone, k)| Member {
                 keeper: KeeperId(k),
                 zone: (*zone).to_owned(),
-                key: test_fence_signer(KeeperId(k)).public_key(),
             })
             .collect(),
         masking_base: Lsn(0),

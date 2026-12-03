@@ -1,6 +1,7 @@
 # The Logkeeper ↔ RTDB contract (r4)
 
-2026-12-03, revision 6 (root bases: every root carries a checkable
+2026-12-03, revision 7 (fence replies signed by keepers' CA-bound
+identities; revision 6: root bases, every root carries a checkable
 `RootBasis`; revision 5: the history-proof anchor and fence certificates;
 revision 4: epoch keys, keeper hints, paced reseal). It follows `SPEC-r4-authority.md` (SPEC r4), which
 governs it. This is the interface the RTDB adapter codes against:
@@ -31,7 +32,8 @@ is no compatibility path.
     declared loss's `RootBasis::Lost`.
 - A **segment** has a fixed writer key, a fresh Ed25519 `segment_key`, and
   `MEMBERS = 3` keepers, one per zone. `QUORUM = 2`. Each `Member{keeper,
-  zone, key}` names the keeper's Ed25519 fence key. Its `SegmentGenesis`
+  zone}` names a keeper; it signs with its CA-bound identity (§3), so the
+  genesis names no key. Its `SegmentGenesis`
   names `base`, `predecessor` (`Empty`, `Root{digest, through, chain, basis}`, or
   `Segment{id, end, members, chain, seal, fence}`) and `masking_base`. The
   id is the digest of the genesis.
@@ -114,17 +116,23 @@ is no compatibility path.
     genesis whose `E` is below a signed commit it can read from a quorum.
 - **Fence certificates** (SPEC r4 §7.1 step 6). Batch seals do not
   protect `E` on their own. Each keeper signs its `Fenced` reply with its
-  fence key: `SignedFenced{keeper, accepted, chain, signature}` over
-  `"logkeeper/fenced/v1\0" ‖ segment ‖ keeper ‖ accepted ‖ chain`, where
-  `chain` is its chain digest at `accepted`. A `FenceCertificate{replies}`
+  CA-bound identity key (the key of its mTLS certificate):
+  `SignedFenced{keeper, accepted, chain, at_ms, signature}`, where `chain`
+  is its chain digest at `accepted` and `at_ms` its wall clock when it
+  signed. The signature is an `IdentitySignature{chain, scheme,
+  signature}` over `"logkeeper/fenced/v1\0" ‖ segment u128 ‖ keeper u128 ‖
+  accepted u64 ‖ chain 32 ‖ at_ms u64`; it carries the signer's
+  certificate chain, so verifying needs only the cell's trust anchors. A `FenceCertificate{replies}`
   from a quorum fixes `E = max accepted` and the chain there.
   - Every next value carries it: `Predecessor::Segment.fence`, and the
     root basis (`RootBasis::Segment` or `Lost`) of `Head::Cold`,
     `Head::End`, `adopt` and `Predecessor::Root`.
   - A seal refuses to record any other `E` or chain. The successor
     writer, a waker of a Cold head, the pool-move receiver (`adopt`) and
-    history-proof verifiers check it: distinct members, signatures under
-    their `Member.key`, a quorum, `E` and chain equal to the max reply's.
+    history-proof verifiers check it: distinct members, each reply's
+    certificate chaining to the cell CA and valid at its `at_ms` (the
+    keeper-witnessed signing time), its leaf naming the member with the
+    keeper role, the signature verifying under the leaf's key, a quorum, `E` and chain equal to the max reply's.
     Otherwise `InvalidFence`.
   - A minority certificate (fewer than a quorum) is admissible **only** in
     a declared loss's `RootBasis::Lost`, with its `LossEvidence`, at
@@ -156,10 +164,16 @@ is no compatibility path.
   predecessor's basis (a Cold head's, or the one its fence built). A
   `Segment`/`Lost` basis names the segment by id, base and members only;
   a reader holding the genesis checks them against it.
-  - Keepers load their fence key from `Config.fence_key` (PKCS#8 Ed25519;
-    default `<data>/fence.key`, created at first start), print the public
-    half, and advertise it in `KeeperHint.fence_key`. A configured keeper
-    names it as `fence_key` (64 hex digits).
+  - There is no separate fence key: no `fence.key`, no `fence_key` in a
+    hint or a node's configuration. A key a hint might advertise would be
+    trusted only as far as the hint; the certificate chain is checked
+    against the CA. A renewed certificate (a new key) leaves earlier
+    replies valid, because each is judged at its own `at_ms`.
+  - Verifiers implement `IdentityVerifier` (`next::log::identity`):
+    Logkeeper's `transport::CaIdentityVerifier` checks the chain to the cell
+    CA, the keeper role and the node id. `TestIdentities` stands in for
+    tests. `Log`, history-proof verification and the reference log all
+    take one.
 - **Chain digests at roots.** `Head::Cold.chain` is the history's chain
   digest at `through`; `End.chain` at `end`; a wake copies it into
   `Predecessor::Root.chain`. A segment's chain starts at
@@ -208,7 +222,7 @@ effect), `Corrupted`.
 - `NodeConfig` is the node's configuration. Its fields: cell, pool,
   `registers` (`s3://bucket`), `quiet_ms`, `beacon_interval_ms`,
   `delay_bound_ms` (beacons ≤ (q − d_max)/2), `keepers` (configured: id,
-  zone, address, fence_key), `keeper_hints`, certificate, key and CA.
+  zone, address), `keeper_hints`, certificate, key and CA.
   `NodeConfig::connect()` gives a `Log` and, with `keeper_hints`, a
   `KeeperDirectory` whose `refresh(&log)` the node runs periodically.
 - **Keeper selection** (SPEC r4 §5.4). Keepers advertise
@@ -283,7 +297,7 @@ effect), `Corrupted`.
   with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
-  JSONL (header `{"version":6}`, one `Call` per line), and checks it
+  JSONL (header `{"version":7}`, one `Call` per line), and checks it
   (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
   `contract/replay` (`contract-check`) checks an export from stdin.
 

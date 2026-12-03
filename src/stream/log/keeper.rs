@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use journal_contract::next::log::{
     BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Record, SegmentGenesis,
-    SegmentId, Signature, SignedFenced, Signer, chain_base, chain_step, verify_signature,
+    IdentitySigner, SegmentId, Signature, SignedFenced, Signer, chain_base, chain_step, verify_signature,
 };
 
 /// The writer's signed trim (SPEC r4 §2.9): under the segment key, over
@@ -214,7 +214,7 @@ impl SegRequest {
 }
 
 /// A keeper's view of one segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegState {
     pub fenced: bool,
     pub accepted: Lsn,
@@ -227,9 +227,9 @@ pub struct SegState {
     /// The writer-signed seal with the highest commit index seen here.
     pub signed: Option<BatchSeal>,
     /// On a `Fenced` reply: this keeper's signed fence reply over
-    /// `accepted` and the chain digest there ([`SignedFenced`]). `None` on
-    /// other replies, from a keeper without a fence key, and on a
-    /// tombstone whose chain is unknown.
+    /// `accepted` and the chain digest there ([`SignedFenced`]), under its
+    /// CA-bound identity. `None` on other replies, from a keeper without an
+    /// identity signer, and on a tombstone whose chain is unknown.
     pub fence: Option<SignedFenced>,
 }
 
@@ -238,6 +238,7 @@ impl SegState {
     /// its own `accepted`.
     pub fn signed_fenced(&self, keeper: KeeperId) -> Option<SignedFenced> {
         self.fence
+            .clone()
             .filter(|f| f.keeper == keeper && f.accepted == self.accepted)
     }
 }
@@ -604,10 +605,11 @@ pub struct Segments {
     slots: HashMap<SegmentId, Slot>,
     /// The epoch records stored now are labelled with.
     day: u32,
-    /// This keeper's fence key: it signs every `Fenced` reply of a live
-    /// segment ([`SignedFenced`]). Without one, fence replies are unsigned
-    /// and count toward no fence certificate.
-    fence_key: Option<Arc<Signer>>,
+    /// This keeper's CA-bound identity (its TLS key): it signs every
+    /// `Fenced` reply ([`SignedFenced`]) under `"logkeeper/fenced/v1\0"`.
+    /// Without one, fence replies are unsigned and count toward no fence
+    /// certificate.
+    identity: Option<Arc<dyn IdentitySigner>>,
 }
 
 /// The default keeper expiry: six hours.
@@ -652,29 +654,30 @@ impl Segments {
             young: VecDeque::new(),
             slots: HashMap::new(),
             day: 0,
-            fence_key: None,
+            identity: None,
         }
     }
 
-    /// Sets this keeper's fence key (its public half is `Member.key` in
-    /// every genesis naming this keeper).
-    pub fn with_fence_key(mut self, key: Arc<Signer>) -> Self {
-        self.fence_key = Some(key);
+    /// Sets the identity this keeper signs fence replies with: its
+    /// CA-bound TLS identity, whose certificate names this keeper.
+    pub fn with_identity(mut self, identity: Arc<dyn IdentitySigner>) -> Self {
+        self.identity = Some(identity);
         self
     }
 
-    /// A state as a `Fenced` reply, signed over `accepted` and `chain`
-    /// (the chain digest there) when the keeper has a fence key and knows
-    /// the chain.
+    /// A state as a `Fenced` reply, signed over `accepted`, `chain` (the
+    /// chain digest there) and the keeper's wall clock `wall_us` when the
+    /// keeper has an identity and knows the chain.
     fn fenced(
-        fence_key: Option<&Signer>,
-        keeper: KeeperId,
+        identity: Option<&dyn IdentitySigner>,
         id: SegmentId,
         mut state: SegState,
         chain: Option<Digest32>,
+        wall_us: i64,
     ) -> SegReply {
-        if let (Some(key), Some(chain)) = (fence_key, chain) {
-            state.fence = Some(SignedFenced::sign(key, id, keeper, state.accepted, chain));
+        if let (Some(identity), Some(chain)) = (identity, chain) {
+            let at_ms = u64::try_from(wall_us / 1000).unwrap_or(0);
+            state.fence = SignedFenced::sign(identity, id, state.accepted, chain, at_ms).ok();
         }
         SegReply::Fenced(state)
     }
@@ -1049,13 +1052,7 @@ impl Segments {
                 let state = tombstone(*accepted, *commit, *last_masking);
                 return match request {
                     SegRequest::Fence { .. } => (
-                        Self::fenced(
-                            self.fence_key.as_deref(),
-                            self.keeper,
-                            id,
-                            state,
-                            chain,
-                        ),
+                        Self::fenced(self.identity.as_deref(), id, state, chain, wall_us),
                         Vec::new(),
                     ),
                     SegRequest::Query { .. } | SegRequest::Drop { .. } => {
@@ -1169,7 +1166,7 @@ impl Segments {
                 let state = live.state();
                 let chain = live.chain_at(state.accepted);
                 (
-                    Self::fenced(self.fence_key.as_deref(), self.keeper, id, state, chain),
+                    Self::fenced(self.identity.as_deref(), id, state, chain, wall_us),
                     events,
                 )
             }
@@ -1477,7 +1474,6 @@ mod tests {
                 .map(|(zone, k)| Member {
                     keeper: KeeperId(k),
                     zone: (*zone).to_owned(),
-                    key: journal_contract::next::log::test_fence_signer(KeeperId(k)).public_key(),
                 })
                 .collect(),
             masking_base: Lsn(0),

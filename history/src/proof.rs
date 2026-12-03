@@ -39,7 +39,7 @@
 //! chain through [`Step::Genesis`] hops.
 
 use journal_contract::next::log::{
-    BatchSeal, DbRef, Digest32, FenceCertificate, Head, Lsn, Predecessor, Record, RootBasis,
+    BatchSeal, DbRef, Digest32, FenceCertificate, Head, IdentityVerifier, Lsn, Predecessor, Record, RootBasis,
     SegmentGenesis, SegmentId, SegmentRef, chain_base, leaf_digest,
 };
 use sha2::{Digest as _, Sha256};
@@ -47,7 +47,7 @@ use sha2::{Digest as _, Sha256};
 use crate::verify_signature;
 
 /// The tag of [`InclusionProof::bytes`].
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v3\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v4\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -83,7 +83,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v3`).
+/// A record's inclusion proof (format `logkeeper/proof/v4`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
@@ -199,8 +199,15 @@ struct RootAt {
 
 impl InclusionProof {
     /// Checks the proof against `head`, the value of `db`'s head register
-    /// read by a strongly consistent GET.
-    pub fn verify(&self, db: &DbRef, head: &Head) -> Result<Verified, ProofError> {
+    /// read by a strongly consistent GET. Fence replies are checked with
+    /// `verifier`: each signer's certificate must chain to the cell CA at
+    /// the reply's keeper-witnessed signing time (`SignedFenced.at_ms`).
+    pub fn verify(
+        &self,
+        db: &DbRef,
+        head: &Head,
+        verifier: &dyn IdentityVerifier,
+    ) -> Result<Verified, ProofError> {
         let segment = self.segment.id();
         if self.segment.db != *db || !self.segment.well_formed() {
             return Err(ProofError::Genesis);
@@ -215,7 +222,7 @@ impl InclusionProof {
             return Err(ProofError::Chain);
         }
         // (b) The walk from the head.
-        let (end, root) = self.walk(db, head, segment)?;
+        let (end, root) = self.walk(db, head, segment, verifier)?;
         if let Some(end) = end
             && self.position > end
         {
@@ -227,7 +234,7 @@ impl InclusionProof {
         if end.is_none() && root.is_none() && self.position > self.seal.commit {
             let fenced = self.fence.as_ref().is_some_and(|fence| {
                 matches!(
-                    fence.check(&SegmentRef::new(self.segment.clone())),
+                    fence.check(&SegmentRef::new(self.segment.clone()), verifier),
                     Ok((e, _, true)) if self.position <= e
                 )
             });
@@ -264,7 +271,7 @@ impl InclusionProof {
                             ..
                         } => {
                             if *id == current && *end == at && *c == chain {
-                                fenced(fence, current_genesis, *end, c)?;
+                                fenced(fence, current_genesis, *end, c, verifier)?;
                                 true
                             } else {
                                 false
@@ -277,7 +284,7 @@ impl InclusionProof {
                             ..
                         } => {
                             if *through == at && *c == chain {
-                                root_basis(basis, *through, c)?;
+                                root_basis(basis, *through, c, verifier)?;
                                 // A park's basis names the segment it sealed.
                                 if matches!(
                                     basis,
@@ -332,11 +339,12 @@ impl InclusionProof {
         db: &DbRef,
         head: &Head,
         segment: SegmentId,
+        verifier: &dyn IdentityVerifier,
     ) -> Result<(Option<Lsn>, Option<RootAt>), ProofError> {
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
             Head::Cold { through, chain, .. } => {
-                head.check_basis().map_err(basis_error)?;
+                head.check_basis(verifier).map_err(basis_error)?;
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
                         None,
@@ -354,7 +362,7 @@ impl InclusionProof {
                 chain,
                 ..
             } => {
-                head.check_basis().map_err(basis_error)?;
+                head.check_basis(verifier).map_err(basis_error)?;
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
                         None,
@@ -393,7 +401,7 @@ impl InclusionProof {
                 return Err(ProofError::Genesis);
             }
             // The recorded end is the fence quorum's max `accepted`.
-            fenced(fence, genesis, *e, chain)?;
+            fenced(fence, genesis, *e, chain, verifier)?;
             end = Some(*e);
             current = genesis;
         }
@@ -412,7 +420,7 @@ impl InclusionProof {
                     basis,
                     ..
                 } => {
-                    root_basis(basis, *through, chain)?;
+                    root_basis(basis, *through, chain, verifier)?;
                     Ok((
                         None,
                         Some(RootAt {
@@ -426,7 +434,7 @@ impl InclusionProof {
         }
     }
 
-    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v3\0"`,
+    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v4\0"`,
     /// position u64, masking u8, record u32 length and bytes, the segment
     /// genesis u32 length and bytes, before 32 bytes, the seal (112 bytes),
     /// steps (u32 count; each u8 0 and a leaf digest 32 bytes, or u8 1 and
@@ -538,8 +546,13 @@ impl InclusionProof {
 }
 
 /// A root's basis against its `through` and `chain`.
-fn root_basis(basis: &RootBasis, through: Lsn, chain: &Digest32) -> Result<(), ProofError> {
-    basis.check(through, chain).map_err(basis_error)
+fn root_basis(
+    basis: &RootBasis,
+    through: Lsn,
+    chain: &Digest32,
+    verifier: &dyn IdentityVerifier,
+) -> Result<(), ProofError> {
+    basis.check(through, chain, verifier).map_err(basis_error)
 }
 
 fn basis_error(error: journal_contract::next::log::LogError) -> ProofError {
@@ -556,9 +569,10 @@ fn fenced(
     genesis: &SegmentGenesis,
     end: Lsn,
     chain: &Digest32,
+    verifier: &dyn IdentityVerifier,
 ) -> Result<(), ProofError> {
     fence
-        .admits(&SegmentRef::new(genesis.clone()), end, chain, false)
+        .admits(&SegmentRef::new(genesis.clone()), end, chain, false, verifier)
         .map_err(|_| ProofError::Fence)
 }
 

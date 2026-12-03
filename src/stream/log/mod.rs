@@ -47,7 +47,7 @@ use futures::stream::FuturesUnordered;
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
     Appended, BatchSeal, CellId, DbRef, Digest32, EMPTY_CHAIN, Feed, FenceCertificate, Head,
-    HeadRecord, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn,
+    HeadRecord, HeadVersion, IdentityVerifier, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn,
     Member, Next, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, SegmentGenesis,
     SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base, chain_step,
     drop_admitted, feed_via, root_digest,
@@ -286,6 +286,8 @@ struct Inner {
     writers: Mutex<HashMap<SegmentId, Arc<Writer>>>,
     /// Recorded ends of sealed segments this process learned.
     ends: Mutex<HashMap<SegmentId, Lsn>>,
+    /// Checks keepers' fence replies: certificate chains to the cell CA.
+    verifier: Arc<dyn IdentityVerifier>,
 }
 
 impl Drop for Inner {
@@ -393,6 +395,7 @@ impl Log {
         cell: CellId,
         pool: PoolId,
         config: LogConfig,
+        verifier: Arc<dyn IdentityVerifier>,
     ) -> Result<Self, String> {
         config.validate()?;
         Ok(Self {
@@ -405,8 +408,15 @@ impl Log {
                 config,
                 writers: Mutex::default(),
                 ends: Mutex::default(),
+                verifier,
             }),
         })
+    }
+
+    /// The verifier of keepers' CA-bound identities this log checks fence
+    /// certificates with.
+    pub fn verifier(&self) -> &dyn IdentityVerifier {
+        self.inner.verifier.as_ref()
     }
 
     /// This node's key digest.
@@ -546,7 +556,7 @@ impl Log {
         };
         // The receiver checks the basis: the old end's fence certificate,
         // a fork's parent root and leaves, or create's empty root.
-        record.head.check_basis()?;
+        record.head.check_basis(self.verifier())?;
         if self.put_head(&record, Condition::Absent).await? {
             Ok(Versioned {
                 value: record.head,
@@ -617,7 +627,7 @@ impl Log {
             } => {
                 // A cold head's basis must hold before anything continues
                 // from it: a stripped or orphan root is refused.
-                current.head.check_basis()?;
+                current.head.check_basis(self.verifier())?;
                 (
                     *through,
                     *last_masking,
@@ -665,7 +675,7 @@ impl Log {
                         recovered = false;
                         let certificate = self.fence_minority(segment).await;
                         let (end, chain) = (segment.genesis.floor(), chain_base(segment.id));
-                        certificate.admits(segment, end, &chain, true)?;
+                        certificate.admits(segment, end, &chain, true, self.verifier())?;
                         let evidence = loss_evidence.clone().ok_or(LogError::UnprovenLoss)?;
                         (
                             end,
@@ -875,7 +885,7 @@ impl Log {
             return Err(LogError::Corrupted);
         }
         // `E` is the fence quorum's max `accepted`, with its chain.
-        fence.admits(old, *end, chain, false)?;
+        fence.admits(old, *end, chain, false, self.verifier())?;
         let bound = match seal {
             None => *end == old.genesis.floor() && *chain == chain_base(old.id),
             Some(seal) => {
@@ -1101,7 +1111,7 @@ impl Log {
                 .filter_map(|(keeper, state)| state.signed_fenced(*keeper))
                 .collect(),
         };
-        certificate.admits(segment, end, &chain, false)?;
+        certificate.admits(segment, end, &chain, false, self.verifier())?;
         let mut holding = fenced.iter().filter(|(_, s)| s.accepted == end).count();
         for (keeper, state) in fenced.iter().filter(|(_, s)| s.accepted < end) {
             if holding >= QUORUM {
@@ -1412,7 +1422,7 @@ impl Log {
                 Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
                 _ => {}
             }
-            let unfenced: Vec<SegState> = states.iter().copied().filter(|s| !s.fenced).collect();
+            let unfenced: Vec<SegState> = states.iter().filter(|s| !s.fenced).cloned().collect();
             if unfenced.len() >= QUORUM {
                 return Ok(combine(&unfenced));
             }

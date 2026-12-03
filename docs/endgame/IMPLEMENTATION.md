@@ -68,9 +68,11 @@ lane plan are in git history before `fe21f682`.
     them (`Forged` otherwise).
   - A non-writer fence needs `q` of writer silence at this keeper.
   - A `Fenced` reply carries the keeper's `SignedFenced{keeper, accepted,
-    chain}` under its fence key (`Segments::with_fence_key`), the chain
-    being the keeper's chain digest at `accepted`. A keeper without a fence
-    key answers unsigned, and its reply counts toward no certificate.
+    chain, at_ms}` under its CA-bound identity (`Segments::with_identity`,
+    the keeper's `NodeIdentity`; context `"logkeeper/fenced/v1\0"`), the
+    chain being the keeper's chain digest at `accepted` and `at_ms` its wall
+    clock. A keeper without an identity answers unsigned, and its reply
+    counts toward no certificate.
   - Every caller must be in the database's `{cell, pool}`.
 - **Witnessed time.** `Accepted` carries the keeper's wall clock
   (`witnessed_us`). The clock is read once per decision. Nothing branches on
@@ -199,10 +201,10 @@ lane plan are in git history before `fe21f682`.
 - **Serving.** The keeper `Config` (JSON) has these fields: `keeper`,
   `listen`, `metrics_listen`, `data`, `zone`, `certificate`, `private_key`,
   `ca`, `sync_mode`, `quiet_ms`, `capacity`, `segment_expiry_secs`,
-  `epoch_keys`, `hints{cell, bucket, advertise, ttl_secs}` and `fence_key`
-  (a PKCS#8 Ed25519 file, default `<data>/fence.key`, created with a fresh
-  key at first start, mode 0600; the public half is printed at start and
-  advertised in the hint). `serve` opens `data/segments` and answers
+  `epoch_keys` and `hints{cell, bucket, advertise, ttl_secs}`. Fence replies
+  are signed with the keeper's TLS identity (`certificate`, `private_key`);
+  `fence_key` and `<data>/fence.key` are gone, and a config naming
+  `fence_key` is refused (unknown field). `serve` opens `data/segments` and answers
   `Request::Segment` only.
   `serve_with_keys` takes the key home; `serve` uses `epoch_keys`, an
   interim `LocalEpochKeys` directory that must not be under `data` (it
@@ -270,8 +272,9 @@ lane plan are in git history before `fe21f682`.
   `keeper/<cell>/` (skipping the reserved `manifest` and `floors`, which
   no keeper zone may be named) and their hints,
   updates the transport's address book (`HintDiscovery`) from live hints
-  and installs `keeper_set` of the eligible ones. A member's fence key
-  comes from its hint's `fence_key`, or from `ConfiguredKeeper.fence_key`.
+  and installs `keeper_set` of the eligible ones. Members carry no key:
+  `Log` checks fence certificates with `CaIdentityVerifier` (the node's
+  trust anchors).
 
 ## 4. Formats
 
@@ -290,26 +293,26 @@ are not persisted).
 | Encoding | Where | Tag | Was |
 | --- | --- | --- | --- |
 | Record digest | `next::log::leaf_digest`, `journal_history::record_digest` | `"logkeeper/record/v1\0"`, then masking u8 (0 or 1), then bytes, under SHA-256 | `SHA-256(bytes)` |
-| History proof | `journal_history::proof::InclusionProof::bytes` | `"logkeeper/proof/v3\0"`, position u64, masking u8, record (u32 length, bytes), segment genesis (u32 length, bytes), before 32, seal 112, steps (u32 count; u8 0 and leaf 32 \| u8 1 and a genesis), walk (u32 count of geneses), anchor u8 (0 `Segment`, 1 `Root`), fence (u8 0 \| 1 and a fence certificate of the segment: `p ≤ E(S)` once fenced); a proof of the head's own segment needs `p ≤ seal.commit` or that certificate; every root it anchors on must pass its `RootBasis` check (`Basis`); CONTRACT §8 | `v2` (roots without a basis), `v1` (no fence; the head segment's tail verified uncommitted); rev-3 attest wire: deleted |
-| Segment genesis | `next::log::SegmentGenesis::bytes`, id tag | `"logkeeper/segment/v9\0"`, `LOG_FORMAT = 5`: the 32-byte `segment_key` after the writer node; each member ends with its 32-byte fence key; `Predecessor::Root` carries `chain` (32 bytes) then its `RootBasis`; `Predecessor::Segment` carries `chain` (32 bytes), `seal` (u8 0 \| 1, then a batch seal) and `fence` (a fence certificate) | `v8`, format 4 (no root basis); `v7`, format 3 (no member keys or certificates); `v6`, format 2 (no root chain) |
-| Fence reply | `next::log::SignedFenced` | Ed25519 under the member's fence key over `"logkeeper/fenced/v1\0" ‖ segment u128 ‖ keeper u128 ‖ accepted u64 ‖ chain 32` | new |
-| Fence certificate | `next::log::FenceCertificate::put` | u8 count; each keeper u128, accepted u64, chain 32, signature 64 | new |
+| History proof | `journal_history::proof::InclusionProof::bytes` | `"logkeeper/proof/v4\0"`, position u64, masking u8, record (u32 length, bytes), segment genesis (u32 length, bytes), before 32, seal 112, steps (u32 count; u8 0 and leaf 32 \| u8 1 and a genesis), walk (u32 count of geneses), anchor u8 (0 `Segment`, 1 `Root`), fence (u8 0 \| 1 and a fence certificate of the segment: `p ≤ E(S)` once fenced); a proof of the head's own segment needs `p ≤ seal.commit` or that certificate; every root it anchors on must pass its `RootBasis` check (`Basis`); CONTRACT §8 | `v3` (fence replies under member fence keys), `v2` (roots without a basis), `v1` (no fence; the head segment's tail verified uncommitted); rev-3 attest wire: deleted |
+| Segment genesis | `next::log::SegmentGenesis::bytes`, id tag | `"logkeeper/segment/v10\0"`, `LOG_FORMAT = 6`: the 32-byte `segment_key` after the writer node; each member is keeper u128 and zone (no key); `Predecessor::Root` carries `chain` (32 bytes) then its `RootBasis`; `Predecessor::Segment` carries `chain` (32 bytes), `seal` (u8 0 \| 1, then a batch seal) and `fence` (a fence certificate) | `v9`, format 5 (members end with a 32-byte fence key); `v8`, format 4 (no root basis); `v7`, format 3 (no member keys or certificates); `v6`, format 2 (no root chain) |
+| Fence reply | `next::log::SignedFenced` | keeper u128, accepted u64, chain 32, `at_ms` u64, then an identity signature (below) by the keeper's CA-bound key over `"logkeeper/fenced/v1\0" ‖ segment u128 ‖ keeper u128 ‖ accepted u64 ‖ chain 32 ‖ at_ms u64`; checked with `IdentityVerifier` at `at_ms` | Ed25519 under `Member.key` over the same context without `at_ms` (64-byte signature) |
+| Fence certificate | `next::log::FenceCertificate::put` | u8 count; each a fence reply as above | each keeper u128, accepted u64, chain 32, signature 64 |
 | Root basis | `next::log::RootBasis::put` | u8 0 `Empty` \| 1 `Segment`: segment u128, base u64, members (as in a genesis), end u64, fence certificate \| 2 `Reroot`: a previous root \| 3 `Lost`: segment u128, base u64, members, fence certificate, evidence (u8 count of keepers u128, statement u32 length and bytes) \| 4 `Fork`: parent db (as in a genesis), a previous root. A previous root is `root_digest` 32, through u64, chain 32, its basis (recursively, at most `MAX_REROOT_DEPTH = 256` deep), leaves (u32 count, 32 each) | new (replaces `SealedEnd`) |
-| Head record | `next::log::HeadRecord::bytes` | `"logkeeper/head/v5\0"`, format u16 = 5; `Cold` is root, through, chain 32, basis, last masking; `End` is end, root, chain 32, basis, successor, lost, `last_masking` u64; basis is a `RootBasis` | `v4` (an optional `SealedEnd` instead of a basis), `v3` (no `sealed`), `v2` (no `chain`) |
+| Head record | `next::log::HeadRecord::bytes` | `"logkeeper/head/v6\0"`, format u16 = 6; `Cold` is root, through, chain 32, basis, last masking; `End` is end, root, chain 32, basis, successor, lost, `last_masking` u64; basis is a `RootBasis` | `v5` (fence replies under member fence keys), `v4` (an optional `SealedEnd` instead of a basis), `v3` (no `sealed`), `v2` (no `chain`) |
 | Chain digest | `next::log::{chain_base, chain_step}` | base `SHA-256("logkeeper/chain/v1\0" ‖ segment u128)`; step `SHA-256(chain(p−1) ‖ record digest(p))` | new |
 | Batch seal | `next::log::BatchSeal` | Ed25519 under `segment_key` over `"logkeeper/batch/v1\0" ‖ segment u128 ‖ last u64 ‖ chain 32 ‖ commit u64`; bytes: last u64, chain 32, commit u64, signature 64 | new |
-| Segment wire body | `stream::log::wire` | first byte `0xF6` (geneses carry `Predecessor::Root.basis`). `Trim` (9) and the `Trimmed` event (4) end with an optional `TrimSeal` (u8 0 \| 1, then through u64, chain 32, signature 64). `SegState` ends with its fence reply: u8 0, or 1, keeper u128, accepted u64, chain 32, signature 64. `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired`, 16 `Punctured{day u32}`. Events: `Accepted` (2) ends with `day` u32; `Trimmed` (4) ends with the chain at `through` (u8 0 \| 1, then 32 bytes) | `0xF5` (roots without a basis), `0xF4` (no trim seal), `0xF3` (no fence reply), `0xF2` (no `Punctured`, no event day or trim chain) |
-| Segment WAL | `stream::log::store` | file magic `LKSEGW05` (geneses carry root bases); every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW04` (roots without a basis), `LKSEGW03` (no trim seals), `LKSEGW02` (records in clear) |
+| Segment wire body | `stream::log::wire` | first byte `0xF7` (fence replies carry `at_ms` and an identity signature; members carry no key). `Trim` (9) and the `Trimmed` event (4) end with an optional `TrimSeal` (u8 0 \| 1, then through u64, chain 32, signature 64). `SegState` ends with its fence reply: u8 0, or 1 and a fence reply (keeper u128, accepted u64, chain 32, at_ms u64, identity signature). `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired`, 16 `Punctured{day u32}`. Events: `Accepted` (2) ends with `day` u32; `Trimmed` (4) ends with the chain at `through` (u8 0 \| 1, then 32 bytes) | `0xF6` (fence key signatures), `0xF5` (roots without a basis), `0xF4` (no trim seal), `0xF3` (no fence reply), `0xF2` (no `Punctured`, no event day or trim chain) |
+| Segment WAL | `stream::log::store` | file magic `LKSEGW06` (geneses without member keys); every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW05` (member fence keys), `LKSEGW04` (roots without a basis), `LKSEGW03` (no trim seals), `LKSEGW02` (records in clear) |
 | WAL sealing key | `stream::log::epoch::SealKey` | HKDF-SHA256, salt `"logkeeper/wal/seal/v1"`, IKM the epoch key, info `keeper u128 ‖ cell length u8 ‖ cell ‖ pool ‖ day u32`, output a ChaCha20-Poly1305 key | new |
-| Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v3\0"`, keeper u128, zone, address, fence key (32 bytes), formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each), `born` u32, `since` u32, `incarnation` u64, `forgotten` u32 (0: none); strings are u16 length and UTF-8 | v1, v2 |
+| Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v4\0"`, keeper u128, zone, address, formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each), `born` u32, `since` u32, `incarnation` u64, `forgotten` u32 (0: none); strings are u16 length and UTF-8 | v3 (a 32-byte fence key after the address), v1, v2 |
 | Day manifest | `stream::log::hints::DayManifest::bytes`, key `keeper/<cell>/manifest/<day:010>/<keeper:032x>` | `"logkeeper/day-manifest/v2\0"`, keeper u128, day u32, `signed_at_ms` u64, u32 count, then per entry pool (u16 length, UTF-8), segment u128, highest position held of the day u64; then the identity signature over `"logkeeper/manifest/v1\0" ‖ cell (u16 length) ‖ keeper ‖ day ‖ signed_at_ms ‖ entries`. Written once the day is closed, from `since` on; rewritten only smaller | v1 (unsigned) |
 | Trim floors | `stream::log::hints::TrimFloors::bytes`, key `keeper/<cell>/floors/<keeper:032x>` | `"logkeeper/trim-floors/v2\0"`, keeper u128, u32 count of floors, each the genesis (u32 length, `SegmentGenesis::bytes`) and the `TrimSeal` (through u64, chain 32, Ed25519 signature 64 under the genesis's `segment_key` over `"logkeeper/trim/v1\0" ‖ segment u128 ‖ through u64 ‖ chain`). Rewritten every round from the WAL, compacted | v1 (unsigned floors, drops) |
 | Retirement | `stream::log::hints::Retirement::bytes`, key `retire/<cell>/<keeper:032x>` (operator role only) | `"logkeeper/keeper-retire/v1\0"`, keeper u128, `through` u32 (`u32::MAX`: all), `at_ms` u64, evidence (u16 length, UTF-8, not empty) | under `keeper/<cell>/retire/` (ignored) |
-| Identity signature | `stream::log::identity::IdentitySignature::put` | u8 count of certificates (u32 length, DER each, leaf first), TLS 1.3 scheme u16, signature (u16 length); it signs `context ‖ message` | new |
+| Identity signature | `next::log::identity::IdentitySignature::put` (re-exported as `stream::log::identity`) | u8 count of certificates (u32 length, DER each, leaf first), TLS 1.3 scheme u16, signature (u16 length); it signs `context ‖ message` | new |
 | Keeper vouch state | `stream::log::store::Vouch`, `<data>/segments/epochs.state` | `"LKEPST01"`, incarnation u64, born u32, since u32, announced u8, closed u32, published u32, CRC32 of the preceding bytes; replaced by write, sync, rename, directory sync | new |
 | Local epoch keys (interim) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch; read on every call, so `valid_for` is `L_key` | new |
 | Keeper frame | `stream::kwire` | `u32 length ‖ "LKW1" ‖ body ‖ CRC32`, fragments tagged `0xff`; request tag 19 `Segment{body}`, reply tag 0xac `Segment{body}`; ALPN `logkeeper/kernel/2`. All rev-3 kernel tags are refused | rev-3 kernel tags 1–18, replies 0x80–0xab |
-| History export | `conformance::log_history` | JSONL: `{"version":6}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 5 (`sealed` instead of `basis`, `Next::Cold` without `leaves`), version 4 (heads without `chain`/`sealed`) |
+| History export | `conformance::log_history` | JSONL: `{"version":7}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 6 (fence replies with a 64-byte signature, members with keys), version 5 (`sealed` instead of `basis`, `Next::Cold` without `leaves`), version 4 (heads without `chain`/`sealed`) |
 
 ## 5. What was kept, and why
 

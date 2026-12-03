@@ -6,8 +6,8 @@
 
 use bytes::Bytes;
 use journal_contract::next::log::{
-    BATCH_SEAL_BYTES, BatchSeal, KeeperId, Lsn, Record, SegmentGenesis, SegmentId, Signature,
-    SignedFenced,
+    BATCH_SEAL_BYTES, BatchSeal, KeeperId, Lsn, Record, SegmentGenesis, SegmentId,
+    SignedFenced, IdentitySignature,
 };
 
 use super::keeper::{
@@ -17,16 +17,17 @@ use super::keeper::{
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF6 for the
-/// root-basis format (a genesis's `Predecessor::Root` carries its
-/// `RootBasis`). 0xF5 (the signed-trim format: `Trim` and `Trimmed` carry
+/// The first byte of every segment wire body and WAL event: 0xF7 for the
+/// identity-fence format (a fence reply carries `at_ms` and the keeper's
+/// CA-bound identity signature; members carry no key). 0xF6 (the
+/// root-basis format), 0xF5 (the signed-trim format: `Trim` and `Trimmed` carry
 /// the writer's optional [`TrimSeal`]), 0xF4 (the fence-certificate format: a state carries the
 /// keeper's fence signature; geneses carry member fence keys and
 /// predecessor certificates), 0xF3
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xF6;
+pub const VERSION: u8 = 0xF7;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -120,7 +121,8 @@ impl Out {
                 self.0.extend_from_slice(&fence.keeper.0.to_be_bytes());
                 self.lsn(fence.accepted);
                 self.0.extend_from_slice(&fence.chain);
-                self.0.extend_from_slice(&fence.signature.0);
+                self.0.extend_from_slice(&fence.at_ms.to_be_bytes());
+                fence.signature.put(&mut self.0);
             }
         }
     }
@@ -237,7 +239,12 @@ impl<'a> In<'a> {
                     keeper: KeeperId(u128::from_be_bytes(self.take(16)?.try_into().ok()?)),
                     accepted: self.lsn()?,
                     chain: self.take(32)?.try_into().ok()?,
-                    signature: Signature(self.take(64)?.try_into().ok()?),
+                    at_ms: u64::from_be_bytes(self.take(8)?.try_into().ok()?),
+                    signature: {
+                        let (signature, rest) = IdentitySignature::take(self.0)?;
+                        self.0 = rest;
+                        signature
+                    },
                 }),
                 _ => return None,
             },
@@ -777,7 +784,6 @@ mod tests {
                 .map(|(z, k)| Member {
                     keeper: KeeperId(k),
                     zone: (*z).to_owned(),
-                    key: [k as u8; 32],
                 })
                 .collect(),
             masking_base: Lsn(0),
@@ -809,7 +815,12 @@ mod tests {
                 keeper: KeeperId(2),
                 accepted: Lsn(4),
                 chain: [6; 32],
-                signature: Signature([5; 64]),
+                at_ms: 1_800_000_000_000,
+                signature: IdentitySignature {
+                    chain: vec![vec![1; 300], vec![2; 200]],
+                    scheme: 0x0403,
+                    signature: vec![5; 71],
+                },
             }),
         };
         for request in [
@@ -858,10 +869,10 @@ mod tests {
                 accepted: Lsn(3),
                 witnessed_us: -5,
             },
-            SegReply::Fenced(state),
-            SegReply::State(state),
+            SegReply::Fenced(state.clone()),
+            SegReply::State(state.clone()),
             SegReply::Records {
-                state,
+                state: state.clone(),
                 chain: [3; 32],
                 records: vec![(Lsn(1), records[0].clone())],
                 seals: vec![seal(1)],

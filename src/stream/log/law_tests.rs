@@ -71,7 +71,6 @@ fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
             .map(|(zone, k)| Member {
                 keeper: KeeperId(k),
                 zone: (*zone).to_owned(),
-                key: journal_contract::next::log::test_fence_signer(KeeperId(k)).public_key(),
             })
             .collect(),
         masking_base: Lsn(masking_base),
@@ -355,8 +354,8 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         restarted.replay(event, 0);
     }
     let (a, b) = (restarted.state(id).unwrap(), keeper.state(id).unwrap());
-    let shape = |s: SegState| (s.fenced, s.accepted, s.last_masking, s.floor);
-    assert_eq!(shape(a), shape(b));
+    let shape = |s: &SegState| (s.fenced, s.accepted, s.last_masking, s.floor);
+    assert_eq!(shape(&a), shape(&b));
     if let Some(commit) = replayed_commit {
         assert!(a.commit >= commit, "restarted below a replayed seal");
     }

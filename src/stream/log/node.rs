@@ -45,21 +45,6 @@ pub struct ConfiguredKeeper {
     pub zone: String,
     /// `host:port` of its segment wire.
     pub address: String,
-    /// Its fence key: the Ed25519 public key (64 hex digits) the keeper
-    /// prints at start and advertises in its hint.
-    pub fence_key: String,
-}
-
-/// Parses 64 hex digits into a 32-byte key.
-pub fn parse_key_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// A node's log configuration.
@@ -141,8 +126,6 @@ impl NodeConfig {
                     Ok(Member {
                         keeper: KeeperId(hint.keeper.as_u128()),
                         zone: hint.zone.clone(),
-                        key: parse_key_hex(&hint.fence_key)
-                            .ok_or_else(|| invalid("a keeper's fence_key must be 64 hex digits"))?,
                     })
                 })
                 .collect::<io::Result<_>>()?,
@@ -177,6 +160,9 @@ impl NodeConfig {
     ) -> io::Result<Log> {
         let (cell, pool) = self.scope()?;
         let config = self.log_config()?;
+        // Fence certificates are checked against the cell CA: each keeper
+        // signs its replies with its TLS identity.
+        let verifier = Arc::new(identity.identity_verifier());
         let transport = connect(identity, discovery);
         Log::new(
             Arc::new(TransportPort::new(transport)),
@@ -185,6 +171,7 @@ impl NodeConfig {
             cell,
             pool,
             config,
+            verifier,
         )
         .map_err(invalid)
     }
@@ -297,19 +284,13 @@ mod tests {
     #[test]
     fn a_node_config_parses_and_checks_the_beacon_bound() {
         let base = r#"{"cell":"c","pool":"p","registers":"s3://heads","quiet_ms":1000,
-            "keepers":[{"keeper":"00000000-0000-0000-0000-000000000001","zone":"a","address":"h:1",
-                "fence_key":"0101010101010101010101010101010101010101010101010101010101010101"}],
+            "keepers":[{"keeper":"00000000-0000-0000-0000-000000000001","zone":"a","address":"h:1"}],
             "certificate":"c.pem","private_key":"k.pem","ca":"ca.pem""#;
         let node = config(&format!("{base}}}"));
         assert_eq!(node.bucket().unwrap(), "heads");
         let timing = node.log_config().unwrap();
         assert_eq!(timing.beacon_interval, Duration::from_millis(1000) / 3);
         assert_eq!(node.keeper_set().unwrap().choose(1, &Default::default()), None);
-        assert_eq!(parse_key_hex(&"01".repeat(32)), Some([1; 32]));
-        assert_eq!(parse_key_hex("01"), None);
-        let mut bad = node.clone();
-        bad.keepers[0].fence_key = "zz".repeat(32);
-        assert!(bad.keeper_set().is_err());
         let late = config(&format!(r#"{base},"beacon_interval_ms":600}}"#));
         assert!(late.log_config().is_err(), "2 * 600 + 100 > 1000");
         let mut wrong = node.clone();

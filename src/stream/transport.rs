@@ -907,36 +907,6 @@ pub struct Config {
     /// none does.
     #[serde(default)]
     pub hints: Option<HintConfig>,
-    /// The keeper's fence key: a PKCS#8 Ed25519 private key that signs its
-    /// `Fenced` replies (fence certificates, SPEC r4 §7.1). Default
-    /// `<data>/fence.key`; a missing file is created with a fresh key
-    /// (mode 0600). The public key is printed at start and advertised in
-    /// the keeper's hint; node configurations name it as `fence_key`.
-    #[serde(default)]
-    pub fence_key: Option<PathBuf>,
-}
-
-/// Loads the keeper's fence key, creating it when the file is absent.
-pub fn load_fence_key(path: &Path) -> io::Result<journal_contract::next::log::Signer> {
-    use journal_contract::next::log::Signer;
-    match std::fs::read(path) {
-        Ok(pkcs8) => Signer::from_pkcs8(&pkcs8).ok_or_else(|| invalid("fence_key is not a PKCS#8 Ed25519 key")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let (signer, pkcs8) = Signer::generate();
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(path)?;
-            io::Write::write_all(&mut file, &pkcs8)?;
-            file.sync_all()?;
-            Ok(signer)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// Where and how a keeper advertises itself.
@@ -1011,18 +981,6 @@ impl Config {
         }
         let acceptor = identity.acceptor()?;
         let keeper = journal_contract::next::log::KeeperId(id.0);
-        let fence_key = Arc::new(load_fence_key(
-            &self
-                .fence_key
-                .clone()
-                .unwrap_or_else(|| self.data.join("fence.key")),
-        )?);
-        let fence_public = fence_key.public_key();
-        eprintln!(
-            "keeper {} fence_key {}",
-            self.keeper,
-            fence_public.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
         let cache = Arc::new(EpochCache::new(keys, keeper));
         let segments = Arc::new(
             SegmentStore::open(
@@ -1033,7 +991,9 @@ impl Config {
                     quiet_ms: self.quiet_ms,
                     capacity: self.capacity,
                     expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
-                    fence_key: Some(Arc::clone(&fence_key)),
+                    // Fence replies are signed with the keeper's TLS
+                    // identity, whose certificate names it (SPEC r4 §7.1).
+                    identity: Some(Arc::new(identity.clone())),
                     announce_first: self.hints.is_some(),
                 },
                 Arc::clone(&cache),
@@ -1058,7 +1018,6 @@ impl Config {
                 keeper,
                 zone: self.zone.clone(),
                 address: hints.advertise,
-                fence_key: fence_public,
                 state: HintState::Serving,
                 ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
                 capacity: self.capacity,
@@ -1327,5 +1286,74 @@ mod identity_tests {
         let node = keeper(&issuer, &roots, 1, "node");
         let by_node = node.sign_identity(b"logkeeper/manifest/v1\0", b"m").unwrap();
         assert!(!verifier.verify_identity(k1, now, b"logkeeper/manifest/v1\0", b"m", &by_node));
+    }
+    /// Fence replies are signed with the keeper's TLS identity and checked
+    /// against the cell CA at their signed time. After the keeper renews
+    /// its certificate under a new key, a certificate of replies signed
+    /// before still verifies, and so does a proof over it.
+    #[test]
+    fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
+        use journal_contract::next::log::{
+            CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Lsn, Member, NodeId,
+            PoolId, Predecessor, SegmentGenesis, SegmentRef, SignedFenced, chain_base,
+        };
+        let (issuer, roots) = ca();
+        let (one, two) = (keeper(&issuer, &roots, 1, "keeper"), keeper(&issuer, &roots, 2, "keeper"));
+        let verifier = one.identity_verifier();
+        let segment = SegmentRef::new(SegmentGenesis {
+            format: LOG_FORMAT,
+            db: DbRef {
+                cell: CellId::new("c").unwrap(),
+                pool: PoolId::new("p").unwrap(),
+                db: DbId(1),
+            },
+            writer: [1; 32],
+            writer_node: NodeId(1),
+            segment_key: [2; 32],
+            base: Lsn(1),
+            predecessor: Predecessor::Empty,
+            members: (1..=3)
+                .map(|k| Member {
+                    keeper: KeeperId(k),
+                    zone: format!("z{k}"),
+                })
+                .collect(),
+            masking_base: Lsn(0),
+            nonce: 1,
+        });
+        let at = now_ms();
+        let base = chain_base(segment.id);
+        let sign = |identity: &NodeIdentity, at_ms| {
+            SignedFenced::sign(identity, segment.id, Lsn(0), base, at_ms).unwrap()
+        };
+        let old = FenceCertificate {
+            replies: vec![sign(&one, at), sign(&two, at)],
+        };
+        assert_eq!(old.check(&segment, &verifier), Ok((Lsn(0), base, true)));
+        // Keeper 1 renews: a new certificate under a new key.
+        let renewed = keeper(&issuer, &roots, 1, "keeper");
+        let fresh = FenceCertificate {
+            replies: vec![sign(&renewed, at + 1), sign(&two, at + 1)],
+        };
+        assert_ne!(old.replies[0].signature.chain, fresh.replies[0].signature.chain);
+        assert_eq!(fresh.check(&segment, &verifier), Ok((Lsn(0), base, true)));
+        assert_eq!(old.check(&segment, &verifier), Ok((Lsn(0), base, true)));
+        // Judged at its signed time: before the certificate existed, the
+        // chain does not verify.
+        let early = FenceCertificate {
+            replies: vec![sign(&one, 1_000), sign(&two, at)],
+        };
+        assert!(early.check(&segment, &verifier).is_err());
+        // A node (not keeper) certificate, or another CA's keeper, signs
+        // no fence reply.
+        let node = keeper(&issuer, &roots, 1, "node");
+        let (other_issuer, other_roots) = ca();
+        let stranger = keeper(&other_issuer, &other_roots, 1, "keeper");
+        for impostor in [node, stranger] {
+            let forged = FenceCertificate {
+                replies: vec![sign(&impostor, at), sign(&two, at)],
+            };
+            assert!(forged.check(&segment, &verifier).is_err());
+        }
     }
 }

@@ -20,7 +20,7 @@ use super::{
     HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next,
     NodeId, Page, PoolId, Predecessor, Query, Record, RootBasis, SegmentGenesis, SegmentId,
     SegmentRef, SignedFenced, TimeWitness, Versioned, drop_admitted, root_digest,
-    test_fence_signer,
+    identity::{TestIdentities, TestIdentity},
 };
 
 struct Segment {
@@ -62,6 +62,17 @@ pub struct MemoryLogWorld {
     ends: HashMap<SegmentId, Lsn>,
     quiet: Duration,
     nonce: u128,
+    /// The keepers' identities (test stand-ins for CA-bound keys): members
+    /// sign fence replies with them; every check uses `identities`.
+    identities: Arc<TestIdentities>,
+    signers: HashMap<KeeperId, TestIdentity>,
+}
+
+impl MemoryLogWorld {
+    /// The verifier of this world's keeper identities.
+    pub fn identities(&self) -> Arc<TestIdentities> {
+        self.identities.clone()
+    }
 }
 
 /// A reference handle: one node key in one scope.
@@ -79,12 +90,19 @@ pub struct MemoryLog {
 impl MemoryLog {
     /// A new world with writer silence `quiet` (`q`).
     pub fn world(quiet: Duration) -> Arc<Mutex<MemoryLogWorld>> {
+        let identities = Arc::new(TestIdentities::new());
+        let signers = members()
+            .into_iter()
+            .map(|m| (m.keeper, identities.issue(m.keeper)))
+            .collect();
         Arc::new(Mutex::new(MemoryLogWorld {
             heads: HashMap::new(),
             segments: HashMap::new(),
             ends: HashMap::new(),
             quiet,
             nonce: 0,
+            identities,
+            signers,
         }))
     }
 
@@ -128,6 +146,7 @@ impl MemoryLog {
         id: SegmentId,
     ) -> LogResult<(Lsn, Lsn, Digest32, FenceCertificate)> {
         let quiet = world.quiet;
+        let signers = &world.signers;
         let segment = world.segments.get_mut(&id).ok_or(LogError::NotFound)?;
         if segment.genesis.writer != self.key && !segment.fenced {
             let silent = segment.last_heard.elapsed();
@@ -149,8 +168,12 @@ impl MemoryLog {
                 .members
                 .iter()
                 .take(super::QUORUM)
-                .map(|m| SignedFenced::sign(&test_fence_signer(m.keeper), id, m.keeper, end, chain))
-                .collect(),
+                .map(|m| {
+                    let signer = signers.get(&m.keeper).ok_or(LogError::Unavailable)?;
+                    SignedFenced::sign(signer, id, end, chain, now_ms())
+                        .map_err(|_| LogError::Unavailable)
+                })
+                .collect::<LogResult<_>>()?,
         };
         Ok((end, segment.last_masking(end), chain, certificate))
     }
@@ -163,9 +186,14 @@ fn members() -> Vec<Member> {
         .map(|(zone, keeper)| Member {
             keeper: KeeperId(keeper),
             zone: zone.to_owned(),
-            key: test_fence_signer(KeeperId(keeper)).public_key(),
         })
         .collect()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl LogApi for MemoryLog {
@@ -205,7 +233,7 @@ impl LogApi for MemoryLog {
                 basis,
                 last_masking: last_masking.min(through),
             };
-            value.check_basis()?;
+            value.check_basis(&*self.lock().identities.clone())?;
             let mut world = self.lock();
             if world.heads.contains_key(db) {
                 return Err(LogError::Exists);
@@ -252,7 +280,7 @@ impl LogApi for MemoryLog {
                     {
                         // A cold head's basis must hold before anything
                         // continues from it.
-                        current.check_basis()?;
+                        current.check_basis(&*world.identities.clone())?;
                         if matches!(&next, Next::End { lost: true, .. }) {
                             // A loss is declared of a segment only.
                             return Err(LogError::UnprovenLoss);

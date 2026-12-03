@@ -30,12 +30,14 @@ pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record};
 mod keys;
 mod reference;
 
-pub use keys::{Signer, test_fence_signer, verify_signature};
+pub mod identity;
+pub use identity::{IdentitySignature, IdentitySigner, IdentityVerifier};
+pub use keys::{Signer, verify_signature};
 pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 5;
+pub const LOG_FORMAT: u16 = 6;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -63,16 +65,15 @@ pub struct DbRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeeperId(pub u128);
 
-/// One member of a segment, with the zone its certificate names and its
-/// fence key: the Ed25519 public key it signs fence replies with
-/// ([`SignedFenced`]). The genesis fixes all three, so a fence certificate
-/// is checked against the genesis alone.
+/// One member of a segment, with the zone its certificate names. A member
+/// signs its fence replies ([`SignedFenced`]) with its CA-bound identity
+/// key, so the genesis names no key: a fence certificate is checked against
+/// the genesis's members and the cell CA ([`identity`]).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Member {
     pub keeper: KeeperId,
     pub zone: String,
-    pub key: [u8; 32],
 }
 
 /// A segment's id: `SHA-256("logkeeper/segment/v8" ‖ canonical genesis)`,
@@ -151,7 +152,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v9\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v10\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -164,7 +165,6 @@ fn put_members(out: &mut Vec<u8>, members: &[Member]) {
     for member in members.iter().take(usize::from(u8::MAX)) {
         out.extend_from_slice(&member.keeper.0.to_be_bytes());
         put_str(out, &member.zone);
-        out.extend_from_slice(&member.key);
     }
 }
 
@@ -206,7 +206,6 @@ impl<'a> Cursor<'a> {
                 Some(Member {
                     keeper: KeeperId(self.u128()?),
                     zone: self.string()?,
-                    key: self.array()?,
                 })
             })
             .collect()
@@ -549,51 +548,71 @@ impl BatchSeal {
     }
 }
 
-const FENCED_TAG: &[u8] = b"logkeeper/fenced/v1\0";
+/// The context of a fence reply's identity signature.
+pub const FENCED_CONTEXT: &[u8] = b"logkeeper/fenced/v1\0";
 
 /// One keeper's signed fence reply: it is fenced for `segment`, and holds
-/// `(base .. accepted]` with chain digest `chain` at `accepted`. Signed
-/// under the member's fence key (`Member.key`).
+/// `(base .. accepted]` with chain digest `chain` at `accepted`, as its
+/// clock read `at_ms` (ms since the Unix epoch) when it signed. Signed with
+/// the keeper's CA-bound identity key ([`IdentitySigner`]) over
+/// `FENCED_CONTEXT ‖ canonical(Fenced)`; the signature carries the signer's
+/// certificate chain, so a verifier needs only the cell's trust anchors,
+/// and a renewed certificate leaves old replies valid: the chain is judged
+/// at `at_ms`, the keeper-witnessed signing time.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SignedFenced {
     pub keeper: KeeperId,
     pub accepted: Lsn,
     pub chain: Digest32,
-    pub signature: Signature,
+    pub at_ms: u64,
+    pub signature: identity::IdentitySignature,
 }
 
 impl SignedFenced {
-    /// The signed message: `"logkeeper/fenced/v1\0" ‖ segment u128 ‖
-    /// keeper u128 ‖ accepted u64 ‖ chain 32 bytes`.
+    /// `canonical(Fenced)`: segment u128 ‖ keeper u128 ‖ accepted u64 ‖
+    /// chain 32 bytes ‖ at_ms u64. The signature covers
+    /// `FENCED_CONTEXT ‖` these bytes.
     pub fn message(
         segment: SegmentId,
         keeper: KeeperId,
         accepted: Lsn,
         chain: &Digest32,
+        at_ms: u64,
     ) -> Vec<u8> {
-        let mut out = FENCED_TAG.to_vec();
+        let mut out = Vec::with_capacity(16 + 16 + 8 + 32 + 8);
         out.extend_from_slice(&segment.0.to_be_bytes());
         out.extend_from_slice(&keeper.0.to_be_bytes());
         out.extend_from_slice(&accepted.0.to_be_bytes());
         out.extend_from_slice(chain);
+        out.extend_from_slice(&at_ms.to_be_bytes());
         out
     }
 
-    /// `keeper`'s signed reply.
+    /// `signer`'s signed reply.
     pub fn sign(
-        signer: &Signer,
+        signer: &dyn IdentitySigner,
         segment: SegmentId,
-        keeper: KeeperId,
         accepted: Lsn,
         chain: Digest32,
-    ) -> Self {
-        Self {
+        at_ms: u64,
+    ) -> std::io::Result<Self> {
+        let keeper = signer.keeper();
+        let message = Self::message(segment, keeper, accepted, &chain, at_ms);
+        Ok(Self {
             keeper,
             accepted,
             chain,
-            signature: Signature(signer.sign(&Self::message(segment, keeper, accepted, &chain))),
-        }
+            at_ms,
+            signature: signer.sign_identity(FENCED_CONTEXT, &message)?,
+        })
+    }
+
+    /// Whether the reply is `keeper`'s for `segment`, under a certificate
+    /// that chains to the cell CA and was valid at `at_ms`.
+    pub fn verifies(&self, segment: SegmentId, verifier: &dyn IdentityVerifier) -> bool {
+        let message = Self::message(segment, self.keeper, self.accepted, &self.chain, self.at_ms);
+        verifier.verify_identity(self.keeper, self.at_ms, FENCED_CONTEXT, &message, &self.signature)
     }
 }
 
@@ -609,14 +628,17 @@ pub struct FenceCertificate {
 
 impl FenceCertificate {
     /// Canonical bytes: u8 count, then per reply keeper u128, accepted u64,
-    /// chain 32 bytes, signature 64 bytes.
+    /// chain 32 bytes, at_ms u64, the identity signature
+    /// ([`identity::IdentitySignature::put`]: its certificate chain, scheme
+    /// and signature).
     pub fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::try_from(self.replies.len()).unwrap_or(u8::MAX));
         for reply in self.replies.iter().take(usize::from(u8::MAX)) {
             out.extend_from_slice(&reply.keeper.0.to_be_bytes());
             out.extend_from_slice(&reply.accepted.0.to_be_bytes());
             out.extend_from_slice(&reply.chain);
-            out.extend_from_slice(&reply.signature.0);
+            out.extend_from_slice(&reply.at_ms.to_be_bytes());
+            reply.signature.put(out);
         }
     }
 
@@ -636,7 +658,12 @@ impl FenceCertificate {
                     keeper: KeeperId(input.u128()?),
                     accepted: Lsn(input.u64()?),
                     chain: input.array()?,
-                    signature: Signature(input.array()?),
+                    at_ms: input.u64()?,
+                    signature: {
+                        let (signature, rest) = identity::IdentitySignature::take(input.0)?;
+                        input.0 = rest;
+                        signature
+                    },
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -644,16 +671,21 @@ impl FenceCertificate {
     }
 
     /// Checks every reply against `segment`'s genesis: each from a distinct
-    /// member, signed under its key, its chain the segment's base chain
+    /// member, signed by its CA-bound identity (`verifier`), its chain the segment's base chain
     /// when it holds nothing. Returns the max `accepted` and its chain
     /// (the floor and base chain when there is no reply), and whether the
     /// replies form a quorum. `InvalidFence` if any check fails or two
     /// replies at the max disagree on the chain.
-    pub fn check(&self, segment: &SegmentRef) -> LogResult<(Lsn, Digest32, bool)> {
+    pub fn check(
+        &self,
+        segment: &SegmentRef,
+        verifier: &dyn IdentityVerifier,
+    ) -> LogResult<(Lsn, Digest32, bool)> {
         self.check_for(
             segment.id,
             segment.genesis.floor(),
             &segment.genesis.members,
+            verifier,
         )
     }
 
@@ -664,20 +696,17 @@ impl FenceCertificate {
         id: SegmentId,
         floor: Lsn,
         members: &[Member],
+        verifier: &dyn IdentityVerifier,
     ) -> LogResult<(Lsn, Digest32, bool)> {
         let base_chain = chain_base(id);
         let mut seen = std::collections::BTreeSet::new();
         let mut end = (floor, base_chain);
         for reply in &self.replies {
-            let member = members
-                .iter()
-                .find(|m| m.keeper == reply.keeper)
-                .ok_or(LogError::InvalidFence)?;
-            let message = SignedFenced::message(id, reply.keeper, reply.accepted, &reply.chain);
-            if !seen.insert(reply.keeper)
+            if !members.iter().any(|m| m.keeper == reply.keeper)
+                || !seen.insert(reply.keeper)
                 || reply.accepted < floor
                 || (reply.accepted == floor && reply.chain != base_chain)
-                || !verify_signature(&member.key, &message, &reply.signature.0)
+                || !reply.verifies(id, verifier)
             {
                 return Err(LogError::InvalidFence);
             }
@@ -705,6 +734,7 @@ impl FenceCertificate {
         end: Lsn,
         chain: &Digest32,
         lost: bool,
+        verifier: &dyn IdentityVerifier,
     ) -> LogResult<()> {
         self.admits_for(
             segment.id,
@@ -713,11 +743,13 @@ impl FenceCertificate {
             end,
             chain,
             lost,
+            verifier,
         )
     }
 
     /// [`FenceCertificate::admits`] for the segment `id` with floor `floor`
     /// and members `members`.
+    #[allow(clippy::too_many_arguments)]
     pub fn admits_for(
         &self,
         id: SegmentId,
@@ -726,8 +758,9 @@ impl FenceCertificate {
         end: Lsn,
         chain: &Digest32,
         lost: bool,
+        verifier: &dyn IdentityVerifier,
     ) -> LogResult<()> {
-        let (max, at, quorum) = self.check_for(id, floor, members)?;
+        let (max, at, quorum) = self.check_for(id, floor, members, verifier)?;
         let ok = if lost {
             // A loss is declared only when no quorum answered: a quorum
             // certificate always binds `E` to its max.
@@ -826,8 +859,13 @@ pub struct RootPrev {
 impl RootPrev {
     /// `prev` checks on its own basis, and `through` and `chain` are its
     /// own with the leaves folded on.
-    fn continues_to(&self, through: Lsn, chain: &Digest32) -> LogResult<()> {
-        self.basis.check(self.through, &self.chain)?;
+    fn continues_to(
+        &self,
+        through: Lsn,
+        chain: &Digest32,
+        verifier: &dyn IdentityVerifier,
+    ) -> LogResult<()> {
+        self.basis.check(self.through, &self.chain, verifier)?;
         let folded = u64::try_from(self.leaves.len()).ok();
         let continues = folded.and_then(|n| self.through.0.checked_add(n)) == Some(through.0)
             && chain_fold_leaves(self.chain, &self.leaves) == *chain;
@@ -902,7 +940,12 @@ impl RootBasis {
     /// - `Reroot`: `prev` checks on its own basis, at least one leaf, and
     ///   `through`, `chain` are `prev`'s with the leaves folded on;
     /// - `Fork`: the same with any number of leaves (`InvalidBasis`).
-    pub fn check(&self, through: Lsn, chain: &Digest32) -> LogResult<()> {
+    pub fn check(
+        &self,
+        through: Lsn,
+        chain: &Digest32,
+        verifier: &dyn IdentityVerifier,
+    ) -> LogResult<()> {
         match self {
             RootBasis::Empty => {
                 if through.0 == 0 && *chain == EMPTY_CHAIN {
@@ -921,7 +964,15 @@ impl RootBasis {
                 if through != *end || base.0 == 0 {
                     return Err(LogError::InvalidFence);
                 }
-                certificate.admits_for(*segment, Lsn(base.0 - 1), members, *end, chain, false)
+                certificate.admits_for(
+                    *segment,
+                    Lsn(base.0 - 1),
+                    members,
+                    *end,
+                    chain,
+                    false,
+                    verifier,
+                )
             }
             RootBasis::Lost {
                 segment,
@@ -936,15 +987,15 @@ impl RootBasis {
                 if base.0 == 0 || through.0 != base.0 - 1 {
                     return Err(LogError::InvalidFence);
                 }
-                certificate.admits_for(*segment, through, members, through, chain, true)
+                certificate.admits_for(*segment, through, members, through, chain, true, verifier)
             }
             RootBasis::Reroot { prev } => {
                 if prev.leaves.is_empty() {
                     return Err(LogError::InvalidBasis);
                 }
-                prev.continues_to(through, chain)
+                prev.continues_to(through, chain, verifier)
             }
-            RootBasis::Fork { prev, .. } => prev.continues_to(through, chain),
+            RootBasis::Fork { prev, .. } => prev.continues_to(through, chain, verifier),
         }
     }
 
@@ -1249,7 +1300,7 @@ impl Head {
     /// ([`RootBasis::check`]), and an `End` is `lost` exactly when its
     /// basis is a declared loss's (`UnprovenLoss` otherwise). `Hot` heads
     /// pass (their genesis is checked by keepers and walkers).
-    pub fn check_basis(&self) -> LogResult<()> {
+    pub fn check_basis(&self, verifier: &dyn IdentityVerifier) -> LogResult<()> {
         match self {
             Head::Hot { .. } => Ok(()),
             Head::Cold {
@@ -1257,7 +1308,7 @@ impl Head {
                 chain,
                 basis,
                 ..
-            } => basis.check(*through, chain),
+            } => basis.check(*through, chain, verifier),
             Head::End {
                 end,
                 chain,
@@ -1268,7 +1319,7 @@ impl Head {
                 if *lost != basis.is_lost() {
                     return Err(LogError::UnprovenLoss);
                 }
-                basis.check(*end, chain)
+                basis.check(*end, chain, verifier)
             }
         }
     }
@@ -1303,7 +1354,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v5\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v6\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -2003,8 +2054,19 @@ mod tests {
         Member {
             keeper: KeeperId(keeper),
             zone: zone.to_owned(),
-            key: test_fence_signer(KeeperId(keeper)).public_key(),
         }
+    }
+
+    /// Keepers 1 to 6's identities, trusted by one verifier.
+    fn ids() -> &'static identity::TestIdentities {
+        static IDS: std::sync::OnceLock<identity::TestIdentities> = std::sync::OnceLock::new();
+        IDS.get_or_init(|| {
+            let ids = identity::TestIdentities::new();
+            for k in 1..=6 {
+                ids.issue(KeeperId(k));
+            }
+            ids
+        })
     }
 
     fn certificate(segment: SegmentId, replies: &[(u128, u64, Digest32)]) -> FenceCertificate {
@@ -2012,13 +2074,8 @@ mod tests {
             replies: replies
                 .iter()
                 .map(|&(k, accepted, chain)| {
-                    SignedFenced::sign(
-                        &test_fence_signer(KeeperId(k)),
-                        segment,
-                        KeeperId(k),
-                        Lsn(accepted),
-                        chain,
-                    )
+                    SignedFenced::sign(&ids().issue(KeeperId(k)), segment, Lsn(accepted), chain, 1_000)
+                        .unwrap()
                 })
                 .collect(),
         }
@@ -2145,6 +2202,50 @@ mod tests {
         }
     }
 
+    /// Fence replies are signed with the keeper's CA-bound identity: a
+    /// key the CA did not issue, or one claiming another member's name, is
+    /// refused; a reply signed before the keeper's certificate was renewed
+    /// under a new key still verifies.
+    #[test]
+    fn fence_replies_are_signed_by_ca_bound_identities() {
+        let segment = SegmentRef::new(genesis());
+        let id = segment.id;
+        let at = [9; 32];
+        let issued = identity::TestIdentities::new();
+        let four = issued.issue(KeeperId(4));
+        let five = issued.issue(KeeperId(5));
+        let reply = |signer: &dyn IdentitySigner| SignedFenced::sign(signer, id, Lsn(12), at, 1_000).unwrap();
+        let old = FenceCertificate {
+            replies: vec![reply(&four), reply(&five)],
+        };
+        assert_eq!(old.check(&segment, &issued), Ok((Lsn(12), at, true)));
+        // Keeper 4 renews its certificate under a new key.
+        let renewed = issued.renew(KeeperId(4), 7);
+        assert_eq!(old.check(&segment, &issued), Ok((Lsn(12), at, true)));
+        let new = FenceCertificate {
+            replies: vec![reply(&renewed), reply(&five)],
+        };
+        assert_eq!(new.check(&segment, &issued), Ok((Lsn(12), at, true)));
+        assert_ne!(old.replies[0].signature, new.replies[0].signature);
+        // A key the CA never issued, and an issued key claiming keeper 5.
+        let forger = identity::TestIdentities::untrusted(KeeperId(5), 9);
+        let claimed = issued.issue(KeeperId(6)).claiming(KeeperId(5));
+        for bad in [reply(&forger), reply(&claimed)] {
+            let certificate = FenceCertificate {
+                replies: vec![reply(&four), bad],
+            };
+            assert_eq!(certificate.check(&segment, &issued), Err(LogError::InvalidFence));
+        }
+        // The signing time is signed: moving it breaks the signature.
+        let mut moved = old.clone();
+        moved.replies[0].at_ms += 1;
+        assert_eq!(moved.check(&segment, &issued), Err(LogError::InvalidFence));
+        // Round trip with the certificate chains.
+        let mut bytes = Vec::new();
+        old.put(&mut bytes);
+        assert_eq!(FenceCertificate::decode_prefix(&bytes), Some((old, &[][..])));
+    }
+
     #[test]
     fn a_fence_certificate_binds_e_to_its_max_accepted() {
         let segment = SegmentRef::new(genesis());
@@ -2152,47 +2253,47 @@ mod tests {
         let base = chain_base(id);
         let at = [9; 32];
         let quorum = certificate(id, &[(4, 12, at), (5, 11, [1; 32])]);
-        assert_eq!(quorum.check(&segment), Ok((Lsn(12), at, true)));
-        assert_eq!(quorum.admits(&segment, Lsn(12), &at, false), Ok(()));
+        assert_eq!(quorum.check(&segment, ids()), Ok((Lsn(12), at, true)));
+        assert_eq!(quorum.admits(&segment, Lsn(12), &at, false, ids()), Ok(()));
         // A seal whose E is below the certificate's max is refused.
         assert_eq!(
-            quorum.admits(&segment, Lsn(11), &at, false),
+            quorum.admits(&segment, Lsn(11), &at, false, ids()),
             Err(LogError::InvalidFence)
         );
         assert_eq!(
-            quorum.admits(&segment, Lsn(12), &[1; 32], false),
+            quorum.admits(&segment, Lsn(12), &[1; 32], false, ids()),
             Err(LogError::InvalidFence)
         );
         // A forged signature, a non-member, a repeated keeper.
         let mut forged = quorum.clone();
-        forged.replies[1].signature.0[3] ^= 1;
-        assert_eq!(forged.check(&segment), Err(LogError::InvalidFence));
+        forged.replies[1].signature.signature[3] ^= 1;
+        assert_eq!(forged.check(&segment, ids()), Err(LogError::InvalidFence));
         let mut tampered = quorum.clone();
         tampered.replies[0].accepted = Lsn(13);
-        assert_eq!(tampered.check(&segment), Err(LogError::InvalidFence));
+        assert_eq!(tampered.check(&segment, ids()), Err(LogError::InvalidFence));
         let outsider = certificate(id, &[(4, 12, at), (1, 12, at)]);
-        assert_eq!(outsider.check(&segment), Err(LogError::InvalidFence));
+        assert_eq!(outsider.check(&segment, ids()), Err(LogError::InvalidFence));
         let twice = certificate(id, &[(4, 12, at), (4, 12, at)]);
-        assert_eq!(twice.check(&segment), Err(LogError::InvalidFence));
+        assert_eq!(twice.check(&segment, ids()), Err(LogError::InvalidFence));
         // Another segment's replies.
         let elsewhere = certificate(SegmentId(1), &[(4, 12, at), (5, 12, at)]);
-        assert_eq!(elsewhere.check(&segment), Err(LogError::InvalidFence));
+        assert_eq!(elsewhere.check(&segment, ids()), Err(LogError::InvalidFence));
         // Two replies at the max must agree on the chain.
         let split = certificate(id, &[(4, 12, at), (5, 12, [2; 32])]);
-        assert_eq!(split.check(&segment), Err(LogError::InvalidFence));
+        assert_eq!(split.check(&segment, ids()), Err(LogError::InvalidFence));
         // Fewer than a quorum: refused, except for a declared loss.
         let minority = certificate(id, &[(6, 12, at)]);
         assert_eq!(
-            minority.admits(&segment, Lsn(12), &at, false),
+            minority.admits(&segment, Lsn(12), &at, false, ids()),
             Err(LogError::InvalidFence)
         );
-        assert_eq!(minority.admits(&segment, Lsn(10), &base, true), Ok(()));
+        assert_eq!(minority.admits(&segment, Lsn(10), &base, true, ids()), Ok(()));
         assert_eq!(
-            FenceCertificate::default().admits(&segment, Lsn(10), &base, true),
+            FenceCertificate::default().admits(&segment, Lsn(10), &base, true, ids()),
             Ok(())
         );
         assert_eq!(
-            quorum.admits(&segment, Lsn(10), &base, true),
+            quorum.admits(&segment, Lsn(10), &base, true, ids()),
             Err(LogError::InvalidFence),
             "a quorum answered: no loss"
         );
@@ -2208,25 +2309,25 @@ mod tests {
             certificate(segment.id, &[(4, 12, at), (5, 11, [1; 32])]),
         );
         assert!(parked.names(&segment.genesis));
-        assert_eq!(parked.check(Lsn(12), &at), Ok(()));
+        assert_eq!(parked.check(Lsn(12), &at, ids()), Ok(()));
         // An orphan root over the same certificate: another through or chain.
-        assert_eq!(parked.check(Lsn(11), &at), Err(LogError::InvalidFence));
-        assert_eq!(parked.check(Lsn(12), &[2; 32]), Err(LogError::InvalidFence));
+        assert_eq!(parked.check(Lsn(11), &at, ids()), Err(LogError::InvalidFence));
+        assert_eq!(parked.check(Lsn(12), &[2; 32], ids()), Err(LogError::InvalidFence));
         // A re-root folds leaves onto the parked root.
         let leaves = vec![[3; 32], [4; 32]];
         let folded = chain_fold_leaves(at, &leaves);
         let reroot = RootBasis::reroot(b"r", Lsn(12), at, parked.clone(), leaves.clone());
-        assert_eq!(reroot.check(Lsn(14), &folded), Ok(()));
-        assert_eq!(reroot.check(Lsn(15), &folded), Err(LogError::InvalidBasis));
+        assert_eq!(reroot.check(Lsn(14), &folded, ids()), Ok(()));
+        assert_eq!(reroot.check(Lsn(15), &folded, ids()), Err(LogError::InvalidBasis));
         assert_eq!(
-            reroot.check(Lsn(14), &at),
+            reroot.check(Lsn(14), &at, ids()),
             Err(LogError::InvalidBasis),
             "a rewrite"
         );
         // Twice over, and back to the certificate.
         let more = chain_fold_leaves(folded, &[[5; 32]]);
         let again = RootBasis::reroot(b"r2", Lsn(14), folded, reroot.clone(), vec![[5; 32]]);
-        assert_eq!(again.check(Lsn(15), &more), Ok(()));
+        assert_eq!(again.check(Lsn(15), &more, ids()), Ok(()));
         assert_eq!(
             RootBasis::decode(&{
                 let mut out = Vec::new();
@@ -2239,12 +2340,12 @@ mod tests {
         let forged = RootBasis::reroot(b"r", Lsn(12), [2; 32], parked.clone(), leaves.clone());
         let forged_chain = chain_fold_leaves([2; 32], &leaves);
         assert_eq!(
-            forged.check(Lsn(14), &forged_chain),
+            forged.check(Lsn(14), &forged_chain, ids()),
             Err(LogError::InvalidFence)
         );
         // A re-root that folds nothing; a fork may (its cut is the root's).
         let empty = RootBasis::reroot(b"r", Lsn(12), at, parked.clone(), Vec::new());
-        assert_eq!(empty.check(Lsn(12), &at), Err(LogError::InvalidBasis));
+        assert_eq!(empty.check(Lsn(12), &at, ids()), Err(LogError::InvalidBasis));
         let fork = RootBasis::Fork {
             parent: segment.genesis.db.clone(),
             prev: Box::new(RootPrev {
@@ -2255,16 +2356,16 @@ mod tests {
                 leaves: Vec::new(),
             }),
         };
-        assert_eq!(fork.check(Lsn(12), &at), Ok(()));
-        assert_eq!(fork.check(Lsn(13), &at), Err(LogError::InvalidBasis));
+        assert_eq!(fork.check(Lsn(12), &at, ids()), Ok(()));
+        assert_eq!(fork.check(Lsn(13), &at, ids()), Err(LogError::InvalidBasis));
         // `Empty` is create's root only: a stripped basis fails.
-        assert_eq!(RootBasis::Empty.check(Lsn(0), &EMPTY_CHAIN), Ok(()));
+        assert_eq!(RootBasis::Empty.check(Lsn(0), &EMPTY_CHAIN, ids()), Ok(()));
         assert_eq!(
-            RootBasis::Empty.check(Lsn(0), &at),
+            RootBasis::Empty.check(Lsn(0), &at, ids()),
             Err(LogError::InvalidBasis)
         );
         assert_eq!(
-            RootBasis::Empty.check(Lsn(12), &at),
+            RootBasis::Empty.check(Lsn(12), &at, ids()),
             Err(LogError::InvalidBasis)
         );
     }
@@ -2278,25 +2379,25 @@ mod tests {
         let (floor, base) = (segment.genesis.floor(), chain_base(segment.id));
         let minority = certificate(segment.id, &[(4, 10, base)]);
         let parked = RootBasis::sealed(&segment, floor, minority.clone());
-        assert_eq!(parked.check(floor, &base), Err(LogError::InvalidFence));
+        assert_eq!(parked.check(floor, &base, ids()), Err(LogError::InvalidFence));
         let evidence = LossEvidence {
             keepers: vec![KeeperId(5), KeeperId(6)],
             statement: Bytes::from_static(b"ticket"),
         };
         let lost = RootBasis::lost(&segment, minority.clone(), evidence.clone());
-        assert_eq!(lost.check(floor, &base), Ok(()));
-        assert_eq!(lost.check(Lsn(12), &[9; 32]), Err(LogError::InvalidFence));
+        assert_eq!(lost.check(floor, &base, ids()), Ok(()));
+        assert_eq!(lost.check(Lsn(12), &[9; 32], ids()), Err(LogError::InvalidFence));
         let thin = LossEvidence {
             keepers: vec![KeeperId(5)],
             statement: Bytes::new(),
         };
         assert_eq!(
-            RootBasis::lost(&segment, minority.clone(), thin).check(floor, &base),
+            RootBasis::lost(&segment, minority.clone(), thin).check(floor, &base, ids()),
             Err(LogError::UnprovenLoss)
         );
         let quorum = certificate(segment.id, &[(4, 10, base), (5, 10, base)]);
         assert_eq!(
-            RootBasis::lost(&segment, quorum, evidence.clone()).check(floor, &base),
+            RootBasis::lost(&segment, quorum, evidence.clone()).check(floor, &base, ids()),
             Err(LogError::InvalidFence),
             "a quorum answered: no loss"
         );
@@ -2310,17 +2411,17 @@ mod tests {
             lost,
             last_masking: Lsn(0),
         };
-        assert_eq!(end(true, lost.clone()).check_basis(), Ok(()));
+        assert_eq!(end(true, lost.clone()).check_basis(ids()), Ok(()));
         assert_eq!(
-            end(false, lost.clone()).check_basis(),
+            end(false, lost.clone()).check_basis(ids()),
             Err(LogError::UnprovenLoss)
         );
         assert_eq!(
-            end(true, parked.clone()).check_basis(),
+            end(true, parked.clone()).check_basis(ids()),
             Err(LogError::UnprovenLoss)
         );
         assert_eq!(
-            end(false, parked).check_basis(),
+            end(false, parked).check_basis(ids()),
             Err(LogError::InvalidFence)
         );
     }
