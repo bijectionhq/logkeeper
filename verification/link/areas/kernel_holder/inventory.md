@@ -16,3 +16,5 @@
 | `verification/verus/kernel_holder/laws.rs` | `refused_submission_cannot_send` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `end_needs_a_writer_at_the_exact_record_head` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_holder/laws.rs` | `a_move_promises_only_after_join_and_never_on_abort` | Corresponding production contracts | Verus law |
+| `verification/verus/kernel_holder/laws.rs` | `custody_admits_only_start_move` | Corresponding production contracts | Verus law |
+| `verification/verus/kernel_holder/laws.rs` | `holder_operation_progress_decreases` | `Logkeeper.Liveness.machine_terminates` | Verus law |
