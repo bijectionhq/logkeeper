@@ -178,19 +178,27 @@ fn k7_commit_seen_is_monotone(seen: u64, a: u64, b: u64) {
     assert(once >= seen && twice >= once && twice >= a && twice >= b);
 }
 
-// ---- K8 (pending) --------------------------------------------------------
+// ---- K8 ------------------------------------------------------------------
 
-/// K8: one uncovered entry forbids forgetting the day; no manifest
-/// forbids it too. `may_forget_epoch` is trusted until the manifest lands.
-fn k8_forget_needs_a_covering_manifest(entries: &[Coverage], i: usize)
-    requires
-        i < entries@.len(),
-        !entries@[i as int].dropped,
-        entries@[i as int].trimmed_through < entries@[i as int].max_held,
-{
-    assert(!entry_covers(entries[i]));
-    assert(!may_forget_epoch(Some(entries)));
-    assert(!may_forget_epoch(None));
+/// K8: a day is forgotten only when some hint exists, every keeper born by
+/// then published its manifest of the day or is retired through it, and
+/// every manifest entry is dropped or trimmed through its highest held
+/// position. One unaccounted keeper or one uncovered entry forbids it.
+fn k8_forget_needs_full_coverage(
+    born: u32,
+    day: u32,
+    published: bool,
+    retired: bool,
+    dropped: bool,
+    floor: Option<u64>,
+    held: u64,
+) {
+    let accounted = keeper_accounted(born, day, published, retired);
+    let covered = entry_covered(dropped, floor, held);
+    assert(born <= day && !published && !retired ==> !accounted);
+    assert(!dropped && (floor is None || floor.unwrap() < held) ==> !covered);
+    assert(forget_admitted(true, accounted, covered) ==> accounted && covered);
+    assert(!forget_admitted(false, true, true));
 }
 
 // ---- Q -------------------------------------------------------------------

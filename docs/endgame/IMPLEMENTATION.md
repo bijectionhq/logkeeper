@@ -294,8 +294,8 @@ read.
   writer laws (K1 to K8, the query combination Q, the writer rule and
   self-seal W) over `log/rules.rs`, the pure rules the keeper's step
   function and the writer decide through; it is **unverified** (written
-  without a Verus run, not in CI), and K8 is pending the coverage
-  manifest. Rust tests check every law today (`rules::tests`, the random
+  without a Verus run, not in CI); K8 is the epoch forget gate
+  (`hints::forget_admitted`). Rust tests check every law today (`rules::tests`, the random
   runs of `log/law_tests.rs`). **Open:** a Verus run of `log_rules`, and a
   Verus area for the r4 proof verifier (`history/src/proof.rs`).
 - **Lean.** The rev-3 `Attest` model (with `Attest/Exec.lean` and its

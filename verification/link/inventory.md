@@ -42,7 +42,7 @@ written (`formal-inventory.md`).
 | `verification/verus/log_rules/laws.rs` | `k6_trim_stays_at_or_below_through` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `k6_expiry_needs_an_empty_segment` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `k7_commit_seen_is_monotone` | — | Local |
-| `verification/verus/log_rules/laws.rs` | `k8_forget_needs_a_covering_manifest` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k8_forget_needs_full_coverage` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `q_two` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `q_three` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `w_no_append_before_own_cas` | — | Local |

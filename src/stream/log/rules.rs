@@ -16,7 +16,7 @@
 //! | K5 repair | [`seal_covers`], [`repair_keeps`] |
 //! | K6 trim, expiry | [`trim_floor`], [`expires`] |
 //! | K7 commit | [`commit_after`] |
-//! | K8 epoch release (pending) | [`entry_covers`], [`may_forget_epoch`] |
+//! | K8 epoch forget | [`keeper_accounted`], [`entry_covered`], [`forget_admitted`] |
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
 
@@ -231,41 +231,42 @@ pub fn commit_after(seen: u64, offered: u64) -> u64 {
     if offered > seen { offered } else { seen }
 }
 
-// ---- K8: epoch release (pending) -----------------------------------------
+// ---- K8: epoch forget --------------------------------------------------
 
-/// One segment's entry in a coverage manifest of one epoch day: whether
-/// the segment was dropped, how far it was trimmed, and the highest
-/// position this keeper held of that day.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Coverage {
-    pub dropped: bool,
-    pub trimmed_through: u64,
-    pub max_held: u64,
+/// K8: a keeper is accounted for in the forget of `day`: it was born after
+/// `day` (it cannot hold a record of it), it published its coverage
+/// manifest of `day`, or it is retired through `day`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (born > day || published || retired),
+    out && born <= day ==> published || retired,
+))]
+pub fn keeper_accounted(born: u32, day: u32, published: bool, retired: bool) -> bool {
+    born > day || published || retired
 }
 
-/// K8: an entry covers its segment's records of the day: dropped, or
-/// trimmed through at least the highest position held of it.
+/// K8: a manifest entry `(S, held)` is covered: `S` was dropped, or some
+/// keeper published `S` trimmed through `floor ≥ held`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (entry.dropped || entry.trimmed_through >= entry.max_held)
+    out == (dropped || match floor { Some(f) => f >= held, None => false }),
 ))]
-pub fn entry_covers(entry: Coverage) -> bool {
-    entry.dropped || entry.trimmed_through >= entry.max_held
+pub fn entry_covered(dropped: bool, floor: Option<u64>, held: u64) -> bool {
+    dropped
+        || match floor {
+            Some(floor) => floor >= held,
+            None => false,
+        }
 }
 
-/// K8 (pending): a keeper may call `forget_epoch(day)` only when a coverage
-/// manifest of `day` exists and every entry covers. Not yet called: the
-/// coverage manifest is another change, and the keeper's release goes
-/// through it once that lands. Verus trusts this body until then.
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+/// K8: `forget_epoch(day)` is admitted only when some hint exists, every
+/// keeper is accounted for ([`keeper_accounted`] of each), and every entry
+/// of the manifests of keepers not retired through `day` is covered
+/// ([`entry_covered`] of each). `hints::forget_admitted` folds the
+/// per-keeper and per-entry answers into `all_accounted` and `all_covered`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == match manifest {
-        Some(m) => forall|i: int| 0 <= i < m@.len()
-            ==> (#[trigger] m@[i]).dropped || m@[i].trimmed_through >= m@[i].max_held,
-        None => false,
-    }
+    out == (some_hint && all_accounted && all_covered),
 ))]
-pub fn may_forget_epoch(manifest: Option<&[Coverage]>) -> bool {
-    manifest.is_some_and(|entries| entries.iter().copied().all(entry_covers))
+pub fn forget_admitted(some_hint: bool, all_accounted: bool, all_covered: bool) -> bool {
+    some_hint && all_accounted && all_covered
 }
 
 // ---- Q: query ------------------------------------------------------------
@@ -626,25 +627,24 @@ mod tests {
     }
 
     #[test]
-    fn k8_a_day_may_be_forgotten_only_under_a_covering_manifest() {
-        assert!(!may_forget_epoch(None));
-        assert!(may_forget_epoch(Some(&[])));
-        let trimmed = Coverage {
-            dropped: false,
-            trimmed_through: 9,
-            max_held: 9,
-        };
-        let short = Coverage {
-            trimmed_through: 8,
-            ..trimmed
-        };
-        let dropped = Coverage {
-            dropped: true,
-            ..short
-        };
-        assert!(entry_covers(trimmed) && entry_covers(dropped) && !entry_covers(short));
-        assert!(may_forget_epoch(Some(&[trimmed, dropped])));
-        assert!(!may_forget_epoch(Some(&[trimmed, short, dropped])));
+    fn k8_a_day_is_forgotten_only_when_every_keeper_and_entry_is_covered() {
+        let mut g = Gen::new(9);
+        for _ in 0..10_000 {
+            let (born, day) = (g.below(5) as u32, g.below(5) as u32);
+            let (published, retired) = (g.bool(), g.bool());
+            let accounted = keeper_accounted(born, day, published, retired);
+            assert_eq!(accounted, born > day || published || retired);
+            let (dropped, held) = (g.bool(), g.below(10));
+            let floor = g.bool().then(|| g.below(10));
+            assert_eq!(
+                entry_covered(dropped, floor, held),
+                dropped || floor.is_some_and(|f| f >= held)
+            );
+        }
+        for bits in 0..8 {
+            let (h, a, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(forget_admitted(h, a, c), h && a && c);
+        }
     }
 
     /// Q against the SPEC r4 §2.5 table, over every quorum of two or three.

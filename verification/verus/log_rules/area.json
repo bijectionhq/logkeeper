@@ -8,7 +8,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 31,
+  "min_verified_functions": 33,
   "controls": {
     "append-after-fence": {
       "mutate": [
@@ -214,6 +214,57 @@
         {
           "file": "src/stream/log/rules.rs",
           "function": "installs",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "forget-an-unpublished-day": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    born > day || published || retired\n}",
+          "replace": "    born >= day || published || retired\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "keeper_accounted",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "forget-a-record-above-the-floor": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "            Some(floor) => floor >= held,",
+          "replace": "            Some(floor) => floor + 1 >= held,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "entry_covered",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 30
+    },
+    "forget-without-a-hint": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    some_hint && all_accounted && all_covered\n}",
+          "replace": "    all_accounted && all_covered\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "forget_admitted",
           "category": "postcondition not satisfied"
         }
       ],

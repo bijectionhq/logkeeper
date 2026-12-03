@@ -26,7 +26,7 @@ decisions, not the cryptography.
 | K5 repair only as a sealed, chain-consistent continuation of the keeper's prefix | `seal_covers`, `repair_keeps` | `k5_repair_is_a_sealed_continuation`, `k5_cover_needs_chain_and_seal` | `rules::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
 | K6 trim only at or below `through`; expiry only of an empty, never-appended segment; tombstones permanent | `trim_floor`, `expires` | `k6_trim_stays_at_or_below_through`, `k6_expiry_needs_an_empty_segment` | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
 | K7 `commit_seen` monotone | `commit_after` | `k7_commit_seen_is_monotone` | `rules::tests::k7_*`, `law_tests` |
-| K8 (pending) `forget_epoch(day)` only under a coverage manifest whose every entry is dropped or trimmed through its max held position | `entry_covers`, `may_forget_epoch` (`external_body`, not yet called) | `k8_forget_needs_a_covering_manifest` | `rules::tests::k8_*` |
+| K8 `forget_epoch(day)` only when some hint exists, every keeper born by `day` published its manifest of `day` or is retired through it, and every manifest entry is dropped or trimmed through its held position | `keeper_accounted`, `entry_covered`, `forget_admitted` (through which `hints::forget_admitted` decides) | `k8_forget_needs_full_coverage` | `rules::tests::k8_*`, the `hints` and `store` forget tests |
 | Q query combination (SPEC r4 §2.5) | `summary_of`, `summary_join`, `answer` | `q_two`, `q_three` | `rules::tests::q_*` |
 | W no append before the writer's own CAS; self-seal on `Fenced`, `NotFound`, `Expired` | `installs`, `writer_may_append`, `break_on`, `needs_reseal` | `w_no_append_before_own_cas`, `w_self_seal_on_fenced_not_found_or_expired` | `rules::tests::w_*`, `tests::no_append_before_the_writers_own_cas`, `tests::partial_fence_liveness_*`, `tests::an_expired_empty_segment_makes_the_writer_self_seal` |
 
@@ -39,6 +39,11 @@ What Verus does not see, and Rust tests cover instead:
 - **K6(c), tombstones.** `Slot::Tombstone` is only ever replaced by
   another tombstone, and `Created` replays with `or_insert`; checked by
   `law_tests` and the keeper tests, not stated in Verus.
+- **K8's quantifiers.** `hints::forget_admitted` folds the per-keeper and
+  per-entry rules over the hints and manifests with iterators; Verus sees
+  the rules and the final conjunction, the folds are Rust-tested. The
+  caller's two-day margin and "this keeper holds none of the day"
+  (`SegmentStore::release_epochs`) are not in the law.
 - **The step function's composition.** The laws are over the rule
   functions; that `Segments::decide` calls them at the right moments is
   checked by the Rust tests above (and each control below is also caught

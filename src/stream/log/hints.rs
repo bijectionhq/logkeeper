@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use super::KeeperSet;
 use super::epoch::EpochScope;
 use super::register::RegisterError;
+use super::rules;
 use super::store::{EpochReport, SegmentStore};
 
 /// Whether a keeper takes new segments.
@@ -691,15 +692,19 @@ impl ForgetView<'_> {
 /// part: an expired hint blocks like a live one, and a keeper that
 /// restarted empty vouches for nothing before its `since`.
 pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> bool {
-    if view.hints.is_empty() {
-        return false;
-    }
+    let some_hint = !view.hints.is_empty();
     let published: HashSet<KeeperId> = view.manifests.iter().map(|m| m.keeper).collect();
-    let accounted = view.hints.iter().all(|hint| {
-        hint.born > day || published.contains(&hint.keeper) || view.retired(hint.keeper, day)
-    });
-    if !accounted {
-        return false;
+    let all_accounted = some_hint
+        && view.hints.iter().all(|hint| {
+            rules::keeper_accounted(
+                hint.born,
+                day,
+                published.contains(&hint.keeper),
+                view.retired(hint.keeper, day),
+            )
+        });
+    if !all_accounted {
+        return rules::forget_admitted(some_hint, all_accounted, false);
     }
     let mut trimmed: HashMap<SegmentId, Lsn> = HashMap::new();
     let mut dropped: HashSet<SegmentId> = HashSet::new();
@@ -710,15 +715,20 @@ pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> b
         }
         dropped.extend(floors.dropped.iter().copied());
     }
-    view.manifests
+    let all_covered = view
+        .manifests
         .iter()
         .filter(|manifest| manifest.day == day && !view.retired(manifest.keeper, day))
         .flat_map(|manifest| &manifest.entries)
         .filter(|entry| entry.pool == scope.pool)
         .all(|entry| {
-            dropped.contains(&entry.segment)
-                || trimmed.get(&entry.segment).is_some_and(|floor| *floor >= entry.held)
-        })
+            rules::entry_covered(
+                dropped.contains(&entry.segment),
+                trimmed.get(&entry.segment).map(|floor| floor.0),
+                entry.held.0,
+            )
+        });
+    rules::forget_admitted(some_hint, all_accounted, all_covered)
 }
 
 /// A keeper's advertising round (SPEC r4 §2.9, §5.4).
