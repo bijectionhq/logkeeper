@@ -1,19 +1,17 @@
 # Logkeeper
 
 Logkeeper is a Rust journal of virtual logs: totally ordered, durable,
-epoch-fenced sequences of opaque records. A log is a chain of segments; each
-segment is replicated by a small fixed ensemble of keepers placed from a
-journal's roster (3 voters, one per zone, for data journals; 5 voters, 2/2/1,
-for the region anchor journal). A writer seals a tenure across the chain and
-appends at virtual positions; the session extends a log onto a new segment by
-itself when a keeper is lost, retiring or overloaded, so no ensemble is ever
-reconfigured in place. Committed slices go to object storage, and keepers
-forget what the archive holds.
+epoch-fenced sequences of opaque records.
+Each segment has a fixed quorum chosen from its cell's keeper pool.
+A head register records the current writer and segment, a cold root, or
+the terminal end.
+Sealing recovers the exact end and atomically installs the next head.
+Consumers publish durable roots and set the trim boundary.
 
-The design is [`docs/endgame/SPEC.md`](docs/endgame/SPEC.md); the
-consumer-facing API is [`docs/endgame/CONTRACT.md`](docs/endgame/CONTRACT.md)
-(the `journal-contract` crate); the implementation map and its status are in
-[`docs/endgame/IMPLEMENTATION.md`](docs/endgame/IMPLEMENTATION.md).
+The design is [SPEC r4](docs/endgame/SPEC-r4-authority.md).
+The [consumer contract](docs/endgame/CONTRACT.md) is implemented by
+`journal-contract`.
+[IMPLEMENTATION.md](docs/endgame/IMPLEMENTATION.md) maps the current code.
 
 ## Run locally
 
@@ -24,27 +22,30 @@ cargo test --workspace --all-features
 cargo run --features stream -- keeper --config keeper.json
 ```
 
+Set `epoch_keys` in the keeper JSON to
+`{"local_dev": "/path/to/keeper-epoch-keys"}` for local development.
+Use a directory outside the keeper's `data` mount and retain both
+directories when restarting the keeper.
+The certificate must name the configured keeper UUID, its cell and pool,
+and the keeper role.
+For production epoch keys, build with `key-home` and use the domain's
+`epoch_keys.key_home` configuration from the deployment module.
+
 ## Components
 
-- `logkeeper keeper --config FILE` serves one keeper over mutual TLS 1.3
-  (ALPN `logkeeper/kernel/2`). Callers are authenticated by their node
-  certificate: `urn:logkeeper:{node,cell,pool,role[,journal]}` URI SANs.
-- `logkeeper reconcile --config FILE` runs the Logkeeper reconciler under a
-  steward certificate: the roster class (enroll, retire, roster snapshots),
-  the custody class (claim `Custody`, scope-preserving extend, release),
-  the deploy class and the archive drill.
-- `logkeeper journal init ...` bootstraps a journal and writes its anchor;
-  `logkeeper journal kernel enroll|rotate|retire|end ...` writes roster
-  records to the journal's own log.
-- `logkeeper::stream::writer::Keepers` is a node's handle: it implements
-  `journal_contract::Journal` over virtual logs.
-- `logkeeper::stream::testing` (feature `testing`) holds the deterministic
-  I/O schedule and `FaultJournal`.
+- `logkeeper keeper --config FILE` serves segment requests over mutual
+  TLS 1.3 using ALPN `logkeeper/kernel/2`.
+- `logkeeper retire` publishes evidence that a lost keeper's epoch
+  obligations can be retired through a specified day.
+- `logkeeper::stream::log::Log` implements
+  `journal_contract::next::log::LogApi`.
+  `NodeConfig` connects it to keepers and the head register store.
+- `journal-history` verifies inclusion proofs for the log's records.
+- `keyhome` supplies the keepers' epoch keys.
 
-Deployment is in [`deploy/`](deploy/) (Terraform module, keeper and reconcile
-images, alerts and dashboard). Proofs are in
-[`verification/`](verification/README.md). Run `logkeeper --help` for the
-exact command lines.
+The keeper image and infrastructure module are in [deploy/](deploy/).
+Proofs are in [verification/](verification/README.md).
+Run `logkeeper --help` for the supported commands.
 
 ## Integration
 
@@ -56,5 +57,5 @@ logkeeper = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>"
 ```
 
 The caller owns checkpoint publication and sets the safe trim boundary.
-The journal owns tenure, commit position, segment placement, archiving and
-record retention for each log.
+Logkeeper owns writer fencing, segment placement and acknowledgement of
+committed positions.
