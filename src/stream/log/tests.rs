@@ -1126,3 +1126,66 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
         Ok(Lsn(1))
     );
 }
+
+/// SPEC r4 §5.4: members come from self-advertised hints by rendezvous
+/// hashing, one per zone; a stale hint naming a dead keeper costs a failed
+/// genesis and a fall-over to its zone's next candidate.
+#[tokio::test]
+async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
+    use super::hints::{HintState, KeeperHint, keeper_set};
+    use std::collections::{BTreeMap, HashSet};
+
+    let world = World::new(Q);
+    let live = world.keepers.members();
+    let zones: Vec<String> = live
+        .iter()
+        .map(|m| m.zone.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let hint = |keeper: KeeperId, zone: &str| KeeperHint {
+        keeper,
+        zone: zone.to_owned(),
+        address: String::new(),
+        formats: vec![journal_contract::next::log::LOG_FORMAT],
+        state: HintState::Serving,
+        expires_at_ms: 2_000,
+        free: 100,
+        day: 0,
+        epochs: BTreeMap::new(),
+    };
+    let mut hints: Vec<KeeperHint> = live.iter().map(|m| hint(m.keeper, &m.zone)).collect();
+    // A dead keeper per zone whose hints have not expired yet.
+    let dead: HashSet<KeeperId> = (0..zones.len()).map(|i| KeeperId(900 + i as u128)).collect();
+    for (i, zone) in zones.iter().enumerate() {
+        hints.push(hint(KeeperId(900 + i as u128), zone));
+    }
+    let log = world.log(1);
+    log.set_keepers(keeper_set(&hints, 1_000));
+    let mut picked_dead_first = 0;
+    for n in 1..=24 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let hot = log
+            .seal(&db, cold.version, Next::Hot { writer: key(1) })
+            .await
+            .unwrap();
+        let segment = hot.value.segment().unwrap();
+        let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
+        assert_eq!(members.len(), 3);
+        assert!(members.is_disjoint(&dead), "no dead keeper is a member");
+        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        assert_eq!(zones.len(), 3);
+        for member in &segment.genesis.members {
+            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "created at every member");
+        }
+        let first = keeper_set(&hints, 1_000)
+            .choose(segment.genesis.nonce, &HashSet::new())
+            .unwrap();
+        if first.iter().any(|m| dead.contains(&m.keeper)) {
+            picked_dead_first += 1;
+        }
+        log.append(&segment, Lsn(1), vec![rec(b"x")]).await.unwrap();
+    }
+    assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
+}

@@ -511,6 +511,7 @@ mod tests {
         dir: tempfile::TempDir,
         keys: Arc<MemoryEpochKeys>,
         now: Arc<AtomicI64>,
+        keeper: u128,
     }
 
     impl Fixture {
@@ -519,19 +520,31 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 keys: Arc::new(MemoryEpochKeys::new()),
                 now: Arc::new(AtomicI64::new(DAY0 + 1)),
+                keeper: 1,
+            }
+        }
+
+        /// Another keeper of the same cell: same key home, same clock.
+        fn peer(&self, keeper: u128) -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                keys: self.keys.clone(),
+                now: self.now.clone(),
+                keeper,
             }
         }
 
         async fn open(&self) -> io::Result<SegmentStore> {
             let now = Arc::clone(&self.now);
             let keys: Arc<dyn EpochKeys> = self.keys.clone();
-            let mut settings = StoreSettings::new(KeeperId(1), "z1", 1000);
+            let keeper = KeeperId(self.keeper);
+            let mut settings = StoreSettings::new(keeper, format!("z{}", self.keeper), 1000);
             settings.capacity = 64;
             settings.expiry_ms = DEFAULT_EXPIRY_MS;
             SegmentStore::open_with_clock(
                 self.dir.path(),
                 settings,
-                Arc::new(EpochCache::new(keys, KeeperId(1))),
+                Arc::new(EpochCache::new(keys, keeper)),
                 Arc::new(move || now.load(Ordering::SeqCst)),
             )
             .await
@@ -795,6 +808,79 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_epoch_is_forgotten_only_once_every_keeper_reports_it_gone() {
+        use crate::stream::log::hints::{Advertiser, HintState, MemoryHints};
+        let a = Fixture::new();
+        let b = a.peer(2);
+        let (one, two) = (a.open().await.unwrap(), b.open().await.unwrap());
+        let (g, mut w1) = create(&one, 1).await;
+        let (_, mut w2) = create(&two, 1).await;
+        for (store, writer) in [(&one, &mut w1), (&two, &mut w2)] {
+            store
+                .step(&caller(), writer.append(vec![Record::plain(Bytes::from_static(b"a"))], Lsn(0)))
+                .await
+                .unwrap();
+        }
+        let hints = MemoryHints::new();
+        let advertiser = |keeper: u128| Advertiser {
+            cell: "c".into(),
+            keeper: KeeperId(keeper),
+            zone: format!("z{keeper}"),
+            address: String::new(),
+            state: HintState::Serving,
+            ttl_ms: 60_000,
+            capacity: 64,
+        };
+        let now_ms = 1_000;
+        a.next_day();
+        a.next_day();
+        // Keeper 1 trimmed; keeper 2 missed the trim.
+        one.step(&caller(), SegRequest::Trim { segment: g.id(), through: Lsn(1) })
+            .await
+            .unwrap();
+        assert!(advertiser(2).round(&hints, &two, now_ms).await.unwrap().is_empty());
+        assert!(
+            advertiser(1).round(&hints, &one, now_ms).await.unwrap().is_empty(),
+            "keeper 2's hint still reports day 0"
+        );
+        assert!(!a.keys.forgotten(&scope(), 20_000));
+        two.step(&caller(), SegRequest::Trim { segment: g.id(), through: Lsn(1) })
+            .await
+            .unwrap();
+        assert_eq!(
+            advertiser(2).round(&hints, &two, now_ms).await.unwrap(),
+            vec![(scope(), 20_000)]
+        );
+        assert!(a.keys.forgotten(&scope(), 20_000));
+        // A keeper whose hint expired no longer blocks.
+        let c = a.peer(3);
+        let three = c.open().await.unwrap();
+        let (_, mut w3) = create(&three, 1).await;
+        three
+            .step(&caller(), w3.append(vec![Record::plain(Bytes::from_static(b"b"))], Lsn(0)))
+            .await
+            .unwrap();
+        one.step(&caller(), w1.append(vec![Record::plain(Bytes::from_static(b"c"))], Lsn(1)))
+            .await
+            .unwrap();
+        a.next_day();
+        a.next_day();
+        one.step(&caller(), SegRequest::Trim { segment: g.id(), through: Lsn(2) })
+            .await
+            .unwrap();
+        assert!(advertiser(3).round(&hints, &three, now_ms).await.unwrap().is_empty());
+        assert!(
+            !advertiser(1).round(&hints, &one, now_ms).await.unwrap().contains(&(scope(), 20_002)),
+            "keeper 3 holds day 20002"
+        );
+        let later = now_ms + 120_000;
+        assert!(
+            advertiser(1).round(&hints, &one, later).await.unwrap().contains(&(scope(), 20_002)),
+            "keeper 3's hint expired: it no longer blocks"
+        );
     }
 
     #[tokio::test]

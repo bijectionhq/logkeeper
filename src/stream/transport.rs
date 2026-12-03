@@ -781,6 +781,31 @@ pub struct Config {
     /// pass the key home to [`Config::serve_with_keys`] instead.
     #[serde(default)]
     pub epoch_keys: Option<PathBuf>,
+    /// Advertise this keeper under `keeper/<cell>/` (SPEC r4 §5.1, §5.4),
+    /// with its epoch report, and forget epochs every live hint reports
+    /// gone (§2.9). Without it the keeper is reachable only through static
+    /// node configuration and never forgets an epoch.
+    #[serde(default)]
+    pub hints: Option<HintConfig>,
+}
+
+/// Where and how a keeper advertises itself.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HintConfig {
+    /// The cell this keeper serves.
+    pub cell: String,
+    /// The cell's bucket, `s3://<bucket>`.
+    pub bucket: String,
+    /// The `host:port` nodes reach this keeper at.
+    pub advertise: String,
+    /// How long a hint stays live; it is republished every third of it.
+    #[serde(default = "default_hint_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+fn default_hint_ttl_secs() -> u64 {
+    30
 }
 
 fn default_expiry_secs() -> u64 {
@@ -850,6 +875,40 @@ impl Config {
         );
 
         let mut background = JoinSet::new();
+        if let Some(hints) = self.hints.clone() {
+            use crate::stream::log::hints::{Advertiser, HintState, S3Hints};
+            let bucket = hints
+                .bucket
+                .strip_prefix("s3://")
+                .filter(|b| !b.is_empty() && !b.contains('/'))
+                .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?
+                .to_owned();
+            let store = S3Hints::from_env(bucket).await;
+            let advertiser = Advertiser {
+                cell: hints.cell,
+                keeper,
+                zone: self.zone.clone(),
+                address: hints.advertise,
+                state: HintState::Serving,
+                ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
+                capacity: self.capacity,
+            };
+            let segments = Arc::clone(&segments);
+            let stop = stop.clone();
+            background.spawn(async move {
+                let period = Duration::from_millis(advertiser.ttl_ms / 3);
+                loop {
+                    let now_ms = u64::try_from(crate::stream::log::store::wall_us() / 1000).unwrap_or(0);
+                    // A failed round is retried next period: hints and
+                    // forgetting are liveness only.
+                    let _ = advertiser.round(&store, &segments, now_ms).await;
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok::<_, io::Error>(()),
+                        () = tokio::time::sleep(period) => {}
+                    }
+                }
+            });
+        }
         {
             // Plaintext in memory lives no longer than the keys (IDEAL §10).
             let segments = Arc::clone(&segments);

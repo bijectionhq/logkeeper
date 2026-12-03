@@ -16,6 +16,7 @@
 
 pub mod admission;
 pub mod epoch;
+pub mod hints;
 pub mod keeper;
 pub mod memory;
 pub mod net;
@@ -58,6 +59,9 @@ use register::{Condition, RegisterError, RegisterStore, head_key};
 
 /// Most records one repair or read page carries.
 const PAGE: u32 = 1024;
+
+/// Genesis rounds before a seal settles for two live members of three.
+const GENESIS_ATTEMPTS: usize = 4;
 
 /// Timing of one [`Log`]. None of it decides safety.
 #[derive(Clone, Debug)]
@@ -109,9 +113,9 @@ impl LogConfig {
     }
 }
 
-/// The keepers a node may place segments on (phase 1: a configured set;
-/// phase 3 reads `keeper/<cell>/<zone>/` hints). A segment takes one keeper
-/// in each of three zones by rendezvous on its nonce.
+/// The keepers a node may place segments on: the eligible keeper hints
+/// (`hints::keeper_set`), or a configured set. A segment takes one keeper
+/// in each of three zones by rendezvous on its nonce (SPEC r4 §5.4).
 #[derive(Clone, Debug)]
 pub struct KeeperSet {
     members: Vec<Member>,
@@ -257,7 +261,7 @@ impl Writer {
 struct Inner {
     port: Arc<dyn KeeperPort>,
     registers: Arc<dyn RegisterStore>,
-    keepers: KeeperSet,
+    keepers: Mutex<KeeperSet>,
     cell: CellId,
     pool: PoolId,
     config: LogConfig,
@@ -348,7 +352,7 @@ impl Log {
             inner: Arc::new(Inner {
                 port,
                 registers,
-                keepers,
+                keepers: Mutex::new(keepers),
                 cell,
                 pool,
                 config,
@@ -365,6 +369,13 @@ impl Log {
 
     pub fn config(&self) -> &LogConfig {
         &self.inner.config
+    }
+
+    /// Replaces the keepers new segments are placed on, from fresh hints
+    /// (`hints::keeper_set`). Hints are liveness only: segments already
+    /// placed keep their members.
+    pub fn set_keepers(&self, keepers: KeeperSet) {
+        *self.inner.keepers.lock() = keepers;
     }
 
     fn scoped(&self, db: &DbRef) -> LogResult<()> {
@@ -816,13 +827,13 @@ impl Log {
         let (signer, _) = Signer::generate();
         let mut exclude = HashSet::new();
         let mut last_error = LogError::Unavailable;
-        for attempt in 0..3 {
-            let nonce = random_nonce();
-            let members = self
-                .inner
-                .keepers
-                .choose(nonce, &exclude)
-                .ok_or(LogError::Unavailable)?;
+        // One nonce: a member that fails is replaced by the next candidate
+        // of its zone, the other picks stay (SPEC r4 §5.4).
+        let nonce = random_nonce();
+        for attempt in 0..GENESIS_ATTEMPTS {
+            let Some(members) = self.inner.keepers.lock().choose(nonce, &exclude) else {
+                return Err(last_error);
+            };
             let genesis = SegmentGenesis {
                 format: LOG_FORMAT,
                 db: db.clone(),
@@ -860,7 +871,7 @@ impl Log {
                     }
                 }
             }
-            if created == members.len() || (attempt == 2 && created >= QUORUM) {
+            if created == members.len() || (attempt + 1 == GENESIS_ATTEMPTS && created >= QUORUM) {
                 return Ok((SegmentRef::new(genesis), signer));
             }
         }
