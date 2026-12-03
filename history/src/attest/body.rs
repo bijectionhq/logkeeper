@@ -148,6 +148,8 @@ macro_rules! number {
     };
 }
 
+number!(u16, 2, put_u16, u16, be_u16_bytes, u16_bytes_injective;
+    b0: 0 => 8, b1: 1 => 0);
 number!(u32, 4, put_u32, u32, be_u32_bytes, u32_bytes_injective;
     b0: 0 => 24, b1: 1 => 16, b2: 2 => 8, b3: 3 => 0);
 number!(u64, 8, put_u64, u64, be_u64_bytes, u64_bytes_injective;

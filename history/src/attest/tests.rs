@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::kernel::{
-    CellId, Genesis, Link as EntryLink, LinkKind, Member, Params, PoolId, QUIET_MIN_MS, Scope,
-    Tenure,
+    CellId, Genesis, Link as EntryLink, LinkKind, Member, Params, PoolId, Q_CELL_MS, Scope, Tenure,
 };
 use crate::{Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, Signer};
 
@@ -34,7 +33,7 @@ impl Fixture {
             .collect();
         let params = Params {
             n,
-            quiet_ms: QUIET_MIN_MS,
+            quiet_ms: Q_CELL_MS,
             quota_bytes: 4096,
             max_record_bytes: 512,
             max_batch_bytes: 2048,
@@ -146,7 +145,14 @@ impl Fixture {
         authority.links.push(first);
         let second = self.link(&authority, 2, 1, seal(), &leaves[..1], &[0, 1]);
         authority.links.push(second);
-        let end = self.link(&authority, 2, 3, LinkKind::End, &leaves, &[0, 1]);
+        let end = self.link(
+            &authority,
+            2,
+            3,
+            LinkKind::End { dispose: false },
+            &leaves,
+            &[0, 1],
+        );
         let stmt = end.statement().unwrap();
         let head = Certificate {
             statement: stmt,
@@ -457,7 +463,7 @@ fn control_nv4_nv5_nv6_nv10_chain() {
     let equal_epoch = fixture.link(&prefix, 1, 1, seal(), &archive.leaves[..1], &[0, 1]);
     prefix.links.push(equal_epoch);
     assert!(verify(&prefix).is_err());
-    for (size, kind, epoch) in [(3, LinkKind::End, 2), (4, seal(), 3)] {
+    for (size, kind, epoch) in [(3, LinkKind::End { dispose: false }, 2), (4, seal(), 3)] {
         let mut changed = original.clone();
         let next = fixture.link(&changed, epoch, size, kind, &archive.leaves, &[0, 1]);
         changed.links.push(next);

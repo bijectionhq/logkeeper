@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::kernel::authority::{self, Prefix};
-use crate::kernel::{Ensemble, Genesis, Link as EntryLink, LinkKind, Member, Params, Zone};
+use crate::kernel::{
+    Ensemble, Genesis, Link as EntryLink, LinkKind, Member, NodeId, Params, StreamConfig, Tenure,
+    Zone,
+};
 use crate::{Digest, Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, StreamId};
 
 use super::encoding::stream_id;
@@ -102,6 +105,9 @@ struct Chain {
     epochs: Vec<u64>,
     states: Vec<State>,
     terminal: Option<EntryLink>,
+    /// The tenure facts after the last supplied link: tenure kind, release
+    /// and addressee, config in force.
+    prefix: Prefix,
 }
 
 impl Chain {
@@ -243,8 +249,36 @@ impl VerifiedChain {
         self.chain
             .terminal
             .as_ref()
-            .filter(|link| matches!(link.kind, LinkKind::End))
+            .filter(|link| matches!(link.kind, LinkKind::End { .. }))
             .map(|link| link.at)
+    }
+
+    /// Whether the certified `End` carries the final deletion grant
+    /// (`End{dispose: true}`, SPEC 5.8). `false` while not ended.
+    pub fn disposed(&self) -> bool {
+        matches!(
+            self.chain.terminal.as_ref().map(|link| &link.kind),
+            Some(LinkKind::End { dispose: true })
+        )
+    }
+
+    /// The kind of the tenure in force at the supplied link tip.
+    pub fn tenure(&self) -> Option<Tenure> {
+        self.chain.prefix.tenure
+    }
+
+    /// Whether the tenure in force at the supplied link tip committed a
+    /// `Release`, and to whom (`head_lin`'s `released`, `released_to`).
+    pub fn released(&self) -> Option<Option<NodeId>> {
+        self.chain
+            .prefix
+            .released
+            .then_some(self.chain.prefix.released_to)
+    }
+
+    /// The config in force at the supplied link tip.
+    pub fn config(&self) -> &StreamConfig {
+        self.chain.prefix.config()
     }
 
     pub fn roster_end(&self) -> Lsn {
@@ -414,15 +448,18 @@ fn verify_chain<H: Hasher>(
             canonical: None,
         }],
         terminal: None,
+        prefix: prefix.clone(),
     };
 
     for certified in links {
         let link = &certified.link;
         let previous = chain.tip();
         let statement = certified.statement_with::<H>()?;
-        // The link's signed cut supplies the intervening record count.
+        // The link's signed cut supplies the intervening record count. No
+        // record follows a terminal or a release, and a Custody tenure
+        // appends none.
         let at_ok = link.entry.at >= prefix.head
-            && prefix.terminal.is_none_or(|end| link.entry.at == end);
+            && (prefix.record_open() || link.entry.at == prefix.head);
         let signed = statement.size >= base.0
             && (statement.size == base.0) == (statement.root == H::empty())
             && certificate_valid::<H>(&genesis.members, &statement, &certified.shares);
@@ -437,7 +474,10 @@ fn verify_chain<H: Hasher>(
         ) {
             return Err(ProofError::Link);
         }
-        if !matches!(link.entry.kind, LinkKind::Seal { .. }) {
+        if matches!(
+            link.entry.kind,
+            LinkKind::Extend { .. } | LinkKind::End { .. }
+        ) {
             chain.terminal = Some(link.entry.clone());
         }
         chain.ats.push(link.entry.at);
@@ -448,6 +488,7 @@ fn verify_chain<H: Hasher>(
             canonical: Some(statement),
         });
     }
+    chain.prefix = prefix;
     Ok(chain)
 }
 
@@ -846,7 +887,9 @@ impl AnchorSet {
 
 /// `chain_link_ok(pred, next)` (annex 2 §2.2, VS6): `pred` ends with a
 /// certified `Extend{next}` whose binding `extend_ok` checks, and both
-/// segments' journals are anchored in the region's set. The roster binding
+/// segments' journals are anchored in the region's set. The tenure rules of
+/// that `Extend` (config in force, Custody scope preservation) were checked
+/// by `valid_next` when `pred`'s links were verified. The roster binding
 /// of `next.members` to `roster(next.journal, next.roster_at)` is checked
 /// when `next` itself is verified ([`verify_successor`]).
 pub fn chain_link_ok(

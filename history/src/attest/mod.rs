@@ -4,6 +4,7 @@ pub mod merkle;
 mod body;
 mod encoding;
 mod fields;
+mod gather;
 pub(crate) mod framing;
 mod messages;
 mod paths;
@@ -15,7 +16,8 @@ mod wire;
 
 pub use crate::{Share, stamp};
 pub use encoding::Link;
-pub use roster::{Anchor, RosterEntry, RosterRecord};
+pub use gather::{Gatherer, envelopes};
+pub use roster::{Anchor, RosterEntry, RosterRecord, journal_config};
 pub use statement::{Certificate, Committed, Leaf, Round, sign_round, sign_round_with};
 pub use verify::{
     AnchorSet, Archive, Authority, CertifiedCut, CertifiedLink, Cut, DifferentialProof,

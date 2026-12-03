@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::framing::{ANCHOR, ROSTER, finished, strip_tag};
 use crate::kernel::authority;
-use crate::kernel::{Durability, Genesis, Member, Params, Scope, Zone};
+use crate::kernel::{Durability, Genesis, Member, Params, Scope, ShareKey, StreamConfig, Zone};
 use crate::{Digest, JournalId, KeeperId, Lsn, ProofError, StreamId};
 
 use super::body::body;
@@ -74,9 +74,18 @@ impl RosterRecord {
     }
 }
 
+/// The config of a journal's own log. It serves no database: no share key,
+/// and one reader (its steward).
+pub fn journal_config() -> StreamConfig {
+    StreamConfig {
+        share: ShareKey(0),
+        read_fanout: 1,
+    }
+}
+
 /// Locally configured trust root and the journal's initial roster. The
 /// journal stream is a single segment whose writer and reader scope is the
-/// anchor's scope (the journal's pool manager nodes).
+/// anchor's scope (the journal's steward, whose `roster` class writes it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     genesis: Genesis,
@@ -105,6 +114,7 @@ impl Anchor {
             writer_scope: scope.clone(),
             reader_scope: scope,
             durability: Durability::Quorum,
+            config: journal_config(),
         };
         let mut attestation_keys = BTreeSet::new();
         if !authority::genesis_ok(&genesis)

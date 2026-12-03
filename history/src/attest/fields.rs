@@ -2,14 +2,16 @@
 //! the callers that construct String zones.
 
 #[cfg(verus_keep_ghost)]
-use super::body::{be_u32_bytes, be_u64_bytes, be_u128_bytes};
+use super::body::{be_u16_bytes, be_u32_bytes, be_u64_bytes, be_u128_bytes};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 use crate::kernel::{Member, Params, Tenure};
 use crate::{Digest, JournalId, KeeperId, LinkIndex, Lsn, StreamId};
 
-use super::body::{Body, append, put_long, put_nonempty, put_u8, put_u32, put_u64, put_u128};
+use super::body::{
+    Body, append, put_long, put_nonempty, put_u8, put_u16, put_u32, put_u64, put_u128,
+};
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -165,11 +167,79 @@ pub(super) fn take_link_header(input: &mut Body<'_>) -> Option<LinkHeader> {
     })
 }
 
+/// A stream config as its fixed-width fields: share key, read fanout.
+#[derive(Clone, Copy)]
+pub(super) struct ConfigBody {
+    pub share: u128,
+    pub read_fanout: u16,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(super) open spec fn config_bytes(config: ConfigBody) -> Seq<u8> {
+    be_u128_bytes(config.share) + be_u16_bytes(config.read_fanout)
+}
+
+pub(super) open spec fn node_option_bytes(node: Option<u128>) -> Seq<u8> {
+    match node {
+        None => seq![0u8],
+        Some(node) => seq![1u8] + be_u128_bytes(node),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures final(out)@ == old(out)@ + config_bytes(value)))]
+pub(super) fn put_config(out: &mut Vec<u8>, value: ConfigBody) {
+    put_u128(out, value.share);
+    put_u16(out, value.read_fanout);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() == (old(input)@.len() >= 18),
+        out matches Some(value) ==> old(input)@ == config_bytes(value) + final(input)@,
+))]
+pub(super) fn take_config(input: &mut Body<'_>) -> Option<ConfigBody> {
+    Some(ConfigBody {
+        share: input.u128()?,
+        read_fanout: input.u16()?,
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures final(out)@ == old(out)@ + node_option_bytes(node)))]
+fn put_optional_node(out: &mut Vec<u8>, node: Option<u128>) {
+    match node {
+        None => put_u8(out, 0),
+        Some(node) => {
+            put_u8(out, 1);
+            put_u128(out, node);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out matches Some(value) ==> old(input)@ == node_option_bytes(value) + final(input)@,
+))]
+fn take_optional_node(input: &mut Body<'_>) -> Option<Option<u128>> {
+    match input.u8()? {
+        0 => Some(None),
+        1 => Some(Some(input.u128()?)),
+        _ => None,
+    }
+}
+
+/// A history link's kind-specific body (`docs/endgame/IMPLEMENTATION.md`
+/// §2.3, extended by SPEC P1 and CONTRACT §10).
 pub(super) enum LinkBody<'a> {
+    /// Kind 1: proposal, tenure (0 Writer, 1 Custody).
     Seal(u128, Tenure),
-    /// The successor's canonical segment-genesis bytes.
+    /// Kind 2: the successor's canonical segment-genesis bytes.
     Extend(&'a [u8]),
-    End,
+    /// Kind 3: `dispose` (0 or 1).
+    End(bool),
+    /// Kind 4: the addressee's node id, if any.
+    Release(Option<u128>),
+    /// Kind 5: the new config.
+    Config(ConfigBody),
 }
 
 #[cfg(verus_keep_ghost)]
@@ -180,7 +250,9 @@ impl LinkBody<'_> {
             Self::Seal(proposal, tenure) => seq![1u8] + be_u128_bytes(proposal)
                 + seq![match tenure { Tenure::Writer => 0u8, Tenure::Custody => 1u8 }],
             Self::Extend(next) => seq![2u8] + be_u32_bytes(next@.len() as u32) + next@,
-            Self::End => seq![3u8],
+            Self::End(dispose) => seq![3u8, if dispose { 1u8 } else { 0u8 }],
+            Self::Release(to) => seq![4u8] + node_option_bytes(to),
+            Self::Config(config) => seq![5u8] + config_bytes(config),
         }
     }
 }
@@ -209,7 +281,18 @@ impl<'a> LinkBody<'a> {
                     return false;
                 }
             }
-            Self::End => put_u8(out, 3),
+            Self::End(dispose) => {
+                put_u8(out, 3);
+                put_u8(out, u8::from(*dispose));
+            }
+            Self::Release(to) => {
+                put_u8(out, 4);
+                put_optional_node(out, *to);
+            }
+            Self::Config(config) => {
+                put_u8(out, 5);
+                put_config(out, *config);
+            }
         }
         true
     }
@@ -230,7 +313,13 @@ pub(super) fn take_link_body<'a>(input: &mut Body<'a>) -> Option<LinkBody<'a>> {
             Some(LinkBody::Seal(proposal, tenure))
         }
         2 => Some(LinkBody::Extend(input.long()?)),
-        3 => Some(LinkBody::End),
+        3 => match input.u8()? {
+            0 => Some(LinkBody::End(false)),
+            1 => Some(LinkBody::End(true)),
+            _ => None,
+        },
+        4 => Some(LinkBody::Release(take_optional_node(input)?)),
+        5 => Some(LinkBody::Config(take_config(input)?)),
         _ => None,
     }
 }
@@ -343,6 +432,8 @@ pub(super) struct GenesisBody<'a> {
     pub reader_scope: ScopeBody<'a>,
     /// 0 `Quorum`, 1 `Archived`.
     pub durability: u8,
+    /// The config in force at the segment's start.
+    pub config: ConfigBody,
 }
 
 /// Writes the genesis body. Fails if `members` is not `n` long, a zone or
@@ -386,6 +477,7 @@ pub(super) fn put_genesis_body(out: &mut Vec<u8>, genesis: &GenesisBody<'_>) -> 
         return false;
     }
     put_u8(out, genesis.durability);
+    put_config(out, genesis.config);
     true
 }
 
@@ -421,6 +513,7 @@ pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<
     if durability > 1 {
         return None;
     }
+    let config = take_config(input)?;
     Some(GenesisBody {
         header,
         members,
@@ -428,6 +521,7 @@ pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<
         writer_scope,
         reader_scope,
         durability,
+        config,
     })
 }
 

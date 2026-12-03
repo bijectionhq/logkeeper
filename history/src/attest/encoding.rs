@@ -2,12 +2,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::body::body;
 use super::fields::{
-    GenesisBody, GenesisHeader, LinkBody, LinkHeader, PrevBody, RosterEntryBody, ScopeBody,
-    put_genesis_body, put_link_body, take_genesis_body, take_link,
+    ConfigBody, GenesisBody, GenesisHeader, LinkBody, LinkHeader, PrevBody, RosterEntryBody,
+    ScopeBody, put_genesis_body, put_link_body, take_genesis_body, take_link,
 };
 use super::framing::{GENESIS, LINK, finished, strip_tag};
 use crate::kernel::{
-    CellId, Durability, Ensemble, Genesis, Link as EntryLink, LinkKind, PoolId, Prev, Scope, Zone,
+    CellId, Durability, Ensemble, Genesis, Link as EntryLink, LinkKind, NodeId, PoolId, Prev,
+    Scope, ShareKey, StreamConfig, Zone,
 };
 use crate::{Digest, LinkIndex, ProofError, StreamId};
 
@@ -40,6 +41,20 @@ pub(super) fn decode_scope(body: ScopeBody<'_>) -> Result<Scope, ProofError> {
     })
 }
 
+pub(super) fn config_body(config: &StreamConfig) -> ConfigBody {
+    ConfigBody {
+        share: config.share.0,
+        read_fanout: config.read_fanout,
+    }
+}
+
+pub(super) fn decode_config(body: ConfigBody) -> StreamConfig {
+    StreamConfig {
+        share: ShareKey(body.share),
+        read_fanout: body.read_fanout,
+    }
+}
+
 fn slots(ensemble: &Ensemble) -> Vec<RosterEntryBody<'_>> {
     ensemble
         .iter()
@@ -60,8 +75,10 @@ fn decode_slots(slots: Vec<RosterEntryBody<'_>>) -> Result<Ensemble, ProofError>
 
 impl Genesis {
     /// Canonical segment-genesis bytes (`docs/endgame/IMPLEMENTATION.md`
-    /// §2.2). Fails if `members.len() != n`, a zone or scope name is empty
-    /// or longer than 255 bytes, or `base` differs from `prev.base`.
+    /// §2.2, then `config` as share key u128 and read fanout u16 after the
+    /// durability byte). Fails if `members.len() != n`, a zone or scope name
+    /// is empty or longer than 255 bytes, or `base` differs from
+    /// `prev.base`.
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
         let body = GenesisBody {
             header: GenesisHeader {
@@ -86,6 +103,7 @@ impl Genesis {
                 Durability::Quorum => 0,
                 Durability::Archived => 1,
             },
+            config: config_body(&self.config),
         };
         let mut out = GENESIS.to_vec();
         if !put_genesis_body(&mut out, &body) {
@@ -133,6 +151,7 @@ impl Genesis {
                 1 => Durability::Archived,
                 _ => return Err(ProofError::Encoding),
             },
+            config: decode_config(genesis.config),
         })
     }
 
@@ -174,11 +193,13 @@ impl Link {
         let next;
         let body = match &self.entry.kind {
             LinkKind::Seal { proposal, tenure } => LinkBody::Seal(*proposal, *tenure),
+            LinkKind::Release { to } => LinkBody::Release(to.map(|node| node.0)),
+            LinkKind::Config { config } => LinkBody::Config(config_body(config)),
             LinkKind::Extend { next: successor } => {
                 next = successor.bytes()?;
                 LinkBody::Extend(&next)
             }
-            LinkKind::End => LinkBody::End,
+            LinkKind::End { dispose } => LinkBody::End(*dispose),
         };
         if !put_link_body(&mut out, &header, &body) {
             return Err(ProofError::Encoding);
@@ -191,10 +212,14 @@ impl Link {
         let (header, link) = take_link(&mut input).ok_or(ProofError::Encoding)?;
         let kind = match link {
             LinkBody::Seal(proposal, tenure) => LinkKind::Seal { proposal, tenure },
+            LinkBody::Release(to) => LinkKind::Release { to: to.map(NodeId) },
+            LinkBody::Config(config) => LinkKind::Config {
+                config: decode_config(config),
+            },
             LinkBody::Extend(next) => LinkKind::Extend {
                 next: Box::new(Genesis::decode(next)?),
             },
-            LinkBody::End => LinkKind::End,
+            LinkBody::End(dispose) => LinkKind::End { dispose },
         };
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);

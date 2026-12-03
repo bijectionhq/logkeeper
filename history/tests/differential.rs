@@ -11,9 +11,7 @@ use journal_history::attest::{
     DifferentialProof, Inclusion, JournalProof, Leaf, Link, RosterEntry, RosterRecord, Round,
     differential_verdict, sign_round_with,
 };
-use journal_history::kernel::{
-    Genesis, Link as EntryLink, LinkKind, Member, Params, QUIET_MIN_MS, Tenure,
-};
+use journal_history::kernel::{Genesis, Link as EntryLink, LinkKind, Member, Params, Q_CELL_MS, Tenure};
 use journal_history::{Digest, JournalId, KeeperId, LinkIndex, Lsn, Share, Signer, StreamId};
 
 struct Structural;
@@ -176,7 +174,7 @@ impl Fixture {
             .collect();
         let params = Params {
             n,
-            quiet_ms: QUIET_MIN_MS,
+            quiet_ms: Q_CELL_MS,
             quota_bytes: 4096,
             max_record_bytes: 512,
             max_batch_bytes: 2048,
@@ -316,7 +314,7 @@ impl Fixture {
             EntryLink {
                 epoch: 1,
                 at: Lsn(3),
-                kind: LinkKind::End,
+                kind: LinkKind::End { dispose: false },
             },
             root(&leaves),
             &outgoing,
@@ -386,7 +384,7 @@ fn mutate_case(case: &mut Case, family: usize, rnd: u64) {
         9 => flip(&mut proof.authority.links[link].link.previous, rnd),
         10 => proof.authority.links.swap(0, link.max(1)),
         11 => proof.authority.genesis.nonce ^= u128::from(rnd | 1),
-        12 => proof.authority.genesis.params.quiet_ms = rnd % QUIET_MIN_MS,
+        12 => proof.authority.genesis.params.quiet_ms = rnd % Q_CELL_MS,
         13 => proof.authority.journal.roster_records.clear(),
         14 => proof.proof.end.0 = 4 + rnd % 20,
         15 => proof.proof.path.push([rnd as u8; 32]),
@@ -570,7 +568,20 @@ fn json_link(certified: &CertifiedLink, out: &mut String) {
             out.push_str(r#""extend","next":"#);
             json_genesis(next, out);
         }
-        LinkKind::End => out.push_str(r#""end""#),
+        LinkKind::Release { to } => {
+            out.push_str(r#""release","to":"#);
+            match to {
+                Some(node) => hex(&node.0.to_be_bytes(), out),
+                None => out.push_str("null"),
+            }
+        }
+        LinkKind::Config { config } => write!(
+            out,
+            r#""config","share":"{:032x}","read_fanout":{}"#,
+            config.share.0, config.read_fanout
+        )
+        .unwrap(),
+        LinkKind::End { dispose } => write!(out, r#""end","dispose":{dispose}"#).unwrap(),
     }
     out.push_str(r#"},"root":"#);
     hex(&certified.root, out);

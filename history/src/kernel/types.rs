@@ -7,15 +7,19 @@
 use crate::{KeeperId, Lsn, StreamId};
 
 pub use journal_contract::next::{
-    CellId, Durability, Guard, JournalId, KeyDigest, PoolId, Scope, Tenure,
+    CellId, Durability, JournalId, KeyDigest, NodeId, PoolId, Scope, ShareKey, StreamConfig, Tenure,
 };
 
 /// Fixed-width caller identity supplied by the transport: the SHA-256 of the
 /// authenticated peer certificate's SubjectPublicKeyInfo.
 pub type IdentityId = KeyDigest;
 
-/// Minimum custody quiet period, in milliseconds.
-pub const QUIET_MIN_MS: u64 = 10_000;
+/// `Q_cell`: the floor on every genesis's `q_W` (`params.quiet_ms`), in
+/// milliseconds (SPEC P1, OD-SP5). A cell constant. The deploy gate checks
+/// `Q_CELL_MS ≥ Λ/(1−ρ)`, so no genesis can break the premise that closes a
+/// displaced holder's Λ view (G16.5). Keepers refuse a genesis below it, and
+/// every extend keeps `params`, so no later segment can lower it.
+pub const Q_CELL_MS: u64 = 10_000;
 
 /// Voters of a data journal's segments: one per zone (OD-SP4).
 pub const DATA_VOTERS: u8 = 3;
@@ -29,11 +33,18 @@ pub const ANCHOR_VOTERS: u8 = 5;
 /// A keeper admits a ballot only from a peer whose transport key digest
 /// equals it, and admits writer requests for a promised ballot only from
 /// that same key (SPEC §10.3).
+///
+/// `node` is `holder_node`: the node id from the claimer's certificate,
+/// recorded by keepers at the promise next to the tenure key and reported by
+/// `head_lin` (SPEC P1). A keeper admits a ballot only if it equals the
+/// caller's certificate node. It decides nothing: it lets an activator
+/// redirect to the true holder (R-BREAK-6).
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq, Hash))]
 pub struct Ballot {
     pub epoch: u64,
     pub identity: IdentityId,
+    pub node: NodeId,
     pub proposal: u128,
     pub tenure: Tenure,
 }
@@ -46,9 +57,14 @@ pub enum Role {
     /// A database node or worker: may claim Writer tenures in its scope and
     /// read in its scope.
     Node,
-    /// A journal's pool manager and custodian: may claim Custody tenures on
-    /// that journal's segments, raise keeper floors, and request forgetting.
-    Pool,
+    /// The LK reconciler (SPEC OD-SP11, narrowed from the pool manager and
+    /// custodian role): claims `Custody` tenures on any segment whose
+    /// genesis lies in its cell; under them it may seal, extend onto new
+    /// members with scopes, journal, params, durability and config kept, and
+    /// release, never append data, change config or end. As its journal's
+    /// `roster` class it also writes that journal's own log, raises keeper
+    /// floors and requests forgetting.
+    Steward,
     /// A repairer or archive peer: may read any segment and its history.
     Repairer,
     /// Another keeper: may read history for archive confirmation and
@@ -60,10 +76,12 @@ pub enum Role {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq, Hash))]
 pub struct Caller {
     pub key: KeyDigest,
+    /// The node id the certificate names (`urn:logkeeper:node:<uuid>`).
+    pub node: NodeId,
     pub role: Role,
     /// The cell and pool the certificate names.
     pub scope: Scope,
-    /// The journal a `Pool` certificate serves; `None` for other roles.
+    /// The journal a `Steward` certificate serves; `None` for other roles.
     pub journal: Option<JournalId>,
 }
 
@@ -134,6 +152,11 @@ pub struct Genesis {
     /// Who may read, in addition to `writer_scope`.
     pub reader_scope: Scope,
     pub durability: Durability,
+    /// `{share, read_fanout}` in force at the segment's start: the root's
+    /// for the first segment, else the config in force at the
+    /// predecessor's `Extend` (genesis config folded with its `Config`
+    /// links). Install never reads the table for it (R-COMPLETENESS-12).
+    pub config: StreamConfig,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -152,6 +175,7 @@ impl Genesis {
                     max_record_bytes: self.params.max_record_bytes,
                     max_batch_bytes: self.params.max_batch_bytes,
                     durability: self.durability,
+                    config: self.config.clone(),
                 },
             )
         })
@@ -178,12 +202,29 @@ impl Genesis {
         caller.scope == *scope
     }
 
-    /// Writer admission for a promise of `b` (SPEC §10.3, OD-SP1): a node in
-    /// `writer_scope`, or the predecessor's mover at exactly `epoch_floor`;
-    /// a Custody ballot from this journal's pool. Always `b.identity ==
-    /// caller.key`.
+    /// Whether `caller` is a steward of `scope`'s cell.
+    pub fn in_cell(caller: &Caller, scope: &Scope) -> bool {
+        matches!(caller.role, Role::Steward) && caller.scope.cell == scope.cell
+    }
+
+    /// Whether `caller` is the steward of this segment's journal, writing
+    /// that journal's own log, whose writer scope is the anchor's.
+    fn journal_steward(&self, caller: &Caller) -> bool {
+        matches!(caller.role, Role::Steward)
+            && caller.journal == Some(self.journal)
+            && Self::in_scope(caller, &self.writer_scope)
+    }
+
+    /// Scope admission for a promise of `b` (SPEC P1 L1, OD-SP1, OD-SP11).
+    /// Always `b.identity == caller.key` and `b.node == caller.node`.
+    /// - Writer: a node in `writer_scope`, or the predecessor's mover at
+    ///   exactly `epoch_floor`; or the journal's steward on its own log.
+    /// - Custody: a steward of the genesis cell.
+    ///
+    /// The tenure part of claim admission (released, or quiet for `q_W`)
+    /// is [`crate::kernel::authority::tenure_admits`].
     pub fn admits_claim(&self, caller: &Caller, b: &Ballot) -> bool {
-        if b.identity != caller.key {
+        if b.identity != caller.key || b.node != caller.node {
             return false;
         }
         match (b.tenure, caller.role) {
@@ -193,17 +234,15 @@ impl Genesis {
                         b.epoch == prev.epoch_floor && Self::in_scope(caller, &prev.writer_scope)
                     })
             }
-            // The journal's pool writes its own journal log (roster
-            // records), whose writer scope is the pool's (the anchor's).
-            (Tenure::Writer, Role::Pool) => {
-                caller.journal == Some(self.journal) && Self::in_scope(caller, &self.writer_scope)
-            }
-            (Tenure::Custody, Role::Pool) => caller.journal == Some(self.journal),
+            (Tenure::Writer, Role::Steward) => self.journal_steward(caller),
+            (Tenure::Custody, Role::Steward) => Self::in_cell(caller, &self.writer_scope),
             _ => false,
         }
     }
 
     /// Join admission: whoever may claim the first ballot on this segment.
+    /// A custody extend keeps scopes, so its successor lies in the steward's
+    /// cell.
     pub fn admits_create(&self, caller: &Caller) -> bool {
         match caller.role {
             Role::Node => {
@@ -213,20 +252,24 @@ impl Genesis {
                         .as_ref()
                         .is_some_and(|prev| Self::in_scope(caller, &prev.writer_scope))
             }
-            Role::Pool => caller.journal == Some(self.journal),
+            Role::Steward => {
+                Self::in_cell(caller, &self.writer_scope) || self.journal_steward(caller)
+            }
             Role::Repairer | Role::Keeper => false,
         }
     }
 
-    /// Read admission: `writer_scope ∪ reader_scope`, or a repairer, keeper
-    /// or this journal's pool.
+    /// Read admission: `writer_scope ∪ reader_scope`, a steward of the
+    /// genesis cell or of this journal, a repairer or a keeper.
     pub fn admits_read(&self, caller: &Caller) -> bool {
         match caller.role {
             Role::Node => {
                 Self::in_scope(caller, &self.writer_scope)
                     || Self::in_scope(caller, &self.reader_scope)
             }
-            Role::Pool => caller.journal == Some(self.journal),
+            Role::Steward => {
+                Self::in_cell(caller, &self.writer_scope) || caller.journal == Some(self.journal)
+            }
             Role::Repairer | Role::Keeper => true,
         }
     }
@@ -244,17 +287,36 @@ pub struct Link {
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq, Hash))]
 pub enum LinkKind {
+    /// Opens a tenure: raises the epoch and clears any release.
     Seal {
         proposal: u128,
         tenure: Tenure,
     },
+    /// The tenure's own end (SPEC P1, OD-SP5), under either tenure kind.
+    /// Irrevocable: nothing but a `Seal` at a higher epoch follows it. Once
+    /// a keeper holds it, a claim addressed to `to` (or to anyone, when
+    /// `to` is `None`) is admitted without waiting for `q_W`.
+    Release {
+        to: Option<NodeId>,
+    },
+    /// A holder-committed change of `{share, read_fanout}` (SPEC P4,
+    /// R-COMPLETENESS-12). Writer tenures only.
+    Config {
+        config: StreamConfig,
+    },
     /// Terminal: the virtual log continues on `next`, whose `prev` binds this
     /// segment, this link's `at` and `epoch`, and this segment's members.
+    /// `next` carries the config in force. Under a Custody tenure `next`
+    /// also keeps the journal and both scopes: only members change.
     Extend {
         next: Box<Genesis>,
     },
-    /// Terminal: the log is over.
-    End,
+    /// Terminal: the log is over. Writer tenures only. `dispose` is the
+    /// final tenure's deletion grant for the incarnation (SPEC 5.8,
+    /// OD-SP15).
+    End {
+        dispose: bool,
+    },
 }
 
 /// One position in the keeper log. Only records consume a record position.
@@ -306,6 +368,7 @@ mod tests {
         let b = Ballot {
             epoch: 1,
             identity: [2; 32],
+            node: NodeId(5),
             proposal: 3,
             tenure: Tenure::Writer,
         };
@@ -317,6 +380,13 @@ mod tests {
             }
         );
         assert_ne!(b, Ballot { proposal: 4, ..b });
+        assert_ne!(
+            b,
+            Ballot {
+                node: NodeId(6),
+                ..b
+            }
+        );
         assert_ne!(
             b,
             Ballot {

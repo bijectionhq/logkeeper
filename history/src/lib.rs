@@ -17,7 +17,8 @@ use std::fmt;
 
 pub use journal_contract::{
     BoxFuture, CellId, Durability, Epoch, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest,
-    Lsn, Page, Placement, PoolId, Result, Scope, StreamId, stream_id,
+    Lsn, NodeId, Page, Placement, PoolId, Result, Scope, ShareKey, StreamConfig, StreamId,
+    stream_id,
 };
 
 pub use attest::{AnchorSet, chain_link_ok, frontier_root, verify_authority};

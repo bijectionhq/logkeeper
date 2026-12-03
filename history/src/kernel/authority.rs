@@ -6,13 +6,27 @@
 //! A segment ends with at most one terminal link, `Extend{next}` or `End`;
 //! after it only a `Seal` at the same position is valid. Membership never
 //! changes inside a segment: every change is an `Extend`.
+//!
+//! Tenure rules (SPEC P1 L1, OD-SP5, OD-SP11; CONTRACT §10): a `Seal` opens
+//! a tenure of its kind. Every other link sits under the tenure in force, at
+//! its epoch. `Release{to}` closes the tenure irrevocably: only a `Seal` at a
+//! higher epoch follows it. A `Custody` tenure never appends a record, never
+//! commits `Config` or `End`, and its `Extend` keeps the journal, both scopes,
+//! `params`, durability and config, changing only members. Every `Extend`
+//! carries the config in force into its successor.
 #![allow(unexpected_cfgs)]
 
 use super::Entry;
 #[cfg(not(verus_keep_ghost))]
-use super::{Ensemble, Genesis, Link, LinkKind, Member, Params, Prev, QUIET_MIN_MS, Zone};
+use super::{
+    Ensemble, Genesis, Link, LinkKind, Member, NodeId, Params, Prev, Q_CELL_MS, StreamConfig,
+    Tenure, Zone,
+};
 #[cfg(verus_keep_ghost)]
-use crate::types::{Ensemble, Genesis, Link, LinkKind, Member, Params, Prev, QUIET_MIN_MS, Zone};
+use crate::types::{
+    Ensemble, Genesis, Link, LinkKind, Member, NodeId, Params, Prev, Q_CELL_MS, StreamConfig,
+    Tenure, Zone,
+};
 use crate::{LinkIndex, Lsn, StreamId};
 
 #[cfg(verus_keep_ghost)]
@@ -96,11 +110,12 @@ pub(super) fn domain_by(
     true
 }
 
-/// The link rules that need no genesis: position, epoch and terminal.
+/// The link rules that need no genesis: position, epoch and closure.
+/// `closed` is a terminal link or a release of the tenure in force.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (at_head && match kind {
         LinkClass::Seal => !has_epoch || previous < epoch,
-        LinkClass::Terminal => has_epoch && previous == epoch && !terminal && binds,
+        LinkClass::Tenured => has_epoch && previous == epoch && !closed && binds,
     })
 ))]
 pub(super) fn link_rules(
@@ -109,29 +124,31 @@ pub(super) fn link_rules(
     has_epoch: bool,
     previous: u64,
     epoch: u64,
-    terminal: bool,
+    closed: bool,
     binds: bool,
 ) -> bool {
     at_head
         && match kind {
             LinkClass::Seal => !has_epoch || previous < epoch,
-            LinkClass::Terminal => {
-                has_epoch && previous == epoch && record_allowed(terminal) && binds
+            LinkClass::Tenured => {
+                has_epoch && previous == epoch && record_allowed(closed, false) && binds
             }
         }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum LinkClass {
+    /// Opens a tenure.
     Seal,
-    /// `Extend` or `End`.
-    Terminal,
+    /// Under the tenure in force: `Release`, `Config`, `Extend` or `End`.
+    Tenured,
 }
 
-/// No record and no second terminal follow a terminal link.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !terminal))]
-pub(super) fn record_allowed(terminal: bool) -> bool {
-    !terminal
+/// No record follows a terminal link or a release, and a Custody tenure
+/// never appends one.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (!closed && !custody)))]
+pub(super) fn record_allowed(closed: bool, custody: bool) -> bool {
+    !closed && !custody
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -299,7 +316,11 @@ fn index(i: u64) -> usize {
 #[cfg(verus_keep_ghost)]
 verus! {
     pub open spec fn spec_params_ok(params: Params) -> bool {
-        params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= QUIET_MIN_MS
+        params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= Q_CELL_MS
+    }
+
+    pub open spec fn spec_config_ok(config: StreamConfig) -> bool {
+        config.read_fanout >= 1
     }
 
     pub open spec fn spec_distinct(ensemble: Seq<(Member, Zone)>) -> bool {
@@ -322,6 +343,7 @@ verus! {
         spec_params_ok(genesis.params) && genesis.members@.len() == genesis.params.n
             && spec_ensemble_ok(genesis.members@, genesis.params.n / 2)
             && genesis.base == spec_base(genesis)
+            && spec_config_ok(genesis.config)
     }
 
     pub open spec fn spec_epoch_floor(genesis: Genesis) -> u64 {
@@ -347,17 +369,55 @@ verus! {
             && spec_genesis_ok(next)
     }
 
+    /// A Custody extend changes only members (OD-SP5, R-BREAK-4).
+    pub open spec fn spec_scopes_kept(g: Genesis, next: Genesis) -> bool {
+        next.journal == g.journal
+            && next.writer_scope == g.writer_scope
+            && next.reader_scope == g.reader_scope
+    }
+
     pub struct PrefixState {
         pub head: int,
         pub epoch: Option<u64>,
         pub terminal: Option<Lsn>,
+        pub tenure: Option<Tenure>,
+        pub released: bool,
+        pub released_to: Option<NodeId>,
+        pub config: StreamConfig,
         pub genesis: Genesis,
         pub log: StreamId,
         pub stream: StreamId,
     }
 
     pub open spec fn spec_genesis_prefix(genesis: Genesis, stream: StreamId, log: StreamId) -> PrefixState {
-        PrefixState { head: genesis.base.0 as int, epoch: None, terminal: None, genesis, log, stream }
+        PrefixState {
+            head: genesis.base.0 as int,
+            epoch: None,
+            terminal: None,
+            tenure: None,
+            released: false,
+            released_to: None,
+            config: genesis.config,
+            genesis,
+            log,
+            stream,
+        }
+    }
+
+    pub open spec fn spec_record_open(prefix: PrefixState) -> bool {
+        prefix.terminal.is_none() && !prefix.released && prefix.tenure != Some(Tenure::Custody)
+    }
+
+    /// A link under the tenure in force: its epoch, not closed.
+    pub open spec fn spec_held(prefix: PrefixState, epoch: u64) -> bool {
+        prefix.epoch == Some(epoch) && prefix.terminal.is_none() && !prefix.released
+    }
+
+    /// What a successor must keep beyond `spec_extend_ok`: the config in
+    /// force, and under a Custody tenure the journal and both scopes.
+    pub open spec fn spec_successor_keeps(prefix: PrefixState, next: Genesis) -> bool {
+        next.config == prefix.config
+            && (prefix.tenure == Some(Tenure::Custody) ==> spec_scopes_kept(prefix.genesis, next))
     }
 
     pub open spec fn spec_record_prefix(prefix: PrefixState) -> PrefixState {
@@ -365,22 +425,31 @@ verus! {
     }
 
     pub open spec fn spec_link_prefix(prefix: PrefixState, link: Link) -> PrefixState {
-        PrefixState {
-            epoch: Some(link.epoch),
-            terminal: match link.kind {
-                LinkKind::Seal { .. } => prefix.terminal,
-                _ => Some(link.at),
+        let prefix = PrefixState { epoch: Some(link.epoch), ..prefix };
+        match link.kind {
+            LinkKind::Seal { tenure, .. } => PrefixState {
+                tenure: Some(tenure),
+                released: false,
+                released_to: None,
+                ..prefix
             },
-            ..prefix
+            LinkKind::Release { to } => PrefixState { released: true, released_to: to, ..prefix },
+            LinkKind::Config { config } => PrefixState { config, ..prefix },
+            _ => PrefixState { terminal: Some(link.at), ..prefix },
         }
     }
 
     pub open spec fn spec_valid_next(prefix: PrefixState, link: Link) -> bool {
         link.at.0 == prefix.head && match link.kind {
             LinkKind::Seal { .. } => match prefix.epoch { Some(prev) => prev < link.epoch, None => true },
-            LinkKind::Extend { next } => prefix.epoch == Some(link.epoch) && prefix.terminal.is_none()
-                && spec_extend_ok(prefix.genesis, prefix.log, prefix.stream, link, *next),
-            LinkKind::End => prefix.epoch == Some(link.epoch) && prefix.terminal.is_none(),
+            LinkKind::Release { .. } => spec_held(prefix, link.epoch),
+            LinkKind::Config { config } => spec_held(prefix, link.epoch)
+                && prefix.tenure == Some(Tenure::Writer) && spec_config_ok(config),
+            LinkKind::Extend { next } => spec_held(prefix, link.epoch)
+                && spec_extend_ok(prefix.genesis, prefix.log, prefix.stream, link, *next)
+                && spec_successor_keeps(prefix, *next),
+            LinkKind::End { .. } => spec_held(prefix, link.epoch)
+                && prefix.tenure == Some(Tenure::Writer),
         }
     }
 
@@ -410,9 +479,17 @@ verus! {
     }
 }
 
+/// `n` odd and at least 3, and `q_W ≥ Q_cell` (SPEC P1, R-BREAK-4).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_params_ok(params)))]
 pub fn params_ok(params: Params) -> bool {
-    params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= QUIET_MIN_MS
+    params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= Q_CELL_MS
+}
+
+/// A config reaches at least one reader.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_config_ok(*config)))]
+pub fn config_ok(config: &StreamConfig) -> bool {
+    config.read_fanout >= 1
 }
 
 /// `base(g)`: the virtual position before the segment's first record.
@@ -425,14 +502,15 @@ pub fn base_of(genesis: &Genesis) -> Lsn {
 }
 
 /// `params_ok ∧ members.len() == n ∧ domain_ok(zones, n/2) ∧ distinct
-/// members ∧ base == prev.map_or(0, |p| p.base)`. Scope names are valid by
-/// construction of `CellId` and `PoolId`.
+/// members ∧ base == prev.map_or(0, |p| p.base) ∧ config_ok`. Scope names
+/// are valid by construction of `CellId` and `PoolId`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_genesis_ok(*genesis)))]
 pub fn genesis_ok(genesis: &Genesis) -> bool {
     params_ok(genesis.params)
         && genesis.members.len() == usize::from(genesis.params.n)
         && ensemble_ok(&genesis.members, genesis.params.n / 2)
         && genesis.base.0 == base_of(genesis).0
+        && config_ok(&genesis.config)
 }
 
 /// The voters of a segment: its members. An ensemble never changes inside
@@ -513,9 +591,12 @@ fn ensemble_ok(ensemble: &[(Member, Zone)], f: u8) -> bool {
 /// `extend_ok(g, self, link, next)` (annex 2 §2.2, VS0): `next.prev` binds
 /// this segment, the link's position and epoch, this segment's members and
 /// writer scope; `next` starts at the link's position, keeps `params` and
-/// durability, and is itself well formed. Scopes and journal may change (a
-/// pool, cell or journal move); the roster binding of `next.members` is a
-/// verifier rule (`attest::chain_link_ok`).
+/// durability, and is itself well formed. This is the part checkable from
+/// `g` alone; [`valid_next`] adds [`successor_keeps`] from the prefix (the
+/// config in force, and scopes and journal under a Custody tenure). Under
+/// a Writer tenure scopes and journal may change (a pool, cell or journal
+/// move); the roster binding of `next.members` is a verifier rule
+/// (`attest::chain_link_ok`).
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == spec_extend_ok(*g, log, self_id, *link, *next)
@@ -552,6 +633,62 @@ pub fn extend_ok_in(
         && genesis_ok(next)
 }
 
+/// A Custody extend changes only members: the journal and both scopes are
+/// kept (SPEC P1, OD-SP5, R-BREAK-4). `params` and durability are kept by
+/// every extend ([`extend_ok_in`]).
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_scopes_kept(*g, *next)))]
+pub fn scopes_kept(g: &Genesis, next: &Genesis) -> bool {
+    next.journal == g.journal
+        && next.writer_scope == g.writer_scope
+        && next.reader_scope == g.reader_scope
+}
+
+/// What a successor keeps beyond [`extend_ok_in`]: `config` is the config
+/// in force at the `Extend`, and under a Custody tenure [`scopes_kept`].
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_successor_keeps(prefix@, *next)))]
+pub fn successor_keeps(prefix: &Prefix, next: &Genesis) -> bool {
+    next.config == prefix.config
+        && (!matches!(prefix.tenure, Some(Tenure::Custody)) || scopes_kept(&prefix.genesis, next))
+}
+
+/// The release disjunct of claim admission (SPEC P1 L1, OD-SP5; CONTRACT
+/// §10): the tenure in force committed a release addressed to `claimer` or
+/// to nobody. `claimer` is the node id of the caller's certificate.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (released && match released_to { Some(to) => to.0 == claimer.0, None => true })
+))]
+pub fn release_admits(released: bool, released_to: Option<NodeId>, claimer: NodeId) -> bool {
+    released
+        && match released_to {
+            Some(to) => to.0 == claimer.0,
+            None => true,
+        }
+}
+
+/// The tenure part of claim admission, decided by each keeper atomically
+/// with its promise, beside the fence and [`Genesis::admits_claim`]: the
+/// tenure in force released to this claimer or to anyone, or it has been
+/// quiet at this keeper for the genesis's `q_W` (`params.quiet_ms`, at least
+/// `Q_cell`). `quiet_for_ms` is the keeper-local monotonic time since the
+/// last activity of the tenure in force (`u64::MAX` when the segment never
+/// had one). `released` and `released_to` come from the keeper's own
+/// [`Prefix`]. Refused claims answer `Active{quiet_ms}`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == ((released && match released_to { Some(to) => to.0 == claimer.0, None => true })
+        || quiet_for_ms >= q_w_ms)
+))]
+pub fn tenure_admits(
+    released: bool,
+    released_to: Option<NodeId>,
+    claimer: NodeId,
+    quiet_for_ms: u64,
+    q_w_ms: u64,
+) -> bool {
+    release_admits(released, released_to, claimer) || quiet_for_ms >= q_w_ms
+}
+
 /// Syntactic facts about the entries of one segment before the next entry
 /// to be checked. `head` is the virtual record head.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
@@ -560,6 +697,18 @@ pub struct Prefix {
     pub epoch: Option<u64>,
     /// Where the terminal link (`Extend` or `End`) sits, once accepted.
     pub terminal: Option<Lsn>,
+    /// The kind of the tenure in force: the newest `Seal`'s.
+    pub tenure: Option<Tenure>,
+    /// The tenure in force committed (or, over accepted entries, accepted)
+    /// a `Release`. Cleared by the next `Seal`.
+    pub released: bool,
+    /// That release's addressee, if any.
+    pub released_to: Option<NodeId>,
+    /// The config in force: the genesis's, then each `Config` link's.
+    #[cfg(not(verus_keep_ghost))]
+    config: StreamConfig,
+    #[cfg(verus_keep_ghost)]
+    pub config: StreamConfig,
     #[cfg(not(verus_keep_ghost))]
     genesis: Genesis,
     #[cfg(verus_keep_ghost)]
@@ -584,6 +733,10 @@ verus! {
                 head: self.head.0 as int,
                 epoch: self.epoch,
                 terminal: self.terminal,
+                tenure: self.tenure,
+                released: self.released,
+                released_to: self.released_to,
+                config: self.config,
                 genesis: self.genesis,
                 log: self.log,
                 stream: self.stream,
@@ -600,6 +753,10 @@ pub fn genesis_prefix(genesis: &Genesis, stream: StreamId, log: StreamId) -> Pre
         head: genesis.base,
         epoch: None,
         terminal: None,
+        tenure: None,
+        released: false,
+        released_to: None,
+        config: genesis.config.clone(),
         genesis: genesis.clone(),
         log,
         stream,
@@ -616,6 +773,23 @@ impl Prefix {
     #[cfg(not(verus_keep_ghost))]
     pub fn genesis(&self) -> &Genesis {
         &self.genesis
+    }
+
+    /// The config in force: what an `Extend` must carry into its successor,
+    /// and what install serves (`share`, `read_fanout`).
+    #[cfg(not(verus_keep_ghost))]
+    pub fn config(&self) -> &StreamConfig {
+        &self.config
+    }
+
+    /// Whether the tenure in force may append a record: no terminal, not
+    /// released, and not a Custody tenure.
+    #[cfg(not(verus_keep_ghost))]
+    pub fn record_open(&self) -> bool {
+        record_allowed(
+            self.terminal.is_some() || self.released,
+            matches!(self.tenure, Some(Tenure::Custody)),
+        )
     }
 
     /// This segment's id.
@@ -637,11 +811,14 @@ impl Prefix {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-        out == (old(self)@.terminal.is_none() && old(self)@.head < u64::MAX),
+        out == (spec_record_open(old(self)@) && old(self)@.head < u64::MAX),
         final(self)@ == if out { spec_record_prefix(old(self)@) } else { old(self)@ },
     ))]
     pub fn push_record(&mut self) -> bool {
-        if !record_allowed(self.terminal.is_some()) || self.head.0 == u64::MAX {
+        let custody = matches!(self.tenure, Some(Tenure::Custody));
+        if !record_allowed(self.terminal.is_some() || self.released, custody)
+            || self.head.0 == u64::MAX
+        {
             return false;
         }
         self.head.0 += 1;
@@ -657,32 +834,50 @@ impl Prefix {
             return false;
         }
         self.epoch = Some(link.epoch);
-        if !matches!(link.kind, LinkKind::Seal { .. }) {
-            self.terminal = Some(link.at);
+        match &link.kind {
+            LinkKind::Seal { tenure, .. } => {
+                self.tenure = Some(*tenure);
+                self.released = false;
+                self.released_to = None;
+            }
+            LinkKind::Release { to } => {
+                self.released = true;
+                self.released_to = *to;
+            }
+            LinkKind::Config { config } => self.config = config.clone(),
+            LinkKind::Extend { .. } | LinkKind::End { .. } => self.terminal = Some(link.at),
         }
         true
     }
 }
 
-/// `valid_next(prefix, link)` (annex 2 §2.2):
+/// `valid_next(prefix, link)` (annex 2 §2.2; SPEC P1 L1, OD-SP5):
 /// 1. every link sits at the virtual record head;
-/// 2. a `Seal` raises the epoch (a segment starts with no epoch);
-/// 3. `Extend` and `End` keep the epoch and need no prior terminal;
-/// 4. after a terminal, only a `Seal` at the same position (rule 1 with no
-///    records after a terminal);
-/// 5. `Extend{next}` also needs `extend_ok`.
+/// 2. a `Seal` raises the epoch (a segment starts with no epoch) and opens a
+///    tenure of its kind;
+/// 3. `Release`, `Config`, `Extend` and `End` keep the epoch of the tenure in
+///    force, and need it neither terminated nor released;
+/// 4. after a terminal or a release, only a `Seal` at the same position
+///    (rule 1 with no records after either);
+/// 5. `Config` and `End` need a Writer tenure; `Config` needs `config_ok`;
+/// 6. `Extend{next}` needs `extend_ok` and [`successor_keeps`]: the config
+///    in force, and under a Custody tenure the journal and both scopes.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_valid_next(prefix@, *link)))]
 pub fn valid_next(prefix: &Prefix, link: &Link) -> bool {
     if link.at.0 != prefix.head.0 {
         return false;
     }
+    let writer = matches!(prefix.tenure, Some(Tenure::Writer));
     let (kind, binds) = match &link.kind {
         LinkKind::Seal { .. } => (LinkClass::Seal, true),
+        LinkKind::Release { .. } => (LinkClass::Tenured, true),
+        LinkKind::Config { config } => (LinkClass::Tenured, writer && config_ok(config)),
         LinkKind::Extend { next } => (
-            LinkClass::Terminal,
-            extend_ok_in(&prefix.genesis, prefix.log, prefix.stream, link, next),
+            LinkClass::Tenured,
+            extend_ok_in(&prefix.genesis, prefix.log, prefix.stream, link, next)
+                && successor_keeps(prefix, next),
         ),
-        LinkKind::End => (LinkClass::Terminal, true),
+        LinkKind::End { .. } => (LinkClass::Tenured, writer),
     };
     link_rules(
         kind,
@@ -690,7 +885,7 @@ pub fn valid_next(prefix: &Prefix, link: &Link) -> bool {
         prefix.epoch.is_some(),
         prefix.epoch.unwrap_or(0),
         link.epoch,
-        prefix.terminal.is_some(),
+        prefix.terminal.is_some() || prefix.released,
         binds,
     )
 }
@@ -773,9 +968,11 @@ mod chain {
                 LinkKind::Extend { next } => {
                     return next.stream_id().ok() != Some(s_id);
                 }
-                LinkKind::End => return true,
+                LinkKind::End { .. } => return true,
                 LinkKind::Seal { .. } if link.epoch > prev.epoch_floor => return true,
-                LinkKind::Seal { .. } => {}
+                // A release or config change under a tenure at or below
+                // `epoch_floor` names no other successor.
+                LinkKind::Seal { .. } | LinkKind::Release { .. } | LinkKind::Config { .. } => {}
             }
         }
         false
@@ -788,8 +985,8 @@ mod chain {
         use crate::{
             JournalId, KeeperId, LinkIndex, Lsn,
             kernel::{
-                CellId, Durability, Entry, Member, Params, PoolId, Prev, QUIET_MIN_MS, Scope,
-                Tenure,
+                CellId, Durability, Entry, Member, Params, PoolId, Prev, Q_CELL_MS, Scope,
+                ShareKey, StreamConfig, Tenure,
             },
         };
 
@@ -814,7 +1011,7 @@ mod chain {
                 roster_at: Lsn(0),
                 params: Params {
                     n: 3,
-                    quiet_ms: QUIET_MIN_MS,
+                    quiet_ms: Q_CELL_MS,
                     quota_bytes: 50,
                     max_record_bytes: 10,
                     max_batch_bytes: 10,
@@ -825,6 +1022,10 @@ mod chain {
                 writer_scope: scope("pool"),
                 reader_scope: scope("pool"),
                 durability: Durability::Quorum,
+                config: StreamConfig {
+                    share: ShareKey(1),
+                    read_fanout: 1,
+                },
             }
         }
 
