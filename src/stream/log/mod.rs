@@ -146,6 +146,22 @@ impl KeeperSet {
     }
 }
 
+/// One step of a change feed: the write-batch history (roots, outside
+/// Logkeeper) plus the segment chain on keepers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Feed {
+    /// Committed records from the requested position, in order, with the
+    /// highest position known committed when they were read.
+    Records {
+        records: Vec<(Lsn, Record)>,
+        committed: Lsn,
+    },
+    /// The requested position is at or below `floor`, which no keeper
+    /// holds: read `(from, floor]` from the write-batch history (the roots
+    /// RTDB writes), then resume the feed at `floor + 1`.
+    History { floor: Lsn },
+}
+
 /// What a fresh read may answer from (SPEC r4 §4.1).
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1460,6 +1476,46 @@ impl Log {
             committed,
             sealed,
         })
+    }
+
+    /// A change feed's next step from position `from` (SPEC r4 §8.1, the
+    /// archive row: change feeds read the write-batch history plus the
+    /// segment). Walks the head's segment chain back to the segment that
+    /// holds `from`; a position below the chain, behind a root, or trimmed
+    /// is answered [`Feed::History`].
+    pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> LogResult<Feed> {
+        let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+        let mut segment = match head.value {
+            Head::Hot { genesis, .. } => SegmentRef::new(genesis),
+            Head::Cold { through, .. } | Head::End { end: through, .. } => {
+                return Ok(if from <= through {
+                    Feed::History { floor: through }
+                } else {
+                    Feed::Records {
+                        records: Vec::new(),
+                        committed: through,
+                    }
+                });
+            }
+        };
+        while from < segment.genesis.base {
+            match self.predecessor(&segment).await? {
+                Some(older) => segment = older,
+                None => {
+                    return Ok(Feed::History {
+                        floor: segment.genesis.floor(),
+                    });
+                }
+            }
+        }
+        match self.read(&segment, from, max).await {
+            Ok(page) => Ok(Feed::Records {
+                records: page.records,
+                committed: page.committed,
+            }),
+            Err(LogError::Trimmed { floor }) => Ok(Feed::History { floor }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Writer only: keepers may forget records at or below `through`.

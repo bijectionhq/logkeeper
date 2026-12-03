@@ -15,7 +15,7 @@ use super::keeper::{SegReply, SegRequest};
 use super::memory::MemoryKeepers;
 use super::port::KeeperPort;
 use super::register::{MemoryRegisters, RegisterFaults};
-use super::{Fresh, KeeperSet, Log, LogConfig};
+use super::{Feed, Fresh, KeeperSet, Log, LogConfig};
 
 const Q: Duration = Duration::from_millis(1000);
 
@@ -848,4 +848,64 @@ async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
     for keeper in m {
         assert_eq!(world.keepers.state(keeper, segment.id).unwrap().accepted, Lsn(4));
     }
+}
+
+/// Change feeds read the segment chain from keepers and are sent to the
+/// write-batch history below it: behind a root, or trimmed.
+#[tokio::test(start_paused = true)]
+async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
+    let world = World::new(Q);
+    let db = world.db(43);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+    writer
+        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    let moved = writer.reseal(&db).await.unwrap();
+    let s2 = hot(&moved);
+    writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let reader = world.log(2);
+    let records = |feed| match feed {
+        Feed::Records { records, .. } => records
+            .into_iter()
+            .map(|(at, r)| (at.0, r))
+            .collect::<Vec<_>>(),
+        other => panic!("expected records, got {other:?}"),
+    };
+    assert_eq!(
+        records(reader.feed(&db, Lsn(1), 16).await.unwrap()),
+        vec![(1, rec(b"a")), (2, rec(b"b"))]
+    );
+    assert_eq!(
+        records(reader.feed(&db, Lsn(3), 16).await.unwrap()),
+        vec![(3, rec(b"c"))]
+    );
+    // The first segment trimmed through 2, as after a root at 2.
+    writer.trim(&s1, Lsn(2)).await.unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(1), 16).await.unwrap(),
+        Feed::History { floor: Lsn(2) }
+    );
+    // A parked database is all history.
+    let parked = writer
+        .seal(
+            &db,
+            moved.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r3"),
+                through: Lsn(3),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(parked.value, Head::Cold { .. }));
+    assert_eq!(
+        reader.feed(&db, Lsn(2), 16).await.unwrap(),
+        Feed::History { floor: Lsn(3) }
+    );
 }
