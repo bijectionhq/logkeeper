@@ -149,9 +149,11 @@ pub fn chosen_root(attempts: impl IntoIterator<Item = (u32, bool)>) -> Option<u3
 /// - the log floor: RTDB's trim bound (K = 2), so every position at or
 ///   above it.
 ///
-/// A records slice over `(from, to]` is reachable iff it holds a position at
-/// or above the floor. Positions below it were trimmed: no RTDB root,
-/// replay, install or salvage reaches them (T5).
+/// A records slice over `(from, to]` is reachable from the keepers iff it
+/// holds a position at or above the floor. Positions below it were trimmed:
+/// no RTDB root, install or salvage reaches them (T5). A restore's replay
+/// still may (SPEC §5.9, O7), so the collector also requires the slice to be
+/// older than `ARCHIVE_RETENTION_FLOOR` before it deletes it.
 pub fn records_reachable(to: Lsn, floor: Lsn) -> bool {
     to >= floor
 }

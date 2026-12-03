@@ -1147,6 +1147,10 @@ mod model {
         if !live.may_read(session, Some(from)) {
             return Err(JournalError::Unauthorized);
         }
+        // The model has no archive tier, so its floor stands for the
+        // archive's own floor: an implementation serves positions between
+        // it and the keeper floor from the archive (CONTRACT §6, O7), and a
+        // node without an archive store has the two floors equal.
         if let Some(floor) = read_trimmed(from.0, live.floor().0) {
             return Err(JournalError::Trimmed { floor: Lsn(floor) });
         }

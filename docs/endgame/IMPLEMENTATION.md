@@ -441,7 +441,8 @@ pub struct StaticDiscovery;   // parse("uuid@host:port,...")
 pub fn environment_discovery() -> io::Result<Arc<dyn Discovery>>;   // $LOGKEEPER_KEEPERS, else $LOGKEEPER_DISCOVERY
 pub struct Config { keeper, listen, metrics_listen, identity, data, zone, journal, certificate,
                     private_key, ca, history_keys, reserve_bytes, sync_mode,
-                    archive: Option<ArchiveSection { bucket, period_secs, follower_delay_ms }> }
+                    archive: Option<ArchiveSection { bucket, period_secs, follower_delay_ms,
+                                                   horizon_secs }> }
 
 // keeper kernel (pure)
 pub fn step(...);                                              // signature unchanged, Ctx per §1.3
@@ -797,7 +798,8 @@ with `verify_stamps_any`. The writer's placement watch maps
 <seg:032x>`, a max register written only by keepers (`advance_hint`).
 Records slices are log-wide `archive/<log>/records/<from>-<to>-<seg>-<h>`.
 `Archive::collect(&CommittedView) -> Collection` deletes trimmed slices
-past `H_arch` (`ArchiveConfig.horizon`, default 7 days), dominated hint
+past `H_arch` (`ArchiveConfig.horizon`, default 7 days; 36 days since §8.8),
+dominated hint
 versions, and on a matured `End{dispose: true}` the whole log (terminal
 last). `Archive::disposed(log)` feeds `ForgetFacts.disposed`.
 
@@ -866,8 +868,8 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
 7. **Docs.** §0 to §7 above, `docs/operator-guide.md`,
    `docs/endgame/README.md` and `verification/wave/**` still describe
    `pool`, the guard, single `root`/`hints/` objects and the custodian.
-8. **Config surface.** `[archive]` has no `horizon_secs`; `H_arch` is the
-   default 7 days.
+8. **Config surface.** Resolved in §8.8: `[archive] horizon_secs` sets
+   `H_arch`, refused below `ARCHIVE_RETENTION_FLOOR` (36 days).
 9. **Cargo.lock** still lacks `aws-config`/`aws-sdk-s3` (§7.2 item 11).
 
 ### 8.3 Compile risks
@@ -1008,3 +1010,50 @@ the pointer needs none, and it is checked by reading the record it names.
   The bucket's writers are now keepers alone, which also ends root
   squatting by nodes (`deploy/README.md`, "Archive bucket access").
 
+### 8.8 Point-in-time restore: archive reads and retention (SPEC §5.9, O7, CONTRACT §6)
+
+- **Read falls through to the archive.** `Keepers::read_log` (the
+  `Reader::read` path) first reads the keepers (`read_keepers`, the former
+  body). On `Trimmed{floor}` with `from < floor` it calls `read_archive`,
+  which asks `ArchiveHints::read(log, known, from, max)`:
+  - the segment holding `from` is found from the newest cached segment
+    based below `from`, else from the log's root object (self-certifying:
+    `log_id() == log`, no `prev`), by following archived terminals verified
+    as AR5 (`Archive::terminal`, `extend_ok`), with the verified-terminal
+    walk's anchored-and-bound check on each successor when the region has
+    anchors;
+  - that segment's leaves verify exactly as the archive cut does
+    (`Archive::verify_snapshot`: content tag, link chain, Merkle root, a
+    `Committed` certificate under its members), and `Archive::read_records`
+    keeps only records whose leaf hash matches the verified leaf. The last
+    verified snapshot is cached so a replay paging through one segment
+    verifies its leaves once;
+  - the page stops below the keeper floor and at the segment's verified
+    end; its `floor` is `from`, `ended` is false. The next read continues
+    at the keepers or in the next archived segment.
+  `Trimmed{floor}` (the keeper floor) is returned only when the archive
+  holds nothing at `from` (below its own floor) or the node has no archive
+  store; a store error is `Unavailable`. The roster fold, which reads
+  through `read_log`, gets the fall-through too. The `Reader::read` doc in
+  `contract/src/next/mod.rs` no longer says "not a read path"; the
+  reference model (`contract/src/spec.rs`, `read_start`) has no archive
+  tier, so its floor stands for the archive's.
+- **Retention floor.** `archive::W_MAX` (35 d) and
+  `archive::ARCHIVE_RETENTION_FLOOR` (`W_max` + 1 d). `DEFAULT_HORIZON` is
+  now the floor, `Archive::keeper` clamps `ArchiveConfig.horizon` up to it,
+  and the keeper config refuses `[archive] horizon_secs` below it. So an
+  ended log's archive (`End{dispose: true}` grant age) is kept at least
+  36 days.
+- **Live logs.** The collector never forgot a live log's segments at trim:
+  leaves, terminals and roots stay while the log lives, and a trimmed
+  `records` slice went only after a floor above it had been observed for
+  `H_arch` by this process. That bound is now 36 days, and the collector
+  also requires the slice object's own creation time (store clock, plus
+  `CLOCK_MARGIN`) to be older than `ARCHIVE_RETENTION_FLOOR`. The object is
+  uploaded after its records commit, so this is a lower bound on the
+  records' age that holds across restarts. A slice still too young holds
+  the collected mark at its start, so a later pass revisits it.
+- **Not done.** No build or test ran. The archive read starts from
+  `latest_root`, not `chosen_root` (as §8.2 item 6). A page never spans
+  two archived segments. The restore orchestration itself (pick `r`,
+  replay `(r, p]`, re-apply later `Erase`s) is RTDB's half.

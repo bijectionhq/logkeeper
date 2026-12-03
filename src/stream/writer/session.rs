@@ -16,7 +16,8 @@
 //! - **Trim.** The tail trims at `through`; every older unforgotten segment
 //!   with positions at or below `through` is trimmed in the background.
 //! - **Archive.** `View.archived` is the archive cut; `Durability::Archived`
-//!   appends wait for it.
+//!   appends wait for it. A read below the keeper floor falls through to
+//!   the verified archive (CONTRACT §6, O7).
 
 mod holder;
 mod watch;
@@ -1065,7 +1066,64 @@ impl Keepers {
 
     // ---- reads ----------------------------------------------------------
 
+    /// SPEC P1 (keepers, then archive), CONTRACT §6: a range below the
+    /// keeper floor falls through to the archive. `Trimmed{floor}` only when
+    /// the archive does not hold `from` either (below its own floor), or the
+    /// node has no archive store.
     async fn read_log(
+        &self,
+        log: StreamId,
+        from: Lsn,
+        max: usize,
+        wait: Duration,
+    ) -> Result<Page> {
+        match self.read_keepers(log, from, max, wait).await {
+            Err(JournalError::Trimmed { floor }) if from < floor => {
+                self.read_archive(log, from, max, floor).await
+            }
+            other => other,
+        }
+    }
+
+    /// Verified records `from..` from the archive (`ArchiveHints::read`):
+    /// the segment holding `from` is reached over AR5-verified terminals and
+    /// its leaves verify as the archive cut does; every record must hash to
+    /// its verified leaf. The page stops below `keeper_floor` and at the
+    /// segment's verified end; its `floor` is `from` (the archive's own
+    /// floor is at or below it).
+    async fn read_archive(
+        &self,
+        log: StreamId,
+        from: Lsn,
+        max: usize,
+        keeper_floor: Lsn,
+    ) -> Result<Page> {
+        let trimmed = JournalError::Trimmed {
+            floor: keeper_floor,
+        };
+        if !self.0.hints.enabled() {
+            return Err(trimmed);
+        }
+        let state = self.log(log);
+        let below = usize::try_from(keeper_floor.0 - from.0).unwrap_or(usize::MAX);
+        let records = self
+            .0
+            .hints
+            .read(log, &state.newest_first(), from, max.min(below))
+            .await
+            .map_err(|_| JournalError::Unavailable)?;
+        if records.is_empty() && max > 0 {
+            return Err(trimmed);
+        }
+        Ok(Page {
+            floor: from,
+            head: Lsn(state.head.load(Ordering::Relaxed).max(keeper_floor.0 - 1)),
+            ended: false,
+            records,
+        })
+    }
+
+    async fn read_keepers(
         &self,
         log: StreamId,
         from: Lsn,

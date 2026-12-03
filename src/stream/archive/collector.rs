@@ -9,15 +9,23 @@
 //! - **Live log** (and a log ended without a disposal grant):
 //!   - a `records` slice is unreachable once wholly below the log floor. It
 //!     is deleted once a floor above it was observed at least `H_arch` ago
-//!     by this keeper (`Horizon`). Records slices are log-wide, so any
-//!     keeper hosting any segment of the log collects every trimmed slice,
-//!     including those of segments already forgotten;
+//!     by this keeper (`Horizon`), **and** the slice object itself is older
+//!     than [`ARCHIVE_RETENTION_FLOOR`] (`W_max` + 1 d, O7). Trim never
+//!     forgets an archived record: a restore replays the archived log of
+//!     its history window (SPEC §5.9), and the session's `read` falls
+//!     through to it below the keeper floor (CONTRACT §6). The object's age
+//!     bounds the records' age from below (it is uploaded after they
+//!     commit), so the gate holds across restarts, whatever this process
+//!     observed. Records slices are log-wide, so any keeper hosting any
+//!     segment of the log collects every trimmed slice, including those of
+//!     segments already forgotten;
 //!   - a hint register version below the register's value is unreachable
 //!     (reads take the greatest version) and is deleted at once.
 //!   - Leaves, terminals, root attempts and the register's value stay while
 //!     the log lives: the idle cost of a parked log (SPEC §1).
 //! - **Disposal** (`End{dispose: true}`, the final deletion grant). Once the
-//!   grant is older than `H_arch`, nothing of the log is reachable, and every
+//!   grant is older than `H_arch` (`≥ ARCHIVE_RETENTION_FLOOR`; `Archive::keeper`
+//!   clamps it), nothing of the log is reachable, and every
 //!   object under `archive/<log>/` is deleted. The grant's age is the
 //!   creation time of its archived terminal object, which exists only after
 //!   the `End` committed, so the age never overstates it; the grant itself
@@ -50,7 +58,7 @@ use super::names::{
     hint_name, hint_prefix, log_prefix, parse_records, records_prefix, root_prefix, terminal_prefix,
 };
 use super::plan::{CommittedView, disposal_granted, grant_matured, records_reachable};
-use super::{Archive, invalid};
+use super::{ARCHIVE_RETENTION_FLOOR, Archive, invalid};
 
 /// What [`Archive::collect`] found for a segment's log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,13 +139,17 @@ impl Archive {
         self.state.lock().disposed.contains(&log)
     }
 
-    /// Deletes every records slice of `log` that lies wholly below `floor`.
-    /// One listing in position order, stopped at the floor.
+    /// Deletes every records slice of `log` that lies wholly below `floor`
+    /// and is older than [`ARCHIVE_RETENTION_FLOOR`]. One listing in
+    /// position order, stopped at the floor. A slice still too young holds
+    /// the collected mark at its start, so a later pass revisits it.
     async fn collect_records(&self, log: StreamId, floor: Lsn) -> io::Result<()> {
         let done = self.state.lock().collected.get(&log).copied().unwrap_or(Lsn(0));
         if floor <= done {
             return Ok(());
         }
+        let now = SystemTime::now();
+        let mut reached = floor;
         for key in self.store.list(&records_prefix(log)).await? {
             let Some(name) = parse_records(log, &key) else {
                 continue;
@@ -145,13 +157,21 @@ impl Archive {
             if name.from >= floor {
                 break;
             }
-            if !records_reachable(name.to, floor) {
-                self.store.delete(&key).await?;
+            if records_reachable(name.to, floor) {
+                continue;
+            }
+            match self.store.created(&key).await? {
+                // Gone already (another member collected it).
+                None => {}
+                Some(created) if grant_matured(created, now, ARCHIVE_RETENTION_FLOOR) => {
+                    self.store.delete(&key).await?;
+                }
+                Some(_) => reached = reached.min(name.from),
             }
         }
         let mut state = self.state.lock();
         let entry = state.collected.entry(log).or_insert(Lsn(0));
-        *entry = (*entry).max(floor);
+        *entry = (*entry).max(reached);
         Ok(())
     }
 

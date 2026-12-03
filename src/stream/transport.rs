@@ -763,6 +763,10 @@ pub struct ArchiveSection {
     pub period_secs: Option<u64>,
     #[serde(default)]
     pub follower_delay_ms: Option<u64>,
+    /// `H_arch` in seconds. Refused below `ARCHIVE_RETENTION_FLOOR`
+    /// (`W_max` + 1 d, SPEC O7). Absent: the floor.
+    #[serde(default)]
+    pub horizon_secs: Option<u64>,
 }
 
 /// A keeper process's configuration.
@@ -908,6 +912,17 @@ impl Config {
             let mut archive_config = ArchiveConfig::default();
             if let Some(ms) = section.follower_delay_ms {
                 archive_config.follower_delay = Duration::from_millis(ms);
+            }
+            if let Some(secs) = section.horizon_secs {
+                let horizon = Duration::from_secs(secs);
+                if horizon < crate::stream::archive::ARCHIVE_RETENTION_FLOOR {
+                    return Err(invalid(format!(
+                        "[archive] horizon_secs = {secs} is below the archive retention floor \
+                         ({} s: W_max plus a day, SPEC O7)",
+                        crate::stream::archive::ARCHIVE_RETENTION_FLOOR.as_secs()
+                    )));
+                }
+                archive_config.horizon = horizon;
             }
             let archive = Arc::new(Archive::keeper(store, id, archive_config));
             roots = Some(Roots {
