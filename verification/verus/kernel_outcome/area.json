@@ -127,6 +127,23 @@
         }
       ],
       "min_verified_functions": 0
+    },
+    "busy-or-not-member-is-definite": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/outcome.rs",
+          "find": "        KReply::Busy | KReply::NotMember => Vote::Unavailable,",
+          "replace": "        KReply::Busy | KReply::NotMember => Vote::Unauthorized,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/outcome.rs",
+          "function": "vote_refusal",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
     }
   }
 }

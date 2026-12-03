@@ -33,11 +33,19 @@ pub(crate) fn entry_has_majorities(outgoing: bool, incoming: bool) -> bool {
     outgoing && incoming
 }
 
+/// Entries still needed for a fixed choice, publication, or learner target.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out as int == if frontier < target { target as int - frontier as int } else { 0 },
+))]
+pub(crate) fn entries_remaining(target: u64, frontier: u64) -> u64 {
+    target.saturating_sub(frontier)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (through <= chosen && through <= published)
 ))]
 pub(crate) fn ticket_ready(through: u64, chosen: u64, published: u64) -> bool {
-    through <= chosen && through <= published
+    entries_remaining(through, chosen) == 0 && entries_remaining(through, published) == 0
 }
 
 /// `accepted` is the prefix from the learner's own durable `Accepted` reply.
@@ -49,7 +57,7 @@ pub(crate) fn ticket_ready(through: u64, chosen: u64, published: u64) -> bool {
 ))]
 pub(crate) fn barrier_ready(accepted: Option<u64>, prefix: u64) -> bool {
     match accepted {
-        Some(len) => len >= prefix,
+        Some(len) => entries_remaining(prefix, len) == 0,
         None => false,
     }
 }
@@ -166,6 +174,23 @@ pub(crate) fn promise_learner(joined: bool, existing_member: bool, aborted: bool
     joined && !existing_member && !aborted
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HolderRequest {
+    Submit,
+    End,
+    Trim,
+    StartMove,
+}
+
+/// Publication and round events maintain an existing ballot. This gate
+/// applies to requests that initiate a mutation under that ballot.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (!custody || request is StartMove),
+))]
+pub(crate) fn admits_request(custody: bool, request: HolderRequest) -> bool {
+    !custody || matches!(request, HolderRequest::StartMove)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,9 +245,9 @@ mod machine {
     };
 
     use super::{
-        SubmitDecision, barrier_ready, chosen, end_may_issue, entry_has_majorities,
-        learner_first_limit, move_floor, promise_learner, refusal, send_limit, submit_may_send,
-        ticket_ready,
+        HolderRequest, SubmitDecision, admits_request, barrier_ready, chosen, end_may_issue,
+        entries_remaining, entry_has_majorities, learner_first_limit, move_floor, promise_learner,
+        refusal, send_limit, submit_may_send, ticket_ready,
     };
 
     pub(crate) type Ticket = u64;
@@ -647,9 +672,6 @@ mod machine {
         }
 
         fn submit(&mut self, ticket: Ticket, at: Lsn, records: Vec<P>) -> Result<(), Failure> {
-            if self.ballot.tenure == Tenure::Custody {
-                return Err(Failure::Unauthorized);
-            }
             if self.closed || self.holding() {
                 return Err(Failure::Unavailable);
             }
@@ -735,9 +757,6 @@ mod machine {
         }
 
         fn end(&mut self, ticket: Ticket, size: Lsn) -> Result<(), Failure> {
-            if self.ballot.tenure == Tenure::Custody {
-                return Err(Failure::Unauthorized);
-            }
             if self.closed || self.holding() {
                 return Err(Failure::Unavailable);
             }
@@ -790,9 +809,6 @@ mod machine {
         }
 
         fn trim(&mut self, ticket: Ticket, through: Lsn) -> Result<(), Failure> {
-            if self.ballot.tenure == Tenure::Custody {
-                return Err(Failure::Unauthorized);
-            }
             if self.closed {
                 return Err(Failure::Unavailable);
             }
@@ -876,7 +892,7 @@ mod machine {
             let lane = &self.lanes[&movement.keeper];
             let acked = lane.acked;
             if movement.phase == MovePhase::CatchingUp
-                && self.len().saturating_sub(acked.unwrap_or(0)) <= COPY_ENTRIES as u64
+                && entries_remaining(self.len(), acked.unwrap_or(0)) <= COPY_ENTRIES as u64
             {
                 movement.phase = MovePhase::Holding;
             }
@@ -1353,6 +1369,18 @@ mod machine {
             if self.closed && matches!(event, HolderEvent::Round(_)) {
                 return Vec::new();
             }
+            let request = match &event {
+                HolderEvent::Submit { ticket, .. } => Some((HolderRequest::Submit, *ticket)),
+                HolderEvent::End { ticket, .. } => Some((HolderRequest::End, *ticket)),
+                HolderEvent::Trim { ticket, .. } => Some((HolderRequest::Trim, *ticket)),
+                HolderEvent::StartMove { ticket, .. } => Some((HolderRequest::StartMove, *ticket)),
+                _ => None,
+            };
+            if let Some((_, ticket)) = request
+                .filter(|(kind, _)| !admits_request(self.ballot.tenure == Tenure::Custody, *kind))
+            {
+                return vec![resolve(ticket, Err(Failure::Unauthorized))];
+            }
             let mut effects = Vec::new();
             let mut sends = Vec::new();
             match event {
@@ -1462,6 +1490,63 @@ mod machine {
     mod tests {
         use super::*;
         use crate::stream::proposer::seal::machine_tests::{ballot, genesis, member};
+
+        #[test]
+        fn custody_rejects_mutations_other_than_start_move() {
+            let b = Ballot {
+                tenure: Tenure::Custody,
+                ..ballot(1)
+            };
+            let seal = Link {
+                epoch: b.epoch,
+                at: Lsn(0),
+                kind: LinkKind::Seal {
+                    proposal: b.proposal,
+                    tenure: b.tenure,
+                },
+            };
+            let mut holder = Holder::install(
+                genesis(),
+                b,
+                Guard::None,
+                vec![Entry::Link(seal)],
+                1,
+                Lsn(1),
+                [],
+                |bytes: &[u8; 1]| [bytes[0]; 32],
+            )
+            .unwrap();
+            for event in [
+                HolderEvent::Submit {
+                    ticket: 1,
+                    at: Lsn(1),
+                    records: vec![[7]],
+                },
+                HolderEvent::End {
+                    ticket: 1,
+                    size: Lsn(0),
+                },
+                HolderEvent::Trim {
+                    ticket: 1,
+                    through: Lsn(0),
+                },
+            ] {
+                assert!(matches!(
+                    holder.advance(event).as_slice(),
+                    [Effects::Resolve(HolderOutcome {
+                        ticket: 1,
+                        result: Err(Failure::Unauthorized)
+                    })]
+                ));
+            }
+            assert!(matches!(
+                holder.advance(HolderEvent::StartMove {
+                    ticket: 2, slot: 2, replacement: member(4), roster_at: Lsn(1),
+                }).as_slice(),
+                [Effects::Send(batch)] if matches!(batch.as_slice(),
+                    [(KeeperId(4), KRequest::Join { role: JoinRole::Learn, .. })])
+            ));
+        }
 
         #[test]
         fn a_learner_copy_carries_the_floor_past_the_normal_page() {

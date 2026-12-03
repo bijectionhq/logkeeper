@@ -1,5 +1,9 @@
 //! Decisive results from operation-specific evidence and one ensemble's replies.
 
+use journal_history::{Lsn, kernel::Ballot};
+
+use crate::stream::keeper::kernel::KReply;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -120,6 +124,44 @@ pub(crate) fn classify(
     }
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
+pub(crate) enum Vote {
+    Ok,
+    Fenced(Ballot),
+    Active { quiet_ms: u64 },
+    Unauthorized,
+    Ended(Lsn),
+    Missing,
+    Unavailable,
+}
+
+impl Vote {
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) fn refusal<P>(reply: &KReply<P>) -> Self {
+        vote_refusal(reply)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*reply is Busy || *reply is NotMember) ==> out is Unavailable,
+))]
+pub(crate) fn vote_refusal<P>(reply: &KReply<P>) -> Vote {
+    match reply {
+        KReply::Fenced {
+            promised: Some(ballot),
+        } => Vote::Fenced(*ballot),
+        KReply::Active { quiet_ms } => Vote::Active {
+            quiet_ms: *quiet_ms,
+        },
+        KReply::Unauthorized => Vote::Unauthorized,
+        KReply::Ended { size } => Vote::Ended(*size),
+        KReply::Gone | KReply::Departed => Vote::Missing,
+        KReply::Busy | KReply::NotMember => Vote::Unavailable,
+        _ => Vote::Unavailable,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use replies::*;
 
@@ -130,37 +172,7 @@ mod replies {
         kernel::{Ballot, Ensemble, Tenure, authority::majority},
     };
 
-    use crate::stream::keeper::kernel::KReply;
-
-    use super::{Decision, activity_votes, classify, fenced_current};
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) enum Vote {
-        Ok,
-        Fenced(Ballot),
-        Active { quiet_ms: u64 },
-        Unauthorized,
-        Ended(Lsn),
-        Missing,
-        Unavailable,
-    }
-
-    impl Vote {
-        pub(crate) fn refusal<P>(reply: &KReply<P>) -> Self {
-            match reply {
-                KReply::Fenced {
-                    promised: Some(ballot),
-                } => Self::Fenced(*ballot),
-                KReply::Active { quiet_ms } => Self::Active {
-                    quiet_ms: *quiet_ms,
-                },
-                KReply::Unauthorized => Self::Unauthorized,
-                KReply::Ended { size } => Self::Ended(*size),
-                KReply::Gone | KReply::Departed => Self::Missing,
-                _ => Self::Unavailable,
-            }
-        }
-    }
+    use super::{Decision, Vote, activity_votes, classify, fenced_current};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Failure {

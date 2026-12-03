@@ -1,4 +1,5 @@
 use crate::production::*;
+use crate::stream::keeper::kernel::KReply;
 use vstd::prelude::*;
 
 verus! {
@@ -38,6 +39,13 @@ pub fn fence_hint_retains_the_maximum_witness_and_its_tenure(
 pub fn fence_ensemble_is_at_the_start_of_the_span(first: u64, last: u64) {
     let position = fence_position(first, last);
     assert(position == first);
+}
+
+pub fn busy_and_not_member_are_unavailable<P>() {
+    let busy = vote_refusal(&KReply::<P>::Busy);
+    let not_member = vote_refusal(&KReply::<P>::NotMember);
+    assert(busy is Unavailable);
+    assert(not_member is Unavailable);
 }
 
 }

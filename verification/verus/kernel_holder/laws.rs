@@ -79,4 +79,29 @@ pub fn a_move_promises_only_after_join_and_never_on_abort(joined: bool, member: 
     assert(promise ==> joined && !member && !aborted);
 }
 
+pub fn custody_admits_only_start_move(request: HolderRequest) {
+    let admitted = admits_request(true, request);
+    assert(admitted <==> request is StartMove);
+}
+
+/// A choice/publication target, or the learner target once the move is
+/// holding, belongs to one operation. Later requests do not extend it.
+/// A phase change may reset the entry and ticket counts for the next phase.
+pub fn holder_operation_progress_decreases(
+    target: u64,
+    before: (u8, u64, usize),
+    after: (u8, u64, usize),
+)
+    requires before.0 > after.0 || before.0 == after.0 && (
+        before.1 < target && before.1 < after.1
+        || before.1 <= after.1 && after.2 < before.2
+    ),
+{
+    let before_lag = entries_remaining(target, before.1);
+    let after_lag = entries_remaining(target, after.1);
+    assert(after.0 < before.0 || after.0 == before.0 && (
+        after_lag < before_lag || after_lag == before_lag && after.2 < before.2
+    ));
+}
+
 }

@@ -1,5 +1,10 @@
 //! Electing a prefix and installing a seal.
 
+use journal_history::{
+    Lsn,
+    kernel::{Ballot, Entry, Link, LinkKind},
+};
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -123,6 +128,33 @@ pub(crate) fn winner_index<T>(copies: &[(HistoryRank, T)]) -> Option<usize> {
     Some(winner)
 }
 
+/// Build the seal at the record head obtained by replaying the adopted entries.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (Link {
+        at: adopted_head,
+        epoch: ballot.epoch,
+        kind: LinkKind::Seal { proposal: ballot.proposal, tenure: ballot.tenure },
+    }),
+))]
+pub(crate) fn seal_link(adopted_head: Lsn, ballot: Ballot) -> Link {
+    Link {
+        at: adopted_head,
+        epoch: ballot.epoch,
+        kind: LinkKind::Seal {
+            proposal: ballot.proposal,
+            tenure: ballot.tenure,
+        },
+    }
+}
+
+/// The caller checks the link against the adopted prefix before appending it.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(adopted)@ == old(adopted)@.push(Entry::Link(seal)),
+))]
+pub(crate) fn append_seal<T>(adopted: &mut Vec<Entry<T>>, seal: Link) {
+    adopted.push(Entry::Link(seal));
+}
+
 /// Definitive election refusals are safe only before any `Accept` is sent.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !accept_sent))]
 pub(crate) fn may_report_refusal(accept_sent: bool) -> bool {
@@ -211,8 +243,8 @@ mod machine {
     };
 
     use super::{
-        ElectionPhase, SealRoute, may_report_refusal, phase_next, promises_cover, seal_route,
-        winner_index,
+        ElectionPhase, SealRoute, append_seal, may_report_refusal, phase_next, promises_cover,
+        seal_link, seal_route, winner_index,
     };
 
     /// Projection of the verified authority that the shell starts from.
@@ -646,16 +678,9 @@ mod machine {
             if verified.next().is_some() {
                 return None;
             }
-            let seal = Link {
-                epoch: self.ballot.epoch,
-                at: prefix.head,
-                kind: LinkKind::Seal {
-                    proposal: self.ballot.proposal,
-                    tenure: self.ballot.tenure,
-                },
-            };
+            let seal = seal_link(prefix.head, self.ballot);
             if prefix.push_link(&seal) {
-                seed.push(Entry::Link(seal));
+                append_seal(&mut seed, seal);
             } else if grant.synced != Some(self.ballot)
                 || !matches!(seed.last(), Some(Entry::Link(last)) if *last == seal)
             {

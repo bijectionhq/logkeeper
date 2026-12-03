@@ -30,8 +30,8 @@
       "mutate": [
         {
           "file": "src/stream/proposer/holder.rs",
-          "find": "        Some(len) => len >= prefix,\n        None => false,\n    }\n}",
-          "replace": "        Some(len) => len >= prefix.saturating_sub(1),\n        None => false,\n    }\n}"
+          "find": "        Some(len) => entries_remaining(prefix, len) == 0,",
+          "replace": "        Some(len) => entries_remaining(prefix.saturating_sub(1), len) == 0,"
         }
       ],
       "expect": [
@@ -81,8 +81,8 @@
       "mutate": [
         {
           "file": "src/stream/proposer/holder.rs",
-          "find": "    through <= chosen && through <= published\n",
-          "replace": "    through.saturating_sub(1) <= chosen && through.saturating_sub(1) <= published\n"
+          "find": "    entries_remaining(through, chosen) == 0 && entries_remaining(through, published) == 0\n",
+          "replace": "    entries_remaining(through.saturating_sub(1), chosen) == 0\n        && entries_remaining(through.saturating_sub(1), published) == 0\n"
         }
       ],
       "expect": [
@@ -123,6 +123,91 @@
         {
           "file": "src/stream/proposer/holder.rs",
           "function": "promise_learner",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "move-promises-to-member": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    joined && !existing_member && !aborted\n",
+          "replace": "    joined && !aborted\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "promise_learner",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "end-ignores-record-head": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    !custody && expected == head && !records_pending && !ended\n",
+          "replace": "    !custody && !records_pending && !ended\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "end_may_issue",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "custody-admits-submit": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    !custody || matches!(request, HolderRequest::StartMove)\n",
+          "replace": "    !custody || matches!(request, HolderRequest::StartMove | HolderRequest::Submit)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "admits_request",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "nondecreasing-chosen-scan": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "        decreases votes@.len() - through,",
+          "replace": "        decreases through,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "chosen",
+          "category": "decreases not satisfied at end of loop"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "holder-ignores-operation-progress": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    target.saturating_sub(frontier)\n",
+          "replace": "    target\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "entries_remaining",
           "category": "postcondition not satisfied"
         }
       ],

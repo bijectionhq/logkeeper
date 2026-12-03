@@ -1,4 +1,5 @@
 use crate::production::*;
+use journal_history::{Lsn, kernel::{Ballot, Entry, Link, LinkKind}};
 use vstd::prelude::*;
 
 verus! {
@@ -22,6 +23,17 @@ pub fn seal_selects_a_maximal_rank<T>(copies: &[((Option<u64>, u64), T)], conten
     let selected = winner_index(copies);
     assert(selected matches Some(winner)
         && rank_le(copies@[contender as int].0, copies@[winner as int].0));
+}
+
+pub fn seal_follows_the_adopted_chain<T>(adopted: &mut Vec<Entry<T>>, head: Lsn, ballot: Ballot)
+    ensures final(adopted)@ == old(adopted)@.push(Entry::Link(Link {
+        at: head,
+        epoch: ballot.epoch,
+        kind: LinkKind::Seal { proposal: ballot.proposal, tenure: ballot.tenure },
+    })),
+{
+    let seal = seal_link(head, ballot);
+    append_seal(adopted, seal);
 }
 
 pub fn no_definitive_seal_refusal_after_accept(accept_sent: bool) {
