@@ -1482,6 +1482,42 @@ theorem projected_seal_ordinary (x : Logkeeper.Contract.Observed) (frame : Logke
   · simp [after, Logkeeper.Contract.State.install, Logkeeper.Contract.Call.sealEpoch,
       Logkeeper.Contract.Stream.sealed, op]
 
+/-- A guarded Writer's proposed Activity is public only if the
+in-call confirmation still permits this epoch to be installed. -/
+def resolveConfirmedWriterActivity (epoch quietMs : Nat) (confirmation : Option Observe.View) :
+    Logkeeper.Contract.Response :=
+  match confirmation with
+  | none => .err .unavailable
+  | some view =>
+    if view.epoch.all (fun current => current < epoch) then .err (.active quietMs)
+    else .err .unavailable
+
+theorem projected_confirmed_writer_activity_ordinary (x : Logkeeper.Contract.Observed)
+    (frame : Logkeeper.Contract.KernelFrame) (live : Logkeeper.Contract.Live)
+    (epoch quietMs : Nat) (view : Observe.View)
+    (projection : frame.before.state.stream = .live live)
+    (authorized : frame.work.call.session.mayWrite = true) (positive : 0 < quietMs)
+    (authority : view.epoch = live.sealed.map Prod.fst)
+    (op : frame.work.call.op = .mut (.seal epoch (.quiet quietMs)))
+    (resolved : resolveConfirmedWriterActivity epoch quietMs (some view) = .err (.active quietMs))
+    (returned : frame.work.call.result = .err (.active quietMs))
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  have eligible : view.epoch.all (fun current => decide (current < epoch)) = true := by
+    by_cases stillEligible : view.epoch.all (fun current => decide (current < epoch)) = true
+    · exact stillEligible
+    · simp [resolveConfirmedWriterActivity, stillEligible] at resolved
+  have later : live.sealed.all (fun current => decide (current.1 < epoch)) = true := by
+    rw [authority, Option.all_map] at eligible
+    exact eligible
+  have guard : Logkeeper.Contract.Spec.permitsActive
+      (.live live) frame.work.call.session (.seal epoch (.quiet quietMs)) quietMs = true := by
+    simp [Logkeeper.Contract.Spec.permitsActive, authorized, positive, later]
+  refine ⟨?_, by simp [outsideAdoption]⟩
+  simp [Logkeeper.Contract.ordinary, whole, op, returned, Logkeeper.Contract.Response.unknown,
+    Logkeeper.Contract.Mut.epoch, Logkeeper.Contract.fenceHint, Logkeeper.Contract.guarded, inert,
+    projection, guard]
+
 /-- A published trim advances just the projected floor under the same
 confirmed writer, even after the history has reached its terminal size. -/
 theorem projected_trim_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
@@ -1901,6 +1937,11 @@ theorem uncertain_retired_ensemble_activity_is_linearizable :
     Linearizable testLimits (staleActivityHistory (.err .unavailable)) := by
   let node := initial testLimits (staleActivityHistory (.err .unavailable))
   exact ⟨by decide, enumerate_sound (fuel := node.pending) (by decide)⟩
+
+theorem confirmed_retired_ensemble_activity_is_linearizable :
+    let successor : Observe.View := ⟨3, 0, 1, some 3, some .writer, false, false, 0⟩
+    Linearizable testLimits (staleActivityHistory (resolveConfirmedWriterActivity 2 40 (some successor))) :=
+  uncertain_retired_ensemble_activity_is_linearizable
 
 #eval check testLimits retiredEnsembleHistory
 
