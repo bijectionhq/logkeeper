@@ -107,6 +107,8 @@ The call returns the head at the boundary. A caller outside the new `writer_scop
 
 **A certificate error never ends a tenure.** An expired certificate makes keepers refuse new connections. The holder should release before expiry (SPEC §10.2).
 
+**Renewal is in place.** `Keepers::renew(identity: NodeIdentity) -> io::Result<()>` installs a renewed chain over the same key (SPEC P6: `T_cert` 24 h, renewed every 8 h). It refuses a different key digest or different names, so the ballot identity is unchanged. Calls in flight drain on their connections; new connections use the new chain. Tenures and sessions are unaffected, and a holder never releases because of a renewal.
+
 **View gains:**
 
 ```rust

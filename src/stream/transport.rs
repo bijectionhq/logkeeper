@@ -42,7 +42,7 @@ use journal_history::{
         Caller, CellId, IdentityId, JournalId, KeyDigest, Member, NodeId, PoolId, Role, Scope,
     },
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -558,32 +558,49 @@ pub fn environment_discovery() -> io::Result<Arc<dyn Discovery>> {
 
 type Channel = TlsStream<TcpStream>;
 
-/// Kernel-wire calls from this node to any keeper.
+/// Kernel-wire calls from this node to any keeper. The certificate chain
+/// is swappable in place (`Transport::renew`, SPEC P6).
 pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn Transport> {
     Arc::new(Client {
-        connector: identity.connector(),
-        key: identity.key_digest(),
-        node: identity.caller().node,
+        tls: RwLock::new(ClientTls {
+            connector: identity.connector().map_err(|error| error.to_string()),
+            generation: 0,
+        }),
+        caller: identity.caller().clone(),
         discovery,
         idle: Mutex::new(HashMap::new()),
     })
 }
 
-struct Client {
+/// The chain new connections present, and which renewal it came from.
+struct ClientTls {
     /// A broken local certificate fails every call, not construction.
-    connector: io::Result<TlsConnector>,
-    key: KeyDigest,
-    node: NodeId,
+    connector: Result<TlsConnector, String>,
+    /// Bumped by every renewal. A channel opened under an older
+    /// generation finishes its call and is then closed, never pooled.
+    generation: u64,
+}
+
+struct Client {
+    tls: RwLock<ClientTls>,
+    /// What every keeper derives from this node's certificate. Fixed for
+    /// the process: `key` is every ballot's identity and `node` every
+    /// ballot's node, so a renewal must name the same caller.
+    caller: Caller,
     discovery: Arc<dyn Discovery>,
-    idle: Mutex<HashMap<KeeperId, Vec<Channel>>>,
+    idle: Mutex<HashMap<KeeperId, Vec<(u64, Channel)>>>,
 }
 
 impl Client {
-    async fn open(&self, keeper: KeeperId) -> Result<Channel, TransportError> {
-        let connector = self
-            .connector
-            .as_ref()
-            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+    async fn open(&self, keeper: KeeperId) -> Result<(u64, Channel), TransportError> {
+        let (connector, generation) = {
+            let tls = self.tls.read();
+            let connector = tls
+                .connector
+                .clone()
+                .map_err(TransportError::Protocol)?;
+            (connector, tls.generation)
+        };
         let address = self
             .discovery
             .locate(keeper)
@@ -609,7 +626,7 @@ impl Client {
             .and_then(|leaf| named(leaf).ok());
         match answered {
             Some(named) if named.node == keeper && matches!(named.caller.role, Role::Keeper) => {
-                Ok(channel)
+                Ok((generation, channel))
             }
             _ => Err(TransportError::Protocol(
                 "the answering certificate names another keeper".into(),
@@ -617,16 +634,66 @@ impl Client {
         }
     }
 
-    fn take_idle(&self, keeper: KeeperId) -> Option<Channel> {
-        self.idle.lock().get_mut(&keeper)?.pop()
+    fn generation(&self) -> u64 {
+        self.tls.read().generation
     }
 
-    fn put_idle(&self, keeper: KeeperId, channel: Channel) {
+    /// A pooled channel opened under the current chain. Channels of an
+    /// older chain are dropped here, which closes them.
+    fn take_idle(&self, keeper: KeeperId) -> Option<(u64, Channel)> {
+        let current = self.generation();
+        let mut idle = self.idle.lock();
+        let channels = idle.get_mut(&keeper)?;
+        while let Some((generation, channel)) = channels.pop() {
+            if generation == current {
+                return Some((generation, channel));
+            }
+        }
+        None
+    }
+
+    /// Pools a channel after its call, unless a renewal superseded the
+    /// chain it was opened with: that channel has drained and closes.
+    fn put_idle(&self, keeper: KeeperId, generation: u64, channel: Channel) {
+        if generation != self.generation() {
+            return;
+        }
         let mut idle = self.idle.lock();
         let channels = idle.entry(keeper).or_default();
         if channels.len() < IDLE_PER_KEEPER {
-            channels.push(channel);
+            channels.push((generation, channel));
         }
+    }
+
+    /// SPEC P6: install a renewed chain over the same key. Calls in flight
+    /// finish on their connections, which then close; every connection
+    /// opened afterwards presents the new chain. Ballots, tenures and
+    /// sessions are untouched, because the caller keepers derive (key
+    /// digest, node, role, scope) is the same.
+    fn renew_identity(&self, identity: NodeIdentity) -> io::Result<()> {
+        let renewed = identity.caller();
+        if renewed.key != self.caller.key {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a renewal keeps the key: the key digest is every ballot's identity",
+            ));
+        }
+        if *renewed != self.caller {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a renewal names the same node, cell, pool, role and journal",
+            ));
+        }
+        // Build before swapping: a bad chain leaves the current one in use.
+        let connector = identity.connector()?;
+        {
+            let mut tls = self.tls.write();
+            tls.connector = Ok(connector);
+            tls.generation = tls.generation.wrapping_add(1);
+        }
+        // Idle channels of the old chain close now.
+        self.idle.lock().clear();
+        Ok(())
     }
 
     async fn exchange(channel: &mut Channel, request: &Request) -> io::Result<Reply> {
@@ -637,11 +704,15 @@ impl Client {
 
 impl Transport for Client {
     fn identity_id(&self) -> IdentityId {
-        self.key
+        self.caller.key
     }
 
     fn node_id(&self) -> NodeId {
-        self.node
+        self.caller.node
+    }
+
+    fn renew(&self, identity: NodeIdentity) -> io::Result<()> {
+        self.renew_identity(identity)
     }
 
     fn call(
@@ -652,15 +723,15 @@ impl Transport for Client {
         Box::pin(async move {
             // A pooled connection may have been closed by the keeper; retry
             // once on a fresh one. Kernel requests are safe to repeat.
-            if let Some(mut channel) = self.take_idle(keeper) {
+            if let Some((generation, mut channel)) = self.take_idle(keeper) {
                 if let Ok(Ok(reply)) =
                     timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await
                 {
-                    self.put_idle(keeper, channel);
+                    self.put_idle(keeper, generation, channel);
                     return Ok(reply);
                 }
             }
-            let mut channel = self.open(keeper).await?;
+            let (generation, mut channel) = self.open(keeper).await?;
             match timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await {
                 Err(_) => Err(TransportError::TimedOut),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
@@ -668,7 +739,7 @@ impl Transport for Client {
                 }
                 Ok(Err(_)) => Err(TransportError::Unreachable),
                 Ok(Ok(reply)) => {
-                    self.put_idle(keeper, channel);
+                    self.put_idle(keeper, generation, channel);
                     Ok(reply)
                 }
             }

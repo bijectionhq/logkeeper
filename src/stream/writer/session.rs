@@ -342,6 +342,23 @@ impl Keepers {
         }))
     }
 
+    /// SPEC P6 (`T_cert` 24 h, renewed every 8 h over the same key): install
+    /// a renewed certificate chain in place. Refused unless `identity` has
+    /// the same key digest (and names the same node, scope and role), so
+    /// every ballot identity stays what keepers recorded in the tenures.
+    /// Calls in flight finish on their connections, which then close; new
+    /// connections present the new chain. Live tenures, holders and
+    /// sessions are untouched: a renewal never makes a holder release.
+    pub fn renew(&self, identity: NodeIdentity) -> io::Result<()> {
+        if identity.key_digest() != self.0.transport.identity_id() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a renewal keeps the key: the key digest is every ballot's identity",
+            ));
+        }
+        self.0.transport.renew(identity)
+    }
+
     /// The node transport this session calls keepers through.
     pub fn transport(&self) -> Arc<dyn Transport> {
         self.0.transport.clone()

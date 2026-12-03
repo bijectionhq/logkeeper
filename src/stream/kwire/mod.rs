@@ -215,6 +215,20 @@ pub trait Transport: Send + Sync {
     /// ballot it proposes (`holder_node`, OD-SP5).
     fn node_id(&self) -> NodeId;
 
+    /// SPEC P6: swap this node's certificate chain for a renewed one over
+    /// the same key. `identity` must name the same caller (key digest,
+    /// node, cell, pool, role, journal), so `identity_id` and `node_id`
+    /// never change and no ballot, tenure or session notices. Calls in
+    /// flight drain on their connections; new connections use the new
+    /// chain. Transports without a certificate refuse it.
+    fn renew(&self, identity: crate::stream::transport::NodeIdentity) -> std::io::Result<()> {
+        let _ = identity;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this transport has no renewable certificate",
+        ))
+    }
+
     fn call(
         &self,
         keeper: KeeperId,

@@ -908,3 +908,20 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
 - Not restated: the Verus shims for `ForkBasis` (`verification/verus/**`)
   and `spec_fork_ok` in the kernel harnesses; the differential oracle's
   genesis encoders.
+
+### 8.4 Certificate renewal in place (SPEC P6, O1)
+
+- **I11. A node renews its certificate in place, over the same key.**
+  `Keepers::renew(&self, identity: NodeIdentity) -> io::Result<()>`
+  delegates to `kwire::Transport::renew` (default: `Unsupported`), which
+  `transport::connect`'s client implements. It refuses an identity whose
+  key digest differs, and one that names another node, cell, pool, role or
+  journal, so `identity_id()` and `node_id()` (every ballot's `identity`
+  and `node`) never change. The new chain is built before the swap; a bad
+  one leaves the old one in use. Connections carry the chain generation
+  they were opened under: calls in flight finish on them, they are then
+  closed instead of pooled, and idle ones close at the swap. Keepers derive
+  the caller per connection, so new connections give the same `Caller`.
+  Live tenures, holders and sessions see nothing, and no holder releases
+  because of a renewal (T_cert 24 h, renewed every 8 h). The keeper's own
+  server certificate is not swapped in place by this change.
