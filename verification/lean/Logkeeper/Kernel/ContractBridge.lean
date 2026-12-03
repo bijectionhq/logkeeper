@@ -1080,6 +1080,26 @@ def projectConfirmedView (authority : Option Ballot) (session : Logkeeper.Contra
   let mine := authority.any (fun ballot => decide (holder ballot = session.holder)) && session.authorized
   {projectView view with mine}
 
+/-- A second confirmation used to attribute Head must retain the cut and
+floor that the first round confirmed. -/
+def resolveAttributedHead (authority : Option Ballot) (session : Logkeeper.Contract.Session)
+    (first attributed : Observe.View) : Logkeeper.Contract.Response :=
+  if first.cut ≤ attributed.cut ∧ first.floor ≤ attributed.floor then
+    .ok (.view (projectConfirmedView authority session attributed))
+  else .err .unavailable
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+theorem attributed_head_keeps_frontier {authority : Option Ballot} {session : Logkeeper.Contract.Session}
+    {first attributed : Observe.View} {view : Logkeeper.Contract.View}
+    (returned : resolveAttributedHead authority session first attributed = .ok (.view view)) :
+    first.cut ≤ attributed.cut ∧ first.floor ≤ attributed.floor ∧
+      view = projectConfirmedView authority session attributed := by
+  unfold resolveAttributedHead at returned
+  split at returned
+  · rename_i retained
+    exact ⟨retained.1, retained.2, (Logkeeper.Contract.Value.view.inj (Logkeeper.Contract.Response.ok.inj returned)).symm⟩
+  · contradiction
+
 theorem project_confirmed_view_exact {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) (session : Logkeeper.Contract.Session)
@@ -1360,6 +1380,37 @@ theorem projected_linearizable_head_ordinary (x : Logkeeper.Contract.Observed)
       frame.work.call.session (.head .linearizable) frame.work.call.result = true := by
     simp [Logkeeper.Contract.Spec.permits, projection, returned, exactView]
   exact projected_observation_ordinary x frame (.head .linearizable) op permits covers whole inert outsideAdoption
+
+/-- The shell can place either the revalidated view or its unavailable
+result at an ordinary Head frame. -/
+theorem projected_attributed_head_ordinary (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (authority : Option Ballot) (first attributed : Observe.View)
+    (confirmed : first.cut ≤ attributed.cut ∧ first.floor ≤ attributed.floor →
+      ∃ live, frame.before.state.stream = .live live ∧
+        projectConfirmedView authority frame.work.call.session attributed =
+          Logkeeper.Contract.Spec.view live frame.work.call.session ∧
+        Logkeeper.Contract.ackLower x.calls frame.work.call ≤ attributed.head)
+    (op : frame.work.call.op = .obs (.head .linearizable))
+    (returned : frame.work.call.result = resolveAttributedHead authority frame.work.call.session first attributed)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none) : frame.Ordinary x := by
+  by_cases retained : first.cut ≤ attributed.cut ∧ first.floor ≤ attributed.floor
+  · obtain ⟨live, projection, exactView, acknowledged⟩ := confirmed retained
+    have answered : frame.work.call.result =
+        .ok (.view (projectConfirmedView authority frame.work.call.session attributed)) := by
+      simpa only [resolveAttributedHead, ite_eq_left retained] using returned
+    exact projected_linearizable_head_ordinary x frame live _ projection exactView op answered acknowledged
+      whole inert outsideAdoption
+  · have unavailable : frame.work.call.result = .err .unavailable := by
+      simpa only [resolveAttributedHead, ite_eq_right retained] using returned
+    apply projected_observation_ordinary x frame (.head .linearizable) op _ _ whole inert outsideAdoption
+    · simp [Logkeeper.Contract.Spec.permits, unavailable]
+    · simp [Logkeeper.Contract.observationAck, unavailable]
+
+/-- Equal cuts do not excuse an older floor in the attribution round. -/
+theorem head_attribution_rejects_an_older_floor (session : Logkeeper.Contract.Session) :
+    resolveAttributedHead none session ⟨2, 1, 2, some 1, some .writer, false, false, 0⟩
+      ⟨2, 1, 1, some 1, some .writer, true, false, 1⟩ = .err .unavailable := rfl
 
 /-- Create opens the empty genesis or stutters on a stream that is already
 open under the same address. -/
