@@ -397,6 +397,15 @@ are not persisted).
 
 ## 6. Known gaps
 
+- **Keeper identity renewal needs a restart.** `serve` hands the keeper's
+  `NodeIdentity` to its store (fence replies) and its advertiser
+  (manifests) once, at start. A renewed certificate is used only after a
+  restart, and an expired one signs fence replies that no verifier
+  accepts: a failover needing that keeper cannot reach a quorum. Operators
+  alert at about 2/3 of the certificate's lifetime and restart. **Later:**
+  hot-reload the identity in `Segments` and the `Advertiser` when the
+  certificate files change, as `Transport::renew` does for TLS.
+
 - **U18 key retirement is covered by epoch keys** (phase 4). Stored
   records are sealed under daily epoch keys in the key home and their keys
   are forgotten once the day is gone from every live keeper (§2). The

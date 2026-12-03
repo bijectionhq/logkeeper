@@ -681,3 +681,126 @@ fn a_reroot_anchors_proofs_through_its_folded_leaves() {
         Err(ProofError::Basis)
     );
 }
+
+/// Parent roots by digest, as a caller's fetch hook.
+struct Roots(std::collections::HashMap<[u8; 32], FetchedRoot>);
+
+impl RootFetch for Roots {
+    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        (*parent == db()).then(|| self.0.get(digest).cloned()).flatten()
+    }
+}
+
+/// A fork child inherits records at or below its cut: their proof verifies
+/// against the child's head through the parent root the fork names, which
+/// the verifier fetches and checks (digest, chain, basis), recursively and
+/// at most `D_FORK` deep. A fork whose stated parent chain is not the
+/// parent root's is refused, and so is one whose parent root is missing.
+#[test]
+fn an_inherited_record_verifies_through_the_fetched_parent_root() {
+    use journal_contract::next::log::RootPrev;
+    let (_, s2) = failover();
+    let child = DbRef {
+        db: DbId(8),
+        ..db()
+    };
+    let parent_root = FetchedRoot {
+        bytes: Bytes::from_static(b"parent-root"),
+        through: Lsn(5),
+        chain: s2.chain(5),
+        basis: s2.sealed(),
+    };
+    let fork = |chain: Digest32| RootBasis::Fork {
+        parent: db(),
+        prev: Box::new(RootPrev {
+            root: root_digest(b"parent-root"),
+            through: Lsn(5),
+            chain,
+            basis: s2.sealed(),
+            leaves: Vec::new(),
+        }),
+    };
+    let head = |basis| Head::Cold {
+        root: Bytes::from_static(b"child-root"),
+        through: Lsn(5),
+        chain: s2.chain(5),
+        basis,
+        last_masking: Lsn(0),
+    };
+    let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
+    proof.steps.extend(s2.rest(4));
+    let roots = Roots([(root_digest(b"parent-root"), parent_root.clone())].into());
+    assert!(proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &roots).is_ok());
+    // Without the hook the parent root is unavailable.
+    assert_eq!(
+        proof.verify(&child, &head(fork(s2.chain(5))), ids()),
+        Err(ProofError::RootUnavailable)
+    );
+    // The parent root's real chain is not the one the fork states.
+    let mut other = Seg::new(9, 4, s2.clone_genesis().predecessor);
+    other.records = vec![rec(b"d"), rec(b"x")];
+    let lying = Roots(
+        [(
+            root_digest(b"parent-root"),
+            FetchedRoot {
+                chain: other.chain(5),
+                ..parent_root.clone()
+            },
+        )]
+        .into(),
+    );
+    assert_eq!(
+        proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &lying),
+        Err(ProofError::ForkParent)
+    );
+    // Bytes that do not digest to the named root.
+    let swapped = Roots(
+        [(
+            root_digest(b"parent-root"),
+            FetchedRoot {
+                bytes: Bytes::from_static(b"another-root"),
+                ..parent_root.clone()
+            },
+        )]
+        .into(),
+    );
+    assert_eq!(
+        proof.verify_with(&child, &head(fork(s2.chain(5))), ids(), &swapped),
+        Err(ProofError::ForkParent)
+    );
+    // A chain of forks deeper than D_FORK is refused; D_FORK deep is not.
+    let nested = |depth: usize| {
+        let mut map = std::collections::HashMap::new();
+        let mut basis = s2.sealed();
+        for level in 0..depth {
+            let bytes = Bytes::from(format!("root-{level}"));
+            map.insert(
+                root_digest(&bytes),
+                FetchedRoot {
+                    bytes: bytes.clone(),
+                    through: Lsn(5),
+                    chain: s2.chain(5),
+                    basis: basis.clone(),
+                },
+            );
+            basis = RootBasis::Fork {
+                parent: db(),
+                prev: Box::new(RootPrev {
+                    root: root_digest(&bytes),
+                    through: Lsn(5),
+                    chain: s2.chain(5),
+                    basis,
+                    leaves: Vec::new(),
+                }),
+            };
+        }
+        (basis, Roots(map))
+    };
+    let (deep, roots) = nested(D_FORK);
+    assert!(proof.verify_with(&child, &head(deep), ids(), &roots).is_ok());
+    let (deeper, roots) = nested(D_FORK + 1);
+    assert_eq!(
+        proof.verify_with(&child, &head(deeper), ids(), &roots),
+        Err(ProofError::ForkParent)
+    );
+}

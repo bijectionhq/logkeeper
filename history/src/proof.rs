@@ -146,6 +146,12 @@ pub enum ProofError {
     /// The head has no anchor for this proof (`End` without a root, or a
     /// root anchor that the walk does not end at).
     NoAnchor,
+    /// A fork's parent root does not match what the fork states (its
+    /// digest, `through`, chain or basis), or more than [`D_FORK`] forks.
+    ForkParent,
+    /// The record is inherited through a fork and the parent root could not
+    /// be fetched ([`RootFetch`]).
+    RootUnavailable,
 }
 
 impl std::fmt::Display for ProofError {
@@ -161,6 +167,8 @@ impl std::fmt::Display for ProofError {
             Self::Basis => "a root's basis does not hold",
             Self::Fence => "a recorded end's fence certificate does not hold",
             Self::NoAnchor => "the head has no anchor for this proof",
+            Self::ForkParent => "a fork's parent root is not the one it states",
+            Self::RootUnavailable => "the parent root of an inherited record is unavailable",
         })
     }
 }
@@ -190,11 +198,87 @@ fn step(chain: &Digest32, leaf: &Digest32) -> Digest32 {
     hasher.finalize().into()
 }
 
-/// A root the anchor may name: its `through` and its chain digest there.
+/// A root the anchor may name: its `through`, its chain digest there and
+/// its basis.
 #[derive(Clone, Copy)]
-struct RootAt {
+struct RootAt<'a> {
     through: Lsn,
     chain: Digest32,
+    basis: &'a RootBasis,
+}
+
+/// Most fork links a proof follows to the parent root an inherited record
+/// is under (`D_fork`).
+pub const D_FORK: usize = 8;
+
+/// A parent database's immutable root, as the caller fetched it for
+/// [`InclusionProof::verify_with`]: the root object's bytes (which
+/// [`journal_contract::next::log::root_digest`] must map to the digest the
+/// fork names) and, decoded from them by the caller (roots are RTDB's
+/// format), the root's `through`, its chain there and its own basis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedRoot {
+    pub bytes: bytes::Bytes,
+    pub through: Lsn,
+    pub chain: Digest32,
+    pub basis: RootBasis,
+}
+
+/// Fetches a parent database's immutable root by digest: the hook the
+/// proof verifier uses for a record a fork child inherited. Roots are
+/// immutable objects, so the parent's current head is never needed.
+pub trait RootFetch {
+    /// The root of `parent` whose reference digests to `digest`, or `None`
+    /// when it cannot be fetched.
+    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot>;
+}
+
+/// Fetches nothing: a proof of an inherited record does not verify.
+pub struct NoRoots;
+
+impl RootFetch for NoRoots {
+    fn fetch_root(&self, _parent: &DbRef, _digest: &[u8; 32]) -> Option<FetchedRoot> {
+        None
+    }
+}
+
+/// The ancestor databases whose segments may hold `p` under `basis`: for
+/// each `Fork` whose cut covers `p` (`p ≤ prev.through`), the parent root
+/// is fetched and must be the one the fork names (its digest, `through`,
+/// chain and basis), and its own basis holds; then on into that basis
+/// (a `Reroot` covering `p` is followed too). At most [`D_FORK`] forks.
+fn fork_ancestors(
+    basis: &RootBasis,
+    position: Lsn,
+    roots: &dyn RootFetch,
+    verifier: &dyn IdentityVerifier,
+) -> Result<Vec<DbRef>, ProofError> {
+    let mut out = Vec::new();
+    let mut current = basis.clone();
+    loop {
+        current = match current {
+            RootBasis::Reroot { prev } if position <= prev.through => prev.basis,
+            RootBasis::Fork { parent, prev } if position <= prev.through => {
+                if out.len() == D_FORK {
+                    return Err(ProofError::ForkParent);
+                }
+                let fetched = roots
+                    .fetch_root(&parent, &prev.root)
+                    .ok_or(ProofError::RootUnavailable)?;
+                if journal_contract::next::log::root_digest(&fetched.bytes) != prev.root
+                    || fetched.through != prev.through
+                    || fetched.chain != prev.chain
+                    || fetched.basis != prev.basis
+                {
+                    return Err(ProofError::ForkParent);
+                }
+                root_basis(&fetched.basis, fetched.through, &fetched.chain, verifier)?;
+                out.push(parent);
+                fetched.basis
+            }
+            _ => return Ok(out),
+        };
+    }
 }
 
 impl InclusionProof {
@@ -208,8 +292,24 @@ impl InclusionProof {
         head: &Head,
         verifier: &dyn IdentityVerifier,
     ) -> Result<Verified, ProofError> {
+        self.verify_with(db, head, verifier, &NoRoots)
+    }
+
+    /// [`InclusionProof::verify`], with `roots` to fetch the parent roots of
+    /// a record a fork child inherited: when the anchor root's basis is a
+    /// `Fork` (directly, or under re-roots) whose cut covers `p`, the
+    /// parent root is fetched and checked against the fork, recursively up
+    /// to [`D_FORK`] forks, and the record's segments may then be the
+    /// parent's (or an older ancestor's).
+    pub fn verify_with(
+        &self,
+        db: &DbRef,
+        head: &Head,
+        verifier: &dyn IdentityVerifier,
+        roots: &dyn RootFetch,
+    ) -> Result<Verified, ProofError> {
         let segment = self.segment.id();
-        if self.segment.db != *db || !self.segment.well_formed() {
+        if !self.segment.well_formed() {
             return Err(ProofError::Genesis);
         }
         // (a) The seal is the segment writer's.
@@ -223,6 +323,18 @@ impl InclusionProof {
         }
         // (b) The walk from the head.
         let (end, root) = self.walk(db, head, segment, verifier)?;
+        // An inherited record's segments are an ancestor's, reached through
+        // the parent roots its forks name.
+        let ancestors = match root {
+            Some(root) if self.segment.db != *db => {
+                fork_ancestors(root.basis, self.position, roots, verifier)?
+            }
+            _ => Vec::new(),
+        };
+        let ours = |of: &DbRef| of == db || ancestors.contains(of);
+        if !ours(&self.segment.db) {
+            return Err(ProofError::Genesis);
+        }
         if let Some(end) = end
             && self.position > end
         {
@@ -259,7 +371,7 @@ impl InclusionProof {
                     if root.is_none() || !sealed {
                         return Err(ProofError::Chain);
                     }
-                    if genesis.db != *db || !genesis.well_formed() {
+                    if !ours(&genesis.db) || !genesis.well_formed() {
                         return Err(ProofError::Genesis);
                     }
                     let continues = match &genesis.predecessor {
@@ -339,16 +451,21 @@ impl InclusionProof {
     /// Walks from the head. Returns `S`'s recorded end (`None` for the
     /// head's own segment) for [`Anchor::Segment`], or the root for
     /// [`Anchor::Root`].
-    fn walk(
-        &self,
+    fn walk<'a>(
+        &'a self,
         db: &DbRef,
-        head: &Head,
+        head: &'a Head,
         segment: SegmentId,
         verifier: &dyn IdentityVerifier,
-    ) -> Result<(Option<Lsn>, Option<RootAt>), ProofError> {
+    ) -> Result<(Option<Lsn>, Option<RootAt<'a>>), ProofError> {
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
-            Head::Cold { through, chain, .. } => {
+            Head::Cold {
+                through,
+                chain,
+                basis,
+                ..
+            } => {
                 head.check_basis(verifier).map_err(basis_error)?;
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
@@ -356,6 +473,7 @@ impl InclusionProof {
                         Some(RootAt {
                             through: *through,
                             chain: *chain,
+                            basis,
                         }),
                     )),
                     _ => Err(ProofError::Unreachable),
@@ -365,6 +483,7 @@ impl InclusionProof {
                 end,
                 root: Some(_),
                 chain,
+                basis,
                 ..
             } => {
                 head.check_basis(verifier).map_err(basis_error)?;
@@ -374,6 +493,7 @@ impl InclusionProof {
                         Some(RootAt {
                             through: *end,
                             chain: *chain,
+                            basis,
                         }),
                     )),
                     _ => Err(ProofError::Unreachable),
@@ -432,6 +552,7 @@ impl InclusionProof {
                         Some(RootAt {
                             through: *through,
                             chain: *chain,
+                            basis,
                         }),
                     ))
                 }

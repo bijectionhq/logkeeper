@@ -396,7 +396,29 @@ malformed), `Seal` (a forged seal, or another writer's), `Chain` (the steps
 reach neither the seal's nor the root's chain), `Unreachable` (the head's
 walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Uncommitted` (the
 head's own segment, `p` above `seal.commit` and no quorum certificate
-reaching it), `Basis`, `Fence`, `NoAnchor`.
+reaching it), `Basis`, `Fence`, `NoAnchor`, `ForkParent` (a fork's parent
+root is not the one it states, or more than `D_FORK` forks),
+`RootUnavailable` (an inherited record and no fetchable parent root).
+
+**Inherited records (forks).** A fork child's root basis is
+`Fork{parent, prev: RootPrev{root, through, chain, basis, leaves}}`: the
+parent root's reference digest, its chain at `through`, its own basis, and
+the leaves to the cut. A record at or below the cut lives in the parent's
+segments. `proof.verify_with(&db, &head, verifier, roots)` verifies it: the
+caller supplies `roots: &dyn RootFetch`, which fetches the parent's
+immutable root object by digest and decodes its `through`, chain and basis
+(roots are RTDB's format). The verifier checks `root_digest(bytes)` is the
+named digest and that `through`, chain and basis are the ones the fork
+states, checks that basis, and goes on into it (a `Reroot` or another
+`Fork`) while the cut covers `p`, at most `D_FORK = 8` forks. The parent's
+current head is never read. `verify` is `verify_with` with `NoRoots`, so it
+refuses inherited records (`RootUnavailable`).
+
+**Re-root leaves are a stated trust.** A re-root's `leaves` are the
+writer's statement of what it folded on top of `R`. The verifier checks
+that they fold `R`'s chain to the new root's chain, so a re-root can only
+add records, but it cannot check that the leaves are the records the root
+object holds: that is trusted at the writer's level, like the root bytes.
 
 ## 9. Known gaps
 
@@ -421,10 +443,18 @@ reaching it), `Basis`, `Fence`, `NoAnchor`.
   the previous root's chain with them folded on. A buggy restore can add
   records on top of `R`, never rewrite it. The leaves themselves are the
   caller's statement of what it folded.
-- **A fork's parent root is named, not fetched.** `RootBasis::Fork`
-  checks the parent root's own basis and the leaves to the cut, but not
-  that the parent's register ever held that root; a reader that needs it
-  reads the parent's history.
+- **A fork's parent root** is closed for proofs: the verifier fetches the
+  immutable parent root through the caller's `RootFetch` and checks it
+  against the fork, recursively up to `D_FORK` (§8). `adopt` and `seal`
+  still check a `Fork` basis statically (its own `prev` chain), without
+  fetching.
+- **Identity renewal needs a restart.** A keeper signs fence replies with
+  the TLS identity it loaded at start. It picks up a renewed certificate
+  only on restart; once its certificate expires, its fence replies no
+  longer verify, so a failover that needs that keeper's reply cannot
+  reach a quorum (liveness, not safety). Operators alert at about 2/3 of
+  the certificate's lifetime and restart the keeper. A hot reload is a
+  later item (IMPLEMENTATION §6).
 - **Proofs of the hot segment's tail** are closed: a proof of the head's
   own segment needs `p ≤ seal.commit` or a quorum fence certificate
   reaching `p` (§8), so a record that reached only a minority never

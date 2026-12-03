@@ -13,7 +13,10 @@ pub mod proof;
 pub use journal_contract::next::log::{Signer, verify_signature};
 pub use journal_contract::{KeyDigest, Lsn};
 
-pub use proof::{Anchor, InclusionProof, ProofError, Step, Verified, record_digest};
+pub use proof::{
+    Anchor, D_FORK, FetchedRoot, InclusionProof, NoRoots, ProofError, RootFetch, Step, Verified,
+    record_digest,
+};
 
 /// A keeper's identity. A wiped keeper always takes a new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
