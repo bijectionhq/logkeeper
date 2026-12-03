@@ -2689,6 +2689,75 @@ theorem published_fence_ordinary {Payload : Type} {g : Genesis} {s : System Payl
     (proof.excludes.elim Nat.le_of_lt (fun equality => Nat.le_of_eq equality.1)) x frame live policy
     projection visible operation caller reported whole inert outsideAdoption attempt
 
+/-- The public Seal fence uses an excluding certified link from the current
+basis. A raw Promise reply only selects the refusal branch. -/
+def resolveCertifiedSealFence (request : Ballot) (known : List Link) : Logkeeper.Contract.Response :=
+  match known.reverse.find? (Seal.excludesBallot request) with
+  | some (.seal epoch _ _ owner) => .err (.fenced epoch (tenure owner))
+  | _ => .err .unavailable
+
+private theorem known_excluding_link_owner {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+    {g : Genesis} {s : System Payload} {request : Ballot} {known : List Link} {reference : Link}
+    (reached : Reachable g s) (verified : KnownChain g s known)
+    (listed : reference ∈ known) (excludes : Seal.excludesBallot request reference = true) :
+    ∃ history owner seed epoch size proposal ownerTenure,
+      reference = .seal epoch size proposal ownerTenure ∧
+      Committed g s history ∧ known = links history ∧ reference ∈ links history ∧
+      s.seed owner = some seed ∧ reference.isSeal owner = true ∧
+      (request.epoch < owner.epoch ∨ (request.epoch = owner.epoch ∧ request ≠ owner)) := by
+  obtain ⟨history, chain, committed⟩ := verified
+  rw [chain] at listed
+  cases reference with
+  | «seal» epoch size proposal ownerTenure =>
+    obtain ⟨owner, seed, installed, binds⟩ := committed_seal_owner reached committed epoch size proposal ownerTenure listed
+    have fields : epoch = owner.epoch ∧ proposal = owner.proposal ∧ ownerTenure = owner.tenure := of_decide_eq_true binds
+    have excludes : request.epoch < epoch ∨ (request.epoch = epoch ∧
+        (request.proposal ≠ proposal ∨ request.tenure ≠ ownerTenure)) := of_decide_eq_true excludes
+    rw [fields.1, fields.2.1, fields.2.2] at excludes
+    refine ⟨history, owner, seed, epoch, size, proposal, ownerTenure, rfl, committed, chain, listed, installed, binds, ?_⟩
+    rcases excludes with newer | ⟨sameEpoch, other⟩
+    · exact .inl newer
+    · exact .inr ⟨sameEpoch, by intro same; simp [same] at other⟩
+  | reconfigure | end_ => contradiction
+
+/-- An older certified Seal still excludes the request at a later committed
+cut. Restart can return the exact certified hint while recovery is outstanding. -/
+theorem certified_fence_ordinary [PayloadSize Logkeeper.Contract.Bytes]
+    {g : Genesis} {s : System Logkeeper.Contract.Bytes} {request : Ballot} {known : List Link}
+    {history : List (Entry Logkeeper.Contract.Bytes)} {reference : Link} (reached : Reachable g s)
+    (committed : Committed g s history) (verified : KnownChain g s known) (knownInCut : known <+: links history)
+    (selected : known.reverse.find? (Seal.excludesBallot request) = some reference)
+    (x : Logkeeper.Contract.Observed) (frame : Logkeeper.Contract.KernelFrame)
+    (floor : Lsn) (policy : Logkeeper.Contract.Guard)
+    (projection : frame.before.state.stream = .live (projectLive s history floor))
+    (operation : frame.work.call.op = .mut (.seal request.epoch policy))
+    (caller : frame.work.call.session.holder = holder request)
+    (responded : frame.work.call.result = resolveCertifiedSealFence request known)
+    (whole : frame.atom = .whole) (inert : frame.after.state = frame.before.state)
+    (outsideAdoption : frame.before.state.adoptingBefore = none)
+    (attempt : ∀ owner, reference.isSeal owner = true → ∃ call ∈ x.calls,
+      call.sealEpoch = some owner.epoch ∧ call.session.holder = holder owner ∧ call.invocation < frame.work.call.response) :
+    frame.Ordinary x := by
+  have listed := List.mem_reverse.mp (List.mem_of_find?_eq_some selected)
+  have excludes := List.find?_some selected
+  obtain ⟨_, earlier, _, epoch, size, proposal, ownerTenure, rfl, _, _, _, installed, owns, excluded⟩ :=
+    known_excluding_link_owner reached verified listed excludes
+  obtain ⟨current, currentSeed, link, last, seeded, binds, refuses⟩ :=
+    committed_seal_exclusion_monotone reached committed (List.prefix_rfl (l := history))
+      (knownInCut.subset listed) installed owns excluded
+  obtain ⟨topEpoch, topSize, topProposal, topTenure, rfl⟩ := latest_seal_shape last
+  have epochOf := (of_decide_eq_true binds).1
+  have visible : (projectLive s history floor).sealed = some (current.epoch, holder current) := by
+    change projectSeal s history = _
+    rw [projectSeal_exact reached topEpoch topSize topProposal topTenure last seeded binds, epochOf]
+  have fields : epoch = earlier.epoch ∧ proposal = earlier.proposal ∧ ownerTenure = earlier.tenure :=
+    of_decide_eq_true owns
+  have result : frame.work.call.result = .err (.fenced earlier.epoch (tenure earlier.tenure)) := by
+    simp [responded, resolveCertifiedSealFence, selected, fields.1, fields.2.2]
+  exact witnessed_seal_fence_ordinary refuses
+    (excluded.elim Nat.le_of_lt (fun equality => Nat.le_of_eq equality.1)) x frame _ policy
+    projection visible operation caller result whole inert outsideAdoption (attempt earlier owns)
+
 /-- A definite Seal report has a compact link from verified authority.
 The committed seed index binds that link to the full excluding ballot. -/
 theorem reported_fence_known_owner {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
@@ -2701,20 +2770,9 @@ theorem reported_fence_known_owner {Payload : Type} [DecidableEq Payload] [Paylo
       (machine.ballot.epoch < owner.epoch ∨
         (machine.ballot.epoch = owner.epoch ∧ machine.ballot ≠ owner)) := by
   obtain ⟨link, listed, excludes⟩ := Seal.reported_fence_requires_known_seal machine promise reported
-  obtain ⟨history, chain, committed⟩ := verified
-  rw [chain] at listed
-  cases link with
-  | «seal» epoch size proposal tenure =>
-      obtain ⟨owner, seed, installed, binds⟩ := committed_seal_owner reached committed epoch size proposal tenure listed
-      have fields : epoch = owner.epoch ∧ proposal = owner.proposal ∧ tenure = owner.tenure := of_decide_eq_true binds
-      have excludes : machine.ballot.epoch < epoch ∨ (machine.ballot.epoch = epoch ∧
-          (machine.ballot.proposal ≠ proposal ∨ machine.ballot.tenure ≠ tenure)) := of_decide_eq_true excludes
-      rw [fields.1, fields.2.1, fields.2.2] at excludes
-      refine ⟨history, owner, seed, epoch, size, proposal, tenure, committed, chain, listed, installed, binds, ?_⟩
-      rcases excludes with newer | ⟨sameEpoch, other⟩
-      · exact .inl newer
-      · exact .inr ⟨sameEpoch, by intro same; simp [same] at other⟩
-  | reconfigure | end_ => contradiction
+  obtain ⟨history, owner, seed, epoch, size, proposal, ownerTenure, rfl, committed, chain, member,
+    installed, binds, excluded⟩ := known_excluding_link_owner reached verified listed excludes
+  exact ⟨history, owner, seed, epoch, size, proposal, ownerTenure, committed, chain, member, installed, binds, excluded⟩
 
 /-- The W6 report uses the committed cut to justify refusal and the matched
 Keeper wire vote to justify the hint in the public error. -/
