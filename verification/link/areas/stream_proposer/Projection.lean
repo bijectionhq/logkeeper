@@ -8,7 +8,8 @@ set_option autoImplicit false
 
 def publishedSample (state : Observe.State) (target : Observe.Target)
     (sample : Observe.Sample) : Bool :=
-  Observe.confirmable state target sample && Observe.publicationMajority state target.ballot sample
+  Observe.confirmable state target sample && Observe.publicationMajority state target.ballot sample &&
+    Observe.coversObservedFrontier state sample
 
 def confirmingCopies (state : Observe.State) (target : Observe.Target) :
     List (KeeperId × Observe.Sample) :=

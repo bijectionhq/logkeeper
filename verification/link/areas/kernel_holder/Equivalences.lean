@@ -37,7 +37,7 @@ theorem link_holder_chosen {Payload : Type} (state : Holder.State Payload) (inde
 theorem link_holder_barrier_ready {Payload : Type} (state : Holder.State Payload)
     (destination : Holder.Destination) :
     let lane := state.lanes destination.member.keeper
-    barrier_ready (acknowledgedLearner lane) state.issued.length ↔
+    barrier_ready (acknowledgedLearner lane) state.issued.length ∧ Holder.sendFloor state ≤ lane.floor ↔
       Holder.barrierReady state destination = true := by
   dsimp only
   unfold Holder.barrierReady
