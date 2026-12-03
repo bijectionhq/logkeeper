@@ -848,20 +848,19 @@ private def floorWaiting : Observe.State :=
 private def laterTrim : Model := ([1, 2] : List KeeperId).foldl (fun kernel keeper =>
   play kernel (request keeper (.trim (b 1) 1))) secondHead
 
-/-- Overlapping reads each confirm a majority. The first takes a later record
-cut, while the other takes the earlier cut with a higher trim floor. -/
+/-- The second read sees the trim and the later record cut on different
+copies. A majority at the older cut cannot complete that round. -/
 def incomparableHeadViews : Option (KeeperId × Observe.View) × Option (KeeperId × Observe.View) :=
   (Observe.result (readBy secondHead [0, 1] headReader), Observe.result (readBy laterTrim [1, 2] floorWaiting))
 
-theorem overlapping_heads_split_head_and_floor :
+theorem overlapping_heads_wait_for_joint_frontier :
     floorWaiting.phase = .confirming ⟨some (b 1), 2, 1⟩ ∧
     incomparableHeadViews =
-      (some (1, ⟨3, 2, 1, some 1, some .writer, false, false, 2⟩),
-       some (2, ⟨2, 1, 2, some 1, some .writer, false, false, 0⟩)) :=
+      (some (1, ⟨3, 2, 1, some 1, some .writer, false, false, 2⟩), none) :=
   ⟨rfl, rfl⟩
 
 private def jointFrontier (reader : Observe.State) : Option (KeeperId × Observe.View) :=
-  (Observe.result reader).filter fun (_, view) => coversConfirmationFrontier reader view
+  Observe.result reader
 
 private def combinedFrontier : Model :=
   play laterTrim (request 2 (.accept (b 1) 2 [.record 18] 3 2))
@@ -890,7 +889,7 @@ private def issuedRecordRun : Run :=
 
 private def trimWithDelayedReplies : Run :=
   let (holder, kernel) := issuedRecordRun
-  (holder, ([0, removed] : List KeeperId).foldl (fun kernel keeper =>
+  (holder.noteTrimDispatch 1, ([0, removed] : List KeeperId).foldl (fun kernel keeper =>
     play kernel (request keeper (.trim (b 1) 1))) kernel)
 
 private def moveRecordRun (before : Run) : Run × List (Holder.Effect Nat) :=
@@ -904,18 +903,18 @@ private def moveRecordRun (before : Run) : Run × List (Holder.Effect Nat) :=
   let advanced := ([learner, 0, 1] : List KeeperId).foldl driveRun chosen
   runHolder 1 advanced .finishMove
 
-/-- Waiting for the cut and floor from all confirming samples still allows
-an acknowledged floor to disappear from a new ensemble. -/
+/-- The outgoing floor can be observable while the Trim receipts are
+still in flight. Moving carries that floor into the new ensemble. -/
 def moveObservedFloors : List (Holder.Effect Nat) × Option (KeeperId × Observe.View) × Option (KeeperId × Observe.View) :=
   let (moved, effects) := moveRecordRun trimWithDelayedReplies
   let old := readBy trimWithDelayedReplies.2 [0, removed] headReader
   let new := readBy moved.2 [1, learner] (Observe.start genesis (links moved.1.issued) (.linearizable none) 1)
   (effects, jointFrontier old, jointFrontier new)
 
-theorem move_can_hide_published_floor :
+theorem move_carries_dispatched_trim_without_receipts :
     moveObservedFloors =
       ([.moveDone (.ok 1)], some (2, ⟨2, 1, 2, some 1, some .writer, false, false, 0⟩),
-        some (3, ⟨3, 1, 1, some 1, some .writer, false, false, 1⟩)) := rfl
+        some (3, ⟨3, 1, 2, some 1, some .writer, false, false, 0⟩)) := rfl
 
 /-- Accounting for the delivered trim quorum before moving carries the floor
 through learner admission and joint publication. -/

@@ -1992,10 +1992,10 @@ private def projectOverlappingHeads : Option History := do
 /-- Independently published head and floor bounds can be incompatible even
 when each individual read sees a committed cut and a publication majority. -/
 theorem overlapping_head_views_are_not_linearizable :
-    projectOverlappingHeads = some (overlappingHeadHistory headBeforeTrim shorterHeadAfterTrim) ∧
+    projectOverlappingHeads = none ∧
       ¬ Linearizable testLimits (overlappingHeadHistory headBeforeTrim shorterHeadAfterTrim) := by
   refine ⟨?_, enumerate_rejects (by decide)⟩
-  rw [projectOverlappingHeads, TraceCheck.Adoption.overlapping_heads_split_head_and_floor.2] <;> rfl
+  rw [projectOverlappingHeads, TraceCheck.Adoption.overlapping_heads_wait_for_joint_frontier.2] <;> rfl
 
 theorem overlapping_head_views_share_a_linearization_after_confirmation :
     Linearizable testLimits (overlappingHeadHistory headBeforeTrim headAfterTrim) := by
@@ -2021,10 +2021,10 @@ private def projectMoveObserved : Option History :=
 /-- Disjoint Head calls ordered around a move cannot return a decreasing
 floor, including when the preceding Trim returned Unavailable. -/
 theorem a_move_cannot_hide_a_confirmed_trim_in_the_contract :
-    projectMoveObserved = some (moveFloorHistory shorterHeadAfterTrim oneRecordUntrimmed) ∧
+    projectMoveObserved = some (moveFloorHistory shorterHeadAfterTrim shorterHeadAfterTrim) ∧
       ¬ Linearizable testLimits (moveFloorHistory shorterHeadAfterTrim oneRecordUntrimmed) := by
   refine ⟨?_, enumerate_rejects (by decide)⟩
-  rw [projectMoveObserved, TraceCheck.Adoption.move_can_hide_published_floor] <;> rfl
+  rw [projectMoveObserved, TraceCheck.Adoption.move_carries_dispatched_trim_without_receipts] <;> rfl
 
 theorem carrying_the_trim_floor_refines_the_observed_move :
     Linearizable testLimits (moveFloorHistory shorterHeadAfterTrim shorterHeadAfterTrim) := by

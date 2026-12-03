@@ -90,6 +90,7 @@ structure State (Payload : Type) where
   waiting : List (Ticket × Operation) := []
   nextRpc : Ticket := 0
   closed : Bool := false
+  dispatchedTrimFloor : Lsn := 1
 
 inductive Effect (Payload : Type) where
   | send (rpc : Ticket) (keeper : KeeperId) (request : KRequest Payload)
@@ -119,7 +120,8 @@ abbrev Transition (Payload : Type) := State Payload × List (Effect Payload)
 def ofSeed (genesis : Genesis) (ballot : Ballot) (seed : List (Entry Payload))
     (inheritedCut : Nat) (floor : Lsn) (guard : Guard := .none) : State Payload :=
   { genesis, ballot, guard, issued := seed, firstOwnLsn := (records seed).length + 1,
-    inheritedCut := min inheritedCut seed.length, sealCut := seed.length, floor }
+    inheritedCut := min inheritedCut seed.length, sealCut := seed.length, floor,
+    dispatchedTrimFloor := floor }
 
 def head (state : State Payload) : Lsn := (records state.issued).length
 
@@ -206,9 +208,18 @@ def recordIndex (issued : List (Entry Payload)) (lsn : Lsn) : Nat :=
   ((List.range issued.length).filter fun index => (issued[index]?.bind Entry.record?).isSome)[lsn - 1]?.getD
     issued.length
 
-/-- The first cut retaining enough leaves to establish the holder's floor. -/
+def sendFloor (state : State Payload) : Lsn :=
+  if state.moving = .idle then state.floor else max state.floor state.dispatchedTrimFloor
+
+theorem floor_le_sendFloor (state : State Payload) : state.floor ≤ sendFloor state := by
+  unfold sendFloor
+  split
+  · exact Nat.le_refl _
+  · exact Nat.le_max_left _ _
+
+/-- The first cut retaining enough leaves for the floor sent by this round. -/
 def floorCut (state : State Payload) : Nat :=
-  if state.floor ≤ 1 then 0 else recordIndex state.issued (state.floor - 1) + 1
+  if sendFloor state ≤ 1 then 0 else recordIndex state.issued (sendFloor state - 1) + 1
 
 private def admitSubmit (state : State Payload) (ticket : Ticket) (first : Lsn)
     (batch : List Payload) : State Payload :=
@@ -261,10 +272,19 @@ def proposeEnd (state : State Payload) (ticket : Ticket) (size : Lsn) : Transiti
 
 def barrierReady (state : State Payload) (destination : Destination) : Bool :=
   let lane := state.lanes destination.member.keeper
-  state.issued.length ≤ lane.acked && lane.vote == some .ok
+  state.issued.length ≤ lane.acked && lane.vote == some .ok && sendFloor state ≤ lane.floor
 
 def governing (state : State Payload) : Ensemble :=
   gov state.genesis state.issued state.issued.length
+
+def State.canDispatchTrim (state : State Payload) (keeper : KeeperId) (through : Lsn) : Bool :=
+  !state.closed && state.moving == .idle && state.ballot.tenure == .writer &&
+    through ≤ (cutOf state.issued (published state)).1 &&
+    (Outcome.keepers (governing state)).contains keeper
+
+/-- A dispatch can publish a floor even if its caller cancels or loses the reply. -/
+def State.noteTrimDispatch (state : State Payload) (through : Lsn) : State Payload :=
+  { state with dispatchedTrimFloor := max state.dispatchedTrimFloor (through + 1) }
 
 def rotatesSlot (state : State Payload) (destination : Destination) : Bool :=
   ((governing state)[destination.slot]?).any (fun (member, _) => member.keeper == destination.member.keeper)
@@ -365,16 +385,16 @@ def drive (state : State Payload) (keeper : KeeperId) (maxEntries : Nat) : Trans
     let stop := lane.acked + entries.length
     let cut := min stop (chosen state)
     let needsBarrierAck := catchingUp state.moving keeper && lane.vote != some .ok
-    if cut < floorCut state || (entries.isEmpty && cut ≤ lane.published && state.floor ≤ lane.floor &&
+    if cut < floorCut state || (entries.isEmpty && cut ≤ lane.published && sendFloor state ≤ lane.floor &&
         !needsBarrierAck && !needsResealAck state lane) then
       (state, [])
     else
       let rpc := state.nextRpc
-      let flight := ⟨lane.acked, stop, cut, state.floor⟩
+      let flight := ⟨lane.acked, stop, cut, sendFloor state⟩
       ({ state with
          nextRpc := rpc + 1
          lanes := Outcome.put state.lanes keeper { lane with flight := some (rpc, flight), vote := none } },
-       [.send rpc keeper (.accept state.ballot lane.acked entries cut state.floor)])
+       [.send rpc keeper (.accept state.ballot lane.acked entries cut (sendFloor state))])
 
 /-- Repair a missed promise only in an ordinary holder round with work pending.
 Renewal keeps the original ballot and guard and never runs as part of a move. -/
@@ -604,7 +624,8 @@ theorem barrier_has_accepted_prefix (state : State Payload) (destination : Desti
     (ready : barrierReady state destination = true) :
     state.issued.length ≤ (state.lanes destination.member.keeper).acked ∧
       (state.lanes destination.member.keeper).vote = some .ok := by
-  simpa [barrierReady] using ready
+  simp only [barrierReady, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ready
+  exact ready.1
 
 theorem move_waits_for_link_receipt (state : State Payload) (keeper : KeeperId)
     (index epoch size slot rosterAt : Nat) (member : Member) (zone : Zone)
@@ -617,7 +638,8 @@ theorem move_waits_for_link_receipt (state : State Payload) (keeper : KeeperId)
 theorem drive_carries_floor (state : State Payload) (keeper : KeeperId) (limit rpc : Nat)
     (target : KeeperId) (request : KRequest Payload)
     (sent : Effect.send rpc target request ∈ (drive state keeper limit).2) :
-    target = keeper ∧ ∃ first entries cut, request = .accept state.ballot first entries cut state.floor := by
+    target = keeper ∧ ∃ first entries cut,
+      request = .accept state.ballot first entries cut (sendFloor state) := by
   dsimp only [drive] at sent
   split at sent
   · simp at sent
@@ -659,9 +681,9 @@ theorem floor_lag_sends_empty_accept (state : State Payload) (keeper : KeeperId)
     (member : (Outcome.keepers (governing state)).contains keeper = true)
     (caughtUp : (state.lanes keeper).acked = state.issued.length)
     (floorCovered : floorCut state ≤ min state.issued.length (chosen state))
-    (lagging : (state.lanes keeper).floor < state.floor) :
+    (lagging : (state.lanes keeper).floor < sendFloor state) :
     (drive state keeper limit).2 = [.send state.nextRpc keeper
-      (.accept state.ballot state.issued.length [] (min state.issued.length (chosen state)) state.floor)] := by
+      (.accept state.ballot state.issued.length [] (min state.issued.length (chosen state)) (sendFloor state))] := by
   have canSend : participating state keeper = true := by
     simp only [participating, member, Bool.true_or]
   simp [drive, openHolder, idle, noPromiseInFlight, alreadyPromised, canSend, caughtUp,

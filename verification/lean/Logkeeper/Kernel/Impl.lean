@@ -79,11 +79,11 @@ theorem holder_record_index_cut (issued : List (Entry Payload)) (lsn : Lsn)
 
 theorem holder_floor_cut_covers_records (holder : Holder.State Payload) (cut : Nat)
     (inside : cut ≤ holder.issued.length) (pastFloor : Holder.floorCut holder ≤ cut) :
-    holder.floor ≤ (records (holder.issued.take cut)).length + 1 := by
-  by_cases initial : holder.floor ≤ 1
+    Holder.sendFloor holder ≤ (records (holder.issued.take cut)).length + 1 := by
+  by_cases initial : Holder.sendFloor holder ≤ 1
   · exact Nat.le_trans initial (Nat.succ_le_succ (Nat.zero_le _))
   · rw [Holder.floorCut, ite_eq_right initial] at pastFloor
-    let trimmed := holder.floor - 1
+    let trimmed := Holder.sendFloor holder - 1
     have positive : 0 < trimmed := Nat.sub_pos_of_lt (Nat.lt_of_not_ge initial)
     have enough : trimmed ≤ (records holder.issued).length := by
       apply Nat.le_of_not_gt
@@ -199,7 +199,7 @@ theorem holder_drive_can_send {g : Genesis} {s : System Payload} {holder : Holde
       have sliceAdmitted (run : Nat) :
           let entries := (holder.issued.drop start).take run
           CanSend g s ⟨.accept holder.ballot start entries
-            (min (start + entries.length) (Holder.chosen holder)) holder.floor, ctx⟩ := by
+            (min (start + entries.length) (Holder.chosen holder)) (Holder.sendFloor holder), ctx⟩ := by
         let entries := (holder.issued.drop start).take run
         simp only [CanSend, evidence.issued]
         have startsWithin : start ≤ holder.issued.length := evidence.bounds keeper
@@ -209,7 +209,7 @@ theorem holder_drive_can_send {g : Genesis} {s : System Payload} {holder : Holde
         have fits : min (start + entries.length) (Holder.chosen holder) ≤ holder.issued.length :=
           Nat.le_trans (Nat.min_le_left _ _) (by omega)
         obtain ⟨b, age, covered⟩ := holder_chosen_committed evidence fits (Nat.min_le_right _ _)
-        refine ⟨evidence.seeded, startsWithin, List.take_prefix _ _, fits, ⟨b, covered, age⟩, ?_, evidence.floor⟩
+        refine ⟨evidence.seeded, startsWithin, List.take_prefix _ _, fits, ⟨b, covered, age⟩, ?_, Nat.lt_of_lt_of_le evidence.floor (Holder.floor_le_sendFloor holder)⟩
         · by_cases zero : start = 0
           · exact Or.inl zero
           · exact Or.inr (by simpa only [start, Ctx.member, route] using
@@ -244,13 +244,13 @@ theorem holder_drive_peer_waited_for_learner {g : Genesis} {s : System Payload}
 theorem holder_drive_publishes_floor {g : Genesis} {s : System Payload}
     {holder : Holder.State Payload} (evidence : HolderEvidence g s holder)
     {keeper limit rpc start cut : Nat} {entries : List (Entry Payload)}
-    (sent : Holder.Effect.send rpc keeper (.accept holder.ballot start entries cut holder.floor) ∈
+    (sent : Holder.Effect.send rpc keeper (.accept holder.ballot start entries cut (Holder.sendFloor holder)) ∈
       (Holder.drive holder keeper limit).2) (ctx : Ctx) (route : ctx.keeper = keeper) :
-    holder.floor ≤ (records (holder.issued.take cut)).length + 1 := by
+    Holder.sendFloor holder ≤ (records (holder.issued.take cut)).length + 1 := by
   have admission := holder_drive_can_send evidence sent ctx route
   have fits : cut ≤ holder.issued.length := evidence.issued ▸ admission.2.2.2.1
   have published := (Holder.drive_respects_transfer_bounds holder keeper limit rpc start cut
-    holder.floor entries sent).1
+    (Holder.sendFloor holder) entries sent).1
   exact holder_floor_cut_covers_records holder cut fits published
 
 theorem holder_move_can_issue {g : Genesis} {s : System Payload}
@@ -3088,18 +3088,7 @@ theorem observe_reply_keeps_sample (reader : Observe.State) (rpc : Nat) (keeper 
     (pending : reader.slots keeper = some (.pending rpc)) :
     let event := Observe.Event.reply (Payload := Payload) rpc keeper (sample.onWire idle)
     Observe.samples (Observe.advance reader event).1 keeper = some sample := by
-  dsimp only [Observe.advance]
-  rw [ite_eq_right active]
-  change Observe.samples
-    (if reader.slots keeper ≠ some (.pending rpc) then _ else _) keeper = _
-  rw [ite_eq_right (not_not_intro pending)]
-  let accepted := {reader with slots := Outcome.put reader.slots keeper (some (.answered (.observed sample)))}
-  let names := namedEnsembles reader.genesis reader.known [sample.links]
-  change Observe.samples
-    (if names.any (fun ensemble => !(Observe.required reader).contains ensemble) then
-      {accepted with phase := .sampling, discovered := sample.links :: reader.discovered} else accepted)
-    keeper = some sample
-  split <;> simp [Observe.samples, accepted, Outcome.put]
+  exact Observe.observed_reply_keeps_sample reader rpc keeper sample idle active pending
 
 end Logkeeper.Kernel
 
@@ -3719,12 +3708,10 @@ def ImplState.expireInstallation (state : ImplState Payload) (actor : Nat) (mach
   let next := state.holderExpire actor machine.ballot holder rpc ctx
   next.recordSealEvent actor machine holder (.expired rpc ctx.keeper)
 
-/-- Creation, trim and departed-copy cleanup are sent by the outer driver.
-They use the same tagged transport and keeper step as proposer traffic. -/
+/-- Creation and departed-copy cleanup use the same tagged transport
+and keeper step as proposer traffic. -/
 inductive ShellSend (g : Genesis) (kernel : System Payload) : Message Payload → Prop
   | create (ctx : Ctx) : ShellSend g kernel ⟨.join g .create, ctx⟩
-  | trim (ctx : Ctx) (ballot : Ballot) (through : Lsn) :
-      ShellSend g kernel ⟨.trim ballot through, ctx⟩
   | discard (ctx : Ctx) (ballot : Ballot) (departed : CanSend g kernel ⟨.discard ballot, ctx⟩) :
       ShellSend g kernel ⟨.discard ballot, ctx⟩
 
@@ -3733,14 +3720,45 @@ private theorem ShellSend.admitted {g : Genesis} {kernel : System Payload} {mess
     (shell : ShellSend g kernel message) : CanSend g kernel message := by
   cases shell with
   | create => rfl
-  | trim => trivial
   | discard _ _ departed => exact departed
+
+def ImplState.holderTrimDispatch (state : ImplState Payload) (packet : TaggedRequest Payload)
+    (ballot : Ballot) (holder : Holder.State Payload) (through : Lsn) : ImplState Payload :=
+  {state.queue (some packet) with
+    holders := System.replace state.holders ballot (some (holder.noteTrimDispatch through))}
+
+private theorem holder_trim_dispatch_refines {g : Genesis} {state : ImplState Payload}
+    (safe : Inv g state) (packet : TaggedRequest Payload) (ballot : Ballot)
+    (holder : Holder.State Payload) (through : Lsn)
+    (present : state.holders ballot = some holder) (request : packet.message.request = .trim ballot through) :
+    let after := state.holderTrimDispatch packet ballot holder through
+    Inv g after ∧ Steps g (abs state) (abs after) := by
+  have admitted : CanSend g state.kernel packet.message := by
+    change CanSend g state.kernel ⟨packet.message.request, packet.message.context⟩
+    rw [request]
+    trivial
+  obtain ⟨queued, path⟩ := queue_refines safe (some packet) (fun made same => Option.some.inj same ▸ admitted)
+  refine ⟨⟨queued.reachable, queued.transport, ?_, queued.writers⟩, path⟩
+  intro selected next installed
+  by_cases same : selected = ballot
+  · subst selected
+    have exactHolder : holder.noteTrimDispatch through = next := Option.some.inj
+      (by simpa only [ImplState.holderTrimDispatch, System.replace, ite_true] using installed)
+    subst next
+    exact (queued.holders ballot holder present).local (.ofLanes rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _))
+  · exact queued.holders selected next
+      (by simpa only [ImplState.holderTrimDispatch, ImplState.queue, System.replace, ite_eq_right same] using installed)
 
 inductive ImplNext (g : Genesis) : ImplState Payload → ImplState Payload → Prop
   | network {state} (event : NetworkEvent Payload) (pending : event.enabled state) :
       ImplNext g state (state.networkStep event)
   | shellSend {state} (packet : TaggedRequest Payload) (shell : ShellSend g state.kernel packet.message) :
       ImplNext g state (state.queue (some packet))
+  | holderTrimDispatch {state} (packet : TaggedRequest Payload) (b : Ballot)
+      (holder : Holder.State Payload) (through : Lsn) (present : state.holders b = some holder)
+      (request : packet.message.request = .trim b through)
+      (enabled : holder.canDispatchTrim packet.message.context.keeper through = true) :
+      ImplNext g state (state.holderTrimDispatch packet b holder through)
   | beginObserve {state} (actor : Nat) (known : List Link) (mode : Observe.Mode) (retries : Nat)
       (vacant : state.observers actor = none) (verified : KnownChain g state.kernel known) :
       ImplNext g state (state.beginObserve actor g known mode retries)
@@ -3883,6 +3901,8 @@ theorem impl_refines {g : Genesis} {state after : ImplState Payload}
   | network event pending => exact impl_network_refines safe event pending
   | shellSend packet shell =>
       exact queue_refines safe (some packet) (fun made same => Option.some.inj same ▸ shell.admitted)
+  | holderTrimDispatch packet b holder through present request _ =>
+      exact holder_trim_dispatch_refines safe packet b holder through present request
   | beginObserve =>
       exact ⟨⟨safe.reachable, safe.transport, safe.holders, safe.writers⟩, .refl _⟩
   | beginSeal _ _ _ _ _ _ _ _ discipline =>

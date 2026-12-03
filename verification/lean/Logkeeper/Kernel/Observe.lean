@@ -64,6 +64,8 @@ structure State where
   contacted : List KeeperId := []
   slots : KeeperId → Option Slot := fun _ => none
   nextRpc : Nat := 0
+  observedCut : Nat := 0
+  observedFloor : Lsn := 1
 
 inductive Result where
   | ok (source : KeeperId) (view : View)
@@ -90,7 +92,8 @@ abbrev Transition (Payload : Type) := State × List (Effect Payload)
 variable {Payload : Type}
 
 def start (genesis : Genesis) (known : List Link) (mode : Mode) (retries : Nat) : State :=
-  { genesis, known, mode, retries }
+  { genesis, known, mode, retries,
+    observedCut := (known.getLast?.map (fun link => link.at + known.length)).getD 0 }
 
 def required (state : State) : List Ensemble :=
   namedEnsembles state.genesis state.known state.discovered
@@ -175,8 +178,12 @@ def publicationMajority (state : State) (ballot : Option Ballot) (sample : Sampl
   Outcome.majority (committedEnsemble state sample) (fun keeper =>
     (samples state keeper).any (confirmable state ⟨ballot, sample.cut, sample.floor⟩))
 
+def coversObservedFrontier (state : State) (sample : Sample) : Bool :=
+  state.observedCut ≤ sample.cut && state.observedFloor ≤ sample.floor
+
 private def publishable (state : State) (target : Target) (sample : Sample) : Bool :=
-  confirmable state target sample && publicationMajority state target.ballot sample
+  confirmable state target sample && publicationMajority state target.ballot sample &&
+    coversObservedFrontier state sample
 
 def confirmed (state : State) (caller : Option Ballot) (target : Target) : Option (KeeperId × View) := do
   if !observedQuorums state then none else do
@@ -206,6 +213,21 @@ private def contact (state : State) (keeper : KeeperId) : Transition Payload :=
       nextRpc := rpc + 1 }
     (next, [.send rpc keeper (.observe ballot state.known.length)])
 
+private def noteObservation (state : State) (sample : Sample) : State :=
+  match state.mode with
+  | .linearizable _ =>
+    if usable state sample then
+      { state with
+        observedCut := max state.observedCut sample.cut
+        observedFloor := max state.observedFloor sample.floor }
+    else state
+  | .acknowledged => state
+
+private theorem noteObservation_slots (state : State) (sample : Sample) :
+    (noteObservation state sample).slots = state.slots := by
+  cases mode : state.mode <;> simp only [noteObservation, mode]
+  split <;> rfl
+
 private def receive (state : State) (rpc : Nat) (keeper : KeeperId)
     (reply : Option (KReply Payload)) : State :=
   if state.slots keeper ≠ some (.pending rpc) then state else
@@ -217,6 +239,7 @@ private def receive (state : State) (rpc : Nat) (keeper : KeeperId)
     match answer with
     | .refused _ => next
     | .observed sample =>
+      let next := noteObservation next sample
       let found := namedEnsembles state.genesis state.known [sample.links]
       if found.any (fun ensemble => !(required state).contains ensemble) then
         { next with phase := .sampling, discovered := sample.links :: state.discovered }
@@ -266,6 +289,28 @@ def advance (state : State) (event : Event Payload) : Transition Payload :=
     | .expired rpc keeper => (receive state rpc keeper (none : Option (KReply Payload)), [])
     | .evaluate => evaluate state
     | .exhaust => settle state .unavailable
+
+theorem observed_reply_keeps_sample (state : State) (rpc : Nat) (keeper : KeeperId)
+    (sample : Sample) (idle : Nat) (active : state.phase ≠ .done)
+    (pending : state.slots keeper = some (.pending rpc)) :
+    let reply : KReply Payload := .observed sample.len sample.cut sample.floor sample.promised sample.synced
+      sample.ended sample.retainedBytes idle sample.links
+    samples (advance state (.reply rpc keeper reply)).1 keeper = some sample := by
+  dsimp only [advance]
+  rw [ite_eq_right active]
+  change samples (if state.slots keeper ≠ some (.pending rpc) then _ else _) keeper = _
+  rw [ite_eq_right (not_not_intro pending)]
+  let accepted := noteObservation
+    {state with slots := Outcome.put state.slots keeper (some (.answered (.observed sample)))} sample
+  let names := namedEnsembles state.genesis state.known [sample.links]
+  change samples
+    (if names.any (fun ensemble => !(required state).contains ensemble) then
+      {accepted with phase := .sampling, discovered := sample.links :: state.discovered} else accepted)
+    keeper = some sample
+  have retained : samples accepted keeper = some sample := by
+    unfold samples
+    simp [accepted, noteObservation_slots, Outcome.put]
+  split <;> exact retained
 
 def Step (before : State) (event : Event Payload) (after : State) (effects : List (Effect Payload)) : Prop :=
   advance before event = (after, effects)
@@ -326,7 +371,7 @@ theorem confirmation_needs_publication (state : State) (caller : Option Ballot) 
       obtain ⟨rfl, rfl⟩ := observed
       have published := found.2.2
       simp only [publishable, confirmable, Bool.and_eq_true, decide_eq_true_eq] at published
-      exact ⟨quorate, sample, found.2.1, published.1.1.2, published.1.2, published.2⟩
+      exact ⟨quorate, sample, found.2.1, published.1.1.1.2, published.1.1.2, published.1.2⟩
 
 theorem contact_is_read_only (state : State) (keeper target : KeeperId) (rpc : Nat)
     (request : KRequest Payload) (send : Effect.send rpc target request ∈ (contact state keeper).2) :

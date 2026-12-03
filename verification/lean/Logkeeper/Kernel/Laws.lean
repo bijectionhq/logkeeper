@@ -3450,7 +3450,8 @@ theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
   unfold Observe.confirmed at confirmed
   split at confirmed
   · contradiction
-  · let eligible := fun s => Observe.confirmable state target s && Observe.publicationMajority state target.ballot s
+  · let eligible := fun s => Observe.confirmable state target s &&
+      Observe.publicationMajority state target.ballot s && Observe.coversObservedFrontier state s
     let candidates := observedCandidates state eligible
     let ranked := fun (a b : KeeperId × Observe.Sample) =>
       a.2.floor < b.2.floor || (a.2.floor == b.2.floor && a.2.cut < b.2.cut)
@@ -3460,7 +3461,7 @@ theorem confirmed_origin {state : Observe.State} {caller : Option Ballot}
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
     have picked := Outcome.bestBy_mem selected
     obtain ⟨fromSample, admitted, _⟩ := candidate_sample picked
-    have confirms := Bool.and_eq_true_iff.mp admitted
+    have confirms := Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp admitted).1
     exact ⟨sample, fromSample, rfl, confirms.1, confirms.2⟩
 
 /-- The machine emits a successful result only from the active observation
@@ -3485,7 +3486,7 @@ theorem observe_completion_uses_result {Payload : Type} (state : Observe.State) 
       first
       | cases completed
       | cases state with
-        | mk genesis known mode retries phase discovered contacted slots nextRpc =>
+        | mk genesis known mode retries phase discovered contacted slots nextRpc observedCut observedFloor =>
             cases retries <;> cases completed
 
 theorem observe_completion_confirms {Payload : Type} {sampling reader : Observe.State} {caller : Option Ballot}
