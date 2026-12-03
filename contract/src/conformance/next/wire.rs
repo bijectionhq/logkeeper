@@ -1,10 +1,16 @@
-//! Version 1 JSONL exporter. Strings in this format are fixed operation names;
-//! all history payloads, positions and identities are integer fields.
+//! Version 2 JSONL exporter. Strings in this format are fixed operation names;
+//! all history payloads, positions and identities are integer fields. Byte
+//! strings (genesis bytes, node keys, scope names) are arrays of integers.
+//!
+//! Version 2 follows the endgame contract: `create` carries the canonical
+//! genesis bytes (limits, scopes and durability come from them), a session
+//! carries its node key and certificate scope, `extend` is an operation, and
+//! a view reports the tenure's writer key and the archive cut.
 
-use super::history::{Call, Op};
+use super::history::{Call, Op, limits_of};
 use crate::{
-    next::{Guard, JournalError, Mode, Result, StreamId, Tenure},
-    spec::{Limits, Mut, Obs, Value},
+    next::{Guard, JournalError, Mode, Result, Scope, StreamId, Tenure},
+    spec::{Mut, Obs, Value},
 };
 use std::{
     env,
@@ -46,10 +52,35 @@ fn bytes(out: &mut String, payload: &[u8]) {
     comma_separated(out, payload, |out, byte| write!(out, "{byte}").unwrap());
 }
 
+fn scope(out: &mut String, scope: &Scope) {
+    out.push_str("{\"cell\":");
+    bytes(out, scope.cell.as_str().as_bytes());
+    out.push_str(",\"pool\":");
+    bytes(out, scope.pool.as_str().as_bytes());
+    out.push('}');
+}
+
 fn operation(out: &mut String, op: &Op) -> fmt::Result {
     match op {
-        Op::Mutation(Mut::Create(stream)) => {
-            write!(out, "{{\"kind\":\"create\",\"stream\":{}}}", stream.0)
+        Op::Mutation(Mut::Create(genesis)) => {
+            write!(
+                out,
+                "{{\"kind\":\"create\",\"stream\":{},\"genesis\":",
+                genesis.stream_id().0
+            )?;
+            bytes(out, &genesis.bytes());
+            out.write_char('}')
+        }
+        Op::Mutation(Mut::Extend(epoch, to)) => {
+            write!(
+                out,
+                "{{\"kind\":\"extend\",\"epoch\":{},\"journal\":{},\"writer_scope\":",
+                epoch.0, to.journal.0
+            )?;
+            scope(out, &to.writer_scope);
+            out.push_str(",\"reader_scope\":");
+            scope(out, &to.reader_scope);
+            out.write_char('}')
         }
         Op::Mutation(Mut::Seal(epoch, guard)) => match guard {
             Guard::None => write!(out, "{{\"kind\":\"seal\",\"epoch\":{}}}", epoch.0),
@@ -100,17 +131,25 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
         Ok(Value::Unit) => out.write_str("{\"kind\":\"unit\"}"),
         Ok(Value::Position(lsn)) => write!(out, "{{\"kind\":\"position\",\"lsn\":{}}}", lsn.0),
         Ok(Value::Stream(stream)) => write!(out, "{{\"kind\":\"stream\",\"stream\":{}}}", stream.0),
-        Ok(Value::View(v)) => write!(
-            out,
-            "{{\"kind\":\"view\",\"head\":{},\"floor\":{},\"epoch\":{},\"tenure\":{},\"mine\":{},\"ended\":{},\"retained_bytes\":{}}}",
-            v.head.0,
-            v.floor.0,
-            Optional(v.epoch.map(|epoch| epoch.0)),
-            Optional(v.tenure.map(tenure)),
-            v.mine,
-            v.ended,
-            Optional(v.retained_bytes),
-        ),
+        Ok(Value::View(v)) => {
+            write!(
+                out,
+                "{{\"kind\":\"view\",\"head\":{},\"floor\":{},\"epoch\":{},\"tenure\":{},\"mine\":{},\"ended\":{},\"retained_bytes\":{},\"archived\":{},\"writer\":",
+                v.head.0,
+                v.floor.0,
+                Optional(v.epoch.map(|epoch| epoch.0)),
+                Optional(v.tenure.map(tenure)),
+                v.mine,
+                v.ended,
+                Optional(v.retained_bytes),
+                v.archived.0,
+            )?;
+            match &v.writer {
+                Some(key) => bytes(out, key),
+                None => out.push_str("null"),
+            }
+            out.write_char('}')
+        }
         Ok(Value::Page(page)) => {
             write!(
                 out,
@@ -156,7 +195,8 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
     }
 }
 
-pub fn export_jsonl(stream: StreamId, calls: &[Call], limits: Limits, verdict: bool) -> String {
+pub fn export_jsonl(stream: StreamId, calls: &[Call], verdict: bool) -> String {
+    let limits = limits_of(calls);
     // Definite calls have response deadlines. An uncertain effect may appear later.
     // The original event endpoints determine which placements are admissible.
     let mut replay_order: Vec<_> = calls.iter().collect();
@@ -165,16 +205,24 @@ pub fn export_jsonl(stream: StreamId, calls: &[Call], limits: Limits, verdict: b
     let mut out = String::new();
     write!(
         &mut out,
-        "{{\"version\":1,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
+        "{{\"version\":2,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
         stream.0, limits.max_record_bytes, limits.max_append_bytes, limits.quota_bytes,
     ).unwrap();
     comma_separated(&mut out, &replay_order, |out, call| {
         write!(
             out,
-            "{{\"session\":{{\"proposal\":{},\"tenure\":{},\"authorized\":{}}},\"invocation\":{},\"response\":{},\"op\":",
-            call.session.proposal, tenure(call.tenure), call.session.may_write,
-            call.invocation, call.response,
+            "{{\"session\":{{\"proposal\":{},\"tenure\":{},\"key\":",
+            call.session.proposal, tenure(call.tenure),
         ).unwrap();
+        bytes(out, &call.session.key);
+        out.push_str(",\"scope\":");
+        scope(out, &call.session.scope);
+        write!(
+            out,
+            "}},\"invocation\":{},\"response\":{},\"op\":",
+            call.invocation, call.response,
+        )
+        .unwrap();
         operation(out, &call.op).unwrap();
         out.push_str(",\"result\":");
         response(out, &call.result).unwrap();
@@ -184,12 +232,12 @@ pub fn export_jsonl(stream: StreamId, calls: &[Call], limits: Limits, verdict: b
     out
 }
 
-pub(super) fn export(name: &str, stream: StreamId, calls: &[Call], limits: Limits, verdict: bool) {
+pub(super) fn export(name: &str, stream: StreamId, calls: &[Call], verdict: bool) {
     let Some(path) = env::var_os("LOGKEEPER_CONTRACT_HISTORIES") else {
         return;
     };
     let write = || -> io::Result<()> {
-        let line = export_jsonl(stream, calls, limits, verdict);
+        let line = export_jsonl(stream, calls, verdict);
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.lock()?;
         file.write_all(line.as_bytes())
@@ -200,15 +248,12 @@ pub(super) fn export(name: &str, stream: StreamId, calls: &[Call], limits: Limit
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::Session;
+    use crate::conformance::next::session;
 
     #[test]
     fn exports_definite_calls_by_response_before_uncertain_calls() {
         let call = |invocation, response, error| Call {
-            session: Session {
-                proposal: 1,
-                may_write: false,
-            },
+            session: session(0),
             tenure: Tenure::Writer,
             op: Obs::Head(Mode::Acknowledged).into(),
             invocation,
@@ -221,7 +266,7 @@ mod tests {
             call(0, 4, JournalError::Corrupted),
             call(6, 8, JournalError::NotFound),
         ];
-        let row = export_jsonl(StreamId(1), &calls, Limits::default(), true);
+        let row = export_jsonl(StreamId(1), &calls, true);
         let intervals: Vec<_> = row
             .split("\"invocation\":")
             .skip(1)

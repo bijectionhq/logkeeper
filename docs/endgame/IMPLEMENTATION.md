@@ -117,11 +117,13 @@ pub trait Journal: Reader {
 }
 ```
 
-Reference journals: `MemoryJournal::handle(caller: KeyDigest)`,
-`reader(caller)`, `handle_without_write(caller)`; `extend` checks the seal
-and returns the head (one segment per log); `View.writer = None`,
-`View.archived = head`. Conformance fixtures:
-`conformance::next::{fixture_genesis(nonce, limits), fixture_key(index)}`.
+Reference journals: `MemoryJournal::handle(key: KeyDigest, scope: Scope)`
+and `reader(key, scope)`; limits come from each log's root genesis
+(`Limits::of(&GenesisSpec)`); `extend` goes through the model's
+`Mut::Extend` and returns the boundary head (one segment per log);
+`View.writer` is the sealing key, `View.archived = head`. `FileJournal`
+format `JKREFN02`. Conformance fixtures: `conformance::next::{fixture_genesis,
+fixture_scope, fixture_reader_scope, fixture_key}`; JSONL histories are v2.
 
 ### 1.2 Kernel values (`history/src/kernel/types.rs`, re-exported by `history::kernel`)
 
@@ -199,7 +201,7 @@ Admission summary (I4, I5):
 | Request | Admitted when |
 | --- | --- |
 | `Join{g}` | `g.admits_create(caller)`: `Node` in `g.writer_scope` or `g.prev.writer_scope`; `Pool` of `g.journal` |
-| `Promise{b}` | `g.admits_claim(caller, b)`: `b.identity == caller.key`; Writer: `Node` in `writer_scope`, or in `prev.writer_scope` with `b.epoch == epoch_floor`; Custody: `Pool` of `g.journal`. Then `b.epoch >= g.epoch_floor()` (`FloorAdmits`) |
+| `Promise{b}` | `g.admits_claim(caller, b)`: `b.identity == caller.key`; Writer: `Node` in `writer_scope`, or in `prev.writer_scope` with `b.epoch == epoch_floor`, or `Pool` of `g.journal` inside `g.writer_scope` (the pool writes its own journal log, whose writer scope is the anchor's: the pool's scope); Custody: `Pool` of `g.journal`. Then `b.epoch >= g.epoch_floor()` (`FloorAdmits`) |
 | `Accept`, `Trim` | `caller.key == σ.promised.identity` and the ballot equals `σ.promised` |
 | `Fetch`, `Observe`, `Read`, `Chain`, `Leaves`, `Path` | `g.admits_read(caller)`, or a ballot from the promised key |
 | `RaiseCreateFloor` | `Pool` of this keeper's journal |
@@ -430,6 +432,13 @@ pub struct NodeIdentity { /* certificate chain + private key */ }
 impl NodeIdentity { pub fn load(cert: &Path, key: &Path) -> io::Result<Self>; pub fn key_digest(&self) -> KeyDigest; }
 pub fn caller(peer: &CertificateDer<'_>) -> Result<Caller, CallerError>;          // §2.5
 pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn kwire::Transport>;
+pub trait Discovery: Send + Sync { fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>>; }
+pub struct DnsDiscovery;      // new(domain): <uuid>.<domain>:5448
+pub struct StaticDiscovery;   // parse("uuid@host:port,...")
+pub fn environment_discovery() -> io::Result<Arc<dyn Discovery>>;   // $LOGKEEPER_KEEPERS, else $LOGKEEPER_DISCOVERY
+pub struct Config { keeper, listen, metrics_listen, identity, data, zone, journal, certificate,
+                    private_key, ca, history_keys, reserve_bytes, sync_mode,
+                    archive: Option<ArchiveSection { bucket, period_secs, follower_delay_ms }> }
 
 // keeper kernel (pure)
 pub fn step(...);                                              // signature unchanged, Ctx per §1.3
@@ -441,13 +450,22 @@ pub fn forget_segment_admits(s: &Sigma, log: &impl LogView, create_floor: Lsn, f
     //   ∧ archived ≥ base + size ∧ (End ∨ successor_on_chain) ∧ hint_above) ∨ orphaned)
 
 // keeper shell, called by the in-keeper archive driver (lane C)
-pub trait SegmentSource {   // read-only view of committed state for uploads and confirmation
-    fn committed(&self, stream: StreamId) -> Option<CommittedView>;   // genesis, base, cut, floor, links, terminal
+pub trait SegmentSource: Send + Sync {   // read-only view of committed state for uploads and confirmation
+    fn committed(&self, stream: StreamId) -> Option<CommittedView>;   // archive::CommittedView (lane C's type)
     fn leaves(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<Leaf>>;
     fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Bytes)>>;
     fn certificate(&self, stream: StreamId, through: Lsn) -> Option<Certificate>;
+    fn streams(&self) -> Vec<StreamId>;
 }
-pub fn apply_maintenance(&self, action: Maintenance) -> io::Result<()>;   // WAL then σ
+impl KernelKeeper {
+    pub async fn source(&self) -> Result<Snapshot, TransportError>;          // impl SegmentSource
+    pub async fn apply_maintenance(&self, action: Maintenance, facts: ForgetFacts)
+        -> Result<kwire::Reply, TransportError>;                            // kernel admits, WAL, then σ
+    pub async fn next_scheduled_forget(&self) -> Option<StreamId>;
+}
+pub struct ArchiveDriver { pub period: Duration, pub peer_timeout: Duration }
+impl ArchiveDriver { pub async fn run(self, KernelKeeper, Arc<Archive>, peers: Arc<dyn Transport>, CancellationToken) -> io::Result<()>; }
+// Ctx also carries `stream` (extend_ok needs the segment's own id).
 ```
 
 ### 4.3 B → C, D, commands (`crate::stream::writer`, `crate::stream::proposer`)
@@ -468,6 +486,15 @@ impl Keepers {
 pub fn successor_genesis(tail: &Genesis, tail_id: StreamId, at: Lsn, epoch: u64, members: Ensemble,
                          roster_at: Lsn, journal: JournalId, writer_scope: Scope, reader_scope: Scope,
                          nonce: u128) -> Genesis;   // satisfies extend_ok by construction
+impl Keepers {
+    pub fn open(journal: JournalId, network: Network) -> Keepers;      // Network { transport, store, anchors }
+    pub async fn roster(&self) -> io::Result<(Lsn, Vec<RosterEntry>)>;
+    pub async fn change_roster(&self, record: RosterRecord) -> io::Result<Lsn>;   // idempotent, on its journal log
+}
+impl Network {
+    pub async fn from_environment(identity: NodeIdentity) -> io::Result<Network>;
+    pub async fn over(transport: Arc<dyn Transport>) -> io::Result<Network>;      // + $LOGKEEPER_ARCHIVE_BUCKET, $LOGKEEPER_ANCHORS
+}
 ```
 
 ### 4.4 C → A, B (`crate::stream::archive`)
@@ -491,22 +518,56 @@ impl Archive {
     pub async fn root(&self, log: StreamId) -> io::Result<Option<Genesis>>;
     pub async fn hints(&self, log: StreamId) -> io::Result<Vec<(Lsn, Genesis)>>;          // descending base
     pub async fn create_hint(&self, log: StreamId, segment: &Genesis) -> io::Result<()>;
-    pub async fn run_uploads(&self, source: &dyn SegmentSource) -> io::Result<Vec<(StreamId, Lsn)>>; // confirmed cuts
+    pub async fn run_uploads(&self, source: &(dyn SegmentSource + Sync), segments: &[StreamId])
+        -> io::Result<Vec<(StreamId, Lsn)>>;                                // confirmed cuts
     pub async fn confirmed(&self, segment: StreamId) -> Lsn;
-    pub async fn terminal(&self, log: StreamId, segment: StreamId) -> io::Result<Option<VerifiedTerminal>>; // AR5
+    pub fn archived_terminal(&self, segment: StreamId) -> bool;
+    pub async fn hint_above(&self, log: StreamId, end: Lsn) -> io::Result<Option<(Lsn, StreamId)>>;
+    pub async fn terminal(&self, log: StreamId, segment: &Genesis) -> io::Result<Option<VerifiedTerminal>>; // AR5
+    pub async fn archived_through(&self, log: StreamId, ascending: &[Genesis]) -> io::Result<Lsn>;
     pub async fn collect(&self, log: StreamId, floor: Lsn) -> io::Result<()>;
+    pub async fn collect_segment(&self, log: StreamId, segment: StreamId, floor: Lsn) -> io::Result<()>;
 }
+pub const ARCHIVE_BUCKET_ENV: &str = "LOGKEEPER_ARCHIVE_BUCKET";
+pub async fn bucket_store(bucket: &str) -> io::Result<Arc<dyn ObjectStore>>;           // S3Store (feature s3)
+pub async fn environment_store() -> io::Result<Option<Arc<dyn ObjectStore>>>;
+// The writer's hint cache (`writer/hints.rs`) is an adapter over `Archive::reader`.
 ```
 
 ### 4.5 D → A, B (`crate::stream::placement`, `crate::stream::repair`)
 
 ```rust
-pub fn place<'a>(roster: impl IntoIterator<Item = &'a Enrolled>, key: StreamId, n: u8, exclude: &[KeeperId]) -> Option<Ensemble>;
-pub enum Due { Silent(KeeperId), NotFound(KeeperId), Retired(KeeperId), Rekeyed(KeeperId), Overloaded(KeeperId) }
-pub fn due(tail: &Genesis, status: &SegmentStatus) -> Option<Due>;
+// crate::stream::placement (pure). Roster entries are attest::RosterEntry
+// (what VerifiedChain::roster_at yields); the legacy Enrolled is not used.
+pub const fn zone_cap(n: u8) -> u8;                         // n / 2: 1 for DATA_VOTERS, 2 for ANCHOR_VOTERS
+pub fn place<'a>(roster: impl IntoIterator<Item = &'a RosterEntry>, log: StreamId, n: u8, exclude: &[KeeperId]) -> Option<Ensemble>;
+    // rendezvous on H(log‖zone), H(log‖keeper); spread first, then stack, ≤ zone_cap(n) per zone; domain_ok checked
+pub fn next_ensemble<'a>(roster: impl IntoIterator<Item = &'a RosterEntry>, log: StreamId, tail: &Genesis,
+                         status: &SegmentStatus, exclude: &[KeeperId]) -> Option<Ensemble>;
+    // keeps every non-due member, refreshes a rekeyed key in place, replaces all due members at once
+pub enum MemberStatus { Healthy, Silent { for_ms: u64 }, NotFound, Retired, Rekeyed, Overloaded }
+pub struct SegmentStatus { pub members: Vec<MemberStatus> /* tail.members order */, pub silent_after_ms: u64 }
+impl SegmentStatus { pub fn assess<'a>(tail, roster, observed: Fn(KeeperId) -> Option<bool>, silent_for_ms: Fn(KeeperId) -> u64,
+                                        overloaded: &BTreeSet<KeeperId>, silent_after_ms: u64) -> SegmentStatus; }
+pub enum Due { NotFound(KeeperId), Silent(KeeperId), Retired(KeeperId), Rekeyed(KeeperId), Overloaded(KeeperId) }
+pub fn due(tail: &Genesis, status: &SegmentStatus) -> Option<Due>;           // most severe first
+pub fn dues(tail: &Genesis, status: &SegmentStatus) -> Vec<Due>;
+pub fn can_extend(n: u8, status: &SegmentStatus) -> bool;                   // a majority still usable
+pub enum HostedState { Absent, Gone, Live { forgettable: bool } }
 pub fn drained(hosted: impl IntoIterator<Item = HostedState>) -> bool;
-pub async fn run_pool_manager(journal: JournalId, identity: NodeIdentity, ...) -> io::Result<()>;   // custodian + drain
+
+// crate::stream::repair (pure decisions in repair::plan; shells custodian, pool, fleet)
+pub use daemon::{Config, USAGE /* "logkeeper pool --config FILE" */, command, run_pool_manager};
+pub async fn run_pool_manager(config: &Config, stop: CancellationToken) -> io::Result<()>;   // pool manager + custodian
 ```
+
+Lane D relies on, beyond §4.2 and §4.3: `Keepers::roster(&self) -> io::Result<(Lsn, Vec<RosterEntry>)>`
+(the verified current roster and its end position), `Keepers::change_roster(&self, RosterRecord) -> io::Result<Lsn>`
+(idempotent `Enroll`/`Retire` append, returning the record's position), `journal::kernel::enrolled(&dyn Transport,
+KeeperId) -> io::Result<RosterEntry>` (possession check; `InvalidData`/`PermissionDenied` are definite) from lane B;
+`transport::DnsDiscovery::new(domain: String)` implementing `Discovery` (`<uuid>.<domain>:5448`) from lane A; and
+the CLI verbs `logkeeper pool --config FILE` and `logkeeper journal init --journal HEX --voters N --keepers
+UUID@HOST:PORT,... --certificate PEM --private-key PEM --ca PEM --out FILE` in `src/main.rs` (lane B).
 
 ---
 
@@ -527,3 +588,127 @@ pub async fn run_pool_manager(journal: JournalId, identity: NodeIdentity, ...) -
 3. **B1** chain seal, `StartExtend`, virtual session, `create` with I2; **A2** forget execution and uploader driver over C.
 4. **D2** custodian and pool manager over B's API; deploy.
 5. **All:** delete what §5 lists, then the final verification pass (build, tests, Lean, Verus, TLA).
+
+---
+
+## 7. Status (2026-12-03, integration of lanes A to E)
+
+Nothing below has been built, tested or proved: the owner deferred every
+build, test, Lean, Verus and TLA run to the final verification pass.
+
+### 7.1 Landed
+
+- **E** history and contract: segment genesis and link v2 encodings
+  (`Extend` carries the successor genesis), `authority.rs` restated (virtual
+  prefix, terminal links, `extend_ok`, `named_segments`, `on_chain`,
+  `orphaned`), per-segment verifier with `AnchorSet`, `chain_link_ok`,
+  `frontier_root`, `verify_stamps_any`; contract model with `Extend`,
+  scope-based sessions, limits from the root genesis, JSONL v2. Legacy
+  chain, opening, grant and proof modules deleted.
+- **A** keeper: `step` over segments (Join/Promise/Accept with
+  `create_floor`, scope admission, `FloorAdmits`, `Extend` via `valid_next`),
+  `Maintenance` WAL entries (`ForgetLeaves`, `ForgetSegment`,
+  `RaiseCreateFloor`), forgotten prefix in image, checkpoint (`LKIDX007`) and
+  ledger (leaves-v7), in-keeper `ArchiveDriver`, mTLS `Caller` extraction,
+  `NodeIdentity`, discovery and the keeper server. Legacy keeper, wire,
+  codec, mux, timed originals, simulations and their tests deleted.
+- **B** proposer and writer: `Holder` `StartExtend` (H1, H2), single-segment
+  seal and observe machines, `chain_seal`/`chain_observe` from witnessed
+  hints, `Keepers` virtual session implementing `journal_contract::Journal`
+  (create with I2 and I7, extend, trim per segment, `Durability::Archived`
+  waits, backward navigation), the journal operator. Legacy writer,
+  reconfigure, move and proof CLI deleted.
+- **C** archive: `ObjectStore` (memory, S3 create-only), content-named slices,
+  uploader with byte confirmation, root and hints, verifying reader
+  (`archived_through`, `terminal`, `locate_from_archive`), collector.
+- **D** placement, pool and deploy: `place`/`next_ensemble`/`due`/`drained`
+  under the zone cap, pure pool and custody plans, event-driven custodian,
+  pool manager shell, `CommandFleet`; deploy moved to per-zone Auto Scaling
+  pools, Cloud Map discovery, archive bucket, pool service.
+- **Integration** (this commit):
+  - `archive::{environment_store, bucket_store, ARCHIVE_BUCKET_ENV}` added
+    (async); `Network::from_environment` is async and `Network::over(transport)`
+    shares one transport between the pool manager and its session.
+  - `writer/hints.rs` is an adapter over `Archive::reader` (one naming and
+    verification path; the session's archive cut is `archived_through`).
+  - `Keepers::change_roster(RosterRecord)` (and `change_roster_of`) added for
+    the pool manager; the operator delegates to it.
+  - Writer admission on a journal's own log: a `Pool` caller of `g.journal`
+    inside `g.writer_scope` may claim a Writer tenure (keeper `claim_admits`,
+    its Verus spec, and `Genesis::admits_claim`), so the pool manager can
+    append roster records. The anchor's scope is the bootstrap certificate's.
+  - The writer's placement watch uses `placement::{due, next_ensemble}` (keep
+    healthy members, replace every due one at once); the proposer-local `due`
+    is gone.
+  - The keeper archive driver uses `Archive::hint_above` and runs
+    `collect_segment` (records retention) each pass.
+  - CLI: `logkeeper keeper --config`, `logkeeper pool --config`,
+    `logkeeper journal init --journal --voters --keepers --certificate
+    --private-key --ca --out`, `journal kernel enroll|rotate|retire|end`.
+    `keeper inspect|verify`, `repair`, `dev` and the legacy TLS client
+    (`ClientTransport`) are deleted.
+  - Deleted: `src/stream/{clock,timed}.rs`, the legacy test harness
+    (`testing/{cluster,clock,faults,pki,selftest}.rs`, `testing/next/**`),
+    `tests/{cli,testing_harness,keeper_wal_corruption}.rs`; `testing` keeps
+    `dst` and a `FaultJournal` that also faults `extend`. Kwire round-trip
+    fixtures, `tests/journal_cli.rs` bootstrap tests and the history
+    differential fixture are restated for the new types.
+  - Deploy: `keeper.sh` writes the keeper's `transport::Config` exactly
+    (identity and data under the instance store, archive bucket, discovery
+    env), the timed-original clock profile is gone; the pool task gets its
+    anchor, a CA path, the archive bucket and the IAM to read them.
+  - `writer` and the journal operator are gated on feature `stream`.
+
+### 7.2 Remaining
+
+1. **Pool manager and custodian merge** into one reconciler under the
+   unified primitive design (SPEC revision 3). `repair::plan` keeps every
+   decision pure so the merge composes the two plans.
+2. **Test harness** over `Keepers`, the pool manager and an in-memory
+   archive: the successor of `testing::Cluster` (loopback TLS, faults,
+   `logkeeper dev`), contract conformance against Logkeeper (c7 now extends
+   in place), keeper simulations, and the `stream-measure` example
+   (unregistered in `Cargo.toml`; `verification/measure/{main,cluster,workload}.rs`
+   still use the legacy transport).
+3. **Verification restatement**: Verus `stream_checkpoint` (`life_row_tag`
+   now accepts 0, 2, 3), `stream_repair` (over `place`, `next_ensemble`,
+   `drained`; it still includes the deleted `repair/decide.rs` and
+   `placement::kernel`), the kernel specs (`spec_in_scope`,
+   `spec_journal_pool`, the new pool Writer arm), the Lean JSON oracle behind
+   `history/tests/differential.rs` (still v1: genesis creator, `Reconfigure`),
+   and TLA.
+4. **Operator wipe and inspection** for the next-path store (the legacy
+   `offline` module was deleted with the legacy WAL).
+5. **Stamp clock mount** in the production keeper (`NodeOutputs::stamp`
+   returns `None`; the timed-original mount was legacy-only).
+6. **I2 with I7**: an `s₀` pinned by the root object whose members answer
+   `Expired` cannot be re-placed; the root object needs a successor rule.
+7. **AR5 in the session**: walks trust witnessed hints and self-certifying
+   ids; the verified-terminal walk and anchor binding of archived terminals
+   (`verify_successor`/`chain_link_ok`) are not wired into `chain.rs`.
+8. **Roster snapshot**: `journal_roster` folds the journal log from its
+   start (cached 1 s).
+9. **Writer-side overload**: the custodian cannot move hot segments
+   (`Active`); a writer-visible `Due::Overloaded` is not implemented.
+10. **Docs**: `docs/operator-guide.md`, `docs/endgame/README.md` and
+    `verification/wave/{gates.py,CENSUS.md,evidence/*}` still describe deleted
+    deploy files, CLI verbs and tests.
+11. **Cargo.lock** lacks `aws-config` and `aws-sdk-s3` (a `--locked` build
+    fails until it is regenerated).
+
+### 7.3 Known compile risks
+
+- `Cargo.lock` must be regenerated; `s3.rs` assumes a recent `aws-sdk-s3`
+  v1 (`if_none_match`, `start_after`, `config::http::HttpResponse`).
+- `contract/src/spec.rs` (`model`) was rewritten in full mid-session.
+- `Snapshot` must be `Sync` for `run_uploads(&source, ..)`; its `Image`
+  contents were not checked for interior `!Sync` types.
+- Keeper `engine.rs` test modules (`tests`, `crash_tests`) and other
+  in-file `#[cfg(test)]` modules were not reviewed against the new
+  `KernelKeeperConfig`, `load_images` and image shapes.
+- Verus-only code paths (`cfg(verus_keep_ghost)`) in `authority.rs`,
+  `kernel.rs` and `plan.rs` were not type-checked.
+- Signatures were reconciled by name and arity from the lane reports and a
+  repository-wide import scan; argument types inside lane-internal call
+  sites (proposer driver, holder, uploader, kernel shell) are unverified.
+

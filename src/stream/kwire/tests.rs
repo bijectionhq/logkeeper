@@ -4,11 +4,14 @@ use bytes::Bytes;
 use journal_history::{
     JournalId, KeeperId, LinkIndex, Lsn, Share, StreamId,
     attest::{Certificate, Committed, Leaf, Link as HistoryLink, RosterEntry, stamp::Stamp},
-    kernel::{Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, Tenure},
+    kernel::{
+        Ballot, CellId, Durability, Entry, Genesis, Guard, Link, LinkKind, Member, Params, PoolId,
+        Prev, Scope, Tenure,
+    },
 };
 
 use super::{
-    Certified, CertifiedLink, CopyStatus, JoinRole, KReply, KRequest, ListedStream, Record,
+    Certified, CertifiedLink, CopyStatus, KReply, KRequest, ListedStream, Record,
     Refusal, Reply, Request,
     codec::{
         decode_reply, decode_request, decode_wal_request, encode_reply, encode_request,
@@ -29,10 +32,16 @@ const MEMBER: Member = Member {
     key: [0x22; 32],
 };
 
+fn scope(name: &str) -> Scope {
+    Scope {
+        cell: CellId::new(format!("cell-{name}")).unwrap(),
+        pool: PoolId::new(format!("pool-{name}")).unwrap(),
+    }
+}
+
 fn genesis() -> Genesis {
     Genesis {
         journal: JournalId(1),
-        creator: BALLOT.identity,
         nonce: 8,
         roster_at: Lsn(4),
         params: Params {
@@ -53,6 +62,42 @@ fn genesis() -> Genesis {
                 )
             })
             .collect(),
+        base: Lsn(0),
+        prev: None,
+        writer_scope: scope("w"),
+        reader_scope: scope("r"),
+        durability: Durability::Quorum,
+    }
+}
+
+/// A successor of [`genesis`] at `at`, as an `Extend` names it.
+fn successor(at: Lsn) -> Genesis {
+    let tail = genesis();
+    Genesis {
+        nonce: 9,
+        base: at,
+        prev: Some(Prev {
+            log: StreamId(0x77),
+            stream: STREAM,
+            base: at,
+            epoch_floor: BALLOT.epoch,
+            ensemble: tail.members.clone(),
+            writer_scope: tail.writer_scope.clone(),
+        }),
+        members: tail
+            .members
+            .iter()
+            .map(|(member, zone)| {
+                (
+                    Member {
+                        keeper: KeeperId(member.keeper.0 + 3),
+                        ..MEMBER
+                    },
+                    zone.clone(),
+                )
+            })
+            .collect(),
+        ..tail
     }
 }
 
@@ -62,11 +107,8 @@ fn links() -> Vec<Link> {
             proposal: BALLOT.proposal,
             tenure: BALLOT.tenure,
         },
-        LinkKind::Reconfigure {
-            slot: 2,
-            member: MEMBER,
-            zone: "zone-μ".into(),
-            roster_at: Lsn(9),
+        LinkKind::Extend {
+            next: Box::new(successor(Lsn(5))),
         },
         LinkKind::End,
     ]
@@ -140,13 +182,9 @@ fn requests() -> Vec<Request> {
     entries.push(Entry::Record(Record::Payload(Bytes::new())));
     entries.extend(links().into_iter().map(Entry::Link));
     let kernel = [
+        KRequest::Join { genesis: genesis() },
         KRequest::Join {
-            genesis: genesis(),
-            role: JoinRole::Create,
-        },
-        KRequest::Join {
-            genesis: genesis(),
-            role: JoinRole::Learn,
+            genesis: successor(Lsn(5)),
         },
         KRequest::Promise {
             b: Ballot {
@@ -180,7 +218,6 @@ fn requests() -> Vec<Request> {
             b: Some(BALLOT),
             after_link: LinkIndex(2),
         },
-        KRequest::Discard { b: BALLOT },
     ];
     let mut requests: Vec<_> = kernel
         .into_iter()
@@ -226,6 +263,9 @@ fn requests() -> Vec<Request> {
             at: Lsn(8),
             size: Lsn(10),
         },
+        Request::RaiseCreateFloor { to: Lsn(0) },
+        Request::RaiseCreateFloor { to: Lsn(42) },
+        Request::Forget { stream: STREAM },
     ]);
     requests
 }
@@ -252,7 +292,7 @@ fn replies() -> Vec<Reply> {
         KReply::Active { quiet_ms: 10_000 },
         KReply::Unauthorized,
         KReply::NotMember,
-        KReply::Departed,
+        KReply::Expired,
         KReply::Gone,
         KReply::Conflict { cut: 3 },
         KReply::InvalidLink,
@@ -275,6 +315,7 @@ fn replies() -> Vec<Reply> {
                 retained_bytes: 10,
                 idle_ms: 13,
                 links: links(),
+                committed_links: 2,
             },
             shares: vec![certificate()],
         },
@@ -286,7 +327,7 @@ fn replies() -> Vec<Reply> {
             signature: [0xff; 64],
         }),
         Reply::Listed(
-            [CopyStatus::Live, CopyStatus::Departed, CopyStatus::Gone]
+            [CopyStatus::Live, CopyStatus::Gone]
                 .into_iter()
                 .enumerate()
                 .map(|(i, status)| ListedStream {
@@ -322,6 +363,13 @@ fn replies() -> Vec<Reply> {
         Reply::Path {
             leaf,
             path: vec![[5; 32]],
+        },
+        Reply::Floor {
+            create_floor: Lsn(42),
+        },
+        Reply::Forgot {
+            leaves_through: Lsn(7),
+            segment: true,
         },
         Reply::Refused(Refusal::NotFound),
         Reply::Refused(Refusal::Unauthorized),
@@ -529,91 +577,6 @@ fn encoder_rejects_an_oversized_frame_before_copying_the_payload() {
             .kind(),
         ErrorKind::InvalidData,
     );
-}
-
-#[test]
-fn kernel_config_distinguishes_authenticated_transport_roles() {
-    use crate::stream::transport::{IdentityClass, KernelConfig, identity_id};
-    use journal_history::Identity;
-    use rcgen::{CertificateParams, KeyPair, SanType};
-    use tokio_rustls::rustls::pki_types::CertificateDer;
-
-    fn certificate(uri: &str) -> CertificateDer<'static> {
-        let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::default();
-        params.subject_alt_names = vec![SanType::URI(uri.try_into().unwrap())];
-        params.self_signed(&key).unwrap().der().clone()
-    }
-
-    const CLIENT: &str = "urn:logkeeper:client:client";
-    const WRITER: &str = "urn:logkeeper:client:writer";
-    const REPAIRER: &str = "urn:logkeeper:client:repairer";
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("keeper.json");
-    let mut json = serde_json::json!({
-        "keeper": "00000000-0000-0000-0000-000000000001",
-        "listen": "127.0.0.1:8000",
-        "data": "data",
-        "zone": "zone-1",
-        "tls": {"certificate": "cert", "private_key": "key", "ca": "ca"},
-        "clients": [CLIENT, WRITER],
-        "writers": [WRITER],
-        "repairers": [REPAIRER],
-        "limits": {
-            "stream_quota_bytes": 100,
-            "max_record_bytes": 32,
-            "round_bytes_per_stream": 64,
-            "round_requests": 1,
-        },
-        "history": {"keys": ["history-key"]},
-    });
-
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-    let config = KernelConfig::read(&path).unwrap();
-    for (uri, class) in [
-        (CLIENT, IdentityClass::Client),
-        (WRITER, IdentityClass::Writer),
-        (REPAIRER, IdentityClass::Repairer),
-    ] {
-        let expected = (identity_id(&Identity::from(uri)), class);
-        let original = certificate(uri);
-        let renewed = certificate(uri);
-        assert_ne!(original, renewed);
-        assert_eq!(config.authenticate(&original).unwrap(), expected);
-        assert_eq!(config.authenticate(&renewed).unwrap(), expected);
-    }
-    assert_eq!(
-        config
-            .authenticate(&certificate("urn:logkeeper:client:other"))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::PermissionDenied,
-    );
-    assert_ne!(
-        identity_id(&Identity::from(WRITER)),
-        identity_id(&Identity::from(REPAIRER)),
-    );
-
-    json["repairers"] = serde_json::json!([WRITER]);
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-    assert!(KernelConfig::read(&path).is_err());
-
-    json.as_object_mut().unwrap().remove("repairers");
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-    let config = KernelConfig::read(&path).unwrap();
-    assert!(config.repairers.is_empty());
-    assert_eq!(
-        config
-            .authenticate(&certificate(REPAIRER))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::PermissionDenied,
-    );
-
-    json["unknown"] = serde_json::json!(true);
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-    assert!(KernelConfig::read(&path).is_err());
 }
 
 #[tokio::test]

@@ -247,6 +247,35 @@ pub fn verify_stamps(
     )
 }
 
+/// TM4: accepts the stamps if they verify as `f + 1` distinct members of
+/// **any** verified ensemble of a journal in the region's anchor set (annex 2
+/// §2.12). A fresh challenge per use and A-keys(f) forever make retired
+/// members and old ensembles harmless, so pool scaling, journal extends and
+/// key rotation never invalidate a correct stamp. With no verified ensemble
+/// the act refuses (EG20.3).
+#[cfg(not(verus_keep_ghost))]
+pub fn verify_stamps_any<'a>(
+    ensembles: impl IntoIterator<Item = &'a VerifiedChain>,
+    anchors: &crate::attest::AnchorSet,
+    challenge: &Digest,
+    stamps: &[Stamp],
+) -> Result<VerifiedStamps, ProofError> {
+    let mut refusal = ProofError::Certificate;
+    for chain in ensembles {
+        let anchored = anchors
+            .get(chain.journal())
+            .is_some_and(|anchor| chain.verified_against(anchor));
+        if !anchored {
+            continue;
+        }
+        match verify_stamps(chain, challenge, stamps) {
+            Ok(verified) => return Ok(verified),
+            Err(error) => refusal = error,
+        }
+    }
+    Err(refusal)
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
     pub(crate) open spec fn bounds_of(stamp: Stamp) -> MemberBound {

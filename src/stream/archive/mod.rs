@@ -1,0 +1,208 @@
+//! The archive tier (annex 2 §2.7, README §B.4, SPEC §5.5, CONTRACT §6;
+//! `docs/endgame/IMPLEMENTATION.md` §2.6 and §4.4).
+//!
+//! Object storage is Logkeeper's cold tier, never on the commit path:
+//!
+//! - **Uploader** (`uploader.rs`, run inside a keeper by lane A's driver).
+//!   Any segment member uploads committed, certified slices create-only
+//!   under content-named keys, then **confirms** them by comparing the
+//!   archived content with its own committed bytes (EA3′, X1: no signature
+//!   check in the keeper). The confirmed cut per segment is monotone and
+//!   feeds `ForgetFacts::{archived, archived_terminal}`. A member of a
+//!   successor segment creates the segment's create-only hint once it holds
+//!   a committed entry (J5).
+//! - **Hints and root** (`hint.rs`). `root` decides the log's first segment
+//!   create-only (I2); `hints/<base>-<seg>` are listed in descending base by
+//!   the chain walker. Hints are untrusted: the walker witnesses them.
+//! - **Reader** (`reader.rs`, for repair, restore, forgetting and the
+//!   session's archive cut). It trusts no archive byte: slices verify by
+//!   content tag, link chaining, Merkle root and a `Committed` certificate
+//!   under the segment's members (AR1); terminals verify as AR5
+//!   (`VerifiedTerminal`, `locate_from_archive`).
+//! - **Collector** (`collector.rs`). The retention law: `records` slices go
+//!   once wholly below the log floor; hints once a later hint is below the
+//!   floor; leaves, terminals and the root stay with the log (G10).
+
+mod collector;
+mod frontier;
+mod hint;
+mod names;
+mod object;
+mod plan;
+mod reader;
+#[cfg(feature = "s3")]
+mod s3;
+mod store;
+mod uploader;
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use journal_history::{KeeperId, Lsn, StreamId};
+use parking_lot::Mutex;
+
+pub use names::{
+    SliceKind, SliceName, content_tag, hint_name, log_prefix, root_name, segment_prefix,
+    slice_name, terminal_name,
+};
+pub use plan::{
+    CommittedView, MAX_SLICE_BYTES, MAX_SLICE_RECORDS, SegmentCut, effective_rank, envelopes,
+    log_cut, may_upload, recover_point, upload_rank,
+};
+pub use reader::{Located, VerifiedSnapshot, VerifiedTerminal};
+#[cfg(feature = "s3")]
+pub use s3::S3Store;
+pub use store::{MemoryStore, ObjectStore, Put};
+
+use reader::Cursor;
+
+/// Archive tuning. Liveness only: no value here affects what is confirmed.
+#[derive(Clone, Debug)]
+pub struct ArchiveConfig {
+    /// A member of rendezvous rank `r` uploads a slice once `r` of these
+    /// have passed without the slice appearing (the follower rule).
+    pub follower_delay: Duration,
+    /// Segments processed concurrently by one `run_uploads` pass.
+    pub parallel: usize,
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            follower_delay: Duration::from_secs(2),
+            parallel: 16,
+        }
+    }
+}
+
+/// One region's archive: the object store plus this process's monotone
+/// confirmation state. A keeper builds it with [`Archive::keeper`]; a
+/// session, repairer or restorer with [`Archive::reader`].
+pub struct Archive {
+    store: Arc<dyn ObjectStore>,
+    keeper: Option<KeeperId>,
+    config: ArchiveConfig,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Keeper side, per hosted segment.
+    uploads: HashMap<StreamId, Upload>,
+    /// Reader side: verified progress per segment.
+    cursors: HashMap<StreamId, Cursor>,
+    /// Reader side: the monotone archive cut per virtual log.
+    log_cuts: HashMap<StreamId, Lsn>,
+}
+
+#[derive(Clone, Debug)]
+struct Upload {
+    /// Confirmed by byte comparison: leaves, links and records above the
+    /// floor over `(base, confirmed]` are on object storage. Monotone.
+    confirmed: Lsn,
+    /// The terminal object (and so every link) is confirmed.
+    terminal: bool,
+    /// This segment's hint object exists.
+    hinted: bool,
+    /// The slice start this member is waiting on as a follower, and since when.
+    waiting: Option<(Lsn, Instant)>,
+    /// `records` slices ending below this were collected.
+    collected: Lsn,
+}
+
+impl Archive {
+    /// An archive run by keeper `keeper`: uploads, confirms and collects.
+    pub fn keeper(store: Arc<dyn ObjectStore>, keeper: KeeperId, config: ArchiveConfig) -> Self {
+        Self {
+            store,
+            keeper: Some(keeper),
+            config,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// A read-only archive: hints, root, verified reads and archive cuts.
+    pub fn reader(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store,
+            keeper: None,
+            config: ArchiveConfig::default(),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    /// This keeper's confirmed archive cut of `segment` (`ForgetFacts::archived`).
+    /// `Lsn(0)` before the first confirmation pass; never decreases.
+    pub async fn confirmed(&self, segment: StreamId) -> Lsn {
+        self.state
+            .lock()
+            .uploads
+            .get(&segment)
+            .map_or(Lsn(0), |upload| upload.confirmed)
+    }
+
+    /// Whether this keeper confirmed `segment`'s links, leaves and terminal
+    /// (`ForgetFacts::archived_terminal`).
+    pub fn archived_terminal(&self, segment: StreamId) -> bool {
+        self.state
+            .lock()
+            .uploads
+            .get(&segment)
+            .is_some_and(|upload| upload.terminal)
+    }
+
+    /// Drops local state for a segment this keeper forgot.
+    pub fn forget(&self, segment: StreamId) {
+        let mut state = self.state.lock();
+        state.uploads.remove(&segment);
+        state.cursors.remove(&segment);
+    }
+
+    fn me(&self) -> io::Result<KeeperId> {
+        self.keeper
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "read-only archive"))
+    }
+}
+
+/// Environment variable naming the region's archive bucket
+/// (`logkeeper-archive-<region>`). The region and credentials are the
+/// ambient AWS configuration.
+pub const ARCHIVE_BUCKET_ENV: &str = "LOGKEEPER_ARCHIVE_BUCKET";
+
+/// The object store for `bucket`.
+#[cfg(feature = "s3")]
+pub async fn bucket_store(bucket: &str) -> io::Result<Arc<dyn ObjectStore>> {
+    Ok(Arc::new(S3Store::from_env(bucket.to_owned()).await))
+}
+
+/// The object store for `bucket`.
+#[cfg(not(feature = "s3"))]
+pub async fn bucket_store(_bucket: &str) -> io::Result<Arc<dyn ObjectStore>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this build has no object-store client (feature `s3`)",
+    ))
+}
+
+/// The deployment's archive store, from [`ARCHIVE_BUCKET_ENV`], or `None`
+/// when the deployment has no archive tier.
+pub async fn environment_store() -> io::Result<Option<Arc<dyn ObjectStore>>> {
+    match std::env::var(ARCHIVE_BUCKET_ENV) {
+        Ok(bucket) if !bucket.is_empty() => Ok(Some(bucket_store(&bucket).await?)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LOGKEEPER_ARCHIVE_BUCKET is not UTF-8",
+        )),
+    }
+}
+
+pub(crate) fn invalid(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}

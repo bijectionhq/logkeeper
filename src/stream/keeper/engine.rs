@@ -15,10 +15,11 @@ use super::{
     wal::{Delivery, Round, WalIo},
     wal_replay::Entry06,
 };
-use crate::stream::{
-    codec::invalid,
-    wire::{KeeperId, StreamId},
-};
+use journal_history::{KeeperId, StreamId};
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
 
 pub(super) struct Engine {
     pub wal: WalIo,
@@ -496,10 +497,10 @@ mod crash_tests {
     }
 }
 
-#[cfg(not(feature = "testing"))]
-pub(crate) use kernel_path::{Caller, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs};
-#[cfg(feature = "testing")]
-pub use kernel_path::{Caller, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs};
+pub use kernel_path::{
+    Caller, CommittedView, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs, SegmentSource,
+    Snapshot,
+};
 
 mod kernel_path {
     use std::{
@@ -510,10 +511,11 @@ mod kernel_path {
         time::Duration,
     };
 
+    use bytes::Bytes;
     use journal_history::{
-        Digest, KeeperId, Lsn, Signer, StreamId,
+        Digest, JournalId, KeeperId, Lsn, Signer, StreamId,
         attest::{Certificate, Leaf, RosterEntry, merkle, stamp::Stamp},
-        kernel::{Entry, LinkKind},
+        kernel::{Entry, ForgetFacts, Genesis, Link, LinkKind, Maintenance},
         merkle::Frontier,
     };
     use tokio::{
@@ -522,9 +524,8 @@ mod kernel_path {
         time::{Instant, sleep_until},
     };
 
-    use super::Engine;
+    use super::{Engine, invalid};
     use crate::stream::{
-        codec::invalid,
         keeper::{
             attest::{self, HistoryKeyring, RoundShare},
             checkpoint::{load_images, snapshot_bytes, snapshot_images},
@@ -532,9 +533,9 @@ mod kernel_path {
             ledger::{LeafCoverage, LeafFill, Ledger06, may_discard},
             life::Image,
             plan::{
-                AfterSync, KernelPlan, RoundInput, Work, apply_replayed, chain_source, live_image,
-                node_reply, path_source, pending_leaf_budget, plan_round, read_source,
-                reserve_admits, run_plan,
+                AfterSync, KernelPlan, LedgerForget, RoundInput, Work, apply_replayed,
+                chain_source, live_image, node_reply, path_source, pending_leaf_budget,
+                plan_round, read_source, readable_image, reserve_admits, run_plan,
             },
             round::authenticated::Shares,
             sigma::{ActivityImage, Images, record_leaf},
@@ -553,10 +554,16 @@ mod kernel_path {
     const CHECKPOINT_SEGMENTS: u64 = 4;
     const CHECKPOINT_METADATA_BYTES: u64 = 16 * 1024;
     const READ_DATA_BYTES: usize = 60 * 1024 * 1024;
+    /// Segments whose forgetting a `Forget` request scheduled, waiting for
+    /// the archive driver.
+    const SCHEDULED_FORGETS: usize = 4096;
 
     pub struct KernelKeeperConfig {
         pub keeper: KeeperId,
         pub key: [u8; 32],
+        /// The journal whose roster enrolled this keeper. Its pool manager
+        /// may raise `create_floor` and request forgetting.
+        pub journal: JournalId,
         pub reserve_bytes: u64,
     }
 
@@ -619,9 +626,111 @@ mod kernel_path {
         }
     }
 
+    /// The committed state of one live segment, for archive uploads and
+    /// confirmation (IMPLEMENTATION §4.2). Lane C defines its shape; this
+    /// keeper fills it. Positions are virtual.
+    pub use crate::stream::archive::CommittedView;
+
+    /// Read-only view of committed state for uploads and confirmation.
+    pub trait SegmentSource: Send + Sync {
+        fn committed(&self, stream: StreamId) -> Option<CommittedView>;
+        /// Committed leaves of records in `(from, to]`, retained ones only.
+        fn leaves(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<Leaf>>;
+        /// Committed record bodies in `(from, to]` that are at or above the floor.
+        fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Bytes)>>;
+        /// The stored certificate covering `through`, if any.
+        fn certificate(&self, stream: StreamId, through: Lsn) -> Option<Certificate>;
+        /// Every segment the snapshot holds.
+        fn streams(&self) -> Vec<StreamId>;
+    }
+
+    /// A point-in-time copy of the keeper's live images.
+    pub struct Snapshot {
+        images: HashMap<StreamId, Image>,
+    }
+
+    impl SegmentSource for Snapshot {
+        fn committed(&self, stream: StreamId) -> Option<CommittedView> {
+            let image = self.images.get(&stream)?;
+            let Life::Live(state) = &image.meta else {
+                return None;
+            };
+            let links = image.committed_links().cloned().collect::<Vec<_>>();
+            let terminal = links
+                .iter()
+                .find(|link| matches!(link.kind, LinkKind::Extend { .. } | LinkKind::End))
+                .cloned();
+            let certified = image
+                .store
+                .certified
+                .head()
+                .map_or(state.genesis.base, |head| Lsn(head.statement.size));
+            Some(CommittedView {
+                genesis: state.genesis.clone(),
+                base: state.genesis.base,
+                cut: image.committed_cut().0,
+                floor: state.floor,
+                forgotten: image.first_position(),
+                certified,
+                links,
+                terminal,
+            })
+        }
+
+        fn leaves(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<Leaf>> {
+            let image = self
+                .images
+                .get(&stream)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such segment"))?;
+            if from < image.first_position() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "leaves below the forgotten prefix",
+                ));
+            }
+            Ok(image
+                .committed_records()
+                .filter(|(at, _, _)| *at > from && *at <= to)
+                .map(|(_, _, record)| Leaf {
+                    payload_sha256: record_leaf(record),
+                })
+                .collect())
+        }
+
+        fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Bytes)>> {
+            let image = self
+                .images
+                .get(&stream)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such segment"))?;
+            let mut records = Vec::new();
+            for (at, index, record) in image.committed_records() {
+                if at <= from || at > to {
+                    continue;
+                }
+                if matches!(record, Record::Payload(_)) {
+                    if let Some(payload) = image.payload(index)? {
+                        records.push((at, payload));
+                    }
+                }
+            }
+            Ok(records)
+        }
+
+        fn certificate(&self, stream: StreamId, through: Lsn) -> Option<Certificate> {
+            let head = self.images.get(&stream)?.store.certified.head()?.clone();
+            (head.statement.size >= through.0).then_some(head)
+        }
+
+        fn streams(&self) -> Vec<StreamId> {
+            self.images.keys().copied().collect()
+        }
+    }
+
     #[derive(Clone)]
     pub struct KernelKeeper {
         work: mpsc::Sender<Work>,
+        snapshots: mpsc::Sender<oneshot::Sender<Snapshot>>,
+        scheduled: Arc<tokio::sync::Mutex<mpsc::Receiver<StreamId>>>,
     }
 
     impl KernelKeeper {
@@ -711,15 +820,16 @@ mod kernel_path {
             keeper: KeeperId,
             stream: StreamId,
         ) -> io::Result<()> {
-            let (mut storage, mut images) = Engine::open(
+            let (mut storage, mut recovered) = Engine::open(
                 identity,
                 data,
                 keeper,
                 StoreMount::Reopen,
                 load_images,
-                |images, stream, entry| apply_replayed(keeper, images, stream, entry),
+                |state, stream, entry| apply_replayed(keeper, state, stream, entry),
             )
             .await?;
+            let (images, create_floor) = &mut recovered;
             let store = &mut images
                 .get_mut(&stream)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such stored stream"))?
@@ -735,8 +845,9 @@ mod kernel_path {
                 share.signature[0] ^= 0x80;
             }
             store.forge_head(proof);
+            let create_floor = *create_floor;
             storage
-                .checkpoint(|rows| snapshot_images(&images, rows))
+                .checkpoint(|rows| snapshot_images(images, create_floor, rows))
                 .await
         }
 
@@ -757,9 +868,9 @@ mod kernel_path {
                 }
                 wal
             };
-            let (mut storage, mut images) =
-                Engine::recover(wal, data, load_images, |images, stream, entry| {
-                    apply_replayed(config.keeper, images, stream, entry)
+            let (mut storage, (mut images, mut create_floor)) =
+                Engine::recover(wal, data, load_images, |state, stream, entry| {
+                    apply_replayed(config.keeper, state, stream, entry)
                 })
                 .await?;
             let ledger = Ledger06::open(data)?;
@@ -785,10 +896,11 @@ mod kernel_path {
             if !lost.is_empty() {
                 let plan = plan_round(
                     &mut images,
+                    &mut create_floor,
                     &mut activity,
                     lost,
                     round_input(&config, 0, 0),
-                    |_, _| unreachable!(),
+                    |_, _, _| unreachable!(),
                 )?;
                 execute_plan(
                     &mut storage,
@@ -809,6 +921,8 @@ mod kernel_path {
                 }
             }
             let (work, incoming) = mpsc::channel(WORK_QUEUE);
+            let (snapshots, snapshot_requests) = mpsc::channel(8);
+            let (schedule_forget, scheduled) = mpsc::channel(SCHEDULED_FORGETS);
             let engine = Runtime {
                 config,
                 clock,
@@ -816,21 +930,31 @@ mod kernel_path {
                 ledger,
                 outputs,
                 images,
+                create_floor,
                 activity,
                 cache,
                 inline_plans: false,
+                snapshot_requests,
+                schedule_forget,
+            };
+            let keeper = Self {
+                work,
+                snapshots,
+                scheduled: Arc::new(tokio::sync::Mutex::new(scheduled)),
             };
             #[cfg(feature = "testing")]
             if schedule.is_some() {
                 let mut engine = engine;
                 engine.inline_plans = true;
-                return Ok((Self { work }, tokio::spawn(engine.run(incoming))));
+                return Ok((keeper, tokio::spawn(engine.run(incoming))));
             }
             let handle = tokio::runtime::Handle::current();
             let join = tokio::task::spawn_blocking(move || handle.block_on(engine.run(incoming)));
-            Ok((Self { work }, join))
+            Ok((keeper, join))
         }
 
+        /// Decide one request from an authenticated caller. The transport
+        /// derives `caller` from the mTLS peer certificate (I5).
         pub async fn call(
             &self,
             caller: Caller,
@@ -856,6 +980,42 @@ mod kernel_path {
                 .await
                 .map_err(|_| TransportError::Unreachable)
         }
+
+        /// A copy of the committed state, for the archive driver.
+        pub async fn source(&self) -> Result<Snapshot, TransportError> {
+            let (response, receive) = oneshot::channel();
+            self.snapshots
+                .send(response)
+                .await
+                .map_err(|_| TransportError::Unreachable)?;
+            receive.await.map_err(|_| TransportError::Unreachable)
+        }
+
+        /// Apply a keeper action outside `step`: WAL first, then `σ`. The
+        /// kernel re-checks admissibility (`forget_*_admits`) against the
+        /// current image with `facts`, which the driver gathered itself (I8).
+        /// The reply is `Forgot` with what the copy holds afterwards.
+        pub async fn apply_maintenance(
+            &self,
+            action: Maintenance,
+            facts: ForgetFacts,
+        ) -> Result<Reply, TransportError> {
+            let (response, receive) = oneshot::channel();
+            self.work
+                .send(Work::Maintain {
+                    action,
+                    facts,
+                    response: Some(response),
+                })
+                .await
+                .map_err(|_| TransportError::Unreachable)?;
+            receive.await.map_err(|_| TransportError::Unreachable)
+        }
+
+        /// The next segment a `Forget` request scheduled for checking.
+        pub async fn next_scheduled_forget(&self) -> Option<StreamId> {
+            self.scheduled.lock().await.recv().await
+        }
     }
 
     #[derive(Default)]
@@ -872,9 +1032,12 @@ mod kernel_path {
         ledger: Ledger06,
         outputs: Arc<dyn Outputs>,
         images: Images,
+        create_floor: Lsn,
         activity: ActivityImage,
         cache: Cache,
         inline_plans: bool,
+        snapshot_requests: mpsc::Receiver<oneshot::Sender<Snapshot>>,
+        schedule_forget: mpsc::Sender<StreamId>,
     }
 
     struct WaitingRead {
@@ -895,11 +1058,25 @@ mod kernel_path {
     }
 
     impl Runtime {
+        fn snapshot(&self) -> Snapshot {
+            Snapshot {
+                images: self
+                    .images
+                    .iter()
+                    .filter(|(_, image)| matches!(image.meta, Life::Live(_)))
+                    .map(|(&stream, image)| (stream, image.clone()))
+                    .collect(),
+            }
+        }
+
         async fn run(mut self, mut incoming: mpsc::Receiver<Work>) -> io::Result<()> {
             let mut waiting = Vec::<WaitingRead>::new();
             let mut batch = Vec::with_capacity(MAX_ROUND_WORK);
             let mut newly_received = Vec::with_capacity(MAX_ROUND_WORK);
             loop {
+                while let Ok(response) = self.snapshot_requests.try_recv() {
+                    let _ = response.send(self.snapshot());
+                }
                 let now = Instant::now();
                 let mut pending = Vec::with_capacity(waiting.len());
                 for read in waiting.drain(..) {
@@ -916,13 +1093,19 @@ mod kernel_path {
                     let count = match waiting.iter().map(|read| read.deadline).min() {
                         Some(deadline) => tokio::select! {
                             count = incoming.recv_many(&mut newly_received, MAX_ROUND_WORK) => count,
+                            Some(response) = self.snapshot_requests.recv() => {
+                                let _ = response.send(self.snapshot());
+                                continue;
+                            }
                             () = sleep_until(deadline) => continue,
                         },
-                        None => {
-                            incoming
-                                .recv_many(&mut newly_received, MAX_ROUND_WORK)
-                                .await
-                        }
+                        None => tokio::select! {
+                            count = incoming.recv_many(&mut newly_received, MAX_ROUND_WORK) => count,
+                            Some(response) = self.snapshot_requests.recv() => {
+                                let _ = response.send(self.snapshot());
+                                continue;
+                            }
+                        },
                     };
                     if count == 0 {
                         return Ok(());
@@ -1006,12 +1189,14 @@ mod kernel_path {
                 }
                 let plan = match plan_round(
                     &mut self.images,
+                    &mut self.create_floor,
                     &mut self.activity,
                     losses.into_iter().chain(batch.drain(..)),
                     input,
-                    |images, request| {
+                    |images, caller, request| {
                         dispatch(
                             images,
+                            caller,
                             request,
                             Arc::clone(&self.outputs),
                             &self.cache,
@@ -1022,6 +1207,11 @@ mod kernel_path {
                     Ok(plan) => plan,
                     Err(error) => return self.storage.fail(error).await,
                 };
+                for stream in &plan.schedule {
+                    // A full queue only delays a forget: the driver's own
+                    // pass checks every segment again.
+                    let _ = self.schedule_forget.try_send(*stream);
+                }
                 execute_plan(
                     &mut self.storage,
                     &self.ledger,
@@ -1046,10 +1236,11 @@ mod kernel_path {
                         Ok(false) => continue,
                         Err(error) => return self.storage.fail(error).await,
                     }
+                    let create_floor = self.create_floor;
                     self.storage
-                        .checkpoint(|rows| snapshot_images(&self.images, rows))
+                        .checkpoint(|rows| snapshot_images(&self.images, create_floor, rows))
                         .await?;
-                    let load = || -> io::Result<Images> {
+                    let load = || -> io::Result<(Images, Lsn)> {
                         let (_, rows) = crate::stream::keeper::checkpoint::open_checkpoint06(
                             self.storage.wal.root(),
                         )?
@@ -1059,8 +1250,8 @@ mod kernel_path {
                         let (packed, _) = load_images(Some(rows))?;
                         Ok(packed)
                     };
-                    self.images = match load() {
-                        Ok(images) => images,
+                    (self.images, self.create_floor) = match load() {
+                        Ok(state) => state,
                         Err(error) => return self.storage.fail(error).await,
                     };
                 }
@@ -1094,16 +1285,21 @@ mod kernel_path {
         stream: StreamId,
         image: &Image,
     ) -> io::Result<LedgerCheck> {
-        match ledger.coverage(stream, image.retained_leaves())? {
+        let forgotten = image.forgotten.records;
+        match ledger.coverage(stream, forgotten, image.retained_leaves())? {
             LeafCoverage::Complete => Ok(LedgerCheck::Intact),
             LeafCoverage::Missing { through }
                 if matches!(image.meta, Life::Live(_)) && !image.ensemble().contains(&keeper) =>
             {
                 // The published learner image can reconstruct the exact missing
                 // suffix. Its current Accept must retry after the repair.
-                let values = image.retained_leaves().skip(through as usize).collect();
+                let values = image
+                    .retained_leaves()
+                    .skip(through.saturating_sub(forgotten) as usize)
+                    .collect();
                 ledger.fill(&LeafFill {
                     stream,
+                    forgotten,
                     previous: through,
                     values,
                 })?;
@@ -1120,6 +1316,7 @@ mod kernel_path {
             reserve: config.reserve_bytes,
             keeper: config.keeper,
             key: config.key,
+            journal: config.journal,
             learner_gaps: HashSet::new(),
             #[cfg(feature = "testing")]
             outputs: None,
@@ -1159,17 +1356,21 @@ mod kernel_path {
         } else {
             Default::default()
         };
+        let forgets = plan.forgets;
+        let sign = plan.sign;
         storage
             .run_round(plan.round, |deliveries| {
                 #[cfg(feature = "testing")]
                 for stream in dirty {
-                    capture_records(outputs, stream, &images[&stream])?;
+                    if let Some(image) = images.get(&stream) {
+                        capture_records(outputs, stream, image)?;
+                    }
                 }
                 if let Some(keys) = outputs.history_keys() {
-                    return sign_round(keeper, &keys.0, plan.sign, deliveries, cache);
+                    return sign_round(keeper, &keys.0, sign, deliveries, cache);
                 }
                 #[cfg(feature = "testing")]
-                for job in plan.sign {
+                for job in sign {
                     let (stream, image, delivery) = signing_view(job);
                     let entries = image.committed();
                     let cut = entries.len();
@@ -1189,13 +1390,29 @@ mod kernel_path {
                 }
                 Ok(())
             })
-            .await
+            .await?;
+        // The forget entries are durable: the ledger may shrink now. A crash
+        // before this leaves extra ledger words, which `coverage` skips.
+        for forget in forgets {
+            let result = match forget {
+                LedgerForget::Leaves { stream, records } => ledger.forget(stream, records),
+                LedgerForget::Segment(stream) => {
+                    cache.shares.remove(&stream);
+                    ledger.remove(stream)
+                }
+            };
+            if let Err(error) = result {
+                return storage.fail(error).await;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "testing")]
     fn capture_records(outputs: &dyn Outputs, stream: StreamId, image: &Image) -> io::Result<()> {
-        let mut at = Lsn(0);
         let mut records = Vec::new();
+        let first = image.first_position().0;
+        let mut at = Lsn(first);
         for (index, entry) in image.entries.iter().enumerate() {
             if matches!(entry, Entry::Record(_)) {
                 at.0 += 1;
@@ -1230,9 +1447,10 @@ mod kernel_path {
         let mut views = Vec::new();
         for job in jobs {
             let (stream, image, delivery) = signing_view(job);
-            if image.genesis().is_none() {
+            let Some(genesis) = image.genesis() else {
                 continue;
-            }
+            };
+            let base = genesis.base.0;
             let chain = image.history_chain()?;
             let head = chain.head;
             let cutting_link = chain.committed_link;
@@ -1240,8 +1458,11 @@ mod kernel_path {
             let signed = cached.signed_through(&chain, keeper, keys);
             let want_head = cached.observed(&chain).is_empty();
             if want_head || signed < cutting_link {
-                let mut frontier = Frontier::default();
+                // The segment tree continues from the forgotten frontier.
+                // Roots are keyed by virtual position.
+                let mut frontier: Frontier = image.forgotten.frontier.clone();
                 let mut roots = HashMap::new();
+                roots.insert(base + frontier.size(), frontier.root());
                 for entry in image.committed() {
                     match entry {
                         Entry::Record(record) => frontier.push(
@@ -1252,7 +1473,7 @@ mod kernel_path {
                         ),
                         Entry::Link(_) => {
                             roots
-                                .entry(frontier.size())
+                                .entry(base + frontier.size())
                                 .or_insert_with(|| frontier.root());
                         }
                     }
@@ -1304,8 +1525,13 @@ mod kernel_path {
         Ok(())
     }
 
+    fn refused(status: crate::stream::keeper::kernel::ServiceStatus) -> Output<Reply> {
+        Output::Reply(Reply::Refused(service_refusal(status)))
+    }
+
     pub(super) fn dispatch(
         images: &Images,
+        caller: &Caller,
         request: Request,
         outputs: Arc<dyn Outputs>,
         cache: &Cache,
@@ -1328,16 +1554,23 @@ mod kernel_path {
                 cursor,
                 member,
                 max,
-            } => list(images, cursor, member, max),
+            } => {
+                // Listing exposes every segment on the keeper: the pool
+                // manager, repairers and keepers only.
+                if matches!(caller.role, journal_history::kernel::Role::Node) {
+                    return Ok(refused(
+                        crate::stream::keeper::kernel::ServiceStatus::Unauthorized,
+                    ));
+                }
+                list(images, cursor, member, max)
+            }
             Request::Read {
                 stream, from, max, ..
-            } => read(images.get(&stream), from, max)?,
+            } => read(images.get(&stream), caller, from, max)?,
             Request::Chain { stream, from } => {
-                let (image, genesis) = match chain_source(images.get(&stream)) {
+                let (image, genesis) = match chain_source(images.get(&stream), caller) {
                     Ok(source) => source,
-                    Err(status) => {
-                        return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
-                    }
+                    Err(status) => return Ok(refused(status)),
                 };
                 let store = &image.store.certified;
                 let links = cache.shares.get(&stream).map_or_else(
@@ -1357,30 +1590,45 @@ mod kernel_path {
                 }
             }
             Request::Leaves { stream, from, max } => {
-                let image = match live_image(images.get(&stream)) {
+                let image = match readable_image(images.get(&stream), caller) {
                     Ok(image) => image,
-                    Err(status) => {
-                        return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
-                    }
+                    Err(status) => return Ok(refused(status)),
                 };
-                let start = usize::try_from(from.0.saturating_sub(1)).unwrap_or(usize::MAX);
-                let leaves = committed_leaves(image)
-                    .skip(start)
+                // `from` is the virtual position of the first leaf wanted.
+                if from <= image.first_position() {
+                    return Ok(refused(crate::stream::keeper::kernel::ServiceStatus::Trimmed(
+                        Lsn(image.first_position().0 + 1),
+                    )));
+                }
+                let leaves = image
+                    .committed_records()
+                    .filter(|(at, _, _)| *at >= from)
                     .take(max.min(LIST_MAX) as usize)
+                    .map(|(_, _, record)| Leaf {
+                        payload_sha256: record_leaf(record),
+                    })
                     .collect();
                 Reply::Leaves { leaves }
             }
             Request::Path { stream, at, size } => {
-                let image = match path_source(images.get(&stream), at, size) {
+                let image = match path_source(images.get(&stream), caller, at, size) {
                     Ok(image) => image,
-                    Err(status) => {
-                        return Ok(Output::Reply(Reply::Refused(service_refusal(status))));
-                    }
+                    Err(status) => return Ok(refused(status)),
                 };
-                let index = (at.0 - 1) as usize;
+                // Per-segment tree: leaf `i` is the record at `base + i + 1`.
+                // A path needs every leaf, so the forgotten prefix must be
+                // empty (`path_source` checked `at` is retained).
+                if image.forgotten.records != 0 {
+                    return Ok(refused(crate::stream::keeper::kernel::ServiceStatus::Trimmed(
+                        Lsn(image.first_position().0 + 1),
+                    )));
+                }
+                let base = image.first_position().0;
+                let index = (at.0 - base - 1) as usize;
+                let tree_size = (size.0 - base) as usize;
                 let mut record = None;
                 let hashes = committed_leaves(image)
-                    .take(size.0 as usize)
+                    .take(tree_size)
                     .enumerate()
                     .map(|(i, leaf)| {
                         if i == index {
@@ -1396,7 +1644,9 @@ mod kernel_path {
                     path,
                 }
             }
-            Request::Kernel { .. } => unreachable!("planned by the kernel"),
+            Request::Kernel { .. } | Request::RaiseCreateFloor { .. } | Request::Forget { .. } => {
+                unreachable!("planned by the kernel")
+            }
         };
         Ok(Output::Reply(reply))
     }
@@ -1412,26 +1662,21 @@ mod kernel_path {
 
     fn ended(image: &Image) -> bool {
         image
-            .committed()
-            .iter()
-            .any(|entry| matches!(entry, Entry::Link(link) if matches!(link.kind, LinkKind::End)))
+            .committed_links()
+            .any(|link| matches!(link.kind, LinkKind::End))
     }
 
-    fn read(image: Option<&Image>, from: Lsn, max: u32) -> io::Result<Reply> {
-        let (image, floor) = match read_source(image, from) {
+    /// Records from virtual position `from`, within this segment.
+    fn read(image: Option<&Image>, caller: &Caller, from: Lsn, max: u32) -> io::Result<Reply> {
+        let (image, floor) = match read_source(image, caller, from) {
             Ok(source) => source,
             Err(status) => return Ok(Reply::Refused(service_refusal(status))),
         };
         let head = image.committed_cut().0;
         let ended = ended(image);
-        let mut at = Lsn(0);
         let mut bytes = 0;
         let mut records = Vec::new();
-        for (index, entry) in image.committed().iter().enumerate() {
-            let Entry::Record(record) = entry else {
-                continue;
-            };
-            at.0 += 1;
+        for (at, index, record) in image.committed_records() {
             if at < from {
                 continue;
             }
@@ -1470,7 +1715,6 @@ mod kernel_path {
                 let image = &images[&stream];
                 let status = match image.meta {
                     Life::Live(_) => CopyStatus::Live,
-                    Life::Departed(_) => CopyStatus::Departed,
                     Life::Gone => CopyStatus::Gone,
                     Life::Absent => return None,
                 };
@@ -1486,931 +1730,4 @@ mod kernel_path {
             .collect();
         Reply::Listed(streams)
     }
-}
-
-#[cfg(test)]
-mod kernel_tests {
-    use std::{io, sync::Arc};
-
-    use bytes::Bytes;
-    use journal_history::{
-        Digest, JournalId, KeeperId, Lsn, StreamId,
-        attest::{Certificate, RosterEntry, stamp::Stamp},
-        kernel::{
-            Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, QUIET_MIN_MS, Tenure,
-        },
-    };
-
-    use super::{Caller, KernelKeeper, KernelKeeperConfig, Outputs};
-    use crate::stream::{
-        keeper::{
-            kernel::{IdentityClass, JoinRole, KReply, KRequest, Life, Record},
-            ledger::Ledger06,
-            life::{Image, Store},
-            sigma::StoredEntry,
-        },
-        kwire::{CopyStatus, Reply, Request},
-    };
-
-    struct NoOutputs;
-    impl Outputs for NoOutputs {
-        fn stamp(&self, challenge: Digest) -> Option<Stamp> {
-            let signer = journal_history::Signer::from_seed(&[4; 32]);
-            Some(Stamp::sign(&signer, challenge, KeeperId(1), 10, 11))
-        }
-        fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
-            None
-        }
-    }
-
-    fn config() -> KernelKeeperConfig {
-        KernelKeeperConfig {
-            keeper: KeeperId(1),
-            key: [1; 32],
-            reserve_bytes: 4096,
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn startup_refuses_a_data_mount_that_cannot_full_sync() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let identity = root.path().join("identity");
-        let data = root.path().join("data");
-        let (keeper, run) =
-            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
-        drop(keeper);
-        run.await.unwrap()?;
-
-        // Keep the enrolled store and WAL intact. The descriptor on the
-        // data mount now models a device that refuses the full flush.
-        let lock = data.join("LOCK");
-        std::fs::remove_file(&lock)?;
-        std::os::unix::fs::symlink("/dev/null", &lock)?;
-        let error =
-            match KernelKeeper::reopen(&identity, &data, config(), Arc::new(NoOutputs)).await {
-                Err(error) => error,
-                Ok(_) => panic!("keeper opened without a working full sync on its data mount"),
-            };
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("full sync probe failed for {}", data.display())),
-            "{error}"
-        );
-        Ok(())
-    }
-
-    fn caller() -> Caller {
-        Caller {
-            identity: [7; 32],
-            class: IdentityClass::Writer,
-        }
-    }
-
-    fn genesis() -> Genesis {
-        Genesis {
-            journal: JournalId(1),
-            creator: [7; 32],
-            nonce: 42,
-            roster_at: Lsn(1),
-            params: Params {
-                n: 3,
-                quiet_ms: QUIET_MIN_MS,
-                quota_bytes: 4096,
-                max_record_bytes: 1024,
-                max_batch_bytes: 1024,
-            },
-            members: (1..=3)
-                .map(|id| {
-                    (
-                        Member {
-                            keeper: KeeperId(id),
-                            key: [id as u8; 32],
-                        },
-                        format!("zone-{id}"),
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn one_history_signature_covers_the_committed_cuts_of_multiple_streams() -> io::Result<()> {
-        use journal_history::{LinkIndex, Signer, attest::Leaf, merkle::Frontier};
-        use tokio::sync::oneshot;
-
-        use super::kernel_path::{Cache, dispatch, sign_round};
-        use crate::stream::keeper::{
-            attest::HistoryKeyring,
-            kernel::Sigma,
-            plan::AfterSync,
-            sigma::Images,
-            wal::{Delivery, Output},
-        };
-
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("history.pk8");
-        let (signer, key) = Signer::generate();
-        std::fs::write(&path, key)?;
-        let keys = HistoryKeyring::open(&[path], &[0; 32])?;
-        let seal = Link {
-            epoch: 1,
-            at: Lsn(0),
-            kind: LinkKind::Seal {
-                proposal: 1,
-                tenure: Tenure::Writer,
-            },
-        };
-        let mut jobs = Vec::new();
-        let mut images = Images::default();
-        let mut deliveries = Vec::new();
-        let mut streams = Vec::new();
-        for nonce in [42, 43] {
-            let mut genesis = genesis();
-            genesis.nonce = nonce;
-            genesis.members[0].0.key = signer.public_key();
-            let stream = genesis.stream_id().unwrap();
-            let image = Image {
-                meta: Life::Live(Sigma {
-                    genesis,
-                    promised: None,
-                    synced: None,
-                    cut: 2,
-                    floor: Lsn(1),
-                }),
-                entries: vec![
-                    Entry::Link(seal.clone()),
-                    Entry::Record(Record::Payload(Bytes::from_static(b"committed"))),
-                ],
-                ..Image::default()
-            };
-            jobs.push(AfterSync::Observe {
-                delivery: deliveries.len(),
-                stream,
-                image: image.clone(),
-            });
-            images.insert(stream, image);
-            streams.push(stream);
-            deliveries.push(Some(Delivery {
-                done: oneshot::channel().0,
-                output: Output::Reply(Reply::kernel(KReply::Observed {
-                    len: 2,
-                    cut: 2,
-                    floor: Lsn(1),
-                    promised: None,
-                    synced: None,
-                    ended: false,
-                    retained_bytes: 9,
-                    idle_ms: 0,
-                    links: vec![seal.clone()],
-                })),
-            }));
-        }
-
-        let mut cache = Cache::default();
-        sign_round(KeeperId(1), &keys, jobs, &mut deliveries, &mut cache)?;
-        let mut signature = None;
-        let mut indices = std::collections::BTreeSet::new();
-        for (stream, delivery) in streams.into_iter().zip(deliveries) {
-            let Output::Reply(Reply::Kernel { shares, .. }) = delivery.unwrap().output else {
-                panic!("expected a held Observe");
-            };
-            assert_eq!(shares.len(), 1);
-            assert_eq!(shares[0].statement.stream, stream);
-            assert_eq!(shares[0].statement.root, Leaf::new(b"committed").hash());
-            assert_eq!(shares[0].statement.size, 1);
-            let share = &shares[0].shares[0];
-            assert_eq!(share.round_size, 4);
-            assert_eq!(*signature.get_or_insert(share.signature), share.signature);
-            assert!(indices.insert(share.index));
-            let request = Request::Chain {
-                stream,
-                from: LinkIndex(0),
-            };
-            let Output::Reply(Reply::Chain { links, .. }) =
-                dispatch(&images, request, Arc::new(NoOutputs), &cache, false)?
-            else {
-                panic!("expected a Chain reply");
-            };
-            assert_eq!(links.len(), 1);
-            assert_eq!(links[0].root, Frontier::default().root());
-            assert_eq!(links[0].shares[0].signature, share.signature);
-            assert!(indices.insert(links[0].shares[0].index));
-        }
-        Ok(())
-    }
-
-    async fn call(
-        keeper: &KernelKeeper,
-        stream: StreamId,
-        request: KRequest<Bytes>,
-    ) -> KReply<Bytes> {
-        match keeper
-            .call(caller(), Request::kernel(stream, request))
-            .await
-            .unwrap()
-        {
-            Reply::Kernel { kernel, .. } => kernel,
-            other => panic!("expected a kernel reply, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn stamp_dispatch_uses_no_stream() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let data = root.path().join("data");
-        let identity = root.path().join("identity");
-        let (keeper, run) =
-            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
-        let challenge = [81; 32];
-        let client = Caller {
-            identity: [8; 32],
-            class: IdentityClass::Client,
-        };
-        let reply = keeper
-            .call(client, Request::Stamp { challenge })
-            .await
-            .unwrap();
-        let Reply::Stamp(stamp) = reply else {
-            panic!("expected a node stamp")
-        };
-        assert_eq!(stamp.challenge, challenge);
-        assert_eq!((stamp.lower_micros, stamp.upper_micros), (10, 11));
-        assert_eq!(stamp.keeper, KeeperId(1));
-        drop(keeper);
-        run.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn join_rejects_genesis_hash_mismatch() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let (keeper, run) = KernelKeeper::enroll(
-            &root.path().join("identity"),
-            &root.path().join("data"),
-            config(),
-            Arc::new(NoOutputs),
-        )
-        .await?;
-        let genesis = genesis();
-        let stream = genesis.stream_id().unwrap();
-        let mut other = genesis.clone();
-        other.nonce += 1;
-        let wrong_stream = other.stream_id().unwrap();
-        let join = KRequest::Join {
-            genesis,
-            role: JoinRole::Create,
-        };
-        assert_eq!(
-            call(&keeper, wrong_stream, join.clone()).await,
-            KReply::InvalidLink
-        );
-        assert_eq!(call(&keeper, stream, join).await, KReply::Joined);
-        let reply = keeper
-            .call(
-                caller(),
-                Request::List {
-                    cursor: None,
-                    member: KeeperId(0),
-                    max: 10,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(reply, Reply::Listed(listed) if listed.len() == 1 && listed[0].stream == stream)
-        );
-        drop(keeper);
-        run.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn learner_ledger_gap_refuses_accept_until_repaired() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let data = root.path().join("data");
-        let (keeper, run) = KernelKeeper::enroll(
-            &root.path().join("identity"),
-            &data,
-            KernelKeeperConfig {
-                keeper: KeeperId(4),
-                key: [4; 32],
-                ..config()
-            },
-            Arc::new(NoOutputs),
-        )
-        .await?;
-        let genesis = genesis();
-        let stream = genesis.stream_id().unwrap();
-        assert_eq!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Join {
-                    genesis,
-                    role: JoinRole::Learn
-                }
-            )
-            .await,
-            KReply::Joined
-        );
-        let b = Ballot {
-            epoch: 1,
-            identity: [7; 32],
-            proposal: 1,
-            tenure: Tenure::Writer,
-        };
-        assert!(matches!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Promise {
-                    b,
-                    guard: Guard::None
-                }
-            )
-            .await,
-            KReply::Promised { .. }
-        ));
-        let leaf = [17; 32];
-        let entries = vec![
-            Entry::Link(Link {
-                epoch: 1,
-                at: Lsn(0),
-                kind: LinkKind::Seal {
-                    proposal: 1,
-                    tenure: Tenure::Writer,
-                },
-            }),
-            Entry::Record(Record::Leaf(leaf)),
-        ];
-        assert_eq!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Accept {
-                    b,
-                    start: 0,
-                    entries,
-                    cut: 2,
-                    floor: Lsn(2)
-                }
-            )
-            .await,
-            KReply::Accepted { len: 2 }
-        );
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(
-                data.join("leaves-v6")
-                    .join(format!("{:032x}.leaf", stream.0)),
-            )?
-            .set_len(0)?;
-        let ledger = Ledger06::open(&data)?;
-        assert!(!ledger.compare(stream, [leaf])?);
-        let bytes = Bytes::from_static(b"after the gap");
-        let accept = KRequest::Accept {
-            b,
-            start: 2,
-            entries: vec![Entry::Record(Record::Payload(bytes))],
-            cut: 3,
-            floor: Lsn(2),
-        };
-        assert_eq!(call(&keeper, stream, accept.clone()).await, KReply::Busy);
-        assert!(ledger.compare(stream, [leaf])?);
-        let observe = KRequest::Observe {
-            b: None,
-            after_link: journal_history::LinkIndex(0),
-        };
-        assert!(matches!(
-            call(&keeper, stream, observe).await,
-            KReply::Observed { cut: 2, .. }
-        ));
-        assert_eq!(
-            call(&keeper, stream, accept).await,
-            KReply::Accepted { len: 3 }
-        );
-        drop(keeper);
-        run.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn control_nd5() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let data = root.path().join("data");
-        let identity = root.path().join("identity");
-        let (keeper, run) =
-            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
-        let genesis = genesis();
-        let stream = genesis.stream_id().unwrap();
-        assert_eq!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Join {
-                    genesis,
-                    role: JoinRole::Create
-                }
-            )
-            .await,
-            KReply::Joined
-        );
-        let b = Ballot {
-            epoch: 1,
-            identity: [7; 32],
-            proposal: 1,
-            tenure: Tenure::Writer,
-        };
-        assert!(matches!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Promise {
-                    b,
-                    guard: Guard::None
-                }
-            )
-            .await,
-            KReply::Promised { .. }
-        ));
-        let digest: Digest = [17; 32];
-        let entries = vec![
-            Entry::Link(Link {
-                epoch: 1,
-                at: Lsn(0),
-                kind: LinkKind::Seal {
-                    proposal: 1,
-                    tenure: Tenure::Writer,
-                },
-            }),
-            Entry::Record(Record::Leaf(digest)),
-        ];
-        let accepted = call(
-            &keeper,
-            stream,
-            KRequest::Accept {
-                b,
-                start: 0,
-                entries,
-                cut: 2,
-                floor: Lsn(2),
-            },
-        )
-        .await;
-        assert_eq!(accepted, KReply::Accepted { len: 2 });
-        assert!(Ledger06::open(&data)?.compare(stream, [digest])?);
-        assert!(!Ledger06::open(&data)?.compare(stream, [digest, digest])?);
-        drop(keeper);
-        run.await.unwrap()?;
-        let (keeper, run) =
-            KernelKeeper::reopen(&identity, &data, config(), Arc::new(NoOutputs)).await?;
-        assert!(matches!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Observe {
-                    b: None,
-                    after_link: journal_history::LinkIndex(0)
-                }
-            )
-            .await,
-            KReply::Observed {
-                floor: Lsn(2),
-                cut: 2,
-                ..
-            }
-        ));
-        drop(keeper);
-        run.await.unwrap()
-    }
-
-    #[test]
-    fn snapshot_preserves_life_and_retained_record_bytes() -> io::Result<()> {
-        use crate::stream::codec::MAX_FRAME_BYTES;
-        use crate::stream::keeper::{
-            checkpoint::{load_images, snapshot_bytes, snapshot_images},
-            kernel::{DepartedChain, Sigma},
-            sigma::Images,
-        };
-        use std::io::Seek;
-        let g = genesis();
-        let stream = g.stream_id().unwrap();
-        let mut departed_genesis = g.clone();
-        departed_genesis.nonce += 1;
-        let gone = StreamId(12);
-        let departed = departed_genesis.stream_id().unwrap();
-        let b = Ballot {
-            epoch: 1,
-            identity: [7; 32],
-            proposal: 1,
-            tenure: Tenure::Writer,
-        };
-        let link = Link {
-            epoch: b.epoch,
-            at: Lsn(0),
-            kind: LinkKind::Seal {
-                proposal: b.proposal,
-                tenure: b.tenure,
-            },
-        };
-        let retained = Bytes::from(vec![0x42; MAX_FRAME_BYTES + 1]);
-        let original = Image {
-            meta: Life::Live(Sigma {
-                genesis: g,
-                promised: Some(b),
-                synced: Some(b),
-                cut: 2,
-                floor: Lsn(1),
-            }),
-            entries: vec![
-                Entry::Link(link.clone()),
-                Entry::Record(Record::Payload(retained.clone())),
-            ],
-            ..Image::default()
-        };
-        let departed_image = Image {
-            meta: Life::Departed(DepartedChain {
-                links: vec![link],
-                committed_links: journal_history::LinkIndex(1),
-            }),
-            store: Store {
-                departed_genesis: Some(departed_genesis),
-                ..Store::default()
-            },
-            ..Image::default()
-        };
-        let mut missing = Image::default();
-        missing.lose();
-        let images = Images::from([
-            (stream, original),
-            (departed, departed_image),
-            (gone, missing),
-        ]);
-        let mut file = tempfile::tempfile()?;
-        snapshot_images(&images, &mut file)?;
-        assert_eq!(snapshot_bytes(&images)?, file.metadata()?.len());
-        file.rewind()?;
-        let (opened, lost) = load_images(Some(file))?;
-        assert_eq!(lost.len(), 1);
-        assert!(lost.contains(&gone));
-        for (stream, before) in images {
-            assert_eq!(opened[&stream].meta, before.meta);
-            assert!(opened[&stream].entries == before.entries);
-            assert_eq!(opened[&stream].genesis(), before.genesis());
-        }
-        assert!(opened[&stream].payload(1)? == Some(retained));
-        Ok(())
-    }
-
-    #[test]
-    fn snapshot_preserves_link_evidence_and_accept_keeps_the_highest_stored_head() -> io::Result<()>
-    {
-        use std::io::Seek;
-
-        use journal_history::{
-            LinkIndex,
-            attest::{CertifiedLink, Committed},
-        };
-
-        use crate::stream::{
-            keeper::{
-                checkpoint::{load_images, snapshot_images},
-                kernel::{Delta, Sigma},
-                sigma::Images,
-            },
-            kwire::Certified,
-        };
-
-        let genesis = genesis();
-        let stream = genesis.stream_id().unwrap();
-        let ballot = Ballot {
-            epoch: 1,
-            identity: genesis.creator,
-            proposal: 1,
-            tenure: Tenure::Writer,
-        };
-        let mut image = Image {
-            meta: Life::Live(Sigma {
-                genesis,
-                promised: Some(ballot),
-                synced: Some(ballot),
-                cut: 2,
-                floor: Lsn(1),
-            }),
-            entries: vec![
-                Entry::Link(Link {
-                    epoch: 1,
-                    at: Lsn(0),
-                    kind: LinkKind::Seal {
-                        proposal: ballot.proposal,
-                        tenure: ballot.tenure,
-                    },
-                }),
-                Entry::Record(Record::Payload(Bytes::from_static(b"record"))),
-            ],
-            ..Image::default()
-        };
-        let chain = image.history_chain()?;
-        let index = LinkIndex(1);
-        let head = |size| Certificate {
-            statement: Committed {
-                stream,
-                size,
-                root: [8; 32],
-                link: index,
-                digest: chain.digest(index).unwrap(),
-            },
-            shares: Vec::new(),
-        };
-        let link = CertifiedLink {
-            link: chain.link(index).unwrap().clone(),
-            root: [3; 32],
-            shares: Vec::new(),
-        };
-        let accept = || Delta::Accept {
-            start: 2,
-            entries: Vec::new(),
-            synced: Some(ballot),
-            cut: 2,
-            floor: Lsn(1),
-        };
-        image.apply(
-            accept(),
-            Some(Certified {
-                head: head(2),
-                links: vec![link.clone()],
-            }),
-        )?;
-        assert!(image.store.certified.head().is_none());
-
-        let mut file = tempfile::tempfile()?;
-        snapshot_images(&Images::from([(stream, image)]), &mut file)?;
-        file.rewind()?;
-        let (mut reopened, _) = load_images(Some(file))?;
-        let image = reopened.get_mut(&stream).unwrap();
-        assert_eq!(
-            image.store.certified.links().collect::<Vec<_>>(),
-            vec![&link]
-        );
-        assert!(image.store.certified.head().is_none());
-
-        for size in [1, 0] {
-            image.apply(
-                accept(),
-                Some(Certified {
-                    head: head(size),
-                    links: Vec::new(),
-                }),
-            )?;
-        }
-        assert_eq!(image.store.certified.head(), Some(&head(1)));
-        assert_eq!(
-            image.store.certified.links().collect::<Vec<_>>(),
-            vec![&link]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn page_checks_pack_after_an_earlier_publication_in_the_round() -> io::Result<()> {
-        use super::kernel_path::{Cache, dispatch};
-        use crate::stream::{
-            keeper::{
-                checkpoint::{load_images, snapshot_images},
-                kernel::Sigma,
-                plan::{RoundInput, Work, plan_round},
-                sigma::{ActivityImage, Images},
-                wal::Output,
-                wal_replay::Entry06,
-            },
-            kwire::Refusal,
-        };
-        use std::io::{Read, Seek, SeekFrom, Write};
-        use tokio::sync::oneshot;
-
-        let genesis = genesis();
-        let stream = genesis.stream_id().unwrap();
-        let b = Ballot {
-            epoch: 1,
-            identity: caller().identity,
-            proposal: 1,
-            tenure: Tenure::Writer,
-        };
-        let image = Image {
-            meta: Life::Live(Sigma {
-                genesis,
-                promised: Some(b),
-                synced: Some(b),
-                cut: 1,
-                floor: Lsn(1),
-            }),
-            entries: vec![
-                Entry::Link(Link {
-                    epoch: b.epoch,
-                    at: Lsn(0),
-                    kind: LinkKind::Seal {
-                        proposal: b.proposal,
-                        tenure: b.tenure,
-                    },
-                }),
-                Entry::Record(Record::Payload(Bytes::from_static(b"retained"))),
-            ],
-            ..Image::default()
-        };
-        let mut file = tempfile::tempfile()?;
-        snapshot_images(&Images::from([(stream, image)]), &mut file)?;
-        file.rewind()?;
-        let (mut images, _) = load_images(Some(file.try_clone()?))?;
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0];
-        file.read_exact(&mut last)?;
-        file.seek(SeekFrom::End(-1))?;
-        file.write_all(&[last[0] ^ 1])?;
-
-        let mut activity = ActivityImage::recovered([stream], 0);
-        activity.record(stream, 7, true);
-        let (publish, _) = oneshot::channel();
-        let (page, _) = oneshot::channel();
-        let plan = plan_round(
-            &mut images,
-            &mut activity,
-            [
-                Work::Request {
-                    caller: caller(),
-                    request: Request::kernel(
-                        stream,
-                        KRequest::Accept {
-                            b,
-                            start: 2,
-                            entries: Vec::new(),
-                            cut: 2,
-                            floor: Lsn(1),
-                        },
-                    ),
-                    response: publish,
-                },
-                Work::Request {
-                    caller: caller(),
-                    request: Request::Read {
-                        stream,
-                        from: Lsn(1),
-                        max: 1,
-                        wait_ms: 0,
-                    },
-                    response: page,
-                },
-            ],
-            RoundInput {
-                now: 10,
-                free: 0,
-                reserve: 1,
-                keeper: KeeperId(1),
-                key: [1; 32],
-                learner_gaps: Default::default(),
-                #[cfg(feature = "testing")]
-                outputs: None,
-                sample_idle_once_per_round: false,
-            },
-            |images, request| {
-                dispatch(
-                    images,
-                    request,
-                    Arc::new(NoOutputs),
-                    &Cache::default(),
-                    false,
-                )
-            },
-        )?;
-        let held = |index: usize| &plan.round.deliveries[index].as_ref().unwrap().output;
-        assert!(matches!(
-            held(0),
-            Output::Reply(Reply::Kernel {
-                kernel: KReply::Accepted { len: 2 },
-                ..
-            })
-        ));
-        assert!(matches!(
-            held(1),
-            Output::Reply(Reply::Refused(Refusal::NotFound))
-        ));
-        assert!(matches!(images[&stream].meta, Life::Gone));
-        assert_eq!(activity.idle_ms(stream, 10), 3);
-        assert_eq!(plan.round.entries.len(), 2);
-        let (route, bytes) = plan.round.entries.back().unwrap();
-        assert_eq!(*route, stream);
-        assert!(matches!(Entry06::decode(bytes.clone())?, Entry06::Lose));
-        Ok(())
-    }
-
-    #[test]
-    fn control_nd14() {
-        // Exhaustive patterns cease to compile if activity is introduced in
-        // either part of this durable image.
-        let Image {
-            meta,
-            entries,
-            packed,
-            store,
-        } = Image::default();
-        let Store {
-            certified,
-            departed_genesis,
-        } = store;
-        assert!(matches!(meta, Life::Absent));
-        assert!(entries.is_empty() && packed.is_empty());
-        assert!(certified.head().is_none() && certified.links().next().is_none());
-        assert!(departed_genesis.is_none());
-    }
-
-    #[tokio::test]
-    async fn control_nd16() -> io::Result<()> {
-        use crate::stream::kwire::Refusal;
-
-        let root = tempfile::tempdir()?;
-        let data = root.path().join("data");
-        let identity = root.path().join("identity");
-        let (keeper, run) =
-            KernelKeeper::enroll(&identity, &data, config(), Arc::new(NoOutputs)).await?;
-        let g = genesis();
-        let stream = g.stream_id().unwrap();
-        let observe = || {
-            Request::kernel(
-                stream,
-                KRequest::Observe {
-                    b: None,
-                    after_link: journal_history::LinkIndex(0),
-                },
-            )
-        };
-        assert!(matches!(
-            keeper.call(caller(), observe()).await.unwrap(),
-            Reply::Refused(Refusal::NotFound)
-        ));
-        assert_eq!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Join {
-                    genesis: g.clone(),
-                    role: JoinRole::Create
-                }
-            )
-            .await,
-            KReply::Joined
-        );
-        keeper.report_loss(stream).await.unwrap();
-        assert!(matches!(
-            keeper.call(caller(), observe()).await.unwrap(),
-            Reply::Kernel {
-                kernel: KReply::Gone,
-                ..
-            }
-        ));
-        assert_eq!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Join {
-                    genesis: g.clone(),
-                    role: JoinRole::Create
-                }
-            )
-            .await,
-            KReply::Gone
-        );
-        assert!(
-            matches!(keeper.call(caller(), Request::List { cursor: None, member: KeeperId(1), max: 1 }).await.unwrap(),
-            Reply::Listed(listed) if listed[0].stream == stream && listed[0].status == CopyStatus::Gone)
-        );
-        drop(keeper);
-        run.await.unwrap()?;
-        let (keeper, run) =
-            KernelKeeper::reopen(&identity, &data, config(), Arc::new(NoOutputs)).await?;
-        assert_eq!(
-            call(
-                &keeper,
-                stream,
-                KRequest::Join {
-                    genesis: g,
-                    role: JoinRole::Create
-                }
-            )
-            .await,
-            KReply::Gone
-        );
-        drop(keeper);
-        run.await.unwrap()
-    }
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn control_nd19() {
-    let device = std::fs::File::open("/dev/null").unwrap();
-    #[cfg(target_vendor = "apple")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the live device handle owns this descriptor throughout the call.
-        assert_eq!(unsafe { libc::fsync(device.as_raw_fd()) }, 0);
-    }
-    assert!(super::durability::sync_full(&device).is_err());
 }

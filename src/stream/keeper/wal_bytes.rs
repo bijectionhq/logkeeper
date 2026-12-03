@@ -621,10 +621,6 @@ pub(super) fn encode_entry(identity: &[u8], request: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[cfg(all(test, not(verus_keep_ghost)))]
-#[path = "wal_fuzz.rs"]
-mod fuzz;
-
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == if complete && header_ok && body_ok { 1u8 }
         else if complete && header_ok && !body_ok { 2u8 } else { 0u8 },

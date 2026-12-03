@@ -193,6 +193,11 @@ impl Genesis {
                         b.epoch == prev.epoch_floor && Self::in_scope(caller, &prev.writer_scope)
                     })
             }
+            // The journal's pool writes its own journal log (roster
+            // records), whose writer scope is the pool's (the anchor's).
+            (Tenure::Writer, Role::Pool) => {
+                caller.journal == Some(self.journal) && Self::in_scope(caller, &self.writer_scope)
+            }
             (Tenure::Custody, Role::Pool) => caller.journal == Some(self.journal),
             _ => false,
         }

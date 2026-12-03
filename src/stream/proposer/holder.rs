@@ -26,13 +26,6 @@ pub(crate) fn chosen(votes: &[bool]) -> usize {
     through
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (outgoing && incoming)
-))]
-pub(crate) fn entry_has_majorities(outgoing: bool, incoming: bool) -> bool {
-    outgoing && incoming
-}
-
 /// Entries still needed for a fixed choice, publication, or learner target.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out as int == if frontier < target { target as int - frontier as int } else { 0 },
@@ -46,31 +39,6 @@ pub(crate) fn entries_remaining(target: u64, frontier: u64) -> u64 {
 ))]
 pub(crate) fn ticket_ready(through: u64, chosen: u64, published: u64) -> bool {
     entries_remaining(through, chosen) == 0 && entries_remaining(through, published) == 0
-}
-
-/// `accepted` is the prefix from the learner's own durable `Accepted` reply.
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == match accepted {
-        Some(len) => len >= prefix,
-        None => false,
-    }
-))]
-pub(crate) fn barrier_ready(accepted: Option<u64>, prefix: u64) -> bool {
-    match accepted {
-        Some(len) => entries_remaining(prefix, len) == 0,
-        None => false,
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == if floor >= dispatched { floor } else { dispatched },
-))]
-pub(crate) fn move_floor(floor: u64, dispatched: u64) -> u64 {
-    if floor >= dispatched {
-        floor
-    } else {
-        dispatched
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -136,24 +104,6 @@ pub(crate) fn send_limit(issued: u64, withheld: Option<u64>) -> u64 {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == if !destination && !(accepted matches Some(end) && end > index) && index < issued {
-        index
-    } else { issued },
-))]
-pub(crate) fn learner_first_limit(
-    issued: u64,
-    index: u64,
-    destination: bool,
-    accepted: Option<u64>,
-) -> u64 {
-    if destination || matches!(accepted, Some(end) if end > index) {
-        issued
-    } else {
-        send_limit(issued, Some(index))
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (!custody && expected == head && !records_pending && !ended)
 ))]
@@ -167,49 +117,45 @@ pub(crate) fn end_may_issue(
     !custody && expected == head && !records_pending && !ended
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (joined && !existing_member && !aborted)
-))]
-pub(crate) fn promise_learner(joined: bool, existing_member: bool, aborted: bool) -> bool {
-    joined && !existing_member && !aborted
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum HolderRequest {
     Submit,
     End,
     Trim,
-    StartMove,
+    StartExtend,
 }
 
 /// Publication and round events maintain an existing ballot. This gate
-/// applies to requests that initiate a mutation under that ballot.
+/// applies to requests that initiate a mutation under that ballot: a Custody
+/// tenure only extends (annex 2 §2.4).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (!custody || request is StartMove),
+    out == (!custody || request is StartExtend),
 ))]
 pub(crate) fn admits_request(custody: bool, request: HolderRequest) -> bool {
-    !custody || matches!(request, HolderRequest::StartMove)
+    !custody || matches!(request, HolderRequest::StartExtend)
+}
+
+/// H2: `Extend` is issued in the current segment only after a majority of the
+/// successor's voters promised the same ballot.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (successor_promised && !terminal_issued && !closed),
+))]
+pub(crate) fn extend_may_issue(successor_promised: bool, terminal_issued: bool, closed: bool) -> bool {
+    successor_promised && !terminal_issued && !closed
+}
+
+/// H1: no record reaches the successor before its `Extend` is chosen under
+/// the same ballot; the holder switches only once the `Extend` is published.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (extend_index < published),
+))]
+pub(crate) fn extend_switches(extend_index: u64, published: u64) -> bool {
+    extend_index < published
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn choice_stops_at_the_first_link_missing_a_majority() {
-        let link = entry_has_majorities(true, false);
-        assert_eq!(chosen(&[true, link, true]), 1);
-        assert_eq!(chosen(&[true, true, true]), 3);
-        assert!(!ticket_ready(3, 3, 2));
-        assert!(ticket_ready(3, 3, 3));
-    }
-
-    #[test]
-    fn barrier_requires_an_accepted_reply_through_the_preceding_entry() {
-        assert!(!barrier_ready(None, 0));
-        assert!(!barrier_ready(Some(4), 5));
-        assert!(barrier_ready(Some(5), 5));
-    }
 
     #[test]
     fn quota_refusal_cannot_send_and_retries_cost_no_extra_bytes() {
@@ -229,25 +175,24 @@ mod machine {
     use std::{collections::BTreeMap, ops::Range};
 
     use journal_history::{
-        KeeperId, Lsn,
+        KeeperId, Lsn, StreamId,
         kernel::{
-            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind, Member, Tenure, Zone,
-            authority::{Prefix, voters},
+            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind, Prev, Tenure,
+            authority::Prefix,
         },
     };
 
     use crate::stream::{
-        keeper::kernel::{JoinRole, KReply, KRequest, Record},
+        keeper::kernel::{KReply, KRequest, Record},
         proposer::{
-            outcome::{Failure, Vote, blocked, end_committed_at, fence_position, has_majority},
+            outcome::{Failure, Vote, blocked, end_committed_at, has_majority, missing_majority},
             seal::{Effects, RoundEvent},
         },
     };
 
     use super::{
-        HolderRequest, SubmitDecision, admits_request, barrier_ready, chosen, end_may_issue,
-        entries_remaining, entry_has_majorities, learner_first_limit, move_floor, promise_learner,
-        refusal, send_limit, submit_may_send, ticket_ready,
+        HolderRequest, SubmitDecision, admits_request, chosen, end_may_issue, extend_may_issue,
+        extend_switches, refusal, send_limit, submit_may_send, ticket_ready,
     };
 
     pub(crate) type Ticket = u64;
@@ -255,6 +200,8 @@ mod machine {
     pub(crate) type LeafOf<P> = fn(&P) -> [u8; 32];
     const COPY_ENTRIES: usize = 128;
     const MAX_RECORDS: usize = 4096;
+    /// Promise retries per successor member while `Join` may still be in flight.
+    const NEXT_ATTEMPTS: u8 = 3;
 
     /// Compare logical entries even when one copy has trimmed its payload.
     pub(crate) fn same_entry<P: AsRef<[u8]>>(
@@ -279,7 +226,10 @@ mod machine {
     }
 
     pub(crate) enum HolderEvent<P> {
+        /// A reply from the current segment.
         Round(RoundEvent<P>),
+        /// A reply from the successor of an extend in progress.
+        Next(RoundEvent<P>),
         Submit {
             ticket: Ticket,
             at: Lsn,
@@ -296,11 +246,12 @@ mod machine {
         Publish {
             ticket: Ticket,
         },
-        StartMove {
+        /// Freeze, Join and Promise `next` pipelined, commit `Extend{next}`.
+        /// The holder binds `next.base` and `next.prev` to the frozen head
+        /// (H4); every other field is the caller's placement.
+        StartExtend {
             ticket: Ticket,
-            slot: u8,
-            replacement: (Member, Zone),
-            roster_at: Lsn,
+            next: Genesis,
         },
         Cancel {
             ticket: Ticket,
@@ -318,7 +269,9 @@ mod machine {
         Ended,
         Trimmed,
         Published(Lsn),
-        Moved(Link),
+        /// The `Extend` committed at this virtual position; the log continues
+        /// on the successor, whose first entry is this ballot's Seal.
+        Extended(Lsn),
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -329,12 +282,27 @@ mod machine {
 
     type Output<P> = Effects<P, HolderOutcome>;
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct Promise {
         pub(crate) synced: Option<Ballot>,
         pub(crate) len: u64,
         pub(crate) cut: u64,
         pub(crate) floor: Lsn,
+    }
+
+    /// What the shell needs to continue the same tenure on the successor.
+    pub(crate) struct Extension<P> {
+        pub(crate) next: Genesis,
+        pub(crate) id: StreamId,
+        pub(crate) promises: Vec<(KeeperId, Promise)>,
+        /// Submits frozen during the extend, in arrival order.
+        pub(crate) queued: Vec<Queued<P>>,
+    }
+
+    pub(crate) struct Queued<P> {
+        pub(crate) ticket: Ticket,
+        pub(crate) at: Lsn,
+        pub(crate) records: Vec<P>,
     }
 
     #[derive(Clone, Debug)]
@@ -348,8 +316,6 @@ mod machine {
     #[derive(Clone, Debug)]
     enum Flight {
         Accept(Accept),
-        Join,
-        Promise,
         RefreshPromise,
         Trim(Lsn),
     }
@@ -389,20 +355,46 @@ mod machine {
         }
     }
 
-    struct Move {
-        ticket: Option<Ticket>,
-        link: Link,
-        keeper: KeeperId,
-        phase: MovePhase,
+    /// One successor member during `Joining`.
+    #[derive(Default)]
+    struct NextLane {
+        promise: Option<Promise>,
+        vote: Option<Vote>,
+        attempts: u8,
+        pending: bool,
     }
 
-    #[derive(PartialEq, Eq)]
-    enum MovePhase {
-        Joining,
-        Promising,
-        CatchingUp,
-        Holding,
-        Linked(u64),
+    /// annex 2 §2.4: `Idle | Joining | Proposed`; the switch is the shell's
+    /// install of the successor holder from the `Extension`.
+    enum Extending {
+        Idle,
+        Joining {
+            ticket: Option<Ticket>,
+            next: Genesis,
+            id: StreamId,
+            lanes: BTreeMap<KeeperId, NextLane>,
+        },
+        Proposed {
+            ticket: Option<Ticket>,
+            next: Genesis,
+            id: StreamId,
+            index: u64,
+            at: Lsn,
+            promises: Vec<(KeeperId, Promise)>,
+        },
+    }
+
+    impl Extending {
+        fn active(&self) -> bool {
+            !matches!(self, Self::Idle)
+        }
+
+        fn ticket_mut(&mut self) -> Option<&mut Option<Ticket>> {
+            match self {
+                Self::Idle => None,
+                Self::Joining { ticket, .. } | Self::Proposed { ticket, .. } => Some(ticket),
+            }
+        }
     }
 
     enum Operation {
@@ -412,32 +404,37 @@ mod machine {
         Publish { cut: u64, round: u64 },
     }
 
+    /// One tenure on one segment. Positions (`Lsn`) are virtual: the
+    /// segment's records are `base + 1 ..`; entry indices are local.
     pub(crate) struct Holder<P> {
         genesis: Genesis,
+        id: StreamId,
         ballot: Ballot,
         guard: Guard,
         issued: Vec<KernelEntry<P>>,
         prefix: Prefix,
         records: Vec<u64>,
-        moves: Vec<(u64, Vec<Ensemble>)>,
         first_own_lsn: Lsn,
         floor: Lsn,
-        dispatched_trim_floor: Lsn,
         seal_cut: u64,
         chosen: u64,
         published: u64,
         publication: u64,
         lanes: BTreeMap<KeeperId, Lane>,
         waiting: BTreeMap<Ticket, Operation>,
-        moving: Option<Move>,
+        extending: Extending,
+        queued: Vec<Queued<P>>,
+        extension: Option<Extension<P>>,
         withheld: Option<u64>,
         closed: bool,
         leaf_of: LeafOf<P>,
     }
 
     impl<P: AsRef<[u8]> + Clone> Holder<P> {
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn install(
             genesis: Genesis,
+            id: StreamId,
             ballot: Ballot,
             guard: Guard,
             seed: Vec<KernelEntry<P>>,
@@ -447,16 +444,15 @@ mod machine {
             leaf_of: LeafOf<P>,
         ) -> Option<Self> {
             let mut holder = Self {
-                prefix: Prefix::from_genesis(&genesis),
+                prefix: Prefix::from_genesis(&genesis, id),
                 genesis,
+                id,
                 ballot,
                 guard,
                 issued: Vec::new(),
                 records: Vec::new(),
-                moves: Vec::new(),
                 first_own_lsn: Lsn(0),
                 floor,
-                dispatched_trim_floor: floor,
                 seal_cut: 0,
                 chosen: inherited,
                 published: inherited,
@@ -466,7 +462,9 @@ mod machine {
                     .map(|(keeper, promise)| (keeper, Lane::promised(promise)))
                     .collect(),
                 waiting: BTreeMap::new(),
-                moving: None,
+                extending: Extending::Idle,
+                queued: Vec::new(),
+                extension: None,
                 withheld: None,
                 closed: false,
                 leaf_of,
@@ -479,11 +477,50 @@ mod machine {
             holder.first_own_lsn = Lsn(holder.prefix.head.0.checked_add(1)?);
             holder.seal_cut = holder.len();
             let has_floor = holder.head_at(inherited).0 >= floor.0.checked_sub(1)?;
-            (inherited <= holder.len() && has_floor).then_some(holder)
+            let above_base = floor > holder.genesis.base;
+            (inherited <= holder.len() && has_floor && above_base).then_some(holder)
+        }
+
+        /// The first holder on a successor: its only seed is this ballot's
+        /// Seal at `base`, and every lane is a successor promise.
+        pub(crate) fn successor(
+            extension: &Extension<P>,
+            ballot: Ballot,
+            guard: Guard,
+            leaf_of: LeafOf<P>,
+        ) -> Option<Self> {
+            let base = extension.next.base;
+            let seal = Link {
+                epoch: ballot.epoch,
+                at: base,
+                kind: LinkKind::Seal {
+                    proposal: ballot.proposal,
+                    tenure: ballot.tenure,
+                },
+            };
+            Self::install(
+                extension.next.clone(),
+                extension.id,
+                ballot,
+                guard,
+                vec![Entry::Link(seal)],
+                0,
+                Lsn(base.0.checked_add(1)?),
+                extension.promises.iter().copied(),
+                leaf_of,
+            )
         }
 
         pub(crate) fn ballot(&self) -> Ballot {
             self.ballot
+        }
+
+        pub(crate) fn id(&self) -> StreamId {
+            self.id
+        }
+
+        pub(crate) fn genesis(&self) -> &Genesis {
+            &self.genesis
         }
 
         pub(crate) fn floor(&self) -> Lsn {
@@ -502,10 +539,18 @@ mod machine {
             self.published == self.len()
         }
 
+        pub(crate) fn extending(&self) -> bool {
+            self.extending.active()
+        }
+
+        /// Taken once by the shell after the `Extend` is published.
+        pub(crate) fn take_extension(&mut self) -> Option<Extension<P>> {
+            self.extension.take()
+        }
+
         pub(crate) fn committed_end(&self) -> Option<Lsn> {
-            let size = self.prefix.ended?;
-            self.issued
-                .get(..self.published as usize)?
+            let size = self.prefix.terminal?;
+            self.published_entries()
                 .iter()
                 .any(|entry| {
                     matches!(
@@ -519,17 +564,28 @@ mod machine {
                 .then_some(size)
         }
 
+        /// The successor named by a committed `Extend` in this segment.
+        pub(crate) fn committed_extend(&self) -> Option<&Genesis> {
+            self.published_entries().iter().find_map(|entry| match entry {
+                Entry::Link(Link {
+                    kind: LinkKind::Extend { next },
+                    ..
+                }) => Some(&**next),
+                _ => None,
+            })
+        }
+
         pub(crate) fn ensemble(&self) -> &Ensemble {
-            &self.prefix.ensemble
+            &self.genesis.members
         }
 
         pub(crate) fn has_pending_send(&self) -> bool {
             self.lanes.values().any(|lane| lane.flight.is_some())
         }
 
-        pub(in crate::stream::proposer) fn installation_refusal(&self) -> Failure {
+        pub(crate) fn installation_refusal(&self) -> Failure {
             blocked(
-                &self.prefix.ensemble,
+                &self.genesis.members,
                 self.ballot,
                 |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
                 false,
@@ -542,15 +598,27 @@ mod machine {
             self.issued.len() as u64
         }
 
-        fn head_at(&self, cut: u64) -> Lsn {
-            Lsn(self.records.partition_point(|index| *index < cut) as u64)
+        fn base(&self) -> u64 {
+            self.genesis.base.0
         }
 
+        /// The virtual head after the first `cut` entries.
+        fn head_at(&self, cut: u64) -> Lsn {
+            Lsn(self.base() + self.records.partition_point(|index| *index < cut) as u64)
+        }
+
+        /// The entry index of the record at virtual position `at`.
+        fn record_index(&self, at: Lsn) -> Option<u64> {
+            let local = at.0.checked_sub(self.base())?.checked_sub(1)?;
+            self.records.get(usize::try_from(local).ok()?).copied()
+        }
+
+        /// The entry index after the last record below `floor`.
         fn floor_cut(&self, floor: Lsn) -> u64 {
             floor
                 .0
-                .checked_sub(2)
-                .map_or(0, |record| self.records[record as usize] + 1)
+                .checked_sub(self.base() + 2)
+                .map_or(0, |local| self.records[local as usize] + 1)
         }
 
         fn issue(&mut self, entry: KernelEntry<P>) -> bool {
@@ -560,47 +628,12 @@ mod machine {
                 Entry::Link(link) if self.prefix.push_link(link) => {}
                 _ => return false,
             }
-            let changes_ensemble = matches!(
-                entry,
-                Entry::Link(Link {
-                    kind: LinkKind::Reconfigure { .. },
-                    ..
-                })
-            );
             self.issued.push(entry);
-            if changes_ensemble {
-                self.moves
-                    .push((index, voters(&self.genesis, &self.issued, index)));
-            }
             true
         }
 
-        /// Reconfiguration positions cache the shared authority rule. Record
-        /// positions use the last incoming ensemble, or the genesis ensemble.
-        fn voters(&self, index: u64) -> &[Ensemble] {
-            let slot = self
-                .moves
-                .partition_point(|(position, _)| *position < index);
-            if let Some((_, groups)) = self
-                .moves
-                .get(slot)
-                .filter(|(position, _)| *position == index)
-            {
-                return groups;
-            }
-            let previous = slot.checked_sub(1).and_then(|pos| self.moves.get(pos));
-            let ensemble = previous
-                .and_then(|(_, groups)| groups.last())
-                .unwrap_or(&self.genesis.members);
-            std::slice::from_ref(ensemble)
-        }
-
-        fn majorities(&self, index: u64, voted: impl Fn(KeeperId) -> bool) -> bool {
-            let groups = self.voters(index);
-            entry_has_majorities(
-                has_majority(&groups[0], &voted),
-                groups[1..].iter().all(|e| has_majority(e, &voted)),
-            )
+        fn majority(&self, voted: impl Fn(KeeperId) -> bool) -> bool {
+            has_majority(&self.genesis.members, voted)
         }
 
         fn frontier(&self, low: u64, high: u64, covered: impl Fn(KeeperId, u64) -> bool) -> u64 {
@@ -608,7 +641,7 @@ mod machine {
             while through < high {
                 let stop = through.saturating_add(COPY_ENTRIES as u64).min(high);
                 let votes: Vec<_> = (through..stop)
-                    .map(|index| self.majorities(index, |keeper| covered(keeper, index + 1)))
+                    .map(|index| self.majority(|keeper| covered(keeper, index + 1)))
                     .collect();
                 through += chosen(&votes) as u64;
                 if through < stop {
@@ -630,9 +663,10 @@ mod machine {
                     .get(&keeper)
                     .is_some_and(|lane| lane.published >= cut)
             });
-            let ensemble = &self.voters(self.published)[0];
             let head = self.published_head().0;
-            if let Some(floor) = ensemble
+            if let Some(floor) = self
+                .genesis
+                .members
                 .iter()
                 .filter_map(|(member, _)| self.lanes.get(&member.keeper))
                 .map(|lane| lane.floor)
@@ -645,7 +679,7 @@ mod machine {
         }
 
         fn quorum_floor(&self, floor: u64) -> bool {
-            has_majority(&self.voters(self.published)[0], |keeper| {
+            self.majority(|keeper| {
                 self.lanes
                     .get(&keeper)
                     .is_some_and(|lane| lane.floor >= floor)
@@ -653,8 +687,9 @@ mod machine {
         }
 
         fn retained_bytes(&self, head: Lsn) -> u64 {
-            let first = self.floor.0.saturating_sub(1).min(head.0) as usize;
-            self.records[first..head.0 as usize]
+            let first = self.floor.0.saturating_sub(1).min(head.0).saturating_sub(self.base()) as usize;
+            let last = head.0.saturating_sub(self.base()) as usize;
+            self.records[first..last]
                 .iter()
                 .fold(0, |total: u64, index| {
                     let charge = match &self.issued[*index as usize] {
@@ -665,14 +700,8 @@ mod machine {
                 })
         }
 
-        fn holding(&self) -> bool {
-            self.moving
-                .as_ref()
-                .is_some_and(|movement| movement.phase == MovePhase::Holding)
-        }
-
         fn submit(&mut self, ticket: Ticket, at: Lsn, records: Vec<P>) -> Result<(), Failure> {
-            if self.closed || self.holding() {
+            if self.closed {
                 return Err(Failure::Unavailable);
             }
             let head = self.prefix.head;
@@ -684,7 +713,7 @@ mod machine {
             else {
                 return Err(Failure::Conflict { head: published });
             };
-            if at.0 == 0 || count == 0 {
+            if at.0 <= self.base() || count == 0 {
                 return Err(Failure::Conflict { head: published });
             }
             let params = self.genesis.params;
@@ -706,12 +735,16 @@ mod machine {
                 None
             };
             let overlap = count.min(head.0.saturating_add(1).saturating_sub(at.0)) as usize;
-            let conflict = at.0 > head.0 + 1 || (overlap > 0 && (at < self.first_own_lsn
-                || records[..overlap].iter().enumerate().any(|(offset, asked)| {
-                    let index = self.records[at.0 as usize - 1 + offset];
-                    !matches!(&self.issued[index as usize], Entry::Record(Record::Payload(bytes))
-                        if bytes.as_ref() == asked.as_ref())
-                })));
+            let conflict = at.0 > head.0 + 1
+                || (overlap > 0
+                    && (at < self.first_own_lsn
+                        || records[..overlap].iter().enumerate().any(|(offset, asked)| {
+                            let Some(index) = self.record_index(Lsn(at.0 + offset as u64)) else {
+                                return true;
+                            };
+                            !matches!(&self.issued[index as usize], Entry::Record(Record::Payload(bytes))
+                                if bytes.as_ref() == asked.as_ref())
+                        })));
             let added = size(&records[overlap..]);
             let decision = refusal(
                 too_large.is_some(),
@@ -735,7 +768,7 @@ mod machine {
                 });
             }
             if overlap < records.len() {
-                if let Some(size) = self.prefix.ended {
+                if let Some(size) = self.prefix.terminal {
                     return Err(self
                         .committed_end()
                         .map_or(Failure::Unavailable, |_| Failure::Ended { size }));
@@ -745,11 +778,14 @@ mod machine {
                     debug_assert!(issued);
                 }
             }
-            let span = self.records[at.0 as usize - 1]..self.records[last as usize - 1] + 1;
+            let (Some(first), Some(end)) = (self.record_index(at), self.record_index(Lsn(last)))
+            else {
+                return Err(Failure::Unavailable);
+            };
             self.waiting.insert(
                 ticket,
                 Operation::Append {
-                    span,
+                    span: first..end + 1,
                     last: Lsn(last),
                 },
             );
@@ -757,7 +793,7 @@ mod machine {
         }
 
         fn end(&mut self, ticket: Ticket, size: Lsn) -> Result<(), Failure> {
-            if self.closed || self.holding() {
+            if self.closed || self.extending.active() {
                 return Err(Failure::Unavailable);
             }
             if let Some(index) = self.issued.iter().position(|entry| {
@@ -770,7 +806,7 @@ mod machine {
                 )
             }) {
                 let index = index as u64;
-                if self.prefix.ended == Some(size) {
+                if self.prefix.terminal == Some(size) {
                     self.waiting.insert(ticket, Operation::End { index });
                     return Ok(());
                 }
@@ -782,7 +818,8 @@ mod machine {
                     Failure::Unavailable
                 });
             }
-            if !self.installed()
+            if self.prefix.terminal.is_some()
+                || !self.installed()
                 || self
                     .waiting
                     .values()
@@ -821,117 +858,296 @@ mod machine {
                     Failure::Unavailable
                 });
             }
+            if through.0 <= self.base() {
+                // Nothing of this segment lies at or below `through`.
+                return Err(Failure::Trimmed { floor: self.floor });
+            }
             self.waiting.insert(ticket, Operation::Trim { through });
             Ok(())
         }
 
-        fn start_move(
+        /// Step 1 and 2 of annex 2 §2.4: freeze at `z`, bind `next` to it, and
+        /// send `Join` and `Promise` pipelined to the successor's voters.
+        fn start_extend(
             &mut self,
             ticket: Ticket,
-            slot: u8,
-            (member, zone): (Member, Zone),
-            roster_at: Lsn,
-        ) -> Result<Option<KRequest<P>>, Failure> {
-            let keeper = member.keeper;
-            let rotates = self
-                .prefix
-                .ensemble
-                .get(usize::from(slot))
-                .is_some_and(|(member, _)| member.keeper == keeper);
+            mut next: Genesis,
+        ) -> Result<(StreamId, Vec<(KeeperId, KRequest<P>)>), Failure> {
+            if let Some(size) = self.committed_end() {
+                return Err(Failure::Ended { size });
+            }
+            if self.closed
+                || self.extending.active()
+                || self.prefix.terminal.is_some()
+                || self
+                    .waiting
+                    .values()
+                    .any(|operation| matches!(operation, Operation::End { .. }))
+            {
+                return Err(Failure::Unavailable);
+            }
+            let at = self.prefix.head;
+            next.base = at;
+            next.prev = Some(Prev {
+                log: self.genesis.log_id(),
+                stream: self.id,
+                base: at,
+                epoch_floor: self.ballot.epoch,
+                ensemble: self.genesis.members.clone(),
+                writer_scope: self.genesis.writer_scope.clone(),
+            });
             let link = Link {
-                at: self.prefix.head,
                 epoch: self.ballot.epoch,
-                kind: LinkKind::Reconfigure {
-                    slot,
-                    member,
-                    zone,
-                    roster_at,
+                at,
+                kind: LinkKind::Extend {
+                    next: Box::new(next.clone()),
                 },
             };
+            // valid_next covers extend_ok: params, durability, prev binding.
             let mut trial = self.prefix.clone();
-            if self.closed
-                || self.moving.is_some()
-                || !trial.push_link(&link)
-                || !rotates
-                    && self
-                        .prefix
-                        .ensemble
-                        .iter()
-                        .any(|(member, _)| member.keeper == keeper)
-            {
+            if !trial.push_link(&link) {
                 return Err(Failure::Unavailable);
             }
-            let lane = self.lanes.entry(keeper).or_default();
-            if lane.flight.is_some() || (rotates && !lane.promised) {
-                return Err(Failure::Unavailable);
+            let id = next.stream_id().map_err(|_| Failure::Unavailable)?;
+            let mut lanes = BTreeMap::new();
+            let mut sends = Vec::new();
+            for (member, _) in &next.members {
+                lanes.insert(
+                    member.keeper,
+                    NextLane {
+                        attempts: 1,
+                        pending: true,
+                        ..NextLane::default()
+                    },
+                );
+                sends.push((
+                    member.keeper,
+                    KRequest::Join {
+                        genesis: next.clone(),
+                    },
+                ));
+                sends.push((
+                    member.keeper,
+                    KRequest::Promise {
+                        b: self.ballot,
+                        guard: Guard::None,
+                    },
+                ));
             }
-            lane.vote = None;
-            lane.retry = false;
-            let phase = if rotates {
-                MovePhase::CatchingUp
-            } else {
-                lane.flight = Some(Flight::Join);
-                MovePhase::Joining
-            };
-            self.moving = Some(Move {
+            self.extending = Extending::Joining {
                 ticket: Some(ticket),
-                link,
-                keeper,
-                phase,
-            });
-            Ok((!rotates).then(|| KRequest::Join {
-                genesis: self.genesis.clone(),
-                role: JoinRole::Learn,
-            }))
+                next,
+                id,
+                lanes,
+            };
+            Ok((id, sends))
         }
 
-        fn drive_move(&mut self) {
-            let Some(mut movement) = self.moving.take() else {
+        fn next_reply(
+            &mut self,
+            keeper: KeeperId,
+            reply: Option<KReply<P>>,
+            sends: &mut Vec<(KeeperId, KRequest<P>)>,
+        ) {
+            let ballot = self.ballot;
+            let Extending::Joining { next, lanes, .. } = &mut self.extending else {
                 return;
             };
-            let lane = &self.lanes[&movement.keeper];
-            let acked = lane.acked;
-            if movement.phase == MovePhase::CatchingUp
-                && entries_remaining(self.len(), acked.unwrap_or(0)) <= COPY_ENTRIES as u64
-            {
-                movement.phase = MovePhase::Holding;
-            }
-            if movement.phase == MovePhase::Holding
-                && barrier_ready(acked, self.len())
-                && lane.floor >= move_floor(self.floor.0, self.dispatched_trim_floor.0)
-                && lane.vote == Some(Vote::Ok)
-            {
-                let index = self.len();
-                movement.link.at = self.prefix.head;
-                if self.issue(Entry::Link(movement.link.clone())) {
-                    movement.phase = MovePhase::Linked(index);
+            let Some(lane) = lanes.get_mut(&keeper) else {
+                return;
+            };
+            match reply {
+                // The Join reply is superseded by the pipelined Promise.
+                Some(KReply::Joined) => return,
+                Some(KReply::Promised {
+                    synced,
+                    len,
+                    cut,
+                    floor,
+                }) if floor > next.base => {
+                    lane.pending = false;
+                    lane.promise = Some(Promise {
+                        synced,
+                        len,
+                        cut,
+                        floor,
+                    });
+                    lane.vote = Some(Vote::Ok);
+                }
+                // The Promise overtook its Join, or the copy is starting:
+                // send both again while attempts remain.
+                Some(KReply::NotMember | KReply::Gone | KReply::Busy) | None
+                    if lane.attempts < NEXT_ATTEMPTS =>
+                {
+                    lane.attempts += 1;
+                    lane.pending = true;
+                    sends.push((
+                        keeper,
+                        KRequest::Join {
+                            genesis: next.clone(),
+                        },
+                    ));
+                    sends.push((
+                        keeper,
+                        KRequest::Promise {
+                            b: ballot,
+                            guard: Guard::None,
+                        },
+                    ));
+                }
+                Some(KReply::Expired) => {
+                    lane.pending = false;
+                    lane.vote = Some(Vote::Missing);
+                }
+                reply => {
+                    lane.pending = false;
+                    lane.vote = Some(reply.as_ref().map_or(Vote::Unavailable, Vote::refusal));
                 }
             }
-            self.moving = Some(movement);
         }
 
-        fn participating(&self, keeper: KeeperId) -> bool {
-            let names =
-                |ensemble: &Ensemble| ensemble.iter().any(|(member, _)| member.keeper == keeper);
-            names(&self.prefix.ensemble)
-                || names(&self.voters(self.published)[0])
-                || self
-                    .moves
-                    .iter()
-                    .any(|(index, groups)| *index >= self.published && groups.iter().any(names))
-                || self
-                    .moving
-                    .as_ref()
-                    .is_some_and(|movement| movement.keeper == keeper)
+        /// Steps 2 to 4: promote, propose `Extend`, hand over.
+        fn drive_extend(&mut self, effects: &mut Vec<Output<P>>) {
+            match std::mem::replace(&mut self.extending, Extending::Idle) {
+                Extending::Idle => {}
+                Extending::Joining {
+                    mut ticket,
+                    next,
+                    id,
+                    lanes,
+                } => {
+                    let promised = has_majority(&next.members, |keeper| {
+                        lanes.get(&keeper).is_some_and(|lane| lane.promise.is_some())
+                    });
+                    if extend_may_issue(promised, self.prefix.terminal.is_some(), self.closed) {
+                        let at = self.prefix.head;
+                        let link = Link {
+                            epoch: self.ballot.epoch,
+                            at,
+                            kind: LinkKind::Extend {
+                                next: Box::new(next.clone()),
+                            },
+                        };
+                        let promises = lanes
+                            .iter()
+                            .filter_map(|(&keeper, lane)| {
+                                lane.promise.map(|promise| (keeper, promise))
+                            })
+                            .collect();
+                        let index = self.len();
+                        if !self.issue(Entry::Link(link)) {
+                            self.abort_extend(ticket, Failure::Unavailable, effects);
+                            return;
+                        }
+                        self.extending = Extending::Proposed {
+                            ticket,
+                            next,
+                            id,
+                            index,
+                            at,
+                            promises,
+                        };
+                        return;
+                    }
+                    if lanes.values().any(|lane| lane.pending) {
+                        self.extending = Extending::Joining {
+                            ticket,
+                            next,
+                            id,
+                            lanes,
+                        };
+                        return;
+                    }
+                    let vote = |keeper: KeeperId| lanes.get(&keeper).and_then(|lane| lane.vote);
+                    let failure = if missing_majority(&next.members, vote) {
+                        Failure::Expired
+                    } else {
+                        match blocked(&next.members, self.ballot, vote, false, false, false) {
+                            failure @ (Failure::Fenced(_) | Failure::Unauthorized) => failure,
+                            _ => Failure::Unavailable,
+                        }
+                    };
+                    self.abort_extend(ticket.take(), failure, effects);
+                }
+                Extending::Proposed {
+                    mut ticket,
+                    next,
+                    id,
+                    index,
+                    at,
+                    promises,
+                } => {
+                    if extend_switches(index, self.published) {
+                        if let Some(ticket) = ticket.take() {
+                            effects.push(resolve(ticket, Ok(Success::Extended(at))));
+                        }
+                        self.extension = Some(Extension {
+                            next,
+                            id,
+                            promises,
+                            queued: std::mem::take(&mut self.queued),
+                        });
+                        // The segment is terminal for this tenure.
+                        self.closed = true;
+                        return;
+                    }
+                    let span = index..index + 1;
+                    let held = self.lanes.values().any(|lane| lane.may_hold(&span));
+                    let sending = self.lanes.values().any(|lane| lane.sending(&span));
+                    if let failure @ (Failure::Fenced(_) | Failure::Unauthorized) = blocked(
+                        &self.genesis.members,
+                        self.ballot,
+                        |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
+                        false,
+                        held,
+                        sending,
+                    ) {
+                        // `next` is an orphan; this tenure is over here.
+                        if let Some(ticket) = ticket.take() {
+                            effects.push(resolve(ticket, Err(failure)));
+                        }
+                        for queued in std::mem::take(&mut self.queued) {
+                            effects.push(resolve(queued.ticket, Err(failure)));
+                        }
+                        self.closed = true;
+                        return;
+                    }
+                    self.extending = Extending::Proposed {
+                        ticket,
+                        next,
+                        id,
+                        index,
+                        at,
+                        promises,
+                    };
+                }
+            }
+        }
+
+        /// Abort before `Extend` was issued: unfreeze in `cur`.
+        fn abort_extend(
+            &mut self,
+            ticket: Option<Ticket>,
+            failure: Failure,
+            effects: &mut Vec<Output<P>>,
+        ) {
+            self.extending = Extending::Idle;
+            if let Some(ticket) = ticket {
+                effects.push(resolve(ticket, Err(failure)));
+            }
+            for queued in std::mem::take(&mut self.queued) {
+                if let Err(failure) = self.submit(queued.ticket, queued.at, queued.records) {
+                    effects.push(resolve(queued.ticket, Err(failure)));
+                }
+            }
         }
 
         /// A live member can return after missing the seal's promise round.
-        /// Maintenance retries the open ballot outside the move protocol.
         fn refresh_promises(&mut self, sends: &mut Vec<(KeeperId, KRequest<P>)>) {
-            if self.moving.is_some() || (self.waiting.is_empty() && self.published == self.len()) {
+            if self.waiting.is_empty() && self.published == self.len() {
                 return;
             }
-            for (member, _) in &self.prefix.ensemble {
+            for (member, _) in &self.genesis.members {
                 let lane = self.lanes.entry(member.keeper).or_default();
                 if lane.promised
                     || lane.flight.is_some()
@@ -956,31 +1172,12 @@ mod machine {
 
         fn accept_request(
             &self,
-            keeper: KeeperId,
             lane: &Lane,
             publication: u64,
-            barrier: bool,
         ) -> Option<(Accept, KRequest<P>)> {
             let from = lane.acked.unwrap_or(lane.start);
-            let mut ceiling = send_limit(self.len(), self.withheld);
-            if let Some(Move {
-                keeper: destination,
-                phase: MovePhase::Linked(index),
-                ..
-            }) = &self.moving
-            {
-                ceiling = learner_first_limit(
-                    ceiling,
-                    *index,
-                    keeper == *destination,
-                    self.lanes[destination].acked,
-                );
-            }
-            let floor = if self.moving.is_some() {
-                Lsn(move_floor(self.floor.0, self.dispatched_trim_floor.0))
-            } else {
-                self.floor
-            };
+            let ceiling = send_limit(self.len(), self.withheld);
+            let floor = self.floor;
             let floor_cut = self.floor_cut(floor);
             let cut_limit = self.chosen.min(ceiling);
             let needed = self.seal_cut.max(floor_cut);
@@ -1034,7 +1231,6 @@ mod machine {
                 && lane.acked.is_some()
                 && floor.0 <= lane.floor
                 && publication <= lane.publication
-                && !barrier
             {
                 return None;
             }
@@ -1060,19 +1256,14 @@ mod machine {
             if self.closed {
                 return Vec::new();
             }
-            self.drive_move();
-            // A move carries every floor that an already dispatched Trim
-            // can still establish, even if its caller canceled or timed out.
             let trim = self
                 .waiting
                 .values()
-                .filter(|_| self.moving.is_none())
                 .filter_map(|operation| match operation {
                     Operation::Trim { through } => Some(*through),
                     _ => None,
                 })
                 .max();
-            let governing = &self.voters(self.published)[0];
             let publication = self
                 .waiting
                 .values()
@@ -1086,17 +1277,11 @@ mod machine {
                 .lanes
                 .iter()
                 .filter_map(|(&keeper, lane)| {
-                    if lane.flight.is_some()
-                        || lane.retry
-                        || !lane.promised
-                        || !self.participating(keeper)
-                    {
+                    if lane.flight.is_some() || lane.retry || !lane.promised {
                         return None;
                     }
                     if let Some(through) = trim.filter(|through| {
-                        lane.floor <= through.0
-                            && lane.published >= self.published
-                            && governing.iter().any(|(member, _)| member.keeper == keeper)
+                        lane.floor <= through.0 && lane.published >= self.published
                     }) {
                         return Some((
                             keeper,
@@ -1107,25 +1292,12 @@ mod machine {
                             },
                         ));
                     }
-                    let barrier = lane.vote != Some(Vote::Ok)
-                        && self.moving.as_ref().is_some_and(|movement| {
-                            movement.keeper == keeper
-                                && matches!(
-                                    movement.phase,
-                                    MovePhase::CatchingUp | MovePhase::Holding
-                                )
-                        });
-                    self.accept_request(keeper, lane, publication, barrier)
+                    self.accept_request(lane, publication)
                         .map(|(accept, request)| (keeper, Flight::Accept(accept), request))
                 })
                 .collect();
             plan.into_iter()
                 .map(|(keeper, flight, request)| {
-                    if let Flight::Trim(through) = flight {
-                        self.dispatched_trim_floor = self
-                            .dispatched_trim_floor
-                            .max(Lsn(through.0.saturating_add(1)));
-                    }
                     let lane = self.lanes.get_mut(&keeper).unwrap();
                     lane.flight = Some(flight);
                     lane.vote = None;
@@ -1134,18 +1306,7 @@ mod machine {
                 .collect()
         }
 
-        fn reply(
-            &mut self,
-            keeper: KeeperId,
-            reply: Option<KReply<P>>,
-            sends: &mut Vec<(KeeperId, KRequest<P>)>,
-            effects: &mut Vec<Output<P>>,
-        ) {
-            let existing_member = self
-                .prefix
-                .ensemble
-                .iter()
-                .any(|(member, _)| member.keeper == keeper);
+        fn reply(&mut self, keeper: KeeperId, reply: Option<KReply<P>>) {
             let issued = self.len();
             let Some(lane) = self.lanes.get_mut(&keeper) else {
                 return;
@@ -1154,41 +1315,9 @@ mod machine {
                 return;
             };
             lane.vote = Some(reply.as_ref().map_or(Vote::Unavailable, Vote::refusal));
-            let mut abort = false;
             match (flight, reply) {
-                (Flight::Join, Some(KReply::Joined))
-                    if promise_learner(true, existing_member, self.closed) =>
-                {
-                    if let Some(movement) = self
-                        .moving
-                        .as_mut()
-                        .filter(|movement| movement.keeper == keeper)
-                    {
-                        movement.phase = MovePhase::Promising;
-                        lane.flight = Some(Flight::Promise);
-                        sends.push((
-                            keeper,
-                            KRequest::Promise {
-                                b: self.ballot,
-                                guard: Guard::None,
-                            },
-                        ));
-                    }
-                }
-                (Flight::Promise, Some(KReply::Promised { cut, floor, .. })) => {
-                    if let Some(movement) = self
-                        .moving
-                        .as_mut()
-                        .filter(|movement| movement.keeper == keeper)
-                    {
-                        movement.phase = MovePhase::CatchingUp;
-                        lane.promised = true;
-                        lane.start = cut;
-                        lane.floor = floor.0;
-                    }
-                }
                 (Flight::RefreshPromise, Some(KReply::Promised { cut, floor, .. }))
-                    if cut <= issued && floor.0 > 0 =>
+                    if cut <= issued && floor > self.genesis.base =>
                 {
                     lane.promised = true;
                     lane.start = cut;
@@ -1217,40 +1346,25 @@ mod machine {
                         lane.vote = Some(Vote::Unavailable);
                     }
                     lane.retry = true;
-                    abort = true;
                 }
                 (Flight::Trim(through), Some(KReply::Trimmed { floor })) if floor > through => {
                     lane.floor = lane.floor.max(floor.0);
                     lane.vote = Some(Vote::Ok);
                 }
                 (Flight::Trim(_), _) => lane.retry = true,
-                _ => abort = true,
-            }
-            if abort
-                && self.moving.as_ref().is_some_and(|movement| {
-                    movement.keeper == keeper && !matches!(movement.phase, MovePhase::Linked(_))
-                })
-            {
-                let movement = self.moving.take().unwrap();
-                if let Some(ticket) = movement.ticket {
-                    effects.push(resolve(ticket, Err(Failure::Unavailable)));
-                }
             }
         }
 
         fn outcome(&self, operation: &Operation) -> Option<Result<Success, Failure>> {
             match operation {
                 Operation::Append { span, last } => {
-                    // Publication has already checked each entry against
-                    // its own voters, including both sides of any move link.
                     if ticket_ready(span.end, self.chosen, self.published) {
                         return Some(Ok(Success::Appended(*last)));
                     }
-                    let ensemble = &self.voters(fence_position(span.start, span.end - 1))[0];
                     let held = self.lanes.values().any(|lane| lane.may_hold(span));
                     let sending = self.lanes.values().any(|lane| lane.sending(span));
                     match blocked(
-                        ensemble,
+                        &self.genesis.members,
                         self.ballot,
                         |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
                         false,
@@ -1269,16 +1383,13 @@ mod machine {
                 Operation::Trim { through } => self
                     .quorum_floor(through.0.saturating_add(1))
                     .then_some(Ok(Success::Trimmed)),
-                Operation::Publish { cut, round } => {
-                    let ensemble = &self.voters(self.published)[0];
-                    (*cut <= self.published
-                        && has_majority(ensemble, |keeper| {
-                            self.lanes.get(&keeper).is_some_and(|lane| {
-                                lane.publication >= *round && lane.published >= *cut
-                            })
-                        }))
-                    .then_some(Ok(Success::Published(self.published_head())))
-                }
+                Operation::Publish { cut, round } => (*cut <= self.published
+                    && self.majority(|keeper| {
+                        self.lanes.get(&keeper).is_some_and(|lane| {
+                            lane.publication >= *round && lane.published >= *cut
+                        })
+                    }))
+                .then_some(Ok(Success::Published(self.published_head()))),
             }
         }
 
@@ -1301,21 +1412,20 @@ mod machine {
                 }
                 effects.push(resolve(ticket, result));
             }
-            if self.moving.as_ref().is_some_and(|movement| matches!(movement.phase, MovePhase::Linked(index) if index < self.published)) {
-                let movement = self.moving.take().unwrap();
-                if let Some(ticket) = movement.ticket {
-                    effects.push(resolve(ticket, Ok(Success::Moved(movement.link))));
-                }
-            }
             if self.closed {
                 for (ticket, _) in std::mem::take(&mut self.waiting) {
                     effects.push(resolve(ticket, Err(Failure::Unavailable)));
                 }
-                if let Some(movement) = self.moving.take() {
-                    if let Some(ticket) = movement.ticket {
-                        effects.push(resolve(ticket, Err(Failure::Unavailable)));
+                // Queued submits after a switch travel in the extension.
+                if self.extension.is_none() {
+                    for queued in std::mem::take(&mut self.queued) {
+                        effects.push(resolve(queued.ticket, Err(Failure::Unavailable)));
                     }
                 }
+                if let Some(ticket) = self.extending.ticket_mut().and_then(Option::take) {
+                    effects.push(resolve(ticket, Err(Failure::Unavailable)));
+                }
+                self.extending = Extending::Idle;
             }
         }
 
@@ -1361,19 +1471,28 @@ mod machine {
                 };
                 effects.push(resolve(ticket, result));
             }
+            for queued in std::mem::take(&mut self.queued) {
+                effects.push(resolve(queued.ticket, Err(Failure::Fenced(by))));
+            }
+            if let Some(ticket) = self.extending.ticket_mut().and_then(Option::take) {
+                effects.push(resolve(ticket, Err(Failure::Fenced(by))));
+            }
+            self.extending = Extending::Idle;
             self.closed = true;
             self.finish(effects);
         }
 
         pub(crate) fn advance(&mut self, event: HolderEvent<P>) -> Vec<Output<P>> {
-            if self.closed && matches!(event, HolderEvent::Round(_)) {
+            if self.closed && matches!(event, HolderEvent::Round(_) | HolderEvent::Next(_)) {
                 return Vec::new();
             }
             let request = match &event {
                 HolderEvent::Submit { ticket, .. } => Some((HolderRequest::Submit, *ticket)),
                 HolderEvent::End { ticket, .. } => Some((HolderRequest::End, *ticket)),
                 HolderEvent::Trim { ticket, .. } => Some((HolderRequest::Trim, *ticket)),
-                HolderEvent::StartMove { ticket, .. } => Some((HolderRequest::StartMove, *ticket)),
+                HolderEvent::StartExtend { ticket, .. } => {
+                    Some((HolderRequest::StartExtend, *ticket))
+                }
                 _ => None,
             };
             if let Some((_, ticket)) = request
@@ -1383,13 +1502,12 @@ mod machine {
             }
             let mut effects = Vec::new();
             let mut sends = Vec::new();
+            let mut next_sends = Vec::new();
             match event {
                 HolderEvent::Round(RoundEvent::Reply(keeper, reply)) => {
-                    self.reply(keeper, Some(reply), &mut sends, &mut effects)
+                    self.reply(keeper, Some(reply))
                 }
-                HolderEvent::Round(RoundEvent::Expired(keeper)) => {
-                    self.reply(keeper, None, &mut sends, &mut effects)
-                }
+                HolderEvent::Round(RoundEvent::Expired(keeper)) => self.reply(keeper, None),
                 HolderEvent::Round(RoundEvent::Timer) => {
                     for lane in self.lanes.values_mut() {
                         if lane.vote == Some(Vote::Unavailable) {
@@ -1398,12 +1516,28 @@ mod machine {
                     }
                     self.refresh_promises(&mut sends);
                 }
-                HolderEvent::Round(RoundEvent::Start) => {}
+                HolderEvent::Round(RoundEvent::Start) | HolderEvent::Next(RoundEvent::Start) => {}
+                HolderEvent::Next(RoundEvent::Reply(keeper, reply)) => {
+                    self.next_reply(keeper, Some(reply), &mut next_sends)
+                }
+                HolderEvent::Next(RoundEvent::Expired(keeper)) => {
+                    self.next_reply(keeper, None, &mut next_sends)
+                }
+                HolderEvent::Next(RoundEvent::Timer) => {}
                 HolderEvent::Submit {
                     ticket,
                     at,
                     records,
                 } => {
+                    if self.extending.active() {
+                        // Frozen: the shell replays these on the successor.
+                        self.queued.push(Queued {
+                            ticket,
+                            at,
+                            records,
+                        });
+                        return Vec::new();
+                    }
                     if let Err(failure) = self.submit(ticket, at, records) {
                         return vec![resolve(ticket, Err(failure))];
                     }
@@ -1434,16 +1568,9 @@ mod machine {
                         },
                     );
                 }
-                HolderEvent::StartMove {
-                    ticket,
-                    slot,
-                    replacement,
-                    roster_at,
-                } => {
-                    let keeper = replacement.0.keeper;
-                    match self.start_move(ticket, slot, replacement, roster_at) {
-                        Ok(Some(request)) => sends.push((keeper, request)),
-                        Ok(None) => {}
+                HolderEvent::StartExtend { ticket, next } => {
+                    match self.start_extend(ticket, next) {
+                        Ok((id, requests)) => effects.push(Effects::SendTo(id, requests)),
                         Err(failure) => return vec![resolve(ticket, Err(failure))],
                     }
                 }
@@ -1451,16 +1578,17 @@ mod machine {
                     if self.waiting.remove(&ticket).is_some() {
                         return vec![resolve(ticket, Err(Failure::Unavailable))];
                     }
-                    if let Some(movement) = self
-                        .moving
-                        .as_mut()
-                        .filter(|movement| movement.ticket == Some(ticket))
+                    if let Some(position) =
+                        self.queued.iter().position(|queued| queued.ticket == ticket)
                     {
-                        if matches!(movement.phase, MovePhase::Linked(_)) {
-                            movement.ticket = None;
-                        } else {
-                            self.moving.take();
-                        }
+                        self.queued.remove(position);
+                        return vec![resolve(ticket, Err(Failure::Unavailable))];
+                    }
+                    if let Some(slot) = self.extending.ticket_mut()
+                        && *slot == Some(ticket)
+                    {
+                        // The extend proceeds; only its caller stops waiting.
+                        *slot = None;
                         return vec![resolve(ticket, Err(Failure::Unavailable))];
                     }
                 }
@@ -1469,7 +1597,13 @@ mod machine {
                     return effects;
                 }
             }
+            if !next_sends.is_empty()
+                && let Extending::Joining { id, .. } = &self.extending
+            {
+                effects.push(Effects::SendTo(*id, next_sends));
+            }
             self.update_frontiers();
+            self.drive_extend(&mut effects);
             self.finish(&mut effects);
             if self.closed {
                 return effects;
@@ -1484,207 +1618,5 @@ mod machine {
 
     fn resolve<P>(ticket: Ticket, result: Result<Success, Failure>) -> Output<P> {
         Effects::Resolve(HolderOutcome { ticket, result })
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::stream::proposer::seal::machine_tests::{ballot, genesis, member};
-
-        #[test]
-        fn custody_rejects_mutations_other_than_start_move() {
-            let b = Ballot {
-                tenure: Tenure::Custody,
-                ..ballot(1)
-            };
-            let seal = Link {
-                epoch: b.epoch,
-                at: Lsn(0),
-                kind: LinkKind::Seal {
-                    proposal: b.proposal,
-                    tenure: b.tenure,
-                },
-            };
-            let mut holder = Holder::install(
-                genesis(),
-                b,
-                Guard::None,
-                vec![Entry::Link(seal)],
-                1,
-                Lsn(1),
-                [],
-                |bytes: &[u8; 1]| [bytes[0]; 32],
-            )
-            .unwrap();
-            for event in [
-                HolderEvent::Submit {
-                    ticket: 1,
-                    at: Lsn(1),
-                    records: vec![[7]],
-                },
-                HolderEvent::End {
-                    ticket: 1,
-                    size: Lsn(0),
-                },
-                HolderEvent::Trim {
-                    ticket: 1,
-                    through: Lsn(0),
-                },
-            ] {
-                assert!(matches!(
-                    holder.advance(event).as_slice(),
-                    [Effects::Resolve(HolderOutcome {
-                        ticket: 1,
-                        result: Err(Failure::Unauthorized)
-                    })]
-                ));
-            }
-            assert!(matches!(
-                holder.advance(HolderEvent::StartMove {
-                    ticket: 2, slot: 2, replacement: member(4), roster_at: Lsn(1),
-                }).as_slice(),
-                [Effects::Send(batch)] if matches!(batch.as_slice(),
-                    [(KeeperId(4), KRequest::Join { role: JoinRole::Learn, .. })])
-            ));
-        }
-
-        #[test]
-        fn a_learner_copy_carries_the_floor_past_the_normal_page() {
-            let b = ballot(1);
-            let seal = Link {
-                epoch: b.epoch,
-                at: Lsn(0),
-                kind: LinkKind::Seal {
-                    proposal: b.proposal,
-                    tenure: b.tenure,
-                },
-            };
-            let mut holder = Holder::install(
-                genesis(),
-                b,
-                Guard::None,
-                vec![Entry::Link(seal)],
-                0,
-                Lsn(1),
-                [],
-                |bytes: &[u8; 1]| [bytes[0]; 32],
-            )
-            .unwrap();
-            for _ in 0..COPY_ENTRIES + 1 {
-                assert!(holder.issue(Entry::Record(Record::Payload([7]))));
-            }
-            let chosen = holder.len();
-            holder.chosen = chosen;
-            holder.published = chosen;
-            holder.floor = Lsn(COPY_ENTRIES as u64 + 2);
-            let (_, request) = holder
-                .accept_request(KeeperId(4), &Lane::default(), 0, true)
-                .unwrap();
-            assert!(
-                matches!(request, KRequest::Accept { start: 0, entries, cut, floor, .. }
-                if cut == chosen && floor == holder.floor && entries.len() as u64 == chosen
-                && entries[1..].iter().all(|entry| matches!(entry, Entry::Record(Record::Leaf(_)))))
-            );
-        }
-
-        #[test]
-        fn a_move_carries_a_canceled_trim_before_its_replies_arrive() {
-            let b = ballot(1);
-            let seal = Link {
-                epoch: b.epoch,
-                at: Lsn(0),
-                kind: LinkKind::Seal {
-                    proposal: b.proposal,
-                    tenure: b.tenure,
-                },
-            };
-            let mut holder = Holder::install(
-                genesis(),
-                b,
-                Guard::None,
-                vec![
-                    Entry::Link(seal),
-                    Entry::Record(Record::Payload([7])),
-                    Entry::Record(Record::Payload([8])),
-                ],
-                3,
-                Lsn(1),
-                [],
-                |bytes: &[u8; 1]| [bytes[0]; 32],
-            )
-            .unwrap();
-            for id in 1..=3 {
-                holder.lanes.insert(
-                    KeeperId(id),
-                    Lane {
-                        acked: Some(3),
-                        published: 3,
-                        floor: 1,
-                        vote: Some(Vote::Ok),
-                        promised: true,
-                        ..Lane::default()
-                    },
-                );
-            }
-            assert!(matches!(
-                holder.advance(HolderEvent::Trim { ticket: 1, through: Lsn(1) }).as_slice(),
-                [Effects::Send(batch)] if batch.len() == 3 && batch.iter().all(|(_, request)|
-                    matches!(request, KRequest::Trim { through: Lsn(1), .. }))
-            ));
-            holder.advance(HolderEvent::Cancel { ticket: 1 });
-            let learner = KeeperId(4);
-            holder.advance(HolderEvent::StartMove {
-                ticket: 2,
-                slot: 2,
-                replacement: member(4),
-                roster_at: Lsn(1),
-            });
-            assert!(
-                holder
-                    .advance(HolderEvent::Trim {
-                        ticket: 3,
-                        through: Lsn(2)
-                    })
-                    .is_empty()
-            );
-            holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                learner,
-                KReply::Joined,
-            )));
-            let copy = holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                learner,
-                KReply::Promised {
-                    synced: None,
-                    len: 0,
-                    cut: 0,
-                    floor: Lsn(1),
-                },
-            )));
-            assert_eq!(holder.floor(), Lsn(1));
-            let [Effects::Send(batch)] = copy.as_slice() else {
-                panic!("expected a learner copy")
-            };
-            assert!(matches!(batch.as_slice(),
-                [(id, KRequest::Accept { floor: Lsn(2), cut: 3, entries, .. })] if *id == learner
-                    && matches!(entries.get(1), Some(Entry::Record(Record::Leaf(_))))));
-            for id in 1..=2 {
-                let effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                    KeeperId(id),
-                    KReply::Trimmed { floor: Lsn(2) },
-                )));
-                assert!(effects.is_empty());
-            }
-            assert_eq!(holder.floor(), Lsn(2));
-            let linked = holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                learner,
-                KReply::Accepted { len: 3 },
-            )));
-            let [Effects::Send(batch)] = linked.as_slice() else {
-                panic!("expected a learner link")
-            };
-            assert!(matches!(batch.as_slice(),
-                [(id, KRequest::Accept { floor: Lsn(2), entries, .. })] if *id == learner
-                    && matches!(entries.as_slice(), [Entry::Link(Link { kind: LinkKind::Reconfigure { .. }, .. })])));
-        }
     }
 }

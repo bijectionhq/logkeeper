@@ -82,11 +82,11 @@ pub(crate) const LEAF: &[u8] = b"logkeeper/leaf\0";
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const ROUND: &[u8] = b"logkeeper/round\0";
 #[cfg(not(verus_keep_ghost))]
-pub(crate) const GENESIS: &[u8] = b"logkeeper/genesis\0";
+pub(crate) const GENESIS: &[u8] = b"logkeeper/genesis/v2\0";
 #[cfg(not(verus_keep_ghost))]
-pub(crate) const LINK: &[u8] = b"logkeeper/link\0";
+pub(crate) const LINK: &[u8] = b"logkeeper/link/v2\0";
 #[cfg(not(verus_keep_ghost))]
-pub(crate) const ANCHOR: &[u8] = b"logkeeper/journal\0";
+pub(crate) const ANCHOR: &[u8] = b"logkeeper/journal/v2\0";
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const ROSTER: &[u8] = b"logkeeper/roster\0";
 #[cfg(not(verus_keep_ghost))]

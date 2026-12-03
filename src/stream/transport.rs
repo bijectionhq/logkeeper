@@ -1,7 +1,25 @@
-//! Mutually authenticated keeper TCP connections.
+//! The kernel wire over mutually authenticated TLS (ALPN `logkeeper/kernel/2`).
+//!
+//! Every node (database node, pool manager, repairer, keeper) holds one
+//! certificate whose URI SANs name it (IMPLEMENTATION §2.5):
+//!
+//! - `urn:logkeeper:node:<uuid>`
+//! - `urn:logkeeper:cell:<cell>` and `urn:logkeeper:pool:<pool>`
+//! - `urn:logkeeper:role:<node|pool|repairer|keeper>`
+//! - for `pool` only, `urn:logkeeper:journal:<032x>`
+//!
+//! The keeper derives the request's [`Caller`] from the authenticated peer
+//! certificate alone (`caller`); no message carries an identity as proof.
+//! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo,
+//! which is also every ballot's identity (`Transport::identity_id`).
+//!
+//! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
+//! DNS deployments) and check that the answering certificate names the
+//! keeper they asked for with the `keeper` role.
+
 use std::{
-    collections::{BTreeMap, HashSet},
-    io,
+    collections::HashMap,
+    fmt, io,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,12 +28,18 @@ use std::{
 
 use futures::{StreamExt, stream::FuturesOrdered};
 use journal_contract::BoxFuture;
+use journal_history::{
+    KeeperId,
+    attest::{RosterEntry, stamp::Stamp},
+    kernel::{Caller, CellId, IdentityId, JournalId, KeyDigest, Member, PoolId, Role, Scope},
+};
 use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::mpsc,
     task::JoinSet,
-    time::{Instant as TokioInstant, sleep, timeout},
+    time::timeout,
 };
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
@@ -37,849 +61,297 @@ use tokio_util::sync::CancellationToken;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use super::{
-    codec::{
-        PreparedReply, decode_reply, decode_request, invalid, read_frame,
-        request_write::{MeasuredRequest, RequestWrite},
+    archive::{Archive, ArchiveConfig},
+    keeper::{
+        ArchiveDriver, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs, metrics,
     },
-    keeper::{BufferedReply, History, Keeper, Limits, Scrub},
-    traffic::Traffic,
-    wire::*,
+    kwire::{
+        ALPN, Reply, Request, Transport, TransportError,
+        codec::{read_reply, read_request, write_reply, write_request},
+    },
 };
 
-mod timed_original;
-pub use crate::stream::keeper::durability::SyncMode;
-pub use timed_original::ClockConfig;
+pub use super::keeper::durability::SyncMode;
 
-const ALPN: &[u8] = b"logkeeper-stream-v3";
-const KEEPER_URI: &str = "urn:logkeeper:keeper:";
-const CLIENT_URI: &str = "urn:logkeeper:client:";
-const CONNECTIONS: usize = 256;
-const ROUTE_CONNECTIONS: usize = 64;
-const TAKEOVER_CONNECTIONS: usize = 16;
-const BACKGROUND_CONNECTIONS: usize = 16;
-const IDLE_CHANNELS: usize = 16;
-const IDLE_GRACE: Duration = Duration::from_millis(250);
+/// The port every keeper serves the kernel wire on.
+pub const KEEPER_PORT: u16 = 5448;
+/// The trust anchors when `NodeIdentity::load` is given no CA: this
+/// variable, else `ca.pem` beside the certificate.
+pub const CA_ENV: &str = "LOGKEEPER_CA";
+/// A DNS discovery domain: keeper `<uuid>` is at `<uuid>.<domain>:5448`.
+pub const DISCOVERY_ENV: &str = "LOGKEEPER_DISCOVERY";
+/// A static keeper list, `<uuid>@<host:port>,...`; it wins over DNS.
+pub const KEEPERS_ENV: &str = "LOGKEEPER_KEEPERS";
+
+const URN: &str = "urn:logkeeper:";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
-/// Frames a keeper connection decides concurrently and answers in order.
+const IDLE_PER_KEEPER: usize = 8;
+/// Connections one keeper serves at once.
+const CONNECTIONS: usize = 4096;
+/// Requests one connection decides concurrently, answered in order.
 const SERVER_PIPELINE: usize = 64;
+const MAX_URI_BYTES: usize = 4096;
 
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credentials {
-    pub certificate: PathBuf,
-    pub private_key: PathBuf,
-    pub ca: PathBuf,
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub keeper: uuid::Uuid,
-    pub listen: SocketAddr,
-    /// Where the keeper serves Prometheus text at `/metrics` over plain HTTP,
-    /// normally loopback for a node-local agent (section 12.3).
-    #[serde(default)]
-    pub metrics_listen: Option<SocketAddr>,
-    pub data: PathBuf,
-    pub zone: String,
-    pub tls: Credentials,
-    pub clients: Vec<String>,
-    pub writers: Vec<String>,
-    /// Read-only keeper routes for independently verifying publication repair.
-    #[serde(default)]
-    pub publication_peers: Option<PublicationPeers>,
-    pub limits: Limits,
-    /// The keeper's history keys. Every keeper signs its committed heads.
-    pub history: HistoryConfig,
-    /// The timed-original clock mount, on a keeper that stages originals.
-    pub clock: Option<ClockConfig>,
-    /// Durable writes use `"full"` sync, which is also the default.
-    #[serde(default)]
-    pub sync_mode: SyncMode,
-    /// The background scrub of acknowledged data: on by default at 32 MiB/s,
-    /// one pass a day. It reports damage and changes no data.
-    #[serde(default)]
-    pub scrub: Scrub,
+fn display_error(error: impl fmt::Display) -> io::Error {
+    invalid(error.to_string())
 }
 
-pub use crate::stream::keeper::kernel::IdentityClass;
+// ---------------------------------------------------------------------------
+// Certificates and callers
+// ---------------------------------------------------------------------------
 
-/// Keeper configuration for kernel dispatch, with a separate custody ACL.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KernelConfig {
-    #[serde(flatten)]
-    pub keeper: Config,
-    #[serde(default)]
-    pub repairers: Vec<String>,
+/// Why a peer certificate yields no [`Caller`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallerError {
+    /// The certificate does not parse as X.509, or has trailing bytes.
+    Malformed,
+    /// A required Logkeeper URI SAN is absent.
+    Missing(&'static str),
+    /// A Logkeeper URI SAN appears more than once.
+    Duplicate(&'static str),
+    /// A Logkeeper URI SAN has an invalid value, or an unknown kind.
+    Invalid(&'static str),
+    /// A `journal` SAN on a non-pool certificate, or none on a pool one.
+    Journal,
 }
 
-impl KernelConfig {
-    pub fn read(path: &Path) -> io::Result<Self> {
-        let config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-        config.validate_identities()?;
-        Ok(config)
-    }
-
-    fn validate_identities(&self) -> io::Result<()> {
-        if self
-            .keeper
-            .clients
-            .iter()
-            .chain(&self.keeper.writers)
-            .chain(&self.repairers)
-            .any(|uri| !valid_client_uri(uri))
-        {
-            return Err(invalid("invalid authorized client URI"));
+impl fmt::Display for CallerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed => formatter.write_str("malformed peer certificate"),
+            Self::Missing(kind) => write!(formatter, "missing urn:logkeeper:{kind} SAN"),
+            Self::Duplicate(kind) => write!(formatter, "duplicate urn:logkeeper:{kind} SAN"),
+            Self::Invalid(kind) => write!(formatter, "invalid urn:logkeeper:{kind} SAN"),
+            Self::Journal => formatter.write_str("a journal SAN belongs to pool certificates only"),
         }
-        if self
-            .repairers
-            .iter()
-            .any(|uri| self.keeper.writers.contains(uri))
-        {
-            return Err(invalid(
-                "a principal cannot be both a writer and a repairer",
-            ));
-        }
-        Ok(())
     }
+}
 
-    /// Resolve the ACL against the certificate already authenticated by mTLS.
-    pub fn authenticate(
-        &self,
-        certificate: &CertificateDer<'_>,
-    ) -> io::Result<(journal_history::kernel::IdentityId, IdentityClass)> {
-        let identity = client_identity(certificate)?;
-        let uri = identity.as_str();
-        let writes = self.keeper.writers.iter().any(|entry| entry == uri);
-        let repairs = self.repairers.iter().any(|entry| entry == uri);
-        let class = match (writes, repairs) {
-            (true, false) => IdentityClass::Writer,
-            (false, true) => IdentityClass::Repairer,
-            (false, false) if self.keeper.clients.iter().any(|entry| entry == uri) => {
-                IdentityClass::Client
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "unauthorized keeper client",
-                ));
-            }
+impl std::error::Error for CallerError {}
+
+impl From<CallerError> for io::Error {
+    fn from(error: CallerError) -> Self {
+        io::Error::new(io::ErrorKind::PermissionDenied, error)
+    }
+}
+
+/// Everything a Logkeeper certificate names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub node: KeeperId,
+    pub caller: Caller,
+}
+
+/// The [`Caller`] of an authenticated peer certificate (§2.5).
+pub fn caller(peer: &CertificateDer<'_>) -> Result<Caller, CallerError> {
+    named(peer).map(|named| named.caller)
+}
+
+/// The node UUID and the [`Caller`] of a certificate.
+pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
+    let (remaining, certificate) =
+        parse_x509_certificate(peer.as_ref()).map_err(|_| CallerError::Malformed)?;
+    if !remaining.is_empty() {
+        return Err(CallerError::Malformed);
+    }
+    let key: KeyDigest = Sha256::digest(certificate.tbs_certificate.subject_pki.raw).into();
+    let san = certificate
+        .subject_alternative_name()
+        .map_err(|_| CallerError::Malformed)?
+        .ok_or(CallerError::Missing("node"))?;
+    let mut node = None;
+    let mut cell = None;
+    let mut pool = None;
+    let mut role = None;
+    let mut journal = None;
+    for name in &san.value.general_names {
+        let GeneralName::URI(uri) = name else {
+            continue;
         };
-        Ok((identity_id(&identity), class))
-    }
-}
-
-/// Bind the ballot to the authenticated URI SAN across certificate renewals.
-pub fn identity_id(identity: &Identity) -> journal_history::kernel::IdentityId {
-    use sha2::{Digest, Sha256};
-
-    let mut digest = Sha256::new();
-    digest.update(b"logkeeper/transport/identity/v1\0");
-    digest.update(identity.as_str().as_bytes());
-    digest.finalize().into()
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationPeers {
-    pub url: String,
-    pub tls: Credentials,
-}
-
-/// The keeper's Ed25519 history keys as PKCS#8 files, newest last. Older keys
-/// stay while a chain still names them (section 4.10).
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HistoryConfig {
-    pub keys: Vec<PathBuf>,
-}
-
-impl HistoryConfig {
-    fn signers(&self, tls_public_key: &[u8]) -> io::Result<Vec<journal_history::Signer>> {
-        let mut signers = Vec::new();
-        for path in &self.keys {
-            let metadata = std::fs::metadata(path)?;
-            if !metadata.is_file() || metadata.len() > 256 {
-                return Err(invalid("invalid history key file"));
-            }
-            let signer = journal_history::Signer::from_pkcs8(&std::fs::read(path)?)
-                .map_err(|_| invalid("invalid history Ed25519 key"))?;
-            if signer.public_key().as_slice() == tls_public_key {
-                return Err(invalid("history and TLS keys must be independent"));
-            }
-            signers.push(signer);
-        }
-        Ok(signers)
-    }
-}
-
-impl Config {
-    pub fn read(path: &Path) -> io::Result<Self> {
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
-    }
-
-    pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        self.run(listener, stop, None).await
-    }
-
-    /// Serve with an in-process timed-original clock and its attestation
-    /// public key in place of the `clock` mount, for test harnesses.
-    #[cfg(feature = "testing")]
-    pub(crate) async fn serve_with_clock(
-        self,
-        listener: TcpListener,
-        stop: CancellationToken,
-        clock: Arc<dyn crate::stream::timed::TimedOriginalClock>,
-        attestation: [u8; 32],
-    ) -> io::Result<()> {
-        self.run(listener, stop, Some((clock, attestation))).await
-    }
-
-    async fn run(
-        self,
-        listener: TcpListener,
-        stop: CancellationToken,
-        mounted: Option<(Arc<dyn crate::stream::timed::TimedOriginalClock>, [u8; 32])>,
-    ) -> io::Result<()> {
-        self.sync_mode.install();
-        let id = KeeperId(self.keeper.as_u128());
-        let (acceptor, tls_public_key) = self.tls.server(id)?;
-        if self.zone.is_empty()
-            || self
-                .clients
-                .iter()
-                .chain(&self.writers)
-                .any(|uri| !valid_client_uri(uri))
-        {
-            return Err(invalid("invalid keeper zone or authorized client URI"));
-        }
-        let metrics = match self.metrics_listen {
-            Some(address) => Some(TcpListener::bind(address).await?),
-            None => None,
+        let Some(rest) = uri.strip_prefix(URN) else {
+            continue;
         };
-        let clients: Arc<HashSet<String>> = Arc::new(self.clients.into_iter().collect());
-        let writers: Arc<HashSet<String>> = Arc::new(self.writers.into_iter().collect());
-        let publication_peers = self.publication_peers.as_ref().map(|peers| {
-            let routes = parse_journal_url(&peers.url)?;
-            let transport = TcpTransport::new(
-                &peers.tls,
-                routes.into_iter().map(|(keeper, address)| (keeper, address.to_owned())),
-                Duration::from_secs(2),
-            )?;
-            let principal = transport.identity.as_str();
-            if !clients.contains(principal) || writers.contains(principal) {
-                return Err(invalid("publication peers require a registered read-only client"));
-            }
-            Ok(Arc::new(transport))
-        }).transpose()?;
-        let runtime = tokio::runtime::Handle::current();
-        let zone = self.zone.clone();
-        let (keeper, enrollment) = tokio::task::spawn_blocking(move || {
-            let signers = self.history.signers(&tls_public_key)?;
-            let history_keys: Vec<[u8; 32]> = signers
-                .iter()
-                .map(journal_history::Signer::public_key)
-                .collect();
-            let (clock, attestation) = match (mounted, self.clock) {
-                (Some((clock, attestation)), _) => (Some(clock), Some(attestation)),
-                (None, Some(clock)) => {
-                    let (clock, attestation) =
-                        clock.load(id, &tls_public_key, &history_keys, runtime)?;
-                    (Some(clock), Some(attestation))
-                }
-                (None, None) => (None, None),
-            };
-            let newest = signers
-                .last()
-                .ok_or_else(|| invalid("a keeper needs a history key"))?;
-            let enrollment = Arc::new(super::journal::enrollment(id, newest, attestation, &zone)?);
-            // History refuses an attestation key equal to a history key.
-            let history = History::new(signers, attestation)?;
-            let policy = Arc::new(|_: &Identity, _: StreamId, _: Epoch| true);
-            let keeper = match clock {
-                Some(clock) => {
-                    Keeper::open_with_clock(&self.data, id, self.limits, history, policy, clock)
-                }
-                None => Keeper::open(&self.data, id, self.limits, history),
-            }?;
-            keeper.start_scrub(self.scrub)?;
-            Ok::<_, io::Error>((keeper, enrollment))
-        })
-        .await??;
-        // Aborted with the keeper if serving ends early; drained after `stop`.
-        let exporter = metrics.map(|listener| {
-            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                keeper.clone().serve_metrics(listener, stop.clone()),
-            ))
-        });
-        let mut tasks = JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                result = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some(Err(error)) = result { return Err(error.into()); }
-                }
-                connection = listener.accept(), if tasks.len() < CONNECTIONS => {
-                    let (socket, _) = connection?;
-                    let acceptor = acceptor.clone();
-                    let keeper = keeper.clone();
-                    let clients = Arc::clone(&clients);
-                    let writers = Arc::clone(&writers);
-                    let enrollment = Arc::clone(&enrollment);
-                    let publication_peers = publication_peers.clone();
-                    tasks.spawn(async move {
-                        let _ = serve_connection(
-                            socket, acceptor, clients, writers, keeper, enrollment, publication_peers,
-                        )
-                        .await;
-                    });
-                }
-            }
+        if uri.len() > MAX_URI_BYTES {
+            return Err(CallerError::Invalid("uri"));
         }
-        tasks.shutdown().await;
-        if let Some(exporter) = exporter {
-            let _ = exporter.await;
+        let (kind, value) = rest.split_once(':').ok_or(CallerError::Invalid("uri"))?;
+        match kind {
+            "node" => set(&mut node, "node", parse_node(value)?)?,
+            "cell" => set(
+                &mut cell,
+                "cell",
+                CellId::new(value).ok_or(CallerError::Invalid("cell"))?,
+            )?,
+            "pool" => set(
+                &mut pool,
+                "pool",
+                PoolId::new(value).ok_or(CallerError::Invalid("pool"))?,
+            )?,
+            "role" => set(&mut role, "role", parse_role(value)?)?,
+            "journal" => set(&mut journal, "journal", parse_journal(value)?)?,
+            _ => return Err(CallerError::Invalid("kind")),
         }
-        Ok(())
     }
+    let node = node.ok_or(CallerError::Missing("node"))?;
+    let role = role.ok_or(CallerError::Missing("role"))?;
+    let scope = Scope {
+        cell: cell.ok_or(CallerError::Missing("cell"))?,
+        pool: pool.ok_or(CallerError::Missing("pool"))?,
+    };
+    if matches!(role, Role::Pool) != journal.is_some() {
+        return Err(CallerError::Journal);
+    }
+    Ok(Named {
+        node,
+        caller: Caller {
+            key,
+            role,
+            scope,
+            journal,
+        },
+    })
 }
 
-async fn serve_connection(
-    socket: TcpStream,
-    acceptor: TlsAcceptor,
-    clients: Arc<HashSet<String>>,
-    writers: Arc<HashSet<String>>,
-    keeper: Keeper,
-    enrollment: Arc<Reply>,
-    publication_peers: Option<Arc<TcpTransport>>,
-) -> io::Result<()> {
-    socket.set_nodelay(true)?;
-    let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
-    let (_, peer) = channel.get_ref();
-    let leaf = leaf(peer.peer_certificates())?;
-    let identity = client_identity(leaf)?;
-    let can_read = clients.contains(identity.as_str());
-    let can_write = writers.contains(identity.as_str());
-    if peer.alpn_protocol() != Some(ALPN) || (!can_read && !can_write) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unauthorized keeper client",
-        ));
+fn set<T>(slot: &mut Option<T>, kind: &'static str, value: T) -> Result<(), CallerError> {
+    if slot.replace(value).is_some() {
+        return Err(CallerError::Duplicate(kind));
     }
-    let access = Access {
-        keeper,
-        identity,
-        can_read,
-        can_write,
-        enrollment,
-        publication_peers,
-    };
-    // Pipeline frames: decide them concurrently, so the keeper can group them into one
-    // round, and write the replies in frame order.
-    let (mut read, mut write) = tokio::io::split(channel);
-    let (queue, mut frames) = mpsc::channel(SERVER_PIPELINE);
-    let receive = async {
-        loop {
-            let frame = timeout(FRAME_TIMEOUT, read_frame(&mut read)).await??;
-            if queue.send(decode_request(frame)?).await.is_err() {
-                return Ok::<_, io::Error>(());
-            }
-        }
-    };
-    let send = async {
-        let mut running = FuturesOrdered::new();
-        let mut open = true;
-        loop {
-            tokio::select! {
-                request = frames.recv(), if open && running.len() < SERVER_PIPELINE => match request {
-                    Some(request) => running.push_back(access.answer(request)),
-                    None => open = false,
-                },
-                Some(reply) = running.next(), if !running.is_empty() => {
-                    let reply = reply?;
-                    let frame = PreparedReply::new(&reply.reply)?;
-                    timeout(FRAME_TIMEOUT, frame.write(&mut write)).await??;
-                }
-                else => return Ok::<_, io::Error>(()),
-            }
-        }
-    };
-    tokio::try_join!(receive, send)?;
     Ok(())
 }
 
-struct Access {
-    keeper: Keeper,
-    identity: Identity,
-    can_read: bool,
-    can_write: bool,
-    /// This keeper's answer to `Enrollment`, fixed at startup.
-    enrollment: Arc<Reply>,
-    publication_peers: Option<Arc<TcpTransport>>,
+fn parse_node(value: &str) -> Result<KeeperId, CallerError> {
+    let id = uuid::Uuid::parse_str(value).map_err(|_| CallerError::Invalid("node"))?;
+    if id.is_nil() || id.to_string() != value {
+        return Err(CallerError::Invalid("node"));
+    }
+    Ok(KeeperId(id.as_u128()))
 }
 
-impl Access {
-    fn allowed(&self, request: &Request) -> bool {
-        match request {
-            Request::Read { .. }
-            | Request::Check { .. }
-            | Request::HeadShare { .. }
-            | Request::Chain { .. }
-            | Request::Leaves { .. }
-            | Request::Path { .. }
-            | Request::Consistency { .. } => self.can_read,
-            // Public keys and a zone: any authorized client may build a roster.
-            Request::Enrollment => self.can_read || self.can_write,
-            // Listing exposes every stream ID on the keeper, so only writers may enumerate.
-            Request::List { .. } | Request::Damaged { .. } => self.can_write,
-            Request::FinishPublication { .. } => self.can_write && self.publication_peers.is_some(),
-            Request::Envelope(_) => false,
-            _ => self.can_write,
-        }
-    }
-
-    async fn corroborate_publication(&self, request: &mut Request) -> bool {
-        let Request::FinishPublication { stream, published, .. } = request else {
-            return true;
-        };
-        let (Some(peers), [share]) = (&self.publication_peers, published.shares.as_slice()) else {
-            return false;
-        };
-        let publisher = share.keeper;
-        let Ok(Reply::HeadShare(actual)) = peers.call(publisher, Request::HeadShare { stream: *stream }).await
-        else {
-            return false;
-        };
-        if actual.statement != published.statement
-            || !matches!(actual.shares.as_slice(), [live] if live.keeper == publisher)
-        {
-            return false;
-        }
-        *published = actual;
-        true
-    }
-
-    fn report_publication_capability(&self, reply: &mut Reply) {
-        match reply {
-            Reply::Checked(view) | Reply::Sealed { view, .. } => {
-                view.can_finish_publication &= self.can_write && self.publication_peers.is_some();
-            }
-            Reply::Envelope(replies) => {
-                for reply in replies {
-                    self.report_publication_capability(reply);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Authorize each request of an envelope separately and submit the admitted ones together.
-    async fn answer(&self, mut request: Request) -> io::Result<BufferedReply> {
-        let failed = |error| io::Error::other(format!("{error:?}"));
-        if matches!(request, Request::Enrollment) && self.allowed(&request) {
-            return Ok((*self.enrollment).clone().into());
-        }
-        let Request::Envelope(requests) = request else {
-            return if self.allowed(&request) && self.corroborate_publication(&mut request).await {
-                self.keeper
-                    .call_buffered(&self.identity, request)
-                    .await
-                    .map(|mut answer| {
-                        self.report_publication_capability(&mut answer.reply);
-                        answer
-                    })
-                    .map_err(failed)
-            } else {
-                Ok(Reply::Refused(Refusal::Unauthorized).into())
-            };
-        };
-        let mut replies = vec![Some(Reply::Refused(Refusal::Unauthorized)); requests.len()];
-        let (positions, admitted): (Vec<_>, Vec<_>) = requests
-            .into_iter()
-            .enumerate()
-            .filter(|(_, request)| {
-                self.allowed(request) && !matches!(request, Request::FinishPublication { .. })
-            })
-            .unzip();
-        if admitted.is_empty() {
-            return Ok(Reply::Envelope(replies.into_iter().flatten().collect()).into());
-        }
-        let mut answer = self
-            .keeper
-            .call_buffered(&self.identity, Request::Envelope(admitted))
-            .await
-            .map_err(failed)?;
-        self.report_publication_capability(&mut answer.reply);
-        let Reply::Envelope(decided) = &mut answer.reply else {
-            return Err(invalid("keeper refused an envelope"));
-        };
-        if decided.len() != positions.len() {
-            return Err(invalid("keeper envelope reply mismatch"));
-        }
-        for (position, reply) in positions.into_iter().zip(decided.drain(..)) {
-            replies[position] = Some(reply);
-        }
-        answer.reply = Reply::Envelope(replies.into_iter().flatten().collect());
-        Ok(answer)
+fn parse_role(value: &str) -> Result<Role, CallerError> {
+    match value {
+        "node" => Ok(Role::Node),
+        "pool" => Ok(Role::Pool),
+        "repairer" => Ok(Role::Repairer),
+        "keeper" => Ok(Role::Keeper),
+        _ => Err(CallerError::Invalid("role")),
     }
 }
 
-pub(super) type Channel = TlsStream<TcpStream>;
-
-mod mux;
-
-/// Requests at least this large use pooled exclusive connections, so that a large
-/// record never delays the small requests coalesced on the shared connection.
-const SHARED_REQUEST_BYTES: usize = 1024 * 1024;
-
-struct Route {
-    keeper: KeeperId,
-    address: String,
-    shared: mux::Mux,
-    takeover_shared: mux::Mux,
-    idle: Arc<Mutex<Idle>>,
-    connections: Semaphore,
-    takeover: Semaphore,
-    background: Semaphore,
+fn parse_journal(value: &str) -> Result<JournalId, CallerError> {
+    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(CallerError::Invalid("journal"));
+    }
+    u128::from_str_radix(value, 16)
+        .map(JournalId)
+        .map_err(|_| CallerError::Invalid("journal"))
 }
 
-struct Idle {
-    channels: Vec<(TokioInstant, Channel)>,
-    pruning: bool,
+/// This node's certificate chain, private key and trust anchors.
+pub struct NodeIdentity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    roots: Arc<RootCertStore>,
+    named: Named,
 }
 
-impl Route {
-    fn new(keeper: KeeperId, address: String, tls: &TlsConnector, deadline: Duration) -> Self {
+impl Clone for NodeIdentity {
+    fn clone(&self) -> Self {
         Self {
-            shared: mux::Mux::new(keeper, address.clone(), tls.clone(), deadline),
-            takeover_shared: mux::Mux::new(keeper, address.clone(), tls.clone(), deadline),
-            keeper,
-            address,
-            idle: Arc::new(Mutex::new(Idle {
-                channels: Vec::new(),
-                pruning: false,
-            })),
-            connections: Semaphore::new(ROUTE_CONNECTIONS),
-            takeover: Semaphore::new(TAKEOVER_CONNECTIONS),
-            background: Semaphore::new(BACKGROUND_CONNECTIONS),
+            chain: self.chain.clone(),
+            key: self.key.clone_key(),
+            roots: Arc::clone(&self.roots),
+            named: self.named.clone(),
         }
     }
+}
 
-    fn recycle(&self, channel: Channel) {
-        let mut idle = self.idle.lock();
-        idle.channels.push((TokioInstant::now(), channel));
-        if idle.channels.len() <= IDLE_CHANNELS || idle.pruning {
-            return;
-        }
-        idle.pruning = true;
-        let idle = Arc::downgrade(&self.idle);
-        tokio::spawn(async move {
-            loop {
-                sleep(IDLE_GRACE).await;
-                let Some(idle) = idle.upgrade() else { return };
-                let mut idle = idle.lock();
-                let excess = idle.channels.len().saturating_sub(IDLE_CHANNELS);
-                let expired = idle
-                    .channels
-                    .partition_point(|(used, _)| used.elapsed() >= IDLE_GRACE);
-                idle.channels.drain(..excess.min(expired));
-                if idle.channels.len() <= IDLE_CHANNELS {
-                    idle.pruning = false;
-                    return;
-                }
-            }
-        });
+impl fmt::Debug for NodeIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NodeIdentity")
+            .field("named", &self.named)
+            .finish_non_exhaustive()
     }
 }
 
-pub struct TcpTransport {
-    identity: Identity,
-    tls: TlsConnector,
-    routes: BTreeMap<KeeperId, Arc<Route>>,
-    deadline: Duration,
-    proximity: Arc<Mutex<Proximity>>,
-}
+impl NodeIdentity {
+    /// Load a PEM certificate chain and private key. The trust anchors are
+    /// `$LOGKEEPER_CA`, else `ca.pem` beside the certificate.
+    pub fn load(cert: &Path, key: &Path) -> io::Result<Self> {
+        let ca = match std::env::var_os(CA_ENV) {
+            Some(path) => PathBuf::from(path),
+            None => cert
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("ca.pem"),
+        };
+        Self::load_with_ca(cert, key, &ca)
+    }
 
-/// Keepers nearest first: those whose first connection completed, in
-/// completion order, then the others in route order.
-struct Proximity {
-    order: Vec<KeeperId>,
-    measured: usize,
-}
+    pub fn load_with_ca(cert: &Path, key: &Path, ca: &Path) -> io::Result<Self> {
+        let chain = certificates(cert)?;
+        let key = PrivateKeyDer::from_pem_file(key).map_err(display_error)?;
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates(ca)? {
+            roots.add(certificate).map_err(display_error)?;
+        }
+        Self::new(chain, key, roots)
+    }
 
-impl TcpTransport {
-    /// Routes to keepers whose identities are already known, in order.
     pub fn new(
-        credentials: &Credentials,
-        routes: impl IntoIterator<Item = (KeeperId, String)>,
-        deadline: Duration,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        roots: RootCertStore,
     ) -> io::Result<Self> {
-        let (tls, identity) = credentials.client()?;
-        let mut order = Vec::new();
-        let mut table = BTreeMap::new();
-        for (id, address) in routes {
-            if id.0 == 0
-                || table
-                    .insert(id, Arc::new(Route::new(id, address, &tls, deadline)))
-                    .is_some()
-            {
-                return Err(invalid("invalid or duplicate keeper route"));
-            }
-            order.push(id);
-        }
+        let leaf = chain
+            .first()
+            .ok_or_else(|| invalid("empty certificate chain"))?;
+        let named = named(leaf)?;
         Ok(Self {
-            identity,
-            tls,
-            routes: table,
-            deadline,
-            proximity: Arc::new(Mutex::new(Proximity { order, measured: 0 })),
+            chain,
+            key,
+            roots: Arc::new(roots),
+            named,
         })
     }
 
-    /// Routes to the named keepers of `journal_url`, spares included, and
-    /// their IDs in URL order for [`Writer::new`](super::writer::Writer::new).
-    /// The roster comes from the verified journal chain, so the URL is only
-    /// an address book. Opening contacts no keeper: each one is connected in
-    /// the background to rank reads by proximity, and a keeper that is down
-    /// keeps its URL place after the reachable ones. Call it within a Tokio
-    /// runtime.
-    pub fn open(
-        journal_url: &str,
-        credentials: &Credentials,
-        deadline: Duration,
-    ) -> io::Result<(Self, Vec<KeeperId>)> {
-        let entries = parse_journal_url(journal_url)?;
-        let keepers: Vec<KeeperId> = entries.iter().map(|(id, _)| *id).collect();
-        let transport = Self::new(
-            credentials,
-            entries
-                .into_iter()
-                .map(|(id, address)| (id, address.to_owned())),
-            deadline,
-        )?;
-        for route in transport.routes.values() {
-            tokio::spawn(probe(
-                route.clone(),
-                transport.tls.clone(),
-                transport.proximity.clone(),
-                deadline,
-            ));
-        }
-        Ok((transport, keepers))
+    /// SHA-256 of this node's SubjectPublicKeyInfo: every ballot's identity.
+    pub fn key_digest(&self) -> KeyDigest {
+        self.named.caller.key
     }
 
-    async fn exchange(&self, keeper: KeeperId, request: Request) -> Result<Reply, TransportError> {
-        let route = self
-            .routes
-            .get(&keeper)
-            .ok_or(TransportError::Unreachable)?;
-        // Takeover and background frames stay off the ordered commit connection.
-        let class = Traffic::of(&request);
-        let measured = if class == Traffic::Background
-            || matches!(
-                request,
-                Request::StageOriginal { .. }
-                    | Request::SampleClock { .. }
-                    | Request::Recover { .. }
-                    | Request::FinishPublication { .. }
-                    | Request::Envelope(_)
-            ) {
-            None
-        } else {
-            let measured = MeasuredRequest::new(&request);
-            if measured.enveloped_len() < SHARED_REQUEST_BYTES {
-                drop(request);
-                let mux = if class == Traffic::Commit { &route.shared } else { &route.takeover_shared };
-                return mux.call(measured).await;
-            }
-            Some(measured)
-        };
-        let _lane = match class {
-            Traffic::Commit => None,
-            Traffic::Takeover => Some(route.takeover.acquire().await.expect("open route")),
-            Traffic::Background => Some(route.background.acquire().await.expect("open route")),
-        };
-        let _connection = route.connections.acquire().await.expect("open route");
-        let request = match measured {
-            Some(measured) => {
-                drop(request);
-                RequestWrite::single(measured)
-            }
-            None => RequestWrite::preflight(request),
-        }
-        .map_err(protocol)?;
-        let idle = route.idle.lock().channels.pop().map(|(_, channel)| channel);
-        let mut channel = match idle {
-            Some(channel) => channel,
-            None => {
-                let (peer, channel) = connect(&self.tls, &route.address)
-                    .await
-                    .map_err(connection_error)?;
-                if peer != keeper {
-                    return Err(TransportError::Protocol(
-                        "keeper URI does not match route".into(),
-                    ));
-                }
-                channel
-            }
-        };
-        request
-            .write(&mut channel)
-            .await
-            .map_err(connection_error)?;
-        let reply = decode_reply(read_frame(&mut channel).await.map_err(connection_error)?)
-            .map_err(protocol)?;
-        route.recycle(channel);
-        Ok(reply)
-    }
-}
-
-impl Transport for TcpTransport {
-    fn identity(&self) -> &Identity {
-        &self.identity
+    /// The node UUID the certificate names.
+    pub fn node(&self) -> KeeperId {
+        self.named.node
     }
 
-    fn read_order(&self, mut ensemble: [KeeperId; 3]) -> [KeeperId; 3] {
-        let proximity = self.proximity.lock();
-        ensemble.sort_by_key(|keeper| {
-            proximity
-                .order
-                .iter()
-                .position(|id| id == keeper)
-                .unwrap_or(usize::MAX)
-        });
-        ensemble
+    /// How a keeper sees this node.
+    pub fn caller(&self) -> &Caller {
+        &self.named.caller
     }
 
-    fn call(
-        &self,
-        keeper: KeeperId,
-        request: Request,
-    ) -> BoxFuture<'_, Result<Reply, TransportError>> {
-        let wait = match request {
-            Request::Read { wait_ms, .. } => Duration::from_millis(u64::from(wait_ms)),
-            _ => Duration::ZERO,
-        };
-        Box::pin(async move {
-            timeout(
-                self.deadline.saturating_add(wait),
-                self.exchange(keeper, request),
-            )
-            .await
-            .map_err(|_| TransportError::TimedOut)?
-        })
-    }
-}
-
-/// Connect to `route` once, rank it by when that completed, and keep the
-/// connection for its first calls.
-async fn probe(
-    route: Arc<Route>,
-    tls: TlsConnector,
-    proximity: Arc<Mutex<Proximity>>,
-    deadline: Duration,
-) {
-    let Ok(Ok((peer, channel))) = timeout(deadline, connect(&tls, &route.address)).await else {
-        return;
-    };
-    if peer != route.keeper {
-        return;
-    }
-    route.shared.adopt(channel);
-    let mut proximity = proximity.lock();
-    let Proximity { order, measured } = &mut *proximity;
-    if let Some(position) = order.iter().position(|id| *id == route.keeper) {
-        let keeper = order.remove(position);
-        order.insert(*measured, keeper);
-        *measured += 1;
-    }
-}
-
-async fn connect(tls: &TlsConnector, address: &str) -> io::Result<(KeeperId, Channel)> {
-    let socket = TcpStream::connect(address).await?;
-    socket.set_nodelay(true)?;
-    // The server verifier validates a keeper URI identity. SNI and DNS names are unused.
-    let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
-    let channel = tls.connect(name, socket).await?;
-    let (_, peer) = channel.get_ref();
-    if peer.alpn_protocol() != Some(ALPN) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "invalid keeper ALPN",
-        ));
-    }
-    let id = keeper_id(leaf(peer.peer_certificates())?)?;
-    Ok((id, channel))
-}
-
-impl Credentials {
-    /// The credentials in `dir`: `certificate.pem`, `private-key.pem` and
-    /// `ca.pem`, as `deploy/issue-client.sh` and `logkeeper dev` write them.
-    pub fn from_directory(dir: &Path) -> Self {
-        Self {
-            certificate: dir.join("certificate.pem"),
-            private_key: dir.join("private-key.pem"),
-            ca: dir.join("ca.pem"),
-        }
-    }
-
-    fn server(&self, keeper: KeeperId) -> io::Result<(TlsAcceptor, Vec<u8>)> {
-        Self::build_server(
-            keeper,
-            certificates(&self.certificate)?,
-            self.key()?,
-            self.root_store()?,
-        )
-    }
-
-    fn build_server(
-        keeper: KeeperId,
-        chain: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-        roots: RootCertStore,
-    ) -> io::Result<(TlsAcceptor, Vec<u8>)> {
-        let provider = Arc::new(ring::default_provider());
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()
-                .map_err(display_error)?;
-        let certificate = leaf(Some(&chain))?;
-        if keeper_id(certificate)? != keeper {
-            return Err(invalid("configured keeper does not match certificate URI"));
-        }
+    /// The SubjectPublicKeyInfo key bytes, which history keys must differ from.
+    pub fn public_key(&self) -> io::Result<Vec<u8>> {
         let (_, certificate) =
-            parse_x509_certificate(certificate.as_ref()).map_err(display_error)?;
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .map_err(display_error)?
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(chain, key)
-            .map_err(display_error)?;
-        config.alpn_protocols = vec![ALPN.to_vec()];
-        config.send_tls13_tickets = 0;
-        Ok((TlsAcceptor::from(Arc::new(config)), public_key))
+            parse_x509_certificate(self.chain[0].as_ref()).map_err(display_error)?;
+        Ok(certificate.public_key().subject_public_key.data.to_vec())
     }
 
-    fn client(&self) -> io::Result<(TlsConnector, Identity)> {
-        let chain = certificates(&self.certificate)?;
-        let identity = client_identity(leaf(Some(&chain))?)?;
-        Ok((self.connector(chain)?, identity))
+    fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(ring::default_provider())
     }
 
-    fn connector(&self, chain: Vec<CertificateDer<'static>>) -> io::Result<TlsConnector> {
-        Self::build_connector(chain, self.key()?, self.root_store()?)
-    }
-
-    fn build_connector(
-        chain: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-        roots: RootCertStore,
-    ) -> io::Result<TlsConnector> {
-        let provider = Arc::new(ring::default_provider());
+    fn connector(&self) -> io::Result<TlsConnector> {
+        let provider = Self::provider();
         let verifier = Arc::new(KeeperVerifier {
-            roots,
+            roots: Arc::clone(&self.roots),
             algorithms: provider.signature_verification_algorithms,
         });
         let mut config = ClientConfig::builder_with_provider(provider)
@@ -887,7 +359,7 @@ impl Credentials {
             .map_err(display_error)?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(chain, key)
+            .with_client_auth_cert(self.chain.clone(), self.key.clone_key())
             .map_err(display_error)?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.enable_sni = false;
@@ -895,22 +367,33 @@ impl Credentials {
         Ok(TlsConnector::from(Arc::new(config)))
     }
 
-    pub(super) fn key(&self) -> io::Result<PrivateKeyDer<'static>> {
-        PrivateKeyDer::from_pem_file(&self.private_key).map_err(display_error)
-    }
-
-    pub(super) fn root_store(&self) -> io::Result<RootCertStore> {
-        let mut roots = RootCertStore::empty();
-        for certificate in certificates(&self.ca)? {
-            roots.add(certificate).map_err(display_error)?;
+    fn acceptor(&self) -> io::Result<TlsAcceptor> {
+        if !matches!(self.named.caller.role, Role::Keeper) {
+            return Err(invalid("a keeper serves with a keeper-role certificate"));
         }
-        Ok(roots)
+        let provider = Self::provider();
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::clone(&self.roots), Arc::clone(&provider))
+                .build()
+                .map_err(display_error)?;
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .map_err(display_error)?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(self.chain.clone(), self.key.clone_key())
+            .map_err(display_error)?;
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        config.send_tls13_tickets = 0;
+        Ok(TlsAcceptor::from(Arc::new(config)))
     }
 }
 
+/// A keeper's server certificate must chain to the trust anchors and carry
+/// the `keeper` role. Which keeper it names is checked after the handshake
+/// against the keeper the client dialed.
 #[derive(Debug)]
 struct KeeperVerifier {
-    roots: RootCertStore,
+    roots: Arc<RootCertStore>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -931,8 +414,12 @@ impl ServerCertVerifier for KeeperVerifier {
             now,
             self.algorithms.all,
         )?;
-        keeper_id(end_entity).map_err(|_| CertificateError::NotValidForName)?;
-        Ok(ServerCertVerified::assertion())
+        match named(end_entity) {
+            Ok(named) if matches!(named.caller.role, Role::Keeper) => {
+                Ok(ServerCertVerified::assertion())
+            }
+            _ => Err(CertificateError::NotValidForName.into()),
+        }
     }
 
     fn verify_tls12_signature(
@@ -965,173 +452,503 @@ fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
         .map_err(display_error)
 }
 
-pub(super) fn leaf<'cert, 'der>(
-    chain: Option<&'cert [CertificateDer<'der>]>,
-) -> io::Result<&'cert CertificateDer<'der>> {
-    chain
-        .and_then(|chain| chain.first())
-        .ok_or_else(|| invalid("missing peer certificate"))
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+/// Where a keeper listens. Discovery is not trusted: the answering
+/// certificate must name the keeper asked for.
+pub trait Discovery: Send + Sync {
+    /// A `host:port` for `keeper`.
+    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>>;
 }
 
-pub(super) fn valid_client_uri(uri: &str) -> bool {
-    uri.strip_prefix(CLIENT_URI)
-        .is_some_and(|name| !name.is_empty() && uri.len() <= 4096)
+/// `<uuid>.<domain>:5448`.
+#[derive(Clone, Debug)]
+pub struct DnsDiscovery {
+    domain: String,
 }
 
-fn certificate_uri(certificate: &CertificateDer<'_>, prefix: &str) -> io::Result<String> {
-    let (remaining, certificate) =
-        parse_x509_certificate(certificate.as_ref()).map_err(display_error)?;
-    if !remaining.is_empty() {
-        return Err(invalid("trailing certificate bytes"));
+impl DnsDiscovery {
+    pub fn new(domain: String) -> Self {
+        Self {
+            domain: domain.trim_end_matches('.').to_owned(),
+        }
     }
-    let san = certificate
-        .subject_alternative_name()
-        .map_err(display_error)?
-        .ok_or_else(|| invalid("missing certificate URI SAN"))?;
-    let mut names = san.value.general_names.iter().filter_map(|san| match san {
-        GeneralName::URI(uri) if uri.starts_with(prefix) => Some(*uri),
-        _ => None,
-    });
-    let uri = names
-        .next()
-        .ok_or_else(|| invalid("missing Logkeeper certificate URI"))?;
-    if names.next().is_some() || uri.len() <= prefix.len() {
-        return Err(invalid("ambiguous or empty Logkeeper certificate URI"));
-    }
-    Ok(uri.to_owned())
 }
 
-pub(super) fn client_identity(certificate: &CertificateDer<'_>) -> io::Result<Identity> {
-    let uri = certificate_uri(certificate, CLIENT_URI)?;
-    if !valid_client_uri(&uri) {
-        return Err(invalid("invalid client URI"));
+impl Discovery for DnsDiscovery {
+    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
+        let name = format!(
+            "{}.{}:{KEEPER_PORT}",
+            uuid::Uuid::from_u128(keeper.0),
+            self.domain
+        );
+        Box::pin(async move { Ok(name) })
     }
-    Ok(Identity::from(uri))
 }
 
-pub(super) fn keeper_id(certificate: &CertificateDer<'_>) -> io::Result<KeeperId> {
-    let uri = certificate_uri(certificate, KEEPER_URI)?;
-    let id = uuid::Uuid::parse_str(&uri[KEEPER_URI.len()..]).map_err(display_error)?;
-    if id.is_nil() || id.to_string() != uri[KEEPER_URI.len()..] {
-        return Err(invalid("keeper URI requires a nonzero canonical UUID"));
-    }
-    Ok(KeeperId(id.as_u128()))
+/// A fixed keeper list, for tests and small deployments.
+#[derive(Clone, Debug, Default)]
+pub struct StaticDiscovery {
+    keepers: HashMap<KeeperId, String>,
 }
 
-/// Most keepers a journal URL can list.
-const MAX_URL_KEEPERS: usize = 1024;
+impl StaticDiscovery {
+    pub fn new(keepers: impl IntoIterator<Item = (KeeperId, String)>) -> Self {
+        Self {
+            keepers: keepers.into_iter().collect(),
+        }
+    }
 
-/// Parse `logkeeper+tls://UUID@HOST:PORT,UUID@HOST:PORT,UUID@HOST:PORT[,...]`:
-/// every keeper by name, spares included, each once.
-fn parse_journal_url(url: &str) -> io::Result<Vec<(KeeperId, &str)>> {
-    let entries = url
-        .strip_prefix("logkeeper+tls://")
-        .ok_or_else(|| invalid("invalid journal URL scheme"))?
-        .split(',')
-        .map(|entry| {
+    /// Parse `<uuid>@<host:port>,...`.
+    pub fn parse(list: &str) -> io::Result<Self> {
+        let mut keepers = HashMap::new();
+        for entry in list.split(',').filter(|entry| !entry.is_empty()) {
             let (id, address) = entry
                 .split_once('@')
-                .ok_or_else(|| invalid("a journal URL entry needs a keeper UUID"))?;
-            let id = uuid::Uuid::parse_str(id)
-                .map_err(|_| invalid("invalid journal URL keeper UUID"))?
-                .as_u128();
-            if id == 0 {
-                return Err(invalid("invalid journal URL keeper UUID"));
+                .ok_or_else(|| invalid("keeper entries are <uuid>@<host:port>"))?;
+            let id = parse_node(id).map_err(io::Error::from)?;
+            if address.is_empty() || keepers.insert(id, address.to_owned()).is_some() {
+                return Err(invalid("empty or duplicate keeper entry"));
             }
-            if address.is_empty() || address.contains(['/', '?', '#', '@']) {
-                return Err(invalid("invalid journal URL keeper address"));
-            }
-            Ok((KeeperId(id), address))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    if !(3..=MAX_URL_KEEPERS).contains(&entries.len()) {
-        return Err(invalid("expected at least three keepers"));
-    }
-    if entries
-        .iter()
-        .enumerate()
-        .any(|(i, (id, _))| entries[..i].iter().any(|(seen, _)| seen == id))
-    {
-        return Err(invalid("duplicate journal URL keeper"));
-    }
-    Ok(entries)
-}
-
-/// The named entries of a journal URL whose entries may omit the keeper
-/// UUID (`logkeeper+tls://HOST:PORT,...`), as `journal init` takes it before
-/// the keepers' IDs are known. Each keeper's ID comes from its mutually
-/// authenticated TLS certificate, and a named entry must match it. Returns
-/// the entries in URL order.
-pub async fn discover(
-    journal_url: &str,
-    credentials: &Credentials,
-    deadline: Duration,
-) -> io::Result<Vec<(KeeperId, String)>> {
-    let addresses = journal_url
-        .strip_prefix("logkeeper+tls://")
-        .ok_or_else(|| invalid("invalid journal URL scheme"))?
-        .split(',')
-        .map(|entry| match entry.split_once('@') {
-            Some((id, address)) => {
-                let id = uuid::Uuid::parse_str(id)
-                    .map_err(|_| invalid("invalid journal URL keeper UUID"))?;
-                Ok((Some(KeeperId(id.as_u128())), address))
-            }
-            None => Ok((None, entry)),
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    if addresses
-        .iter()
-        .any(|(_, address)| address.is_empty() || address.contains(['/', '?', '#', '@']))
-    {
-        return Err(invalid("invalid journal URL keeper address"));
-    }
-    let (tls, _) = credentials.client()?;
-    let mut entries = Vec::with_capacity(addresses.len());
-    for (named, address) in addresses {
-        let (id, _) = timeout(deadline, connect(&tls, address))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper did not answer"))??;
-        if named.is_some_and(|named| named != id) {
-            return Err(invalid("a journal URL entry names another keeper"));
         }
-        entries.push((id, address.to_owned()));
-    }
-    let url = named_url(&entries);
-    parse_journal_url(&url)?;
-    Ok(entries)
-}
-
-/// The journal URL naming every entry: `logkeeper+tls://UUID@HOST:PORT,...`.
-pub fn named_url(entries: &[(KeeperId, String)]) -> String {
-    let entries: Vec<String> = entries
-        .iter()
-        .map(|(id, address)| format!("{}@{address}", uuid::Uuid::from_u128(id.0)))
-        .collect();
-    format!("logkeeper+tls://{}", entries.join(","))
-}
-
-/// The named entries of `journal_url`, in URL order.
-pub fn journal_url_entries(journal_url: &str) -> io::Result<Vec<(KeeperId, String)>> {
-    Ok(parse_journal_url(journal_url)?
-        .into_iter()
-        .map(|(id, address)| (id, address.to_owned()))
-        .collect())
-}
-
-fn display_error(error: impl std::fmt::Display) -> io::Error {
-    invalid(&error.to_string())
-}
-fn protocol(error: io::Error) -> TransportError {
-    TransportError::Protocol(error.to_string())
-}
-fn connection_error(error: io::Error) -> TransportError {
-    match error.kind() {
-        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => protocol(error),
-        io::ErrorKind::TimedOut => TransportError::TimedOut,
-        _ => TransportError::Unreachable,
+        Ok(Self { keepers })
     }
 }
 
-#[cfg(test)]
-pub(super) mod tests;
+impl Discovery for StaticDiscovery {
+    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
+        let address = self.keepers.get(&keeper).cloned().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "keeper not in the static list")
+        });
+        Box::pin(async move { address })
+    }
+}
+
+/// The deployment's discovery: `$LOGKEEPER_KEEPERS`, else
+/// `$LOGKEEPER_DISCOVERY` as a DNS domain.
+pub fn environment_discovery() -> io::Result<Arc<dyn Discovery>> {
+    if let Ok(list) = std::env::var(KEEPERS_ENV) {
+        return Ok(Arc::new(StaticDiscovery::parse(&list)?));
+    }
+    match std::env::var(DISCOVERY_ENV) {
+        Ok(domain) if !domain.is_empty() => Ok(Arc::new(DnsDiscovery::new(domain))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "set LOGKEEPER_KEEPERS or LOGKEEPER_DISCOVERY",
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+type Channel = TlsStream<TcpStream>;
+
+/// Kernel-wire calls from this node to any keeper.
+pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn Transport> {
+    Arc::new(Client {
+        connector: identity.connector(),
+        key: identity.key_digest(),
+        discovery,
+        idle: Mutex::new(HashMap::new()),
+    })
+}
+
+struct Client {
+    /// A broken local certificate fails every call, not construction.
+    connector: io::Result<TlsConnector>,
+    key: KeyDigest,
+    discovery: Arc<dyn Discovery>,
+    idle: Mutex<HashMap<KeeperId, Vec<Channel>>>,
+}
+
+impl Client {
+    async fn open(&self, keeper: KeeperId) -> Result<Channel, TransportError> {
+        let connector = self
+            .connector
+            .as_ref()
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        let address = self
+            .discovery
+            .locate(keeper)
+            .await
+            .map_err(|_| TransportError::Unreachable)?;
+        let channel = timeout(CONNECT_TIMEOUT, async {
+            let socket = TcpStream::connect(address).await?;
+            socket.set_nodelay(true)?;
+            // The verifier checks the keeper's URI identity; SNI is unused.
+            let name = ServerName::try_from("logkeeper").expect("valid placeholder name");
+            connector.connect(name, socket).await
+        })
+        .await
+        .map_err(|_| TransportError::TimedOut)?
+        .map_err(|_| TransportError::Unreachable)?;
+        let (_, session) = channel.get_ref();
+        if session.alpn_protocol() != Some(ALPN) {
+            return Err(TransportError::Protocol("keeper ALPN mismatch".into()));
+        }
+        let answered = session
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .and_then(|leaf| named(leaf).ok());
+        match answered {
+            Some(named) if named.node == keeper && matches!(named.caller.role, Role::Keeper) => {
+                Ok(channel)
+            }
+            _ => Err(TransportError::Protocol(
+                "the answering certificate names another keeper".into(),
+            )),
+        }
+    }
+
+    fn take_idle(&self, keeper: KeeperId) -> Option<Channel> {
+        self.idle.lock().get_mut(&keeper)?.pop()
+    }
+
+    fn put_idle(&self, keeper: KeeperId, channel: Channel) {
+        let mut idle = self.idle.lock();
+        let channels = idle.entry(keeper).or_default();
+        if channels.len() < IDLE_PER_KEEPER {
+            channels.push(channel);
+        }
+    }
+
+    async fn exchange(channel: &mut Channel, request: &Request) -> io::Result<Reply> {
+        write_request(channel, request).await?;
+        read_reply(channel).await
+    }
+}
+
+impl Transport for Client {
+    fn identity_id(&self) -> IdentityId {
+        self.key
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: Request,
+    ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        Box::pin(async move {
+            // A pooled connection may have been closed by the keeper; retry
+            // once on a fresh one. Kernel requests are safe to repeat.
+            if let Some(mut channel) = self.take_idle(keeper) {
+                if let Ok(Ok(reply)) =
+                    timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await
+                {
+                    self.put_idle(keeper, channel);
+                    return Ok(reply);
+                }
+            }
+            let mut channel = self.open(keeper).await?;
+            match timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await {
+                Err(_) => Err(TransportError::TimedOut),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                    Err(TransportError::Protocol(error.to_string()))
+                }
+                Ok(Err(_)) => Err(TransportError::Unreachable),
+                Ok(Ok(reply)) => {
+                    self.put_idle(keeper, channel);
+                    Ok(reply)
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keeper server
+// ---------------------------------------------------------------------------
+
+/// The `[archive]` section: this region's archive store comes from the
+/// environment (lane C); the section paces the in-keeper driver.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveSection {
+    /// The region's archive bucket. Absent: `LOGKEEPER_ARCHIVE_BUCKET`.
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub period_secs: Option<u64>,
+    #[serde(default)]
+    pub follower_delay_ms: Option<u64>,
+}
+
+/// A keeper process's configuration.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Must match the certificate's `urn:logkeeper:node` UUID.
+    pub keeper: uuid::Uuid,
+    pub listen: SocketAddr,
+    /// Prometheus text at `/metrics` over plain HTTP, normally loopback.
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
+    /// The enrollment mount: `store_id` and the keeper's history keys.
+    pub identity: PathBuf,
+    /// The data mount: WAL, checkpoints and leaf ledgers.
+    pub data: PathBuf,
+    /// This keeper's failure domain, as enrolled in its journal's roster.
+    pub zone: String,
+    /// The journal whose roster enrolled this keeper (`032x`). Its pool
+    /// manager may raise the create floor and request forgetting.
+    pub journal: String,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+    pub ca: PathBuf,
+    /// Ed25519 PKCS#8 history keys, newest last.
+    pub history_keys: Vec<PathBuf>,
+    /// Free space below which only record-free requests are admitted.
+    #[serde(default)]
+    pub reserve_bytes: u64,
+    #[serde(default)]
+    pub sync_mode: SyncMode,
+    /// Run the in-keeper archive driver against the environment's store.
+    #[serde(default)]
+    pub archive: Option<ArchiveSection>,
+}
+
+impl Config {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        serde_json::from_slice(&std::fs::read(path)?).map_err(display_error)
+    }
+
+    fn journal(&self) -> io::Result<JournalId> {
+        parse_journal(&self.journal).map_err(io::Error::from)
+    }
+
+    /// Open (or, on fresh mounts, enroll) the keeper and serve the kernel
+    /// wire on `listener` until `stop`.
+    pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
+        self.sync_mode.install();
+        let identity =
+            NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
+        let id = KeeperId(self.keeper.as_u128());
+        if identity.node() != id || !matches!(identity.caller().role, Role::Keeper) {
+            return Err(invalid("configured keeper does not match its certificate"));
+        }
+        let tls_key = identity.public_key()?;
+        let keys = HistoryKeys::open(&self.history_keys, &tls_key)?;
+        let outputs = Arc::new(NodeOutputs::new(id, &self.zone, keys)?);
+        let key = outputs.enrollment.member.key;
+        let config = KernelKeeperConfig {
+            keeper: id,
+            key,
+            journal: self.journal()?,
+            reserve_bytes: self.reserve_bytes,
+        };
+        let enrolled = self.identity.join("store_id").try_exists()?;
+        let (keeper, engine) = if enrolled {
+            KernelKeeper::reopen(&self.identity, &self.data, config, outputs).await?
+        } else {
+            KernelKeeper::enroll(&self.identity, &self.data, config, outputs).await?
+        };
+        let acceptor = identity.acceptor()?;
+
+        let mut background = JoinSet::new();
+        if let Some(address) = self.metrics_listen {
+            let listener = TcpListener::bind(address).await?;
+            let keeper = keeper.clone();
+            let stop = stop.clone();
+            background.spawn(async move {
+                metrics::serve(listener, stop, move || {
+                    let keeper = keeper.clone();
+                    async move { render_metrics(&keeper).await }
+                })
+                .await;
+                Ok(())
+            });
+        }
+        if let Some(section) = &self.archive {
+            let store = match &section.bucket {
+                Some(bucket) => crate::stream::archive::bucket_store(bucket).await?,
+                None => crate::stream::archive::environment_store()
+                    .await?
+                    .ok_or_else(|| invalid("an archive section needs an archive bucket"))?,
+            };
+            let mut archive_config = ArchiveConfig::default();
+            if let Some(ms) = section.follower_delay_ms {
+                archive_config.follower_delay = Duration::from_millis(ms);
+            }
+            let archive = Arc::new(Archive::keeper(store, id, archive_config));
+            let mut driver = ArchiveDriver::default();
+            if let Some(secs) = section.period_secs {
+                driver.period = Duration::from_secs(secs.max(1));
+            }
+            let peers = connect(identity.clone(), environment_discovery()?);
+            let keeper = keeper.clone();
+            let stop = stop.clone();
+            background.spawn(async move { driver.run(keeper, archive, peers, stop).await });
+        }
+
+        let mut connections = JoinSet::new();
+        let result = loop {
+            tokio::select! {
+                () = stop.cancelled() => break Ok(()),
+                Some(done) = background.join_next(), if !background.is_empty() => {
+                    match done {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => break Err(error),
+                        Err(error) => break Err(io::Error::other(error)),
+                    }
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+                accepted = listener.accept(), if connections.len() < CONNECTIONS => {
+                    let Ok((socket, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let acceptor = acceptor.clone();
+                    let keeper = keeper.clone();
+                    connections.spawn(async move {
+                        let _ = serve_connection(socket, acceptor, keeper).await;
+                    });
+                }
+            }
+        };
+        connections.shutdown().await;
+        background.shutdown().await;
+        drop(keeper);
+        let _ = engine.await;
+        result
+    }
+}
+
+/// One authenticated connection: derive the caller once, then decide its
+/// requests concurrently (the keeper groups them into rounds) and answer
+/// them in order.
+async fn serve_connection(
+    socket: TcpStream,
+    acceptor: TlsAcceptor,
+    keeper: KernelKeeper,
+) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
+    let (_, session) = channel.get_ref();
+    if session.alpn_protocol() != Some(ALPN) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kernel wire requires ALPN logkeeper/kernel/2",
+        ));
+    }
+    let leaf = session
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no peer certificate"))?;
+    let caller = caller(leaf)?;
+    let (mut read, mut write) = tokio::io::split(channel);
+    let (queue, mut requests) = mpsc::channel(SERVER_PIPELINE);
+    let receive = async {
+        loop {
+            // An idle connection may stay open; a stalled frame may not.
+            let request = read_request(&mut read).await?;
+            if queue.send(request).await.is_err() {
+                return Ok::<_, io::Error>(());
+            }
+        }
+    };
+    let send = async {
+        let mut running = FuturesOrdered::new();
+        let mut open = true;
+        loop {
+            tokio::select! {
+                request = requests.recv(), if open && running.len() < SERVER_PIPELINE => match request {
+                    Some(request) => {
+                        let keeper = keeper.clone();
+                        let caller = caller.clone();
+                        running.push_back(async move { keeper.call(caller, request).await });
+                    }
+                    None => open = false,
+                },
+                Some(reply) = running.next(), if !running.is_empty() => {
+                    let reply = reply.map_err(|error| io::Error::other(format!("{error:?}")))?;
+                    timeout(FRAME_TIMEOUT, write_reply(&mut write, &reply)).await??;
+                }
+                else => return Ok::<_, io::Error>(()),
+            }
+        }
+    };
+    tokio::try_join!(receive, send)?;
+    Ok(())
+}
+
+/// A production keeper's outputs: its enrollment and history keys. It has
+/// no stamp clock mounted, so `Stamp` is refused.
+struct NodeOutputs {
+    enrollment: RosterEntry,
+    possession: [u8; 64],
+    keys: HistoryKeys,
+}
+
+impl NodeOutputs {
+    fn new(keeper: KeeperId, zone: &str, keys: HistoryKeys) -> io::Result<Self> {
+        if zone.is_empty() || zone.len() > u8::MAX as usize {
+            return Err(invalid("a keeper zone is 1 to 255 bytes"));
+        }
+        let signer = keys.newest();
+        let enrollment = RosterEntry {
+            member: Member {
+                keeper,
+                key: signer.public_key(),
+            },
+            zone: zone.to_owned(),
+            attestation: None,
+        };
+        let possession = super::journal::sign_possession(keeper, signer);
+        Ok(Self {
+            enrollment,
+            possession,
+            keys,
+        })
+    }
+}
+
+impl Outputs for NodeOutputs {
+    fn stamp(&self, _challenge: journal_history::Digest) -> Option<Stamp> {
+        None
+    }
+
+    fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
+        Some((self.enrollment.clone(), self.possession))
+    }
+
+    fn history_keys(&self) -> Option<&HistoryKeys> {
+        Some(&self.keys)
+    }
+}
+
+/// Hosted segments and the keeper's reachability, for the exporter.
+async fn render_metrics(keeper: &KernelKeeper) -> String {
+    use super::keeper::SegmentSource as _;
+
+    let mut out = String::new();
+    let (up, hosted, forgotten_leaves) = match keeper.source().await {
+        Ok(source) => {
+            let streams = source.streams();
+            let forgotten = streams
+                .iter()
+                .filter_map(|stream| source.committed(*stream))
+                .map(|view| view.forgotten.0.saturating_sub(view.base.0))
+                .sum::<u64>();
+            (1, streams.len() as u64, forgotten)
+        }
+        Err(_) => (0, 0, 0),
+    };
+    metrics::gauge(&mut out, "logkeeper_up", "Whether the keeper engine answers.", up);
+    metrics::gauge(
+        &mut out,
+        "logkeeper_segments_hosted",
+        "Segment copies this keeper holds.",
+        hosted,
+    );
+    metrics::gauge(
+        &mut out,
+        "logkeeper_leaves_forgotten",
+        "Leaves dropped by forget_leaves across hosted segments.",
+        forgotten_leaves,
+    );
+    out
+}

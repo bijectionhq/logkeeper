@@ -1,7 +1,11 @@
-//! The logkeeper: a writer-driven journal.
+//! The logkeeper: virtual logs over chains of keeper segments.
 //!
-//! A stream's writer seals a quorum of the stream's keepers at its epoch, recovers the committed history onto them, and only then appends.
-//! A keeper accepts an append only from the writer it is synced to at its promised epoch, so a deposed writer cannot commit.
-//! An entry is committed once a write quorum holds it durably; readers see committed entries only.
+//! A log is a chain of segments, each a small Paxos-replicated kernel on a
+//! fixed ensemble of keepers placed from a journal's roster. A writer seals a
+//! Writer tenure across the chain (a chain seal) and appends at virtual
+//! positions; the session extends the log onto a new segment by itself when a
+//! keeper is lost or retiring, so no ensemble is ever reconfigured in place.
+//! A keeper accepts an append only from the tenure it promised, so a deposed
+//! writer cannot commit; readers see committed entries only.
 
 pub mod stream;

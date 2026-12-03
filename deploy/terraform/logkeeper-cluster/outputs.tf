@@ -1,46 +1,59 @@
-output "journal_url" {
-  description = "Initial named journal URL (UUID@HOST:PORT entries for slots 1–3). Null until initialization is published and Terraform refreshed. Track subsequent routes in operator configuration."
-  value       = local.bootstrap_published ? aws_ssm_parameter.journal_url.insecure_value : null
+output "journal" {
+  description = "The journal this pool serves."
+  value       = var.journal
 }
 
-output "capacity_keepers" {
-  description = "Additional slots for operator enrollment. Contains deployment addresses and AZs, without keeper UUIDs or roster membership."
+output "placement" {
+  description = <<-EOT
+    The segment placement of this journal (OD-SP4). Logkeeper fills in the
+    ensemble; RTDB never chooses it. Data journals: 3 voters, at most 1 per
+    zone. Region anchor journal: 5 voters, at most 2 per zone, and no
+    database or activation streams.
+  EOT
+  value = local.placement
+}
+
+output "placement_profiles" {
+  description = "Every journal kind's placement: application data journals and the region anchor journal."
   value = {
-    for slot, subnet_slot in var.additional_keepers : slot => {
-      endpoint             = "${local.slots[slot].host}:${local.port}"
-      zone                 = data.aws_subnet.keeper[tostring(subnet_slot)].availability_zone
-      availability_zone_id = data.aws_subnet.keeper[tostring(subnet_slot)].availability_zone_id
-    }
+    application   = local.placement_profiles.data
+    region_anchor = local.placement_profiles.anchor
   }
 }
 
+output "discovery_domain" {
+  description = "Keepers of this journal resolve as <keeper uuid>.<discovery_domain>:5448."
+  value       = local.discovery_domain
+}
+
 output "anchor" {
-  description = "Base64 of the journal trust anchor file consumers pin. Null until deploy/init-journal.sh ran and Terraform refreshed."
-  value       = local.bootstrap_published ? aws_ssm_parameter.anchor.insecure_value : null
+  description = "Base64 of the journal anchor. Null until deploy/init-journal.sh ran and Terraform refreshed."
+  value       = aws_ssm_parameter.anchor.insecure_value != local.uninitialized ? aws_ssm_parameter.anchor.insecure_value : null
 }
 
 output "journal_init" {
-  description = "Operator input for deploy/init-journal.sh. Attach initializer_policy_arn to the operator who initializes the journal."
+  description = "Operator input for deploy/init-journal.sh. Attach initializer_policy_arn to the operator who bootstraps the journal."
   value = {
     region                 = local.region
-    keeper_endpoints       = local.keeper_endpoints
-    journal_url_parameter  = aws_ssm_parameter.journal_url.name
+    journal                = var.journal.id
+    voters                 = local.placement.members
+    max_members_per_zone   = local.placement.max_members_per_zone
+    groups                 = { for zone, group in aws_autoscaling_group.keeper : zone => group.name }
+    service_id             = aws_service_discovery_service.keeper.id
+    port                   = local.port
     anchor_parameter       = aws_ssm_parameter.anchor.name
+    anchor_set_parameter   = one([for p in aws_ssm_parameter.anchor_set : p.name])
+    identity               = local.pool_identity
     initializer_policy_arn = aws_iam_policy.journal_initializer.arn
   }
 }
 
-output "ca_certificate" {
-  description = "PEM trust bundle for client credentials."
-  value       = var.pki.ca_certificate
+output "pool_queue_url" {
+  description = "The queue of this pool's lifecycle notices."
+  value       = aws_sqs_queue.pool.url
 }
 
-output "client_issuance" {
-  description = "Operator input for deploy/issue-client.sh. Attach issuer_policy_arn to the trusted issuer."
-  value = merge(local.client_pki, {
-    region            = local.region
-    ca_certificate    = var.pki.ca_certificate
-    issuer_policy_arn = aws_iam_policy.client_issuer.arn
-    key_secrets       = { for name, secret in aws_secretsmanager_secret.client : name => secret.arn }
-  })
+output "ca_certificate" {
+  description = "PEM trust bundle."
+  value       = var.pki.ca_certificate
 }

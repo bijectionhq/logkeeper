@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::kernel::authority::{self, Prefix};
-use crate::kernel::{Ensemble, Genesis, LinkKind, Member, Params, Zone};
-use crate::{Digest, Epoch, KeeperId, LinkIndex, Lsn, Page, ProofError, StreamId};
+use crate::kernel::{Ensemble, Genesis, Link as EntryLink, LinkKind, Member, Params, Zone};
+use crate::{Digest, Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, StreamId};
 
 use super::encoding::stream_id;
 use super::merkle::{self, Hasher, Sha256Tree};
@@ -84,25 +84,42 @@ pub struct Archive {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
     digest: Digest,
-    ensemble: usize,
+    /// Where the terminal link (`Extend` or `End`) sits, once in the chain.
     end: Option<Lsn>,
     canonical: Option<Committed>,
 }
 
+/// One verified segment: its genesis, one ensemble for its whole life, and
+/// its links over virtual positions. Its Merkle tree holds the leaves of
+/// positions `base + 1 ..= size`, so a statement of virtual size `size`
+/// commits to a tree of `size - base` leaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Chain {
     stream: StreamId,
-    params: Params,
+    genesis: Genesis,
     // These vectors have one entry per link. States also contains genesis.
     ats: Vec<Lsn>,
     epochs: Vec<u64>,
     states: Vec<State>,
-    ensembles: Vec<Ensemble>,
+    terminal: Option<EntryLink>,
 }
 
 impl Chain {
     fn tip(&self) -> &State {
         self.states.last().expect("verified chain has its genesis")
+    }
+
+    fn base(&self) -> Lsn {
+        self.genesis.base
+    }
+
+    fn ensemble(&self) -> &Ensemble {
+        &self.genesis.members
+    }
+
+    /// The tree size of a virtual size, if it lies in this segment.
+    fn tree_size(&self, size: u64) -> Result<u64, ProofError> {
+        size.checked_sub(self.base().0).ok_or(ProofError::Position)
     }
 
     fn verify_head<H: Hasher>(&self, cert: &Certificate) -> Result<(), ProofError> {
@@ -112,25 +129,19 @@ impl Chain {
         let end = state.end.unwrap_or(Lsn(0));
         if stmt.stream != self.stream
             || stmt.digest != state.digest
+            || stmt.size < self.base().0
             || !rules::head_fits(
                 authority::cut_ok(&self.ats, Lsn(stmt.size), stmt.link),
-                stmt.size,
+                stmt.size - self.base().0,
                 stmt.root == H::empty(),
                 state.end.is_some(),
                 end.0,
+                stmt.size,
             )
         {
             return Err(ProofError::Head);
         }
-
-        if certificate_valid::<H>(&self.ensembles[state.ensemble], &stmt, &cert.shares)
-            || (state.canonical == Some(stmt)
-                && certificate_valid::<H>(
-                    &self.ensembles[self.states[index - 1].ensemble],
-                    &stmt,
-                    &cert.shares,
-                ))
-        {
+        if certificate_valid::<H>(self.ensemble(), &stmt, &cert.shares) {
             Ok(())
         } else {
             Err(ProofError::Certificate)
@@ -172,7 +183,41 @@ impl VerifiedChain {
     }
 
     pub fn ensemble(&self) -> &Ensemble {
-        &self.chain.ensembles[self.chain.tip().ensemble]
+        self.chain.ensemble()
+    }
+
+    /// The segment's genesis.
+    pub fn genesis(&self) -> &Genesis {
+        &self.chain.genesis
+    }
+
+    /// The virtual log this segment belongs to.
+    pub fn log(&self) -> StreamId {
+        self.chain.genesis.log_id()
+    }
+
+    /// The journal whose roster binds this segment's members.
+    pub fn journal(&self) -> JournalId {
+        self.chain.genesis.journal
+    }
+
+    /// The virtual position before this segment's first record.
+    pub fn base(&self) -> Lsn {
+        self.chain.base()
+    }
+
+    /// The segment's certified terminal link (`Extend` or `End`), if the
+    /// supplied links reach it.
+    pub fn terminal(&self) -> Option<&EntryLink> {
+        self.chain.terminal.as_ref()
+    }
+
+    /// The successor named by a certified `Extend`.
+    pub fn successor(&self) -> Option<&Genesis> {
+        match &self.chain.terminal.as_ref()?.kind {
+            LinkKind::Extend { next } => Some(next),
+            _ => None,
+        }
     }
 
     pub fn zones(&self) -> impl ExactSizeIterator<Item = &Zone> {
@@ -180,7 +225,7 @@ impl VerifiedChain {
     }
 
     pub fn params(&self) -> Params {
-        self.chain.params
+        self.chain.genesis.params
     }
 
     /// The newest seal in this proof is a lower bound on the current epoch.
@@ -188,8 +233,18 @@ impl VerifiedChain {
         Epoch(self.chain.epochs.last().copied().unwrap_or(0))
     }
 
+    /// The virtual end of the segment, once its terminal link is certified.
     pub fn end(&self) -> Option<Lsn> {
         self.chain.tip().end
+    }
+
+    /// The `End` position of the log, if this segment ended it.
+    pub fn ended(&self) -> Option<Lsn> {
+        self.chain
+            .terminal
+            .as_ref()
+            .filter(|link| matches!(link.kind, LinkKind::End))
+            .map(|link| link.at)
     }
 
     pub fn roster_end(&self) -> Lsn {
@@ -203,6 +258,11 @@ impl VerifiedChain {
     /// Every history key in every ensemble used by the authority proof.
     pub fn trust_base(&self) -> &BTreeSet<Digest> {
         &self.trust_base
+    }
+
+    /// Whether this chain was verified under `anchor`'s journal.
+    pub fn verified_against(&self, anchor: &Anchor) -> bool {
+        self.journal() == anchor.journal() && self.roster.anchored(anchor)
     }
 
     pub(crate) fn attestation_key(&self, keeper: KeeperId) -> Option<Digest> {
@@ -316,12 +376,9 @@ pub fn verify_link_certificate(
             .states
             .get(index)
             .is_some_and(|after| after.canonical != Some(stmt))
-        || (stmt.size == 0) != (stmt.root == Sha256Tree::empty())
-        || !certificate_valid::<Sha256Tree>(
-            &chain.chain.ensembles[before.ensemble],
-            &stmt,
-            &certified.shares,
-        )
+        || stmt.size < chain.base().0
+        || (stmt.size == chain.base().0) != (stmt.root == Sha256Tree::empty())
+        || !certificate_valid::<Sha256Tree>(chain.ensemble(), &stmt, &certified.shares)
     {
         return Err(ProofError::Certificate);
     }
@@ -334,26 +391,29 @@ fn roster_matches(roster: &Roster, at: Lsn, member: &Member, zone: &str) -> bool
         .is_some_and(|entry| entry.member == *member && entry.zone == zone)
 }
 
+/// Checks a segment's links over virtual positions: each link continues the
+/// hash chain, satisfies the kernel's `valid_next` (so an `Extend` binds its
+/// successor by `extend_ok`), and carries a certificate of the segment's one
+/// ensemble over its cut.
 fn verify_chain<H: Hasher>(
     genesis: &Genesis,
     digest: Digest,
     links: &[CertifiedLink],
-    roster: &Roster,
-    journal_stream: bool,
 ) -> Result<Chain, ProofError> {
-    let mut prefix = Prefix::from_genesis(genesis);
+    let stream = stream_id(digest);
+    let base = genesis.base;
+    let mut prefix = Prefix::from_genesis(genesis, stream);
     let mut chain = Chain {
-        stream: stream_id(digest),
-        params: genesis.params,
+        stream,
+        genesis: genesis.clone(),
         ats: Vec::new(),
         epochs: Vec::new(),
         states: vec![State {
             digest,
-            ensemble: 0,
             end: None,
             canonical: None,
         }],
-        ensembles: vec![genesis.members.clone()],
+        terminal: None,
     };
 
     for certified in links {
@@ -361,22 +421,11 @@ fn verify_chain<H: Hasher>(
         let previous = chain.tip();
         let statement = certified.statement_with::<H>()?;
         // The link's signed cut supplies the intervening record count.
-        let at_ok =
-            link.entry.at >= prefix.head && prefix.ended.is_none_or(|end| link.entry.at == end);
-        let roster_ok = match &link.entry.kind {
-            LinkKind::Reconfigure {
-                member,
-                zone,
-                roster_at,
-                ..
-            } => {
-                (!journal_stream || *roster_at <= link.entry.at)
-                    && roster_matches(roster, *roster_at, member, zone)
-            }
-            _ => true,
-        };
-        let signed = (statement.size == 0) == (statement.root == H::empty())
-            && certificate_valid::<H>(&prefix.ensemble, &statement, &certified.shares);
+        let at_ok = link.entry.at >= prefix.head
+            && prefix.terminal.is_none_or(|end| link.entry.at == end);
+        let signed = statement.size >= base.0
+            && (statement.size == base.0) == (statement.root == H::empty())
+            && certificate_valid::<H>(&genesis.members, &statement, &certified.shares);
         prefix.head = link.entry.at;
         if !rules::step_rule(
             link.stream == chain.stream,
@@ -384,21 +433,18 @@ fn verify_chain<H: Hasher>(
             link.previous == previous.digest,
             at_ok && prefix.push_link(&link.entry),
             signed,
-            roster_ok,
+            true,
         ) {
             return Err(ProofError::Link);
         }
-        let mut ensemble = previous.ensemble;
-        if matches!(link.entry.kind, LinkKind::Reconfigure { .. }) {
-            ensemble = chain.ensembles.len();
-            chain.ensembles.push(prefix.ensemble.clone());
+        if !matches!(link.entry.kind, LinkKind::Seal { .. }) {
+            chain.terminal = Some(link.entry.clone());
         }
         chain.ats.push(link.entry.at);
         chain.epochs.push(link.entry.epoch);
         chain.states.push(State {
             digest: statement.digest,
-            ensemble,
-            end: prefix.ended,
+            end: prefix.terminal,
             canonical: Some(statement),
         });
     }
@@ -409,8 +455,8 @@ fn check_cut<H: Hasher>(chain: &Chain, cut: &CertifiedCut) -> Result<(), ProofEr
     chain.verify_head::<H>(&cut.head)?;
     let statement = cut.head.statement;
     merkle::verify_consistency::<H>(
-        cut.end.0,
-        statement.size,
+        chain.tree_size(cut.end.0)?,
+        chain.tree_size(statement.size)?,
         cut.root,
         statement.root,
         &cut.path,
@@ -428,8 +474,6 @@ fn verify_journal<H: Hasher>(
         anchor.genesis(),
         H::hash(&anchor.genesis().bytes()?),
         &proof.links,
-        &roster,
-        true,
     )?;
     match &proof.cut {
         Some(cut) => {
@@ -493,13 +537,12 @@ fn verify_authority_with<H: Hasher>(
         }
         journal.clone()
     } else {
-        verify_chain::<H>(genesis, digest, &auth.links, &roster, false)?
+        verify_chain::<H>(genesis, digest, &auth.links)?
     };
     let trust_base = journal
-        .ensembles
+        .ensemble()
         .iter()
-        .chain(&chain.ensembles)
-        .flatten()
+        .chain(chain.ensemble())
         .map(|(member, _)| member.key)
         .collect();
     Ok(VerifiedChain {
@@ -601,10 +644,14 @@ fn verify_inclusion_with<H: Hasher>(
     inclusion: &Inclusion,
 ) -> Result<VerifiedLeaf, ProofError> {
     let cut = verify_cut_with::<H>(anchor, &inclusion.cut)?;
+    let base = cut.chain.base().0;
+    if inclusion.at.0 <= base {
+        return Err(ProofError::Position);
+    }
     let root = merkle::root_from_path::<H>(
-        inclusion.at.0,
+        inclusion.at.0 - base,
         H::leaf(&inclusion.leaf.bytes()),
-        cut.end.0,
+        cut.end.0.checked_sub(base).ok_or(ProofError::Position)?,
         &inclusion.path,
     )?;
     if root != cut.root {
@@ -656,7 +703,12 @@ fn verify_archive_with<H: Hasher>(
     archive: &Archive,
 ) -> Result<VerifiedArchive, ProofError> {
     let cut = verify_cut_with::<H>(anchor, &archive.cut)?;
-    if archive.leaves.len() as u64 != cut.end.0 {
+    let size = cut
+        .end
+        .0
+        .checked_sub(cut.chain.base().0)
+        .ok_or(ProofError::Position)?;
+    if archive.leaves.len() as u64 != size {
         return Err(ProofError::Position);
     }
     let hashes: Vec<_> = archive
@@ -671,6 +723,35 @@ fn verify_archive_with<H: Hasher>(
         cut,
         leaves: archive.leaves.clone(),
     })
+}
+
+/// The right edge of a segment tree over `leaves`: the roots of its maximal
+/// aligned subtrees, left to right. A keeper that forgets leaves below `c`
+/// keeps `frontier(leaves[..c])` (annex 2 §2.3).
+pub fn frontier(leaves: &[Leaf]) -> Vec<Digest> {
+    let mut edge = crate::merkle::Frontier::default();
+    for leaf in leaves {
+        edge.push(leaf.hash());
+    }
+    edge.peaks().collect()
+}
+
+/// AR3: the root of a segment tree of `size` leaves from the frontier of its
+/// first `size - leaves.len()` leaves and the remaining leaves:
+/// `rootFrom (frontier (take c ls)) (drop c (take n ls)) = mth (take n ls)`.
+/// A frontier that cannot be the edge of `size - leaves.len()` leaves yields
+/// the all-zero digest, which no SHA-256 tree root equals in practice.
+pub fn frontier_root(frontier: &[Digest], leaves: &[Leaf], size: u64) -> Digest {
+    let Some(prefix) = size.checked_sub(leaves.len() as u64) else {
+        return [0; 32];
+    };
+    let Some(mut edge) = crate::merkle::Frontier::from_peaks(prefix, frontier) else {
+        return [0; 32];
+    };
+    for leaf in leaves {
+        edge.push(leaf.hash());
+    }
+    edge.root()
 }
 
 /// A page whose records match an authenticated archive.
@@ -707,15 +788,18 @@ impl VerifiedPage {
 /// Source metadata remains advisory. `VerifiedPage::end` comes from the archive.
 pub fn page_matches(archive: &VerifiedArchive, page: &Page) -> Result<VerifiedPage, ProofError> {
     let end = archive.cut.end;
+    let base = archive.cut.chain.base().0;
     if let Some(&(from, _)) = page.records.first() {
-        if !rules::page_positions_ok(from.0, page.records.len() as u64, page.floor.0, end.0) {
+        if from.0 <= base
+            || !rules::page_positions_ok(from.0, page.records.len() as u64, page.floor.0, end.0)
+        {
             return Err(ProofError::Position);
         }
         for (offset, (position, bytes)) in page.records.iter().enumerate() {
             if position.0 != from.0 + offset as u64 {
                 return Err(ProofError::Position);
             }
-            let expected = archive.leaves[(position.0 - 1) as usize];
+            let expected = archive.leaves[(position.0 - base - 1) as usize];
             if !rules::page_digest_ok(Leaf::new(bytes) == expected) {
                 return Err(ProofError::Leaf);
             }
@@ -726,6 +810,87 @@ pub fn page_matches(archive: &VerifiedArchive, page: &Page) -> Result<VerifiedPa
         end,
         page: page.clone(),
     })
+}
+
+/// The region's anchor set: every journal a verifier trusts, by id (A-anchor).
+/// Signed time and segment chains are accepted against any of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorSet {
+    anchors: BTreeMap<JournalId, Anchor>,
+}
+
+impl AnchorSet {
+    /// Fails if two anchors name the same journal.
+    pub fn new(anchors: impl IntoIterator<Item = Anchor>) -> Result<Self, ProofError> {
+        let mut set = BTreeMap::new();
+        for anchor in anchors {
+            if set.insert(anchor.journal(), anchor).is_some() {
+                return Err(ProofError::Anchor);
+            }
+        }
+        Ok(Self { anchors: set })
+    }
+
+    pub fn get(&self, journal: JournalId) -> Option<&Anchor> {
+        self.anchors.get(&journal)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Anchor> {
+        self.anchors.values()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+}
+
+/// `chain_link_ok(pred, next)` (annex 2 §2.2, VS6): `pred` ends with a
+/// certified `Extend{next}` whose binding `extend_ok` checks, and both
+/// segments' journals are anchored in the region's set. The roster binding
+/// of `next.members` to `roster(next.journal, next.roster_at)` is checked
+/// when `next` itself is verified ([`verify_successor`]).
+pub fn chain_link_ok(
+    pred: &VerifiedChain,
+    next: &Genesis,
+    anchors: &AnchorSet,
+) -> Result<(), ProofError> {
+    let terminal = pred.terminal().ok_or(ProofError::Link)?;
+    let names_next = matches!(&terminal.kind, LinkKind::Extend { next: named } if **named == *next);
+    let pred_anchored = anchors
+        .get(pred.journal())
+        .is_some_and(|anchor| pred.verified_against(anchor));
+    if rules::chain_link(
+        names_next,
+        names_next && authority::extend_ok(pred.genesis(), pred.stream(), terminal, next),
+        pred_anchored,
+        anchors.get(next.journal).is_some(),
+    ) {
+        Ok(())
+    } else {
+        Err(ProofError::Link)
+    }
+}
+
+/// Verifies the segment `stream` of a virtual log under the region's anchor
+/// set. A first segment (`prev = None`) needs no predecessor; a later one
+/// needs its verified predecessor and [`chain_link_ok`]. Walking `j` links
+/// costs `j` such checks: proofs across segments depend on moves, not
+/// records.
+pub fn verify_successor(
+    anchors: &AnchorSet,
+    pred: Option<&VerifiedChain>,
+    stream: StreamId,
+    auth: &Authority,
+) -> Result<VerifiedChain, ProofError> {
+    let anchor = anchors
+        .get(auth.genesis.journal)
+        .ok_or(ProofError::Anchor)?;
+    match (pred, &auth.genesis.prev) {
+        (None, None) => {}
+        (Some(pred), Some(_)) => chain_link_ok(pred, &auth.genesis, anchors)?,
+        _ => return Err(ProofError::Genesis),
+    }
+    verify_authority(anchor, stream, auth)
 }
 
 /// A cut at the greatest verified end. Ties keep the first candidate.

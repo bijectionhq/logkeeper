@@ -9,7 +9,7 @@ use vstd::prelude::*;
 use crate::kernel::{Member, Params, Tenure};
 use crate::{Digest, JournalId, KeeperId, LinkIndex, Lsn, StreamId};
 
-use super::body::{Body, append, put_nonempty, put_u8, put_u32, put_u64, put_u128};
+use super::body::{Body, append, put_long, put_nonempty, put_u8, put_u32, put_u64, put_u128};
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -167,7 +167,8 @@ pub(super) fn take_link_header(input: &mut Body<'_>) -> Option<LinkHeader> {
 
 pub(super) enum LinkBody<'a> {
     Seal(u128, Tenure),
-    Reconfigure(u8, Member, &'a [u8], Lsn),
+    /// The successor's canonical segment-genesis bytes.
+    Extend(&'a [u8]),
     End,
 }
 
@@ -178,8 +179,7 @@ impl LinkBody<'_> {
         match self {
             Self::Seal(proposal, tenure) => seq![1u8] + be_u128_bytes(proposal)
                 + seq![match tenure { Tenure::Writer => 0u8, Tenure::Custody => 1u8 }],
-            Self::Reconfigure(slot, member, zone, at) => seq![2u8, slot]
-                + member_bytes(member) + zone_bytes(zone@) + be_u64_bytes(at.0),
+            Self::Extend(next) => seq![2u8] + be_u32_bytes(next@.len() as u32) + next@,
             Self::End => seq![3u8],
         }
     }
@@ -203,13 +203,11 @@ impl<'a> LinkBody<'a> {
                     },
                 );
             }
-            Self::Reconfigure(slot, member, zone, at) => {
+            Self::Extend(next) => {
                 put_u8(out, 2);
-                put_u8(out, *slot);
-                if !put_member_zone(out, *member, zone) {
+                if !put_long(out, next) {
                     return false;
                 }
-                put_u64(out, at.0);
             }
             Self::End => put_u8(out, 3),
         }
@@ -231,31 +229,29 @@ pub(super) fn take_link_body<'a>(input: &mut Body<'a>) -> Option<LinkBody<'a>> {
             };
             Some(LinkBody::Seal(proposal, tenure))
         }
-        2 => {
-            let slot = input.u8()?;
-            let (member, zone) = take_member_zone(input)?;
-            Some(LinkBody::Reconfigure(slot, member, zone, Lsn(input.u64()?)))
-        }
+        2 => Some(LinkBody::Extend(input.long()?)),
         3 => Some(LinkBody::End),
         _ => None,
     }
 }
 
+/// The fixed-width head of a segment genesis.
 pub(super) struct GenesisHeader {
     pub journal: JournalId,
-    pub creator: Digest,
     pub nonce: u128,
     pub roster_at: Lsn,
     pub params: Params,
+    pub base: Lsn,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
 impl GenesisHeader {
     pub(super) open spec fn bytes(self) -> Seq<u8> {
-        be_u128_bytes(self.journal.0) + self.creator@
+        be_u128_bytes(self.journal.0)
             + be_u128_bytes(self.nonce)
             + be_u64_bytes(self.roster_at.0) + params_bytes(self.params)
+            + be_u64_bytes(self.base.0)
     }
 }
 }
@@ -264,24 +260,174 @@ impl GenesisHeader {
     #[cfg_attr(verus_keep_ghost, verus_spec(ensures final(out)@ == old(out)@ + self.bytes()))]
     pub(super) fn put(&self, out: &mut Vec<u8>) {
         put_u128(out, self.journal.0);
-        append(out, &self.creator);
         put_u128(out, self.nonce);
         put_u64(out, self.roster_at.0);
         put_params(out, self.params);
+        put_u64(out, self.base.0);
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out.is_some() == (old(input)@.len() >= 97),
+    ensures out.is_some() == (old(input)@.len() >= 73),
         out matches Some(value) ==> old(input)@ == value.bytes() + final(input)@,
 ))]
 pub(super) fn take_genesis_header(input: &mut Body<'_>) -> Option<GenesisHeader> {
     Some(GenesisHeader {
         journal: JournalId(input.u128()?),
-        creator: input.array()?,
         nonce: input.u128()?,
         roster_at: Lsn(input.u64()?),
         params: take_params(input)?,
+        base: Lsn(input.u64()?),
+    })
+}
+
+/// A scope as its cell and pool name bytes.
+#[derive(Clone, Copy)]
+pub(super) struct ScopeBody<'a> {
+    pub cell: &'a [u8],
+    pub pool: &'a [u8],
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ScopeBody<'_> {
+    pub(super) open spec fn bytes(self) -> Seq<u8> {
+        zone_bytes(self.cell@) + zone_bytes(self.pool@)
+    }
+}
+}
+
+impl ScopeBody<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        ensures ok == (0 < self.cell@.len() <= u8::MAX && 0 < self.pool@.len() <= u8::MAX),
+            ok ==> final(out)@ == old(out)@ + self.bytes(),
+    ))]
+    pub(super) fn put(&self, out: &mut Vec<u8>) -> bool {
+        if self.cell.is_empty()
+            || self.cell.len() > usize::from(u8::MAX)
+            || self.pool.is_empty()
+            || self.pool.len() > usize::from(u8::MAX)
+        {
+            return false;
+        }
+        put_nonempty(out, self.cell) && put_nonempty(out, self.pool)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out matches Some(value) ==> old(input)@ == value.bytes() + final(input)@,
+))]
+pub(super) fn take_scope<'a>(input: &mut Body<'a>) -> Option<ScopeBody<'a>> {
+    Some(ScopeBody {
+        cell: input.nonempty()?,
+        pool: input.nonempty()?,
+    })
+}
+
+/// The predecessor binding of a later segment.
+pub(super) struct PrevBody<'a> {
+    pub log: StreamId,
+    pub stream: StreamId,
+    pub base: Lsn,
+    pub epoch_floor: u64,
+    pub ensemble: Vec<RosterEntryBody<'a>>,
+    pub writer_scope: ScopeBody<'a>,
+}
+
+/// A segment genesis (`docs/endgame/IMPLEMENTATION.md` §2.2).
+pub(super) struct GenesisBody<'a> {
+    pub header: GenesisHeader,
+    pub members: Vec<RosterEntryBody<'a>>,
+    pub prev: Option<PrevBody<'a>>,
+    pub writer_scope: ScopeBody<'a>,
+    pub reader_scope: ScopeBody<'a>,
+    /// 0 `Quorum`, 1 `Archived`.
+    pub durability: u8,
+}
+
+/// Writes the genesis body. Fails if `members` is not `n` long, a zone or
+/// scope name is empty or longer than 255 bytes, the predecessor ensemble
+/// has more than 255 members, the durability is unknown, or `base` differs
+/// from `prev.base` (or from 0 for a first segment).
+pub(super) fn put_genesis_body(out: &mut Vec<u8>, genesis: &GenesisBody<'_>) -> bool {
+    let header = &genesis.header;
+    let base_matches = match &genesis.prev {
+        Some(prev) => prev.base == header.base,
+        None => header.base.0 == 0,
+    };
+    if genesis.members.len() != usize::from(header.params.n)
+        || !base_matches
+        || genesis.durability > 1
+    {
+        return false;
+    }
+    header.put(out);
+    if !put_slots(out, &genesis.members, false) {
+        return false;
+    }
+    match &genesis.prev {
+        None => put_u8(out, 0),
+        Some(prev) => {
+            let Ok(count) = u8::try_from(prev.ensemble.len()) else {
+                return false;
+            };
+            put_u8(out, 1);
+            put_u128(out, prev.log.0);
+            put_u128(out, prev.stream.0);
+            put_u64(out, prev.base.0);
+            put_u64(out, prev.epoch_floor);
+            put_u8(out, count);
+            if !put_slots(out, &prev.ensemble, false) || !prev.writer_scope.put(out) {
+                return false;
+            }
+        }
+    }
+    if !genesis.writer_scope.put(out) || !genesis.reader_scope.put(out) {
+        return false;
+    }
+    put_u8(out, genesis.durability);
+    true
+}
+
+/// Reads a genesis body written by [`put_genesis_body`]; the caller checks
+/// that the input is finished.
+pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<'a>> {
+    let header = take_genesis_header(input)?;
+    let members = take_slots(input, header.params.n, false)?;
+    let prev = match input.u8()? {
+        0 => None,
+        1 => {
+            let log = StreamId(input.u128()?);
+            let stream = StreamId(input.u128()?);
+            let base = Lsn(input.u64()?);
+            let epoch_floor = input.u64()?;
+            let count = input.u8()?;
+            let ensemble = take_slots(input, count, false)?;
+            let writer_scope = take_scope(input)?;
+            Some(PrevBody {
+                log,
+                stream,
+                base,
+                epoch_floor,
+                ensemble,
+                writer_scope,
+            })
+        }
+        _ => return None,
+    };
+    let writer_scope = take_scope(input)?;
+    let reader_scope = take_scope(input)?;
+    let durability = input.u8()?;
+    if durability > 1 {
+        return None;
+    }
+    Some(GenesisBody {
+        header,
+        members,
+        prev,
+        writer_scope,
+        reader_scope,
+        durability,
     })
 }
 
@@ -480,61 +626,37 @@ fn take_slots<'a>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> members@.len() == header.params.n
-        && final(out)@ == old(out)@ + header.bytes() + slots_bytes(members@, false),
-))]
-pub(super) fn put_genesis_body(
-    out: &mut Vec<u8>,
-    header: &GenesisHeader,
-    members: &[RosterEntryBody<'_>],
-) -> bool {
-    if members.len() != usize::from(header.params.n) {
-        return false;
-    }
-    header.put(out);
-    put_slots(out, members, false)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out matches Some((header, members)) ==> members@.len() == header.params.n
-        && old(input)@ == header.bytes() + slots_bytes(members@, false) + final(input)@,
-))]
-pub(super) fn take_genesis_body<'a>(
-    input: &mut Body<'a>,
-) -> Option<(GenesisHeader, Vec<RosterEntryBody<'a>>)> {
-    let header = take_genesis_header(input)?;
-    let members = take_slots(input, header.params.n, false)?;
-    Some((header, members))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> initial@.len() == params.n && final(out)@ == old(out)@ + be_u128_bytes(journal.0)
-        + params_bytes(params) + slots_bytes(initial@, true),
+        + params_bytes(params) + scope.bytes() + slots_bytes(initial@, true),
 ))]
 pub(super) fn put_anchor_body(
     out: &mut Vec<u8>,
     journal: JournalId,
     params: Params,
+    scope: ScopeBody<'_>,
     initial: &[RosterEntryBody<'_>],
 ) -> bool {
     if initial.len() != usize::from(params.n) {
         return false;
     }
     put_anchor_header(out, journal, params);
-    put_slots(out, initial, true)
+    scope.put(out) && put_slots(out, initial, true)
 }
 
+/// The anchor body: journal, parameters, the journal stream's scope, and
+/// the initial roster.
+pub(super) type AnchorBody<'a> = (JournalId, Params, ScopeBody<'a>, Vec<RosterEntryBody<'a>>);
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out matches Some((journal, params, initial)) ==> initial@.len() == params.n
-        && old(input)@ == be_u128_bytes(journal.0) + params_bytes(params)
+    ensures out matches Some((journal, params, scope, initial)) ==> initial@.len() == params.n
+        && old(input)@ == be_u128_bytes(journal.0) + params_bytes(params) + scope.bytes()
              + slots_bytes(initial@, true) + final(input)@,
 ))]
-pub(super) fn take_anchor_body<'a>(
-    input: &mut Body<'a>,
-) -> Option<(JournalId, Params, Vec<RosterEntryBody<'a>>)> {
+pub(super) fn take_anchor_body<'a>(input: &mut Body<'a>) -> Option<AnchorBody<'a>> {
     let (journal, params) = take_anchor_header(input)?;
+    let scope = take_scope(input)?;
     let initial = take_slots(input, params.n, true)?;
-    Some((journal, params, initial))
+    Some((journal, params, scope, initial))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>

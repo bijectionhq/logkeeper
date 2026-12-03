@@ -12,10 +12,13 @@ repository = "https://github.com/bijectionhq/logkeeper"
 description = "Epoch-fenced durable journals: a writer-driven quorum over keepers"
 
 [features]
-stream = ["dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-parser", "uuid/serde", "journal-contract/serde", "journal-history/serde"]
+stream = ["s3", "dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-parser", "uuid/serde", "journal-contract/serde", "journal-history/serde"]
+s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 testing = ["stream", "dep:rcgen", "dep:tempfile", "journal-contract/conformance"]
 
 [dependencies]
+aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", optional = true }
 journal-contract = { path = "contract" }
 journal-history = { path = "history" }
 bytes = "1"
@@ -49,11 +52,9 @@ tokio = { version = "1", features = ["test-util"] }
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(tokio_unstable)", "cfg(verus_keep_ghost)"] }
 
-[[example]]
-name = "stream-measure"
-path = "verification/measure/main.rs"
-required-features = ["stream"]
-
+# `stream-measure` (verification/measure/main.rs) drove the fixed-slot
+# legacy transport; it returns once restated over `Keepers` (IMPLEMENTATION
+# Status).
 [[example]]
 name = "delay-proxy"
 path = "verification/measure/delay_proxy.rs"

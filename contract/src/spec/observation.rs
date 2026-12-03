@@ -257,7 +257,9 @@ pub(super) mod projected {
             seals: &live.state.seals,
             retained: live.state.retained,
             proposal: session.proposal,
-            may_write: session.may_write,
+            // Proposals are fresh per handle: only the sealing session's
+            // proposal can match a `Holder::Session`.
+            may_write: true,
         }
     }
 
@@ -277,10 +279,8 @@ pub(super) mod projected {
             mine: head.mine,
             ended: head.cut.ended,
             retained_bytes: head.retained,
-            // The reference journals hold no node keys and no archive tier:
-            // every committed position counts as archived.
-            writer: None,
-            archived: Lsn(head.cut.head),
+            writer: stream.live()?.writer(),
+            archived: stream.live()?.archived(),
         })
     }
 
@@ -291,6 +291,36 @@ pub(super) mod projected {
         result: &Result<Value>,
     ) -> bool {
         let live = stream.live();
+        let from = match *observation {
+            Obs::Head(_) => None,
+            Obs::Read(from, _) => Some(from),
+        };
+        // Admission (CONTRACT §5): `Unauthorized` exactly when the session's
+        // scope may not read every segment the observation spans.
+        let admitted = live.is_none_or(|live| live.may_read(session, from));
+        match result {
+            Err(JournalError::Unauthorized) => return !admitted,
+            Err(error) if unknown(error) => return true,
+            _ if !admitted => return false,
+            _ => {}
+        }
+        if let (Some(live), Ok(Value::View(reported))) = (live, result) {
+            // A Writer tenure names the key that sealed it, and the archive cut never passes the head nor falls below an
+            // acknowledged `Durability::Archived` append.
+            let writer_ok = match reported.epoch {
+                None => reported.writer.is_none(),
+                Some(_) if reported.tenure == Some(Tenure::Custody) => true,
+                Some(_) => reported.writer.is_some(),
+            };
+            // History labels name sessions, not certificates: the key's
+            // value is not compared with the label's.
+            if !writer_ok
+                || reported.archived > reported.head
+                || reported.archived < live.acked()
+            {
+                return false;
+            }
+        }
         let projected = live.map(|live| state(live, session));
         let state = projected.as_ref();
         let query = match *observation {

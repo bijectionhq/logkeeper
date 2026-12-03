@@ -2,7 +2,10 @@
 //! steps, model state and the obligations created by failed batches and adoption.
 
 use crate::{
-    next::{BoxFuture, Epoch, Genesis, Journal, JournalError, Lsn, Mode, Result, StreamId, Tenure},
+    next::{
+        BoxFuture, Durability, Epoch, Genesis, Journal, JournalError, Lsn, Mode, Result, StreamId,
+        Tenure,
+    },
     spec::{self, Decision, Holder, Limits, Mut, Obs, Session, Stream, Value},
 };
 use std::{collections::HashSet, future::Future, time::Duration};
@@ -54,6 +57,10 @@ impl Op {
             Self::Mutation(Mut::End(epoch, size)) => {
                 let call = journal.end(stream, *epoch, *size);
                 Box::pin(async move { call.await.map(|()| Value::Unit) })
+            }
+            Self::Mutation(Mut::Extend(epoch, to)) => {
+                let call = journal.extend(stream, *epoch, to.clone());
+                Box::pin(async move { call.await.map(Value::Position) })
             }
             Self::Observation(Obs::Head(mode)) => {
                 let call = journal.head(stream, *mode);
@@ -109,8 +116,20 @@ impl Call {
 
 /// Checks a single stream's history from creation. Unknown mutations can
 /// complete after returning. An unknown batch may place only a prefix.
-pub fn linearizable(calls: &[Call], limits: Limits) -> bool {
-    check(calls, limits, Rules::default())
+/// Limits and admission come from the genesis the history creates.
+pub fn linearizable(calls: &[Call]) -> bool {
+    check(calls, Rules::default())
+}
+
+/// The limits of the genesis a history creates, or the defaults.
+pub(super) fn limits_of(calls: &[Call]) -> Limits {
+    calls
+        .iter()
+        .find_map(|call| match &call.op {
+            Op::Mutation(Mut::Create(genesis)) => Some(Limits::of(genesis.spec())),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +189,7 @@ fn split(calls: &[Call], limits: &Limits, rules: Rules) -> Option<Vec<Step>> {
                 for (offset, record) in records.iter().enumerate() {
                     let position = Lsn(at.0 + offset as u64);
                     let part = Call {
-                        session: call.session,
+                        session: call.session.clone(),
                         tenure: call.tenure,
                         op: Mut::Append(*epoch, position, vec![record.clone()]).into(),
                         invocation: call.invocation,
@@ -265,6 +284,17 @@ struct State {
 }
 
 impl State {
+    /// An append acknowledged under `Durability::Archived` bounds every
+    /// later observation's archive cut from below (`ack_after_archive`).
+    fn note_archived(&mut self, call: &Call) {
+        if let Some(last) = call.acknowledges()
+            && let Some(live) = self.stream.live_mut()
+            && live.root().spec().durability == Durability::Archived
+        {
+            live.note_archived(last);
+        }
+    }
+
     fn changed(&self, delta: Option<spec::Delta>) -> Option<Self> {
         let mut next = self.clone();
         if let Some(delta) = delta
@@ -277,14 +307,13 @@ impl State {
 }
 
 struct Search {
-    limits: Limits,
     steps: Vec<Step>,
     rules: Rules,
     dead: HashSet<(Mask, State)>,
 }
 
-fn check(calls: &[Call], limits: Limits, rules: Rules) -> bool {
-    let Some(steps) = split(calls, &limits, rules) else {
+fn check(calls: &[Call], rules: Rules) -> bool {
+    let Some(steps) = split(calls, &limits_of(calls), rules) else {
         return false;
     };
     let placed = Mask::empty(steps.len());
@@ -295,7 +324,6 @@ fn check(calls: &[Call], limits: Limits, rules: Rules) -> bool {
         returned_seal: None,
     };
     Search {
-        limits,
         steps,
         rules,
         dead: HashSet::new(),
@@ -386,9 +414,8 @@ impl Search {
         let mut candidates = Vec::with_capacity(3);
         if may_place && !skipped && (!unknown || self.rules.effects) {
             let decision = spec::decide_as(
-                &self.limits,
                 &state.stream,
-                call.session,
+                &call.session,
                 call.holder(),
                 mutation,
                 None,
@@ -401,6 +428,7 @@ impl Search {
                     {
                         next.adopted = None;
                         next.returned_seal = next.returned_seal.max(call.seal());
+                        next.note_archived(call);
                         candidates.push(next);
                     }
                 }
@@ -432,9 +460,8 @@ impl Search {
                     .is_some_and(|live| live.was_sealed(epoch, call.session.holder()))
             {
                 let decision = spec::decide_as(
-                    &self.limits,
                     &state.stream,
-                    call.session,
+                    &call.session,
                     call.holder(),
                     mutation,
                     Some(epoch),
@@ -538,50 +565,47 @@ impl Recorder {
         genesis: Genesis,
     ) -> Result<Value> {
         let stream = genesis.stream_id();
-        self.call(
-            stream,
-            session,
-            Tenure::Writer,
-            Mut::Create(stream).into(),
-            async { journal.create(genesis).await.map(Value::Stream) },
-        )
+        let op = Mut::Create(genesis.clone()).into();
+        self.call(stream, session, Tenure::Writer, op, async {
+            journal.create(genesis).await.map(Value::Stream)
+        })
         .await
     }
 
-    pub fn check(&self, name: &str, limits: Limits) {
-        self.check_impl(name, limits, true, true);
+    pub fn check(&self, name: &str) {
+        self.check_impl(name, true, true);
     }
 
     /// Exports observed histories for an independent checker to accept.
     #[cfg(feature = "serde")]
-    pub fn export_expected_valid(&self, name: &str, limits: Limits) {
+    pub fn export_expected_valid(&self, name: &str) {
         let histories = self.calls.lock().unwrap();
         assert!(!histories.is_empty(), "{name}: no journal calls recorded");
         for (stream, calls) in &*histories {
-            super::wire::export(name, *stream, calls, limits, true);
+            super::wire::export(name, *stream, calls, true);
         }
     }
 
     /// Requires a counterexample and exports its negative verdict for differential replay.
-    pub fn check_rejected(&self, name: &str, limits: Limits) {
-        self.check_impl(name, limits, true, false);
+    pub fn check_rejected(&self, name: &str) {
+        self.check_impl(name, true, false);
     }
 
     #[cfg(test)]
-    pub(super) fn assert_linearizable(&self, name: &str, limits: Limits) {
-        self.check_impl(name, limits, false, true);
+    pub(super) fn assert_linearizable(&self, name: &str) {
+        self.check_impl(name, false, true);
     }
 
-    fn check_impl(&self, name: &str, limits: Limits, export: bool, expected: bool) {
+    fn check_impl(&self, name: &str, export: bool, expected: bool) {
         #[cfg(not(feature = "serde"))]
         let _ = export;
         let histories = self.calls.lock().unwrap();
         assert!(!histories.is_empty(), "{name}: no journal calls recorded");
         for (stream, calls) in &*histories {
-            let good = linearizable(calls, limits);
+            let good = linearizable(calls);
             #[cfg(feature = "serde")]
             if export {
-                super::wire::export(name, *stream, calls, limits, good);
+                super::wire::export(name, *stream, calls, good);
             }
             assert_eq!(good, expected, "{name}: stream {stream:?}: {calls:#?}");
         }
@@ -597,20 +621,30 @@ mod tests {
     };
     use bytes::Bytes;
 
-    const LIMITS: Limits = crate::conformance::next::LIMITS;
-    const STREAM: StreamId = StreamId(30);
-    const FIRST: Session = Session {
-        proposal: 1,
-        may_write: true,
-    };
-    const SECOND: Session = Session {
-        proposal: 2,
-        may_write: true,
-    };
-    const THIRD: Session = Session {
-        proposal: 3,
-        may_write: true,
-    };
+    use crate::conformance::next::{LIMITS, fixture_genesis, fixture_key, session};
+
+    fn genesis() -> Genesis {
+        fixture_genesis(30, LIMITS)
+    }
+
+    fn stream() -> StreamId {
+        genesis().stream_id()
+    }
+
+    #[allow(non_snake_case)]
+    fn FIRST() -> Session {
+        session(0)
+    }
+
+    #[allow(non_snake_case)]
+    fn SECOND() -> Session {
+        session(1)
+    }
+
+    #[allow(non_snake_case)]
+    fn THIRD() -> Session {
+        session(2)
+    }
 
     fn call(session: Session, invocation: usize, op: impl Into<Op>, result: Result<Value>) -> Call {
         Call {
@@ -625,9 +659,9 @@ mod tests {
 
     fn setup() -> Vec<Call> {
         vec![
-            call(FIRST, 0, Mut::Create(STREAM), Ok(Value::Stream(STREAM))),
+            call(FIRST(), 0, Mut::Create(genesis()), Ok(Value::Stream(stream()))),
             call(
-                FIRST,
+                FIRST(),
                 2,
                 Mut::Seal(Epoch(1), crate::next::Guard::None),
                 Ok(Value::Position(Lsn(0))),
@@ -644,7 +678,7 @@ mod tests {
             mine: true,
             ended: false,
             retained_bytes: Some(0),
-            writer: None,
+            writer: Some(fixture_key(epoch as usize - 1)),
             archived: Lsn(0),
         }))
     }
@@ -654,22 +688,22 @@ mod tests {
         let mut history = setup();
         let guarded = Mut::Seal(Epoch(2), crate::next::Guard::Quiet { ms: 1_000 });
         history.push(call(
-            SECOND,
+            SECOND(),
             4,
             guarded.clone(),
             Err(JournalError::Active { quiet_ms: 1_000 }),
         ));
-        history.push(call(FIRST, 6, Obs::Head(Mode::Linearizable), view(1)));
-        assert!(linearizable(&history, LIMITS));
+        history.push(call(FIRST(), 6, Obs::Head(Mode::Linearizable), view(1)));
+        assert!(linearizable(&history));
 
         history[2].result = Err(JournalError::Active { quiet_ms: 999 });
-        assert!(!linearizable(&history, LIMITS));
+        assert!(!linearizable(&history));
         history[2].result = Err(JournalError::Active { quiet_ms: 1_000 });
         history[2].op = Mut::Seal(Epoch(2), crate::next::Guard::None).into();
-        assert!(!linearizable(&history, LIMITS));
+        assert!(!linearizable(&history));
         history[2].op = guarded.into();
-        history[2].session.may_write = false;
-        assert!(!linearizable(&history, LIMITS));
+        history[2].session.scope = crate::conformance::next::fixture_reader_scope();
+        assert!(!linearizable(&history));
     }
 
     #[test]
@@ -677,17 +711,16 @@ mod tests {
         let mut history = setup();
         history.extend([
             call(
-                FIRST,
+                FIRST(),
                 4,
                 Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
                 Ok(Value::Position(Lsn(1))),
             ),
-            call(FIRST, 6, Obs::Head(Mode::Linearizable), view(1)),
+            call(FIRST(), 6, Obs::Head(Mode::Linearizable), view(1)),
         ]);
-        assert!(!linearizable(&history, LIMITS));
+        assert!(!linearizable(&history));
         assert!(check(
             &history,
-            LIMITS,
             Rules {
                 realtime: false,
                 ..Rules::default()
@@ -700,7 +733,7 @@ mod tests {
         let mut history = setup();
         history.extend([
             call(
-                FIRST,
+                FIRST(),
                 4,
                 Mut::Append(
                     Epoch(1),
@@ -710,7 +743,7 @@ mod tests {
                 Err(JournalError::Unavailable),
             ),
             call(
-                FIRST,
+                FIRST(),
                 6,
                 Obs::Read(Lsn(1), 2),
                 Ok(Value::Page(Page {
@@ -721,10 +754,9 @@ mod tests {
                 })),
             ),
         ]);
-        assert!(linearizable(&history, LIMITS));
+        assert!(linearizable(&history));
         assert!(!check(
             &history,
-            LIMITS,
             Rules {
                 effects: false,
                 ..Rules::default()
@@ -736,20 +768,20 @@ mod tests {
         let mut history = setup();
         history.extend([
             call(
-                FIRST,
+                FIRST(),
                 4,
                 Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(b"a")]),
                 Err(JournalError::Unavailable),
             ),
             call(
-                SECOND,
+                SECOND(),
                 6,
                 Mut::Seal(Epoch(2), crate::next::Guard::None),
                 earlier_higher_seal,
             ),
-            call(SECOND, 8, Obs::Head(Mode::Linearizable), view(2)),
+            call(SECOND(), 8, Obs::Head(Mode::Linearizable), view(2)),
             call(
-                THIRD,
+                THIRD(),
                 10,
                 Mut::Seal(Epoch(3), crate::next::Guard::None),
                 Ok(Value::Position(Lsn(1))),
@@ -761,10 +793,9 @@ mod tests {
     #[test]
     fn control_nc_k3() {
         let history = adoption(Err(JournalError::Unavailable));
-        assert!(linearizable(&history, LIMITS));
+        assert!(linearizable(&history));
         assert!(!check(
             &history,
-            LIMITS,
             Rules {
                 adoption: false,
                 ..Rules::default()
@@ -775,10 +806,9 @@ mod tests {
     #[test]
     fn control_nc_k4() {
         let history = adoption(Ok(Value::Position(Lsn(0))));
-        assert!(!linearizable(&history, LIMITS));
+        assert!(!linearizable(&history));
         assert!(check(
             &history,
-            LIMITS,
             Rules {
                 returned_seals: false,
                 ..Rules::default()
@@ -793,13 +823,13 @@ mod tests {
         let mut history = setup();
         history.extend([
             call(
-                THIRD,
+                THIRD(),
                 4,
                 Mut::Seal(Epoch(3), Guard::None),
                 Err(JournalError::Unavailable),
             ),
             call(
-                SECOND,
+                SECOND(),
                 6,
                 Mut::Seal(Epoch(2), Guard::None),
                 Err(JournalError::Fenced {
@@ -808,29 +838,29 @@ mod tests {
                 }),
             ),
             call(
-                FIRST,
+                FIRST(),
                 8,
                 Mut::Append(Epoch(1), Lsn(1), vec![Bytes::from_static(&[17])]),
                 Ok(Value::Position(Lsn(1))),
             ),
         ]);
-        assert!(!linearizable(&history, LIMITS));
+        assert!(!linearizable(&history));
         #[cfg(feature = "serde")]
-        super::super::wire::export("retired ensemble fence", STREAM, &history, LIMITS, false);
+        super::super::wire::export("retired ensemble fence", stream(), &history, false);
 
         // A promise-only response can stay uncertain while the first holder publishes.
         history[3].result = Err(JournalError::Unavailable);
-        assert!(linearizable(&history, LIMITS));
+        assert!(linearizable(&history));
         #[cfg(feature = "serde")]
-        super::super::wire::export("uncertain retired ensemble", STREAM, &history, LIMITS, true);
+        super::super::wire::export("uncertain retired ensemble", stream(), &history, true);
     }
 
     #[test]
     fn masks_span_multiple_words() {
         let mut history = setup();
         history.extend(
-            (2..140).map(|event| call(FIRST, 2 * event, Obs::Head(Mode::Linearizable), view(1))),
+            (2..140).map(|event| call(FIRST(), 2 * event, Obs::Head(Mode::Linearizable), view(1))),
         );
-        assert!(linearizable(&history, LIMITS));
+        assert!(linearizable(&history));
     }
 }

@@ -1,118 +1,111 @@
-//! Operator commands for the authenticated kernel journal.
+//! Operator commands for a journal: bootstrap and roster records.
+//!
+//! Every command authenticates with a node certificate (IMPLEMENTATION
+//! §2.5). `init` and the roster verbs run as the journal's pool manager
+//! (`role:pool`, `journal:<id>`): the journal log's writer scope is the
+//! scope of the certificate that bootstrapped it.
 
-use std::{
-    collections::BTreeMap,
-    error::Error,
-    fs,
-    io::{self, Write},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, error::Error, fs, io::Write, path::Path, sync::Arc, time::Duration};
 
 use journal_history::{
-    KeeperId, Lsn,
-    attest::{Anchor, Archive, Cut, verify_archive, verify_cut},
+    JournalId, KeeperId, Lsn,
+    attest::Anchor,
     kernel::{Params, QUIET_MIN_MS},
 };
 use logkeeper::stream::{
-    journal::{
-        self,
-        kernel::{self, ClientTransport, Operator, RosterOperation},
-    },
+    journal::kernel::{self, Operator, RosterOperation},
     keeper::Limits,
-    transport::{self, Credentials},
+    transport::{self, Discovery, NodeIdentity, StaticDiscovery},
+    writer::{Keepers, Network},
 };
 
 type CommandResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-pub(super) const USAGE: &str = "Usage: logkeeper journal kernel init --url URL --tls DIR --out ANCHOR\n       logkeeper journal kernel <enroll|rotate|retire> --url URL --tls DIR --anchor FILE --keeper UUID\n       logkeeper journal kernel reconfigure --url URL --tls DIR --anchor FILE --slot INDEX --keeper UUID\n       logkeeper journal kernel end --url URL --tls DIR --anchor FILE --size N\n       logkeeper journal kernel <cut|archive> --url URL --tls DIR --anchor FILE --out PROOF\n       logkeeper journal kernel <verify-cut|verify-archive> --anchor FILE --proof FILE";
+pub(super) const USAGE: &str = "Usage: logkeeper journal init --journal HEX --voters N --keepers UUID@HOST:PORT,... --certificate PEM --private-key PEM --ca PEM --out ANCHOR\n       logkeeper journal kernel <enroll|rotate|retire> --anchor FILE --keeper UUID --certificate PEM --private-key PEM --ca PEM [--keepers UUID@HOST:PORT,...]\n       logkeeper journal kernel end --anchor FILE --size N --certificate PEM --private-key PEM --ca PEM [--keepers UUID@HOST:PORT,...]";
 
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const BOOTSTRAP_MEMBERS: u8 = 5;
+const INIT_DEADLINE: Duration = Duration::from_secs(60);
+const IDENTITY: [&str; 3] = ["--certificate", "--private-key", "--ca"];
 
 pub(super) async fn run(args: &[String]) -> CommandResult<()> {
     let Some((verb, flags)) = args.split_first() else {
         return Err(USAGE.into());
     };
     match verb.as_str() {
-        "verify-cut" | "verify-archive" => verify(verb, flags),
         "init" => {
-            let flags = options(flags, &["--url", "--tls", "--out"])?;
-            init(
-                required(&flags, "--url")?,
-                required(&flags, "--tls")?,
-                required(&flags, "--out")?,
-            )
-            .await
+            let flags = options(
+                flags,
+                &[&["--journal", "--voters", "--keepers", "--out"][..], &IDENTITY].concat(),
+            )?;
+            init(&flags).await
         }
         "enroll" | "rotate" | "retire" => {
-            let flags = options(flags, &["--url", "--tls", "--anchor", "--keeper"])?;
-            let keeper = keeper(&flags)?;
+            let flags = options(
+                flags,
+                &[&["--anchor", "--keeper", "--keepers"][..], &IDENTITY].concat(),
+            )?;
+            let keeper = parse_keeper(required(&flags, "--keeper")?)?;
             let change = match verb.as_str() {
                 "enroll" => RosterOperation::Enroll(keeper),
                 "rotate" => RosterOperation::Rotate(keeper),
                 _ => RosterOperation::Retire(keeper),
             };
-            let at = operator(&flags)?.change_roster(change).await?;
+            let at = operator(&flags).await?.change_roster(change).await?;
             println!("{}", at.0);
             Ok(())
         }
-        "reconfigure" => {
-            let flags = options(flags, &["--url", "--tls", "--anchor", "--slot", "--keeper"])?;
-            let slot = required(&flags, "--slot")?.parse()?;
-            operator(&flags)?.reconfigure(slot, keeper(&flags)?).await?;
-            Ok(())
-        }
         "end" => {
-            let flags = options(flags, &["--url", "--tls", "--anchor", "--size"])?;
+            let flags = options(
+                flags,
+                &[&["--anchor", "--size", "--keepers"][..], &IDENTITY].concat(),
+            )?;
             let size = Lsn(required(&flags, "--size")?.parse()?);
-            operator(&flags)?.end(size).await?;
-            Ok(())
-        }
-        "cut" | "archive" => {
-            let flags = options(flags, &["--url", "--tls", "--anchor", "--out"])?;
-            let out = required(&flags, "--out")?;
-            let operator = operator(&flags)?;
-            let proof = if verb == "cut" {
-                operator.cut().await?.bytes()?
-            } else {
-                operator.archive().await?.bytes()?
-            };
-            write_new(out, &proof)?;
+            operator(&flags).await?.end(size).await?;
             Ok(())
         }
         _ => Err(USAGE.into()),
     }
 }
 
-pub(super) async fn init(url: &str, tls: &str, out: &str) -> CommandResult<()> {
-    let endpoints = url.strip_prefix("logkeeper+tls://").ok_or(USAGE)?;
-    if endpoints.split(',').count() != usize::from(BOOTSTRAP_MEMBERS) {
-        return Err("kernel journal init requires five keeper endpoints".into());
+/// Bootstraps the journal's own log on `--voters` keepers (3 for a data
+/// journal, 5 for the region anchor journal, OD-SP4) and writes its anchor.
+async fn init(flags: &BTreeMap<&str, &str>) -> CommandResult<()> {
+    let journal = JournalId(u128::from_str_radix(required(flags, "--journal")?, 16)?);
+    if journal.0 == 0 {
+        return Err("--journal must be nonzero".into());
     }
-    let credentials = Credentials::from_directory(Path::new(tls));
-    let (transport, entries) = ClientTransport::discover(&credentials, url, RPC_TIMEOUT).await?;
-    let keepers: Vec<_> = entries.iter().map(|(id, _)| *id).collect();
-    let url = transport::named_url(&entries);
+    let voters: u8 = required(flags, "--voters")?.parse()?;
+    let list = required(flags, "--keepers")?;
+    let keepers = list
+        .split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (id, _) = entry.split_once('@').ok_or(USAGE)?;
+            parse_keeper(id)
+        })
+        .collect::<CommandResult<Vec<_>>>()?;
+    let identity = identity(flags)?;
+    let scope = identity.caller().scope.clone();
+    let transport = transport::connect(identity, Arc::new(StaticDiscovery::parse(list)?));
     let limits = Limits::default();
     let params = Params {
-        n: BOOTSTRAP_MEMBERS,
+        n: voters,
         quiet_ms: QUIET_MIN_MS,
         quota_bytes: limits.stream_quota_bytes,
         max_record_bytes: limits.max_record_bytes,
         max_batch_bytes: limits.round_bytes_per_stream.try_into()?,
     };
+    let out = required(flags, "--out")?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(out)?;
     let anchor = match kernel::init(
-        &transport,
+        transport.as_ref(),
         &keepers,
-        journal::new_journal_id(),
+        journal,
         params,
-        Duration::from_secs(60),
+        scope,
+        INIT_DEADLINE,
     )
     .await
     {
@@ -125,56 +118,41 @@ pub(super) async fn init(url: &str, tls: &str, out: &str) -> CommandResult<()> {
     };
     file.write_all(&anchor.bytes())?;
     file.sync_all()?;
-    println!("{url}");
     Ok(())
 }
 
-fn operator(flags: &BTreeMap<&str, &str>) -> CommandResult<Operator> {
-    let anchor = Arc::new(Anchor::decode(&fs::read(required(flags, "--anchor")?)?)?);
-    let entries = transport::journal_url_entries(required(flags, "--url")?)?;
-    let keepers = entries.iter().map(|(id, _)| *id).collect();
-    let transport = Arc::new(ClientTransport::new(
-        &credentials(flags)?,
-        &entries,
-        RPC_TIMEOUT,
-    )?);
-    Ok(Operator::new(anchor, transport, keepers))
-}
-
-fn credentials(flags: &BTreeMap<&str, &str>) -> CommandResult<Credentials> {
-    Ok(Credentials::from_directory(Path::new(required(
-        flags, "--tls",
-    )?)))
-}
-
-fn keeper(flags: &BTreeMap<&str, &str>) -> CommandResult<KeeperId> {
-    Ok(KeeperId(
-        uuid::Uuid::parse_str(required(flags, "--keeper")?)?.as_u128(),
-    ))
-}
-
-fn write_new(path: &str, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn verify(verb: &str, flags: &[String]) -> CommandResult<()> {
-    let flags = options(flags, &["--anchor", "--proof"])?;
-    let anchor = Anchor::decode(&fs::read(required(&flags, "--anchor")?)?)?;
-    let proof = fs::read(required(&flags, "--proof")?)?;
-    let (stream, end) = if verb == "verify-cut" {
-        let cut = verify_cut(&anchor, &Cut::decode(&proof)?)?;
-        (cut.chain().stream(), cut.end())
-    } else {
-        let archive = verify_archive(&anchor, &Archive::decode(&proof)?)?;
-        (archive.cut().chain().stream(), archive.cut().end())
+async fn operator(flags: &BTreeMap<&str, &str>) -> CommandResult<Operator> {
+    let anchor = Anchor::decode(&fs::read(required(flags, "--anchor")?)?)?;
+    let journal = anchor.genesis().journal;
+    let discovery: Arc<dyn Discovery> = match flags.get("--keepers") {
+        Some(list) => Arc::new(StaticDiscovery::parse(list)?),
+        None => transport::environment_discovery()?,
     };
-    println!("{:032x} {}", stream.0, end.0);
-    Ok(())
+    let transport = transport::connect(identity(flags)?, discovery);
+    // The operator writes the journal's own log, whose segments are placed
+    // on the journal's roster and located through the anchor.
+    let store = logkeeper::stream::archive::environment_store().await?;
+    let keepers = Keepers::open(
+        journal,
+        Network {
+            transport,
+            store,
+            anchors: vec![anchor],
+        },
+    );
+    Ok(Operator::new(keepers, journal))
+}
+
+fn identity(flags: &BTreeMap<&str, &str>) -> CommandResult<NodeIdentity> {
+    Ok(NodeIdentity::load_with_ca(
+        Path::new(required(flags, "--certificate")?),
+        Path::new(required(flags, "--private-key")?),
+        Path::new(required(flags, "--ca")?),
+    )?)
+}
+
+fn parse_keeper(id: &str) -> CommandResult<KeeperId> {
+    Ok(KeeperId(uuid::Uuid::parse_str(id)?.as_u128()))
 }
 
 fn options<'a>(args: &'a [String], allowed: &[&str]) -> CommandResult<BTreeMap<&'a str, &'a str>> {

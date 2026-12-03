@@ -1,7 +1,10 @@
 use bytes::Bytes;
 use journal_contract::{
     conformance::next::history::{Call, Op, linearizable},
-    next::{Epoch, Guard, JournalError, Lsn, Mode, Page, Result, StreamId, Tenure, View},
+    next::{
+        CellId, Epoch, Genesis, Guard, JournalError, JournalId, KeyDigest, Lsn, Mode, Page,
+        Placement, PoolId, Result, Scope, StreamId, Tenure, View,
+    },
     spec::{Limits, Mut, Obs, Session, Value},
 };
 use serde::Deserialize;
@@ -14,6 +17,24 @@ struct History {
     stream: u128,
     limits: WireLimits,
     calls: Vec<WireCall>,
+}
+
+#[derive(Deserialize)]
+struct WireScope {
+    cell: Vec<u8>,
+    pool: Vec<u8>,
+}
+
+impl TryFrom<WireScope> for Scope {
+    type Error = io::Error;
+
+    fn try_from(scope: WireScope) -> io::Result<Self> {
+        let name = |bytes: Vec<u8>| String::from_utf8(bytes).map_err(|_| invalid("scope name"));
+        Ok(Scope {
+            cell: CellId::new(name(scope.cell)?).ok_or_else(|| invalid("cell name"))?,
+            pool: PoolId::new(name(scope.pool)?).ok_or_else(|| invalid("pool name"))?,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -36,7 +57,8 @@ struct WireCall {
 struct WireSession {
     proposal: u128,
     tenure: WireTenure,
-    authorized: bool,
+    key: KeyDigest,
+    scope: WireScope,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -71,11 +93,22 @@ fn decode_op(op: &Json, stream: StreamId) -> io::Result<Op> {
     let kind = field::<String>(op, "kind")?;
     Ok(match kind.as_str() {
         "create" => {
-            if field::<u128>(op, "stream")? != stream.0 {
+            let bytes: Vec<u8> = field(op, "genesis")?;
+            let genesis = Genesis::decode(&bytes).ok_or_else(|| invalid("invalid genesis"))?;
+            if field::<u128>(op, "stream")? != stream.0 || genesis.stream_id() != stream {
                 return Err(invalid("create address does not match the envelope"));
             }
-            Mut::Create(stream).into()
+            Mut::Create(genesis).into()
         }
+        "extend" => Mut::Extend(
+            epoch()?,
+            Placement {
+                journal: JournalId(field(op, "journal")?),
+                writer_scope: field::<WireScope>(op, "writer_scope")?.try_into()?,
+                reader_scope: field::<WireScope>(op, "reader_scope")?.try_into()?,
+            },
+        )
+        .into(),
         "seal" => {
             let guard = match op.get("guard") {
                 None | Some(Json::Null) => Guard::None,
@@ -121,6 +154,8 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
             mine: field(value, "mine")?,
             ended: field(value, "ended")?,
             retained_bytes: field(value, "retained_bytes")?,
+            writer: field(value, "writer")?,
+            archived: Lsn(field(value, "archived")?),
         })),
         "page" => Ok(Value::Page(Page {
             head: Lsn(field(value, "head")?),
@@ -156,21 +191,22 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
     })
 }
 
-/// Checks one version 1 JSONL row and returns the Rust verdict.
+/// Checks one version 2 JSONL row and returns the Rust verdict.
 pub fn replay_jsonl(line: &str) -> io::Result<bool> {
     let history: History = serde_json::from_str(line)?;
-    if history.version != 1 {
+    if history.version != 2 {
         return Err(invalid("unsupported contract history version"));
     }
     let stream = StreamId(history.stream);
     let calls: io::Result<Vec<_>> = history
         .calls
-        .iter()
+        .into_iter()
         .map(|call| {
             Ok(Call {
                 session: Session {
                     proposal: call.session.proposal,
-                    may_write: call.session.authorized,
+                    key: call.session.key,
+                    scope: call.session.scope.try_into()?,
                 },
                 tenure: call.session.tenure.into(),
                 invocation: call.invocation,
@@ -180,12 +216,22 @@ pub fn replay_jsonl(line: &str) -> io::Result<bool> {
             })
         })
         .collect();
+    let calls = calls?;
+    // The limits are informative in version 2: the checker takes them from
+    // the created genesis. A row whose envelope disagrees is malformed.
     let limits = Limits {
         max_record_bytes: history.limits.max_record,
         max_append_bytes: history.limits.max_batch_bytes,
         quota_bytes: history.limits.quota,
     };
-    Ok(linearizable(&calls?, limits))
+    let created = calls.iter().find_map(|call| match &call.op {
+        Op::Mutation(Mut::Create(genesis)) => Some(Limits::of(genesis.spec())),
+        _ => None,
+    });
+    if created.is_some_and(|created| created != limits) {
+        return Err(invalid("envelope limits do not match the genesis"));
+    }
+    Ok(linearizable(&calls))
 }
 
 fn main() -> io::Result<()> {

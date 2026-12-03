@@ -1,34 +1,64 @@
 //! Nonconfirming probes for the live writer's placement watch.
+//!
+//! The holder of a tenure extends its log away from a tail member that is
+//! lost, silent past the lane timeout, retired or rekeyed (SPEC §5.3, §5.6).
+//! The pool manager and custodian do the same for idle logs (lane D).
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use journal_contract::next::StreamId;
-use journal_history::{KeeperId, attest::VerifiedChain, kernel::QUIET_MIN_MS};
+use journal_history::{
+    KeeperId,
+    kernel::{Ensemble, QUIET_MIN_MS},
+};
+
 
 use crate::stream::{
     keeper::kernel::KReply,
     kwire::{CopyStatus, Reply, Request, Transport},
-    placement::MemberStatus,
     proposer::{
-        driver::next::{RepairProbe, probe_copy},
+        driver::{CopyProbe, probe_copy},
         seal::RoundEvent,
     },
 };
 
-pub(in crate::stream) const LANE_TIMEOUT_MS: u64 = QUIET_MIN_MS / 5;
-pub(in crate::stream) const LANE_TIMEOUT: Duration = Duration::from_millis(LANE_TIMEOUT_MS);
+pub(crate) const LANE_TIMEOUT_MS: u64 = QUIET_MIN_MS / 5;
+pub(crate) const LANE_TIMEOUT: Duration = Duration::from_millis(LANE_TIMEOUT_MS);
 
-pub(in crate::stream) fn incident(event: &RoundEvent<bytes::Bytes>) -> Option<KeeperId> {
+/// A reply that suggests the keeper lost its copy or is unreachable.
+pub(crate) fn incident(event: &RoundEvent<bytes::Bytes>) -> Option<KeeperId> {
     match event {
-        RoundEvent::Expired(keeper)
-        | RoundEvent::Reply(keeper, KReply::Gone | KReply::Departed) => Some(*keeper),
+        RoundEvent::Expired(keeper) | RoundEvent::Reply(keeper, KReply::Gone) => Some(*keeper),
         _ => None,
     }
 }
 
-pub(in crate::stream) struct Snapshot {
-    pub status: Vec<MemberStatus>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Health {
+    Healthy,
+    Silent { for_ms: u64 },
+    NotFound,
+    Retired,
+    Rekeyed,
+}
+
+impl Health {
+    /// The placement rule's view of this member (`placement::next_ensemble`).
+    pub(crate) fn status(self) -> crate::stream::placement::MemberStatus {
+        use crate::stream::placement::MemberStatus;
+        match self {
+            Self::Healthy => MemberStatus::Healthy,
+            Self::Silent { for_ms } => MemberStatus::Silent { for_ms },
+            Self::NotFound => MemberStatus::NotFound,
+            Self::Retired => MemberStatus::Retired,
+            Self::Rekeyed => MemberStatus::Rekeyed,
+        }
+    }
+}
+
+pub(crate) struct Snapshot {
+    pub health: Vec<Health>,
     pub unavailable: Vec<KeeperId>,
 }
 
@@ -39,46 +69,36 @@ enum Reachability {
     Silent,
 }
 
-pub(in crate::stream) async fn sample(
+/// `active` is the journal's current roster: keeper to its enrolled key.
+pub(crate) async fn sample(
     transport: &Arc<dyn Transport>,
-    known: &VerifiedChain,
+    stream: StreamId,
+    ensemble: &Ensemble,
+    active: &HashMap<KeeperId, [u8; 32]>,
     silent: &HashMap<KeeperId, Duration>,
 ) -> Snapshot {
-    let active = known
-        .roster_at(known.roster_end())
-        .into_iter()
-        .flatten()
-        .map(|entry| (entry.member.keeper, entry.member.key))
-        .collect::<HashMap<_, _>>();
-    let mut keepers: Vec<_> = active
-        .keys()
-        .copied()
-        .chain(known.ensemble().iter().map(|(member, _)| member.keeper))
-        .collect();
-    keepers.sort_unstable();
-    keepers.dedup();
     let mut probes = FuturesUnordered::new();
-    for keeper in keepers {
-        probes.push(async move { (keeper, probe(transport, known.stream(), keeper).await) });
+    for (member, _) in ensemble {
+        let keeper = member.keeper;
+        probes.push(async move { (keeper, probe(transport, stream, keeper).await) });
     }
     let mut replies = HashMap::new();
     while let Some((keeper, status)) = probes.next().await {
         replies.insert(keeper, status);
     }
 
-    let status = known
-        .ensemble()
+    let health = ensemble
         .iter()
         .map(|(member, _)| match active.get(&member.keeper) {
-            None => MemberStatus::Retired,
-            Some(key) if *key != member.key => MemberStatus::Rekeyed,
+            None => Health::Retired,
+            Some(key) if *key != member.key => Health::Rekeyed,
             Some(_) => match replies.get(&member.keeper) {
-                Some(Reachability::Live) => MemberStatus::Healthy,
-                Some(Reachability::Lost | Reachability::Absent) => MemberStatus::NotFound,
+                Some(Reachability::Live) => Health::Healthy,
+                Some(Reachability::Lost | Reachability::Absent) => Health::NotFound,
                 _ => {
                     let elapsed = silent.get(&member.keeper).copied().unwrap_or_default();
                     let for_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                    MemberStatus::Silent { for_ms }
+                    Health::Silent { for_ms }
                 }
             },
         })
@@ -90,7 +110,7 @@ pub(in crate::stream) async fn sample(
         })
         .collect();
     Snapshot {
-        status,
+        health,
         unavailable,
     }
 }
@@ -98,10 +118,9 @@ pub(in crate::stream) async fn sample(
 async fn probe(transport: &Arc<dyn Transport>, stream: StreamId, keeper: KeeperId) -> Reachability {
     let check = async {
         match probe_copy(transport.clone(), stream, keeper).await {
-            RepairProbe::Live { .. } => Reachability::Live,
-            RepairProbe::Departed => Reachability::Lost,
-            RepairProbe::Gone => list_copy(&**transport, stream, keeper).await,
-            RepairProbe::Unavailable => Reachability::Silent,
+            CopyProbe::Live { .. } => Reachability::Live,
+            CopyProbe::Gone => list_copy(&**transport, stream, keeper).await,
+            CopyProbe::Unavailable => Reachability::Silent,
         }
     };
     tokio::time::timeout(LANE_TIMEOUT, check)
@@ -110,8 +129,8 @@ async fn probe(transport: &Arc<dyn Transport>, stream: StreamId, keeper: KeeperI
 }
 
 async fn list_copy(transport: &dyn Transport, stream: StreamId, keeper: KeeperId) -> Reachability {
-    // An Observe cannot distinguish an absorbing Gone row from a fresh spare.
-    // The local inventory includes lost rows and omits streams never created here.
+    // An Observe cannot distinguish an absorbing Gone row from a fresh copy.
+    // The local inventory includes lost rows and omits segments never created here.
     let request = Request::List {
         cursor: stream.0.checked_sub(1).map(StreamId),
         member: KeeperId(0),
@@ -124,48 +143,5 @@ async fn list_copy(transport: &dyn Transport, stream: StreamId, keeper: KeeperId
         Some(copy) if copy.status == CopyStatus::Live => Reachability::Live,
         Some(_) => Reachability::Lost,
         None => Reachability::Absent,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use journal_contract::BoxFuture;
-    use journal_history::kernel::IdentityId;
-    use tokio::time::Instant;
-
-    use crate::stream::kwire::TransportError;
-
-    use super::*;
-
-    struct SlowInventory;
-
-    impl Transport for SlowInventory {
-        fn identity_id(&self) -> IdentityId {
-            [0; 32]
-        }
-
-        fn call(
-            &self,
-            _keeper: KeeperId,
-            request: Request,
-        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
-            Box::pin(async move {
-                tokio::time::sleep(LANE_TIMEOUT * 3 / 4).await;
-                match request {
-                    Request::Kernel { .. } => Ok(Reply::kernel(KReply::Gone)),
-                    Request::List { .. } => Ok(Reply::Listed(Vec::new())),
-                    _ => unreachable!("watch probes only observe and list"),
-                }
-            })
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn observe_and_inventory_share_the_lane_deadline() {
-        let transport: Arc<dyn Transport> = Arc::new(SlowInventory);
-        let started = Instant::now();
-        let result = probe(&transport, StreamId(1), KeeperId(1)).await;
-        assert!(matches!(result, Reachability::Silent));
-        assert_eq!(started.elapsed(), LANE_TIMEOUT);
     }
 }

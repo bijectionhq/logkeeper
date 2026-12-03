@@ -1,78 +1,221 @@
-//! An asynchronous writer session over the kernel proposer machines.
+//! The virtual-log session: `journal_contract::Journal` over chains of
+//! segments (CONTRACT.md §2–§7, SPEC §5, annex 2 §2.4–§2.6).
+//!
+//! - **Ids and positions.** A log's `StreamId` is its root genesis digest;
+//!   positions run on across segments. The session maps them to segments.
+//! - **Segment cache.** Every segment a walk, an extend or a backward step
+//!   meets is cached by base. The newest cached segment is the first hint of
+//!   the next walk; the archive's hint objects and root object follow.
+//! - **Tenure.** A seal is a chain seal; the resulting holder handle keeps
+//!   the tenure across extends (its own or the placement watch's).
+//! - **Trim.** The tail trims at `through`; every older unforgotten segment
+//!   with positions at or below `through` is trimmed in the background.
+//! - **Archive.** `View.archived` is the archive cut; `Durability::Archived`
+//!   appends wait for it.
 
-mod authority;
-mod certification;
 mod holder;
-#[cfg(all(test, feature = "testing"))]
-mod tests;
 mod watch;
 
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
+use futures::future::join_all;
 use journal_contract::next::{
-    BoxFuture, Epoch, Genesis, Guard, Journal, JournalError, Lsn, Mode, Page, Reader, Result,
-    StreamId, Tenure, View,
+    BoxFuture, Durability, Epoch, Genesis as Root, Guard, Journal, JournalError, JournalId, Lsn,
+    Mode, Page, Placement, Reader, Result, Scope, StreamId, Tenure, View,
 };
 use journal_history::{
     KeeperId,
-    attest::{Anchor, Authority, JournalProof, Leaf, VerifiedChain},
-    kernel::{Ballot, Genesis as KernelGenesis, Member, Zone},
+    attest::{RosterEntry, RosterRecord},
+    kernel::{Ballot, DATA_VOTERS, Ensemble, Genesis, Params, Prev, authority::majority},
 };
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::super::{
+use super::{hints::ArchiveHints, network::Network, roster::Roster};
+use crate::stream::{
+    keeper::kernel::{KReply, KRequest},
     kwire::Transport,
-    placement::{MemberStatus, due, kernel::destination},
+    placement,
     proposer::{
-        access, create,
-        driver::{
-            RPC_TIMEOUT,
-            next::{KernelCalls, RoundStop, contract_error, drive_round},
-        },
+        access,
+        chain::{self, ChainObserved, Segment, Start, chain_observe, leaf_of},
+        create::{self, Joined},
+        driver::{RPC_TIMEOUT, RoundStop, contract_error, one, run_round},
         holder::Success,
-        observe::{Observe, ObserveFrontier, ObserveMode, ObserveOutcome, ObservedView},
+        observe::{ObserveMode, ObservedView},
         outcome::Failure,
         read,
-        seal::{Known, RetiredBallots, Seal, SealOutcome, SealRoute},
+        seal::{RetiredBallots, Seal, SealOutcome, SealRoute},
     },
+    transport::NodeIdentity,
 };
-pub(crate) use authority::NetworkAuthority;
-use authority::{Basis, Cache, Proofs};
-use holder::{Command, HolderHandle, ProposedRefusal};
+use holder::{Command, HolderHandle, Observer, ProposedRefusal};
 
-/// Supplies proof material from the deployment's named keeper endpoints.
-/// The session authenticates every returned proof against its own anchor.
-pub trait AuthoritySource: Send + Sync {
-    fn locate(&self, stream: StreamId) -> BoxFuture<'_, Result<Authority>>;
-    fn roster(&self) -> BoxFuture<'_, Result<JournalProof>>;
+/// Roster reads are reused this long unless a placement was refused.
+const ROSTER_TTL: Duration = Duration::from_secs(1);
+/// Archive cut reads for `head` are reused this long.
+const ARCHIVE_TTL: Duration = Duration::from_millis(500);
+const ARCHIVE_POLL: Duration = Duration::from_millis(25);
+const ARCHIVE_WAIT: Duration = Duration::from_secs(10);
+/// Placement attempts after `Expired` (I7).
+const PLACEMENTS: usize = 3;
+/// Segments a backward step or a background trim visits at most.
+const MAX_BACK: usize = 64;
+const ROSTER_PAGE: usize = 256;
+
+/// The result of a chain seal, for the custodian and pool manager.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Sealed {
+    pub tail: Genesis,
+    pub tail_id: StreamId,
+    pub base: Lsn,
+    pub head: Lsn,
+    pub floor: Lsn,
+    pub ended: bool,
 }
 
-/// A next journal handle. Clones share a proposal and the same stream sessions.
-#[derive(Clone)]
-pub struct Writer(Arc<Session>);
-
-struct Session {
-    transport: Arc<dyn Transport>,
-    proofs: Proofs,
-    proposal: u128,
-    streams: Mutex<HashMap<StreamId, Arc<Stream>>>,
-    shutdown: CancellationToken,
-}
-
-impl Session {
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let shutdown = self.shutdown.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => {}
-                _ = task => {}
-            }
-        });
+/// A successor genesis that satisfies `extend_ok` by construction: the
+/// holder that issues the `Extend` at `at` under `epoch` on `tail`.
+#[allow(clippy::too_many_arguments)]
+pub fn successor_genesis(
+    tail: &Genesis,
+    tail_id: StreamId,
+    at: Lsn,
+    epoch: u64,
+    members: Ensemble,
+    roster_at: Lsn,
+    journal: JournalId,
+    writer_scope: Scope,
+    reader_scope: Scope,
+    nonce: u128,
+) -> Genesis {
+    Genesis {
+        journal,
+        nonce,
+        roster_at,
+        params: tail.params,
+        members,
+        base: at,
+        prev: Some(Prev {
+            log: tail.log_id(),
+            stream: tail_id,
+            base: at,
+            epoch_floor: epoch,
+            ensemble: tail.members.clone(),
+            writer_scope: tail.writer_scope.clone(),
+        }),
+        writer_scope,
+        reader_scope,
+        durability: tail.durability,
     }
+}
+
+/// A placement for the holder to extend onto. The holder binds `base` and
+/// `prev` to the head it freezes at (H4).
+fn placed(
+    tail: &Genesis,
+    journal: JournalId,
+    members: Ensemble,
+    roster_at: Lsn,
+    writer_scope: Scope,
+    reader_scope: Scope,
+) -> Genesis {
+    Genesis {
+        journal,
+        nonce: fresh_nonce(),
+        roster_at,
+        params: tail.params,
+        members,
+        base: tail.base,
+        prev: None,
+        writer_scope,
+        reader_scope,
+        durability: tail.durability,
+    }
+}
+
+/// The first segment of a log: the root's fields, `base = 0`, no `prev`.
+fn first_segment(root: &Root, members: Ensemble, roster_at: Lsn) -> Option<Genesis> {
+    let spec = root.spec();
+    Some(Genesis {
+        journal: root.journal(),
+        nonce: spec.nonce,
+        roster_at,
+        params: Params {
+            n: u8::try_from(members.len()).ok()?,
+            quiet_ms: spec.quiet_ms,
+            quota_bytes: spec.quota_bytes,
+            max_record_bytes: spec.max_record_bytes,
+            max_batch_bytes: spec.max_batch_bytes,
+        },
+        members,
+        base: Lsn(0),
+        prev: None,
+        writer_scope: spec.writer_scope.clone(),
+        reader_scope: spec.reader_scope.clone(),
+        durability: spec.durability,
+    })
+}
+
+fn fresh_nonce() -> u128 {
+    loop {
+        let nonce = uuid::Uuid::new_v4().as_u128();
+        if nonce != 0 {
+            return nonce;
+        }
+    }
+}
+
+fn keepers(segment: &Segment) -> Vec<KeeperId> {
+    segment
+        .genesis
+        .members
+        .iter()
+        .map(|(member, _)| member.keeper)
+        .collect()
+}
+
+fn store_error(error: io::Error) -> JournalError {
+    if error.kind() == io::ErrorKind::InvalidData {
+        JournalError::Corrupted
+    } else {
+        JournalError::Unavailable
+    }
+}
+
+/// One node's handle. Clones share a proposal and every log's session state.
+#[derive(Clone)]
+pub struct Keepers(Arc<Session>);
+
+struct Journaled {
+    first: Segment,
+    initial: Vec<RosterEntry>,
+}
+
+struct CachedRoster {
+    roster: Roster,
+    checked: Option<Instant>,
+}
+
+pub(crate) struct Session {
+    journal: JournalId,
+    transport: Arc<dyn Transport>,
+    hints: ArchiveHints,
+    journals: HashMap<JournalId, Journaled>,
+    rosters: AsyncMutex<HashMap<JournalId, CachedRoster>>,
+    proposal: u128,
+    logs: Mutex<HashMap<StreamId, Arc<Log>>>,
+    shutdown: CancellationToken,
 }
 
 impl Drop for Session {
@@ -81,99 +224,138 @@ impl Drop for Session {
     }
 }
 
+/// Per-log session state.
 #[derive(Default)]
-struct Stream {
-    authority: Cache,
-    elections: AsyncMutex<Elections>,
+pub(crate) struct Log {
+    /// Known segments by base. Learned only from walks, extends and backward
+    /// steps, so every entry is on the chain.
+    segments: Mutex<BTreeMap<Lsn, Segment>>,
+    elections: AsyncMutex<RetiredBallots>,
     holder: RwLock<Option<HolderHandle>>,
+    /// The highest head and archive cut seen; both are monotone.
+    head: AtomicU64,
+    archived: AtomicU64,
+    archive_checked: AsyncMutex<Option<Instant>>,
+    /// Older segments already trimmed through a position by this session.
+    trimmed: Mutex<HashMap<StreamId, Lsn>>,
 }
 
-#[derive(Default)]
-struct Elections {
-    retired: RetiredBallots,
-    retries: HashMap<Ballot, Election>,
-}
+impl Log {
+    fn learn(&self, segment: &Segment) {
+        self.segments
+            .lock()
+            .insert(segment.base(), segment.clone());
+    }
 
-struct Election {
-    seal: Seal<Bytes>,
-    calls: KernelCalls,
-    guard: Guard,
-}
-
-struct Observation {
-    calls: KernelCalls,
-    frontier: ObserveFrontier,
-}
-
-impl Writer {
-    fn observation(&self, stream: StreamId) -> Observation {
-        Observation {
-            calls: KernelCalls::new(self.0.transport.clone(), stream),
-            frontier: ObserveFrontier::default(),
+    fn learn_all(&self, segments: &[Segment]) {
+        let mut known = self.segments.lock();
+        for segment in segments {
+            known.insert(segment.base(), segment.clone());
         }
     }
 
-    /// Open a session over the deployment's named keeper endpoints.
-    pub fn from_keepers(
-        transport: Arc<dyn Transport>,
-        anchor: Arc<Anchor>,
-        keepers: Vec<KeeperId>,
-    ) -> Self {
-        let proofs = Arc::new(NetworkAuthority::new(
-            anchor.clone(),
-            transport,
-            move || keepers.clone(),
-        ));
-        Self::new(proofs.clone(), anchor, proofs)
+    fn tail(&self) -> Option<Segment> {
+        self.segments.lock().values().next_back().cloned()
     }
 
-    pub fn new(
-        transport: Arc<dyn Transport>,
-        anchor: Arc<Anchor>,
-        proofs: Arc<dyn AuthoritySource>,
-    ) -> Self {
-        Self::with_proposal(transport, anchor, proofs, uuid::Uuid::new_v4().as_u128())
+    fn newest_first(&self) -> Vec<Segment> {
+        self.segments.lock().values().rev().cloned().collect()
     }
 
-    pub(crate) fn with_proposal(
-        transport: Arc<dyn Transport>,
-        anchor: Arc<Anchor>,
-        proofs: Arc<dyn AuthoritySource>,
-        proposal: u128,
-    ) -> Self {
+    fn cached_predecessor(&self, segment: &Segment) -> Option<Segment> {
+        let prev = segment.genesis.prev.as_ref()?;
+        self.segments
+            .lock()
+            .range(..segment.base())
+            .next_back()
+            .map(|(_, found)| found.clone())
+            .filter(|found| found.id == prev.stream)
+    }
+
+    fn holder_for(&self, ballot: Ballot) -> Option<HolderHandle> {
+        self.holder
+            .read()
+            .clone()
+            .filter(|holder| holder.ballot() == ballot && !holder.closed())
+    }
+}
+
+/// Learns segment switches and witnessed successors from a tenure.
+struct LogObserver {
+    session: Weak<Session>,
+    log: StreamId,
+    state: Arc<Log>,
+}
+
+impl Observer for LogObserver {
+    fn switched(&self, segment: &Segment) {
+        self.state.learn(segment);
+    }
+
+    fn witnessed(&self, segment: &Segment) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        let hints = session.hints.clone();
+        let log = self.log;
+        let segment = segment.clone();
+        let shutdown = session.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                // Policy: a failure only delays forgetting.
+                _ = hints.create_hint(log, &segment) => {}
+            }
+        });
+    }
+}
+
+impl Keepers {
+    /// One node's handle on `journal`, with the node's certificate and the
+    /// deployment's discovery, archive and anchors (CONTRACT §5).
+    pub async fn connect(journal: JournalId, identity: NodeIdentity) -> io::Result<Self> {
+        Ok(Self::open(journal, Network::from_environment(identity).await?))
+    }
+
+    pub fn open(journal: JournalId, network: Network) -> Self {
+        let journals = network
+            .anchors
+            .iter()
+            .filter_map(|anchor| {
+                let first = Segment::new(anchor.genesis().clone())?;
+                Some((
+                    first.genesis.journal,
+                    Journaled {
+                        first,
+                        initial: anchor.initial().to_vec(),
+                    },
+                ))
+            })
+            .collect();
         Self(Arc::new(Session {
-            transport,
-            proofs: Proofs::new(anchor, proofs),
-            proposal,
-            streams: Mutex::default(),
+            journal,
+            transport: network.transport,
+            hints: ArchiveHints::new(network.store),
+            journals,
+            rosters: AsyncMutex::default(),
+            proposal: fresh_nonce(),
+            logs: Mutex::default(),
             shutdown: CancellationToken::new(),
         }))
     }
 
-    pub fn anchor(&self) -> &Anchor {
-        &self.0.proofs.anchor
+    /// The node transport this session calls keepers through.
+    pub fn transport(&self) -> Arc<dyn Transport> {
+        self.0.transport.clone()
     }
 
-    pub async fn verified_chain(&self, stream: StreamId) -> Result<VerifiedChain> {
-        let state = self.stream(stream);
-        Ok(self.locate(stream, &state).await?.chain().clone())
+    /// The journal this handle creates logs on by default.
+    pub fn journal(&self) -> JournalId {
+        self.0.journal
     }
 
-    #[cfg(feature = "testing")]
-    pub(crate) async fn verified_authority(
-        &self,
-        stream: StreamId,
-    ) -> Result<(VerifiedChain, Authority)> {
-        let state = self.stream(stream);
-        let basis = self.locate(stream, &state).await?;
-        Ok((basis.chain().clone(), basis.source().clone()))
-    }
-
-    fn stream(&self, stream: StreamId) -> Arc<Stream> {
-        self.0.streams.lock().entry(stream).or_default().clone()
-    }
-
-    fn ballot(&self, epoch: Epoch, tenure: Tenure) -> Ballot {
+    /// This node's ballot at `epoch`: the tenure key is the node's key digest.
+    pub fn ballot(&self, epoch: Epoch, tenure: Tenure) -> Ballot {
         Ballot {
             epoch: epoch.0,
             identity: self.0.transport.identity_id(),
@@ -182,455 +364,732 @@ impl Writer {
         }
     }
 
-    async fn locate(&self, stream: StreamId, state: &Stream) -> Result<Arc<Basis>> {
-        self.0.proofs.locate(stream, &state.authority).await
+    /// The log id of `journal`'s own log (roster records), from its anchor.
+    pub fn journal_log(&self, journal: JournalId) -> Option<StreamId> {
+        self.0
+            .journals
+            .get(&journal)
+            .map(|journaled| journaled.first.genesis.log_id())
     }
 
-    async fn basis(&self, stream: StreamId, state: &Stream) -> Result<Arc<Basis>> {
-        match state.authority.get() {
-            Some(basis) => Ok(basis),
-            None => self.locate(stream, state).await,
+    fn log(&self, log: StreamId) -> Arc<Log> {
+        let state = self.0.logs.lock().entry(log).or_default().clone();
+        let empty = state.segments.lock().is_empty();
+        if empty
+            && let Some(journaled) = self
+                .0
+                .journals
+                .values()
+                .find(|journaled| journaled.first.genesis.log_id() == log)
+        {
+            state.learn(&journaled.first);
+        }
+        state
+    }
+
+    fn start<'a>(&'a self, log: StreamId, state: &Log) -> Start<'a> {
+        Start {
+            log,
+            cached: state.newest_first(),
+            hints: &self.0.hints,
         }
     }
 
-    async fn create_stream(&self, genesis: Genesis) -> Result<StreamId> {
-        let stream = genesis.stream_id();
-        let genesis =
-            KernelGenesis::decode(genesis.as_bytes()).map_err(|_| JournalError::Corrupted)?;
-        let state = self.stream(stream);
-        let journal = if genesis.roster_at == Lsn(0) {
-            JournalProof::default()
-        } else {
-            self.0.proofs.source.roster().await?
-        };
-        if (journal.roster_records.len() as u64) < genesis.roster_at.0 {
-            return Err(JournalError::Unavailable);
+    // ---- rosters --------------------------------------------------------
+
+    /// `journal`'s roster, folded from its own log. `fresh` forces a read
+    /// (after `Expired`).
+    pub async fn journal_roster(&self, journal: JournalId, fresh: bool) -> Result<Roster> {
+        self.0.roster_of(self, journal, fresh).await
+    }
+
+    /// The home journal's roster position and entries, read afresh (for the
+    /// pool manager and the custodian).
+    pub async fn roster(&self) -> io::Result<(Lsn, Vec<RosterEntry>)> {
+        let roster = self
+            .journal_roster(self.0.journal, true)
+            .await
+            .map_err(io::Error::other)?;
+        Ok((roster.at, roster.entries))
+    }
+
+    // ---- chain walks ----------------------------------------------------
+
+    async fn observe_tail(
+        &self,
+        log: StreamId,
+        state: &Log,
+        mode: ObserveMode,
+    ) -> Result<ObservedView> {
+        let walk = chain_observe(self.0.transport.clone(), self.start(log, state), mode);
+        let ChainObserved { view, walked, .. } = tokio::time::timeout(RPC_TIMEOUT * 2, walk)
+            .await
+            .map_err(|_| JournalError::Unavailable)?
+            .map_err(contract_error)?;
+        state.learn_all(&walked);
+        state.head.fetch_max(view.head.0, Ordering::Relaxed);
+        Ok(view)
+    }
+
+    async fn tail(&self, log: StreamId, state: &Log) -> Result<Segment> {
+        if let Some(tail) = state.tail() {
+            return Ok(tail);
         }
-        let source = Authority {
-            journal,
-            genesis,
-            links: Vec::new(),
-        };
-        let basis = Basis::verify(self.anchor(), stream, source)?;
-        let joined = create::join(self.0.transport.clone(), stream, &basis.source().genesis).await;
-        if matches!(joined, Err(JournalError::Unavailable)) {
-            self.locate(stream, &state)
+        self.observe_tail(log, state, ObserveMode::Acknowledged)
+            .await?;
+        state.tail().ok_or(JournalError::Unavailable)
+    }
+
+    /// Backward navigation (annex 2 §2.5): the cache, else the predecessor's
+    /// members named in `prev.ensemble`.
+    async fn predecessor(&self, state: &Log, segment: &Segment) -> Option<Segment> {
+        if let Some(found) = state.cached_predecessor(segment) {
+            return Some(found);
+        }
+        let found = chain::predecessor(&self.0.transport, segment).await?;
+        state.learn(&found);
+        Some(found)
+    }
+
+    // ---- create ---------------------------------------------------------
+
+    async fn create_log(&self, root: Root) -> Result<StreamId> {
+        let log = root.stream_id();
+        let state = self.log(log);
+        let mut fresh = false;
+        let mut created = None;
+        for _ in 0..PLACEMENTS {
+            let roster = self.journal_roster(root.journal(), fresh).await?;
+            let members = placement::place(roster.entries.iter(), log, DATA_VOTERS, &[])
+                .ok_or(JournalError::Unavailable)?;
+            let s0 = first_segment(&root, members, roster.at).ok_or(JournalError::Unavailable)?;
+            // I2: one first segment per log, decided create-only.
+            let s0 = self
+                .0
+                .hints
+                .create_root(log, &s0)
                 .await
-                .map_err(|error| match error {
-                    JournalError::NotFound => JournalError::Unavailable,
-                    error => error,
-                })?;
-        } else {
-            joined?;
-            state.authority.install(self.anchor(), basis)?;
+                .map_err(store_error)?;
+            let segment = Segment::new(s0).ok_or(JournalError::Corrupted)?;
+            if segment.genesis.log_id() != log {
+                return Err(JournalError::Corrupted);
+            }
+            match create::join(self.0.transport.clone(), segment.id, &segment.genesis).await {
+                Ok(Joined::Joined) => {
+                    created = Some(segment);
+                    break;
+                }
+                // The root object pins s₀; re-placing helps only while the
+                // object is absent (no archive) or was ours.
+                Ok(Joined::Expired) => fresh = true,
+                Err(JournalError::Unavailable) => {
+                    // s₀ may already be forgotten behind later segments:
+                    // creation is idempotent while the log is not ended.
+                    state.learn(&segment);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(segment) = &created {
+            state.learn(segment);
         }
         let view = self
-            .observe(
-                stream,
-                &state,
-                ObserveMode::Linearizable(None),
-                &mut self.observation(stream),
-            )
+            .observe_tail(log, &state, ObserveMode::Linearizable(None))
             .await?;
         if view.ended {
             return Err(JournalError::Ended { size: view.head });
         }
-        Ok(stream)
+        Ok(log)
     }
 
-    async fn observe(
-        &self,
-        stream: StreamId,
-        state: &Stream,
-        mode: ObserveMode,
-        operation: &mut Observation,
-    ) -> Result<ObservedView> {
-        let mut basis = self.basis(stream, state).await?;
-        loop {
-            let mut observe =
-                Observe::new(known(&basis), mode, 32).with_frontier(operation.frontier);
-            let stopped = drive_round(&mut operation.calls, |event| observe.advance(event)).await;
-            operation.frontier = observe.frontier();
-            operation.calls.clear_pending_observations();
-            match stopped {
-                RoundStop::Resolved(ObserveOutcome::Observed { view, .. }) => {
-                    return Ok(view);
-                }
-                RoundStop::Resolved(ObserveOutcome::Refused(Failure::Unavailable))
-                | RoundStop::Locate
-                | RoundStop::Exhausted => {
-                    let next = self
-                        .locate(stream, state)
-                        .await
-                        .map_err(|error| match error {
-                            JournalError::NotFound => JournalError::Unavailable,
-                            error => error,
-                        })?;
-                    if Arc::ptr_eq(&basis, &next) {
-                        return Err(JournalError::Unavailable);
-                    }
-                    basis = next;
-                }
-                RoundStop::Resolved(ObserveOutcome::Refused(failure)) => {
-                    return Err(contract_error(failure));
-                }
-            }
-        }
-    }
+    // ---- seal -----------------------------------------------------------
 
-    pub(crate) async fn seal_with_tenure(
-        &self,
-        stream: StreamId,
-        epoch: Epoch,
-        tenure: Tenure,
-        guard: Guard,
-    ) -> Result<Lsn> {
-        let ballot = self.ballot(epoch, tenure);
-        let state = self.stream(stream);
+    /// `ChainSeal(b, guard)` and install the tenure. Used for Writer seals
+    /// and by the custodian for Custody seals.
+    pub async fn chain_seal(&self, log: StreamId, ballot: Ballot, guard: Guard) -> Result<Sealed> {
+        let state = self.log(log);
         let mut elections = state.elections.lock().await;
-        let current = state.holder.read().clone();
-        match elections
-            .retired
-            .route(ballot, current.as_ref().map(HolderHandle::ballot))
-        {
+        let current = state
+            .holder
+            .read()
+            .clone()
+            .filter(|holder| !holder.closed());
+        match elections.route(ballot, current.as_ref().map(HolderHandle::ballot)) {
             SealRoute::Publish => {
                 let holder = current.as_ref().expect("route selected the open holder");
                 let Success::Published(head) = holder.call(Command::Publish).await? else {
                     return Err(JournalError::Unavailable);
                 };
-                holder.certify();
-                return Ok(head);
+                let tail = holder.tail();
+                return Ok(Sealed {
+                    base: tail.base(),
+                    floor: Lsn(tail.base().0 + 1),
+                    tail: tail.genesis,
+                    tail_id: tail.id,
+                    head,
+                    ended: false,
+                });
             }
             SealRoute::Retired => {
-                return Err(contract_error(elections.retired.retired_outcome(ballot)));
+                return Err(contract_error(elections.retired_outcome(ballot)));
             }
             SealRoute::Elect => {}
         }
-
-        let mut basis = self.basis(stream, &state).await?;
-        let attempt = elections
-            .retries
-            .entry(ballot)
-            .or_insert_with(|| self.election(stream, &basis, ballot, guard));
-        if attempt.guard != guard && !attempt.calls.sent_accept() {
-            *attempt = self.election(stream, &basis, ballot, guard);
-        }
-        loop {
-            // Keep the machine in the stream cache while driving it. Cancelling
-            // the caller can leave an Accept in flight at a keeper.
-            let attempt = elections
-                .retries
-                .get_mut(&ballot)
-                .expect("seal attempt was installed");
-            match drive_round(&mut attempt.calls, |event| attempt.seal.advance(event)).await {
-                RoundStop::Resolved(SealOutcome::Sealed { holder, head, .. }) => {
-                    let calls = elections
-                        .retries
-                        .remove(&ballot)
-                        .expect("completed seal attempt")
-                        .calls;
-                    if let Some(previous) = current {
-                        elections.retired.retire(previous.ballot(), Some(ballot));
-                        previous.retire(holder.published_entries().to_vec(), ballot);
-                    }
-                    let obsolete: Vec<_> = elections
-                        .retries
-                        .keys()
-                        .copied()
-                        .filter(|old| old.epoch < ballot.epoch)
-                        .collect();
-                    for old in obsolete {
-                        elections.retries.remove(&old);
-                        elections.retired.retire(old, Some(ballot));
-                    }
-                    let incidents = (tenure == Tenure::Writer)
-                        .then(|| watch::start(&self.0, &state, stream, ballot));
-                    let refresh = certification::start(&self.0, &state, stream, ballot);
-                    let replacement =
-                        HolderHandle::start(calls, ballot, holder, incidents, refresh);
-                    *state.holder.write() = Some(replacement.clone());
-                    replacement.certify();
-                    return Ok(head);
-                }
-                RoundStop::Resolved(SealOutcome::Refused(Failure::Unavailable))
-                | RoundStop::Locate
-                | RoundStop::Exhausted => {
-                    // A fresh basis can restart promise/fetch. An attempted
-                    // install keeps the holder and exact seed for this ballot.
-                    if attempt.calls.sent_accept() {
-                        return Err(JournalError::Unavailable);
-                    }
-                    let Ok(next) = self.locate(stream, &state).await else {
-                        return Err(JournalError::Unavailable);
-                    };
-                    if Arc::ptr_eq(&basis, &next) {
-                        return Err(JournalError::Unavailable);
-                    }
-                    basis = next;
-                    elections
-                        .retries
-                        .insert(ballot, self.election(stream, &basis, ballot, guard));
-                }
-                RoundStop::Resolved(SealOutcome::Refused(failure)) => {
-                    elections.retries.remove(&ballot);
-                    if matches!(failure, Failure::Fenced(_)) {
-                        return Err(access::seal_fence(ballot, &known(&basis)));
-                    }
-                    if let Failure::Active { quiet_ms } = failure
-                        && tenure == Tenure::Writer
-                    {
-                        let observed = self.confirm_published_cut(stream, &state, ballot).await;
-                        return Err(access::confirm_writer_activity(
-                            ballot,
-                            guard,
-                            quiet_ms,
-                            observed.as_ref(),
-                        ));
-                    }
-                    return Err(contract_error(failure));
-                }
-            }
-        }
-    }
-
-    fn election(&self, stream: StreamId, basis: &Basis, ballot: Ballot, guard: Guard) -> Election {
-        Election {
-            seal: Seal::new(known(basis), ballot, guard, |bytes| {
-                Leaf::new(bytes).payload_sha256
-            }),
-            calls: KernelCalls::new(self.0.transport.clone(), stream),
+        let sealed = match chain::chain_seal(
+            self.0.transport.clone(),
+            self.start(log, &state),
+            ballot,
             guard,
+        )
+        .await
+        {
+            Ok(sealed) => sealed,
+            Err(failure) => {
+                drop(elections);
+                return Err(self.seal_refusal(log, &state, ballot, guard, failure).await);
+            }
+        };
+        state.learn_all(&sealed.walked);
+        state.head.fetch_max(sealed.head.0, Ordering::Relaxed);
+        if let Some(previous) = current {
+            elections.retire(previous.ballot(), Some(ballot));
+            previous.retire(sealed.holder.published_entries().to_vec(), ballot);
+        }
+        let result = Sealed {
+            tail: sealed.tail.genesis.clone(),
+            tail_id: sealed.tail.id,
+            base: sealed.tail.base(),
+            head: sealed.head,
+            floor: sealed.floor,
+            ended: sealed.ended.is_some(),
+        };
+        if let Some(size) = sealed.ended {
+            return Err(JournalError::Ended { size });
+        }
+        let observer = Arc::new(LogObserver {
+            session: Arc::downgrade(&self.0),
+            log,
+            state: state.clone(),
+        });
+        let incidents =
+            (ballot.tenure == Tenure::Writer).then(|| watch::start(&self.0, &state, log, ballot));
+        let handle = HolderHandle::start(
+            sealed.calls,
+            ballot,
+            guard,
+            sealed.tail,
+            sealed.holder,
+            incidents,
+            observer,
+        );
+        *state.holder.write() = Some(handle);
+        Ok(result)
+    }
+
+    async fn seal_refusal(
+        &self,
+        log: StreamId,
+        state: &Log,
+        ballot: Ballot,
+        guard: Guard,
+        failure: Failure,
+    ) -> JournalError {
+        match failure {
+            // A fence is reported only with the excluding seal's coordinates.
+            Failure::Fenced(_) => match self
+                .observe_tail(log, state, ObserveMode::Linearizable(None))
+                .await
+            {
+                Ok(view) => match (view.epoch, view.tenure) {
+                    (Some(epoch), Some(tenure))
+                        if epoch > ballot.epoch || (epoch == ballot.epoch && !view.mine) =>
+                    {
+                        JournalError::Fenced {
+                            current: Epoch(epoch),
+                            tenure,
+                        }
+                    }
+                    _ => JournalError::Unavailable,
+                },
+                Err(_) => JournalError::Unavailable,
+            },
+            Failure::Active { quiet_ms } if ballot.tenure == Tenure::Writer => {
+                let observed = self
+                    .observe_tail(log, state, ObserveMode::Linearizable(Some(ballot)))
+                    .await
+                    .ok();
+                access::confirm_writer_activity(ballot, guard, quiet_ms, observed.as_ref())
+            }
+            failure => contract_error(failure),
         }
     }
 
-    async fn mutate(&self, stream: StreamId, epoch: Epoch, command: Command) -> Result<Success> {
-        let state = self.stream(stream);
-        let ballot = self.ballot(epoch, Tenure::Writer);
-        let holder = state.holder.read().clone();
-        if let Some(holder) = holder
-            && holder.ballot() == ballot
-        {
-            let first = match &command {
-                Command::Append { at, records } if !records.is_empty() => Some(*at),
-                _ => None,
-            };
-            return match holder.invoke(command).await {
-                Ok(success) => {
-                    holder.certify();
-                    Ok(success)
-                }
-                Err(ProposedRefusal { failure, published }) => {
-                    let unresolved_append_at = if failure == Failure::Unavailable {
-                        first
-                    } else {
-                        None
-                    };
-                    if !access::requires_confirmation(failure) && unresolved_append_at.is_none() {
-                        return Err(contract_error(failure));
-                    }
-                    Err(self
-                        .confirm_refusal(
-                            stream,
-                            &state,
-                            ballot,
-                            failure,
-                            published,
-                            unresolved_append_at,
-                        )
-                        .await)
-                }
-            };
+    /// `StartExtend` under the open tenure `b` onto `next` (a placement; the
+    /// holder binds its base and `prev`). Returns the boundary position.
+    pub async fn extend_to(&self, log: StreamId, ballot: Ballot, next: Genesis) -> Result<Lsn> {
+        let state = self.log(log);
+        let Some(holder) = state.holder_for(ballot) else {
+            return Err(self.idle_refusal(log, &state, ballot).await);
+        };
+        match holder.invoke(Command::Extend { next }).await {
+            Ok(Success::Extended(at)) => Ok(at),
+            Ok(_) => Err(JournalError::Unavailable),
+            Err(refusal) => Err(self.refusal(log, &state, ballot, refusal, None).await),
         }
+    }
+
+    /// Leave the tenure on purpose (a planned move, drain or park). The next
+    /// claimer may seal unguarded.
+    pub async fn release(&self, log: StreamId) -> Result<()> {
+        let state = self.log(log);
+        let mut elections = state.elections.lock().await;
+        if let Some(holder) = state.holder.write().take() {
+            elections.retire(holder.ballot(), None);
+        }
+        Ok(())
+    }
+
+    // ---- mutations ------------------------------------------------------
+
+    async fn mutate(&self, log: StreamId, epoch: Epoch, command: Command) -> Result<Success> {
+        let state = self.log(log);
+        let ballot = self.ballot(epoch, Tenure::Writer);
+        let Some(holder) = state.holder_for(ballot) else {
+            return Err(self.idle_refusal(log, &state, ballot).await);
+        };
+        let first = match &command {
+            Command::Append { at, records } if !records.is_empty() => Some(*at),
+            _ => None,
+        };
+        match holder.invoke(command).await {
+            Ok(success) => Ok(success),
+            Err(refusal) => Err(self.refusal(log, &state, ballot, refusal, first).await),
+        }
+    }
+
+    async fn refusal(
+        &self,
+        log: StreamId,
+        state: &Log,
+        ballot: Ballot,
+        refusal: ProposedRefusal,
+        first: Option<Lsn>,
+    ) -> JournalError {
+        let ProposedRefusal { failure, published } = refusal;
+        let unresolved_append_at = (failure == Failure::Unavailable).then_some(first).flatten();
+        if !access::requires_confirmation(failure) && unresolved_append_at.is_none() {
+            return contract_error(failure);
+        }
+        self.confirm_refusal(log, state, ballot, failure, published, unresolved_append_at)
+            .await
+    }
+
+    /// No open tenure for `ballot` here: classify from the tail's keepers.
+    async fn idle_refusal(&self, log: StreamId, state: &Log, ballot: Ballot) -> JournalError {
         {
             let elections = state.elections.lock().await;
-            if elections.retired.route(ballot, None) == SealRoute::Retired {
-                return Err(contract_error(elections.retired.retired_outcome(ballot)));
+            if elections.route(ballot, None) == SealRoute::Retired {
+                return contract_error(elections.retired_outcome(ballot));
             }
         }
-        let basis = self.basis(stream, &state).await?;
-        let mut failure =
-            access::refusal(&*self.0.transport, stream, ballot, basis.chain().ensemble()).await;
-        if matches!(failure, Failure::Unavailable)
-            && let Ok(next) = self.locate(stream, &state).await
-            && !Arc::ptr_eq(&basis, &next)
-        {
-            failure =
-                access::refusal(&*self.0.transport, stream, ballot, next.chain().ensemble()).await;
-        }
+        let tail = match self.tail(log, state).await {
+            Ok(tail) => tail,
+            Err(error) => return error,
+        };
+        let failure = access::refusal(
+            &*self.0.transport,
+            tail.id,
+            ballot,
+            &tail.genesis.members,
+        )
+        .await;
         if failure == Failure::Unauthorized {
-            return Err(contract_error(failure));
+            return contract_error(failure);
         }
-        Err(self
-            .confirm_refusal(stream, &state, ballot, failure, None, None)
-            .await)
+        self.confirm_refusal(log, state, ballot, failure, None, None)
+            .await
     }
 
     async fn confirm_refusal(
         &self,
-        stream: StreamId,
-        state: &Stream,
+        log: StreamId,
+        state: &Log,
         ballot: Ballot,
         failure: Failure,
         published: Option<access::PublishedCut>,
         unresolved_append_at: Option<Lsn>,
     ) -> JournalError {
-        match self.confirm_published_cut(stream, state, ballot).await {
-            Some(observed) => {
+        match self
+            .observe_tail(log, state, ObserveMode::Linearizable(Some(ballot)))
+            .await
+        {
+            Ok(observed) => {
                 access::confirm_refusal(ballot, failure, published, unresolved_append_at, &observed)
             }
-            None => JournalError::Unavailable,
+            Err(_) => JournalError::Unavailable,
         }
     }
 
-    async fn confirm_published_cut(
-        &self,
-        stream: StreamId,
-        state: &Stream,
-        ballot: Ballot,
-    ) -> Option<ObservedView> {
-        let mut observation = self.observation(stream);
-        let confirmation = self.observe(
-            stream,
-            state,
-            ObserveMode::Linearizable(Some(ballot)),
-            &mut observation,
-        );
-        tokio::time::timeout(RPC_TIMEOUT, confirmation)
-            .await
-            .ok()?
-            .ok()
-    }
+    // ---- trim -----------------------------------------------------------
 
-    pub(crate) async fn move_slot(
-        &self,
-        stream: StreamId,
-        slot: usize,
-        replacement: (Member, Zone),
-        roster_at: Lsn,
-    ) -> Result<()> {
-        let holder = self
-            .stream(stream)
-            .holder
-            .read()
-            .clone()
-            .ok_or(JournalError::Unavailable)?;
-        let slot = u8::try_from(slot).map_err(|_| JournalError::Unavailable)?;
-        let result = holder
-            .call(Command::Move {
-                slot,
-                replacement,
-                roster_at,
-                expected: None,
-            })
-            .await?;
-        if !matches!(result, Success::Moved(_)) {
-            return Err(JournalError::Unavailable);
+    async fn trim_log(&self, log: StreamId, epoch: Epoch, through: Lsn) -> Result<()> {
+        let state = self.log(log);
+        let ballot = self.ballot(epoch, Tenure::Writer);
+        let Some(holder) = state.holder_for(ballot) else {
+            return Err(self.idle_refusal(log, &state, ballot).await);
+        };
+        let tail = holder.tail();
+        if through > tail.base() {
+            match self.mutate(log, epoch, Command::Trim { through }).await? {
+                Success::Trimmed => {}
+                _ => return Err(JournalError::Unavailable),
+            }
         }
-        holder.certify();
+        // annex 2 §2.6: per-segment trims behind the tail, in the background.
+        let session = self.clone();
+        let shutdown = self.0.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                _ = session.trim_older(&state, tail, ballot, through) => {}
+            }
+        });
         Ok(())
     }
 
-    pub(crate) async fn watch(
-        &self,
-        chain: &VerifiedChain,
-        status: &[MemberStatus],
-        unavailable: &[KeeperId],
-        lane_timeout_ms: u64,
-    ) -> Result<bool> {
-        let holder = self
-            .stream(chain.stream())
-            .holder
-            .read()
-            .clone()
-            .ok_or(JournalError::Unavailable)?;
-        Self::watch_holder(&holder, chain, status, unavailable, lane_timeout_ms).await
+    async fn trim_older(&self, state: &Log, tail: Segment, ballot: Ballot, through: Lsn) {
+        let mut segment = tail;
+        for _ in 0..MAX_BACK {
+            if segment.base() == Lsn(0) {
+                return;
+            }
+            let end = segment.base();
+            let Some(older) = self.predecessor(state, &segment).await else {
+                // Forgotten: everything older is trimmed and archived.
+                return;
+            };
+            if older.base() < through {
+                let at = through.min(end);
+                let done = state
+                    .trimmed
+                    .lock()
+                    .get(&older.id)
+                    .is_some_and(|trimmed| *trimmed >= at);
+                if !done && trim_segment(&self.0.transport, &older, ballot, at).await {
+                    state.trimmed.lock().insert(older.id, at);
+                }
+            }
+            segment = older;
+        }
     }
 
-    async fn watch_holder(
-        holder: &HolderHandle,
-        chain: &VerifiedChain,
-        status: &[MemberStatus],
-        unavailable: &[KeeperId],
-        lane_timeout_ms: u64,
-    ) -> Result<bool> {
-        let Some(command) = move_for(chain, status, unavailable, lane_timeout_ms)? else {
-            return Ok(false);
-        };
-        let result = holder.call(command).await?;
-        if !matches!(result, Success::Moved(_)) {
+    // ---- archive --------------------------------------------------------
+
+    async fn archived(&self, log: StreamId, state: &Log, max_age: Duration) -> Lsn {
+        let known = Lsn(state.archived.load(Ordering::Relaxed));
+        if !self.0.hints.enabled() {
+            return known;
+        }
+        let mut checked = state.archive_checked.lock().await;
+        if checked.is_some_and(|at| at.elapsed() < max_age) {
+            return Lsn(state.archived.load(Ordering::Relaxed));
+        }
+        let cut = self.0.hints.archived(log, &state.newest_first()).await;
+        *checked = Some(Instant::now());
+        Lsn(state.archived.fetch_max(cut.0, Ordering::Relaxed).max(cut.0))
+    }
+
+    /// CONTRACT §6: an `Archived` log's append returns once the archive cut
+    /// covers its last position; a timeout is `Unavailable` (maybe committed).
+    async fn wait_archived(&self, log: StreamId, state: &Log, at: Lsn) -> Result<()> {
+        if !self.0.hints.enabled() {
             return Err(JournalError::Unavailable);
         }
-        holder.certify();
-        Ok(true)
+        let deadline = Instant::now() + ARCHIVE_WAIT;
+        loop {
+            if self.archived(log, state, ARCHIVE_POLL).await >= at {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(JournalError::Unavailable);
+            }
+            tokio::time::sleep(ARCHIVE_POLL).await;
+        }
     }
 
-    #[cfg(feature = "testing")]
-    pub(crate) fn can_move(
-        chain: &VerifiedChain,
-        status: &[MemberStatus],
-        unavailable: &[KeeperId],
-    ) -> Result<bool> {
-        Ok(move_for(chain, status, unavailable, 0)?.is_some())
+    // ---- views ----------------------------------------------------------
+
+    /// The log floor: the tail's, or an older segment's while the tail
+    /// retains everything from its base (backward navigation).
+    async fn log_floor(&self, state: &Log, tail: Segment, view: &ObservedView) -> (Lsn, u64) {
+        let mut floor = view.floor;
+        let mut retained = view.retained_bytes;
+        let mut segment = tail;
+        for _ in 0..MAX_BACK {
+            if segment.base() == Lsn(0) || floor.0 != segment.base().0 + 1 {
+                break;
+            }
+            let Some(older) = self.predecessor(state, &segment).await else {
+                break;
+            };
+            match chain::observe_segment(&self.0.transport, &older, ObserveMode::Acknowledged)
+                .await
+            {
+                Ok(Some(seen)) if seen.floor <= segment.base() => {
+                    floor = seen.floor;
+                    retained = retained.saturating_add(seen.retained_bytes);
+                    segment = older;
+                }
+                _ => break,
+            }
+        }
+        (floor, retained)
+    }
+
+    async fn contract_view(&self, log: StreamId, state: &Log, view: ObservedView) -> Result<View> {
+        let tail = state.tail().ok_or(JournalError::Unavailable)?;
+        let (floor, retained) = self.log_floor(state, tail, &view).await;
+        let archived = self.archived(log, state, ARCHIVE_TTL).await;
+        Ok(View {
+            head: view.head,
+            floor,
+            epoch: view.epoch.map(Epoch),
+            tenure: view.tenure,
+            mine: view.mine,
+            ended: view.ended,
+            retained_bytes: Some(retained),
+            writer: view.writer,
+            archived,
+        })
+    }
+
+    async fn head_of(&self, log: StreamId, mode: Mode) -> Result<View> {
+        let state = self.log(log);
+        if mode == Mode::Acknowledged {
+            let view = self
+                .observe_tail(log, &state, ObserveMode::Acknowledged)
+                .await?;
+            return self.contract_view(log, &state, view).await;
+        }
+        // Read the caller's ballot and observe under the same local election
+        // lock. A concurrent seal can publish before replacing the holder.
+        let elections = state.elections.lock().await;
+        let mut caller = state
+            .holder
+            .read()
+            .as_ref()
+            .map(HolderHandle::ballot)
+            .filter(|ballot| ballot.tenure == Tenure::Writer);
+        let attribute = async {
+            let mut view = self
+                .observe_tail(log, &state, ObserveMode::Linearizable(caller))
+                .await?;
+            while !view.mine
+                && view.tenure == Some(Tenure::Writer)
+                && let Some(epoch) = view.epoch
+            {
+                let ballot = self.ballot(Epoch(epoch), Tenure::Writer);
+                if caller == Some(ballot) {
+                    break;
+                }
+                // Attribute the published seal even before this session has
+                // installed its local holder.
+                caller = Some(ballot);
+                view = self
+                    .observe_tail(log, &state, ObserveMode::Linearizable(caller))
+                    .await?;
+            }
+            Ok::<_, JournalError>(view)
+        };
+        let view = tokio::time::timeout(RPC_TIMEOUT * 2, attribute)
+            .await
+            .map_err(|_| JournalError::Unavailable)??;
+        drop(elections);
+        self.contract_view(log, &state, view).await
+    }
+
+    // ---- reads ----------------------------------------------------------
+
+    async fn read_log(
+        &self,
+        log: StreamId,
+        from: Lsn,
+        max: usize,
+        wait: Duration,
+    ) -> Result<Page> {
+        let state = self.log(log);
+        let mut tail = self.tail(log, &state).await?;
+        if from <= tail.base() {
+            return self.read_older(&state, &tail, from, max).await;
+        }
+        for _ in 0..4 {
+            let page = read::run(
+                &*self.0.transport,
+                tail.id,
+                &keepers(&tail),
+                from,
+                max,
+                wait,
+            )
+            .await;
+            let refresh = match &page {
+                // A terminal may be an Extend: the log continues elsewhere.
+                Ok(page) => page.ended,
+                Err(JournalError::Unavailable) => true,
+                Err(_) => false,
+            };
+            if !refresh {
+                return page.inspect(|page| {
+                    state.head.fetch_max(page.head.0, Ordering::Relaxed);
+                });
+            }
+            let view = self
+                .observe_tail(log, &state, ObserveMode::Acknowledged)
+                .await?;
+            let next = state.tail().ok_or(JournalError::Unavailable)?;
+            if next.id == tail.id {
+                return match page {
+                    Ok(mut page) => {
+                        page.ended = view.ended;
+                        Ok(page)
+                    }
+                    error => error,
+                };
+            }
+            tail = next;
+            if from <= tail.base() {
+                return self.read_older(&state, &tail, from, max).await;
+            }
+        }
+        Err(JournalError::Unavailable)
+    }
+
+    /// A page from the older segment holding `from`, clamped to its end.
+    async fn read_older(&self, state: &Log, tail: &Segment, from: Lsn, max: usize) -> Result<Page> {
+        let mut segment = tail.clone();
+        let mut end = None;
+        for _ in 0..MAX_BACK {
+            if from > segment.base() {
+                break;
+            }
+            end = Some(segment.base());
+            segment = self
+                .predecessor(state, &segment)
+                .await
+                .ok_or(JournalError::Trimmed {
+                    floor: Lsn(segment.base().0 + 1),
+                })?;
+        }
+        let end = end.ok_or(JournalError::Unavailable)?;
+        if from <= segment.base() {
+            return Err(JournalError::Unavailable);
+        }
+        let mut page = read::run(
+            &*self.0.transport,
+            segment.id,
+            &keepers(&segment),
+            from,
+            max,
+            Duration::ZERO,
+        )
+        .await?;
+        page.records.retain(|(at, _)| *at <= end);
+        page.head = Lsn(state.head.load(Ordering::Relaxed).max(end.0));
+        page.ended = false;
+        Ok(page)
     }
 }
 
-impl Reader for Writer {
-    fn head(&self, stream: StreamId, mode: Mode) -> BoxFuture<'_, Result<View>> {
-        Box::pin(async move {
-            let state = self.stream(stream);
-            let mut observation = self.observation(stream);
-            if mode == Mode::Acknowledged {
-                return self
-                    .observe(stream, &state, ObserveMode::Acknowledged, &mut observation)
-                    .await
-                    .map(contract_view);
-            }
-
-            // Read the caller's ballot and observe under the same local
-            // election lock. A concurrent seal can publish before replacing
-            // the holder, so its epoch might otherwise be observed as foreign.
-            let _elections = state.elections.lock().await;
-            let mut caller = state
-                .holder
-                .read()
-                .as_ref()
-                .map(HolderHandle::ballot)
-                .filter(|ballot| ballot.tenure == Tenure::Writer);
-            let mut view = self
-                .observe(
-                    stream,
-                    &state,
-                    ObserveMode::Linearizable(caller),
-                    &mut observation,
-                )
+impl Session {
+    async fn roster_of(&self, keepers: &Keepers, journal: JournalId, fresh: bool) -> Result<Roster> {
+        let journaled = self
+            .journals
+            .get(&journal)
+            .ok_or(JournalError::Unavailable)?;
+        let mut rosters = self.rosters.lock().await;
+        let cached = rosters.entry(journal).or_insert_with(|| CachedRoster {
+            roster: Roster::initial(&journaled.initial),
+            checked: None,
+        });
+        if !fresh && cached.checked.is_some_and(|at| at.elapsed() < ROSTER_TTL) {
+            return Ok(cached.roster.clone());
+        }
+        let log = journaled.first.genesis.log_id();
+        loop {
+            let from = Lsn(cached.roster.at.0 + 1);
+            let page = keepers
+                .read_log(log, from, ROSTER_PAGE, Duration::ZERO)
                 .await?;
-            let attribute = async {
-                while !view.mine
-                    && view.tenure == Some(Tenure::Writer)
-                    && let Some(epoch) = view.epoch
-                {
-                    let ballot = self.ballot(Epoch(epoch), Tenure::Writer);
-                    if caller == Some(ballot) {
-                        break;
-                    }
-                    // Attribute the published seal even before this session
-                    // has installed its local holder.
-                    caller = Some(ballot);
-                    view = self
-                        .observe(
-                            stream,
-                            &state,
-                            ObserveMode::Linearizable(caller),
-                            &mut observation,
-                        )
-                        .await?;
+            if page.records.is_empty() {
+                break;
+            }
+            for (at, bytes) in page.records {
+                if at.0 != cached.roster.at.0 + 1 {
+                    return Err(JournalError::Corrupted);
                 }
-                Ok(contract_view(view))
-            };
-            tokio::time::timeout(RPC_TIMEOUT, attribute)
-                .await
-                .map_err(|_| JournalError::Unavailable)?
-        })
+                let record = RosterRecord::decode(&bytes).map_err(|_| JournalError::Corrupted)?;
+                cached.roster.apply(at, record);
+            }
+            if cached.roster.at >= page.head {
+                break;
+            }
+        }
+        cached.checked = Some(Instant::now());
+        Ok(cached.roster.clone())
+    }
+
+    async fn roster(self: &Arc<Self>, journal: JournalId, fresh: bool) -> Result<Roster> {
+        Keepers(self.clone()).journal_roster(journal, fresh).await
+    }
+}
+
+/// Trim an older segment through `through` under `ballot`: directly when
+/// this tenure still holds its promise there (its own extend), else after a
+/// `Seal` (allowed after a terminal, guard `None`).
+async fn trim_segment(
+    transport: &Arc<dyn Transport>,
+    segment: &Segment,
+    ballot: Ballot,
+    through: Lsn,
+) -> bool {
+    let trims = || {
+        join_all(segment.genesis.members.iter().map(|(member, _)| {
+            one(
+                &**transport,
+                segment.id,
+                member.keeper,
+                KRequest::Trim { b: ballot, through },
+            )
+        }))
+    };
+    let trimmed = |replies: &[Option<KReply<Bytes>>]| {
+        let count = replies
+            .iter()
+            .filter(|reply| matches!(reply, Some(KReply::Trimmed { floor }) if *floor > through))
+            .count();
+        majority(segment.genesis.params.n, count)
+    };
+    let replies = trims().await;
+    if trimmed(&replies) {
+        return true;
+    }
+    if !replies
+        .iter()
+        .any(|reply| matches!(reply, Some(KReply::Fenced { .. })))
+    {
+        return false;
+    }
+    let mut seal = Seal::new(segment.known(), ballot, Guard::None, leaf_of);
+    match run_round(transport.clone(), segment.id, |event| seal.advance(event)).await {
+        RoundStop::Resolved(SealOutcome::Sealed { .. }) => trimmed(&trims().await),
+        _ => false,
+    }
+}
+
+impl Reader for Keepers {
+    fn head(&self, stream: StreamId, mode: Mode) -> BoxFuture<'_, Result<View>> {
+        Box::pin(self.head_of(stream, mode))
     }
 
     fn read(
@@ -640,45 +1099,22 @@ impl Reader for Writer {
         max: usize,
         wait: Duration,
     ) -> BoxFuture<'_, Result<Page>> {
-        Box::pin(async move {
-            let state = self.stream(stream);
-            let basis = self.basis(stream, &state).await?;
-            let result = read::next::run(
-                &*self.0.transport,
-                stream,
-                &basis.keepers(),
-                from,
-                max,
-                wait,
-            )
-            .await;
-            if !matches!(result, Err(JournalError::Unavailable)) {
-                return result;
-            }
-            let next = self.locate(stream, &state).await?;
-            if Arc::ptr_eq(&basis, &next) {
-                return result;
-            }
-            read::next::run(
-                &*self.0.transport,
-                stream,
-                &next.keepers(),
-                from,
-                max,
-                Duration::ZERO,
-            )
-            .await
-        })
+        Box::pin(self.read_log(stream, from, max, wait))
     }
 }
 
-impl Journal for Writer {
-    fn create(&self, genesis: Genesis) -> BoxFuture<'_, Result<StreamId>> {
-        Box::pin(self.create_stream(genesis))
+impl Journal for Keepers {
+    fn create(&self, genesis: Root) -> BoxFuture<'_, Result<StreamId>> {
+        Box::pin(self.create_log(genesis))
     }
 
     fn seal(&self, stream: StreamId, epoch: Epoch, guard: Guard) -> BoxFuture<'_, Result<Lsn>> {
-        Box::pin(self.seal_with_tenure(stream, epoch, Tenure::Writer, guard))
+        Box::pin(async move {
+            let ballot = self.ballot(epoch, Tenure::Writer);
+            self.chain_seal(stream, ballot, guard)
+                .await
+                .map(|sealed| sealed.head)
+        })
     }
 
     fn append(
@@ -689,26 +1125,25 @@ impl Journal for Writer {
         records: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<Lsn>> {
         Box::pin(async move {
-            match self
+            let Success::Appended(last) = self
                 .mutate(stream, epoch, Command::Append { at, records })
                 .await?
+            else {
+                return Err(JournalError::Unavailable);
+            };
+            let state = self.log(stream);
+            if state
+                .tail()
+                .is_some_and(|tail| tail.genesis.durability == Durability::Archived)
             {
-                Success::Appended(at) => Ok(at),
-                _ => Err(JournalError::Unavailable),
+                self.wait_archived(stream, &state, last).await?;
             }
+            Ok(last)
         })
     }
 
     fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            match self
-                .mutate(stream, epoch, Command::Trim { through })
-                .await?
-            {
-                Success::Trimmed => Ok(()),
-                _ => Err(JournalError::Unavailable),
-            }
-        })
+        Box::pin(self.trim_log(stream, epoch, through))
     }
 
     fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> BoxFuture<'_, Result<()>> {
@@ -719,59 +1154,43 @@ impl Journal for Writer {
             }
         })
     }
-}
 
-fn contract_view(view: ObservedView) -> View {
-    View {
-        head: view.head,
-        floor: view.floor,
-        epoch: view.epoch.map(Epoch),
-        tenure: view.tenure,
-        mine: view.mine,
-        ended: view.ended,
-        retained_bytes: Some(view.retained_bytes),
+    fn extend(&self, stream: StreamId, epoch: Epoch, to: Placement) -> BoxFuture<'_, Result<Lsn>> {
+        Box::pin(async move {
+            let state = self.log(stream);
+            let ballot = self.ballot(epoch, Tenure::Writer);
+            let Some(holder) = state.holder_for(ballot) else {
+                return Err(self.idle_refusal(stream, &state, ballot).await);
+            };
+            let tail = holder.tail();
+            let mut fresh = false;
+            for _ in 0..PLACEMENTS {
+                let roster = self.journal_roster(to.journal, fresh).await?;
+                let members = placement::place(
+                    roster.entries.iter(),
+                    stream,
+                    tail.genesis.params.n,
+                    &[],
+                )
+                .ok_or(JournalError::Unavailable)?;
+                let next = placed(
+                    &tail.genesis,
+                    to.journal,
+                    members,
+                    roster.at,
+                    to.writer_scope.clone(),
+                    to.reader_scope.clone(),
+                );
+                match holder.invoke(Command::Extend { next }).await {
+                    Ok(Success::Extended(at)) => return Ok(at),
+                    Ok(_) => return Err(JournalError::Unavailable),
+                    Err(refusal) if refusal.failure == Failure::Expired => fresh = true,
+                    Err(refusal) => {
+                        return Err(self.refusal(stream, &state, ballot, refusal, None).await);
+                    }
+                }
+            }
+            Err(JournalError::Unavailable)
+        })
     }
-}
-
-fn known(basis: &Basis) -> Known {
-    let source = basis.source();
-    Known {
-        genesis: source.genesis.clone(),
-        links: source
-            .links
-            .iter()
-            .map(|link| link.link.entry.clone())
-            .collect(),
-    }
-}
-
-fn move_for(
-    chain: &VerifiedChain,
-    status: &[MemberStatus],
-    unavailable: &[KeeperId],
-    lane_timeout_ms: u64,
-) -> Result<Option<Command>> {
-    let Some(cause) = due(status, lane_timeout_ms) else {
-        return Ok(None);
-    };
-    let roster_at = chain.roster_end();
-    let roster = chain.roster_at(roster_at).ok_or(JournalError::Corrupted)?;
-    let Some((member, zone)) = destination(
-        roster.map(|entry| (entry.member, &entry.zone)),
-        chain.stream(),
-        chain.ensemble(),
-        cause,
-        unavailable,
-    ) else {
-        return Ok(None);
-    };
-    let slot = cause.slot();
-    let expected = chain.ensemble().get(slot).ok_or(JournalError::Corrupted)?.0;
-    let slot = u8::try_from(slot).map_err(|_| JournalError::Corrupted)?;
-    Ok(Some(Command::Move {
-        slot,
-        replacement: (member, zone.clone()),
-        roster_at,
-        expected: Some(expected),
-    }))
 }

@@ -1,18 +1,25 @@
+# Certificates name {node, cell, pool, role} and never a database
+# (SPEC §10, IMPLEMENTATION §2.5):
+#   urn:logkeeper:node:<uuid>  urn:logkeeper:cell:<cell>
+#   urn:logkeeper:pool:<pool>  urn:logkeeper:role:<node|pool|repairer|keeper>
+#   urn:logkeeper:journal:<032x>  (pool role only)
+# Keepers and the pool manager mint their own keys and request their own
+# certificates. Keys never leave the machine that uses them.
+
 locals {
-  credential_names = setunion(var.client_names, var.writer_names)
+  # Server and client authentication: keepers serve and call each other.
   keeper_pki = {
     ca_arn            = var.pki.ca_arn
     signing_algorithm = var.pki.signing_algorithm
-    template_arn      = "arn:${local.partition}:acm-pca:::template/EndEntityServerAuthCertificate/V1"
+    template_arn      = "arn:${local.partition}:acm-pca:::template/EndEntityCertificate/V1"
   }
-  client_pki = merge(local.keeper_pki, {
+  pool_pki = merge(local.keeper_pki, {
     template_arn = "arn:${local.partition}:acm-pca:::template/EndEntityClientAuthCertificate/V1"
   })
 }
 
 resource "aws_iam_role" "keeper" {
-  for_each = local.slots
-  name     = "${var.name}-keeper-${each.key}"
+  name = "${var.name}-keeper"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -24,15 +31,13 @@ resource "aws_iam_role" "keeper" {
 }
 
 resource "aws_iam_instance_profile" "keeper" {
-  for_each = local.slots
-  name     = aws_iam_role.keeper[each.key].name
-  role     = aws_iam_role.keeper[each.key].name
+  name = aws_iam_role.keeper.name
+  role = aws_iam_role.keeper.name
 }
 
 resource "aws_iam_role_policy" "keeper" {
-  for_each = local.slots
-  name     = "logkeeper"
-  role     = aws_iam_role.keeper[each.key].name
+  name = "logkeeper"
+  role = aws_iam_role.keeper.name
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -48,9 +53,14 @@ resource "aws_iam_role_policy" "keeper" {
         Resource = var.pki.ca_arn
       },
       {
+        # A keeper publishes the identity it minted on its disk, and nothing else.
         Effect   = "Allow"
-        Action   = ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"]
-        Resource = aws_secretsmanager_secret.keeper[each.key].arn
+        Action   = "ec2:CreateTags"
+        Resource = "arn:${local.partition}:ec2:${local.region}:${local.account}:instance/*"
+        Condition = {
+          StringEquals             = { "aws:ResourceTag/LogkeeperJournal" = var.journal.id }
+          "ForAllValues:StringEquals" = { "aws:TagKeys" = ["LogkeeperId"] }
+        }
       },
       {
         Effect = "Allow"
@@ -73,80 +83,24 @@ resource "aws_iam_role_policy" "keeper" {
         ]
         Resource = local.registry_arn
       },
-    ]
-  })
-}
-
-# Secret values are written by the keeper and client issuer at runtime.
-resource "aws_secretsmanager_secret" "keeper" {
-  for_each = local.slots
-  name     = "logkeeper/${var.name}/keeper-${each.key}/key"
-}
-
-resource "aws_secretsmanager_secret" "client" {
-  for_each = local.credential_names
-  name     = "logkeeper/${var.name}/clients/${each.key}/key"
-}
-
-resource "aws_secretsmanager_secret_policy" "keeper" {
-  for_each            = local.slots
-  secret_arn          = aws_secretsmanager_secret.keeper[each.key].arn
-  block_public_policy = true
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Deny"
-      Principal = "*"
-      Action    = ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"]
-      Resource  = "*"
-      Condition = { ArnNotEquals = { "aws:PrincipalArn" = aws_iam_role.keeper[each.key].arn } }
-    }]
-  })
-}
-
-resource "aws_secretsmanager_secret_policy" "client" {
-  for_each            = local.credential_names
-  secret_arn          = aws_secretsmanager_secret.client[each.key].arn
-  block_public_policy = true
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Deny"
-      Principal = "*"
-      Action    = "secretsmanager:GetSecretValue"
-      Resource  = "*"
-      Condition = { ArnNotEquals = { "aws:PrincipalArn" = [for role in aws_iam_role.keeper : role.arn] } }
-    }]
-  })
-}
-
-resource "aws_iam_policy" "client_issuer" {
-  name = "${var.name}-client-issuer"
-
-  lifecycle {
-    precondition {
-      condition     = length(local.credential_names) > 0
-      error_message = "Supply at least one client or writer identity for the issuer."
-    }
-  }
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
+      {
+        # Archive slices, terminals, hints and roots are create-only
+        # (the bucket policy enforces If-None-Match); records slices are
+        # collected once wholly below the log floor.
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:GetObject"]
+        Resource = "${local.archive_arn}/archive/*"
+      },
       {
         Effect    = "Allow"
-        Action    = "acm-pca:IssueCertificate"
-        Resource  = var.pki.ca_arn
-        Condition = { StringEquals = { "acm-pca:TemplateArn" = local.client_pki.template_arn } }
+        Action    = "s3:ListBucket"
+        Resource  = local.archive_arn
+        Condition = { StringLike = { "s3:prefix" = ["archive/*"] } }
       },
       {
         Effect   = "Allow"
-        Action   = "acm-pca:GetCertificate"
-        Resource = var.pki.ca_arn
-      },
-      {
-        Effect   = "Allow"
-        Action   = "secretsmanager:PutSecretValue"
-        Resource = [for secret in aws_secretsmanager_secret.client : secret.arn]
+        Action   = "s3:DeleteObject"
+        Resource = "${local.archive_arn}/archive/*/*/records/*"
       },
     ]
   })

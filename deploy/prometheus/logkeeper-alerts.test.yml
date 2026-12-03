@@ -26,7 +26,7 @@ tests:
           - exp_labels: {severity: critical, job: logkeeper, instance: k1}
             exp_annotations:
               summary: "Keeper k1 does not answer scrapes"
-              description: "Prometheus cannot scrape k1. Check the process and its metrics_listen. Writers route around one keeper; the repairer moves its streams once it stays silent."
+              description: "Prometheus cannot scrape k1. Check the process and its metrics_listen. Writers route around one keeper; the pool manager extends its segments away once it stays silent."
 
   - name: LogkeeperFsyncSlow
     interval: 1m
@@ -158,7 +158,7 @@ tests:
           - exp_labels: {severity: critical, job: logkeeper, instance: k1}
             exp_annotations:
               summary: "Keeper k1 found corrupt data"
-              description: "A checksum or structure check failed on the keeper's own files. Stop it and run `logkeeper keeper verify`; the repairer moves its streams to a healthy keeper."
+              description: "A checksum or structure check failed on the keeper's own files. Stop it and run `logkeeper keeper verify`; the pool manager extends its segments onto healthy keepers."
 
   - name: LogkeeperCertificationLagging
     interval: 1m
@@ -178,54 +178,3 @@ tests:
             exp_annotations:
               summary: "A stream on k1 is 20000 records past its stored certified head"
               description: "Writers piggyback certified heads too rarely. Salvage after losing a quorum would lose more than intended."
-
-  - name: LogkeeperStreamsDegraded
-    interval: 1m
-    input_series:
-      - series: 'logkeeper_streams_degraded{job="logkeeper-repair", instance="r1"}'
-        values: '2x40'
-    alert_rule_test:
-      - eval_time: 29m
-        alertname: LogkeeperStreamsDegraded
-        exp_alerts: []
-      - eval_time: 31m
-        alertname: LogkeeperStreamsDegraded
-        exp_alerts:
-          - exp_labels: {severity: warning, job: logkeeper-repair, instance: r1}
-            exp_annotations:
-              summary: "2 streams have run with a lost member for 30 m"
-              description: "The repairer has not reconfigured them. Check logkeeper_repair_pending, the spare keepers and the repairer log."
-
-  - name: LogkeeperStreamLost
-    interval: 1m
-    input_series:
-      - series: 'logkeeper_streams_lost{job="logkeeper-repair", instance="r1"}'
-        values: '0 0 1 1'
-    alert_rule_test:
-      - eval_time: 1m
-        alertname: LogkeeperStreamLost
-        exp_alerts: []
-      - eval_time: 2m
-        alertname: LogkeeperStreamLost
-        exp_alerts:
-          - exp_labels: {severity: page, job: logkeeper-repair, instance: r1}
-            exp_annotations:
-              summary: "1 streams lost two members of an ensemble"
-              description: "Writers get Unavailable. Salvage each stream from its survivors (section 9) into a successor, then `logkeeper keeper forget` the survivor copies."
-
-  - name: LogkeeperRepairStuck
-    interval: 1m
-    input_series:
-      - series: 'logkeeper_repair_pending{job="logkeeper-repair", instance="r1"}'
-        values: '1x70'
-    alert_rule_test:
-      - eval_time: 59m
-        alertname: LogkeeperRepairStuck
-        exp_alerts: []
-      - eval_time: 61m
-        alertname: LogkeeperRepairStuck
-        exp_alerts:
-          - exp_labels: {severity: warning, job: logkeeper-repair, instance: r1}
-            exp_annotations:
-              summary: "1 repairs have waited over 1 h"
-              description: "Reconfigurations keep failing. Check logkeeper_reconfigurations_total by outcome, spare capacity and the repairer log."

@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::framing::{ANCHOR, ROSTER, finished, strip_tag};
 use crate::kernel::authority;
-use crate::kernel::{Genesis, Member, Params, Zone};
+use crate::kernel::{Durability, Genesis, Member, Params, Scope, Zone};
 use crate::{Digest, JournalId, KeeperId, Lsn, ProofError, StreamId};
 
 use super::body::body;
-use super::encoding::{decode_zone, valid_zone};
+use super::encoding::{decode_scope, decode_zone, scope_body, valid_zone};
 use super::fields::{
     RosterEntryBody, RosterRecordBody, put_anchor_body, take_anchor_body, take_roster_record,
 };
@@ -74,7 +74,9 @@ impl RosterRecord {
     }
 }
 
-/// Locally configured trust root and the journal's initial roster.
+/// Locally configured trust root and the journal's initial roster. The
+/// journal stream is a single segment whose writer and reader scope is the
+/// anchor's scope (the journal's pool manager nodes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     genesis: Genesis,
@@ -86,11 +88,11 @@ impl Anchor {
     pub fn new(
         journal: JournalId,
         params: Params,
+        scope: Scope,
         initial: Vec<RosterEntry>,
     ) -> Result<Self, ProofError> {
         let genesis = Genesis {
             journal,
-            creator: [0; 32],
             nonce: 0,
             roster_at: Lsn(0),
             params,
@@ -98,6 +100,11 @@ impl Anchor {
                 .iter()
                 .map(|entry| (entry.member, entry.zone.clone()))
                 .collect(),
+            base: Lsn(0),
+            prev: None,
+            writer_scope: scope.clone(),
+            reader_scope: scope,
+            durability: Durability::Quorum,
         };
         let mut attestation_keys = BTreeSet::new();
         if !authority::genesis_ok(&genesis)
@@ -139,6 +146,7 @@ impl Anchor {
                 &mut out,
                 self.genesis.journal,
                 self.genesis.params,
+                scope_body(&self.genesis.writer_scope),
                 &initial
             ),
             "anchor validates every member"
@@ -148,8 +156,9 @@ impl Anchor {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
         let mut input = body(strip_tag(bytes, ANCHOR).ok_or(ProofError::Encoding)?);
-        let (journal, params, initial) =
+        let (journal, params, scope, initial) =
             take_anchor_body(&mut input).ok_or(ProofError::Encoding)?;
+        let scope = decode_scope(scope)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
@@ -157,7 +166,11 @@ impl Anchor {
             .into_iter()
             .map(RosterEntry::from_body)
             .collect::<Result<_, _>>()?;
-        Self::new(journal, params, initial)
+        Self::new(journal, params, scope, initial)
+    }
+
+    pub fn journal(&self) -> JournalId {
+        self.genesis.journal
     }
 
     /// Early independence check. Settlement uses the full verified trust bases.
@@ -193,6 +206,8 @@ pub(super) struct Roster {
     entries: BTreeMap<KeeperId, Enrollment>,
     history_keys: BTreeSet<Digest>,
     end: Lsn,
+    /// The journal stream of the anchor this roster folds from.
+    anchor: StreamId,
 }
 
 impl Roster {
@@ -217,6 +232,7 @@ impl Roster {
                 .map(|entry| entry.member.key)
                 .collect(),
             end: Lsn(0),
+            anchor: anchor.stream(),
         };
         for record in records {
             roster.apply(record)?;
@@ -287,6 +303,11 @@ impl Roster {
 
     pub(super) fn end(&self) -> Lsn {
         self.end
+    }
+
+    /// Whether this roster folds from `anchor`.
+    pub(super) fn anchored(&self, anchor: &Anchor) -> bool {
+        self.anchor == anchor.stream()
     }
 
     pub(super) fn at(&self, at: Lsn) -> Option<impl Iterator<Item = &RosterEntry>> {

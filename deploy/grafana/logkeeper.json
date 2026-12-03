@@ -113,7 +113,7 @@
     },
     {
       "type": "stat",
-      "title": "Streams lost",
+      "title": "Segments without majority (15m)",
       "id": 3,
       "datasource": {
         "type": "prometheus",
@@ -159,14 +159,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_streams_lost{job=\"logkeeper-repair\"})",
+          "expr": "max(increase(logkeeper_custody_unreachable_total{job=\"logkeeper-pool\"}[15m]))",
           "refId": "A"
         }
       ]
     },
     {
       "type": "stat",
-      "title": "Streams degraded",
+      "title": "Placement degraded (15m)",
       "id": 4,
       "datasource": {
         "type": "prometheus",
@@ -212,14 +212,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_streams_degraded{job=\"logkeeper-repair\"})",
+          "expr": "max(increase(logkeeper_custody_degraded_total{job=\"logkeeper-pool\"}[15m]))",
           "refId": "A"
         }
       ]
     },
     {
       "type": "stat",
-      "title": "Repairs pending",
+      "title": "Keepers draining",
       "id": 5,
       "datasource": {
         "type": "prometheus",
@@ -265,7 +265,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_repair_pending{job=\"logkeeper-repair\"})",
+          "expr": "max(logkeeper_pool_keepers_draining{job=\"logkeeper-pool\"})",
           "refId": "A"
         }
       ]
@@ -318,7 +318,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(logkeeper_repair_keepers_lost{job=\"logkeeper-repair\"})",
+          "expr": "max(logkeeper_pool_keepers_lost{job=\"logkeeper-pool\"})",
           "refId": "A"
         }
       ]
@@ -922,8 +922,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_streams_degraded{job=\"logkeeper-repair\"}",
-          "legendFormat": "degraded",
+          "expr": "rate(logkeeper_custody_extends_total{job=\"logkeeper-pool\"}[5m])",
+          "legendFormat": "custody extends/s",
           "refId": "A"
         },
         {
@@ -931,8 +931,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_streams_lost{job=\"logkeeper-repair\"}",
-          "legendFormat": "lost",
+          "expr": "rate(logkeeper_custody_held_total{job=\"logkeeper-pool\"}[5m])",
+          "legendFormat": "held by writer/s",
           "refId": "B"
         },
         {
@@ -940,8 +940,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_repair_pending{job=\"logkeeper-repair\"}",
-          "legendFormat": "pending",
+          "expr": "logkeeper_custody_sweeps_active{job=\"logkeeper-pool\"}",
+          "legendFormat": "sweeps active",
           "refId": "C"
         },
         {
@@ -949,7 +949,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "logkeeper_repair_keepers_lost{job=\"logkeeper-repair\"}",
+          "expr": "logkeeper_pool_keepers_lost{job=\"logkeeper-pool\"}",
           "legendFormat": "keepers lost",
           "refId": "D"
         }
@@ -991,7 +991,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (outcome) (increase(logkeeper_reconfigurations_total{job=\"logkeeper-repair\"}[1h]))",
+          "expr": "sum by (outcome) (increase(logkeeper_reconfigurations_total{job=\"logkeeper-pool\"}[1h]))",
           "legendFormat": "{{outcome}}",
           "refId": "A"
         }

@@ -48,54 +48,77 @@ mint_history_key() {
     openssl genpkey -algorithm ed25519 -outform DER -out "$1"
 }
 
+imds() {
+    local token
+    token=$(curl -sf -X PUT http://169.254.169.254/latest/api/token \
+        -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+    curl -sf -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
+}
+
+# Certificate SANs name the node, its cell and pool and its role, never a
+# database (docs/endgame/IMPLEMENTATION.md §2.5).
+keeper_sans() {
+    local id=$1 deployment=$2 cell pool discovery
+    cell=$(jq -er '.cell' "$deployment")
+    pool=$(jq -er '.pool' "$deployment")
+    discovery=$(jq -er '.discovery' "$deployment")
+    printf 'URI:urn:logkeeper:node:%s,URI:urn:logkeeper:cell:%s,URI:urn:logkeeper:pool:%s,URI:urn:logkeeper:role:keeper,DNS:%s.%s' \
+        "$id" "$cell" "$pool" "$id" "$discovery"
+}
+
+# The identity, TLS key and history key live only on the instance store. A
+# lost disk is a new keeper: a new identity, enrolled by the pool manager.
 prepare_keeper() {
     local store=$1 runtime=$2 deployment=$3 ca=$4
-    local state="$store/keeper" pending="$store/.pending" id host uri pki secret existing
+    local state="$store/keeper" pending="$store/.pending" id uri pki existing sans instance zone
     local certificate="$runtime/certificate.pem" key="$runtime/private-key.pem"
 
-    host=$(jq -er '.host' "$deployment")
     pki=$(jq -ec '.pki' "$deployment")
-    secret=$(jq -er '.key_secret' "$deployment")
 
     if [[ ! -e $state ]]; then
         # A pending directory has never served. Everything else must be accounted for.
         existing=$(find "$store" -mindepth 1 -maxdepth 1 ! -name .pending -print -quit)
         [[ -z $existing ]] ||
             fail "Instance store has data without a keeper identity"
+        rm -rf "$pending"
         mkdir -p "$pending/data"
         id=$(mint_keeper_id)
-        uri="urn:logkeeper:keeper:$id"
-        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key" 2>/dev/null
-        pki_issue "$pki" "$runtime" "$key" "$id" "URI:$uri,DNS:$host" "$certificate"
-        pki_verify "$certificate" "$key" "$ca" sslserver "$uri" -verify_hostname "$host"
+        uri="urn:logkeeper:node:$id"
+        sans=$(keeper_sans "$id" "$deployment")
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$pending/private-key.pem" 2>/dev/null
+        pki_issue "$pki" "$runtime" "$pending/private-key.pem" "$id" "$sans" "$pending/certificate.pem"
+        pki_verify "$pending/certificate.pem" "$pending/private-key.pem" "$ca" any "$uri"
         mint_history_key "$pending/history-0000.pk8"
-        aws secretsmanager put-secret-value --secret-id "$secret" \
-            --client-request-token "$id" --secret-string "file://$key" >/dev/null
         printf '%s\n' "$id" > "$pending/id"
-        cp "$certificate" "$pending/certificate.pem"
         mv "$pending" "$state"
     else
         [[ -d $state/data ]] || fail "Keeper identity exists but the journal directory is missing"
         [[ -f $state/history-0000.pk8 ]] || fail "Keeper identity exists but its history key is missing"
+        [[ -f $state/private-key.pem ]] || fail "Keeper identity exists but its TLS key is missing"
         read -r id < "$state/id"
         [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
             fail "Invalid persisted keeper ID"
-        uri="urn:logkeeper:keeper:$id"
-        # An empty disk cannot select a secret version. Never look up AWSCURRENT.
-        aws secretsmanager get-secret-value --secret-id "$secret" --version-id "$id" \
-            --query SecretString --output text > "$key"
-        pki_verify "$state/certificate.pem" "$key" "$ca" sslserver "$uri" -verify_hostname "$host" -no_check_time
+        uri="urn:logkeeper:node:$id"
+        pki_verify "$state/certificate.pem" "$state/private-key.pem" "$ca" any "$uri" -no_check_time
         if ! openssl x509 -in "$state/certificate.pem" -noout -checkend 2592000 >/dev/null; then
-            pki_issue "$pki" "$runtime" "$key" "$id" "URI:$uri,DNS:$host" "$certificate"
-            pki_verify "$certificate" "$key" "$ca" sslserver "$uri" -verify_hostname "$host"
-            cp "$certificate" "$state/certificate.pem.new"
+            sans=$(keeper_sans "$id" "$deployment")
+            pki_issue "$pki" "$runtime" "$state/private-key.pem" "$id" "$sans" "$runtime/renewed.pem"
+            pki_verify "$runtime/renewed.pem" "$state/private-key.pem" "$ca" any "$uri"
+            cp "$runtime/renewed.pem" "$state/certificate.pem.new"
             mv -f "$state/certificate.pem.new" "$state/certificate.pem"
         fi
-        cp "$state/certificate.pem" "$certificate"
     fi
+    cp "$state/certificate.pem" "$certificate"
+    cp "$state/private-key.pem" "$key"
 
-    # Make the identity and its association with the journal durable before serving.
+    # Make the identity durable before publishing or serving it.
     sync -f "$store"
+    # Publish the identity on the instance; the pool manager reads it, checks
+    # possession of the keys and enrolls the keeper.
+    instance=$(imds instance-id)
+    zone=$(imds placement/availability-zone)
+    aws ec2 create-tags --resources "$instance" --tags "Key=LogkeeperId,Value=$id" >/dev/null
+
     cp "$ca" "$runtime/ca.pem"
     # Every history key a chain may still name, oldest first; rotation adds the next.
     local keys=() history
@@ -103,75 +126,23 @@ prepare_keeper() {
         cp "$history" "$runtime/${history##*/}"
         keys+=("/etc/logkeeper/${history##*/}")
     done
-    jq --arg keeper "$id" '{
-        keeper: $keeper, listen, data: "/var/lib/logkeeper", zone,
-        tls: {certificate: "/etc/logkeeper/certificate.pem", private_key: "/etc/logkeeper/private-key.pem", ca: "/etc/logkeeper/ca.pem"},
-        clients, writers, limits, history: {keys: $ARGS.positional}
-    }' "$deployment" --args "${keys[@]}" > "$runtime/keeper.json"
-    echo "Keeper $id for $host"
-}
-
-# The keeper's `clock` section: the timed-original signer, receiver
-# certificate and clock socket mounts. The profile is the section itself, so
-# the launcher only pins the container paths that its mounts provide. A keeper
-# without a profile serves ordinary streams and refuses to stage originals.
-prepare_clock() {
-    local runtime=$1 profile_dir=$2
-    local profile="$profile_dir/keeper-profile.json"
-
-    [[ -f $profile && ! -L $profile && ! -L $profile_dir ]] ||
-        fail "The keeper requires an installed clock profile"
-    [[ $(wc -c < "$profile") -le 65536 ]] ||
-        fail "The clock profile exceeds its size limit"
-    jq -e --slurpfile profile "$profile" '
-        if ($profile | length) != 1 or ($profile[0] | type) != "object"
-            or $profile[0].signer_pkcs8_file != "/run/logkeeper-timed-original/signer.der"
-            or $profile[0].receiver_certificate_file != "/run/logkeeper-timed-original/receiver.json"
-            or $profile[0].clock_socket != "/run/logkeeper-timed-clock/clock.sock"
-        then error("Invalid installed clock profile")
-        else . + {clock: $profile[0]}
-        end
-    ' "$runtime/keeper.json" > "$runtime/keeper.json.clock"
-    mv -f "$runtime/keeper.json.clock" "$runtime/keeper.json"
-}
-
-# The optional profile contains only named routes. Its client certificate and
-# private key come from the separate read-only mount alongside the profile.
-prepare_publication_peers() {
-    local runtime=$1 profile_dir=$2
-    local profile="$profile_dir/keeper-profile.json"
-
-    [[ -f $profile && ! -L $profile && ! -L $profile_dir ]] ||
-        fail "The keeper requires an installed publication peer profile"
-    [[ $(wc -c < "$profile") -le 16384 ]] ||
-        fail "The publication peer profile exceeds its size limit"
-    local credential
-    for credential in certificate.pem private-key.pem ca.pem; do
-        [[ -s $profile_dir/$credential && ! -L $profile_dir/$credential ]] ||
-            fail "Missing publication peer credential: $credential"
-    done
-    jq -e --slurpfile profile "$profile" '
-        if ($profile | length) != 1 or ($profile[0] | type) != "object"
-            or ($profile[0] | keys) != ["url"]
-            or (($profile[0].url | type) != "string")
-            or ($profile[0].url | startswith("logkeeper+tls://") | not)
-        then error("Invalid installed publication peer profile")
-        else . + {publication_peers: {url: $profile[0].url, tls: {
-            certificate: "/run/logkeeper-publication-peers/certificate.pem",
-            private_key: "/run/logkeeper-publication-peers/private-key.pem",
-            ca: "/run/logkeeper-publication-peers/ca.pem"
-        }}}
-        end
-    ' "$runtime/keeper.json" > "$runtime/keeper.json.peers"
-    mv -f "$runtime/keeper.json.peers" "$runtime/keeper.json"
+    # The keeper's configuration (`transport::Config`, deny_unknown_fields).
+    # Its store identity and WAL live on the instance store mount.
+    jq --arg keeper "$id" --arg zone "$zone" '{
+        keeper: $keeper, listen, zone: $zone, journal,
+        identity: "/var/lib/logkeeper/identity", data: "/var/lib/logkeeper/data",
+        certificate: "/etc/logkeeper/certificate.pem",
+        private_key: "/etc/logkeeper/private-key.pem",
+        ca: "/etc/logkeeper/ca.pem",
+        history_keys: $ARGS.positional,
+        archive: {bucket: .archive_bucket}
+    } + (if .metrics_listen then {metrics_listen} else {} end)' "$deployment" --args "${keys[@]}" > "$runtime/keeper.json"
+    echo "Keeper $id in $zone"
 }
 
 start_keeper() {
     local store=/mnt/logkeeper runtime=/run/logkeeper deployment=/etc/logkeeper/deployment.json
-    local region registry image auth
-    local timed_profile=/etc/logkeeper/timed-original timed_clock=/run/logkeeper-timed-clock
-    local publication_profile=/etc/logkeeper/publication-peers
-    local -a profile_mounts=()
+    local region registry image auth discovery
     # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
     source /usr/local/lib/logkeeper/pki.sh
 
@@ -191,17 +162,9 @@ start_keeper() {
 
     mount_instance_store "$store"
     prepare_keeper "$store" "$runtime" "$deployment" /etc/logkeeper/ca.pem
-    if [[ -e $timed_profile/keeper-profile.json || -L $timed_profile/keeper-profile.json ]]; then
-        prepare_clock "$runtime" "$timed_profile"
-        [[ -S $timed_clock/clock.sock ]] || fail "The timed-original clock socket is unavailable"
-        profile_mounts+=(--mount "type=bind,source=$timed_profile,target=/run/logkeeper-timed-original,readonly")
-        profile_mounts+=(--mount "type=bind,source=$timed_clock,target=/run/logkeeper-timed-clock,readonly")
-    fi
-    if [[ -e $publication_profile/keeper-profile.json || -L $publication_profile/keeper-profile.json ]]; then
-        prepare_publication_peers "$runtime" "$publication_profile"
-        profile_mounts+=(--mount "type=bind,source=$publication_profile,target=/run/logkeeper-publication-peers,readonly")
-    fi
-    chown 10001:10001 "$store/keeper/data"
+    discovery=$(jq -er '.discovery' "$deployment")
+    mkdir -p "$store/keeper/data/identity" "$store/keeper/data/data"
+    chown 10001:10001 "$store/keeper/data" "$store/keeper/data/identity" "$store/keeper/data/data"
     chgrp 10001 "$runtime" "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
     chmod 0750 "$runtime"
     chmod 0440 "$runtime/"{certificate.pem,private-key.pem,ca.pem,keeper.json} "$runtime"/history-*.pk8
@@ -210,7 +173,8 @@ start_keeper() {
         --security-opt no-new-privileges --publish 5448:5448 \
         --mount "type=bind,source=$store/keeper/data,target=/var/lib/logkeeper" \
         --mount "type=bind,source=$runtime,target=/etc/logkeeper,readonly" \
-        "${profile_mounts[@]}" "$image"
+        --env "AWS_REGION=$region" --env "LOGKEEPER_DISCOVERY=$discovery" \
+        "$image"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

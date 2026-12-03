@@ -39,27 +39,46 @@ mod tests {
     }
 }
 
-use journal_history::kernel::Genesis;
+use journal_history::{
+    Lsn,
+    kernel::{Link, Maintenance},
+    merkle::Frontier,
+};
 
 use super::{
     chain::authenticated::StoreImage, checkpoint::PackedEntry, kernel::Life, sigma::StoredEntry,
 };
 
 /// The kernel metadata and the physical representation of its accepted log.
-/// The separate store fields carry the history layer's opaque attachment and
-/// the genesis needed to serve a departed copy's chain.
+///
+/// `entries[i]` is segment entry `forgotten.entries + i`: a `forget_leaves`
+/// drops a committed, trimmed and archived prefix of records, keeping its
+/// links and the segment tree's frontier (annex 2 §2.3, EG13.4).
 #[derive(Clone)]
 pub(super) struct Image {
     pub meta: Life,
     pub entries: Vec<StoredEntry>,
     pub packed: Vec<Option<PackedEntry>>,
+    pub forgotten: Forgotten,
     pub store: Store,
+}
+
+/// What a `forget_leaves` left of the dropped prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Forgotten {
+    /// Entries dropped from the front of the log.
+    pub entries: u64,
+    /// Records among them: their leaves are summarized by `frontier`.
+    pub records: u64,
+    /// The dropped links with their entry indices, for the chain and views.
+    pub links: Vec<(u64, Link)>,
+    /// The segment tree's frontier over the dropped records.
+    pub frontier: Frontier,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Store {
     pub certified: StoreImage,
-    pub departed_genesis: Option<Genesis>,
 }
 
 impl Default for Image {
@@ -68,6 +87,7 @@ impl Default for Image {
             meta: Life::Absent,
             entries: Vec::new(),
             packed: Vec::new(),
+            forgotten: Forgotten::default(),
             store: Store::default(),
         }
     }
@@ -78,6 +98,34 @@ impl Image {
         self.meta = Life::Gone;
         self.entries.clear();
         self.packed.clear();
+        self.forgotten = Forgotten::default();
         self.store = Store::default();
+    }
+
+    /// `forget_segment`: the copy is absent again. Only the kernel's
+    /// admissibility check (`forget_segment_admits`) leads here.
+    pub fn forget(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether `action` can be applied to this image as logged. The planner
+    /// checks admissibility before logging; replay trusts the WAL.
+    pub fn applies(&self, action: &Maintenance) -> bool {
+        match action {
+            Maintenance::ForgetLeaves { through, .. } => {
+                matches!(&self.meta, Life::Live(state) if through.0 >= state.genesis.base.0)
+            }
+            Maintenance::ForgetSegment { .. } => matches!(self.meta, Life::Live(_)),
+            Maintenance::RaiseCreateFloor { .. } => false,
+        }
+    }
+
+    /// The virtual position of the record before `entries[0]`.
+    pub fn first_position(&self) -> Lsn {
+        let base = match &self.meta {
+            Life::Live(state) => state.genesis.base.0,
+            _ => 0,
+        };
+        Lsn(base + self.forgotten.records)
     }
 }

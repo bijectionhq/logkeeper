@@ -10,7 +10,7 @@ use crate::stream::{
     keeper::kernel::KRequest,
     kwire::{Refusal, Reply, Request, Transport},
     proposer::{
-        driver::{RPC_TIMEOUT, next::contract_error},
+        driver::{RPC_TIMEOUT, contract_error},
         observe::ObservedView,
         outcome::{Failure, Vote, blocked},
         seal::Known,
@@ -18,12 +18,12 @@ use crate::stream::{
 };
 
 #[derive(Clone, Copy)]
-pub(in crate::stream) struct PublishedCut {
+pub(crate) struct PublishedCut {
     pub cut: u64,
     pub floor: Lsn,
 }
 
-pub(in crate::stream) fn requires_confirmation(failure: Failure) -> bool {
+pub(crate) fn requires_confirmation(failure: Failure) -> bool {
     matches!(
         failure,
         Failure::Fenced(_)
@@ -34,7 +34,7 @@ pub(in crate::stream) fn requires_confirmation(failure: Failure) -> bool {
     )
 }
 
-pub(in crate::stream) fn confirm_refusal(
+pub(crate) fn confirm_refusal(
     requested: Ballot,
     proposed: Failure,
     published: Option<PublishedCut>,
@@ -62,7 +62,7 @@ pub(in crate::stream) fn confirm_refusal(
     JournalError::Unavailable
 }
 
-pub(in crate::stream) fn confirm_writer_activity(
+pub(crate) fn confirm_writer_activity(
     requested: Ballot,
     guard: Guard,
     quiet_ms: u64,
@@ -77,7 +77,7 @@ pub(in crate::stream) fn confirm_writer_activity(
     }
 }
 
-pub(in crate::stream) fn seal_fence(requested: Ballot, known: &Known) -> JournalError {
+pub(crate) fn seal_fence(requested: Ballot, known: &Known) -> JournalError {
     // The verified chain proves the excluding seal even while its accepted
     // record tail is unsettled. Report the seal's coordinates.
     match known.excluding_seal(requested) {
@@ -89,7 +89,7 @@ pub(in crate::stream) fn seal_fence(requested: Ballot, known: &Known) -> Journal
     }
 }
 
-pub(in crate::stream) async fn refusal(
+pub(crate) async fn refusal(
     transport: &dyn Transport,
     stream: StreamId,
     requested: Ballot,

@@ -1,51 +1,93 @@
 variable "name" {
-  description = "Cluster name, unique in the AWS account."
+  description = "Pool name, unique in the AWS account and region. One module instance deploys one journal's keeper pool."
   type        = string
 
   validation {
     condition     = can(regex("^[a-z][a-z0-9-]{0,30}$", var.name))
-    error_message = "Use a lowercase cluster name of 1–31 characters."
+    error_message = "Use a lowercase name of 1–31 characters."
+  }
+}
+
+variable "journal" {
+  description = <<-EOT
+    The journal this pool serves. `id` is 32 lowercase hex digits. `kind` is
+    `data` (a cell's data journal: segments of 3 voters, one per zone) or
+    `anchor` (the region anchor journal for signed time: 5 voters as
+    2/2/1). The anchor journal carries no database streams.
+  EOT
+  type = object({
+    id   = string
+    kind = string
+  })
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{32}$", var.journal.id)) && var.journal.id != "00000000000000000000000000000000"
+    error_message = "journal.id must be 32 lowercase hex digits and nonzero."
+  }
+
+  validation {
+    condition     = contains(["data", "anchor"], var.journal.kind)
+    error_message = "journal.kind must be data or anchor."
+  }
+}
+
+variable "cell" {
+  description = "The cell this journal serves; certificate scope `urn:logkeeper:cell:<cell>`. The region anchor journal uses the region's name."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}$", var.cell))
+    error_message = "Use 1–63 lowercase letters, digits or hyphens."
   }
 }
 
 variable "vpc_id" {
-  description = "VPC for the keepers and the private hosted zone."
+  description = "VPC for the keepers."
   type        = string
 }
 
 variable "private_subnet_ids" {
-  description = "Private subnets in three distinct AZs, in permanent bootstrap slot order (1, 2, 3)."
-  type        = tuple([string, string, string])
+  description = "Private subnets, one per availability zone, at least three distinct zones. Each gets its own Auto Scaling group."
+  type        = list(string)
 
   validation {
-    condition     = length(distinct(var.private_subnet_ids)) == 3
-    error_message = "Supply three different private subnets."
+    condition     = length(var.private_subnet_ids) >= 3 && length(distinct(var.private_subnet_ids)) == length(var.private_subnet_ids)
+    error_message = "Supply at least three different private subnets."
   }
 }
 
-variable "additional_keepers" {
-  description = "Additional keeper slots 4–9 mapped to a bootstrap subnet slot (1, 2, or 3). Keep each assigned slot and subnet fixed."
-  type        = map(number)
-  default     = {}
-
-  validation {
-    condition = alltrue([
-      for slot, subnet_slot in var.additional_keepers :
-      contains(["4", "5", "6", "7", "8", "9"], slot) && contains([1, 2, 3], subnet_slot)
-    ])
-    error_message = "Use additional slots 4–9, each assigned to bootstrap subnet slot 1, 2, or 3."
+variable "keepers_per_zone" {
+  description = <<-EOT
+    Bounds of each zone's group. The pool manager sets the desired count
+    inside them. `min` must exceed the per-zone cap of an ensemble (1 for
+    data journals, 2 for the anchor journal) so a lost keeper always has a
+    replacement in its zone.
+  EOT
+  type = object({
+    min = number
+    max = number
+  })
+  default = {
+    min = 3
+    max = 64
   }
 
   validation {
-    condition = alltrue([
-      for subnet_slot in [1, 2, 3] : length([for slot in values(var.additional_keepers) : slot if slot == subnet_slot]) <= 2
-    ])
-    error_message = "Use at most two additional keepers per bootstrap subnet, for three keepers per AZ."
+    condition     = var.keepers_per_zone.min >= 2 && var.keepers_per_zone.min <= var.keepers_per_zone.max
+    error_message = "Use 2 <= min <= max."
   }
+}
+
+variable "discovery" {
+  description = "The region's Cloud Map private DNS namespace (`keepers.<region>.internal`), shared by every journal's pool."
+  type = object({
+    namespace_id   = string
+    namespace_name = string
+  })
 }
 
 variable "client_security_group_ids" {
-  description = "Security groups permitted to connect to TCP 5448, including the repairer."
+  description = "Security groups permitted to connect to TCP 5448: nodes and workers of the cell's pools, the pool manager and repairers."
   type        = set(string)
 
   validation {
@@ -65,26 +107,13 @@ variable "ami_id" {
   type        = string
 }
 
-variable "dns_zone_name" {
-  description = "Private DNS suffix dedicated to this cluster, without a trailing dot."
-  type        = string
-
-  validation {
-    condition = (
-      length(var.dns_zone_name) <= 244 &&
-      can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.dns_zone_name))
-    )
-    error_message = "Supply a lowercase DNS suffix that leaves room for a keeper label."
-  }
-}
-
 variable "image_repository_name" {
   description = "Logkeeper's private ECR repository in the AWS provider's account and region."
   type        = string
 }
 
 variable "image_digest" {
-  description = "Immutable Logkeeper multi-platform image index digest shared by every keeper in the cluster."
+  description = "Immutable Logkeeper multi-platform image index digest shared by every keeper in the pool."
   type        = string
 
   validation {
@@ -93,34 +122,8 @@ variable "image_digest" {
   }
 }
 
-variable "client_names" {
-  description = "NAME values in urn:logkeeper:client:NAME allowed to read and head."
-  type        = set(string)
-
-  validation {
-    condition     = alltrue([for name in var.client_names : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", name))])
-    error_message = "Use 1–63 letters, digits, dots, underscores, or hyphens per name, starting with a letter or digit."
-  }
-}
-
-variable "writer_names" {
-  description = "NAME values in urn:logkeeper:client:NAME allowed to create, seal, append, trim, and delete."
-  type        = set(string)
-
-  validation {
-    condition     = alltrue([for name in var.writer_names : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", name))])
-    error_message = "Use 1–63 letters, digits, dots, underscores, or hyphens per name, starting with a letter or digit."
-  }
-}
-
-variable "publication_repair_enabled" {
-  description = "Allow keeper-to-keeper mTLS for publication verification. Install a read-only publication peer profile on each participating keeper."
-  type        = bool
-  default     = false
-}
-
 variable "pki" {
-  description = "Dedicated AWS Private CA in this region, its signing algorithm and its PEM trust bundle."
+  description = "The region's AWS Private CA, its signing algorithm and its PEM trust bundle."
   type = object({
     ca_arn            = string
     signing_algorithm = string
@@ -128,8 +131,16 @@ variable "pki" {
   })
 }
 
+variable "archive_bucket" {
+  description = "The region's archive bucket (`logkeeper-archive-<region>`). Set `create` on exactly one module instance per region."
+  type = object({
+    name   = string
+    create = bool
+  })
+}
+
 variable "limits" {
-  description = "Keeper limits common to every keeper in the cluster."
+  description = "Keeper limits common to every keeper in the pool."
   type = object({
     stream_quota_bytes     = number
     max_record_bytes       = number
@@ -149,5 +160,40 @@ variable "limits" {
       var.limits.max_record_bytes <= min(var.limits.stream_quota_bytes, 4294967295)
     )
     error_message = "Limits must be positive, exactly representable integers. A record must fit its stream quota and the wire's u32 limit."
+  }
+}
+
+variable "pool_manager" {
+  description = <<-EOT
+    The journal's pool manager and custodian (`logkeeper pool`), one ECS
+    service with desired count 1 (more is safe: custody claims fence each
+    other). `image` is the digest-pinned pool image built from
+    deploy/pool/Dockerfile. The segment watermarks are per keeper.
+  EOT
+  type = object({
+    cluster_arn        = string
+    subnet_ids         = list(string)
+    security_group_ids = set(string)
+    image              = string
+    cpu                = optional(number, 512)
+    memory             = optional(number, 1024)
+    silent_after_secs  = optional(number, 60)
+    segments_high      = optional(number, 200000)
+    segments_low       = optional(number, 150000)
+    segments_target    = optional(number, 100000)
+    extends_per_sec    = optional(number, 200)
+  })
+
+  validation {
+    condition     = can(regex("@sha256:[0-9a-f]{64}$", var.pool_manager.image))
+    error_message = "Pin the pool image by digest."
+  }
+
+  validation {
+    condition = (
+      var.pool_manager.segments_target <= var.pool_manager.segments_low &&
+      var.pool_manager.segments_low < var.pool_manager.segments_high
+    )
+    error_message = "Use segments_target <= segments_low < segments_high."
   }
 }

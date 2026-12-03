@@ -8,7 +8,7 @@ use super::{Schedule, expect, one, within};
 use crate::{
     next::{
         CellId, Durability, Epoch, Genesis, GenesisSpec, Journal, JournalError::*, JournalId,
-        KeyDigest, Limits, Lsn, Mode, PoolId, Result, Scope, StreamId, Tenure,
+        KeyDigest, Limits, Lsn, Mode, Placement, PoolId, Result, Scope, StreamId, Tenure,
     },
     spec::{Mut, Obs, Session, Value},
     timer::Sleep,
@@ -30,18 +30,31 @@ pub const LIMITS: Limits = Limits {
     quota_bytes: 16,
 };
 
-/// A fixture genesis: one cell and pool for both scopes, the given nonce.
-pub fn fixture_genesis(nonce: u128, limits: Limits) -> Genesis {
-    let scope = Scope {
+/// The fixtures' `writer_scope`: the certificate scope of every writer.
+pub fn fixture_scope() -> Scope {
+    Scope {
         cell: CellId::new("cell").expect("valid cell"),
         pool: PoolId::new("pool").expect("valid pool"),
-    };
+    }
+}
+
+/// The fixtures' `reader_scope`: it may read but never write.
+pub fn fixture_reader_scope() -> Scope {
+    Scope {
+        cell: CellId::new("cell").expect("valid cell"),
+        pool: PoolId::new("readers").expect("valid pool"),
+    }
+}
+
+/// A fixture genesis on journal 1: writers in `fixture_scope`, readers in
+/// `fixture_reader_scope`, the given nonce and limits.
+pub fn fixture_genesis(nonce: u128, limits: Limits) -> Genesis {
     Genesis::new(
         JournalId(1),
         GenesisSpec {
             nonce,
-            writer_scope: scope.clone(),
-            reader_scope: scope,
+            writer_scope: fixture_scope(),
+            reader_scope: fixture_reader_scope(),
             quota_bytes: limits.quota_bytes,
             quiet_ms: crate::spec::REFERENCE_QUIET_MS,
             max_record_bytes: u32::try_from(limits.max_record_bytes).unwrap_or(u32::MAX),
@@ -58,8 +71,9 @@ pub fn fixture_key(index: usize) -> KeyDigest {
     key
 }
 
-/// Three writers, a fresh handle from writer 0's identity, and a read-only credential
-/// exposed through a Journal handle to probe authorization.
+/// Three writers in `fixture_scope` with keys `fixture_key(0..3)`, a fresh
+/// handle from writer 0's key, and a node in `fixture_reader_scope` (key
+/// `fixture_key(3)`) exposed through a Journal handle to probe authorization.
 pub struct Clients {
     pub writers: [Arc<dyn Journal>; 3],
     pub restart: Arc<dyn Journal>,
@@ -287,6 +301,8 @@ async fn c3_competing_seal(clients: &Clients, genesis: &impl Fn(u128) -> Genesis
 async fn c4_reseal_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     let genesis = genesis(4);
     let stream = genesis.stream_id();
+    let scope = genesis.spec().writer_scope.clone();
+    let session = |index| session_in(index, &scope);
     let writer = clients.writer(0);
     let recorder = Recorder::default();
     let call = |op: Op| {
@@ -332,7 +348,7 @@ async fn c4_reseal_after_unavailable(clients: &Clients, genesis: &impl Fn(u128) 
     );
     let view = writer.head(stream, Mode::Linearizable).await.unwrap();
     assert!(view.mine, "C4 re-seal fenced its own session");
-    recorder.check("C4 lost reply", LIMITS);
+    recorder.check("C4 lost reply");
 }
 
 async fn c5_handoff_exactness(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
@@ -489,6 +505,24 @@ async fn c7_move_during_append<Move: Future<Output = Result<()>>>(
             vec![(Lsn(3), Bytes::from_static(b"c"))],
         );
     }
+    // A caller-driven placement change continues the virtual log in place.
+    // The fixture keeps the journal and scopes, so any deployment can serve it.
+    let root = genesis(8);
+    let to = Placement {
+        journal: root.journal(),
+        writer_scope: root.spec().writer_scope.clone(),
+        reader_scope: root.spec().reader_scope.clone(),
+    };
+    expect(
+        "C7 extend returns the boundary",
+        writer.extend(moving, Epoch(1), to).await,
+        Ok(Lsn(3)),
+    );
+    expect(
+        "C7 extend keeps positions",
+        writer.append(moving, Epoch(1), Lsn(4), one(b"d")).await,
+        Ok(Lsn(4)),
+    );
 }
 
 async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
@@ -537,6 +571,27 @@ async fn access(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
         "reader cannot mutate",
         reader.end(stream, Epoch(1), Lsn(0)).await,
         Err(Unauthorized),
+    );
+    expect(
+        "reader cannot extend",
+        reader
+            .extend(
+                stream,
+                Epoch(1),
+                Placement {
+                    journal: genesis(9).journal(),
+                    writer_scope: genesis(9).spec().reader_scope.clone(),
+                    reader_scope: genesis(9).spec().reader_scope.clone(),
+                },
+            )
+            .await,
+        Err(Unauthorized),
+    );
+    let v = reader.head(stream, Mode::Linearizable).await.unwrap();
+    let mine = writer.head(stream, Mode::Linearizable).await.unwrap();
+    assert!(
+        v.writer.is_some() && v.writer == mine.writer,
+        "tenure key: {v:?} {mine:?}"
     );
     let v = writer.head(stream, Mode::Linearizable).await.unwrap();
     assert!(v.mine, "writer confirmation: {v:?}");
@@ -626,10 +681,19 @@ async fn size_and_quota(clients: &Clients, genesis: &impl Fn(u128) -> Genesis) {
     );
 }
 
-fn session(index: usize) -> Session {
+/// The history label of writer `index`'s session in the fixture scope.
+pub(crate) fn session(index: usize) -> Session {
+    session_in(index, &fixture_scope())
+}
+
+/// The history label of writer `index`'s session: writers hold certificates
+/// in the genesis's `writer_scope`. The key is a label: the checker requires
+/// a Writer view to name a key but does not compare it with the label.
+fn session_in(index: usize, scope: &Scope) -> Session {
     Session {
         proposal: index as u128 + 1,
-        may_write: true,
+        key: fixture_key(index),
+        scope: scope.clone(),
     }
 }
 
@@ -637,6 +701,7 @@ async fn round(
     clients: &Clients,
     recorder: &Recorder,
     stream: StreamId,
+    scope: &Scope,
     operations: impl IntoIterator<Item = (usize, Op)>,
     schedule: &mut Schedule,
 ) -> Vec<Result<Value>> {
@@ -644,7 +709,7 @@ async fn round(
     for (client, op) in operations {
         let event = recorder.begin();
         let future = op.call(clients.writer(client), stream);
-        pending.push((event, session(client), op, future, None));
+        pending.push((event, session_in(client, scope), op, future, None));
     }
     let mut order: Vec<_> = (0..pending.len()).collect();
     poll_fn(|cx| {
@@ -657,7 +722,7 @@ async fn round(
                 recorder.finish(
                     stream,
                     *event,
-                    *session,
+                    session.clone(),
                     Tenure::Writer,
                     op.clone(),
                     value.clone(),
@@ -681,6 +746,8 @@ async fn round(
 async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64) {
     let genesis = genesis(100 + u128::from(seed));
     let stream = genesis.stream_id();
+    let scope = genesis.spec().writer_scope.clone();
+    let session = |index| session_in(index, &scope);
     let recorder = Recorder::default();
     let mut schedule = Schedule(seed);
     let mut owner = 0;
@@ -725,6 +792,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
             clients,
             &recorder,
             stream,
+            &scope,
             [
                 (first, Mut::Seal(epoch, crate::next::Guard::None).into()),
                 (second, Mut::Seal(epoch, crate::next::Guard::None).into()),
@@ -771,6 +839,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
             clients,
             &recorder,
             stream,
+            &scope,
             [
                 (owner, Mut::Append(epoch, next, batch).into()),
                 (owner, Mut::Append(epoch, next, retry).into()),
@@ -791,6 +860,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
         clients,
         &recorder,
         stream,
+        &scope,
         [
             (1, Obs::Head(Mode::Acknowledged).into()),
             (2, Obs::Read(head, 2).into()),
@@ -798,7 +868,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
         &mut schedule,
     )
     .await;
-    recorder.check(&format!("seeded next conformance ({seed})"), LIMITS);
+    recorder.check(&format!("seeded next conformance ({seed})"));
 }
 
 #[cfg(test)]

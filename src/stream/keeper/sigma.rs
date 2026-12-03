@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 #[cfg(not(verus_keep_ghost))]
-use crate::stream::wire::StreamId;
+use journal_history::StreamId;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -87,24 +87,30 @@ mod keeper_kernel {
     use journal_history::{
         Digest, LinkIndex, Lsn,
         attest::Leaf,
-        kernel::{
-            Entry, Genesis,
-            authority::{cut_of, gov},
-        },
+        kernel::{Entry, Genesis, Link},
     };
 
     use crate::stream::keeper::{
         chain::authenticated::Chain,
         kernel::{Delta, Life, LogEntry, LogView, Record},
         ledger::LeafFill,
-        life::Image,
+        life::{Forgotten, Image},
         plan::ledger_complete,
     };
-    use crate::stream::{codec::invalid, kwire::Certified, wire::KeeperId};
+    use crate::stream::kwire::Certified;
+    use journal_history::KeeperId;
     use std::{cell::RefCell, io};
 
     pub(in crate::stream::keeper) type StoredEntry = Entry<Record<Bytes>>;
     pub(in crate::stream::keeper) type Images = HashMap<StreamId, Image>;
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    /// A forgotten record: committed, trimmed and confirmed in the archive.
+    /// Kernel steps never read leaves below the floor (X20).
+    static FORGOTTEN_RECORD: Record<Bytes> = Record::Leaf([0; 32]);
 
     pub(in crate::stream::keeper) struct PackView<'a> {
         image: &'a Image,
@@ -121,18 +127,33 @@ mod keeper_kernel {
         type Payload = Bytes;
 
         fn len(&self) -> u64 {
-            self.image.entries.len() as u64
+            self.image.forgotten.entries + self.image.entries.len() as u64
         }
 
         fn entry_at(&self, index: u64) -> Option<LogEntry<'_, Bytes>> {
-            self.image.entries.as_slice().entry_at(index)
+            let forgotten = &self.image.forgotten;
+            if index < forgotten.entries {
+                return Some(
+                    match forgotten
+                        .links
+                        .binary_search_by_key(&index, |(at, _)| *at)
+                    {
+                        Ok(found) => LogEntry::Link(&forgotten.links[found].1),
+                        Err(_) => LogEntry::Record(&FORGOTTEN_RECORD),
+                    },
+                );
+            }
+            self.image
+                .entries
+                .as_slice()
+                .entry_at(index - forgotten.entries)
         }
 
         fn same_payload(&self, index: u64, bytes: &[u8]) -> bool {
-            let Some(index) = usize::try_from(index).ok() else {
+            let Some(local) = self.image.local(index) else {
                 return false;
             };
-            match self.image.payload(index) {
+            match self.image.payload(local) {
                 Ok(Some(old)) => old.as_ref() == bytes,
                 Ok(None) => false,
                 Err(error) => {
@@ -140,6 +161,10 @@ mod keeper_kernel {
                     false
                 }
             }
+        }
+
+        fn forgotten(&self) -> u64 {
+            self.image.forgotten.entries
         }
     }
 
@@ -151,6 +176,15 @@ mod keeper_kernel {
             }
         }
 
+        /// The local index of segment entry `index`, if it is retained.
+        pub fn local(&self, index: u64) -> Option<usize> {
+            index
+                .checked_sub(self.forgotten.entries)
+                .and_then(|local| usize::try_from(local).ok())
+                .filter(|local| *local < self.entries.len())
+        }
+
+        /// Retained payload at local index `index`.
         pub fn payload(&self, index: usize) -> io::Result<Option<Bytes>> {
             let expected = match self.entries.get(index) {
                 Some(Entry::Record(Record::Payload(payload))) => Some(payload),
@@ -172,24 +206,55 @@ mod keeper_kernel {
         pub fn genesis(&self) -> Option<&Genesis> {
             match &self.meta {
                 Life::Live(state) => Some(&state.genesis),
-                Life::Departed(_) => self.store.departed_genesis.as_ref(),
                 Life::Absent | Life::Gone => None,
             }
         }
 
+        /// The retained part of the committed prefix: segment entries
+        /// `forgotten.entries..cut`.
         pub fn committed(&self) -> &[StoredEntry] {
             match &self.meta {
-                Life::Live(state) => &self.entries[..state.cut as usize],
+                Life::Live(state) => {
+                    let end = state.cut.saturating_sub(self.forgotten.entries) as usize;
+                    &self.entries[..end.min(self.entries.len())]
+                }
                 _ => &[],
             }
+        }
+
+        /// Every committed link, the forgotten ones included, in order.
+        pub fn committed_links(&self) -> impl Iterator<Item = &Link> + '_ {
+            self.forgotten.links.iter().map(|(_, link)| link).chain(
+                self.committed().iter().filter_map(|entry| match entry {
+                    Entry::Link(link) => Some(link),
+                    Entry::Record(_) => None,
+                }),
+            )
+        }
+
+        /// Committed records with their virtual positions, from the first
+        /// retained one.
+        pub fn committed_records(&self) -> impl Iterator<Item = (Lsn, usize, &Record<Bytes>)> + '_ {
+            let first = self.first_position().0;
+            self.committed()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match entry {
+                    Entry::Record(record) => Some((index, record)),
+                    Entry::Link(_) => None,
+                })
+                .zip(first + 1..)
+                .map(|((index, record), at)| (Lsn(at), index, record))
         }
 
         pub fn ensemble(&self) -> Vec<KeeperId> {
             let Life::Live(state) = &self.meta else {
                 return Vec::new();
             };
-            gov(&state.genesis, &self.entries, state.cut)
-                .into_iter()
+            state
+                .genesis
+                .members
+                .iter()
                 .map(|(member, _)| member.keeper)
                 .collect()
         }
@@ -199,11 +264,8 @@ mod keeper_kernel {
                 return Err(invalid("copy has no committed log"));
             };
             let (head, cutting_link) = self.committed_cut();
-            let links = self.committed().iter().filter_map(|entry| match entry {
-                Entry::Link(link) => Some(link),
-                Entry::Record(_) => None,
-            });
-            Chain::new(&state.genesis, links, head, cutting_link).map_err(io::Error::other)
+            Chain::new(&state.genesis, self.committed_links(), head, cutting_link)
+                .map_err(io::Error::other)
         }
 
         pub fn apply(
@@ -213,14 +275,13 @@ mod keeper_kernel {
         ) -> io::Result<()> {
             match delta {
                 Delta::None => return Ok(()),
-                Delta::Join(state) => self.meta = Life::Live(state),
-                Delta::Depart { chain, .. } => {
-                    self.store.departed_genesis = self.genesis().cloned();
-                    self.meta = Life::Departed(chain);
-                    self.entries.clear();
-                    self.packed.clear();
+                Delta::Join(state) => {
+                    self.meta = Life::Live(state);
+                    self.forgotten = Forgotten::default();
                 }
                 delta => {
+                    let first = self.first_position().0;
+                    let forgotten_entries = self.forgotten.entries;
                     let Life::Live(state) = &mut self.meta else {
                         unreachable!("kernel mutation requires a live copy")
                     };
@@ -233,17 +294,23 @@ mod keeper_kernel {
                             cut,
                             floor,
                         } => {
-                            self.entries.truncate(start as usize);
+                            // A forgotten prefix is committed: an Accept never
+                            // rewrites it.
+                            let local = start
+                                .checked_sub(forgotten_entries)
+                                .ok_or_else(|| invalid("LKKEEP06 Accept below the forgotten prefix"))?
+                                as usize;
+                            self.entries.truncate(local);
                             self.entries.extend(entries);
-                            self.packed.truncate(start as usize);
+                            self.packed.truncate(local);
                             state.synced = synced;
                             state.cut = cut;
                             state.floor = floor;
                         }
                         Delta::Trim { floor } => state.floor = floor,
-                        _ => unreachable!("handled above"),
+                        Delta::None | Delta::Join(_) => unreachable!("handled above"),
                     };
-                    let mut at = 0;
+                    let mut at = first;
                     for (index, entry) in self.entries.iter_mut().enumerate() {
                         if let Entry::Record(record) = entry {
                             at += 1;
@@ -267,6 +334,61 @@ mod keeper_kernel {
             Ok(())
         }
 
+        /// `forget_leaves(s, through)`: drop the retained prefix of records at
+        /// or below virtual position `through`, keeping links and the
+        /// frontier. Admissibility was checked by the kernel before logging.
+        pub fn forget_leaves(&mut self, through: Lsn) -> io::Result<()> {
+            let Life::Live(state) = &self.meta else {
+                return Err(invalid("LKKEEP06 forget on a copy that is not live"));
+            };
+            let cut_local = state.cut.saturating_sub(self.forgotten.entries) as usize;
+            let mut at = self.first_position().0;
+            let mut drop = 0;
+            let mut frontier = self.forgotten.frontier.clone();
+            let mut records = self.forgotten.records;
+            let mut links = Vec::new();
+            for (index, entry) in self.entries[..cut_local.min(self.entries.len())]
+                .iter()
+                .enumerate()
+            {
+                match entry {
+                    Entry::Record(record) => {
+                        if at + 1 > through.0 {
+                            break;
+                        }
+                        at += 1;
+                        records += 1;
+                        frontier.push(
+                            Leaf {
+                                payload_sha256: record_leaf(record),
+                            }
+                            .hash(),
+                        );
+                    }
+                    Entry::Link(link) => {
+                        links.push((self.forgotten.entries + index as u64, link.clone()));
+                    }
+                }
+                drop = index + 1;
+            }
+            // Links after the last dropped record stay in `entries`.
+            while let Some((index, _)) = links.last() {
+                if (*index - self.forgotten.entries) as usize >= drop {
+                    links.pop();
+                } else {
+                    break;
+                }
+            }
+            self.entries.drain(..drop);
+            let packed = drop.min(self.packed.len());
+            self.packed.drain(..packed);
+            self.forgotten.entries += drop as u64;
+            self.forgotten.records = records;
+            self.forgotten.links.extend(links);
+            self.forgotten.frontier = frontier;
+            Ok(())
+        }
+
         /// Extend the derived ledger when the committed cut grows. A later trim
         /// can run from the reserve without writing a leaf for every removed record.
         pub fn prepare_leaves(
@@ -277,6 +399,7 @@ mod keeper_kernel {
             let Life::Live(state) = &self.meta else {
                 return Ok(None);
             };
+            let base = state.genesis.base.0;
             let (start, entries, cut, floor) = match delta {
                 Delta::Accept {
                     start,
@@ -284,7 +407,7 @@ mod keeper_kernel {
                     cut,
                     floor,
                     ..
-                } => (*start as usize, entries.as_slice(), *cut, *floor),
+                } => (*start, entries.as_slice(), *cut, *floor),
                 Delta::Trim { floor } => {
                     let head = self.committed_cut().0;
                     return if ledger_complete(head.0 + 1, floor.0) {
@@ -295,14 +418,17 @@ mod keeper_kernel {
                 }
                 _ => return Ok(None),
             };
+            let local_start = start.saturating_sub(self.forgotten.entries) as usize;
             let head = self.committed_cut().0.0;
             let mut position = head + 1;
             let mut values = Vec::new();
-            for entry in self.entries[..start]
+            let skip = state.cut.saturating_sub(self.forgotten.entries) as usize;
+            let take = cut.saturating_sub(self.forgotten.entries) as usize;
+            for entry in self.entries[..local_start.min(self.entries.len())]
                 .iter()
                 .chain(entries)
-                .take(cut as usize)
-                .skip(state.cut as usize)
+                .take(take)
+                .skip(skip)
             {
                 if let Entry::Record(record) = entry {
                     values.push(record_leaf(record));
@@ -315,13 +441,16 @@ mod keeper_kernel {
             if values.is_empty() {
                 return Ok(None);
             }
+            // The ledger numbers leaves per segment tree, from 1.
             Ok(Some(LeafFill {
                 stream,
-                previous: head,
+                forgotten: self.forgotten.records,
+                previous: head - base,
                 values,
             }))
         }
 
+        /// Retained committed leaves, after the forgotten prefix.
         pub fn retained_leaves(&self) -> impl Iterator<Item = Digest> + '_ {
             self.committed().iter().filter_map(|entry| match entry {
                 Entry::Record(record) => Some(record_leaf(record)),
@@ -333,7 +462,7 @@ mod keeper_kernel {
             let Life::Live(state) = &self.meta else {
                 return true;
             };
-            let mut position = 1;
+            let mut position = self.first_position().0 + 1;
             for entry in &self.entries {
                 if let Entry::Record(record) = entry {
                     if !record_material_present(
@@ -349,9 +478,17 @@ mod keeper_kernel {
             ledger_complete(position, state.floor.0)
         }
 
+        /// The committed virtual head and committed link count.
         pub fn committed_cut(&self) -> (Lsn, LinkIndex) {
-            let entries = self.committed();
-            cut_of(entries, entries.len() as u64)
+            let mut head = self.first_position().0;
+            let mut links = self.forgotten.links.len() as u64;
+            for entry in self.committed() {
+                match entry {
+                    Entry::Record(_) => head += 1,
+                    Entry::Link(_) => links += 1,
+                }
+            }
+            (Lsn(head), LinkIndex(links))
         }
     }
 

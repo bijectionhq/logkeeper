@@ -224,13 +224,13 @@ pub(crate) use machine::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod machine {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap};
 
     use journal_history::{
-        KeeperId, LinkIndex, Lsn,
+        KeeperId, LinkIndex, Lsn, StreamId,
         kernel::{
-            Ballot, Ensemble, Entry, Genesis, Guard, Link, LinkKind, Tenure,
-            authority::{Prefix, named_ensembles, rank},
+            Ballot, Entry, Genesis, Guard, Link, LinkKind, Tenure,
+            authority::{Prefix, rank},
         },
     };
 
@@ -247,32 +247,40 @@ mod machine {
         seal_link, seal_route, winner_index,
     };
 
-    /// Projection of the verified authority that the shell starts from.
+    /// One segment as the shell knows it: its genesis (self-certifying by its
+    /// id) and the links it already knows committed there, possibly none.
     #[derive(Clone)]
     pub(crate) struct Known {
         pub(crate) genesis: Genesis,
+        pub(crate) id: StreamId,
         pub(crate) links: Vec<Link>,
     }
 
     impl Known {
-        pub(crate) fn ensembles<'a>(
-            &self,
-            suffixes: impl IntoIterator<Item = &'a [Link]>,
-        ) -> Vec<Ensemble> {
-            let mut required = named_ensembles(&self.genesis, &self.links, suffixes);
-            let mut seen = HashSet::new();
-            required.retain(|ensemble| seen.insert(ensemble.clone()));
-            required
+        pub(crate) fn new(genesis: Genesis, id: StreamId) -> Self {
+            Self {
+                genesis,
+                id,
+                links: Vec::new(),
+            }
+        }
+
+        pub(crate) fn base(&self) -> Lsn {
+            self.genesis.base
         }
 
         pub(crate) fn after_link(&self) -> LinkIndex {
             LinkIndex(self.links.len() as u64)
         }
 
+        /// The entry index just after the last known committed link.
         pub(crate) fn cut(&self) -> u64 {
-            self.links
-                .last()
-                .map_or(0, |link| link.at.0.saturating_add(self.links.len() as u64))
+            self.links.last().map_or(0, |link| {
+                link.at
+                    .0
+                    .saturating_sub(self.genesis.base.0)
+                    .saturating_add(self.links.len() as u64)
+            })
         }
 
         pub(crate) fn excluding_seal(&self, requested: Ballot) -> Option<(u64, Tenure)> {
@@ -288,9 +296,6 @@ mod machine {
             })
         }
 
-        fn excludes_ballot(&self, requested: Ballot) -> bool {
-            self.excluding_seal(requested).is_some()
-        }
     }
 
     /// Reply and expiry events belong to the keeper's currently outstanding
@@ -304,7 +309,10 @@ mod machine {
 
     /// Actions for the driver to execute after a machine transition.
     pub(crate) enum Effects<P, O> {
+        /// Requests to the machine's own segment.
         Send(Vec<(KeeperId, KRequest<P>)>),
+        /// Requests to another segment of the same log (an extend's successor).
+        SendTo(StreamId, Vec<(KeeperId, KRequest<P>)>),
         Resolve(O),
         Locate,
         Retry,
@@ -315,13 +323,15 @@ mod machine {
             holder: Holder<P>,
             head: Lsn,
             floor: Lsn,
-            ensemble: Ensemble,
             ended: Option<Lsn>,
+            /// The adopted log ends with a committed `Extend{next}`: the
+            /// chain seal continues on `next`.
+            extended: Option<Genesis>,
         },
         Refused(Failure),
     }
 
-    /// Per-stream session state. Retiring a ballot is permanent for the session.
+    /// Per-log session state. Retiring a ballot is permanent for the session.
     #[derive(Default)]
     pub(crate) struct RetiredBallots {
         retired: HashMap<Ballot, Option<Ballot>>,
@@ -364,7 +374,6 @@ mod machine {
         offer: Option<Promise>,
         log: Vec<KernelEntry<P>>,
         link_count: usize,
-        suffix: Vec<Link>,
         complete: bool,
     }
 
@@ -376,7 +385,6 @@ mod machine {
                 offer: None,
                 log: Vec::new(),
                 link_count: 0,
-                suffix: Vec::new(),
                 complete: false,
             }
         }
@@ -417,7 +425,7 @@ mod machine {
                         cut,
                         floor,
                     }),
-                ) if cut <= len && floor.0 > 0 => {
+                ) if cut <= len && floor > known.base() => {
                     self.offer = Some(Promise {
                         synced,
                         len,
@@ -435,10 +443,12 @@ mod machine {
                 ) if from == start && !entries.is_empty() && entries.len() as u64 <= max => {
                     for entry in &entries {
                         if let Entry::Link(link) = entry {
-                            match known.links.get(self.link_count) {
-                                Some(expected) if expected != link => return None,
-                                Some(_) => {}
-                                None => self.suffix.push(link.clone()),
+                            if known
+                                .links
+                                .get(self.link_count)
+                                .is_some_and(|expected| expected != link)
+                            {
+                                return None;
                             }
                             self.link_count += 1;
                         }
@@ -472,13 +482,15 @@ mod machine {
 
     type Output<P> = Effects<P, SealOutcome<P>>;
 
+    /// The single-segment seal: promise a majority of the segment's fixed
+    /// ensemble, fetch, adopt the highest-ranked copy, append `Seal(b)` and
+    /// install it. A chain seal composes it per segment (`chain.rs`).
     pub(crate) struct Seal<P> {
         known: Known,
         ballot: Ballot,
         guard: Guard,
         leaf_of: LeafOf<P>,
         lanes: BTreeMap<KeeperId, Lane<P>>,
-        discoveries: Vec<Vec<Link>>,
         holder: Option<Holder<P>>,
         active: bool,
         accept_sent: bool,
@@ -493,7 +505,6 @@ mod machine {
                 guard,
                 leaf_of,
                 lanes: BTreeMap::new(),
-                discoveries: Vec::new(),
                 holder: None,
                 active: false,
                 accept_sent: false,
@@ -522,28 +533,15 @@ mod machine {
             let mut sends = Vec::new();
             match event {
                 RoundEvent::Start => {
-                    self.lanes.retain(|_, lane| {
-                        let keep = lane.complete || lane.flight.is_some();
-                        if !keep
-                            && !lane.suffix.is_empty()
-                            && !self.discoveries.contains(&lane.suffix)
-                        {
-                            self.discoveries.push(std::mem::take(&mut lane.suffix));
-                        }
-                        keep
-                    });
+                    self.lanes
+                        .retain(|_, lane| lane.complete || lane.flight.is_some());
                 }
                 RoundEvent::Reply(keeper, reply) => self.receive(keeper, Some(reply), &mut sends),
                 RoundEvent::Expired(keeper) => self.receive(keeper, None, &mut sends),
                 RoundEvent::Timer => {}
             }
-            let required = self.known.ensembles(
-                self.discoveries
-                    .iter()
-                    .map(Vec::as_slice)
-                    .chain(self.lanes.values().map(|lane| lane.suffix.as_slice())),
-            );
-            for (member, _) in required.iter().flatten() {
+            let ensemble = self.known.genesis.members.clone();
+            for (member, _) in &ensemble {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     self.lanes.entry(member.keeper)
                 {
@@ -566,25 +564,20 @@ mod machine {
             if self.lanes.values().any(|lane| lane.flight.is_some()) {
                 return Vec::new();
             }
-            let votes: Vec<_> = required
-                .iter()
-                .map(|ensemble| {
-                    has_majority(ensemble, |keeper| {
-                        self.lanes.get(&keeper).is_some_and(|lane| lane.complete)
-                    })
-                })
-                .collect();
-            if required.is_empty() {
+            if ensemble.is_empty() {
                 return self.refuse(Failure::Unavailable);
             }
-            if required.iter().any(|ensemble| {
-                missing_majority(ensemble, |keeper| {
-                    self.lanes.get(&keeper).and_then(|lane| lane.vote)
-                })
+            if missing_majority(&ensemble, |keeper| {
+                self.lanes.get(&keeper).and_then(|lane| lane.vote)
             }) {
+                // The segment is forgotten or below a create floor here:
+                // the walker tries the next hint source.
                 self.done = true;
                 return vec![Effects::Locate];
             }
+            let quorate = has_majority(&ensemble, |keeper| {
+                self.lanes.get(&keeper).is_some_and(|lane| lane.complete)
+            });
             let candidates: Vec<_> = self
                 .lanes
                 .values()
@@ -597,31 +590,23 @@ mod machine {
                 })
                 .collect();
             let winner = winner_index(&candidates).map(|index| candidates[index].1);
-            if phase_next(promises_cover(&votes), winner.is_some()) == ElectionPhase::Install {
+            if phase_next(promises_cover(&[quorate]), winner.is_some()) == ElectionPhase::Install {
                 let winner = winner.unwrap();
                 self.holder = self.adopt(winner);
                 if self.holder.is_some() {
                     return self.installation(RoundEvent::Start);
                 }
             }
-            let failure = required
-                .iter()
-                .map(|ensemble| {
-                    blocked(
-                        ensemble,
-                        self.ballot,
-                        |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
-                        false,
-                        false,
-                        false,
-                    )
-                })
-                .find(|result| *result != Failure::Unavailable)
-                .unwrap_or(Failure::Unavailable);
-            if matches!(failure, Failure::Fenced(_)) && !self.known.excludes_ballot(self.ballot) {
-                self.done = true;
-                return vec![Effects::Locate];
-            }
+            let failure = blocked(
+                &ensemble,
+                self.ballot,
+                |keeper| self.lanes.get(&keeper).and_then(|lane| lane.vote),
+                false,
+                false,
+                false,
+            );
+            // A fence without a known excluding seal is confirmed by the shell
+            // through observation before it reaches the caller.
             self.refuse(failure)
         }
 
@@ -660,15 +645,16 @@ mod machine {
                         cut.max(witnessed_cut(&seed, &lane.log, promise.cut, self.leaf_of))
                     }
                 });
+            let first = Lsn(self.known.base().0.checked_add(1)?);
             let floor = copies
                 .clone()
                 .map(|(_, _, promise)| promise.floor)
                 .max()
-                .unwrap_or(Lsn(1));
+                .unwrap_or(first);
             if inherited > seed.len() as u64 {
                 return None;
             }
-            let mut prefix = Prefix::from_genesis(&self.known.genesis);
+            let mut prefix = Prefix::from_genesis(&self.known.genesis, self.known.id);
             let mut verified = self.known.links.iter();
             for entry in &seed {
                 let valid = match entry {
@@ -687,6 +673,8 @@ mod machine {
             if verified.next().is_some() {
                 return None;
             }
+            // After an adopted terminal only a Seal at the same position is
+            // valid: the chain seal commits the terminal with this adoption.
             let seal = seal_link(prefix.head, self.ballot);
             if prefix.push_link(&seal) {
                 append_seal(&mut seed, seal);
@@ -698,6 +686,7 @@ mod machine {
             let inherited = inherited.min(seed.len() as u64 - 1);
             Holder::install(
                 self.known.genesis.clone(),
+                self.known.id,
                 self.ballot,
                 self.guard,
                 seed,
@@ -726,15 +715,15 @@ mod machine {
                 let holder = self.holder.take().unwrap();
                 let head = holder.published_head();
                 let floor = holder.floor();
-                let ensemble = holder.ensemble().clone();
                 let ended = holder.committed_end();
+                let extended = holder.committed_extend().cloned();
                 self.done = true;
                 output.push(Effects::Resolve(SealOutcome::Sealed {
                     holder,
                     head,
                     floor,
-                    ensemble,
                     ended,
+                    extended,
                 }));
             } else if self.active && !holder.has_pending_send() {
                 let failure = holder.installation_refusal();
@@ -777,41 +766,42 @@ mod machine {
     }
 }
 
+/// Fixtures shared by the proposer's and the keeper simulation's tests.
 #[cfg(test)]
 pub(crate) mod machine_tests {
-    use std::collections::{BTreeMap, VecDeque};
-
     use journal_history::{
         JournalId, KeeperId, Lsn,
-        kernel::{Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, Tenure},
-    };
-
-    use crate::stream::{
-        keeper::kernel::{
-            Ctx, Delta, IdentityClass, JoinRole, KReply, KRequest, Life, Record, step,
-        },
-        proposer::{
-            holder::{Holder, HolderEvent, HolderOutcome, KernelEntry, Success},
-            outcome::Failure,
+        kernel::{
+            Ballot, CellId, DATA_VOTERS, Durability, Genesis, Member, Params, PoolId, Scope,
+            Tenure,
         },
     };
 
-    use super::{Effects, Known, RetiredBallots, RoundEvent, Seal, SealOutcome, SealRoute};
+    pub(crate) fn scope() -> Scope {
+        Scope {
+            cell: CellId::new("cell-a").expect("a valid cell"),
+            pool: PoolId::new("pool-a").expect("a valid pool"),
+        }
+    }
 
     pub(crate) fn genesis() -> Genesis {
         Genesis {
             journal: JournalId(1),
-            creator: [4; 32],
             nonce: 1,
             roster_at: Lsn(0),
             params: Params {
-                n: 3,
+                n: DATA_VOTERS,
                 quiet_ms: 10_000,
                 quota_bytes: 4096,
                 max_record_bytes: 128,
                 max_batch_bytes: 256,
             },
             members: (1..=3).map(member).collect(),
+            base: Lsn(0),
+            prev: None,
+            writer_scope: scope(),
+            reader_scope: scope(),
+            durability: Durability::Quorum,
         }
     }
 
@@ -832,738 +822,5 @@ pub(crate) mod machine_tests {
             proposal: epoch as u128 + 9,
             tenure: Tenure::Writer,
         }
-    }
-
-    type Payload = Vec<u8>;
-
-    struct Keepers {
-        copies: BTreeMap<KeeperId, (Life, Vec<KernelEntry<Payload>>)>,
-    }
-
-    impl Keepers {
-        fn create(genesis: &Genesis) -> Self {
-            let mut keepers = Self {
-                copies: BTreeMap::new(),
-            };
-            for (member, _) in &genesis.members {
-                assert_eq!(
-                    keepers.reply(
-                        member.keeper,
-                        KRequest::Join {
-                            genesis: genesis.clone(),
-                            role: JoinRole::Create
-                        }
-                    ),
-                    KReply::Joined
-                );
-            }
-            keepers
-        }
-
-        fn reply(&mut self, keeper: KeeperId, request: KRequest<Payload>) -> KReply<Payload> {
-            let (life, log) = self
-                .copies
-                .entry(keeper)
-                .or_insert((Life::Absent, Vec::new()));
-            let (delta, reply, _) = step(
-                life,
-                log.as_slice(),
-                request,
-                Ctx {
-                    identity: [4; 32],
-                    class: IdentityClass::Writer,
-                    keeper,
-                    key: [keeper.0 as u8; 32],
-                    idle_ms: 10_000,
-                    below_reserve: false,
-                },
-            );
-            match delta {
-                Delta::None => {}
-                Delta::Join(state) => *life = Life::Live(state),
-                Delta::Promise(ballot) => {
-                    let Life::Live(state) = life else {
-                        unreachable!()
-                    };
-                    state.promised = Some(ballot);
-                }
-                Delta::Accept {
-                    start,
-                    entries,
-                    synced,
-                    cut,
-                    floor,
-                } => {
-                    let Life::Live(state) = life else {
-                        unreachable!()
-                    };
-                    log.truncate(start as usize);
-                    log.extend(entries);
-                    state.synced = synced;
-                    state.cut = cut;
-                    state.floor = floor;
-                }
-                Delta::Trim { floor } => {
-                    let Life::Live(state) = life else {
-                        unreachable!()
-                    };
-                    state.floor = floor;
-                }
-                Delta::Depart { chain, .. } => *life = Life::Departed(chain),
-            }
-            reply
-        }
-    }
-
-    fn opened() -> (Keepers, Holder<Payload>) {
-        open_with_missing(None)
-    }
-
-    fn open_with_missing(missing: Option<KeeperId>) -> (Keepers, Holder<Payload>) {
-        let genesis = genesis();
-        let mut keepers = Keepers::create(&genesis);
-        let holder = install(
-            &mut keepers,
-            Known {
-                genesis,
-                links: Vec::new(),
-            },
-            ballot(1),
-            missing,
-        );
-        assert_eq!(
-            (
-                holder.published_head(),
-                holder.floor(),
-                holder.committed_end()
-            ),
-            (Lsn(0), Lsn(1), None)
-        );
-        (keepers, holder)
-    }
-
-    fn install(
-        keepers: &mut Keepers,
-        known: Known,
-        ballot: Ballot,
-        missing: Option<KeeperId>,
-    ) -> Holder<Payload> {
-        let mut seal = Seal::new(known, ballot, Guard::None, |bytes: &Payload| [bytes[0]; 32]);
-        let mut outbound = VecDeque::new();
-        let mut installed = None;
-        let mut effects = seal.advance(RoundEvent::Start);
-        let mut accept_count = 0;
-        for _ in 0..50 {
-            for effect in effects.drain(..) {
-                match effect {
-                    Effects::Send(requests) => outbound.extend(requests),
-                    Effects::Resolve(SealOutcome::Sealed {
-                        holder,
-                        head,
-                        floor,
-                        ended,
-                        ensemble,
-                    }) => {
-                        assert_eq!(
-                            (head, floor, ended),
-                            (
-                                holder.published_head(),
-                                holder.floor(),
-                                holder.committed_end()
-                            )
-                        );
-                        assert_eq!(&ensemble, holder.ensemble());
-                        installed = Some(holder);
-                    }
-                    _ => panic!("seal should install"),
-                }
-            }
-            if installed.is_some() {
-                break;
-            }
-            let (keeper, request) = outbound.pop_front().unwrap();
-            if matches!(request, KRequest::Accept { .. }) {
-                accept_count += 1;
-            }
-            let event = if missing == Some(keeper) {
-                RoundEvent::Expired(keeper)
-            } else {
-                RoundEvent::Reply(keeper, keepers.reply(keeper, request))
-            };
-            effects = seal.advance(event);
-        }
-        assert!(accept_count >= 4);
-        let mut holder = installed.unwrap();
-        while let Some((keeper, request)) = outbound.pop_front() {
-            for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                keeper,
-                keepers.reply(keeper, request),
-            ))) {
-                if let Effects::Send(requests) = effect {
-                    outbound.extend(requests);
-                }
-            }
-        }
-        holder
-    }
-
-    #[test]
-    fn installs_the_seal_and_reseals_by_publishing_under_the_open_ballot() {
-        let (mut keepers, mut holder) = opened();
-        let active = holder.ballot();
-        let mut outbound = VecDeque::new();
-        let mut retired = RetiredBallots::default();
-        assert_eq!(
-            retired.route(active, Some(holder.ballot())),
-            SealRoute::Publish
-        );
-        for effect in holder.advance(HolderEvent::Publish { ticket: 8 }) {
-            let Effects::Send(requests) = effect else {
-                panic!("the re-seal must publish again")
-            };
-            outbound.extend(requests);
-        }
-        let mut completed = false;
-        while let Some((keeper, request)) = outbound.pop_front() {
-            assert!(
-                matches!(request, KRequest::Accept { b, ref entries, .. } if b == active && entries.is_empty())
-            );
-            for effect in holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                keeper,
-                keepers.reply(keeper, request),
-            ))) {
-                match effect {
-                    Effects::Send(requests) => outbound.extend(requests),
-                    Effects::Resolve(result) => {
-                        assert_eq!(
-                            (result.ticket, result.result),
-                            (8, Ok(Success::Published(Lsn(0))))
-                        );
-                        completed = true;
-                    }
-                    _ => panic!("publication never elects or locates"),
-                }
-            }
-        }
-        assert!(completed);
-        let successor = ballot(2);
-        retired.retire(active, Some(successor));
-        assert_eq!(retired.route(active, None), SealRoute::Retired);
-        assert_eq!(retired.retired_outcome(active), Failure::Fenced(successor));
-    }
-
-    #[test]
-    fn moves_after_a_full_learner_acknowledgement_and_joint_publication() {
-        let (mut keepers, mut holder) = opened();
-        let mut effects = holder.advance(HolderEvent::Submit {
-            ticket: 1,
-            at: Lsn(1),
-            records: vec![vec![31], vec![32]],
-        });
-        let mut pending = VecDeque::new();
-        let mut appended = false;
-        let mut trimmed = false;
-        let mut moved = false;
-        let mut retried = false;
-        let mut learner_ready = false;
-        let mut learner_link_accepted = false;
-        let mut learner_received_floor = false;
-        for _ in 0..50 {
-            for effect in effects.drain(..) {
-                match effect {
-                    Effects::Send(batch) => pending.extend(batch),
-                    Effects::Resolve(HolderOutcome {
-                        ticket: 1,
-                        result: Ok(Success::Appended(Lsn(2))),
-                    }) => appended = true,
-                    Effects::Resolve(HolderOutcome {
-                        ticket: 2,
-                        result: Ok(Success::Moved(_)),
-                    }) => moved = true,
-                    Effects::Resolve(HolderOutcome {
-                        ticket: 3,
-                        result: Ok(Success::Trimmed),
-                    }) => trimmed = true,
-                    Effects::Resolve(HolderOutcome {
-                        ticket: 4,
-                        result: Ok(Success::Appended(Lsn(3))),
-                    }) => retried = true,
-                    _ => panic!("expected a committed change"),
-                }
-            }
-            let Some((keeper, request)) = pending.pop_front() else {
-                if appended && !trimmed {
-                    effects = holder.advance(HolderEvent::Trim {
-                        ticket: 3,
-                        through: Lsn(1),
-                    });
-                    assert!(!effects.is_empty());
-                    continue;
-                }
-                if trimmed && !moved {
-                    effects = holder.advance(HolderEvent::StartMove {
-                        ticket: 2,
-                        slot: 2,
-                        replacement: member(4),
-                        roster_at: Lsn(1),
-                    });
-                    assert!(!effects.is_empty());
-                    continue;
-                }
-                if moved && !retried {
-                    effects = holder.advance(HolderEvent::Submit {
-                        ticket: 4,
-                        at: Lsn(2),
-                        records: vec![vec![32], vec![33]],
-                    });
-                    assert!(!effects.is_empty());
-                    continue;
-                }
-                break;
-            };
-            if matches!(request, KRequest::Promise { .. } | KRequest::Join { .. }) {
-                assert_eq!(keeper, KeeperId(4));
-            }
-            let links = matches!(&request, KRequest::Accept { entries, .. } if entries.iter().any(|entry| {
-                matches!(entry, Entry::Link(Link { kind: LinkKind::Reconfigure { .. }, .. }))
-            }));
-            assert!(!links || learner_ready);
-            assert!(!links || keeper == KeeperId(4) || learner_link_accepted);
-            if keeper == KeeperId(4)
-                && matches!(&request, KRequest::Accept { entries, floor: Lsn(2), .. } if
-                entries.iter().any(|entry| matches!(entry, Entry::Record(Record::Leaf(_)))))
-            {
-                learner_received_floor = true;
-            }
-            if moved && keeper == KeeperId(1) {
-                effects = holder.advance(HolderEvent::Round(RoundEvent::Expired(keeper)));
-                continue;
-            }
-            let reply = keepers.reply(keeper, request);
-            if keeper == KeeperId(4) && matches!(reply, KReply::Accepted { len: 3.. }) {
-                learner_ready = true;
-                learner_link_accepted |= links;
-            }
-            effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)));
-        }
-        assert!(appended && trimmed && learner_ready && learner_link_accepted && moved && retried);
-        assert!(learner_received_floor);
-        assert_eq!(holder.published_head(), Lsn(3));
-        assert_eq!(holder.ensemble()[2], member(4));
-    }
-
-    #[test]
-    fn seal_with_a_named_minority_waits_and_can_retry_the_same_ballot() {
-        let old = ballot(1);
-        let link = Link {
-            epoch: old.epoch,
-            at: Lsn(0),
-            kind: LinkKind::Seal {
-                proposal: old.proposal,
-                tenure: old.tenure,
-            },
-        };
-        let (replacement, zone) = member(4);
-        let change = Link {
-            epoch: old.epoch,
-            at: Lsn(0),
-            kind: LinkKind::Reconfigure {
-                slot: 2,
-                member: replacement,
-                zone,
-                roster_at: Lsn(1),
-            },
-        };
-        let known = Known {
-            genesis: genesis(),
-            links: vec![link.clone()],
-        };
-        let mut seal = Seal::new(known, ballot(2), Guard::None, |_: &Payload| [0; 32]);
-        let promise = |len| KReply::Promised {
-            synced: Some(old),
-            len,
-            cut: 1,
-            floor: Lsn(1),
-        };
-        seal.advance(RoundEvent::Start);
-        seal.advance(RoundEvent::Reply(KeeperId(1), promise(2)));
-        let first = seal.advance(RoundEvent::Reply(
-            KeeperId(1),
-            KReply::Entries {
-                from: 0,
-                entries: vec![Entry::Link(link.clone()), Entry::Link(change.clone())],
-            },
-        ));
-        assert!(
-            matches!(first.as_slice(), [Effects::Send(batch)] if matches!(batch.as_slice(), [(KeeperId(4), KRequest::Promise { .. })]))
-        );
-        seal.advance(RoundEvent::Expired(KeeperId(2)));
-        seal.advance(RoundEvent::Expired(KeeperId(4)));
-        seal.advance(RoundEvent::Reply(KeeperId(3), promise(1)));
-        let refusal = seal.advance(RoundEvent::Reply(
-            KeeperId(3),
-            KReply::Entries {
-                from: 0,
-                entries: vec![Entry::Link(link.clone())],
-            },
-        ));
-        assert!(matches!(
-            refusal.as_slice(),
-            [Effects::Resolve(SealOutcome::Refused(Failure::Unavailable))]
-        ));
-        seal.advance(RoundEvent::Start);
-        seal.advance(RoundEvent::Expired(KeeperId(2)));
-        seal.advance(RoundEvent::Reply(KeeperId(4), promise(2)));
-        let install = seal.advance(RoundEvent::Reply(
-            KeeperId(4),
-            KReply::Entries {
-                from: 0,
-                entries: vec![Entry::Link(link), Entry::Link(change)],
-            },
-        ));
-        assert!(
-            matches!(install.as_slice(), [Effects::Send(batch)] if !batch.is_empty() && batch.iter().all(|(_, req)| matches!(req, KRequest::Accept { .. })))
-        );
-    }
-
-    #[test]
-    fn the_open_ballot_recovers_a_member_that_missed_its_promise() {
-        let returning = KeeperId(3);
-        let (mut keepers, mut holder) = open_with_missing(Some(returning));
-        let active = holder.ballot();
-        assert!(
-            holder
-                .advance(HolderEvent::Round(RoundEvent::Timer))
-                .is_empty()
-        );
-        let mut pending = VecDeque::new();
-        let mut effects = holder.advance(HolderEvent::Submit {
-            ticket: 21,
-            at: Lsn(1),
-            records: vec![vec![37]],
-        });
-        let mut renewed = false;
-        for _ in 0..50 {
-            for effect in effects.drain(..) {
-                match effect {
-                    Effects::Send(batch) => pending.extend(batch),
-                    Effects::Resolve(HolderOutcome {
-                        ticket: 21,
-                        result: Ok(Success::Appended(Lsn(1))),
-                    }) => {
-                        assert!(renewed);
-                        return;
-                    }
-                    _ => panic!("the recovered majority should publish"),
-                }
-            }
-            let Some((keeper, request)) = pending.pop_front() else {
-                effects = holder.advance(HolderEvent::Round(RoundEvent::Timer));
-                continue;
-            };
-            if let KRequest::Promise { b, guard } = request {
-                assert_eq!((keeper, b, guard), (returning, active, Guard::None));
-                renewed = true;
-            }
-            let event = if keeper == KeeperId(1) {
-                RoundEvent::Expired(keeper)
-            } else {
-                RoundEvent::Reply(keeper, keepers.reply(keeper, request))
-            };
-            effects = holder.advance(HolderEvent::Round(event));
-        }
-        panic!("the recovered majority did not publish");
-    }
-
-    #[test]
-    fn a_returning_voter_finishes_the_same_interrupted_installation() {
-        resume_installation(0);
-        resume_installation(1);
-    }
-
-    fn resume_installation(fail_at_cut: u64) {
-        let genesis = genesis();
-        let mut keepers = Keepers::create(&genesis);
-        let active = ballot(1);
-        let guard = Guard::Quiet { ms: 1_000 };
-        let mut seal = Seal::new(
-            Known {
-                genesis,
-                links: Vec::new(),
-            },
-            active,
-            guard,
-            |_: &Payload| [0; 32],
-        );
-        let mut effects = seal.advance(RoundEvent::Start);
-        let mut pending = VecDeque::new();
-        let mut unavailable = false;
-        let mut renewed = false;
-        for _ in 0..50 {
-            for effect in effects.drain(..) {
-                match effect {
-                    Effects::Send(batch) => pending.extend(batch),
-                    Effects::Resolve(SealOutcome::Refused(Failure::Unavailable)) => {
-                        assert!(!unavailable);
-                        unavailable = true;
-                    }
-                    Effects::Resolve(SealOutcome::Sealed { holder, .. }) => {
-                        assert!(unavailable && renewed);
-                        assert_eq!(holder.ballot(), active);
-                        return;
-                    }
-                    _ => panic!("the installed seed should now get published"),
-                }
-            }
-            let Some((keeper, request)) = pending.pop_front() else {
-                assert!(unavailable);
-                effects = seal.advance(RoundEvent::Start);
-                continue;
-            };
-            if unavailable {
-                match &request {
-                    KRequest::Promise { b, guard: seen } => {
-                        assert_eq!((keeper, *b, *seen), (KeeperId(3), active, guard));
-                        renewed = true;
-                    }
-                    KRequest::Accept { b, .. } => assert_eq!(*b, active),
-                    _ => panic!("an installation retry keeps its elected history"),
-                }
-            }
-            let expired = keeper == KeeperId(3) && !unavailable
-                || keeper == KeeperId(2)
-                    && matches!(request, KRequest::Accept { cut, .. } if cut >= fail_at_cut);
-            let event = if expired {
-                RoundEvent::Expired(keeper)
-            } else {
-                RoundEvent::Reply(keeper, keepers.reply(keeper, request))
-            };
-            effects = seal.advance(event);
-        }
-        panic!("the remaining installation majority did not publish");
-    }
-
-    #[test]
-    fn expired_accept_stays_uncertain_after_a_majority_fences() {
-        let (_, mut holder) = opened();
-        let sends = holder.advance(HolderEvent::Submit {
-            ticket: 19,
-            at: Lsn(1),
-            records: vec![vec![37]],
-        });
-        assert!(matches!(sends.as_slice(), [Effects::Send(batch)] if batch.len() == 3));
-        let fenced = KReply::Fenced {
-            promised: Some(ballot(2)),
-        };
-        for (keeper, reply) in [(KeeperId(2), fenced.clone()), (KeeperId(3), fenced)] {
-            assert!(
-                holder
-                    .advance(HolderEvent::Round(RoundEvent::Reply(keeper, reply)))
-                    .is_empty()
-            );
-        }
-        assert!(
-            holder
-                .advance(HolderEvent::Round(RoundEvent::Expired(KeeperId(1))))
-                .is_empty()
-        );
-        assert!(matches!(
-            holder
-                .advance(HolderEvent::Cancel { ticket: 19 })
-                .as_slice(),
-            [Effects::Resolve(HolderOutcome {
-                ticket: 19,
-                result: Err(Failure::Unavailable)
-            })]
-        ));
-    }
-
-    #[test]
-    fn a_fencing_majority_after_installation_started_is_unavailable() {
-        let known = Known {
-            genesis: genesis(),
-            links: Vec::new(),
-        };
-        let mut seal = Seal::new(known, ballot(1), Guard::None, |_: &Payload| [0; 32]);
-        let promised = KReply::Promised {
-            synced: None,
-            len: 0,
-            cut: 0,
-            floor: Lsn(1),
-        };
-        seal.advance(RoundEvent::Start);
-        for keeper in [1, 2] {
-            assert!(
-                seal.advance(RoundEvent::Reply(KeeperId(keeper), promised.clone()))
-                    .is_empty()
-            );
-        }
-        let initial = seal.advance(RoundEvent::Reply(KeeperId(3), promised));
-        assert!(
-            matches!(initial.as_slice(), [Effects::Send(batch)] if batch.iter().all(|(_, req)| matches!(req, KRequest::Accept { .. })))
-        );
-        let refused = KReply::Fenced {
-            promised: Some(ballot(2)),
-        };
-        for keeper in [1, 2] {
-            assert!(
-                seal.advance(RoundEvent::Reply(KeeperId(keeper), refused.clone()))
-                    .is_empty()
-            );
-        }
-        assert!(matches!(
-            seal.advance(RoundEvent::Reply(KeeperId(3), refused))
-                .as_slice(),
-            [Effects::Resolve(SealOutcome::Refused(Failure::Unavailable))]
-        ));
-    }
-
-    #[test]
-    fn a_promise_fence_requires_a_known_published_seal() {
-        let old = ballot(1);
-        let current = ballot(2);
-        let fence = Link {
-            epoch: current.epoch,
-            at: Lsn(0),
-            kind: LinkKind::Seal {
-                proposal: current.proposal,
-                tenure: current.tenure,
-            },
-        };
-        for links in [Vec::new(), vec![fence]] {
-            let witnessed = !links.is_empty();
-            let mut seal = Seal::new(
-                Known {
-                    genesis: genesis(),
-                    links,
-                },
-                old,
-                Guard::None,
-                |_: &Payload| [0; 32],
-            );
-            seal.advance(RoundEvent::Start);
-            let refused = KReply::Fenced {
-                promised: Some(current),
-            };
-            for keeper in [1, 2] {
-                assert!(
-                    seal.advance(RoundEvent::Reply(KeeperId(keeper), refused.clone()))
-                        .is_empty()
-                );
-            }
-            let outcome = seal.advance(RoundEvent::Reply(KeeperId(3), refused));
-            if witnessed {
-                assert!(
-                    matches!(outcome.as_slice(), [Effects::Resolve(SealOutcome::Refused(Failure::Fenced(candidate)))] if *candidate == current)
-                );
-            } else {
-                assert!(matches!(outcome.as_slice(), [Effects::Locate]));
-            }
-        }
-    }
-
-    #[test]
-    fn end_becomes_definite_at_publication_and_survives_the_next_seal() {
-        let (mut keepers, mut holder) = opened();
-        let mut effects = holder.advance(HolderEvent::End {
-            ticket: 24,
-            size: Lsn(0),
-        });
-        let submit = |ticket| HolderEvent::Submit {
-            ticket,
-            at: Lsn(1),
-            records: vec![vec![37]],
-        };
-        assert!(matches!(
-            holder.advance(submit(25)).as_slice(),
-            [Effects::Resolve(HolderOutcome {
-                result: Err(Failure::Unavailable),
-                ..
-            })]
-        ));
-        let mut pending = VecDeque::new();
-        let mut ended = false;
-        for _ in 0..50 {
-            for effect in effects.drain(..) {
-                match effect {
-                    Effects::Send(batch) => pending.extend(batch),
-                    Effects::Resolve(HolderOutcome {
-                        ticket: 24,
-                        result: Ok(Success::Ended),
-                    }) => ended = true,
-                    _ => panic!("expected a committed End"),
-                }
-            }
-            let Some((keeper, request)) = pending.pop_front() else {
-                break;
-            };
-            effects = holder.advance(HolderEvent::Round(RoundEvent::Reply(
-                keeper,
-                keepers.reply(keeper, request),
-            )));
-        }
-        assert!(ended);
-        assert!(matches!(
-            holder.advance(submit(26)).as_slice(),
-            [Effects::Resolve(HolderOutcome {
-                result: Err(Failure::Ended { size: Lsn(0) }),
-                ..
-            })]
-        ));
-        let links = holder
-            .published_entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Link(link) => Some(link.clone()),
-                Entry::Record(_) => None,
-            })
-            .collect();
-        let successor = install(
-            &mut keepers,
-            Known {
-                genesis: genesis(),
-                links,
-            },
-            ballot(2),
-            None,
-        );
-        assert_eq!(successor.published_head(), Lsn(0));
-        assert_eq!(successor.committed_end(), Some(Lsn(0)));
-        assert!(
-            holder
-                .advance(HolderEvent::Retire {
-                    committed: successor.published_entries().to_vec(),
-                    by: successor.ballot(),
-                })
-                .is_empty()
-        );
-        assert!(matches!(
-            holder
-                .advance(HolderEvent::Publish { ticket: 27 })
-                .as_slice(),
-            [Effects::Resolve(HolderOutcome {
-                result: Err(Failure::Unavailable),
-                ..
-            })]
-        ));
-    }
-
-    #[test]
-    fn writer_quiet_guard_reaches_each_promise_unchanged() {
-        let known = Known {
-            genesis: genesis(),
-            links: Vec::new(),
-        };
-        let ballot = ballot(2);
-        let mut seal = Seal::new(known, ballot, Guard::Quiet { ms: 14_000 }, |_: &Payload| {
-            [0; 32]
-        });
-        let effects = seal.advance(RoundEvent::Start);
-        let [Effects::Send(batch)] = effects.as_slice() else {
-            panic!("expected a promise batch")
-        };
-        assert_eq!(batch.len(), 3);
-        assert!(batch.iter().all(|(_, request)| matches!(request,
-            KRequest::Promise { b, guard: Guard::Quiet { ms: 14_000 } } if *b == ballot)));
     }
 }

@@ -156,7 +156,7 @@ pub(crate) fn vote_refusal<P>(reply: &KReply<P>) -> Vote {
         },
         KReply::Unauthorized => Vote::Unauthorized,
         KReply::Ended { size } => Vote::Ended(*size),
-        KReply::Gone | KReply::Departed => Vote::Missing,
+        KReply::Gone | KReply::Expired => Vote::Missing,
         KReply::Busy | KReply::NotMember => Vote::Unavailable,
         _ => Vote::Unavailable,
     }
@@ -184,6 +184,10 @@ mod replies {
         Trimmed { floor: Lsn },
         TooLarge { max: u64 },
         Full,
+        /// A majority of a successor's members refused its `Join` below their
+        /// create floor. The shell re-places and mints a fresh genesis (I7);
+        /// this never reaches RTDB.
+        Expired,
         Unavailable,
     }
 

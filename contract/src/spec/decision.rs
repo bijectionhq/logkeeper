@@ -48,6 +48,10 @@ pub(crate) enum Mutation {
         epoch: u64,
         size: u64,
     },
+    /// Continue the log on a new segment at the head, under the caller's seal.
+    Extend {
+        epoch: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +89,8 @@ pub(crate) enum Change {
     Append { from: u64, skip: usize, epoch: u64 },
     Trim(u64),
     End(u64),
+    /// A new segment starts at the given virtual head.
+    Extend(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -223,6 +229,15 @@ verus! {
                             Some(Change::End(size))
                         } else { None };
                         answer(authorization + fenced + terminal, Value::Unit, change)
+                    },
+                    Mutation::Extend { epoch } => {
+                        let fenced = reject_when(fence_reason(s.sealed, epoch), !holding(s.sealed, caller, epoch));
+                        let ended = match s.ended {
+                            Some(size) => seq![Refusal::Ended(size)],
+                            None => Seq::empty(),
+                        };
+                        answer(authorization + fenced + ended, Value::Position(s.head),
+                            Some(Change::Extend(s.head)))
                     },
                     _ => Expected { refusals: Seq::empty(), success: None },
                 },
@@ -441,6 +456,17 @@ pub(crate) fn decide(
                 _ => None,
             };
             finish(reasons, Value::Unit, change)
+        }
+        Mutation::Extend { epoch } => {
+            reject(
+                &mut reasons,
+                fenced(state.sealed, epoch),
+                !held(state.sealed, caller, epoch),
+            );
+            if let Some(size) = state.ended {
+                reasons.push(Refusal::Ended(size));
+            }
+            finish(reasons, Value::Position(head), Some(Change::Extend(head)))
         }
         Mutation::Create(_) => unreachable!(),
     }

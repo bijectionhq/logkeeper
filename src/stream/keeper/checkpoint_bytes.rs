@@ -565,12 +565,14 @@ pub(super) fn decode_stream_index<'a>(bytes: &'a [u8]) -> Option<StreamIndex<'a>
     Some(index)
 }
 
-/// Row tags for Live, Departed and Gone. Absent has no row.
+/// Row tags: 0 Live, 2 Gone, 3 the keeper-wide row (its `floor` is the
+/// create floor). Tag 1 (the deleted Departed lifecycle) is invalid. Absent
+/// has no row.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == if tag <= 2 { Some(tag) } else { None },
+    out == if tag == 0 || tag == 2 || tag == 3 { Some(tag) } else { None },
 ))]
 pub(super) fn life_row_tag(tag: u8) -> Option<u8> {
-    if tag <= 2 { Some(tag) } else { None }
+    if tag == 0 || tag == 2 || tag == 3 { Some(tag) } else { None }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -603,7 +605,8 @@ pub(super) fn encode_snapshot_metadata(row: SnapshotMetadata) -> Vec<u8> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out.is_some() == (bytes@.len() == SNAPSHOT_METADATA_BYTES && bytes@[0] <= 2),
+    out.is_some() == (bytes@.len() == SNAPSHOT_METADATA_BYTES
+        && (bytes@[0] == 0 || bytes@[0] == 2 || bytes@[0] == 3)),
     out matches Some(row) ==> bytes@ == snapshot_metadata(row),
 ))]
 pub(super) fn decode_snapshot_metadata(bytes: &[u8]) -> Option<SnapshotMetadata> {

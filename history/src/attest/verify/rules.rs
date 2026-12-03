@@ -28,17 +28,35 @@ pub(crate) fn step_rule(
     same_stream && next_index && previous_matches && valid_next && certified && roster_matches
 }
 
+/// `tree_size` is the statement's virtual size minus the segment's base:
+/// the tree is empty exactly when the segment holds no record yet.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (cut_ok && (size == 0) == root_is_empty && (!ended || size == end))
+    ensures out == (cut_ok && (tree_size == 0) == root_is_empty && (!ended || size == end))
 ))]
 pub(crate) fn head_fits(
     cut_ok: bool,
-    size: u64,
+    tree_size: u64,
     root_is_empty: bool,
     ended: bool,
     end: u64,
+    size: u64,
 ) -> bool {
-    cut_ok && (size == 0) == root_is_empty && (!ended || size == end)
+    cut_ok && (tree_size == 0) == root_is_empty && (!ended || size == end)
+}
+
+/// `chain_link_ok`'s conjuncts (annex 2 §2.2): the predecessor's certified
+/// terminal is an `Extend` naming exactly `next`, `extend_ok` holds, and
+/// both journals are in the region's anchor set.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (names_next && extend_ok && pred_anchored && next_anchored)
+))]
+pub(crate) fn chain_link(
+    names_next: bool,
+    extend_ok: bool,
+    pred_anchored: bool,
+    next_anchored: bool,
+) -> bool {
+    names_next && extend_ok && pred_anchored && next_anchored
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

@@ -23,11 +23,11 @@ fn clients(
     }
 }
 
-fn memory(limits: Limits) -> Clients {
-    let store = MemoryJournal::new(limits);
+fn memory() -> Clients {
+    let store = MemoryJournal::new();
     clients(
-        |identity| Arc::new(store.handle(identity)),
-        Arc::new(store.handle_without_write(identity(3))),
+        |identity| Arc::new(store.handle(identity, fixture_scope())),
+        Arc::new(store.handle(identity(3), fixture_reader_scope())),
     )
 }
 
@@ -37,16 +37,16 @@ async fn suite(clients: Clients) {
 
 #[test]
 fn memory_reference_next_conforms() {
-    block_on(suite(memory(LIMITS)));
+    block_on(suite(memory()));
 }
 
 #[test]
 fn file_reference_next_conforms() {
     let dir = Scratch::new();
-    let store = FileJournal::open(dir.path().join("contract"), LIMITS).unwrap();
+    let store = FileJournal::open(dir.path().join("contract")).unwrap();
     block_on(suite(clients(
-        |identity| Arc::new(store.handle(identity)),
-        Arc::new(store.handle_without_write(identity(3))),
+        |identity| Arc::new(store.handle(identity, fixture_scope())),
+        Arc::new(store.handle(identity(3), fixture_reader_scope())),
     )));
 }
 
@@ -76,12 +76,32 @@ impl Broken {
     fn on(&self, stream: StreamId, nonce: u128, fault: Fault) -> bool {
         self.fault == fault && stream == genesis(nonce).stream_id()
     }
+
+    /// `FullAfterSend` keeps the quota probe's stream on a genesis with one
+    /// more quota byte, so the journal commits the append it then refuses.
+    fn roomier() -> Genesis {
+        fixture_genesis(
+            10,
+            Limits {
+                quota_bytes: LIMITS.quota_bytes + 1,
+                ..LIMITS
+            },
+        )
+    }
+
+    fn target(&self, stream: StreamId) -> StreamId {
+        if self.on(stream, 10, Fault::FullAfterSend) {
+            Self::roomier().stream_id()
+        } else {
+            stream
+        }
+    }
 }
 
 impl Reader for Broken {
     fn head(&self, stream: StreamId, mode: Mode) -> crate::BoxFuture<'_, Result<View>> {
         Box::pin(async move {
-            let mut view = self.journal.head(stream, mode).await?;
+            let mut view = self.journal.head(self.target(stream), mode).await?;
             if self.on(stream, 9, Fault::StaleWriterConfirmed) {
                 view.mine = true;
             }
@@ -105,7 +125,7 @@ impl Reader for Broken {
         if self.on(stream, 6, Fault::PollPastEnd) && !wait.is_zero() {
             return Box::pin(std::future::pending());
         }
-        self.journal.read(stream, from, max, wait)
+        self.journal.read(self.target(stream), from, max, wait)
     }
 }
 
@@ -113,7 +133,12 @@ impl Journal for Broken {
     fn create(&self, genesis: Genesis) -> crate::BoxFuture<'_, Result<StreamId>> {
         Box::pin(async move {
             let stream = genesis.stream_id();
-            let result = self.journal.create(genesis).await;
+            let genesis = if self.on(stream, 10, Fault::FullAfterSend) {
+                Self::roomier()
+            } else {
+                genesis
+            };
+            let result = self.journal.create(genesis).await.map(|_| stream);
             match result {
                 Err(Ended { .. }) if self.on(stream, 6, Fault::RecreateEnded) => Ok(stream),
                 Err(Unauthorized) if self.fault == Fault::UnauthorizedAsUnavailable => {
@@ -134,7 +159,7 @@ impl Journal for Broken {
             if self.on(stream, 4, Fault::ResealReelects)
                 && self
                     .journal
-                    .head(stream, Mode::Linearizable)
+                    .head(self.target(stream), Mode::Linearizable)
                     .await
                     .is_ok_and(|v| v.mine)
             {
@@ -143,7 +168,7 @@ impl Journal for Broken {
                     tenure: Tenure::Writer,
                 });
             }
-            let result = self.journal.seal(stream, epoch, guard).await;
+            let result = self.journal.seal(self.target(stream), epoch, guard).await;
             match result {
                 Err(Fenced { .. }) if self.on(stream, 2, Fault::BothSealersWin) => Ok(Lsn(0)),
                 Err(Fenced { tenure, .. }) if self.on(stream, 3, Fault::RequestedFenceEpoch) => {
@@ -173,7 +198,10 @@ impl Journal for Broken {
                     max: LIMITS.max_append_bytes,
                 });
             }
-            let result = self.journal.append(stream, epoch, at, records).await;
+            let result = self
+                .journal
+                .append(self.target(stream), epoch, at, records)
+                .await;
             if self.on(stream, 10, Fault::FullAfterSend) && at == Lsn(3) && result.is_ok() {
                 return Err(Full);
             }
@@ -190,14 +218,14 @@ impl Journal for Broken {
         epoch: Epoch,
         through: Lsn,
     ) -> crate::BoxFuture<'_, Result<()>> {
-        self.journal.trim(stream, epoch, through)
+        self.journal.trim(self.target(stream), epoch, through)
     }
 
     fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn) -> crate::BoxFuture<'_, Result<()>> {
         if self.on(stream, 6, Fault::EndIgnoresHead) {
             return Box::pin(ready(Ok(())));
         }
-        self.journal.end(stream, epoch, size)
+        self.journal.end(self.target(stream), epoch, size)
     }
 
     fn extend(
@@ -206,21 +234,13 @@ impl Journal for Broken {
         epoch: Epoch,
         to: crate::next::Placement,
     ) -> crate::BoxFuture<'_, Result<Lsn>> {
-        self.journal.extend(stream, epoch, to)
+        self.journal.extend(self.target(stream), epoch, to)
     }
 }
 
 fn broken(check: &str, fault: Fault) {
     panics_at(check, || {
-        let limits = if fault == Fault::FullAfterSend {
-            Limits {
-                quota_bytes: LIMITS.quota_bytes + 1,
-                ..LIMITS
-            }
-        } else {
-            LIMITS
-        };
-        let mut clients = memory(limits);
+        let mut clients = memory();
         let wrap = |journal| Arc::new(Broken { journal, fault }) as Arc<dyn Journal>;
         clients.writers = clients.writers.map(wrap);
         clients.restart = wrap(clients.restart);
@@ -232,7 +252,7 @@ fn broken(check: &str, fault: Fault) {
 #[test]
 fn control_nc_f_reseal_by_identity() {
     panics_at("restarted session is fenced", || {
-        let mut clients = memory(LIMITS);
+        let mut clients = memory();
         clients.restart = clients.writers[0].clone();
         block_on(suite(clients));
     });
@@ -246,7 +266,7 @@ fn control_nc_f_both_sealers_win() {
 #[test]
 fn control_nc_f_reader_mutates() {
     panics_at("reader cannot mutate", || {
-        let mut clients = memory(LIMITS);
+        let mut clients = memory();
         clients.unauthorized = clients.writers[0].clone();
         block_on(suite(clients));
     });
@@ -316,7 +336,7 @@ fn control_no7_full_after_send() {
 fn control_nc_f_fenced_after_commit() {
     panics_at("GC4 definite refusal", || {
         block_on(async {
-            let clients = memory(LIMITS);
+            let clients = memory();
             let recorder = Recorder::default();
             let writer = clients.writer(0);
             let stream = genesis(30).stream_id();
@@ -362,7 +382,7 @@ fn control_nc_f_fenced_after_commit() {
             )
             .await
             .unwrap();
-            recorder.assert_linearizable("GC4 definite refusal", LIMITS);
+            recorder.assert_linearizable("GC4 definite refusal");
         });
     });
 }
@@ -371,7 +391,7 @@ fn control_nc_f_fenced_after_commit() {
 fn control_nc_f_non_prefix_unavailable() {
     panics_at("GC5 unavailable prefix", || {
         block_on(async {
-            let clients = memory(LIMITS);
+            let clients = memory();
             let recorder = Recorder::default();
             let writer = clients.writer(0);
             let stream = genesis(31).stream_id();
@@ -414,7 +434,7 @@ fn control_nc_f_non_prefix_unavailable() {
             record(&recorder, stream, writer, 0, Obs::Read(Lsn(1), 3).into())
                 .await
                 .unwrap();
-            recorder.assert_linearizable("GC5 unavailable prefix", LIMITS);
+            recorder.assert_linearizable("GC5 unavailable prefix");
         });
     });
 }

@@ -1,9 +1,7 @@
-//! The stream journal: a writer-driven quorum per stream over one shared write-ahead log per keeper.
-//! Specification: `verification/target-journal.md`. Contract: the `journal-contract` crate.
+//! Logkeeper: virtual logs of segments, each replicated by a placed keeper ensemble over one shared write-ahead log per keeper.
+//! Specification: `docs/endgame/SPEC.md`. Contract: `journal_contract::next` (`docs/endgame/CONTRACT.md`).
 
-pub mod clock;
-#[cfg(feature = "stream")]
-pub mod codec;
+pub mod archive;
 pub mod journal;
 pub mod keeper;
 pub mod kwire;
@@ -13,9 +11,7 @@ pub mod repair;
 mod stamp;
 #[cfg(feature = "testing")]
 pub mod testing;
-pub mod timed;
-mod traffic;
 #[cfg(feature = "stream")]
 pub mod transport;
-pub mod wire;
+#[cfg(feature = "stream")]
 pub mod writer;

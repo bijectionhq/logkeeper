@@ -34,12 +34,20 @@ definite.
 
 ## Reference journals
 
-`MemoryJournal` and `FileJournal` (`journal_contract::next`) model one
-segment per log. Create one journal and call `handle(key)` for each caller
-key; `handle_without_write(key)` models a caller outside `writer_scope`.
+`MemoryJournal::new()` and `FileJournal::open(path)` (`journal_contract::next`)
+model each stream as a virtual log of segments: `extend` starts a new
+segment at the head with the placement's scopes, positions never reset, and
+limits, scopes and durability come from the genesis. They have no colder
+tier, so `View.archived` is the head. Create one journal and call
+`handle(key, scope)` for each caller certificate, or `reader(key, scope)` for
+a read-only view; admission follows each segment's `writer_scope` and
+`reader_scope`.
 
 ## Run conformance
 
 Enable the `conformance` feature and call `conformance::next::run` with
-three writer handles, a restart handle and an unauthorized handle, and a
-genesis factory (`conformance::next::fixture_genesis`).
+three writer handles in the genesis `writer_scope`, a restart handle and a
+handle in `reader_scope` only, and a genesis factory
+(`conformance::next::fixture_genesis`, whose scopes are `fixture_scope` and
+`fixture_reader_scope`). Exported histories use the version 2 JSONL format
+that `contract/replay` reads.

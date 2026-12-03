@@ -111,9 +111,6 @@ pub(crate) fn may_replace_link(index: u64, chain_head: u64, identical: bool) -> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use implementation::*;
-
-#[cfg(not(verus_keep_ghost))]
 pub(crate) mod authenticated {
     use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -139,7 +136,8 @@ pub(crate) mod authenticated {
         ats: Vec<Lsn>,
         digests: Vec<Digest>,
         links: Vec<Link>,
-        placements: Vec<(LinkIndex, Ensemble)>,
+        /// A segment's ensemble is fixed by its genesis (no runtime moves).
+        ensemble: Ensemble,
     }
 
     impl Chain {
@@ -149,8 +147,8 @@ pub(crate) mod authenticated {
             head: Lsn,
             committed_link: LinkIndex,
         ) -> Result<Self, ProofError> {
-            let mut prefix = Prefix::from_genesis(genesis);
             let stream = genesis.stream_id()?;
+            let mut prefix = Prefix::from_genesis(genesis, stream);
             let genesis_digest = genesis.digest()?;
             let mut chain = Self {
                 stream,
@@ -159,10 +157,12 @@ pub(crate) mod authenticated {
                 ats: Vec::new(),
                 digests: vec![genesis_digest],
                 links: Vec::new(),
-                placements: vec![(LinkIndex(0), prefix.ensemble.clone())],
+                ensemble: genesis.members.clone(),
             };
             for entry in entries {
-                if entry.at < prefix.head || prefix.ended.is_some_and(|end| entry.at != end) {
+                // Positions are virtual: they start at the genesis base, and
+                // nothing follows a terminal link.
+                if entry.at < prefix.head || prefix.terminal.is_some() {
                     return Err(ProofError::Link);
                 }
                 prefix.head = entry.at;
@@ -180,10 +180,6 @@ pub(crate) mod authenticated {
                 chain.digests.push(link.digest()?);
                 chain.ats.push(entry.at);
                 chain.links.push(link);
-                let (_, placed) = chain.placements.last().expect("genesis ensemble");
-                if &prefix.ensemble != placed {
-                    chain.placements.push((index, prefix.ensemble.clone()));
-                }
             }
             if !authority::cut_ok(&chain.ats, head, committed_link) {
                 return Err(ProofError::Head);
@@ -205,9 +201,8 @@ pub(crate) mod authenticated {
                 .get(usize::try_from(index.0.checked_sub(1)?).ok()?)
         }
 
-        pub(crate) fn ensemble(&self, index: LinkIndex) -> &Ensemble {
-            let end = self.placements.partition_point(|(at, _)| *at <= index);
-            &self.placements[end - 1].1
+        pub(crate) fn ensemble(&self, _index: LinkIndex) -> &Ensemble {
+            &self.ensemble
         }
 
         pub(crate) fn key(&self, keeper: KeeperId, link: LinkIndex) -> Option<Digest> {
@@ -356,374 +351,5 @@ pub(crate) mod authenticated {
                 required_links_certified,
             }
         }
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-mod implementation {
-    use std::{io, sync::Arc};
-
-    use sha2::{Digest as _, Sha256};
-
-    use journal_history::{
-        Anchor, Ensemble, Epoch, Genesis, LinkKind, Lsn, Member, Statement, StreamGenesis, WriterGrant, grant_identity,
-    };
-
-    use crate::stream::{
-        codec::invalid,
-        wire::{CertifiedLink, Digest, KeeperId, Link, LinkIndex, StreamId},
-    };
-
-    /// A stream's genesis and the links its keeper accepted, with any shares
-    /// writers piggybacked for them. `links[i]` is link `i + 1`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct Chain {
-        genesis: Genesis,
-        genesis_digest: Digest,
-        first: Ensemble,
-        journal: bool,
-        roster: Arc<[CertifiedLink]>,
-        links: Vec<CertifiedLink>,
-        digests: Vec<Digest>,
-        close: Option<LinkIndex>,
-        grants: Vec<(LinkIndex, WriterGrant)>,
-        // Only Reconfigure links change the placement.
-        placements: Vec<(LinkIndex, Ensemble)>,
-    }
-
-    impl Chain {
-        /// The chain `[genesis]` of a stream or journal genesis.
-        pub(crate) fn new(genesis: Genesis, roster: Vec<CertifiedLink>) -> Option<Self> {
-            journal_history::verify_opening(&genesis, None).ok()?;
-            let (first, journal) = match StreamGenesis::parse(&genesis) {
-                Ok(fields) if fields.roster_link.0 == roster.len() as u64 => {
-                    (fields.ensemble, false)
-                }
-                Err(_) if roster.is_empty() => (
-                    Anchor::from_bytes(genesis.as_bytes()).ok()?.ensemble(),
-                    true,
-                ),
-                _ => return None,
-            };
-            Some(Self {
-                genesis_digest: Sha256::digest(genesis.binding_bytes()).into(),
-                genesis,
-                first,
-                journal,
-                roster: roster.into(),
-                links: Vec::new(),
-                digests: Vec::new(),
-                close: None,
-                grants: Vec::new(),
-                placements: Vec::new(),
-            })
-        }
-
-        /// A chain from stored parts. The links are trusted: they were
-        /// checked before they were persisted.
-        pub(crate) fn restore(
-            genesis: Genesis,
-            links: Vec<CertifiedLink>,
-            roster: Vec<CertifiedLink>,
-        ) -> Option<Self> {
-            let mut chain = Self::new(genesis, roster)?;
-            for link in links {
-                chain.push(link).ok()?;
-            }
-            Some(chain)
-        }
-
-        pub(crate) fn stream(&self) -> StreamId {
-            self.genesis.stream_id()
-        }
-
-        pub(crate) fn genesis(&self) -> &Genesis {
-            &self.genesis
-        }
-
-        /// Whether this is the journal stream, the only one with roster links.
-        pub(crate) fn journal(&self) -> bool {
-            self.journal
-        }
-
-        pub(crate) fn links(&self) -> &[CertifiedLink] {
-            &self.links
-        }
-
-        pub(crate) fn roster(&self) -> &[CertifiedLink] {
-            &self.roster
-        }
-
-        pub(crate) fn tail(&self) -> LinkIndex {
-            LinkIndex(self.links.len() as u64)
-        }
-
-        pub(crate) fn link(&self, index: LinkIndex) -> Option<&CertifiedLink> {
-            self.links
-                .get(usize::try_from(index.0.checked_sub(1)?).ok()?)
-        }
-
-        /// The digest of link `index`; link 0 is the genesis.
-        pub(crate) fn digest(&self, index: LinkIndex) -> Option<Digest> {
-            match index.0 {
-                0 => Some(self.genesis_digest),
-                n => self.digests.get(usize::try_from(n - 1).ok()?).copied(),
-            }
-        }
-
-        /// The `at` of link `index`; the genesis sits at 0.
-        pub(crate) fn at(&self, index: LinkIndex) -> Option<Lsn> {
-            match index.0 {
-                0 => Some(Lsn(0)),
-                _ => self.link(index).map(|link| link.link.at),
-            }
-        }
-
-        /// The ensemble governing the entries after link `index`.
-        pub(crate) fn ensemble(&self, index: LinkIndex) -> Ensemble {
-            let Some(&(last, ensemble)) = self.placements.last() else {
-                return self.first;
-            };
-            if last <= index {
-                return ensemble;
-            }
-            let end = self.placements.partition_point(|(at, _)| *at <= index);
-            self.placements[..end]
-                .last()
-                .map_or(self.first, |&(_, ensemble)| ensemble)
-        }
-
-        pub(crate) fn ensembles_from(
-            &self,
-            index: LinkIndex,
-        ) -> impl Iterator<Item = Ensemble> + '_ {
-            let end = if self.placements.last().is_none_or(|&(at, _)| at <= index) {
-                self.placements.len()
-            } else {
-                self.placements.partition_point(|&(at, _)| at <= index)
-            };
-            let ensemble = self.placements[..end]
-                .last()
-                .map_or(self.first, |&(_, ensemble)| ensemble);
-            std::iter::once(ensemble)
-                .chain(self.placements[end..].iter().map(|&(_, ensemble)| ensemble))
-        }
-
-        /// The ensemble governing the record at `at`: the one after the last
-        /// link positioned before it.
-        pub(crate) fn ensemble_at(&self, at: Lsn) -> Ensemble {
-            let governing = self
-                .links
-                .iter()
-                .take_while(|link| link.link.at < at)
-                .count();
-            self.ensemble(LinkIndex(governing as u64))
-        }
-
-        /// This keeper's member entry in the ensemble after link `index`.
-        pub(crate) fn member(&self, index: LinkIndex, keeper: KeeperId) -> Option<Member> {
-            self.ensemble(index)
-                .into_iter()
-                .find(|member| member.keeper == keeper)
-        }
-
-        /// The index of the first `Delete` link, if any.
-        pub(crate) fn delete(&self) -> Option<LinkIndex> {
-            self.links
-                .iter()
-                .position(|link| link.link.kind == LinkKind::Delete)
-                .map(|offset| LinkIndex(offset as u64 + 1))
-        }
-
-        pub(crate) fn closed_cut(&self) -> Option<(Lsn, Lsn)> {
-            let close = &self.link(self.close?)?.link;
-            let LinkKind::Close { floor, .. } = close.kind else {
-                unreachable!("the close index points to a Close link");
-            };
-            Some((close.at, floor))
-        }
-
-        pub(crate) fn grant(&self) -> Option<WriterGrant> {
-            self.grants.last().map(|(_, grant)| *grant)
-        }
-
-        /// The application epoch certified for a record, independent of the voting ballot.
-        pub(crate) fn epoch_of(&self, at: Lsn, through: LinkIndex) -> Option<Epoch> {
-            let end = self.links.partition_point(|link| link.link.at < at).min(through.0 as usize);
-            let grants = self.grants.partition_point(|(index, _)| index.0 <= end as u64);
-            if grants != 0 {
-                return Some(self.grants[grants - 1].1.generation);
-            }
-            self.links[..end].iter().rev()
-                .find(|link| matches!(link.link.kind, LinkKind::Seal { .. } | LinkKind::Close { .. }))
-                .map(|link| link.link.epoch)
-        }
-
-        /// Validate a managed link using the same grant reducer as public proof verification.
-        fn next_grant(&self, link: &Link) -> io::Result<Option<WriterGrant>> {
-            let refused = || invalid("invalid writer grant link");
-            let current = self.grant();
-            let ballot = self.links.last().map_or(Epoch(0), |held| held.link.epoch);
-            match &link.kind {
-                LinkKind::Stabilize { .. } if !self.journal && self.close.is_none() && link.epoch > ballot => {
-                    let legacy = self.links.iter().rev().find_map(|held| match &held.link.kind {
-                        LinkKind::Seal { identity, proposal } => Some((held.link.epoch, grant_identity(identity, *proposal))),
-                        _ => None,
-                    });
-                    Ok(Some(current.unwrap_or(WriterGrant {
-                        generation: legacy.map_or(Epoch(0), | (epoch, _) | epoch),
-                        holder: legacy.map(|(_, holder)| holder),
-                        expires: None,
-                        release: None,
-                    })))
-                }
-                LinkKind::Grant(transition) if link.epoch == ballot && !self.links.iter().any(|held| {
-                    matches!(held.link.kind, LinkKind::Grant(prior) if prior.operation == transition.operation)
-                }) => {
-                    let actor = self.links.iter().rev().find_map(|held| match &held.link.kind {
-                        LinkKind::Stabilize { identity, proposal } => Some(grant_identity(identity, *proposal)),
-                        _ => None,
-                    });
-                    if actor != Some(transition.actor) {
-                        return Err(refused());
-                    }
-                    current.and_then(|grant| grant.apply(*transition, link.at)).map(Some).ok_or_else(refused)
-                }
-                LinkKind::Stabilize { .. } | LinkKind::Grant(_) => Err(refused()),
-                LinkKind::Seal { .. } | LinkKind::Close { .. } if current.is_some() => Err(refused()),
-                _ => Ok(None),
-            }
-        }
-
-        /// The first link above `index` whose position is at or below `at`
-        /// would break the publication rule for a cut at `at`.
-        pub(crate) fn next_at(&self, index: LinkIndex) -> Option<Lsn> {
-            self.at(LinkIndex(index.0 + 1))
-                .filter(|_| index < self.tail())
-        }
-
-        pub(crate) fn push(&mut self, link: CertifiedLink) -> io::Result<()> {
-            let grant = self.next_grant(&link.link)?;
-            if let LinkKind::Reconfigure { slot, member, .. } = &link.link.kind {
-                let mut ensemble = self.ensemble(self.tail());
-                *ensemble
-                    .get_mut(usize::from(*slot))
-                    .ok_or_else(|| invalid("invalid reconfiguration slot"))? = *member;
-                self.placements.push((LinkIndex(self.tail().0 + 1), ensemble));
-            }
-            if matches!(link.link.kind, LinkKind::Close { .. }) {
-                self.close = Some(link.link.index);
-            }
-            if let Some(grant) = grant {
-                self.grants.push((link.link.index, grant));
-            }
-            self.digests.push(link.link.digest());
-            self.links.push(link);
-            Ok(())
-        }
-
-        /// Keep links `1..=index`.
-        pub(crate) fn truncate(&mut self, index: LinkIndex) {
-            self.links.truncate(index.0 as usize);
-            self.close = self.close.filter(|close| *close <= index);
-            self.grants.truncate(self.grants.partition_point(|(held, _)| *held <= index));
-            self.digests.truncate(index.0 as usize);
-            self.placements
-                .truncate(self.placements.partition_point(|(at, _)| *at <= index));
-        }
-
-        /// Whether `link` carries a share of a held link from a keeper whose
-        /// share this chain does not hold yet.
-        pub(crate) fn adds(&self, link: &CertifiedLink) -> bool {
-            self.link(link.link.index).is_some_and(|held| {
-                held.link == link.link
-                    && link
-                        .shares
-                        .iter()
-                        .any(|share| !held.shares.iter().any(|seen| seen.keeper == share.keeper))
-            })
-        }
-
-        /// Add the shares of a held link from keepers whose share it lacks:
-        /// piggybacked certificates and this keeper's own share. One share per
-        /// keeper, so any two members serving the link certify it.
-        pub(crate) fn certify(&mut self, link: &CertifiedLink) -> bool {
-            if !self.adds(link) {
-                return false;
-            }
-            let held = &mut self.links[link.link.index.0 as usize - 1];
-            for share in &link.shares {
-                if !held.shares.iter().any(|seen| seen.keeper == share.keeper) {
-                    held.shares.push(share.clone());
-                }
-            }
-            true
-        }
-
-        /// Whether link `index` is held without `keeper`'s share.
-        pub(crate) fn unsigned(&self, index: LinkIndex, keeper: KeeperId) -> bool {
-            self.link(index)
-                .is_some_and(|held| !held.shares.iter().any(|share| share.keeper == keeper))
-        }
-
-        /// The links after `index` through `through`, as held.
-        pub(crate) fn after(&self, index: LinkIndex, through: LinkIndex) -> Vec<CertifiedLink> {
-            self.links
-                .iter()
-                .skip(index.0 as usize)
-                .take(through.0.saturating_sub(index.0) as usize)
-                .cloned()
-                .collect()
-        }
-
-        /// The admission statement this keeper signs to join after link `index`.
-        pub(crate) fn admission(&self, index: LinkIndex, member: Member) -> Option<Statement> {
-            Some(Statement::Admission {
-                previous: self.digest(index)?,
-                member,
-            })
-        }
-    }
-
-    /// Whether `link` continues `chain` at the record tail `tail`: index,
-    /// previous digest and position, with no `Delete` before it, and roster
-    /// kinds only in the journal stream.
-    pub(crate) fn follows(chain: &Chain, link: &Link, tail: Lsn) -> bool {
-        let previous = chain.digest(chain.tail());
-        super::link_follows(
-            link.index.0,
-            chain.tail().0,
-            previous == Some(link.previous),
-            link.at.0,
-            tail.0,
-            chain.delete().is_some(),
-        ) && link.stream == chain.stream()
-            && (chain.journal()
-                || !matches!(link.kind, LinkKind::Enroll { .. } | LinkKind::Retire { .. }))
-    }
-
-    /// The `Reconfigure` checks a keeper makes at acceptance: one slot changes,
-    /// the result is a valid ensemble, and the admission verifies under the
-    /// incoming key over the link before it.
-    pub(crate) fn valid_reconfigure(chain: &Chain, link: &Link) -> bool {
-        let LinkKind::Reconfigure {
-            slot,
-            member,
-            admission,
-        } = &link.kind
-        else {
-            return true;
-        };
-        let slot = usize::from(*slot);
-        let mut ensemble = chain.ensemble(chain.tail());
-        if slot >= ensemble.len() || ensemble[slot] == *member || admission.keeper != member.keeper
-        {
-            return false;
-        }
-        ensemble[slot] = *member;
-        journal_history::valid_ensemble(&ensemble)
-            && chain
-                .admission(chain.tail(), *member)
-                .is_some_and(|statement| admission.verify(&statement, &member.key).is_ok())
     }
 }

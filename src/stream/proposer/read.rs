@@ -1,217 +1,138 @@
-//! A page comes from one keeper and is bounded by its first reply's head.
-
-pub(in crate::stream) mod next;
+//! Read a committed page of one segment from one replica, with fallback
+//! across the segment's ensemble. Positions are virtual.
 
 use std::time::Duration;
 
-use journal_contract::{JournalError, Lsn, Page, Result, StreamId};
+use futures::{StreamExt, stream::FuturesUnordered};
+use journal_contract::next::{JournalError, Lsn, Page, Result, StreamId};
+use journal_history::KeeperId;
+use tokio::time::Instant;
 
-use super::{Effects, Event, Operation, Response, Send, Slot, journal_reply, refusal};
-use crate::stream::wire::{KeeperId, Reply, Request};
+use crate::stream::{
+    kwire::{Refusal, Reply, Request, Transport},
+    proposer::driver::RPC_TIMEOUT,
+};
 
-pub(in crate::stream) struct Read {
+pub(crate) async fn run(
+    transport: &dyn Transport,
+    stream: StreamId,
+    keepers: &[KeeperId],
+    from: Lsn,
+    max: usize,
+    wait: Duration,
+) -> Result<Page> {
+    let wait = wait.min(Duration::from_millis(u32::MAX.into()));
+    let until = Instant::now() + wait;
+    let mut replies = Replies::default();
+    for long_poll in [false, true] {
+        let wait = if long_poll {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || max == 0 {
+                break;
+            }
+            remaining
+        } else {
+            Duration::ZERO
+        };
+        let mut pending = FuturesUnordered::new();
+        for &keeper in keepers {
+            pending.push(page(transport, keeper, stream, from, max, wait));
+        }
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(page) if max == 0 || page.ended || !page.records.is_empty() => return Ok(page),
+                Ok(page) => {
+                    if replies
+                        .empty
+                        .as_ref()
+                        .is_none_or(|old| page.head > old.head)
+                    {
+                        replies.empty = Some(page);
+                    }
+                }
+                Err(JournalError::Trimmed { floor }) => {
+                    replies.floor = replies.floor.max(Some(floor));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if let Some(floor) = replies.floor {
+        return Err(JournalError::Trimmed { floor });
+    }
+    replies.empty.ok_or(JournalError::Unavailable)
+}
+
+#[derive(Default)]
+struct Replies {
+    empty: Option<Page>,
+    floor: Option<Lsn>,
+}
+
+async fn page(
+    transport: &dyn Transport,
+    keeper: KeeperId,
     stream: StreamId,
     from: Lsn,
     max: usize,
     wait: Duration,
-    keepers: std::array::IntoIter<KeeperId, 3>,
-    phase: Phase,
-    empty: Option<Page>,
-    errors: Vec<JournalError>,
-}
+) -> Result<Page> {
+    let max = u64::try_from(max).unwrap_or(u64::MAX);
+    let mut page = chunk(transport, keeper, stream, from, max, wait).await?;
+    let count = if from <= page.head {
+        (page.head.0 - from.0).saturating_add(1).min(max)
+    } else {
+        0
+    };
+    validate(from, count, &page)?;
 
-enum Phase {
-    New,
-    First {
-        keeper: KeeperId,
-        poll: bool,
-    },
-    Rest {
-        keeper: KeeperId,
-        count: u64,
-        page: Page,
-    },
-    Done,
-}
-
-impl Read {
-    pub(in crate::stream) fn new(
-        stream: StreamId,
-        from: Lsn,
-        max: usize,
-        wait: Duration,
-        keepers: [KeeperId; 3],
-    ) -> Self {
-        Self {
-            stream,
-            from,
-            max,
-            wait: wait.min(Duration::from_millis(u32::MAX.into())),
-            keepers: keepers.into_iter(),
-            phase: Phase::New,
-            empty: None,
-            errors: Vec::new(),
-        }
-    }
-
-    fn next_keeper(&mut self, elapsed: Duration) -> Effects<Result<Page>> {
-        if let Some(keeper) = self.keepers.next() {
-            return self.first(keeper, self.wait.saturating_sub(elapsed));
-        }
-        let floor = self
-            .errors
-            .iter()
-            .filter_map(|error| match error {
-                JournalError::Trimmed { floor } => Some(*floor),
-                _ => None,
-            })
-            .max();
-        Effects::Complete(if let Some(floor) = floor {
-            Err(JournalError::Trimmed { floor })
-        } else {
-            self.empty.take().ok_or_else(|| refusal(&self.errors))
-        })
-    }
-
-    fn first(&mut self, keeper: KeeperId, remaining: Duration) -> Effects<Result<Page>> {
-        let wait_ms = if self.max == 0 {
-            0
-        } else {
-            remaining.as_nanos().div_ceil(1_000_000) as u32
-        };
-        self.phase = Phase::First {
-            keeper,
-            poll: wait_ms != 0,
-        };
-        let mut send = self.request(keeper, self.from, self.max as u64, wait_ms);
-        if wait_ms != 0 {
-            send.deadline = Some(self.wait);
-        }
-        Effects::Send(send)
-    }
-
-    fn request(&self, keeper: KeeperId, from: Lsn, max: u64, wait_ms: u32) -> Send {
-        Send::new(
-            Slot::First,
-            keeper,
-            Request::Read {
-                stream: self.stream,
-                from,
-                max: u32::try_from(max).unwrap_or(u32::MAX),
-                wait_ms,
-            },
-        )
-    }
-
-    fn rest(&mut self, keeper: KeeperId, count: u64, page: Page) -> Effects<Result<Page>> {
+    while (page.records.len() as u64) < count {
         let have = page.records.len() as u64;
-        let send = self.request(keeper, Lsn(self.from.0 + have), count - have, 0);
-        self.phase = Phase::Rest {
-            keeper,
-            count,
-            page,
-        };
-        Effects::Send(send)
-    }
-
-    fn finish_page(&mut self, page: Result<Page>, elapsed: Duration) -> Effects<Result<Page>> {
-        match page {
-            Ok(page) if self.max == 0 || !page.records.is_empty() => Effects::Complete(Ok(page)),
-            Ok(page) => {
-                self.empty.get_or_insert(page);
-                self.next_keeper(elapsed)
-            }
-            Err(JournalError::Deleted) => Effects::Complete(Err(JournalError::Deleted)),
-            Err(error) => {
-                self.errors.push(error);
-                self.next_keeper(elapsed)
-            }
+        let at = Lsn(from.0.checked_add(have).ok_or(JournalError::Unavailable)?);
+        let next = chunk(transport, keeper, stream, at, count - have, Duration::ZERO).await?;
+        if next.head < page.head {
+            return Err(JournalError::Unavailable);
         }
+        validate(at, count - have, &next)?;
+        page.records.extend(next.records);
     }
+    Ok(page)
 }
 
-impl Operation for Read {
-    type Output = Result<Page>;
-
-    fn advance(&mut self, event: Event, elapsed: Duration) -> Effects<Self::Output> {
-        let phase = std::mem::replace(&mut self.phase, Phase::Done);
-        match (phase, event) {
-            (Phase::New, Event::Invoke) => self.next_keeper(elapsed),
-            (Phase::First { keeper, poll: true }, Event::Expired(Slot::First)) => {
-                // At the deadline take an immediate sample, including a racing publication.
-                self.first(keeper, Duration::ZERO)
-            }
-            (Phase::First { keeper, .. }, Event::Reply(Slot::First, response)) => {
-                let result = chunk(response, self.from).and_then(|page| {
-                    let count = if self.from <= page.head {
-                        (page.head.0 - self.from.0)
-                            .saturating_add(1)
-                            .min(self.max as u64)
-                    } else {
-                        0
-                    };
-                    check_chunk(self.from, count, &page.records)?;
-                    Ok((count, page))
-                });
-                match result {
-                    Ok((count, page)) if (page.records.len() as u64) < count => {
-                        self.rest(keeper, count, page)
-                    }
-                    result => self.finish_page(result.map(|(_, page)| page), elapsed),
-                }
-            }
-            (
-                Phase::Rest {
-                    keeper,
-                    count,
-                    mut page,
-                },
-                Event::Reply(Slot::First, response),
-            ) => {
-                let have = page.records.len() as u64;
-                let at = Lsn(self.from.0 + have);
-                let result = chunk(response, at).and_then(|next| {
-                    if next.head < page.head {
-                        return Err(JournalError::Unavailable);
-                    }
-                    check_chunk(at, count - have, &next.records)?;
-                    page.records.extend(next.records);
-                    Ok(page)
-                });
-                match result {
-                    Ok(page) if (page.records.len() as u64) < count => {
-                        self.rest(keeper, count, page)
-                    }
-                    result => self.finish_page(result, elapsed),
-                }
-            }
-            (phase, _) => {
-                self.phase = phase;
-                Effects::Pending
-            }
-        }
-    }
-
-    fn exhausted() -> Self::Output {
-        Err(JournalError::Unavailable)
-    }
+fn validate(from: Lsn, count: u64, page: &Page) -> Result<()> {
+    check_chunk(from, count, &page.records).map_err(|_| JournalError::Unavailable)
 }
 
-fn chunk(response: Response, from: Lsn) -> Result<Page> {
-    match journal_reply(response) {
-        Ok(Reply::Records {
+async fn chunk(
+    transport: &dyn Transport,
+    keeper: KeeperId,
+    stream: StreamId,
+    from: Lsn,
+    max: u64,
+    wait: Duration,
+) -> Result<Page> {
+    let request = Request::Read {
+        stream,
+        from,
+        max: u32::try_from(max).unwrap_or(u32::MAX),
+        wait_ms: wait.as_nanos().div_ceil(1_000_000) as u32,
+    };
+    let reply = tokio::time::timeout(RPC_TIMEOUT + wait, transport.call(keeper, request)).await;
+    match reply {
+        Ok(Ok(Reply::Records {
             floor,
             records,
             head,
-        }) if floor.0 > 0 && floor <= from && floor.0 - 1 <= head.0 => {
-            Ok(Page {
-                floor,
-                records,
-                head,
-            })
+            ended,
+        })) if floor.0 > 0 && floor <= from && floor.0 - 1 <= head.0 => Ok(Page {
+            floor,
+            head,
+            ended,
+            records,
+        }),
+        Ok(Ok(Reply::Refused(Refusal::Trimmed { floor }))) if from < floor => {
+            Err(JournalError::Trimmed { floor })
         }
-        Err(JournalError::Trimmed { floor }) if floor <= from => Err(JournalError::Unavailable),
-        Err(error) => Err(error),
         _ => Err(JournalError::Unavailable),
     }
 }

@@ -6,7 +6,11 @@ use std::{
     path::Path,
 };
 
-use crate::stream::{codec::invalid, wire::KeeperId};
+use journal_history::KeeperId;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
 
 use super::{
     durability::probe_full_sync,

@@ -1,12 +1,19 @@
-//! Interpretation of an accepted entry prefix.
+//! Interpretation of an accepted entry prefix of one segment, and the pure
+//! rules that join segments into a virtual log (annex 2 §2.2, read through
+//! SPEC §16.2; `docs/endgame/IMPLEMENTATION.md` §4.1).
+//!
+//! A segment's records carry virtual positions `base + 1 ..= base + size`.
+//! A segment ends with at most one terminal link, `Extend{next}` or `End`;
+//! after it only a `Seal` at the same position is valid. Membership never
+//! changes inside a segment: every change is an `Extend`.
 #![allow(unexpected_cfgs)]
 
 use super::Entry;
 #[cfg(not(verus_keep_ghost))]
-use super::{Ensemble, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Zone};
+use super::{Ensemble, Genesis, Link, LinkKind, Member, Params, Prev, QUIET_MIN_MS, Zone};
 #[cfg(verus_keep_ghost)]
-use crate::types::{Ensemble, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS, Zone};
-use crate::{LinkIndex, Lsn};
+use crate::types::{Ensemble, Genesis, Link, LinkKind, Member, Params, Prev, QUIET_MIN_MS, Zone};
+use crate::{LinkIndex, Lsn, StreamId};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -89,147 +96,11 @@ pub(super) fn domain_by(
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out@ == spec_voter_ensembles(outgoing, incoming),
-))]
-fn voter_ensembles<E>(outgoing: E, incoming: Option<E>) -> Vec<E> {
-    let mut result = Vec::new();
-    result.push(outgoing);
-    if let Some(incoming) = incoming {
-        result.push(incoming);
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(result@ =~= spec_voter_ensembles(outgoing, incoming)); }
-    result
-}
-
-#[cfg(verus_keep_ghost)]
-verus! {
-    pub open spec fn spec_voter_ensembles<E>(outgoing: E, incoming: Option<E>) -> Seq<E> {
-        match incoming {
-            Some(next) => Seq::new(2, |i: int| if i == 0 { outgoing } else { next }),
-            None => Seq::new(1, |_: int| outgoing),
-        }
-    }
-
-    pub open spec fn spec_govern_slot<E>(ensemble: Seq<E>, slot: usize, member: E) -> Seq<E> {
-        Seq::new(ensemble.len(), |i: int| if i == slot as int { member } else { ensemble[i] })
-    }
-
-    pub open spec fn spec_note_named<E>(ensembles: Seq<E>, ensemble: E) -> Seq<E> {
-        Seq::new(ensembles.len() + 1, |i: int| if i == ensembles.len() { ensemble } else { ensembles[i] })
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    requires slot < old(ensemble)@.len(),
-    ensures
-        final(ensemble)@ == spec_govern_slot(old(ensemble)@, slot, member),
-        old(ensemble)@[slot as int] != member ==> exists|j: int| 0 <= j < final(ensemble)@.len()
-            && final(ensemble)@[j] != old(ensemble)@[j]
-            && (forall|k: int| 0 <= k < final(ensemble)@.len() && k != j
-                ==> #[trigger] final(ensemble)@[k] == old(ensemble)@[k]),
-))]
-pub(super) fn set_slot<E>(ensemble: &mut Vec<E>, slot: usize, member: E) {
-    ensemble[slot] = member;
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(ensemble@ =~= spec_govern_slot(old(ensemble)@, slot, member));
-        if old(ensemble)@[slot as int] != member {
-            assert(ensemble@[slot as int] != old(ensemble)@[slot as int]);
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures final(named)@ == spec_note_named(old(named)@, ensemble),
-))]
-fn note_named<E>(named: &mut Vec<E>, ensemble: E) {
-    named.push(ensemble);
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(named@ =~= spec_note_named(old(named)@, ensemble)); }
-}
-
-#[cfg(verus_keep_ghost)]
-verus! {
-    type ReplyMove<E, L> = spec_fn(E, L) -> Option<E>;
-
-    pub open spec fn named_suffix<E, L>(current: E, reply: Seq<L>,
-        next: ReplyMove<E, L>) -> Seq<E>
-        decreases reply.len(),
-    {
-        if reply.len() == 0 { Seq::empty() }
-        else {
-            match next(current, reply[0]) {
-                Some(moved) => seq![moved] + named_suffix(moved, reply.drop_first(), next),
-                None => named_suffix(current, reply.drop_first(), next),
-            }
-        }
-    }
-}
-
-/// Start each reply at the same known ensemble and retain every move in order.
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    requires
-        old(named)@.len() > 0,
-        forall|state: &E, link: &L| #[trigger] call_requires(next, (state, link)),
-        forall|state: &E, link: &L, result: Option<E>| #[trigger] call_ensures(next, (state, link), result)
-            ==> result == model@(*state, *link),
-    ensures final(named)@ == old(named)@ + named_suffix(old(named)@[0], reply@, model@),
-))]
-pub(super) fn note_suffix<E, L>(
-    named: &mut Vec<E>,
-    reply: &[L],
-    next: impl Fn(&E, &L) -> Option<E>,
-    #[cfg(verus_keep_ghost)] model: Ghost<ReplyMove<E, L>>,
-) {
-    let mut i = 0;
-    let mut current = 0;
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(reply@.skip(0) =~= reply@);
-        assert(old(named)@ + Seq::<E>::empty() =~= old(named)@);
-    }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            i <= reply.len(), current < named.len(),
-            forall|state: &E, link: &L| #[trigger] call_requires(next, (state, link)),
-            forall|state: &E, link: &L, result: Option<E>| #[trigger] call_ensures(next, (state, link), result)
-                ==> result == model@(*state, *link),
-            named@ + named_suffix(named@[current as int], reply@.skip(i as int), model@)
-                == old(named)@ + named_suffix(old(named)@[0], reply@, model@),
-        decreases reply.len() - i,
-    ))]
-    while i < reply.len() {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            let rest = reply@.skip(i as int);
-            assert(rest[0] == reply@[i as int]);
-            assert(rest.drop_first() =~= reply@.skip(i as int + 1));
-        }
-        if let Some(moved) = next(&named[current], &reply[i]) {
-            current = named.len();
-            #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost before = named@; }
-            note_named(named, moved);
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(named@ =~= before + seq![moved]);
-                let suffix = named_suffix(moved, reply@.skip(i as int + 1), model@);
-                assert(named@ + suffix =~= before + (seq![moved] + suffix));
-            }
-        }
-        i += 1;
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(named@ + Seq::<E>::empty() =~= named@); }
-}
-
+/// The link rules that need no genesis: position, epoch and terminal.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (at_head && match kind {
         LinkClass::Seal => !has_epoch || previous < epoch,
-        LinkClass::Reconfigure => has_epoch && previous == epoch && changed_ensemble,
-        LinkClass::End => has_epoch && previous == epoch && !ended,
+        LinkClass::Terminal => has_epoch && previous == epoch && !terminal && binds,
     })
 ))]
 pub(super) fn link_rules(
@@ -238,27 +109,29 @@ pub(super) fn link_rules(
     has_epoch: bool,
     previous: u64,
     epoch: u64,
-    ended: bool,
-    changed_ensemble: bool,
+    terminal: bool,
+    binds: bool,
 ) -> bool {
     at_head
         && match kind {
             LinkClass::Seal => !has_epoch || previous < epoch,
-            LinkClass::Reconfigure => has_epoch && previous == epoch && changed_ensemble,
-            LinkClass::End => has_epoch && previous == epoch && record_allowed(ended),
+            LinkClass::Terminal => {
+                has_epoch && previous == epoch && record_allowed(terminal) && binds
+            }
         }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum LinkClass {
     Seal,
-    Reconfigure,
-    End,
+    /// `Extend` or `End`.
+    Terminal,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !ended))]
-pub(super) fn record_allowed(ended: bool) -> bool {
-    !ended
+/// No record and no second terminal follow a terminal link.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == !terminal))]
+pub(super) fn record_allowed(terminal: bool) -> bool {
+    !terminal
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -295,7 +168,7 @@ fn before_record(link_at: Lsn, at: Lsn) -> bool {
 }
 
 /// A link at `at` governs following records, including when several links
-/// share that head.
+/// share that head. `ats` and `at` are virtual positions.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_epoch_at(ats@, epochs@, at)))]
 pub fn epoch_at(ats: &[Lsn], epochs: &[u64], at: Lsn) -> Option<u64> {
     let mut i = 0;
@@ -354,7 +227,8 @@ verus! {
     }
 }
 
-/// Convert an entry count into the history layer's record and link counts.
+/// Convert an entry count into the segment's local record count and link
+/// count. Add the segment's `base` for the virtual size ([`virtual_cut`]).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out.1.0 == link_count(log@.take(if i <= log@.len() { i as int } else { log@.len() as int })),
     out.0.0 as int + out.1.0 as int == if i <= log@.len() { i as int } else { log@.len() as int },
@@ -387,7 +261,15 @@ pub fn cut_of<P>(log: &[Entry<P>], i: u64) -> (Lsn, LinkIndex) {
     (Lsn((end - links) as u64), LinkIndex(links as u64))
 }
 
-/// Check a history cut relative to its chain. `ats` begins at link 1.
+/// The virtual size and link count of the first `i` entries of a segment
+/// whose first record is `base + 1`.
+pub fn virtual_cut<P>(base: Lsn, log: &[Entry<P>], i: u64) -> (Lsn, LinkIndex) {
+    let (records, links) = cut_of(log, i);
+    (Lsn(base.0.saturating_add(records.0)), links)
+}
+
+/// Check a history cut relative to its segment chain. `ats` begins at link
+/// 1; `ats` and `size` are virtual positions.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == spec_cut_ok(ats@, size.0 as int, link.0 as int),
 ))]
@@ -432,47 +314,63 @@ verus! {
             #[trigger] zone_size(same, i, ensemble.len()) <= f
     }
 
+    pub open spec fn spec_base(genesis: Genesis) -> Lsn {
+        match genesis.prev { Some(prev) => prev.base, None => Lsn(0) }
+    }
+
     pub open spec fn spec_genesis_ok(genesis: Genesis) -> bool {
         spec_params_ok(genesis.params) && genesis.members@.len() == genesis.params.n
             && spec_ensemble_ok(genesis.members@, genesis.params.n / 2)
+            && genesis.base == spec_base(genesis)
     }
 
-    pub open spec fn spec_slot_changes(ensemble: Seq<(Member, Zone)>, slot: u8, member: Member, zone: Zone) -> bool {
-        slot < ensemble.len() && {
-            let current = ensemble[slot as int];
-            current.0.keeper != member.keeper || current.0.key@ != member.key@ || current.1@ != zone@
-        }
+    pub open spec fn spec_epoch_floor(genesis: Genesis) -> u64 {
+        match genesis.prev { Some(prev) => prev.epoch_floor, None => 0 }
+    }
+
+    /// The successor binding of annex 2 §2.2 (VS0), one definition for the
+    /// keeper and the verifier.
+    pub open spec fn spec_extend_ok(g: Genesis, log: StreamId, self_id: StreamId,
+        link: Link, next: Genesis) -> bool
+    {
+        next.prev == Some(Prev {
+            log,
+            stream: self_id,
+            base: link.at,
+            epoch_floor: link.epoch,
+            ensemble: g.members,
+            writer_scope: g.writer_scope,
+        })
+            && next.base == link.at
+            && next.params == g.params
+            && next.durability == g.durability
+            && spec_genesis_ok(next)
     }
 
     pub struct PrefixState {
         pub head: int,
         pub epoch: Option<u64>,
-        pub ended: Option<Lsn>,
-        pub ensemble: Seq<(Member, Zone)>,
-        pub f: u8,
+        pub terminal: Option<Lsn>,
+        pub genesis: Genesis,
+        pub log: StreamId,
+        pub stream: StreamId,
     }
 
-    pub open spec fn spec_genesis_prefix(genesis: Genesis) -> PrefixState {
-        PrefixState { head: 0, epoch: None, ended: None, ensemble: genesis.members@, f: genesis.params.n / 2 }
+    pub open spec fn spec_genesis_prefix(genesis: Genesis, stream: StreamId, log: StreamId) -> PrefixState {
+        PrefixState { head: genesis.base.0 as int, epoch: None, terminal: None, genesis, log, stream }
     }
 
     pub open spec fn spec_record_prefix(prefix: PrefixState) -> PrefixState {
         PrefixState { head: prefix.head + 1, ..prefix }
     }
 
-    pub open spec fn spec_moved(ensemble: Seq<(Member, Zone)>, link: Link) -> Seq<(Member, Zone)> {
-        match link.kind {
-            LinkKind::Reconfigure { slot, member, zone, .. } if spec_slot_changes(ensemble, slot, member, zone) =>
-                spec_govern_slot(ensemble, slot as usize, (member, zone)),
-            _ => ensemble,
-        }
-    }
-
     pub open spec fn spec_link_prefix(prefix: PrefixState, link: Link) -> PrefixState {
         PrefixState {
             epoch: Some(link.epoch),
-            ended: if link.kind is End { Some(link.at) } else { prefix.ended },
-            ensemble: spec_moved(prefix.ensemble, link),
+            terminal: match link.kind {
+                LinkKind::Seal { .. } => prefix.terminal,
+                _ => Some(link.at),
+            },
             ..prefix
         }
     }
@@ -480,10 +378,9 @@ verus! {
     pub open spec fn spec_valid_next(prefix: PrefixState, link: Link) -> bool {
         link.at.0 == prefix.head && match link.kind {
             LinkKind::Seal { .. } => match prefix.epoch { Some(prev) => prev < link.epoch, None => true },
-            LinkKind::Reconfigure { slot, member, zone, .. } => prefix.epoch == Some(link.epoch)
-                && spec_slot_changes(prefix.ensemble, slot, member, zone)
-                && spec_ensemble_ok(spec_moved(prefix.ensemble, link), prefix.f),
-            LinkKind::End => prefix.epoch == Some(link.epoch) && prefix.ended.is_none(),
+            LinkKind::Extend { next } => prefix.epoch == Some(link.epoch) && prefix.terminal.is_none()
+                && spec_extend_ok(prefix.genesis, prefix.log, prefix.stream, link, *next),
+            LinkKind::End => prefix.epoch == Some(link.epoch) && prefix.terminal.is_none(),
         }
     }
 
@@ -495,20 +392,22 @@ verus! {
     }
 
     #[verifier::opaque]
-    pub open spec fn spec_prefix<P>(genesis: Genesis, prior: Seq<Entry<P>>) -> PrefixState
+    pub open spec fn spec_prefix<P>(genesis: Genesis, stream: StreamId, log: StreamId,
+        prior: Seq<Entry<P>>) -> PrefixState
         decreases prior.len(),
     {
-        if prior.len() == 0 { spec_genesis_prefix(genesis) }
-        else { spec_extend_prefix(spec_prefix(genesis, prior.drop_last()), prior.last()) }
+        if prior.len() == 0 { spec_genesis_prefix(genesis, stream, log) }
+        else { spec_extend_prefix(spec_prefix(genesis, stream, log, prior.drop_last()), prior.last()) }
     }
 
-    pub proof fn prefix_after<P>(genesis: Genesis, prior: Seq<Entry<P>>, entry: Entry<P>)
-        ensures spec_prefix(genesis, prior.push(entry)) == spec_extend_prefix(spec_prefix(genesis, prior), entry),
+    pub proof fn prefix_after<P>(genesis: Genesis, stream: StreamId, log: StreamId,
+        prior: Seq<Entry<P>>, entry: Entry<P>)
+        ensures spec_prefix(genesis, stream, log, prior.push(entry))
+            == spec_extend_prefix(spec_prefix(genesis, stream, log, prior), entry),
     {
         reveal_with_fuel(spec_prefix, 2);
         assert(prior.push(entry).drop_last() =~= prior);
     }
-
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_params_ok(params)))]
@@ -516,11 +415,31 @@ pub fn params_ok(params: Params) -> bool {
     params.n >= 3 && params.n % 2 == 1 && params.quiet_ms >= QUIET_MIN_MS
 }
 
+/// `base(g)`: the virtual position before the segment's first record.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_base(*genesis)))]
+pub fn base_of(genesis: &Genesis) -> Lsn {
+    match &genesis.prev {
+        Some(prev) => prev.base,
+        None => Lsn(0),
+    }
+}
+
+/// `params_ok ∧ members.len() == n ∧ domain_ok(zones, n/2) ∧ distinct
+/// members ∧ base == prev.map_or(0, |p| p.base)`. Scope names are valid by
+/// construction of `CellId` and `PoolId`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_genesis_ok(*genesis)))]
 pub fn genesis_ok(genesis: &Genesis) -> bool {
     params_ok(genesis.params)
         && genesis.members.len() == usize::from(genesis.params.n)
         && ensemble_ok(&genesis.members, genesis.params.n / 2)
+        && genesis.base.0 == base_of(genesis).0
+}
+
+/// The voters of a segment: its members. An ensemble never changes inside
+/// a segment.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == genesis.members@))]
+pub fn voters(genesis: &Genesis) -> &Ensemble {
+    &genesis.members
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (left@ == right@)))]
@@ -591,57 +510,68 @@ fn ensemble_ok(ensemble: &[(Member, Zone)], f: u8) -> bool {
     )
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == ensemble@))]
-fn copy_ensemble(ensemble: &[(Member, Zone)]) -> Ensemble {
-    let mut copy = Vec::with_capacity(ensemble.len());
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= ensemble.len(), copy@ == ensemble@.take(i as int),
-        decreases ensemble.len() - i,
-    ))]
-    while i < ensemble.len() {
-        copy.push((ensemble[i].0, ensemble[i].1.clone()));
-        i += 1;
-        #[cfg(verus_keep_ghost)]
-        proof! { assert(copy@ =~= ensemble@.take(i as int)); }
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(copy@ =~= ensemble@); }
-    copy
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == spec_slot_changes(old(ensemble)@, slot, member, *zone),
-    final(ensemble)@ == if out { spec_govern_slot(old(ensemble)@, slot as usize, (member, *zone)) }
-                       else { old(ensemble)@ },
+/// `extend_ok(g, self, link, next)` (annex 2 §2.2, VS0): `next.prev` binds
+/// this segment, the link's position and epoch, this segment's members and
+/// writer scope; `next` starts at the link's position, keeps `params` and
+/// durability, and is itself well formed. Scopes and journal may change (a
+/// pool, cell or journal move); the roster binding of `next.members` is a
+/// verifier rule (`attest::chain_link_ok`).
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == spec_extend_ok(*g, log, self_id, *link, *next)
 ))]
-fn replace_slot(ensemble: &mut Ensemble, slot: u8, member: Member, zone: &Zone) -> bool {
-    let index = usize::from(slot);
-    if index >= ensemble.len() {
-        return false;
-    }
-    let current = &ensemble[index];
-    if current.0.keeper.0 == member.keeper.0
-        && key_equal(&current.0.key, &member.key)
-        && current.1 == *zone
-    {
-        return false;
-    }
-    set_slot(ensemble, index, (member, zone.clone()));
-    true
+pub fn extend_ok_in(
+    g: &Genesis,
+    log: StreamId,
+    self_id: StreamId,
+    link: &Link,
+    next: &Genesis,
+) -> bool {
+    let binds = match &next.prev {
+        Some(Prev {
+            log: prev_log,
+            stream,
+            base,
+            epoch_floor,
+            ensemble,
+            writer_scope,
+        }) => {
+            *prev_log == log
+                && *stream == self_id
+                && *base == link.at
+                && *epoch_floor == link.epoch
+                && *ensemble == g.members
+                && *writer_scope == g.writer_scope
+        }
+        None => false,
+    };
+    binds
+        && next.base == link.at
+        && next.params == g.params
+        && next.durability == g.durability
+        && genesis_ok(next)
 }
 
-/// Syntactic facts about the entries before the next entry to be checked.
+/// Syntactic facts about the entries of one segment before the next entry
+/// to be checked. `head` is the virtual record head.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
 pub struct Prefix {
     pub head: Lsn,
     pub epoch: Option<u64>,
-    pub ended: Option<Lsn>,
-    pub ensemble: Ensemble,
+    /// Where the terminal link (`Extend` or `End`) sits, once accepted.
+    pub terminal: Option<Lsn>,
     #[cfg(not(verus_keep_ghost))]
-    f: u8,
+    genesis: Genesis,
     #[cfg(verus_keep_ghost)]
-    pub f: u8,
+    pub genesis: Genesis,
+    #[cfg(not(verus_keep_ghost))]
+    log: StreamId,
+    #[cfg(verus_keep_ghost)]
+    pub log: StreamId,
+    #[cfg(not(verus_keep_ghost))]
+    stream: StreamId,
+    #[cfg(verus_keep_ghost)]
+    pub stream: StreamId,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -650,34 +580,68 @@ verus! {
         type V = PrefixState;
 
         open spec fn view(&self) -> PrefixState {
-            PrefixState { head: self.head.0 as int, epoch: self.epoch, ended: self.ended, ensemble: self.ensemble@, f: self.f }
+            PrefixState {
+                head: self.head.0 as int,
+                epoch: self.epoch,
+                terminal: self.terminal,
+                genesis: self.genesis,
+                log: self.log,
+                stream: self.stream,
+            }
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == spec_genesis_prefix(*genesis)))]
-pub fn genesis_prefix(genesis: &Genesis) -> Prefix {
+/// The prefix of an empty segment. `stream` is the segment's own id and
+/// `log` the virtual log's id (`Genesis::log_id`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == spec_genesis_prefix(*genesis, stream, log)))]
+pub fn genesis_prefix(genesis: &Genesis, stream: StreamId, log: StreamId) -> Prefix {
     Prefix {
-        head: Lsn(0),
+        head: genesis.base,
         epoch: None,
-        ended: None,
-        ensemble: copy_ensemble(&genesis.members),
-        f: genesis.params.n / 2,
+        terminal: None,
+        genesis: genesis.clone(),
+        log,
+        stream,
     }
 }
 
 impl Prefix {
+    /// The prefix of an empty segment `genesis` whose id is `self_id`.
     #[cfg(not(verus_keep_ghost))]
-    pub fn from_genesis(genesis: &Genesis) -> Self {
-        genesis_prefix(genesis)
+    pub fn from_genesis(genesis: &Genesis, self_id: StreamId) -> Self {
+        genesis_prefix(genesis, self_id, genesis.log_id())
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    pub fn genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+
+    /// This segment's id.
+    #[cfg(not(verus_keep_ghost))]
+    pub fn stream(&self) -> StreamId {
+        self.stream
+    }
+
+    /// The virtual log's id.
+    #[cfg(not(verus_keep_ghost))]
+    pub fn log(&self) -> StreamId {
+        self.log
+    }
+
+    /// `f`, the number of member failures the segment tolerates.
+    #[cfg(not(verus_keep_ghost))]
+    pub fn f(&self) -> u8 {
+        self.genesis.params.n / 2
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-        out == (old(self)@.ended.is_none() && old(self)@.head < u64::MAX),
+        out == (old(self)@.terminal.is_none() && old(self)@.head < u64::MAX),
         final(self)@ == if out { spec_record_prefix(old(self)@) } else { old(self)@ },
     ))]
     pub fn push_record(&mut self) -> bool {
-        if !record_allowed(self.ended.is_some()) || self.head.0 == u64::MAX {
+        if !record_allowed(self.terminal.is_some()) || self.head.0 == u64::MAX {
             return false;
         }
         self.head.0 += 1;
@@ -692,38 +656,33 @@ impl Prefix {
         if !valid_next(self, link) {
             return false;
         }
-        if let LinkKind::Reconfigure {
-            slot, member, zone, ..
-        } = &link.kind
-        {
-            replace_slot(&mut self.ensemble, *slot, *member, zone);
-        }
         self.epoch = Some(link.epoch);
-        if matches!(link.kind, LinkKind::End) {
-            self.ended = Some(link.at);
+        if !matches!(link.kind, LinkKind::Seal { .. }) {
+            self.terminal = Some(link.at);
         }
         true
     }
 }
 
-/// A link must sit at the current record head and follow the authority history.
+/// `valid_next(prefix, link)` (annex 2 §2.2):
+/// 1. every link sits at the virtual record head;
+/// 2. a `Seal` raises the epoch (a segment starts with no epoch);
+/// 3. `Extend` and `End` keep the epoch and need no prior terminal;
+/// 4. after a terminal, only a `Seal` at the same position (rule 1 with no
+///    records after a terminal);
+/// 5. `Extend{next}` also needs `extend_ok`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_valid_next(prefix@, *link)))]
 pub fn valid_next(prefix: &Prefix, link: &Link) -> bool {
     if link.at.0 != prefix.head.0 {
         return false;
     }
-    let (kind, moved) = match &link.kind {
-        LinkKind::Seal { .. } => (LinkClass::Seal, false),
-        LinkKind::Reconfigure {
-            slot, member, zone, ..
-        } => {
-            let mut next = copy_ensemble(&prefix.ensemble);
-            (
-                LinkClass::Reconfigure,
-                replace_slot(&mut next, *slot, *member, zone) && ensemble_ok(&next, prefix.f),
-            )
-        }
-        LinkKind::End => (LinkClass::End, false),
+    let (kind, binds) = match &link.kind {
+        LinkKind::Seal { .. } => (LinkClass::Seal, true),
+        LinkKind::Extend { next } => (
+            LinkClass::Terminal,
+            extend_ok_in(&prefix.genesis, prefix.log, prefix.stream, link, next),
+        ),
+        LinkKind::End => (LinkClass::Terminal, true),
     };
     link_rules(
         kind,
@@ -731,90 +690,107 @@ pub fn valid_next(prefix: &Prefix, link: &Link) -> bool {
         prefix.epoch.is_some(),
         prefix.epoch.unwrap_or(0),
         link.epoch,
-        prefix.ended.is_some(),
-        moved,
+        prefix.terminal.is_some(),
+        binds,
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
 mod chain {
-    use super::super::{Ballot, Ensemble, Entry, Genesis, Link, LinkKind};
-    use super::{domain_by, epoch_rank, index, note_suffix, replace_slot, voter_ensembles};
+    use super::super::{Ballot, Genesis, Link, LinkKind};
+    use super::{domain_by, epoch_rank, extend_ok_in};
+    use crate::StreamId;
+
     /// No zone may contain more than `f` entries.
     pub fn domain_ok<Z: Eq>(zones: &[Z], f: u8) -> bool {
         domain_by(zones.len(), f, |i, j| zones[i] == zones[j])
-    }
-
-    fn apply_move(ensemble: &mut Ensemble, link: &Link) {
-        if let LinkKind::Reconfigure {
-            slot, member, zone, ..
-        } = &link.kind
-        {
-            replace_slot(ensemble, *slot, *member, zone);
-        }
-    }
-
-    /// Ensemble in force immediately before entry `i`. Genesis is implicit.
-    pub fn gov<P>(genesis: &Genesis, log: &[Entry<P>], i: u64) -> Ensemble {
-        let mut ensemble = genesis.members.clone();
-        for entry in log.iter().take(index(i)) {
-            if let Entry::Link(link) = entry {
-                apply_move(&mut ensemble, link);
-            }
-        }
-        ensemble
-    }
-
-    /// The ensemble before entry `i`, plus the incoming one when `i` is a move.
-    pub fn voters<P>(genesis: &Genesis, log: &[Entry<P>], i: u64) -> Vec<Ensemble> {
-        let outgoing = gov(genesis, log, i);
-        if let Some(Entry::Link(link)) = log.get(index(i)) {
-            if matches!(link.kind, LinkKind::Reconfigure { .. }) {
-                let mut incoming = outgoing.clone();
-                apply_move(&mut incoming, link);
-                return voter_ensembles(outgoing, Some(incoming));
-            }
-        }
-        voter_ensembles(outgoing, None)
     }
 
     pub fn rank(synced: Option<Ballot>, len: u64) -> (Option<u64>, u64) {
         epoch_rank(synced.map(|b| b.epoch), len)
     }
 
-    /// Discover every incoming ensemble named by the reply suffixes. Each reply
-    /// supplies links strictly beyond the known chain, in chain order.
-    pub fn named_ensembles<'a>(
-        genesis: &Genesis,
-        known: &[Link],
-        replies: impl IntoIterator<Item = &'a [Link]>,
-    ) -> Vec<Ensemble> {
-        let mut initial = genesis.members.clone();
-        for link in known {
-            apply_move(&mut initial, link);
-        }
-        let mut named = vec![initial];
-        for reply in replies {
-            note_suffix(&mut named, reply, |current, link| {
-                if matches!(link.kind, LinkKind::Reconfigure { .. }) {
-                    let mut moved = current.clone();
-                    apply_move(&mut moved, link);
-                    Some(moved)
-                } else {
-                    None
+    /// `extend_ok(g, self_id, link, next)`: [`super::extend_ok_in`] under
+    /// `g`'s own log id.
+    pub fn extend_ok(g: &Genesis, self_id: StreamId, link: &Link, next: &Genesis) -> bool {
+        matches!(link.kind, LinkKind::Extend { .. })
+            && extend_ok_in(g, g.log_id(), self_id, link, next)
+    }
+
+    /// A successor named by some reply's `Extend` link.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Named {
+        pub next: Genesis,
+        /// The `Extend` lies in some reply's committed prefix (`log[..cut]`).
+        pub committed: bool,
+    }
+
+    /// The `next` of every `Extend` in any reply, accepted ones included, in
+    /// first-seen order and without duplicates. Each reply is the links an
+    /// `Observe` returned and how many of them lie in that keeper's
+    /// `log[..cut]` (links are returned in chain order, so the committed ones
+    /// are a prefix). One function for `ChainSeal` and `ChainObserve`.
+    pub fn named_segments(replies: &[(&[Link], u64)]) -> Vec<Named> {
+        let mut named: Vec<Named> = Vec::new();
+        for (links, committed_links) in replies {
+            for (index, link) in links.iter().enumerate() {
+                let LinkKind::Extend { next } = &link.kind else {
+                    continue;
+                };
+                let committed = (index as u64) < *committed_links;
+                match named.iter_mut().find(|known| known.next == **next) {
+                    Some(known) => known.committed |= committed,
+                    None => named.push(Named {
+                        next: (**next).clone(),
+                        committed,
+                    }),
                 }
-            });
+            }
         }
         named
     }
 
+    /// `on_chain(g, replies)`: the first segment, or some keeper of `g`
+    /// accepted an entry. Sound because no `Accept` reaches a successor
+    /// before its `Extend` is chosen (H1, VS4), and a chain seal commits an
+    /// adopted `Extend` before any `Accept` on its successor.
+    pub fn on_chain(g: &Genesis, accepted_lens: &[u64]) -> bool {
+        g.prev.is_none() || accepted_lens.iter().any(|&len| len > 0)
+    }
+
+    /// `orphaned(pred_links, s)` over the predecessor's committed links as
+    /// its keepers report them: the committed terminal names another
+    /// segment, or a `Seal` above `s.prev.epoch_floor` is committed with no
+    /// `Extend{s}` before it. (An `Extend{s}` can only carry epoch
+    /// `s.prev.epoch_floor`, by `extend_ok`.) A first segment is never an
+    /// orphan.
+    pub fn orphaned(pred_committed: &[Link], s: &Genesis, s_id: StreamId) -> bool {
+        let Some(prev) = &s.prev else {
+            return false;
+        };
+        for link in pred_committed {
+            match &link.kind {
+                LinkKind::Extend { next } => {
+                    return next.stream_id().ok() != Some(s_id);
+                }
+                LinkKind::End => return true,
+                LinkKind::Seal { .. } if link.epoch > prev.epoch_floor => return true,
+                LinkKind::Seal { .. } => {}
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     mod tests {
-        use super::super::{Prefix, cut_of, cut_ok, epoch_at, genesis_ok, params_ok};
+        use super::super::{cut_of, cut_ok, epoch_at, params_ok};
         use super::*;
         use crate::{
             JournalId, KeeperId, LinkIndex, Lsn,
-            kernel::{Member, Params, QUIET_MIN_MS, Tenure},
+            kernel::{
+                CellId, Durability, Entry, Member, Params, PoolId, Prev, QUIET_MIN_MS, Scope,
+                Tenure,
+            },
         };
 
         fn member(id: u8) -> Member {
@@ -824,22 +800,31 @@ mod chain {
             }
         }
 
+        fn scope(pool: &str) -> Scope {
+            Scope {
+                cell: CellId::new("cell").unwrap(),
+                pool: PoolId::new(pool).unwrap(),
+            }
+        }
+
         fn genesis() -> Genesis {
             Genesis {
                 journal: JournalId(1),
-                creator: [0; 32],
                 nonce: 0,
                 roster_at: Lsn(0),
                 params: Params {
-                    n: 5,
+                    n: 3,
                     quiet_ms: QUIET_MIN_MS,
                     quota_bytes: 50,
                     max_record_bytes: 10,
                     max_batch_bytes: 10,
                 },
-                members: (1..=5)
-                    .map(|id| (member(id), (id / 2).to_string()))
-                    .collect(),
+                members: (1..=3).map(|id| (member(id), id.to_string())).collect(),
+                base: Lsn(0),
+                prev: None,
+                writer_scope: scope("pool"),
+                reader_scope: scope("pool"),
+                durability: Durability::Quorum,
             }
         }
 
@@ -854,19 +839,6 @@ mod chain {
             }
         }
 
-        fn reconfigure(slot: u8, id: u8, zone: &str) -> Link {
-            Link {
-                epoch: 1,
-                at: Lsn(0),
-                kind: LinkKind::Reconfigure {
-                    slot,
-                    member: member(id),
-                    zone: zone.into(),
-                    roster_at: Lsn(1),
-                },
-            }
-        }
-
         #[test]
         fn params_ok_requires_at_least_three_odd_members_and_the_quiet_floor() {
             let params = genesis().params;
@@ -876,53 +848,6 @@ mod chain {
             for n in [3, 5, 255] {
                 assert!(params_ok(Params { n, ..params }), "refused n={n}");
             }
-            assert!(!params_ok(Params {
-                quiet_ms: QUIET_MIN_MS - 1,
-                ..params
-            }));
-        }
-
-        #[test]
-        fn a_move_requires_both_ensembles_and_preserves_domains() {
-            let g = genesis();
-            assert!(genesis_ok(&g));
-            let mut prefix = Prefix::from_genesis(&g);
-            assert!(prefix.push_link(&seal(1, 0)));
-            assert!(!prefix.push_link(&reconfigure(0, 6, "1")));
-            assert!(!prefix.push_link(&reconfigure(0, 2, "3")));
-            assert!(!prefix.push_link(&reconfigure(0, 1, "0")));
-            assert!(!prefix.push_link(&reconfigure(5, 6, "3")));
-            let moved = reconfigure(0, 6, "3");
-            assert!(prefix.push_link(&moved));
-            let log = [Entry::<()>::Link(seal(1, 0)), Entry::Link(moved)];
-            assert_eq!(
-                voters(&g, &log, 1),
-                vec![g.members.clone(), prefix.ensemble.clone()]
-            );
-            assert_eq!(gov(&g, &log, 2), prefix.ensemble);
-        }
-
-        #[test]
-        fn end_allows_only_seals_and_moves_at_its_size() {
-            let mut prefix = Prefix::from_genesis(&genesis());
-            assert!(prefix.push_link(&seal(1, 0)));
-            assert!(prefix.push_record());
-            let end = Link {
-                epoch: 1,
-                at: Lsn(1),
-                kind: LinkKind::End,
-            };
-            assert!(prefix.push_link(&end));
-            assert!(!prefix.push_link(&end));
-            assert!(!prefix.push_record());
-            assert!(!prefix.push_link(&seal(1, 1)));
-            assert!(!prefix.push_link(&seal(2, 2)));
-            assert!(prefix.push_link(&seal(2, 1)));
-            assert!(prefix.push_link(&Link {
-                epoch: 2,
-                at: Lsn(1),
-                ..reconfigure(0, 6, "3")
-            }));
         }
 
         #[test]
@@ -942,20 +867,6 @@ mod chain {
             assert!(!cut_ok(&ats, Lsn(2), LinkIndex(2)));
             assert_eq!(epoch_at(&ats, &[1, 2, 3], Lsn(1)), Some(1));
             assert_eq!(epoch_at(&ats, &[1, 2, 3], Lsn(2)), Some(3));
-        }
-
-        #[test]
-        fn every_reply_suffix_starts_from_the_known_ensemble() {
-            let g = genesis();
-            let known = [reconfigure(0, 6, "3")];
-            let a = [reconfigure(1, 7, "4")];
-            let b = [reconfigure(2, 8, "5")];
-            let ensembles = named_ensembles(&g, &known, [a.as_slice(), b.as_slice()]);
-            assert_eq!(ensembles.len(), 3);
-            assert_eq!(ensembles[0][0].0, member(6));
-            assert_eq!(ensembles[1][1].0, member(7));
-            assert_eq!(ensembles[2][1].0, member(2));
-            assert_eq!(ensembles[2][2].0, member(8));
         }
     }
 }

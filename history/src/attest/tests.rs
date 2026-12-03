@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::kernel::{Genesis, Link as EntryLink, LinkKind, Member, Params, QUIET_MIN_MS, Tenure};
+use crate::kernel::{
+    CellId, Genesis, Link as EntryLink, LinkKind, Member, Params, PoolId, QUIET_MIN_MS, Scope,
+    Tenure,
+};
 use crate::{Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, Signer};
 
 use super::merkle::{self, Sha256Tree};
@@ -36,10 +39,13 @@ impl Fixture {
             max_record_bytes: 512,
             max_batch_bytes: 2048,
         };
-        let anchor = Anchor::new(JournalId(1), params, initial.clone()).unwrap();
+        let scope = Scope {
+            cell: CellId::new("cell").unwrap(),
+            pool: PoolId::new("pool").unwrap(),
+        };
+        let anchor = Anchor::new(JournalId(1), params, scope, initial.clone()).unwrap();
         let genesis = Genesis {
             nonce: 1,
-            creator: [21; 32],
             ..anchor.genesis().clone()
         };
         Self {
@@ -169,54 +175,6 @@ fn seal() -> LinkKind {
         proposal: 7,
         tenure: Tenure::Writer,
     }
-}
-
-#[test]
-fn verify_authority_returns_zones() {
-    let fixture = Fixture::new(5);
-    let mut authority = fixture.authority();
-    let new = RosterEntry {
-        member: Member {
-            keeper: KeeperId(6),
-            key: fixture.keys[5].public_key(),
-        },
-        zone: "zone-3".into(),
-        attestation: None,
-    };
-    authority.journal = fixture.journal(vec![RosterRecord::Enroll(new.clone())]);
-    authority
-        .links
-        .push(fixture.link(&authority, 1, 0, seal(), &[], &[0, 1, 2]));
-    let reconfigure = fixture.link(
-        &authority,
-        1,
-        0,
-        LinkKind::Reconfigure {
-            slot: 0,
-            member: new.member,
-            zone: new.zone,
-            roster_at: Lsn(1),
-        },
-        &[],
-        &[0, 1, 2],
-    );
-    authority.links.push(reconfigure);
-    let stream = authority.genesis.stream_id().unwrap();
-    let chain = crate::verify_authority(&fixture.anchor, stream, &authority).unwrap();
-    assert_eq!(
-        chain.zones().map(String::as_str).collect::<Vec<_>>(),
-        ["zone-3", "zone-0", "zone-1", "zone-1", "zone-2"]
-    );
-    assert_eq!(chain.ensemble()[0].0, new.member);
-    assert_eq!(chain.params(), fixture.genesis.params);
-    assert_eq!(chain.end(), None);
-    assert_eq!(chain.epoch_lower_bound(), Epoch(1));
-    assert_eq!(chain.trust_base().len(), 6);
-    assert!(chain.trust_base().contains(&fixture.keys[4].public_key()));
-    assert_eq!(
-        authority,
-        Authority::decode(&authority.bytes().unwrap()).unwrap()
-    );
 }
 
 #[test]
@@ -520,89 +478,6 @@ fn control_nv4_nv5_nv6_nv10_chain() {
 }
 
 #[test]
-fn control_nv7_nv8_nv9_roster_binding() {
-    let fixture = Fixture::new(3);
-    let mut auth = fixture.authority();
-    auth.links
-        .push(fixture.link(&auth, 1, 0, seal(), &[], &[0, 1]));
-    let mut incoming = RosterEntry {
-        member: Member {
-            keeper: KeeperId(4),
-            key: fixture.keys[3].public_key(),
-        },
-        zone: "new-zone".into(),
-        attestation: None,
-    };
-    let enrollment = RosterRecord::Enroll(incoming.clone());
-    auth.journal = fixture.journal(vec![
-        enrollment.clone(),
-        RosterRecord::Retire(incoming.member.keeper),
-    ]);
-    let stream = fixture.genesis.stream_id().unwrap();
-    for (slot, epoch, at) in [(3, 1, 1), (0, 2, 1), (0, 1, 2)] {
-        let mut changed = auth.clone();
-        changed.links.push(fixture.link(
-            &auth,
-            epoch,
-            0,
-            LinkKind::Reconfigure {
-                slot,
-                member: incoming.member,
-                zone: incoming.zone.clone(),
-                roster_at: Lsn(at),
-            },
-            &[],
-            &[0, 1],
-        ));
-        assert!(verify_authority(&fixture.anchor, stream, &changed).is_err());
-    }
-    let moved = fixture.link(
-        &auth,
-        1,
-        0,
-        LinkKind::Reconfigure {
-            slot: 0,
-            member: incoming.member,
-            zone: incoming.zone.clone(),
-            roster_at: Lsn(1),
-        },
-        &[],
-        &[0, 1],
-    );
-    let mut changed = auth.clone();
-    changed.links.push(moved);
-    assert_eq!(
-        verify_authority(&fixture.anchor, stream, &changed)
-            .unwrap()
-            .ensemble()[0]
-            .0,
-        incoming.member
-    );
-    changed.journal.roster_records[0] = RosterRecord::Enroll(RosterEntry {
-        zone: "forged".into(),
-        ..incoming.clone()
-    });
-    assert!(verify_authority(&fixture.anchor, stream, &changed).is_err());
-
-    incoming.zone = fixture.initial[1].zone.clone();
-    auth.journal = fixture.journal(vec![RosterRecord::Enroll(incoming.clone())]);
-    auth.links.push(fixture.link(
-        &auth,
-        1,
-        0,
-        LinkKind::Reconfigure {
-            slot: 0,
-            member: incoming.member,
-            zone: incoming.zone,
-            roster_at: Lsn(1),
-        },
-        &[],
-        &[0, 1],
-    ));
-    assert!(verify_authority(&fixture.anchor, stream, &auth).is_err());
-}
-
-#[test]
 fn enrollment_is_permanent_and_rotation_preserves_history() {
     let fixture = Fixture::new(3);
     let old = fixture.initial[0].clone();
@@ -768,60 +643,6 @@ fn standalone_certificates_round_trip_and_reject_misframing() {
 }
 
 #[test]
-fn retired_key_theft_witness_respects_the_quorum_assumption() {
-    let fixture = Fixture::new(3);
-    let mut authority = fixture.authority();
-    let spare = RosterEntry {
-        member: Member {
-            keeper: KeeperId(4),
-            key: fixture.keys[3].public_key(),
-        },
-        zone: "spare".into(),
-        attestation: None,
-    };
-    authority.journal = fixture.journal(vec![RosterRecord::Enroll(spare.clone())]);
-    let seal = fixture.link(&authority, 1, 0, seal(), &[], &[0, 1]);
-    let first = seal.statement().unwrap();
-    authority.links.push(seal);
-    let moved = fixture.link(
-        &authority,
-        1,
-        1,
-        LinkKind::Reconfigure {
-            slot: 0,
-            member: spare.member,
-            zone: spare.zone,
-            roster_at: Lsn(1),
-        },
-        &[Leaf::new(b"genuine")],
-        &[0, 1],
-    );
-
-    // Claim a new root under the retired ensemble beyond the move's size.
-    let forged = Committed {
-        size: 3,
-        root: root(&[Leaf::new(b"forged")]),
-        ..first
-    };
-    let mut cut = Cut {
-        authority,
-        proof: CertifiedCut {
-            head: fixture.cert(forged, &[0]),
-            end: Lsn(forged.size),
-            root: forged.root,
-            path: vec![],
-        },
-    };
-    assert!(verify_cut(&fixture.anchor, &cut).is_err());
-    cut.proof.head = fixture.cert(forged, &[0, 1]);
-    assert!(verify_cut(&fixture.anchor, &cut).is_ok());
-
-    // A longer authority can additionally apply its next-link bound.
-    cut.authority.links.push(moved);
-    assert!(verify_cut(&fixture.anchor, &cut).is_err());
-}
-
-#[test]
 fn certificate_collection_filters_before_deduplicating() {
     let fixture = Fixture::new(3);
     let archive = fixture.archived();
@@ -883,71 +704,3 @@ fn inclusion_before_any_seal_fails_closed() {
     ));
 }
 
-#[test]
-fn attestation_codecs_keep_v1_bytes() {
-    use sha2::{Digest as _, Sha256};
-
-    let fixture = Fixture::new(3);
-    let mut archive = fixture.archived();
-    let enrolled = RosterEntry {
-        member: Member {
-            keeper: KeeperId(4),
-            key: fixture.keys[3].public_key(),
-        },
-        zone: "zone-é".into(),
-        attestation: None,
-    };
-    let rotated = RosterEntry {
-        member: Member {
-            key: fixture.keys[4].public_key(),
-            ..enrolled.member
-        },
-        attestation: Some(fixture.keys[5].public_key()),
-        ..enrolled.clone()
-    };
-    let authority = &mut archive.cut.authority;
-    authority.journal = fixture.journal(vec![
-        RosterRecord::Enroll(enrolled.clone()),
-        RosterRecord::Rotate(rotated),
-        RosterRecord::Retire(enrolled.member.keeper),
-    ]);
-    let reconfigure = fixture.link(
-        authority,
-        2,
-        3,
-        LinkKind::Reconfigure {
-            slot: 1,
-            member: enrolled.member,
-            zone: enrolled.zone,
-            roster_at: Lsn(1),
-        },
-        &archive.leaves,
-        &[0, 1],
-    );
-    authority.links.push(reconfigure);
-    let inclusion = Inclusion {
-        cut: archive.cut.clone(),
-        at: Lsn(2),
-        leaf: archive.leaves[1],
-        path: vec![[23; 32]],
-    };
-
-    let archive_bytes = archive.bytes().unwrap();
-    let inclusion_bytes = inclusion.bytes().unwrap();
-    assert_eq!(Archive::decode(&archive_bytes), Ok(archive));
-    assert_eq!(Inclusion::decode(&inclusion_bytes), Ok(inclusion));
-
-    let mut hash = Sha256::new();
-    hash.update(fixture.anchor.bytes());
-    hash.update(archive_bytes);
-    hash.update(inclusion_bytes);
-    let actual: [u8; 32] = hash.finalize().into();
-    // The pre-refactor v1 codec produced this digest.
-    assert_eq!(
-        actual,
-        [
-            139, 62, 67, 0, 233, 231, 65, 180, 194, 166, 255, 207, 254, 80, 45, 196, 210, 155, 156,
-            18, 224, 212, 78, 100, 202, 14, 218, 194, 127, 200, 63, 214
-        ]
-    );
-}

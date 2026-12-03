@@ -2,11 +2,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::body::body;
 use super::fields::{
-    GenesisHeader, LinkBody, LinkHeader, RosterEntryBody, put_genesis_body, put_link_body,
-    take_genesis_body, take_link,
+    GenesisBody, GenesisHeader, LinkBody, LinkHeader, PrevBody, RosterEntryBody, ScopeBody,
+    put_genesis_body, put_link_body, take_genesis_body, take_link,
 };
 use super::framing::{GENESIS, LINK, finished, strip_tag};
-use crate::kernel::{Genesis, Link as EntryLink, LinkKind, Zone};
+use crate::kernel::{
+    CellId, Durability, Ensemble, Genesis, Link as EntryLink, LinkKind, PoolId, Prev, Scope, Zone,
+};
 use crate::{Digest, LinkIndex, ProofError, StreamId};
 
 pub(super) fn valid_zone(zone: &str) -> bool {
@@ -19,29 +21,74 @@ pub(super) fn decode_zone(bytes: &[u8]) -> Result<Zone, ProofError> {
         .map_err(|_| ProofError::Encoding)
 }
 
+pub(super) fn scope_body(scope: &Scope) -> ScopeBody<'_> {
+    ScopeBody {
+        cell: scope.cell.as_str().as_bytes(),
+        pool: scope.pool.as_str().as_bytes(),
+    }
+}
+
+pub(super) fn decode_scope(body: ScopeBody<'_>) -> Result<Scope, ProofError> {
+    let name = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| ProofError::Encoding)
+    };
+    Ok(Scope {
+        cell: CellId::new(name(body.cell)?).ok_or(ProofError::Encoding)?,
+        pool: PoolId::new(name(body.pool)?).ok_or(ProofError::Encoding)?,
+    })
+}
+
+fn slots(ensemble: &Ensemble) -> Vec<RosterEntryBody<'_>> {
+    ensemble
+        .iter()
+        .map(|(member, zone)| RosterEntryBody {
+            member: *member,
+            zone: zone.as_bytes(),
+            attestation: None,
+        })
+        .collect()
+}
+
+fn decode_slots(slots: Vec<RosterEntryBody<'_>>) -> Result<Ensemble, ProofError> {
+    slots
+        .into_iter()
+        .map(|entry| Ok((entry.member, decode_zone(entry.zone)?)))
+        .collect()
+}
+
 impl Genesis {
+    /// Canonical segment-genesis bytes (`docs/endgame/IMPLEMENTATION.md`
+    /// §2.2). Fails if `members.len() != n`, a zone or scope name is empty
+    /// or longer than 255 bytes, or `base` differs from `prev.base`.
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
-        if self.members.len() != usize::from(self.params.n) {
-            return Err(ProofError::Encoding);
-        }
-        let mut out = GENESIS.to_vec();
-        let header = GenesisHeader {
-            journal: self.journal,
-            creator: self.creator,
-            nonce: self.nonce,
-            roster_at: self.roster_at,
-            params: self.params,
+        let body = GenesisBody {
+            header: GenesisHeader {
+                journal: self.journal,
+                nonce: self.nonce,
+                roster_at: self.roster_at,
+                params: self.params,
+                base: self.base,
+            },
+            members: slots(&self.members),
+            prev: self.prev.as_ref().map(|prev| PrevBody {
+                log: prev.log,
+                stream: prev.stream,
+                base: prev.base,
+                epoch_floor: prev.epoch_floor,
+                ensemble: slots(&prev.ensemble),
+                writer_scope: scope_body(&prev.writer_scope),
+            }),
+            writer_scope: scope_body(&self.writer_scope),
+            reader_scope: scope_body(&self.reader_scope),
+            durability: match self.durability {
+                Durability::Quorum => 0,
+                Durability::Archived => 1,
+            },
         };
-        let members: Vec<_> = self
-            .members
-            .iter()
-            .map(|(member, zone)| RosterEntryBody {
-                member: *member,
-                zone: zone.as_bytes(),
-                attestation: None,
-            })
-            .collect();
-        if !put_genesis_body(&mut out, &header, &members) {
+        let mut out = GENESIS.to_vec();
+        if !put_genesis_body(&mut out, &body) {
             return Err(ProofError::Encoding);
         }
         Ok(out)
@@ -49,21 +96,43 @@ impl Genesis {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProofError> {
         let mut input = body(strip_tag(bytes, GENESIS).ok_or(ProofError::Encoding)?);
-        let (header, members) = take_genesis_body(&mut input).ok_or(ProofError::Encoding)?;
+        let genesis = take_genesis_body(&mut input).ok_or(ProofError::Encoding)?;
         if !finished(input.remaining()) {
             return Err(ProofError::Encoding);
         }
-        let members = members
-            .into_iter()
-            .map(|entry| Ok((entry.member, decode_zone(entry.zone)?)))
-            .collect::<Result<_, ProofError>>()?;
+        let prev = match genesis.prev {
+            None => None,
+            Some(prev) => Some(Prev {
+                log: prev.log,
+                stream: prev.stream,
+                base: prev.base,
+                epoch_floor: prev.epoch_floor,
+                ensemble: decode_slots(prev.ensemble)?,
+                writer_scope: decode_scope(prev.writer_scope)?,
+            }),
+        };
+        let base_matches = match &prev {
+            Some(prev) => prev.base == genesis.header.base,
+            None => genesis.header.base.0 == 0,
+        };
+        if !base_matches {
+            return Err(ProofError::Encoding);
+        }
         Ok(Self {
-            journal: header.journal,
-            creator: header.creator,
-            nonce: header.nonce,
-            roster_at: header.roster_at,
-            params: header.params,
-            members,
+            journal: genesis.header.journal,
+            nonce: genesis.header.nonce,
+            roster_at: genesis.header.roster_at,
+            params: genesis.header.params,
+            members: decode_slots(genesis.members)?,
+            base: genesis.header.base,
+            prev,
+            writer_scope: decode_scope(genesis.writer_scope)?,
+            reader_scope: decode_scope(genesis.reader_scope)?,
+            durability: match genesis.durability {
+                0 => Durability::Quorum,
+                1 => Durability::Archived,
+                _ => return Err(ProofError::Encoding),
+            },
         })
     }
 
@@ -71,6 +140,7 @@ impl Genesis {
         Ok(Sha256::digest(self.bytes()?).into())
     }
 
+    /// `StreamId(segment) = SHA-256(bytes)[..16]`.
     pub fn stream_id(&self) -> Result<StreamId, ProofError> {
         Ok(stream_id(self.digest()?))
     }
@@ -101,14 +171,13 @@ impl Link {
             epoch: self.entry.epoch,
             at: self.entry.at,
         };
+        let next;
         let body = match &self.entry.kind {
             LinkKind::Seal { proposal, tenure } => LinkBody::Seal(*proposal, *tenure),
-            LinkKind::Reconfigure {
-                slot,
-                member,
-                zone,
-                roster_at,
-            } => LinkBody::Reconfigure(*slot, *member, zone.as_bytes(), *roster_at),
+            LinkKind::Extend { next: successor } => {
+                next = successor.bytes()?;
+                LinkBody::Extend(&next)
+            }
             LinkKind::End => LinkBody::End,
         };
         if !put_link_body(&mut out, &header, &body) {
@@ -122,11 +191,8 @@ impl Link {
         let (header, link) = take_link(&mut input).ok_or(ProofError::Encoding)?;
         let kind = match link {
             LinkBody::Seal(proposal, tenure) => LinkKind::Seal { proposal, tenure },
-            LinkBody::Reconfigure(slot, member, zone, roster_at) => LinkKind::Reconfigure {
-                slot,
-                member,
-                zone: decode_zone(zone)?,
-                roster_at,
+            LinkBody::Extend(next) => LinkKind::Extend {
+                next: Box::new(Genesis::decode(next)?),
             },
             LinkBody::End => LinkKind::End,
         };

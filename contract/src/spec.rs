@@ -635,6 +635,7 @@ mod effects_core;
 #[path = "spec/observation.rs"]
 mod observation;
 
+
 #[cfg(not(verus_keep_ghost))]
 mod model {
     use super::{
@@ -644,19 +645,22 @@ mod model {
         same_bytes,
     };
     use crate::next::{
-        Epoch, Guard, JournalError, Lsn, MAX_APPEND_RECORDS, Mode, Page, Result, StreamId, Tenure,
-        View,
+        Epoch, Genesis, GenesisSpec, Guard, JournalError, JournalId, KeyDigest, Lsn,
+        MAX_APPEND_RECORDS, Mode, Page, Placement, Result, Scope, StreamId, Tenure, View,
     };
     use bytes::Bytes;
 
-    // The reference fixtures use opaque genesis bytes and one quiet period.
+    /// The quiet period of the conformance fixtures' geneses.
     pub(crate) const REFERENCE_QUIET_MS: u64 = 10_000;
 
+    /// One handle's session: a fresh proposal, the node key that
+    /// authenticates it, and the scope its certificate names (CONTRACT §5).
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Session {
         pub proposal: u128,
-        pub may_write: bool,
+        pub key: KeyDigest,
+        pub scope: Scope,
     }
 
     impl Holder {
@@ -669,12 +673,12 @@ mod model {
     }
 
     impl Session {
-        pub fn holder(self) -> Holder {
+        pub fn holder(&self) -> Holder {
             Holder::Session(self.proposal)
         }
     }
 
-    /// Payload limits from the stream genesis. The reference fixtures fix these at open.
+    /// Payload limits of one log, fixed by its root genesis.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Limits {
         pub max_record_bytes: usize,
@@ -692,14 +696,26 @@ mod model {
         }
     }
 
+    impl Limits {
+        /// The limits a genesis spec fixes.
+        pub fn of(spec: &GenesisSpec) -> Self {
+            Self {
+                max_record_bytes: usize::try_from(spec.max_record_bytes).unwrap_or(usize::MAX),
+                max_append_bytes: usize::try_from(spec.max_batch_bytes).unwrap_or(usize::MAX),
+                quota_bytes: spec.quota_bytes,
+            }
+        }
+    }
+
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Mut {
-        Create(StreamId),
+        Create(Genesis),
         Seal(Epoch, Guard),
         Append(Epoch, Lsn, Vec<Bytes>),
         Trim(Epoch, Lsn),
         End(Epoch, Lsn),
+        Extend(Epoch, Placement),
     }
 
     impl Mut {
@@ -709,7 +725,8 @@ mod model {
                 Self::Seal(epoch, _)
                 | Self::Append(epoch, ..)
                 | Self::Trim(epoch, ..)
-                | Self::End(epoch, ..) => Some(epoch),
+                | Self::End(epoch, ..)
+                | Self::Extend(epoch, ..) => Some(epoch),
             }
         }
     }
@@ -731,6 +748,46 @@ mod model {
         Page(Page),
     }
 
+    /// One segment of a virtual log as the contract sees it: where it starts
+    /// and who may claim, write and read it.
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct Segment {
+        /// The virtual position before the segment's first record.
+        pub base: Lsn,
+        pub journal: JournalId,
+        pub writer_scope: Scope,
+        pub reader_scope: Scope,
+        /// The epoch of the `Extend` that started it (0 for the first).
+        pub epoch_floor: u64,
+        /// The predecessor's writer scope: its mover may claim at exactly
+        /// `epoch_floor` (IMPLEMENTATION I4).
+        pub prev_writer_scope: Option<Scope>,
+    }
+
+    impl Segment {
+        fn first(root: &Genesis) -> Self {
+            Self {
+                base: Lsn(0),
+                journal: root.journal(),
+                writer_scope: root.spec().writer_scope.clone(),
+                reader_scope: root.spec().reader_scope.clone(),
+                epoch_floor: 0,
+                prev_writer_scope: None,
+            }
+        }
+
+        fn readable(&self, scope: &Scope) -> bool {
+            self.writer_scope == *scope || self.reader_scope == *scope
+        }
+
+        /// `admits_claim` for a Writer ballot at `epoch`.
+        fn claimable(&self, scope: &Scope, epoch: Epoch) -> bool {
+            self.writer_scope == *scope
+                || (epoch.0 == self.epoch_floor && self.prev_writer_scope.as_ref() == Some(scope))
+        }
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub enum Stream {
         #[default]
@@ -738,12 +795,52 @@ mod model {
         Live(Live),
     }
 
+    /// A live virtual log: the committed state of its records and seals,
+    /// its segments in order, and the key behind each seal.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Live {
         pub(super) state: LiveState<Bytes>,
+        root: Genesis,
+        segments: Vec<Segment>,
+        keys: Vec<(Holder, KeyDigest)>,
+        /// The least archive cut any observation may report: the highest
+        /// position acknowledged under `Durability::Archived`.
+        acked: u64,
     }
 
     impl Live {
+        fn new(root: Genesis) -> Self {
+            Self {
+                state: delta::create(),
+                segments: vec![Segment::first(&root)],
+                root,
+                keys: Vec::new(),
+                acked: 0,
+            }
+        }
+
+        pub fn root(&self) -> &Genesis {
+            &self.root
+        }
+
+        pub fn limits(&self) -> Limits {
+            Limits::of(self.root.spec())
+        }
+
+        pub fn segments(&self) -> &[Segment] {
+            &self.segments
+        }
+
+        pub fn tail(&self) -> &Segment {
+            self.segments.last().expect("a live log has a segment")
+        }
+
+        /// The segment holding virtual position `at`, or the tail.
+        pub fn segment_of(&self, at: Lsn) -> &Segment {
+            let index = self.segments.partition_point(|segment| segment.base < at);
+            &self.segments[index.saturating_sub(1)]
+        }
+
         pub fn head(&self) -> Lsn {
             Lsn(committed::records(&self.state.log).len() as u64)
         }
@@ -763,9 +860,60 @@ mod model {
                 .map(|&(epoch, holder)| (Epoch(epoch), holder))
         }
 
+        /// The key that sealed the current tenure.
+        pub fn writer(&self) -> Option<KeyDigest> {
+            let (_, holder) = self.sealed()?;
+            self.key_of(holder)
+        }
+
+        fn key_of(&self, holder: Holder) -> Option<KeyDigest> {
+            self.keys
+                .iter()
+                .rev()
+                .find(|(sealed, _)| *sealed == holder)
+                .map(|(_, key)| *key)
+        }
+
+        /// The archive cut a reference journal reports: it has no colder
+        /// tier, so every committed position is durable once committed.
+        pub fn archived(&self) -> Lsn {
+            self.head()
+        }
+
         #[cfg(feature = "conformance")]
         pub(crate) fn was_sealed(&self, epoch: Epoch, holder: Holder) -> bool {
             self.state.seals.contains(&(epoch.0, holder))
+        }
+
+        #[cfg(feature = "conformance")]
+        pub(crate) fn note_archived(&mut self, last: Lsn) {
+            self.acked = self.acked.max(last.0);
+        }
+
+        pub(crate) fn acked(&self) -> Lsn {
+            Lsn(self.acked)
+        }
+
+        fn holds(&self, holder: Holder, epoch: Epoch) -> bool {
+            self.sealed() == Some((epoch, holder))
+        }
+
+        /// Read admission: `writer_scope ∪ reader_scope` of every segment
+        /// from the one holding `from` to the tail, or the sealing session.
+        pub fn may_read(&self, session: &Session, from: Option<Lsn>) -> bool {
+            if self
+                .sealed()
+                .is_some_and(|(_, holder)| holder == session.holder())
+            {
+                return true;
+            }
+            let start = match from {
+                Some(from) => self.segments.partition_point(|segment| segment.base < from),
+                None => self.segments.len(),
+            };
+            self.segments[start.saturating_sub(1)..]
+                .iter()
+                .all(|segment| segment.readable(&session.scope))
         }
 
         pub fn page(&self, from: Lsn, max: usize) -> Page {
@@ -790,16 +938,27 @@ mod model {
                 Self::Live(live) => Some(live),
             }
         }
+
+        #[cfg(feature = "conformance")]
+        pub(crate) fn live_mut(&mut self) -> Option<&mut Live> {
+            match self {
+                Self::Absent => None,
+                Self::Live(live) => Some(live),
+            }
+        }
     }
 
     /// Only committed changes are persisted. Idempotent successes carry no delta.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Delta {
-        Created,
-        Sealed(Epoch, Holder),
+        Created(Genesis),
+        /// A seal and the key of the session that installed it.
+        Sealed(Epoch, Holder, KeyDigest),
         Appended(Lsn, Vec<(Epoch, Bytes)>),
         Floor(Lsn),
         Ended(Lsn),
+        /// The log continues on a new segment starting at its head.
+        Extended(Segment),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -821,8 +980,8 @@ mod model {
     }
 
     /// All legal replies and the effect of success. Decisions never change the input state.
-    pub fn decide(limits: &Limits, stream: &Stream, caller: &Session, mutation: &Mut) -> Decision {
-        decide_as(limits, stream, *caller, caller.holder(), mutation, None)
+    pub fn decide(stream: &Stream, caller: &Session, mutation: &Mut) -> Decision {
+        decide_as(stream, caller, caller.holder(), mutation, None)
     }
 
     fn seal_guard(mutation: &Mut) -> Option<u64> {
@@ -834,13 +993,12 @@ mod model {
 
     /// Selects the reference's first witnessed refusal or its successful change.
     pub(crate) fn decide_reference(
-        limits: &Limits,
         stream: &Stream,
         caller: &Session,
         mutation: &Mut,
         idle_ms: u64,
     ) -> Result<(Value, Option<Delta>)> {
-        let decision = decide(limits, stream, caller, mutation);
+        let decision = decide(stream, caller, mutation);
         let sealed = stream.live().and_then(Live::sealed);
         let Some((value, change)) = decision.success else {
             // Only a seal installed by the reference can witness Fenced.
@@ -851,8 +1009,10 @@ mod model {
             return Err(refusal.unwrap_or(JournalError::Unavailable));
         };
         let competing = sealed.is_some() && matches!(change, Some(Delta::Sealed(..)));
-        if let Some(quiet_ms) =
-            guard_refusal(competing, seal_guard(mutation), idle_ms, REFERENCE_QUIET_MS)
+        let quiet_ms = stream
+            .live()
+            .map_or(REFERENCE_QUIET_MS, |live| live.root().spec().quiet_ms);
+        if let Some(quiet_ms) = guard_refusal(competing, seal_guard(mutation), idle_ms, quiet_ms)
         {
             return Err(JournalError::Active { quiet_ms });
         }
@@ -867,8 +1027,15 @@ mod model {
         guard_refusal(installs, seal_guard(mutation), 0, u64::MAX) == Some(quiet_ms)
     }
 
-    pub(crate) fn read_start(stream: &Stream, from: Lsn) -> Result<&Live> {
+    pub(crate) fn read_start<'a>(
+        stream: &'a Stream,
+        session: &Session,
+        from: Lsn,
+    ) -> Result<&'a Live> {
         let live = stream.live().ok_or(JournalError::NotFound)?;
+        if !live.may_read(session, Some(from)) {
+            return Err(JournalError::Unauthorized);
+        }
         if let Some(floor) = read_trimmed(from.0, live.floor().0) {
             return Err(JournalError::Trimmed { floor: Lsn(floor) });
         }
@@ -876,6 +1043,10 @@ mod model {
     }
 
     pub(crate) fn observe_head(stream: &Stream, caller: &Session, mode: Mode) -> Result<View> {
+        let live = stream.live().ok_or(JournalError::NotFound)?;
+        if !live.may_read(caller, None) {
+            return Err(JournalError::Unauthorized);
+        }
         let mut current = view(stream, caller).ok_or(JournalError::NotFound)?;
         if mode == Mode::Acknowledged {
             current.mine = false;
@@ -883,20 +1054,68 @@ mod model {
         Ok(current)
     }
 
+    /// Who may attempt the mutation at all (SPEC §10.3, CONTRACT §5). A
+    /// refusal here is `Unauthorized`, which is definite.
+    ///
+    /// - `create`: a node in the root's `writer_scope`.
+    /// - `seal`: `admits_claim` on the tail segment.
+    /// - `append`, `trim`, `end`: the session holding the seal, or a node
+    ///   that could claim the tail (who then sees `Fenced`).
+    /// - `extend`: as `append`, and the caller may create on the successor:
+    ///   it lies in the tail's or the new `writer_scope`.
+    fn authorized(
+        stream: &Stream,
+        caller: &Session,
+        holder: Holder,
+        mutation: &Mut,
+        adopted: Option<Epoch>,
+    ) -> bool {
+        if let Mut::Create(genesis) = mutation {
+            return genesis.spec().writer_scope == caller.scope;
+        }
+        let Some(live) = stream.live() else {
+            return true;
+        };
+        if matches!(holder, Holder::Custody(_)) {
+            // Custody is the journal's pool manager (`Role::Pool`).
+            return true;
+        }
+        let tail = live.tail();
+        match mutation {
+            Mut::Create(_) => unreachable!(),
+            Mut::Seal(epoch, _) => tail.claimable(&caller.scope, *epoch),
+            Mut::Append(epoch, ..) | Mut::Trim(epoch, _) | Mut::End(epoch, _) => {
+                adopted == Some(*epoch)
+                    || live.holds(holder, *epoch)
+                    || tail.claimable(&caller.scope, *epoch)
+            }
+            Mut::Extend(epoch, to) => {
+                (adopted == Some(*epoch)
+                    || live.holds(holder, *epoch)
+                    || tail.claimable(&caller.scope, *epoch))
+                    && (tail.writer_scope == caller.scope || to.writer_scope == caller.scope)
+            }
+        }
+    }
+
     /// Evaluates an external custody seal, or adoption under a previously installed writer seal.
     pub(crate) fn decide_as(
-        limits: &Limits,
         stream: &Stream,
-        caller: Session,
+        caller: &Session,
         holder: Holder,
         mutation: &Mut,
         adopted: Option<Epoch>,
     ) -> Decision {
+        let limits = match (stream.live(), mutation) {
+            (Some(live), _) => live.limits(),
+            (None, Mut::Create(genesis)) => Limits::of(genesis.spec()),
+            (None, _) => Limits::default(),
+        };
         let plan = decision::decide(
-            plan_limits(limits),
+            plan_limits(&limits),
             stream.live().map(plan_state),
-            plan_caller(caller, adopted),
-            plan_mutation(limits, stream, holder, mutation),
+            plan_caller(authorized(stream, caller, holder, mutation, adopted), caller, adopted),
+            plan_mutation(&limits, stream, holder, mutation),
         );
         let mut decision = Decision {
             refusals: Vec::new(),
@@ -910,7 +1129,7 @@ mod model {
                     value,
                     success
                         .change
-                        .map(|change| delta_from_plan(mutation, change)),
+                        .map(|change| delta_from_plan(stream, caller, mutation, change)),
                 )
             }),
         };
@@ -953,9 +1172,9 @@ mod model {
         }
     }
 
-    fn plan_caller(session: Session, adopted: Option<Epoch>) -> decision::Caller {
+    fn plan_caller(authorized: bool, session: &Session, adopted: Option<Epoch>) -> decision::Caller {
         decision::Caller {
-            authorized: session.may_write,
+            authorized,
             proposal: session.proposal,
             adopted: adopted.map(|epoch| epoch.0),
         }
@@ -979,7 +1198,7 @@ mod model {
     ) -> decision::Mutation {
         use decision::Mutation;
         match mutation {
-            Mut::Create(id) => Mutation::Create(id.0),
+            Mut::Create(genesis) => Mutation::Create(genesis.stream_id().0),
             Mut::Seal(epoch, _) => Mutation::Seal {
                 epoch: epoch.0,
                 holder,
@@ -1018,14 +1237,25 @@ mod model {
                 epoch: epoch.0,
                 size: size.0,
             },
+            Mut::Extend(epoch, _) => Mutation::Extend { epoch: epoch.0 },
         }
     }
 
-    fn delta_from_plan(mutation: &Mut, change: decision::Change) -> Delta {
+    fn delta_from_plan(
+        stream: &Stream,
+        caller: &Session,
+        mutation: &Mut,
+        change: decision::Change,
+    ) -> Delta {
         use decision::Change;
         match change {
-            Change::Create => Delta::Created,
-            Change::Seal(epoch, holder) => Delta::Sealed(Epoch(epoch), holder),
+            Change::Create => {
+                let Mut::Create(genesis) = mutation else {
+                    unreachable!()
+                };
+                Delta::Created(genesis.clone())
+            }
+            Change::Seal(epoch, holder) => Delta::Sealed(Epoch(epoch), holder, caller.key),
             Change::Append { from, skip, epoch } => {
                 let Mut::Append(_, _, records) = mutation else {
                     unreachable!()
@@ -1041,18 +1271,30 @@ mod model {
             }
             Change::Trim(floor) => Delta::Floor(Lsn(floor)),
             Change::End(size) => Delta::Ended(Lsn(size)),
+            Change::Extend(head) => {
+                let Mut::Extend(epoch, to) = mutation else {
+                    unreachable!()
+                };
+                let tail = stream.live().expect("an extend needs a live log").tail();
+                Delta::Extended(Segment {
+                    base: Lsn(head),
+                    journal: to.journal,
+                    writer_scope: to.writer_scope.clone(),
+                    reader_scope: to.reader_scope.clone(),
+                    epoch_floor: epoch.0,
+                    prev_writer_scope: Some(tail.writer_scope.clone()),
+                })
+            }
         }
     }
 
     /// Applies a committed delta. Returns false for a delta inconsistent with the prefix.
     pub fn apply(stream: &mut Stream, delta: Delta) -> bool {
         if let Stream::Absent = stream {
-            if !matches!(delta, Delta::Created) {
+            let Delta::Created(genesis) = delta else {
                 return false;
-            }
-            *stream = Stream::Live(Live {
-                state: delta::create(),
-            });
+            };
+            *stream = Stream::Live(Live::new(genesis));
             return true;
         }
 
@@ -1060,8 +1302,24 @@ mod model {
             unreachable!()
         };
         let change = match delta {
-            Delta::Created => return false,
-            Delta::Sealed(epoch, holder) => LiveDelta::Seal(epoch.0, holder),
+            Delta::Created(_) => return false,
+            Delta::Sealed(epoch, holder, key) => {
+                if !delta::apply(&mut live.state, LiveDelta::Seal(epoch.0, holder)) {
+                    return false;
+                }
+                live.keys.push((holder, key));
+                return true;
+            }
+            Delta::Extended(segment) => {
+                if live.state.ended.is_some()
+                    || segment.base != live.head()
+                    || segment.epoch_floor < live.tail().epoch_floor
+                {
+                    return false;
+                }
+                live.segments.push(segment);
+                return true;
+            }
             Delta::Appended(at, entries) => {
                 let bytes = entries.iter().map(|(_, record)| record.len() as u128).sum();
                 let entries = entries
@@ -1135,23 +1393,23 @@ mod model {
     }
 
     /// Deltas for successive admissible prefix effects. Apply zero or more in order.
-    pub fn effects(
-        limits: &Limits,
-        stream: &Stream,
-        caller: &Session,
-        mutation: &Mut,
-    ) -> Vec<Delta> {
+    pub fn effects(stream: &Stream, caller: &Session, mutation: &Mut) -> Vec<Delta> {
         let live = stream.live();
+        let limits = live.map_or_else(Limits::default, Live::limits);
         let state = live.map(plan_state);
-        let projected = plan_caller(*caller, None);
+        let projected = plan_caller(
+            authorized(stream, caller, caller.holder(), mutation, None),
+            caller,
+            None,
+        );
         let Mut::Append(epoch, at, records) = mutation else {
             return effects_core::single(
-                plan_limits(limits),
+                plan_limits(&limits),
                 state,
                 projected,
-                plan_mutation(limits, stream, caller.holder(), mutation),
+                plan_mutation(&limits, stream, caller.holder(), mutation),
             )
-            .map(|change| delta_from_plan(mutation, change))
+            .map(|change| delta_from_plan(stream, caller, mutation, change))
             .into_iter()
             .collect();
         };
@@ -1180,7 +1438,7 @@ mod model {
                 .any(|r| r.bytes > limits.max_record_bytes as u64),
             total: facts.iter().map(|r| r.bytes as u128).sum(),
         };
-        effects_core::append(plan_limits(limits), state, projected, batch)
+        effects_core::append(plan_limits(&limits), state, projected, batch)
             .into_iter()
             .map(|index| {
                 Delta::Appended(

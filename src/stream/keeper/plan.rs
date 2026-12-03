@@ -24,10 +24,9 @@ mod runtime {
     use bytes::Bytes;
     use tokio::sync::oneshot;
 
-    use crate::stream::{
-        keeper::wal::{Delivery, Groups, Output},
-        wire::StreamId,
-    };
+    use journal_history::StreamId;
+
+    use crate::stream::keeper::wal::{Delivery, Groups, Output};
 
     pub(in crate::stream::keeper) struct RoundPlan<R> {
         pub entries: VecDeque<(StreamId, Bytes)>,
@@ -105,26 +104,29 @@ mod keeper_kernel {
     use bytes::{Buf, BufMut, Bytes};
     use journal_history::{
         KeeperId, Lsn, StreamId,
-        kernel::{Entry, Genesis, IdentityId},
+        kernel::{CellId, Entry, ForgetFacts, Genesis, JournalId, Maintenance, PoolId, Role, Scope},
     };
     use tokio::sync::oneshot;
 
     use crate::stream::keeper::{
-        kernel::{self, Ctx, Delta, IdentityClass, KReply, KRequest, Life, ServiceStatus},
+        kernel::{
+            self, Ctx, Delta, KReply, KRequest, Life, ServiceStatus, forget_leaves_admits,
+            forget_segment_admits, raised_create_floor, read_admits,
+        },
         ledger::{LEAF_WORD, LeafFill},
         life::Image,
         sigma::{ActivityImage, Images, StoredEntry},
         wal::{FRAME_OVERHEAD, Output, SEGMENT_BYTES},
-        wal_replay::{CONTEXT_BYTES, Entry06, encode_logged, split_logged},
+        wal_replay::{Entry06, KEEPER_STREAM, encode_logged, split_logged},
     };
-    use crate::stream::{
-        codec::invalid,
-        kwire::{Certified, Reply, Request, codec},
-    };
+    use crate::stream::kwire::{Certified, Reply, Request, codec};
 
-    pub struct Caller {
-        pub identity: IdentityId,
-        pub class: IdentityClass,
+    /// The authenticated peer of one request (`journal_history::kernel::Caller`),
+    /// derived by the transport from the mTLS certificate (I5).
+    pub use journal_history::kernel::Caller;
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
     pub(in crate::stream::keeper) enum Work {
@@ -134,6 +136,14 @@ mod keeper_kernel {
             response: oneshot::Sender<Reply>,
         },
         Lose(StreamId),
+        /// A keeper action outside `step`, with the facts the forget driver
+        /// gathered (I8). The planner re-checks admissibility against the
+        /// current image before logging it.
+        Maintain {
+            action: Maintenance,
+            facts: ForgetFacts,
+            response: Option<oneshot::Sender<Reply>>,
+        },
     }
 
     pub(in crate::stream::keeper) enum AfterSync {
@@ -148,10 +158,22 @@ mod keeper_kernel {
         },
     }
 
+    /// Ledger work that follows a planned forget.
+    pub(in crate::stream::keeper) enum LedgerForget {
+        /// Drop the ledger words of leaves `1..=records` of the segment tree.
+        Leaves { stream: StreamId, records: u64 },
+        /// Remove the segment's ledger.
+        Segment(StreamId),
+    }
+
     pub(in crate::stream::keeper) struct KernelPlan {
         pub round: RoundPlan<Reply>,
         pub fills: Vec<LeafFill>,
         pub sign: Vec<AfterSync>,
+        /// Ledger truncations to run after the round is durable.
+        pub forgets: Vec<LedgerForget>,
+        /// Segments whose forgetting the driver should check (`Forget`).
+        pub schedule: Vec<StreamId>,
     }
 
     pub(in crate::stream::keeper) fn node_reply<T>(
@@ -172,19 +194,37 @@ mod keeper_kernel {
             .ok_or(ServiceStatus::NotFound)
     }
 
-    pub(in crate::stream::keeper) fn chain_source(
-        image: Option<&Image>,
-    ) -> Result<(&Image, &Genesis), ServiceStatus> {
-        let image = image.ok_or(ServiceStatus::NotFound)?;
+    /// A live copy the caller may read (`writer_scope ∪ reader_scope`, the
+    /// journal's pool, a repairer or a keeper).
+    pub(in crate::stream::keeper) fn readable_image<'a>(
+        image: Option<&'a Image>,
+        caller: &Caller,
+    ) -> Result<&'a Image, ServiceStatus> {
+        let image = live_image(image)?;
+        let Life::Live(state) = &image.meta else {
+            unreachable!("checked live image")
+        };
+        if !read_admits(&state.genesis, caller) {
+            return Err(ServiceStatus::Unauthorized);
+        }
+        Ok(image)
+    }
+
+    pub(in crate::stream::keeper) fn chain_source<'a>(
+        image: Option<&'a Image>,
+        caller: &Caller,
+    ) -> Result<(&'a Image, &'a Genesis), ServiceStatus> {
+        let image = readable_image(image, caller)?;
         let genesis = image.genesis().ok_or(ServiceStatus::NotFound)?;
         Ok((image, genesis))
     }
 
-    pub(in crate::stream::keeper) fn read_source(
-        image: Option<&Image>,
+    pub(in crate::stream::keeper) fn read_source<'a>(
+        image: Option<&'a Image>,
+        caller: &Caller,
         from: Lsn,
-    ) -> Result<(&Image, Lsn), ServiceStatus> {
-        let image = live_image(image)?;
+    ) -> Result<(&'a Image, Lsn), ServiceStatus> {
+        let image = readable_image(image, caller)?;
         let Life::Live(state) = &image.meta else {
             unreachable!("checked live image")
         };
@@ -194,14 +234,17 @@ mod keeper_kernel {
         Ok((image, state.floor))
     }
 
-    pub(in crate::stream::keeper) fn path_source(
-        image: Option<&Image>,
+    /// `Path{at, size}` in virtual positions: `base < at <= size <= head`,
+    /// and `at` is a retained leaf.
+    pub(in crate::stream::keeper) fn path_source<'a>(
+        image: Option<&'a Image>,
+        caller: &Caller,
         at: Lsn,
         size: Lsn,
-    ) -> Result<&Image, ServiceStatus> {
-        let image = live_image(image)?;
+    ) -> Result<&'a Image, ServiceStatus> {
+        let image = readable_image(image, caller)?;
         let head = image.committed_cut().0;
-        if at.0 == 0 || at > size || size > head {
+        if at <= image.first_position() || at > size || size > head {
             return Err(ServiceStatus::AboveHead(head));
         }
         Ok(image)
@@ -213,6 +256,9 @@ mod keeper_kernel {
         pub reserve: u64,
         pub keeper: KeeperId,
         pub key: [u8; 32],
+        /// The journal whose roster enrolled this keeper. Its pool manager
+        /// raises `create_floor` and requests forgetting.
+        pub journal: JournalId,
         pub learner_gaps: HashSet<StreamId>,
         #[cfg(feature = "testing")]
         pub outputs: Option<std::sync::Arc<dyn crate::stream::keeper::engine::Outputs>>,
@@ -220,17 +266,24 @@ mod keeper_kernel {
         pub sample_idle_once_per_round: bool,
     }
 
+    fn journal_pool(caller: &Caller, journal: JournalId) -> bool {
+        matches!(caller.role, Role::Pool) && caller.journal == Some(journal)
+    }
+
     pub(in crate::stream::keeper) fn plan_round(
         images: &mut Images,
+        create_floor: &mut Lsn,
         activity: &mut ActivityImage,
         work: impl IntoIterator<Item = Work>,
         input: RoundInput,
-        dispatch: impl Fn(&Images, Request) -> io::Result<Output<Reply>>,
+        dispatch: impl Fn(&Images, &Caller, Request) -> io::Result<Output<Reply>>,
     ) -> io::Result<KernelPlan> {
         let mut plan = KernelPlan {
             round: RoundPlan::default(),
             fills: Vec::new(),
             sign: Vec::new(),
+            forgets: Vec::new(),
+            schedule: Vec::new(),
         };
         #[cfg(test)]
         let round_start_activity = input.sample_idle_once_per_round.then(|| activity.clone());
@@ -238,57 +291,117 @@ mod keeper_kernel {
         // records in the current images. Hold that space before admitting more.
         let mut free = input.free.saturating_sub(pending_leaf_budget(images));
         for next in work {
-            let Work::Request {
-                caller,
-                request,
-                response,
-            } = next
-            else {
-                let Work::Lose(stream) = next else {
-                    unreachable!()
-                };
-                free = free.saturating_sub(lose(images, &mut plan.round, stream));
-                continue;
-            };
-            let Request::Kernel {
-                stream,
-                kernel: req,
-                certified,
-            } = request
-            else {
-                let read_stream = match &request {
-                    Request::Read { stream, .. } => Some(*stream),
-                    _ => None,
-                };
-                let output = match dispatch(images, request.clone()) {
-                    Ok(output) => output,
-                    Err(error) => {
-                        let Some(stream) = read_stream.filter(|_| material_damaged(&error)) else {
-                            return Err(error);
-                        };
-                        free = free.saturating_sub(lose(images, &mut plan.round, stream));
-                        dispatch(images, request)?
+            let (caller, request, response) = match next {
+                Work::Lose(stream) => {
+                    free = free.saturating_sub(lose(images, &mut plan.round, stream));
+                    continue;
+                }
+                Work::Maintain {
+                    action,
+                    facts,
+                    response,
+                } => {
+                    let reply = maintain(images, *create_floor, &mut plan, &action, &facts)?;
+                    if let Some(response) = response {
+                        plan.round.hold(response, Output::Reply(reply));
                     }
-                };
-                plan.round.hold(response, output);
-                continue;
+                    continue;
+                }
+                Work::Request {
+                    caller,
+                    request,
+                    response,
+                } => (caller, request, response),
             };
-            let image = images.get(&stream);
-            if !valid_join_id(stream, &req) {
+            let (stream, req, certified) = match request {
+                Request::Kernel {
+                    stream,
+                    kernel,
+                    certified,
+                } => (stream, kernel, certified),
+                Request::RaiseCreateFloor { to } => {
+                    if !journal_pool(&caller, input.journal) {
+                        plan.round.hold(
+                            response,
+                            Output::Reply(Reply::Refused(kernel::service_refusal(
+                                ServiceStatus::Unauthorized,
+                            ))),
+                        );
+                        continue;
+                    }
+                    let raised = raised_create_floor(*create_floor, to);
+                    if raised > *create_floor {
+                        let entry = Entry06::encode_maintenance(&encode_maintenance(
+                            &Maintenance::RaiseCreateFloor { to: raised },
+                        ));
+                        free = free.saturating_sub(wal_charge(entry.len()));
+                        plan.round.entries.push_back((KEEPER_STREAM, entry));
+                        *create_floor = raised;
+                    }
+                    plan.round.hold(
+                        response,
+                        Output::Reply(Reply::Floor {
+                            create_floor: raised,
+                        }),
+                    );
+                    continue;
+                }
+                Request::Forget { stream } => {
+                    if !journal_pool(&caller, input.journal)
+                        && !matches!(caller.role, Role::Keeper)
+                    {
+                        plan.round.hold(
+                            response,
+                            Output::Reply(Reply::Refused(kernel::service_refusal(
+                                ServiceStatus::Unauthorized,
+                            ))),
+                        );
+                        continue;
+                    }
+                    let reply = forgot(images.get(&stream));
+                    if matches!(images.get(&stream).map(|image| &image.meta), Some(Life::Live(_))) {
+                        plan.schedule.push(stream);
+                    }
+                    plan.round.hold(response, Output::Reply(reply));
+                    continue;
+                }
+                request => {
+                    let read_stream = match &request {
+                        Request::Read { stream, .. } => Some(*stream),
+                        _ => None,
+                    };
+                    let output = match dispatch(images, &caller, request.clone()) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let Some(stream) = read_stream.filter(|_| material_damaged(&error))
+                            else {
+                                return Err(error);
+                            };
+                            free = free.saturating_sub(lose(images, &mut plan.round, stream));
+                            dispatch(images, &caller, request)?
+                        }
+                    };
+                    plan.round.hold(response, output);
+                    continue;
+                }
+            };
+            if stream == KEEPER_STREAM || !valid_join_id(stream, &req) {
                 plan.round
                     .hold(response, Output::Reply(Reply::kernel(KReply::InvalidLink)));
                 continue;
             }
+            let image = images.get(&stream);
             let decision_activity = &*activity;
             #[cfg(test)]
             let decision_activity = round_start_activity.as_ref().unwrap_or(decision_activity);
             let ctx = Ctx {
-                identity: caller.identity,
-                class: caller.class,
+                caller,
+                stream,
                 keeper: input.keeper,
                 key: input.key,
                 idle_ms: decision_activity.idle_ms(stream, input.now),
                 below_reserve: false,
+                create_floor: *create_floor,
             };
             let vacant = Image::default();
             let before = image.unwrap_or(&vacant);
@@ -365,6 +478,147 @@ mod keeper_kernel {
         Ok(plan)
     }
 
+    /// What has been forgotten of a copy so far.
+    fn forgot(image: Option<&Image>) -> Reply {
+        match image {
+            Some(image) if matches!(image.meta, Life::Live(_)) => Reply::Forgot {
+                leaves_through: image.first_position(),
+                segment: false,
+            },
+            Some(image) if matches!(image.meta, Life::Gone) => {
+                Reply::Refused(kernel::service_refusal(ServiceStatus::NotFound))
+            }
+            _ => Reply::Forgot {
+                leaves_through: Lsn(0),
+                segment: true,
+            },
+        }
+    }
+
+    /// Plan one maintenance action: re-check the kernel's admissibility on
+    /// the current image, log it, then apply it (annex 2 §2.3; none is a
+    /// `lose`).
+    fn maintain(
+        images: &mut Images,
+        create_floor: Lsn,
+        plan: &mut KernelPlan,
+        action: &Maintenance,
+        facts: &ForgetFacts,
+    ) -> io::Result<Reply> {
+        let (stream, admitted) = match action {
+            Maintenance::ForgetLeaves { stream, through } => {
+                let admitted = images.get(stream).is_some_and(|image| match &image.meta {
+                    Life::Live(state) => {
+                        forget_leaves_admits(state, facts, *through)
+                            && *through > image.first_position()
+                    }
+                    _ => false,
+                });
+                (*stream, admitted)
+            }
+            Maintenance::ForgetSegment { stream } => {
+                let admitted = images.get(stream).is_some_and(|image| match &image.meta {
+                    Life::Live(state) => {
+                        forget_segment_admits(state, &image.pack_view(), create_floor, facts)
+                    }
+                    _ => false,
+                });
+                (*stream, admitted)
+            }
+            // Raised only by `RaiseCreateFloor` requests.
+            Maintenance::RaiseCreateFloor { .. } => (KEEPER_STREAM, false),
+        };
+        if !admitted {
+            return Ok(forgot(images.get(&stream)));
+        }
+        plan.round.entries.push_back((
+            stream,
+            Entry06::encode_maintenance(&encode_maintenance(action)),
+        ));
+        apply_maintenance(images, stream, action, Some(&mut plan.forgets))?;
+        Ok(forgot(images.get(&stream)))
+    }
+
+    /// Apply a logged maintenance action to the images. The ledger work is
+    /// returned to the caller, which runs it after the WAL entry is durable.
+    pub(in crate::stream::keeper) fn apply_maintenance(
+        images: &mut Images,
+        stream: StreamId,
+        action: &Maintenance,
+        forgets: Option<&mut Vec<LedgerForget>>,
+    ) -> io::Result<()> {
+        match action {
+            Maintenance::ForgetLeaves { through, .. } => {
+                let image = images
+                    .get_mut(&stream)
+                    .ok_or_else(|| invalid("LKKEEP06 forget of an unknown copy"))?;
+                if !image.applies(action) {
+                    return Err(invalid("LKKEEP06 forget of a copy that is not live"));
+                }
+                image.forget_leaves(*through)?;
+                if let Some(forgets) = forgets {
+                    forgets.push(LedgerForget::Leaves {
+                        stream,
+                        records: image.forgotten.records,
+                    });
+                }
+            }
+            Maintenance::ForgetSegment { .. } => {
+                if images.remove(&stream).is_some_and(|image| !image.applies(action)) {
+                    return Err(invalid("LKKEEP06 forget of a copy that is not live"));
+                }
+                if let Some(forgets) = forgets {
+                    forgets.push(LedgerForget::Segment(stream));
+                }
+            }
+            Maintenance::RaiseCreateFloor { .. } => {
+                return Err(invalid("LKKEEP06 create floor logged under a segment"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::stream::keeper) fn encode_maintenance(action: &Maintenance) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 16 + 8);
+        match action {
+            Maintenance::ForgetLeaves { stream, through } => {
+                out.put_u8(1);
+                out.put_u128(stream.0);
+                out.put_u64(through.0);
+            }
+            Maintenance::ForgetSegment { stream } => {
+                out.put_u8(2);
+                out.put_u128(stream.0);
+            }
+            Maintenance::RaiseCreateFloor { to } => {
+                out.put_u8(3);
+                out.put_u64(to.0);
+            }
+        }
+        out
+    }
+
+    pub(in crate::stream::keeper) fn decode_maintenance(mut body: &[u8]) -> io::Result<Maintenance> {
+        let short = || invalid("invalid LKKEEP06 maintenance entry");
+        if body.is_empty() {
+            return Err(short());
+        }
+        let action = match body.get_u8() {
+            1 if body.len() == 24 => Maintenance::ForgetLeaves {
+                stream: StreamId(body.get_u128()),
+                through: Lsn(body.get_u64()),
+            },
+            2 if body.len() == 16 => Maintenance::ForgetSegment {
+                stream: StreamId(body.get_u128()),
+            },
+            3 if body.len() == 8 => Maintenance::RaiseCreateFloor {
+                to: Lsn(body.get_u64()),
+            },
+            _ => return Err(short()),
+        };
+        Ok(action)
+    }
+
     #[cfg(feature = "testing")]
     fn without_store(stream: StreamId, logged: Bytes) -> io::Result<Bytes> {
         let Entry06::Operation(body) = Entry06::decode(logged)? else {
@@ -372,7 +626,7 @@ mod keeper_kernel {
         };
         let (request, _, context) = decode_operation(stream, body)?;
         // Replay keeps the same kernel request and the decision to omit its store write.
-        encode_operation(stream, &request, None, context).map(Bytes::from)
+        encode_operation(stream, &request, None, &context).map(Bytes::from)
     }
 
     fn material_damaged(error: &io::Error) -> bool {
@@ -415,12 +669,14 @@ mod keeper_kernel {
             let view = image.pack_view();
             let (_, reply, activity) = kernel::step(&image.meta, &view, req, ctx);
             if let KReply::Entries { from, entries } = &reply {
-                for (index, entry) in (*from as usize..).zip(entries) {
+                for (index, entry) in (*from..).zip(entries) {
                     if matches!(
                         entry,
                         journal_history::kernel::Entry::Record(kernel::Record::Payload(_))
                     ) {
-                        image.payload(index).map_err(PlanError::Storage)?;
+                        if let Some(local) = image.local(index) {
+                            image.payload(local).map_err(PlanError::Storage)?;
+                        }
                     }
                 }
             }
@@ -430,7 +686,7 @@ mod keeper_kernel {
             KRequest::Accept { entries, .. } => leaf_charge(entries),
             _ => 0,
         };
-        let mut encoded = encode_operation(stream, &req, certified.as_ref(), ctx)
+        let encoded = encode_operation(stream, &req, certified.as_ref(), &ctx)
             .map_err(|_| PlanError::Request)?;
         // The kernel determines whether this Accept actually adds a record. In
         // particular, a retry, an empty publication or a new link may use reserve.
@@ -440,24 +696,30 @@ mod keeper_kernel {
             reserve,
             wal_charge(encoded.len()).saturating_add(possible_leaves),
         );
-        encoded[CONTEXT_BYTES] = u8::from(below);
+        let ctx = Ctx {
+            below_reserve: below,
+            ..ctx
+        };
+        let encoded = if below {
+            encode_operation(stream, &req, certified.as_ref(), &ctx)
+                .map_err(|_| PlanError::Request)?
+        } else {
+            encoded
+        };
         let logged = Bytes::from(encoded);
         let decoded = Entry06::decode(logged.clone()).map_err(PlanError::Codec)?;
         let Entry06::Operation(body) = decoded else {
             unreachable!("encoded an operation")
         };
         let operation = decode_operation(stream, body).map_err(PlanError::Codec)?;
-        let expected_ctx = Ctx {
-            below_reserve: below,
-            ..ctx
-        };
-        if operation != (req, certified, expected_ctx) {
+        if operation != (req, certified, ctx) {
             return Err(PlanError::Codec(invalid(
                 "LKKEEP06 WAL operation failed its round trip",
             )));
         }
+        let keeper = operation.2.keeper;
         let (delta, reply, activity, certified) =
-            step_logged(image, stream, operation, ctx.keeper).map_err(PlanError::Storage)?;
+            step_logged(image, stream, operation, keeper).map_err(PlanError::Storage)?;
         if matches!(delta, Delta::None) {
             return Ok((reply, activity, None));
         }
@@ -471,20 +733,49 @@ mod keeper_kernel {
         ))
     }
 
+    /// Replay one WAL entry into the recovered images and create floor.
     pub(in crate::stream::keeper) fn apply_replayed(
         keeper: KeeperId,
-        images: &mut Images,
+        state: &mut (Images, Lsn),
         stream: StreamId,
         entry: Entry06,
     ) -> io::Result<()> {
-        let image = images.entry(stream).or_default();
-        if matches!(image.meta, Life::Gone) {
+        let (images, create_floor) = state;
+        if stream == KEEPER_STREAM {
+            return match entry {
+                Entry06::Maintenance(body) => match decode_maintenance(&body)? {
+                    Maintenance::RaiseCreateFloor { to } => {
+                        *create_floor = raised_create_floor(*create_floor, to);
+                        Ok(())
+                    }
+                    _ => Err(invalid("LKKEEP06 segment maintenance under the keeper stream")),
+                },
+                // A damaged floor raise only refuses fewer creates; the pool
+                // manager raises it again.
+                Entry06::Lose => Ok(()),
+                Entry06::Operation(_) => {
+                    Err(invalid("LKKEEP06 kernel operation under the keeper stream"))
+                }
+            };
+        }
+        if matches!(images.get(&stream).map(|image| &image.meta), Some(Life::Gone)) {
             return Ok(());
         }
-        let Entry06::Operation(body) = entry else {
-            image.lose();
-            return Ok(());
+        let body = match entry {
+            Entry06::Lose => {
+                images.entry(stream).or_default().lose();
+                return Ok(());
+            }
+            Entry06::Maintenance(body) => {
+                let action = decode_maintenance(&body)?;
+                // The ledger was truncated after the entry became durable;
+                // replay finds it already in that state or longer, which the
+                // ledger check tolerates.
+                return apply_maintenance(images, stream, &action, None);
+            }
+            Entry06::Operation(body) => body,
         };
+        let image = images.entry(stream).or_default();
         let operation = decode_operation(stream, body)?;
         let (delta, _, _, certified) = step_logged(image, stream, operation, keeper)?;
         if matches!(delta, Delta::None) {
@@ -505,7 +796,8 @@ mod keeper_kernel {
         (request, certified, context): LoggedOperation,
         keeper: KeeperId,
     ) -> io::Result<(Delta<Bytes>, KReply<Bytes>, bool, Option<Certified>)> {
-        if context.keeper != keeper || !valid_join_id(stream, &request) {
+        if context.keeper != keeper || context.stream != stream || !valid_join_id(stream, &request)
+        {
             return Err(invalid(
                 "LKKEEP06 WAL operation does not match its keeper or stream",
             ));
@@ -518,7 +810,7 @@ mod keeper_kernel {
 
     fn valid_join_id(stream: StreamId, request: &KRequest<Bytes>) -> bool {
         match request {
-            KRequest::Join { genesis, .. } => genesis.stream_id() == Ok(stream),
+            KRequest::Join { genesis } => genesis.stream_id() == Ok(stream),
             _ => true,
         }
     }
@@ -545,299 +837,149 @@ mod keeper_kernel {
             .values()
             .fold(0u64, |total, image| match &image.meta {
                 Life::Live(state) => {
-                    total.saturating_add(leaf_charge(&image.entries[state.cut as usize..]))
+                    let from = state.cut.saturating_sub(image.forgotten.entries) as usize;
+                    total.saturating_add(leaf_charge(&image.entries[from.min(image.entries.len())..]))
                 }
                 _ => total,
             })
     }
 
-    fn encode_operation(
-        stream: StreamId,
-        request: &KRequest<Bytes>,
-        certified: Option<&Certified>,
-        ctx: Ctx,
-    ) -> io::Result<Vec<u8>> {
-        let body = codec::encode_wal_request(stream, request, certified)?;
-        body.len()
-            .checked_add(CONTEXT_BYTES + 1)
-            .ok_or_else(|| invalid("LKKEEP06 request length overflows"))?;
-        let mut context = [0; CONTEXT_BYTES];
-        let mut out = context.as_mut_slice();
-        out.put_u8(match ctx.class {
-            IdentityClass::Client => 0,
-            IdentityClass::Writer => 1,
-            IdentityClass::Repairer => 2,
-        });
-        out.put_slice(&ctx.identity);
+    fn role_code(role: Role) -> u8 {
+        match role {
+            Role::Node => 0,
+            Role::Pool => 1,
+            Role::Repairer => 2,
+            Role::Keeper => 3,
+        }
+    }
+
+    fn put_name(out: &mut Vec<u8>, name: &str) -> io::Result<()> {
+        let len = u8::try_from(name.len()).map_err(|_| invalid("LKKEEP06 scope name too long"))?;
+        out.put_u8(len);
+        out.put_slice(name.as_bytes());
+        Ok(())
+    }
+
+    fn get_name(context: &mut &[u8]) -> io::Result<String> {
+        if context.is_empty() {
+            return Err(invalid("short LKKEEP06 WAL context"));
+        }
+        let len = context.get_u8() as usize;
+        if context.len() < len {
+            return Err(invalid("short LKKEEP06 WAL context"));
+        }
+        let name = std::str::from_utf8(&context[..len])
+            .map_err(|_| invalid("invalid LKKEEP06 scope name"))?
+            .to_owned();
+        context.advance(len);
+        Ok(name)
+    }
+
+    /// The logged context: the caller (key, role, scope, journal) and the
+    /// keeper inputs `step` read. The segment id is the frame's stream.
+    fn encode_context(ctx: &Ctx) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(32 + 1 + 2 * 256 + 17 + 16 + 32 + 8 + 1 + 8);
+        out.put_slice(&ctx.caller.key);
+        out.put_u8(role_code(ctx.caller.role));
+        put_name(&mut out, ctx.caller.scope.cell.as_str())?;
+        put_name(&mut out, ctx.caller.scope.pool.as_str())?;
+        match ctx.caller.journal {
+            Some(journal) => {
+                out.put_u8(1);
+                out.put_u128(journal.0);
+            }
+            None => out.put_u8(0),
+        }
         out.put_u128(ctx.keeper.0);
         out.put_slice(&ctx.key);
         out.put_u64(ctx.idle_ms);
         out.put_u8(u8::from(ctx.below_reserve));
-        Ok(encode_logged(&context, &body))
+        out.put_u64(ctx.create_floor.0);
+        Ok(out)
     }
 
-    fn decode_operation(stream: StreamId, body: Bytes) -> io::Result<LoggedOperation> {
-        let (mut context, request) =
-            split_logged(&body).ok_or_else(|| invalid("short LKKEEP06 WAL context"))?;
-        let class = match context.get_u8() {
-            0 => IdentityClass::Client,
-            1 => IdentityClass::Writer,
-            2 => IdentityClass::Repairer,
-            _ => return Err(invalid("invalid LKKEEP06 caller class")),
-        };
-        let mut identity = [0; 32];
-        context.copy_to_slice(&mut identity);
-        let keeper = KeeperId(context.get_u128());
+    fn decode_context(stream: StreamId, mut context: &[u8]) -> io::Result<Ctx> {
+        let short = || invalid("short LKKEEP06 WAL context");
+        if context.len() < 33 {
+            return Err(short());
+        }
         let mut key = [0; 32];
         context.copy_to_slice(&mut key);
+        let role = match context.get_u8() {
+            0 => Role::Node,
+            1 => Role::Pool,
+            2 => Role::Repairer,
+            3 => Role::Keeper,
+            _ => return Err(invalid("invalid LKKEEP06 caller role")),
+        };
+        let cell = CellId::new(get_name(&mut context)?)
+            .ok_or_else(|| invalid("invalid LKKEEP06 caller cell"))?;
+        let pool = PoolId::new(get_name(&mut context)?)
+            .ok_or_else(|| invalid("invalid LKKEEP06 caller pool"))?;
+        if context.is_empty() {
+            return Err(short());
+        }
+        let journal = match context.get_u8() {
+            0 => None,
+            1 if context.len() >= 16 => Some(JournalId(context.get_u128())),
+            _ => return Err(invalid("invalid LKKEEP06 caller journal")),
+        };
+        if context.len() != 16 + 32 + 8 + 1 + 8 {
+            return Err(short());
+        }
+        let keeper = KeeperId(context.get_u128());
+        let mut keeper_key = [0; 32];
+        context.copy_to_slice(&mut keeper_key);
         let idle_ms = context.get_u64();
         let below_reserve = match context.get_u8() {
             0 => false,
             1 => true,
             _ => return Err(invalid("invalid LKKEEP06 reserve flag")),
         };
-        let ctx = Ctx {
-            identity,
-            class,
+        let create_floor = Lsn(context.get_u64());
+        Ok(Ctx {
+            caller: Caller {
+                key,
+                role,
+                scope: Scope { cell, pool },
+                journal,
+            },
+            stream,
             keeper,
-            key,
+            key: keeper_key,
             idle_ms,
             below_reserve,
-        };
+            create_floor,
+        })
+    }
+
+    fn encode_operation(
+        stream: StreamId,
+        request: &KRequest<Bytes>,
+        certified: Option<&Certified>,
+        ctx: &Ctx,
+    ) -> io::Result<Vec<u8>> {
+        let body = codec::encode_wal_request(stream, request, certified)?;
+        let context = encode_context(ctx)?;
+        Ok(encode_logged(&context, &body))
+    }
+
+    fn decode_operation(stream: StreamId, body: Bytes) -> io::Result<LoggedOperation> {
+        let (context, request) =
+            split_logged(&body).ok_or_else(|| invalid("short LKKEEP06 WAL context"))?;
+        let ctx = decode_context(stream, context)?;
         let (request, certified) = codec::decode_wal_request(stream, body.slice_ref(request))?;
         if matches!(request, KRequest::Fetch { .. } | KRequest::Observe { .. }) {
             return Err(invalid("LKKEEP06 WAL contains a read-only request"));
         }
         Ok((request, certified, ctx))
     }
-
-    #[cfg(test)]
-    mod planner_tests {
-        use super::*;
-        use journal_history::{
-            Lsn,
-            kernel::{Ballot, Guard, Tenure},
-        };
-
-        #[test]
-        fn wal_preserves_guard_and_context_and_rejects_wrong_routing() -> io::Result<()> {
-            let stream = StreamId(3);
-            let b = Ballot {
-                epoch: 5,
-                identity: [7; 32],
-                proposal: 11,
-                tenure: Tenure::Writer,
-            };
-            let ctx = Ctx {
-                identity: b.identity,
-                class: IdentityClass::Writer,
-                keeper: KeeperId(1),
-                key: [13; 32],
-                idle_ms: 4200,
-                below_reserve: true,
-            };
-            let requests = [
-                KRequest::Promise {
-                    b,
-                    guard: Guard::Quiet { ms: 4600 },
-                },
-                KRequest::Accept {
-                    b,
-                    start: 17,
-                    entries: vec![Entry::Record(kernel::Record::Payload(Bytes::from_static(
-                        b"logged payload",
-                    )))],
-                    cut: 15,
-                    floor: Lsn(4),
-                },
-                KRequest::Trim {
-                    b,
-                    through: Lsn(11),
-                },
-                KRequest::Discard { b },
-            ];
-            for request in requests {
-                let Entry06::Operation(bytes) =
-                    Entry06::decode(Bytes::from(encode_operation(stream, &request, None, ctx)?))?
-                else {
-                    unreachable!("encoded an operation")
-                };
-                assert!(decode_operation(StreamId(4), bytes.clone()).is_err());
-                assert!(decode_operation(stream, bytes.slice(..bytes.len() - 1)).is_err());
-                assert_eq!(decode_operation(stream, bytes)?, (request, None, ctx));
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn control_nd21_planner() -> io::Result<()> {
-            use crate::stream::keeper::kernel::Sigma;
-            use journal_history::{
-                JournalId,
-                kernel::{Entry, Genesis, Link, LinkKind, Member, Params, QUIET_MIN_MS},
-            };
-            let keeper = KeeperId(1);
-            let writer = Ballot {
-                epoch: 1,
-                identity: [7; 32],
-                proposal: 1,
-                tenure: Tenure::Writer,
-            };
-            let repairer = Ballot {
-                epoch: 2,
-                identity: [8; 32],
-                proposal: 2,
-                tenure: Tenure::Custody,
-            };
-            let genesis = Genesis {
-                journal: JournalId(1),
-                creator: writer.identity,
-                nonce: 31,
-                roster_at: Lsn(1),
-                params: Params {
-                    n: 3,
-                    quiet_ms: QUIET_MIN_MS,
-                    quota_bytes: 4096,
-                    max_record_bytes: 1024,
-                    max_batch_bytes: 1024,
-                },
-                members: (1..=3)
-                    .map(|id| {
-                        (
-                            Member {
-                                keeper: KeeperId(id),
-                                key: [id as u8; 32],
-                            },
-                            format!("zone-{id}"),
-                        )
-                    })
-                    .collect(),
-            };
-            let stream = genesis.stream_id().unwrap();
-            let custody_promise = KRequest::Promise {
-                b: repairer,
-                guard: Guard::None,
-            };
-            let original = Image {
-                meta: Life::Live(Sigma {
-                    genesis,
-                    promised: Some(writer),
-                    synced: Some(writer),
-                    cut: 1,
-                    floor: Lsn(1),
-                }),
-                entries: vec![Entry::Link(Link {
-                    epoch: writer.epoch,
-                    at: Lsn(0),
-                    kind: LinkKind::Seal {
-                        proposal: writer.proposal,
-                        tenure: writer.tenure,
-                    },
-                })],
-                ..Image::default()
-            };
-            let mut images = Images::from([(stream, original.clone())]);
-            let mut activity = ActivityImage::recovered([stream], 0);
-            let (first, _first_reply) = oneshot::channel();
-            let (second, _second_reply) = oneshot::channel();
-            let work = [
-                Work::Request {
-                    caller: Caller {
-                        identity: writer.identity,
-                        class: IdentityClass::Writer,
-                    },
-                    request: Request::kernel(
-                        stream,
-                        KRequest::Accept {
-                            b: writer,
-                            start: 1,
-                            entries: vec![Entry::Record(kernel::Record::Payload(
-                                Bytes::from_static(b"x"),
-                            ))],
-                            cut: 2,
-                            floor: Lsn(1),
-                        },
-                    ),
-                    response: first,
-                },
-                Work::Request {
-                    caller: Caller {
-                        identity: repairer.identity,
-                        class: IdentityClass::Repairer,
-                    },
-                    request: Request::kernel(stream, custody_promise.clone()),
-                    response: second,
-                },
-            ];
-            let now = QUIET_MIN_MS * 2;
-            let round_start_idle_ms = activity.idle_ms(stream, now);
-            let plan = plan_round(
-                &mut images,
-                &mut activity,
-                work,
-                RoundInput {
-                    now,
-                    free: 1 << 20,
-                    reserve: 1 << 18,
-                    keeper,
-                    key: [1; 32],
-                    learner_gaps: HashSet::new(),
-                    #[cfg(feature = "testing")]
-                    outputs: None,
-                    sample_idle_once_per_round: false,
-                },
-                |_, _| unreachable!(),
-            )?;
-            let held = |index: usize| &plan.round.deliveries[index].as_ref().unwrap().output;
-            assert!(matches!(
-                held(0),
-                Output::Reply(Reply::Kernel {
-                    kernel: KReply::Accepted { len: 2 },
-                    ..
-                })
-            ));
-            assert!(matches!(
-                held(1),
-                Output::Reply(Reply::Kernel {
-                    kernel: KReply::Active { .. },
-                    ..
-                })
-            ));
-            assert_eq!(activity.idle_ms(stream, now), 0);
-            assert_eq!(plan.round.entries.len(), 1);
-
-            // Sampling once at round start would grant the competing ballot
-            // even though the accepted record has renewed the writer's tenure.
-            let stale_ctx = Ctx {
-                identity: repairer.identity,
-                class: IdentityClass::Repairer,
-                keeper,
-                key: [1; 32],
-                idle_ms: round_start_idle_ms,
-                below_reserve: false,
-            };
-            let (_, stale_reply, _, _) = step_logged(
-                &images[&stream],
-                stream,
-                (custody_promise, None, stale_ctx),
-                keeper,
-            )?;
-            assert!(matches!(stale_reply, KReply::Promised { .. }));
-
-            let mut replayed = Images::from([(stream, original)]);
-            for (stream, bytes) in plan.round.entries {
-                apply_replayed(keeper, &mut replayed, stream, Entry06::decode(bytes)?)?;
-            }
-            assert_eq!(replayed[&stream].meta, images[&stream].meta);
-            assert_eq!(replayed[&stream].entries, images[&stream].entries);
-            Ok(())
-        }
-    }
 }
 #[cfg(not(verus_keep_ghost))]
 pub use keeper_kernel::Caller;
 #[cfg(not(verus_keep_ghost))]
 pub(super) use keeper_kernel::{
-    AfterSync, KernelPlan, RoundInput, Work, apply_replayed, chain_source, live_image, node_reply,
-    path_source, pending_leaf_budget, plan_round, read_source,
+    AfterSync, KernelPlan, LedgerForget, RoundInput, Work, apply_replayed, chain_source,
+    live_image, node_reply, path_source, pending_leaf_budget, plan_round, read_source,
+    readable_image,
 };

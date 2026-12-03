@@ -248,7 +248,6 @@ impl Fixture {
         let journal_genesis = self.anchor.genesis().clone();
         let n = usize::from(journal_genesis.params.n);
         let outgoing: Vec<_> = (0..=n / 2).collect();
-        let incoming: Vec<_> = (1..=n / 2).chain([n]).collect();
         let spare = RosterEntry {
             member: Member {
                 keeper: KeeperId(n as u128 + 1),
@@ -294,7 +293,6 @@ impl Fixture {
         };
         let genesis = Genesis {
             nonce: u128::from(seed) + 1,
-            creator: [21; 32],
             ..journal_genesis
         };
         let leaves: Vec<_> = (0..3u64)
@@ -312,23 +310,6 @@ impl Fixture {
             Structural::empty(),
             &outgoing,
         )];
-        let moved = self.link(
-            &genesis,
-            &links,
-            EntryLink {
-                epoch: 1,
-                at: Lsn(1),
-                kind: LinkKind::Reconfigure {
-                    slot: 0,
-                    member: spare.member,
-                    zone: spare.zone,
-                    roster_at: Lsn(1),
-                },
-            },
-            root(&leaves[..1]),
-            &outgoing,
-        );
-        links.push(moved);
         let end = self.link(
             &genesis,
             &links,
@@ -338,7 +319,7 @@ impl Fixture {
                 kind: LinkKind::End,
             },
             root(&leaves),
-            &incoming,
+            &outgoing,
         );
         let head = Certificate {
             statement: statement(&end),
@@ -515,11 +496,14 @@ fn json_params(params: Params, out: &mut String) {
 fn json_genesis(genesis: &Genesis, out: &mut String) {
     out.push_str(r#"{"journal":"#);
     hex(&genesis.journal.0.to_be_bytes(), out);
-    out.push_str(r#","creator":"#);
-    hex(&genesis.creator, out);
     out.push_str(r#","nonce":"#);
     hex(&genesis.nonce.to_be_bytes(), out);
-    write!(out, r#","rosterAt":{},"params":"#, genesis.roster_at.0).unwrap();
+    write!(
+        out,
+        r#","rosterAt":{},"base":{},"params":"#,
+        genesis.roster_at.0, genesis.base.0
+    )
+    .unwrap();
     json_params(genesis.params, out);
     out.push_str(r#","members":"#);
     list(&genesis.members, out, |(member, zone), out| {
@@ -582,15 +566,9 @@ fn json_link(certified: &CertifiedLink, out: &mut String) {
             write!(out, r#""seal","tenure":"{tenure}","proposal":"#).unwrap();
             hex(&proposal.to_be_bytes(), out);
         }
-        LinkKind::Reconfigure {
-            slot,
-            member,
-            zone,
-            roster_at,
-        } => {
-            write!(out, r#""reconfigure","slot":{slot},"member":"#).unwrap();
-            json_member(member, zone, out);
-            write!(out, r#","rosterAt":{}"#, roster_at.0).unwrap();
+        LinkKind::Extend { next } => {
+            out.push_str(r#""extend","next":"#);
+            json_genesis(next, out);
         }
         LinkKind::End => out.push_str(r#""end""#),
     }

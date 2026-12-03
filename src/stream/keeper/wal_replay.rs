@@ -17,32 +17,45 @@ pub(super) fn operation_body(bytes: &[u8]) -> Option<&[u8]> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const CONTEXT_BYTES: usize = 1 + 32 + 16 + 32 + 8 + 1;
+pub(super) const MAINTENANCE_TAG: u8 = 2;
+/// The fixed part of a logged context; the caller's scope and journal
+/// follow it as a length-prefixed suffix (`CONTEXT_LEN_BYTES`).
+pub(super) const CONTEXT_LEN_BYTES: usize = 2;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out@ == seq![OPERATION_TAG] + context@ + request@,
+    out@ == seq![OPERATION_TAG] + seq![(context@.len() / 256) as u8, (context@.len() % 256) as u8]
+        + context@ + request@,
 ))]
-pub(super) fn encode_logged(context: &[u8; CONTEXT_BYTES], request: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(request.len().saturating_add(CONTEXT_BYTES + 1));
+pub(super) fn encode_logged(context: &[u8], request: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        request
+            .len()
+            .saturating_add(context.len())
+            .saturating_add(CONTEXT_LEN_BYTES + 1),
+    );
     out.push(OPERATION_TAG);
+    out.push((context.len() / 256) as u8);
+    out.push((context.len() % 256) as u8);
     out.extend_from_slice(context);
     out.extend_from_slice(request);
     out
 }
 
-/// Split the logged operation body after the entry tag has been consumed.
+/// Split the logged operation body after the entry tag has been consumed:
+/// a big-endian u16 context length, the context, then the request.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out.is_some() == (body@.len() > CONTEXT_BYTES),
-    out matches Some((context, request)) ==>
-        context@ == body@.take(CONTEXT_BYTES as int)
-        && request@ == body@.skip(CONTEXT_BYTES as int),
+    out is Some ==> body@.len() > CONTEXT_LEN_BYTES,
 ))]
 pub(super) fn split_logged(body: &[u8]) -> Option<(&[u8], &[u8])> {
-    if body.len() <= CONTEXT_BYTES {
+    if body.len() <= CONTEXT_LEN_BYTES {
         return None;
     }
-    Some(body.split_at(CONTEXT_BYTES))
+    let len = (body[0] as usize) * 256 + body[1] as usize;
+    let rest = &body[CONTEXT_LEN_BYTES..];
+    if rest.len() <= len {
+        return None;
+    }
+    Some(rest.split_at(len))
 }
 
 pub(super) enum Fragment {
@@ -147,19 +160,27 @@ mod keeper06 {
     use bytes::Bytes;
 
     use super::{END, Fragment, data_fragment, entry_complete, gone_after, operation_body};
-    use crate::stream::{
-        codec::invalid,
-        keeper::{
-            wal::SEGMENT_BYTES,
-            wal_bytes::{FRAME_HEADER_BYTES, Frame06, classify06, decode_frame_header},
-        },
-        wire::StreamId,
+    use journal_history::StreamId;
+
+    use crate::stream::keeper::{
+        wal::SEGMENT_BYTES,
+        wal_bytes::{FRAME_HEADER_BYTES, Frame06, classify06, decode_frame_header},
     };
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
 
     pub(in crate::stream::keeper) enum Entry06 {
         Lose,
         Operation(Bytes),
+        /// A keeper action outside `step` (`kernel::Maintenance`), logged
+        /// under its segment, or under stream 0 for `RaiseCreateFloor`.
+        Maintenance(Bytes),
     }
+
+    /// The pseudo-stream of keeper-wide WAL entries.
+    pub(in crate::stream::keeper) const KEEPER_STREAM: StreamId = StreamId(0);
 
     const MAX_FRAME_BODY: usize = SEGMENT_BYTES as usize - FRAME_HEADER_BYTES;
 
@@ -168,6 +189,9 @@ mod keeper06 {
             if bytes.as_ref() == [0] {
                 return Ok(Self::Lose);
             }
+            if bytes.len() > 1 && bytes[0] == super::MAINTENANCE_TAG {
+                return Ok(Self::Maintenance(bytes.slice(1..)));
+            }
             let body =
                 operation_body(&bytes).ok_or_else(|| invalid("invalid LKKEEP06 WAL entry"))?;
             Ok(Self::Operation(bytes.slice_ref(body)))
@@ -175,6 +199,13 @@ mod keeper06 {
 
         pub fn encode_lose() -> Bytes {
             Bytes::from_static(&[0])
+        }
+
+        pub fn encode_maintenance(body: &[u8]) -> Bytes {
+            let mut out = Vec::with_capacity(body.len() + 1);
+            out.push(super::MAINTENANCE_TAG);
+            out.extend_from_slice(body);
+            Bytes::from(out)
         }
     }
 
@@ -262,7 +293,9 @@ mod keeper06 {
                                     self.gone.insert(id);
                                     apply(id, entry)?;
                                 }
-                                Entry06::Operation(_) => apply(id, entry)?,
+                                Entry06::Operation(_) | Entry06::Maintenance(_) => {
+                                    apply(id, entry)?
+                                }
                             }
                         }
                     }
@@ -315,10 +348,9 @@ mod keeper06 {
 mod keeper06_tests {
     use std::io;
 
-    use crate::stream::{
-        keeper::wal::{FRAME_OVERHEAD, fragment},
-        wire::StreamId,
-    };
+    use journal_history::StreamId;
+
+    use crate::stream::keeper::wal::{FRAME_OVERHEAD, fragment};
 
     use super::{Entry06, keeper06::Replay06};
 
@@ -336,7 +368,7 @@ mod keeper06_tests {
         replay.replay_segment(segment.as_slice(), segment.len() as u64, |stream, op| {
             let byte = match op {
                 Entry06::Lose => 0,
-                Entry06::Operation(bytes) => bytes[0],
+                Entry06::Operation(bytes) | Entry06::Maintenance(bytes) => bytes[0],
             };
             applied.push((stream, byte));
             Ok(())

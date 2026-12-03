@@ -1,0 +1,59 @@
+//! A journal's roster, folded from its own log's `RosterRecord`s.
+
+use std::collections::HashMap;
+
+use journal_history::{
+    KeeperId, Lsn,
+    attest::{RosterEntry, RosterRecord},
+};
+
+/// The enrolled, non-retired keepers of one journal at a log position.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Roster {
+    /// The journal log position of the last record folded in; a segment
+    /// placed from this roster carries it as `roster_at`.
+    pub at: Lsn,
+    pub entries: Vec<RosterEntry>,
+}
+
+impl Roster {
+    pub(crate) fn initial(entries: &[RosterEntry]) -> Self {
+        Self {
+            at: Lsn(0),
+            entries: entries.to_vec(),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, at: Lsn, record: RosterRecord) {
+        match record {
+            RosterRecord::Enroll(entry) | RosterRecord::Rotate(entry) => {
+                match self
+                    .entries
+                    .iter_mut()
+                    .find(|current| current.member.keeper == entry.member.keeper)
+                {
+                    Some(current) => *current = entry,
+                    None => self.entries.push(entry),
+                }
+            }
+            RosterRecord::Retire(keeper) => {
+                self.entries.retain(|entry| entry.member.keeper != keeper);
+            }
+        }
+        self.at = at;
+    }
+
+    pub fn get(&self, keeper: KeeperId) -> Option<&RosterEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.member.keeper == keeper)
+    }
+
+    /// Keeper to its enrolled history key.
+    pub(crate) fn keys(&self) -> HashMap<KeeperId, [u8; 32]> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.member.keeper, entry.member.key))
+            .collect()
+    }
+}
