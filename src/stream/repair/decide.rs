@@ -8,6 +8,9 @@ use crate::authority::majority;
 #[cfg(not(verus_keep_ghost))]
 use journal_history::kernel::authority::majority;
 
+#[cfg(test)]
+use super::mutation::Mutation;
+
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
 pub(crate) enum MemberStatus {
@@ -73,6 +76,12 @@ verus! {
     ensures out == spec_due_kind(status, lane_timeout_ms)
 ))]
 fn due_kind(status: MemberStatus, lane_timeout_ms: u64) -> Option<DueKind> {
+    #[cfg(test)]
+    match status {
+        MemberStatus::NotFound if Mutation::NotFoundNotLost.enabled() => return None,
+        MemberStatus::Retired if Mutation::RetiredNotLost.enabled() => return None,
+        _ => {}
+    }
     match status {
         MemberStatus::Healthy => None,
         MemberStatus::Silent { for_ms } if for_ms >= lane_timeout_ms => Some(DueKind::Lost),
@@ -243,6 +252,10 @@ verus! {
     ensures out == spec_quiet_witness(probe, quiet_ms)
 ))]
 fn quiet_witness(probe: Probe, quiet_ms: u64) -> bool {
+    #[cfg(test)]
+    if Mutation::SilentIsQuiet.enabled() {
+        return probe.member && !matches!(probe.view, Some(view) if view.idle_ms < quiet_ms);
+    }
     probe.member && matches!(probe.view, Some(view) if view.idle_ms >= quiet_ms)
 }
 
@@ -250,6 +263,10 @@ fn quiet_witness(probe: Probe, quiet_ms: u64) -> bool {
     ensures out == spec_active_witness(probe, quiet_ms)
 ))]
 fn active_witness(probe: Probe, quiet_ms: u64) -> bool {
+    #[cfg(test)]
+    if Mutation::IgnoreLearners.enabled() && !probe.member {
+        return false;
+    }
     matches!(probe.view, Some(view) if view.idle_ms < quiet_ms)
 }
 
@@ -343,6 +360,10 @@ fn probe_evidence(probes: &[Probe], quiet_ms: u64) -> (bool, usize, u64) {
     ensures out == (count > n / 2)
 ))]
 fn has_quorum(n: usize, count: usize) -> bool {
+    #[cfg(test)]
+    if Mutation::QuorumOffByOne.enabled() {
+        return count >= n / 2;
+    }
     majority(n as u8, count)
 }
 
@@ -350,6 +371,10 @@ fn has_quorum(n: usize, count: usize) -> bool {
     ensures out == (!member && !unavailable && domains_ok)
 ))]
 pub(crate) fn spare_is_eligible(member: bool, unavailable: bool, domains_ok: bool) -> bool {
+    #[cfg(test)]
+    if Mutation::DomainBlindSpare.enabled() {
+        return !member && !unavailable;
+    }
     !member && !unavailable && domains_ok
 }
 
@@ -442,6 +467,8 @@ fn preflight(
     if !has_quorum(n, usable_count) {
         return Some(Action::Lost);
     }
+    #[cfg(test)]
+    let has_destination = has_destination || (Mutation::SealBeforeSpare.enabled() && !any_active);
     if !has_destination {
         return Some(Action::Degraded);
     }
@@ -468,6 +495,10 @@ fn next_epoch(max_epoch: u64) -> Option<u64> {
     if max_epoch == u64::MAX {
         None
     } else {
+        #[cfg(test)]
+        if Mutation::SealAtMax.enabled() {
+            return Some(max_epoch);
+        }
         Some(max_epoch + 1)
     }
 }
@@ -489,6 +520,24 @@ fn action(
 ) -> Action {
     if let Some(refusal) = preflight(n, usable_count, has_destination, any_active, quiet_count) {
         return refusal;
+    }
+    #[cfg(test)]
+    match last {
+        Some(SealResult::Fenced { .. }) if Mutation::ResealOnFenced.enabled() => {
+            if let Some(epoch) = max_epoch.checked_add(1) {
+                return Action::Seal { epoch };
+            }
+        }
+        Some(SealResult::Unavailable)
+            if Mutation::FreshEpochOnUnavailable.enabled()
+                && retry_same(has_attempt, retries_left) =>
+        {
+            // The first attempt already used the observed maximum plus one.
+            if let Some(epoch) = max_epoch.checked_add(2) {
+                return Action::Seal { epoch };
+            }
+        }
+        _ => {}
     }
     match last {
         Some(SealResult::Sealed) => Action::Move,

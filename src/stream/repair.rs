@@ -701,6 +701,8 @@ pub(crate) mod authority;
 mod client;
 mod custodian;
 mod discovery;
+#[cfg(test)]
+pub(crate) mod mutation;
 pub(crate) mod pass;
 #[cfg(all(test, feature = "testing"))]
 mod replay;

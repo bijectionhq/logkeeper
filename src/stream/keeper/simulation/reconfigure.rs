@@ -538,7 +538,9 @@ fn seeded_reconfiguration() {
 }
 
 mod custody {
-    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+    use std::{
+        collections::BTreeMap, future::Future, panic::catch_unwind, sync::Arc, time::Duration,
+    };
 
     use bytes::Bytes;
     use journal_contract::next::{BoxFuture, Result as JournalResult};
@@ -548,7 +550,7 @@ mod custody {
         attest::{
             Anchor, Authority, Certificate, CertifiedCut, CertifiedLink, JournalProof, Leaf,
             Link as SignedLink, RosterEntry, RosterRecord,
-            merkle::{Hasher, Sha256Tree},
+            merkle::{self, Hasher, Sha256Tree},
             sign_round,
         },
         kernel::{Entry, Guard, IdentityId, Link, LinkKind, Member, Tenure},
@@ -556,7 +558,7 @@ mod custody {
     use parking_lot::Mutex;
 
     use crate::stream::{
-        keeper::kernel::{DepartedChain, KReply, KRequest, Life},
+        keeper::kernel::{DepartedChain, JoinRole, KReply, KRequest, Life, Record},
         kwire::{CopyStatus, ListedStream, Reply, Request, Transport, TransportError},
         proposer::{
             driver::next::{KernelCalls, RoundStop, drive_round},
@@ -566,6 +568,7 @@ mod custody {
         },
         repair::{
             authority::Basis,
+            mutation::{Mutation, REPAIR_MUTATION},
             pass::{Repairer, Result as RepairResult},
         },
         writer::session::AuthoritySource,
@@ -573,7 +576,7 @@ mod custody {
 
     use super::super::{
         random,
-        repair::takeover::{Copy, QUIET, ballot, genesis},
+        repair::takeover::{Copy, QUIET, ballot, genesis, seal},
         simulation_runtime,
     };
 
@@ -584,6 +587,10 @@ mod custody {
         RejectFreshLearnerPromise,
         LoseFirstInstallReply,
         LoseFirstPromiseReply { guard_retry: bool },
+        WriterCommitsAfterProbe,
+        WriterSealsAfterProbe { publish_proof: bool },
+        SilentProbe,
+        ActiveLearner,
     }
 
     #[derive(Clone, Copy)]
@@ -592,6 +599,7 @@ mod custody {
         Retired,
         Rekeyed,
         NoSpare,
+        SpareInSurvivorZone,
     }
 
     struct World {
@@ -599,16 +607,137 @@ mod custody {
         seed: u64,
         control: Control,
         copies: BTreeMap<KeeperId, Copy>,
+        authority: Authority,
         retried_calls: BTreeMap<KeeperId, (Ballot, usize)>,
+        first_custody_promise: Option<Ballot>,
     }
 
     impl World {
+        fn publish_writer_proof(&mut self) {
+            let first = &self.copies[&KeeperId(1)];
+            let second = &self.copies[&KeeperId(2)];
+            assert_eq!(first.log, second.log);
+            for copy in [first, second] {
+                assert!(
+                    matches!(&copy.life, Life::Live(sigma) if sigma.cut == copy.log.len() as u64)
+                );
+            }
+            let genesis = &self.authority.genesis;
+            let stream = genesis.stream_id().unwrap();
+            let mut previous = genesis.digest().unwrap();
+            let mut leaves = Vec::new();
+            let mut links = Vec::new();
+            for entry in &first.log {
+                match entry {
+                    Entry::Record(Record::Payload(bytes)) => leaves.push(Leaf::new(bytes).hash()),
+                    Entry::Record(Record::Leaf(_)) => panic!("writer fixture retains the payload"),
+                    Entry::Link(entry) => {
+                        let link = SignedLink {
+                            stream,
+                            index: LinkIndex(links.len() as u64 + 1),
+                            previous,
+                            entry: entry.clone(),
+                        };
+                        previous = link.digest().unwrap();
+                        let mut certified = CertifiedLink {
+                            link,
+                            root: merkle::root::<Sha256Tree>(&leaves),
+                            shares: Vec::new(),
+                        };
+                        let statement = certified.statement().unwrap();
+                        certified.shares = (1u8..=2)
+                            .flat_map(|id| {
+                                sign_round(
+                                    &Signer::from_seed(&[id; 32]),
+                                    KeeperId(u128::from(id)),
+                                    &[statement],
+                                )
+                            })
+                            .collect();
+                        links.push(certified);
+                    }
+                }
+            }
+            self.authority.links = links;
+        }
+
+        fn before_custody_promise(&mut self, contender: Ballot) {
+            if let Some(first) = self.first_custody_promise {
+                match self.control {
+                    Control::WriterSealsAfterProbe { .. } => assert_eq!(
+                        contender, first,
+                        "scenario 2: custody opened another ballot after being fenced"
+                    ),
+                    Control::LoseFirstInstallReply => assert_eq!(
+                        contender, first,
+                        "scenario 6: custody opened another ballot after losing install replies"
+                    ),
+                    _ => {}
+                }
+            } else {
+                let writer = ballot(1, 1, Tenure::Writer);
+                match self.control {
+                    Control::WriterCommitsAfterProbe
+                    | Control::SilentProbe
+                    | Control::ActiveLearner => {
+                        for keeper in [KeeperId(1), KeeperId(2)] {
+                            self.copies
+                                .get_mut(&keeper)
+                                .unwrap()
+                                .append(self.now, writer);
+                        }
+                    }
+                    Control::WriterSealsAfterProbe { publish_proof } => {
+                        let newer = ballot(3, 10, Tenure::Writer);
+                        for keeper in [KeeperId(1), KeeperId(2)] {
+                            let copy = self.copies.get_mut(&keeper).unwrap();
+                            assert!(matches!(
+                                copy.step(
+                                    self.now,
+                                    newer,
+                                    KRequest::Promise {
+                                        b: newer,
+                                        guard: Guard::Quiet { ms: QUIET / 2 },
+                                    },
+                                ),
+                                KReply::Promised { .. }
+                            ));
+                            assert_eq!(
+                                copy.step(
+                                    self.now,
+                                    newer,
+                                    KRequest::Accept {
+                                        b: newer,
+                                        start: 2,
+                                        entries: vec![seal(newer, Lsn(1))],
+                                        cut: 3,
+                                        floor: Lsn(1),
+                                    },
+                                ),
+                                KReply::Accepted { len: 3 }
+                            );
+                        }
+                        if publish_proof {
+                            self.publish_writer_proof();
+                        }
+                    }
+                    _ => {}
+                }
+                self.first_custody_promise = Some(contender);
+            }
+        }
+
         fn reply(
             &mut self,
             keeper: KeeperId,
             b: Ballot,
             request: KRequest<Bytes>,
         ) -> KReply<Bytes> {
+            if b.tenure == Tenure::Custody
+                && let KRequest::Promise { b: contender, .. } = &request
+            {
+                self.before_custody_promise(*contender);
+            }
             let copy = self
                 .copies
                 .get_mut(&keeper)
@@ -641,7 +770,6 @@ mod custody {
         world: Mutex<World>,
         known: Basis,
         anchor: Arc<Anchor>,
-        authority: Authority,
     }
 
     struct Endpoint {
@@ -667,7 +795,9 @@ mod custody {
                 };
                 if id == 3 {
                     match impairment {
-                        Impairment::Quarantined | Impairment::NoSpare => {
+                        Impairment::Quarantined
+                        | Impairment::NoSpare
+                        | Impairment::SpareInSurvivorZone => {
                             copy.life = Life::Gone;
                             copy.log.clear();
                         }
@@ -687,6 +817,22 @@ mod custody {
                 }
                 copies.insert(KeeperId(u128::from(id)), copy);
             }
+            if matches!(impairment, Impairment::SpareInSurvivorZone) {
+                copies.get_mut(&KeeperId(5)).unwrap().life = Life::Gone;
+            }
+            if matches!(control, Control::ActiveLearner) {
+                assert_eq!(
+                    copies.get_mut(&KeeperId(5)).unwrap().step(
+                        now,
+                        issuer,
+                        KRequest::Join {
+                            genesis: genesis.clone(),
+                            role: JoinRole::Learn,
+                        },
+                    ),
+                    KReply::Joined
+                );
+            }
             let mut initial: Vec<_> = genesis
                 .members
                 .iter()
@@ -702,7 +848,11 @@ mod custody {
                         keeper: KeeperId(4),
                         key: Signer::from_seed(&[4; 32]).public_key(),
                     },
-                    zone: "3".into(),
+                    zone: if matches!(impairment, Impairment::SpareInSurvivorZone) {
+                        "1".into()
+                    } else {
+                        "3".into()
+                    },
                     attestation: None,
                 },
                 RosterEntry {
@@ -720,7 +870,9 @@ mod custody {
             };
             let anchor = Anchor::new(genesis.journal, params, initial).unwrap();
             let journal = match impairment {
-                Impairment::Quarantined | Impairment::NoSpare => JournalProof::default(),
+                Impairment::Quarantined | Impairment::NoSpare | Impairment::SpareInSurvivorZone => {
+                    JournalProof::default()
+                }
                 Impairment::Retired => roster_record(&anchor, RosterRecord::Retire(KeeperId(3))),
                 Impairment::Rekeyed => {
                     let third = RosterEntry {
@@ -746,11 +898,12 @@ mod custody {
                     seed,
                     control,
                     copies,
+                    authority,
                     retried_calls: BTreeMap::new(),
+                    first_custody_promise: None,
                 }),
                 known,
                 anchor: Arc::new(anchor),
-                authority,
             }
         }
     }
@@ -808,12 +961,12 @@ mod custody {
         fn locate(&self, stream: StreamId) -> BoxFuture<'_, JournalResult<Authority>> {
             Box::pin(async move {
                 assert_eq!(stream, self.known.chain().stream());
-                Ok(self.authority.clone())
+                Ok(self.world.lock().authority.clone())
             })
         }
 
         fn roster(&self) -> BoxFuture<'_, JournalResult<JournalProof>> {
-            Box::pin(async { Ok(self.authority.journal.clone()) })
+            Box::pin(async { Ok(self.world.lock().authority.journal.clone()) })
         }
     }
 
@@ -859,6 +1012,12 @@ mod custody {
                         ..
                     } => {
                         assert_eq!(target, stream);
+                        if matches!(world.control, Control::SilentProbe)
+                            && keeper == KeeperId(2)
+                            && matches!(&kernel, KRequest::Observe { b: None, .. })
+                        {
+                            return Err(TransportError::TimedOut);
+                        }
                         let watched_ballot = match (world.control, &kernel) {
                             (Control::LoseFirstInstallReply, KRequest::Accept { b, .. })
                             | (
@@ -905,6 +1064,80 @@ mod custody {
         )
     }
 
+    fn simulate<T>(seed: u64, mutation: Option<Mutation>, scenario: impl Future<Output = T>) -> T {
+        simulation_runtime(seed).block_on(REPAIR_MUTATION.scope(mutation, scenario))
+    }
+
+    fn check_blocked_custody(seed: u64, mutation: Option<Mutation>, control: Control) {
+        simulate(seed, mutation, async {
+            let env = Arc::new(Environment::new(seed, control, Impairment::Quarantined));
+            let report = custody_pass(&env).pass().await;
+            let world = env.world.lock();
+            let (expected, writer) = match control {
+                Control::SilentProbe => {
+                    assert!(
+                        world.first_custody_promise.is_none(),
+                        "scenario 1: a single quiet Observe cannot start custody"
+                    );
+                    (RepairResult::Unknown, ballot(1, 1, Tenure::Writer))
+                }
+                Control::ActiveLearner => {
+                    assert!(
+                        world.first_custody_promise.is_none(),
+                        "scenario 1: an active learner must block custody"
+                    );
+                    (RepairResult::Active, ballot(1, 1, Tenure::Writer))
+                }
+                Control::WriterCommitsAfterProbe => {
+                    assert!(world.first_custody_promise.is_some());
+                    (RepairResult::Active, ballot(1, 1, Tenure::Writer))
+                }
+                Control::WriterSealsAfterProbe { publish_proof } => {
+                    assert!(world.first_custody_promise.is_some());
+                    let result = if publish_proof {
+                        RepairResult::Active
+                    } else {
+                        RepairResult::Unknown
+                    };
+                    (result, ballot(3, 10, Tenure::Writer))
+                }
+                _ => unreachable!("expected a preflight or racing writer scenario"),
+            };
+            assert_eq!(report.results, [(env.known.chain().stream(), expected)]);
+            for keeper in [KeeperId(1), KeeperId(2)] {
+                let copy = &world.copies[&keeper];
+                assert!(matches!(&copy.life, Life::Live(sigma) if sigma.promised == Some(writer)));
+                if matches!(control, Control::WriterCommitsAfterProbe) {
+                    assert!(matches!(copy.log.last(), Some(Entry::Record(_))));
+                    assert_eq!(copy.log.len(), 3);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn scenario_1_writer_commit_after_probe() {
+        let mutation = Mutation::selected();
+        for control in [
+            Control::WriterCommitsAfterProbe,
+            Control::SilentProbe,
+            Control::ActiveLearner,
+        ] {
+            check_blocked_custody(17, mutation, control);
+        }
+    }
+
+    #[test]
+    fn scenario_2_writer_seals_after_probe() {
+        for publish_proof in [true, false] {
+            check_blocked_custody(
+                17,
+                Mutation::selected(),
+                Control::WriterSealsAfterProbe { publish_proof },
+            );
+        }
+    }
+
     async fn restore_for(seed: u64, control: Control, impairment: Impairment) -> RepairResult {
         let env = Arc::new(Environment::new(seed, control, impairment));
         let repairer = custody_pass(&env);
@@ -940,21 +1173,26 @@ mod custody {
 
     #[test]
     fn custodian_restores_an_idle_stream() {
+        let mutation = Mutation::selected();
         for seed in 0..256 {
-            let result = simulation_runtime(seed).block_on(restore_for(
-                seed,
-                Control::None,
-                Impairment::Quarantined,
-            ));
-            assert_eq!(
-                result,
-                RepairResult::Restored {
-                    epoch: 2,
-                    discarded: 0
-                },
-                "seed {seed}"
-            );
+            check_quarantine_restore(seed, mutation);
         }
+    }
+
+    fn check_quarantine_restore(seed: u64, mutation: Option<Mutation>) {
+        let result = simulate(
+            seed,
+            mutation,
+            restore_for(seed, Control::None, Impairment::Quarantined),
+        );
+        assert_eq!(
+            result,
+            RepairResult::Restored {
+                epoch: 2,
+                discarded: 0
+            },
+            "scenario 6: quarantined member must be restored (seed {seed})"
+        );
     }
 
     #[test]
@@ -1018,8 +1256,11 @@ mod custody {
 
     #[test]
     fn custody_retries_lost_install_replies_under_the_same_ballot() {
-        let seed = 8;
-        simulation_runtime(seed).block_on(async {
+        check_install_retry(8, Mutation::selected());
+    }
+
+    fn check_install_retry(seed: u64, mutation: Option<Mutation>) {
+        simulate(seed, mutation, async {
             let env = Arc::new(Environment::new(
                 seed,
                 Control::LoseFirstInstallReply,
@@ -1115,13 +1356,24 @@ mod custody {
 
     #[test]
     fn unavailable_copy_rows_are_never_reused_as_spares() {
-        let seed = 5;
-        simulation_runtime(seed).block_on(async {
-            let env = Arc::new(Environment::new(seed, Control::None, Impairment::NoSpare));
+        let mutation = Mutation::selected();
+        for impairment in [Impairment::NoSpare, Impairment::SpareInSurvivorZone] {
+            check_no_spare(5, mutation, impairment);
+        }
+    }
+
+    fn check_no_spare(seed: u64, mutation: Option<Mutation>, impairment: Impairment) {
+        simulate(seed, mutation, async {
+            let env = Arc::new(Environment::new(seed, Control::None, impairment));
             let repairer = custody_pass(&env);
             for _ in 0..10 {
+                let report = repairer.pass().await;
+                assert!(
+                    env.world.lock().first_custody_promise.is_none(),
+                    "scenario 5: custody started without an eligible spare"
+                );
                 assert_eq!(
-                    repairer.pass().await.results,
+                    report.results,
                     [(env.known.chain().stream(), RepairResult::Degraded)]
                 );
             }
@@ -1138,17 +1390,10 @@ mod custody {
 
     #[test]
     fn custodian_moves_retired_and_rekeyed_members_without_losing_the_prefix() {
+        let mutation = Mutation::selected();
         for seed in 0..256 {
-            simulation_runtime(seed).block_on(async {
-                let retired = restore_for(seed, Control::None, Impairment::Retired).await;
-                assert_eq!(
-                    retired,
-                    RepairResult::Restored {
-                        epoch: 2,
-                        discarded: 1
-                    },
-                    "retired seed {seed}"
-                );
+            check_retirement_restore(seed, mutation);
+            simulate(seed, mutation, async {
                 let rekeyed = restore_for(seed, Control::None, Impairment::Rekeyed).await;
                 assert_eq!(
                     rekeyed,
@@ -1160,5 +1405,60 @@ mod custody {
                 );
             });
         }
+    }
+
+    fn check_retirement_restore(seed: u64, mutation: Option<Mutation>) {
+        let result = simulate(
+            seed,
+            mutation,
+            restore_for(seed, Control::None, Impairment::Retired),
+        );
+        assert_eq!(
+            result,
+            RepairResult::Restored {
+                epoch: 2,
+                discarded: 1
+            },
+            "scenario 6: retired member must be restored (seed {seed})"
+        );
+    }
+
+    macro_rules! repair_controls {
+        ($($test:ident: $mutation:ident, $scenario:ident($seed:literal $(, $case:expr)?), $failure:literal;)*) => {
+            $(
+                #[test]
+                fn $test() {
+                    let error = catch_unwind(|| $scenario($seed, Some(Mutation::$mutation) $(, $case)?))
+                        .expect_err("the mutated scenario must fail");
+                    let message = error.downcast_ref::<String>().map(String::as_str)
+                        .or_else(|| error.downcast_ref::<&str>().copied());
+                    assert!(message.is_some_and(|text| text.contains($failure)),
+                        "expected scenario failure {:?}, got {message:?}", $failure);
+                }
+            )*
+        };
+    }
+
+    repair_controls! {
+        control_nr1: SealBeforeSpare, check_no_spare(5, Impairment::NoSpare),
+            "scenario 5: custody started without an eligible spare";
+        control_nr2: SealAtMax, check_quarantine_restore(7),
+            "scenario 6: quarantined member must be restored";
+        control_nr3: SilentIsQuiet, check_blocked_custody(17, Control::SilentProbe),
+            "scenario 1: a single quiet Observe cannot start custody";
+        control_nr4: IgnoreLearners, check_blocked_custody(17, Control::ActiveLearner),
+            "scenario 1: an active learner must block custody";
+        control_nr5: ResealOnFenced, check_blocked_custody(17, Control::WriterSealsAfterProbe { publish_proof: true }),
+            "scenario 2: custody opened another ballot after being fenced";
+        control_nr6: FreshEpochOnUnavailable, check_install_retry(8),
+            "scenario 6: custody opened another ballot after losing install replies";
+        control_nr7: QuorumOffByOne, check_blocked_custody(17, Control::SilentProbe),
+            "scenario 1: a single quiet Observe cannot start custody";
+        control_nr8: NotFoundNotLost, check_quarantine_restore(7),
+            "scenario 6: quarantined member must be restored";
+        control_nr9: RetiredNotLost, check_retirement_restore(7),
+            "scenario 6: retired member must be restored";
+        control_nr10: DomainBlindSpare, check_no_spare(5, Impairment::SpareInSurvivorZone),
+            "scenario 5: custody started without an eligible spare";
     }
 }
