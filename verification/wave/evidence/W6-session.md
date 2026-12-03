@@ -31,3 +31,13 @@ This evidence covers the landed writer and harness, including Head attribution a
 - Result: four registered checks passed. The disk floor deferred five checks.
 
 The registered `W6 session` run at this landed SHA passed workspace Cargo (680 passed, one ignored), Lake, the axiom audit and D.2. The workspace passed `snapshot_preserves_link_evidence_and_accept_keeps_the_highest_stored_head` and H9 recovery after majority loss. Verus, the linker and the three scoped test commands were deferred below 30 GiB free. The local raw logs are `~/code/lk-kernel-wave/reports/w6-session-x26-landed-{gate,01..09}.log`.
+
+### H9 and J16
+
+- Commit: `b9a5d35fe0f0b43fbf1b88ddda9a5aa9a4e41cb8`
+- Observed `origin/main` at both starts: `b9a5d35fe0f0b43fbf1b88ddda9a5aa9a4e41cb8`
+- Worktree changes: none
+
+The registered `W6 session` workspace run passed the persisted H9 suppression and forgery test. The root suite finished with 497 passed, one ignored, and one failure at the custody retake test’s stale `Unavailable` assertion. D.2 passed. The disk floor deferred the other seven registered checks. `8f148b1d` updates the assertion to the exact J16 activity duration after the focused retake test passed. The follow-up registered gate at that landed SHA is pending.
+
+The separate clean Verus run `python3 verification/verus/run.py --verus "$LK_TOOLS/verus" kernel_keeper kernel_outcome` passed, with 135 and 14 functions verified at baseline. It rejected the `writer-quiet-refusal-duration` and `NO6-unauthorized-as-unavailable` controls by their expected diagnostics. The local raw logs are `~/code/lk-kernel-wave/reports/w6-session-h9-j16-landed-{gate,01..09}.log` and `w6-session-j16-landed-verus.log`.
