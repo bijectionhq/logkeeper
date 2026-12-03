@@ -1,202 +1,154 @@
-# The Logkeeper ↔ RTDB contract after the cutover
+# The Logkeeper ↔ RTDB contract (r4)
 
-2026-12-03, revision 2 (follows `SPEC.md` revision 3, P1). This is the interface the RTDB adapter (`rtdb-journal-logkeeper`) codes against. It is `journal_contract::next` (`contract/src/next/mod.rs`) with the changes below. It is a hard cutover with no backward compatibility: the legacy `journal_contract::Journal` (`contract/src/lib.rs:202`) and its types are deleted.
+2026-12-03, revision 3. It follows `SPEC-r4-authority.md` (SPEC r4), which
+governs it. This is the interface the RTDB adapter codes against:
+`journal_contract::next::log` (`contract/src/next/log/mod.rs`). Logkeeper
+implements it as `logkeeper::stream::log::Log`. The contract crate
+implements it as the reference `MemoryLog`.
 
-This file belongs with `SPEC.md`, which governs it. Each change cites the section of `SPEC.md` that forces it.
+Revision 2 (claim, release, Writer/Custody tenures, `q_W`, `extend`,
+`Durability::Archived`, signed time) is deleted. Nothing reads it, and there
+is no compatibility path.
 
-## 1. What stays exactly as it is
+## 1. Model
 
-- **Types:** `StreamId`, `Epoch`, `Lsn`, `Page`, `Mode::{Linearizable, Acknowledged}`, `Tenure::{Writer, Custody}`. `Guard` is deleted (§10).
-- **Operations:** `Reader::head`, `Reader::read`, `Journal::create`, `append`, `trim`, with the semantics documented in `contract/src/next/mod.rs:120-176`. `seal` becomes `claim`, and `end` gains `dispose` (§10).
-- **Refusal classes:** `Fenced{current, tenure}`, `Active{quiet_ms}`, `Conflict{head}`, `Trimmed{floor}`, `TooLarge{max}`, `Full`, `NotFound`, `Ended{size}`, `Unavailable` (maybe took effect), `Corrupted`.
+- A **database** `DbRef{cell, pool, db}` has one **head register**: an
+  object in object storage, written only by compare-and-set
+  (`If-Match`/`If-None-Match`). Its value is a `Versioned<Head>`.
+  - `Head::Hot{segment, writer, genesis}`: awake. One segment, one
+    writer.
+  - `Head::Cold{root, through, last_masking}`: parked. No keeper holds
+    anything. `root` is opaque bytes (RTDB's `RootRef`/`ForkRoot`, which
+    carry the fork basis and its cap). The image is exact at `through`.
+  - `Head::End{end, root, successor, lost, last_masking}`: terminal.
+- A **segment** has a fixed writer key, a fresh Ed25519 `segment_key`, and
+  `MEMBERS = 3` keepers, one per zone. `QUORUM = 2`. Its `SegmentGenesis`
+  names `base`, `predecessor` (`Empty`, `Root{digest, through}`, or
+  `Segment{id, end, members, chain, seal}`) and `masking_base`. The id is
+  the digest of the genesis.
+- **Positions** (`Lsn`) run on across segments: `base = E + 1` of the
+  predecessor.
+- **The only authority act is `seal`.** If the head is Hot, `seal`:
+  1. fences a quorum of the segment's members and recovers its end `E`;
+  2. prepares `next`;
+  3. compare-and-sets from `expected`.
 
-## 2. A stream is a virtual log
+  The writer of a new segment is the process that saw its CAS succeed
+  (the writer rule).
 
-- **`StreamId` names the virtual log.** It is the digest of the log's root genesis (the caller's `GenesisSpec` with the journal, before any ensemble is chosen), and it never changes. It is **not** the first segment's own stream id: a segment id includes its ensemble, which the caller cannot know before I/O (IMPLEMENTATION I1). RTDB must treat it as opaque.
-- **Positions are virtual.** `Lsn`s run on across segments. RTDB never sees segment boundaries: `head`, `read`, `append`, `trim` and `end` all take virtual positions.
-- **Logkeeper moves segments by itself.** Keeper loss, drain, overload, and (for idle streams) custody all extend the log without any RTDB call (SPEC §5.3, §5.6). An extend run by the holder's session is invisible to RTDB, apart from a brief write pause.
-- **RTDB calls extend only to change placement** (§4).
+## 2. Records
 
-## 3. Genesis becomes structured
+- `Record{bytes, masking}`. `masking` is one opaque bit. Logkeeper carries
+  it in clear, binds it into the leaf digest, and never learns what it
+  means.
+- The leaf digest is
+  `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖ bytes)`. It equals
+  `journal_history::attest::record_digest`.
+- `last_masking` is the highest masking position at or below a cut. It is
+  reported by:
+  - `Query.last_masking`;
+  - `Head::Cold/End.last_masking`;
+  - `SegmentGenesis.masking_base` (carried across a park and a wake).
 
-`Genesis(Bytes)` is replaced by a typed builder. RTDB no longer encodes genesis bytes.
+## 3. Operations (`trait LogApi`)
 
-```rust
-pub struct Scope { pub cell: CellId, pub pool: PoolId }         // CellId, PoolId: short strings
+| Call | Who | Meaning |
+| --- | --- | --- |
+| `head(db)` | anyone in scope | A strongly consistent register read. `None` if never created. |
+| `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, last_masking: 0}`. `Exists` otherwise. |
+| `adopt(db, root, through, last_masking)` | anyone in scope | Create-only `Cold{root, through, last_masking}`. Used for a pool move's successor (from the old `End`) or a fork. |
+| `seal(db, expected, next)` | see `Next` | `Next::Hot{writer}`: `writer` must be the caller's key. `Next::Cold{root, through, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise); from Cold, it must move strictly forward (`StaleRoot`). `Next::End{root, successor, lost, evidence}`: terminal; `lost` requires `LossEvidence` covering a lost quorum. |
+| `append(segment, at, records)` | the segment's writer, after its own CAS | Returns `Appended{end, witnessed}` once a quorum holds the batch. Refusals: `Gap{accepted}` if `at` is not next; `Fenced`; `Expired`. |
+| `query(segment)` | anyone in scope | `Query{fenced, target, commit, last_masking}`, from all three members, preferring an all-unfenced quorum. |
+| `fresh(db)` | anyone in scope | The fresh-read loop (§4). |
+| `read(segment, from, max)` | anyone in scope | `Page{records, committed, sealed}`. Only committed records. `Trimmed{floor}` below the trim floor. |
+| `predecessor(segment)`, `genesis(id, members)` | anyone in scope | Walk older segments. `None` after a root. |
+| `fence(segment)` | anyone in scope | Fence a quorum, recover `E`, re-replicate it to a quorum. A non-writer gets `NotSilent{remaining_ms}` until the writer has been silent for `q` at a keeper. |
+| `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. |
+| `reseal(db)`, `needs_reseal(segment)` | writer | Self-seal onto a fresh segment when a member fenced, expired or lost the old one. |
+| `drop_segment(segment)` | anyone in scope | Hygiene. Refused (`NotFenced`, `Needed{through}`) unless `drop_admitted` holds (§5). |
 
-pub struct GenesisSpec {
-    pub nonce: u128,                 // unique per incarnation; makes the StreamId unforgeable
-    pub writer_scope: Scope,         // who may seal Writer tenures and append (SPEC §10.3)
-    pub reader_scope: Scope,         // who may read
-    pub quota_bytes: u64,            // must satisfy K·U + overhead ≤ quota_bytes (SPEC §11.1)
-    pub quiet_ms: u64,               // q_W; keepers refuse a genesis with quiet_ms < Q_cell (a cell constant ≥ Λ/(1−ρ))
-    pub config: StreamConfig,        // { share, read_fanout }, changeable later by a holder-committed Config record
-    pub max_record_bytes: u32,
-    pub max_batch_bytes: u32,
-    pub durability: Durability,      // §6
-    pub fork: Option<ForkBasis>,     // SPEC §5.7; None for a log created empty
-}
+## 4. Fresh reads (T2, SPEC r4 §4)
 
-pub enum Durability { Quorum, Archived }
-pub struct StreamConfig { pub share: ShareKey, pub read_fanout: u16 }
+`fresh(db)` returns one of:
 
-/// Where a forked log starts (SPEC §5.7).
-pub struct ForkBasis {
-    pub parent: StreamId,            // the parent log
-    pub at: Lsn,                     // the parent position forked at (its `Announce`)
-    pub image: [u8; 32],             // the parent's top-page (catalog root) digest at `at`
-    pub cap: Option<i64>,            // system-time cap in microseconds (RTDB's Timestamp); None = uncapped
-}
-impl ForkBasis { pub fn well_formed(&self) -> bool; }  // parent != 0 && at >= 1; any cap
-pub fn fork_well_formed(fork: &Option<ForkBasis>) -> bool;
+- `Fresh::Settled(head)`: the head is Cold or End. Answer at `through`
+  (or `end`) from the root.
+- `Fresh::Hot{head, segment, query}`: `query` came from an all-unfenced
+  quorum after the read began and shows `commit ≥ target`. Apply records
+  up to `query.target`, then answer there. `Query::answerable(applied)`
+  gives the same decision for a caller that runs its own loop (`Serve`,
+  `Apply`, `Requery`, `Reread`).
 
-impl Genesis { pub fn new(journal: JournalId, spec: GenesisSpec) -> Genesis; pub fn stream_id(&self) -> StreamId; }
-```
+## 5. Lifecycle facts RTDB relies on
 
-**The fork basis is part of the log id.** `fork` is in the canonical root
-bytes (after `durability`: u8 0, or 1 then parent u128, at u64, image 32
-bytes and the cap, u8 0 or 1 then the i64 big-endian in two's complement;
-tag `logkeeper/log-genesis/v4`), so a child's `StreamId` commits to its
-parent, position, image and cap. Logkeeper copies it into the first segment's
-genesis, and every `Extend` must carry it unchanged.
+- **Writer's batch seals (step 0).** Each batch carries
+  `BatchSeal{last, chain, commit, signature}`. The signature is under the
+  genesis `segment_key`, over
+  `"logkeeper/batch/v1\0" ‖ segment ‖ last ‖ chain ‖ commit`. The chain is
+  `chain(p) = SHA-256(chain(p−1) ‖ leaf digest(p))` from
+  `SHA-256("logkeeper/chain/v1\0" ‖ segment)`.
+  - Keepers verify the signature on append and on repair. A repairer
+    cannot inject a record the writer never signed (`Forged`).
+  - Readers keep only a seal-covered prefix.
+  - A successor's `Predecessor::Segment` binds `E` to the old writer's
+    seal and chain at `E`. The new writer refuses (`Corrupted`) a
+    genesis whose `E` is below a signed commit it can read from a quorum.
+- **Keeper-witnessed time.** `Appended.witnessed` is a
+  `TimeWitness{lo, hi, acks: Vec<(KeeperId, i64)>}`: each acking keeper's
+  wall clock, in µs since the Unix epoch, when it accepted the batch.
+  `lo`/`hi` are the minimum and maximum. It is a witness only. Keepers never
+  refuse, reorder or delay on it. An empty batch has no witness.
+- **`End` carries `last_masking`**, so a pool move's successor adopts it
+  (`adopt(…, end, last_masking)`).
+- **Keeper expiry.** A segment with zero records and no append since
+  genesis for the expiry period (default 6 h, at least 60 × `q`) is dropped
+  by its keepers to a tombstone `{fenced, accepted: base − 1}`.
+  - An append or beacon to it fails with `LogError::Expired`, and
+    `needs_reseal` turns true. The writer self-seals.
+  - No data is at risk: `E = base − 1`.
+- **`drop_segment` is guarded.** It drops nothing unless both of these
+  hold:
+  - the segment is fenced (`NotFenced` otherwise);
+  - the database no longer needs it (`Needed{through}` otherwise): the head
+    does not name it, no predecessor chain from the head reaches it before
+    a root, and the newest root's `through` (Cold `through`, or `End.end`
+    with a root) is at or above the segment's end.
+- **`Trimmed{floor}`**: `floor` is the highest trimmed position. The first
+  readable one is `floor + 1`.
 
-- **Keepers check only its shape** (`well_formed`): they never read the
-  parent, its position or its image, and admit any cap with any `at`;
-  storage enforces what the cap means. Whether the basis is true is the forking
-  caller's responsibility (RTDB's fork steps 1 to 3, SPEC §5.7).
-- `create` with a malformed basis refuses `Unauthorized` before any I/O.
-- **A reader of the child reads its basis from the log:** `View.fork` (§5).
+## 6. Errors (`LogError`)
 
-Logkeeper fills in what RTDB must not choose:
-- the ensemble: three voters for data journals (SPEC §5.4);
-- `roster_at` and `base = 0`.
+`Fenced`, `NotWriter`, `NotSilent{remaining_ms}`, `NotInScope`,
+`Gap{accepted}`, `Full`, `NotFound`, `Exists`, `FormatUnsupported`,
+`Moved{current}`, `Ended`, `TailBeyondRoot{end}`, `RootBeyondTail{end}`,
+`UnprovenLoss`, `StaleRoot{through}`, `Trimmed{floor}`, `NotFenced`,
+`Needed{through}`, `Expired`, `TooLarge{max}`, `Busy` (throttled; retry),
+`Unavailable` (no quorum, or an unknown outcome: a mutation may have taken
+effect), `Corrupted`.
 
-`create(genesis)` stays idempotent until the stream ends.
+## 7. Logkeeper-only surface
 
-## 4. New operation: `extend`, for placement changes only
+- `Log::feed(db, from, max) -> Feed`:
+  - `Records{records, committed}` from the segment chain;
+  - `History{floor}`: positions at or below `floor` are no longer on
+    keepers. Read them from the write-batch history (RTDB's roots).
+- `NodeConfig` is the node's configuration. Its fields: cell, pool,
+  `registers` (`s3://bucket`), `quiet_ms`, `beacon_interval_ms`,
+  `delay_bound_ms` (beacons ≤ (q − d_max)/2), keeper hints (id, zone,
+  address), certificate, key and CA. `NodeConfig::connect()` gives a `Log`.
+- `conformance::log::run` is the suite every `LogApi` must pass.
+  `conformance::log_history` records a history (`Recorder`), exports it as
+  JSONL (header `{"version":4}`, one `Call` per line), and checks it
+  (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
+  `contract/replay` (`contract-check`) checks an export from stdin.
 
-```rust
-pub struct Placement { pub journal: JournalId, pub writer_scope: Scope, pub reader_scope: Scope }
+## 8. Known gaps
 
-/// Under the caller's Writer seal: seal the tail segment, then continue the
-/// virtual log on `to`. Positions, StreamId and history are preserved.
-fn extend(&self, stream: StreamId, epoch: Epoch, to: Placement) -> BoxFuture<'_, Result<Lsn>>;
-```
-
-**Uses:**
-- a cross-cell move (a new journal and a new cell scope, SPEC §13);
-- a pool move (a new pool scope, SPEC §5.3).
-
-The call returns the head at the boundary. A caller outside the new `writer_scope` can't seal the extended log, so a mover extends, then releases, then the target claims.
-
-**New refusals:**
-- `Unauthorized` if `to` names a journal or scope the caller may not create on;
-- `Ended`;
-- `Fenced`.
-
-## 5. Identity and authorization (OD-SP1)
-
-**A handle belongs to one node.**
-- The caller is the node: a handle opens mutually authenticated TLS connections with the node's certificate, which names `{node, cell, pool, role}`.
-- There is no per-database credential and no token.
-- Construct the handle with `Keepers::connect(journal, NodeIdentity)`. `NodeIdentity` wraps the certificate chain and the private key.
-
-**Who may do what.**
-- `seal(.., Tenure::Writer)` is admitted only for a certificate inside the stream's `writer_scope`. The keepers record the caller's key digest in the tenure (the ballot identity).
-- `append`, `trim`, `end` and `extend` are admitted only from that same key, for the sealed epoch.
-- `read` and `head` are admitted for `writer_scope` ∪ `reader_scope`.
-
-**`Unauthorized` is definite.** It is returned only when no keeper of the round may have accepted. Otherwise the error is `Unavailable`.
-
-**A certificate error never ends a tenure.** An expired certificate makes keepers refuse new connections. The holder should release before expiry (SPEC §10.2).
-
-**Renewal is in place.** `Keepers::renew(identity: NodeIdentity) -> io::Result<()>` installs a renewed chain over the same key (SPEC P6: `T_cert` 24 h, renewed every 8 h). It refuses a different key digest or different names, so the ballot identity is unchanged. Calls in flight drain on their connections; new connections use the new chain. Tenures and sessions are unaffected, and a holder never releases because of a renewal.
-
-**View gains:**
-
-```rust
-pub struct View {
-    /* existing fields */
-    pub writer: Option<KeyDigest>,   // the key that sealed the current tenure
-    pub holder_node: Option<NodeId>, // node id from that claimer's certificate; a hint for redirects, decides nothing
-    pub released: bool,              // the current tenure committed a release
-    pub released_to: Option<NodeId>, // the addressee of that release, if any
-    pub writer_scope: Scope,
-    pub archived: Lsn,               // §6
-    pub fork: Option<ForkBasis>,     // §3: the root genesis's fork basis
-}
-```
-
-## 5a. Masking records and `last_masking`
-
-RTDB's fast read path must know whether any record below the head changes answers at older cuts (erases, custody revocations and transfers, key destruction; floor raises such as `HistoryWindow` are not masking). Logkeeper carries one opaque bit per record and nothing else: it never learns which rows. **Leakage:** the cell operator can infer each database's rate of masking events, but not what they concern (`5-security-tenancy-and-elastic-cells.md` §1.2).
-
-```rust
-pub struct Record { pub bytes: Bytes, pub masking: bool }   // `masking` is in clear in the frame header
-fn append(&self, stream: StreamId, epoch: Epoch, at: Lsn, records: Vec<Record>) -> BoxFuture<'_, Result<Lsn>>;
-
-pub struct View { /* … */ pub last_masking: Lsn }           // highest position ≤ head whose record has `masking`; Lsn(0) if none
-```
-
-- **Atomic with the head.** `last_masking` comes from the same probe as `head`, in both modes, so it is never stale relative to the head it is reported with, including across a writer change. A watermark published separately would not be sound.
-- **Computed over committed records.** A quorum probe reports the maximum over the responding keepers, capped at the reported head. Every committed masking record is on at least one member of any quorum, so none is missed. Over-reporting (from an uncommitted tail record later truncated) is conservative: it only disables the fast path.
-- **Survives segments and trim.** Each keeper keeps the value as a scalar per segment, not by scanning records, so trimming never lowers it. A successor segment's genesis carries the predecessor's `last_masking` at the boundary (`masking_base`), and the virtual value is the max of the base and the segment's own.
-- **Mode.** In `Acknowledged` mode it is as fresh as the head it accompanies.
-- **Bound into the leaf.** The class is bound into each record's leaf digest (`SHA-256("logkeeper/record/v1\0" | masking u8 | bytes)`), so certificates, history proofs and archive slices commit to it, and a retried record conflicts unless both its bytes and its class match.
-
-## 6. Archive cut and `ack_after_archive`
-
-- **`View.archived`** is the highest virtual position whose slice is confirmed on object storage. It is monotone.
-- **Streams created with `Durability::Archived`:**
-  - `append` returns only once `archived ≥` the batch's last position;
-  - a timeout returns `Unavailable` (maybe committed), as today.
-- **`Durability::Quorum`** (the default) acknowledges at a keeper quorum.
-- **`read(range)` below the keeper floor falls through to the archive** (SPEC P1: keepers, then archive) for positions within the archive's retention. It serves repair, change feeds and `Durability::Archived`. **RTDB restore does not depend on it:** point-in-time restore is an as-of fork over the current root (SPEC §5.9). **After an erase, archived records under a destroyed `(inc, gen)` are unreadable.** A read-through for repair or change feeds over that range must fall back to RTDB's files, which hold the rewritten history. `Durability::Archived` loses those records too. That is acceptable only because the files are authoritative below the root.
-- **`Trimmed{floor}` is returned only below the archive's floor.** Archive retention is `H_arch`, which is not tied to the history window.
-
-## 7. Trim, end and drop
-
-- **`trim(through)`:** RTDB passes its own trim bound, which is the older of its two newest `Announce` positions (SPEC §5.5). Logkeeper trims and forgets whole segments behind it by itself.
-- **`end(size)` is how an incarnation dies.** After `End`, every `seal`, `append` and `extend` refuses `Ended{size}`, and `head` reports `ended: true`.
-  - Drop and restore fence the old incarnation this way (SPEC §10.4).
-  - To end a stream whose holder is gone, `claim` it first, then `end`.
-
-## 8. Fresh reads
-
-`head(stream, Mode::Linearizable)` is `head_lin` (SPEC §6.6). Called after admission, it gives the cut for a fresh read. Because it reflects `End`, a reader never serves a dropped incarnation as current.
-
-## 10. Claim, release and end (OD-SP5, OD-SP11, OD-SP15)
-
-```rust
-/// One claim kind. A keeper grants the promise iff, atomically:
-///   fence (epoch > every promise it holds)
-///   ∧ scope (Writer: certificate in writer_scope; Custody: role steward in the genesis cell)
-///   ∧ (the current tenure committed a release, addressed to this caller or to nobody
-///      ∨ that tenure has been quiet for the genesis q_W at this keeper).
-/// Otherwise `Active{quiet_ms}`. Returns the head, including adopted records.
-fn claim(&self, stream: StreamId, epoch: Epoch, kind: Tenure) -> BoxFuture<'_, Result<Lsn>>;
-
-/// The tenure's own end, committed at a quorum and recorded by keepers. Irrevocable:
-/// the caller must close its Λ view and stop appending before sending it, and must
-/// never serve again under this tenure, even on an ambiguous outcome.
-fn release(&self, stream: StreamId, epoch: Epoch, to: Option<NodeId>) -> BoxFuture<'_, Result<()>>;
-
-/// Terminal. `dispose: true` is the final deletion grant for the incarnation (SPEC 5.8).
-fn end(&self, stream: StreamId, epoch: Epoch, size: Lsn, dispose: bool) -> BoxFuture<'_, Result<()>>;
-
-/// Signed time: f + 1 members of a verified anchor-set ensemble sign a fresh challenge (L1-T).
-fn stamp(&self, challenge: [u8; 32]) -> BoxFuture<'_, Result<Stamp>>;
-```
-
-**What a `Custody` tenure may do.** It never appends data. An `Extend` it commits must keep `writer_scope`, `reader_scope`, `params` and `durability`, and may change only the members.
-
-**What a `Writer` tenure may do.** An `Extend` it commits may change scopes (a pool move) or the journal (a cell move).
-
-## 9. Removed from the contract
-
-- `Guard`, `Guard::None`, `expect`, and the separate guarded and unguarded seals.
-
-- the legacy `journal_contract::Journal`, `Identity`, `Genesis(Bytes)` construction by callers;
-- the `Reconfigure`, `StartMove` and `Operator::reconfigure` family;
-- every roster or move operation;
-- any operation that names a database or a route.
+- **U18 key retirement** (destroying history signing keys once nothing
+  names them) is absent. This is intended until phase 4: at-rest epoch keys
+  in the key home replace it (SPEC r4 §2.9). Per-segment `segment_key`s are
+  ephemeral. The writer holds the private half only in memory.
+- The history proofs (`journal-history::attest`) verify archived rev-3
+  histories under a roster anchor. r4 has no roster, so they have no r4
+  trust anchor yet (IMPLEMENTATION §5).
