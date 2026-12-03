@@ -29,6 +29,8 @@ When moving the staged §0 types from `journal_contract::next::log::ideal` (`564
 
 ## 2. Repair / Append masking-bit binding under plain `ciphertext_leaf`
 
+**Resolved: option 1, 66c21eff.** `sealed = masking u8 ‖ nonce ‖ ct ‖ tag`, leaf `SHA-256(sealed)` unchanged, masking also in the AAD; keepers, readers and `InclusionProof` refuse `Record.masking != sealed[0]`.
+
 - **Location:** `contract/src/next/log/mod.rs` (`leaf_digest`), `contract/src/segment_keys.rs` (`seal_record_payload`, `ciphertext_leaf`), `src/stream/log/keeper.rs:334-345` (`Live::extend`), `src/stream/log/law_tests.rs:205-243`, `history/src/proof/tests.rs`
 - **Question:** Final Decisions (1) and (2) specify `sealed = nonce || ct || tag` (with `masking` in AES-256-GCM AAD `payload_aad`) and `leaf_digest(record) = ciphertext_leaf(&record.bytes) = SHA-256(sealed)`. Because `Record { bytes, masking }` carries `masking` outside `bytes` and keepers do not hold `K_S`, `BatchSeal` (which commits only to the fold of `leaf_digest`) does not authenticate `record.masking` at keepers. Our randomized keeper law test (`keeper_laws_hold_over_random_runs`) immediately flagged this: an in-scope caller issuing `SegRequest::Repair` (or a corrupted non-held `Append`) can supply genuine `record.bytes` and genuine `BatchSeal` with `!record.masking`, and a lagging keeper will accept it and compute the wrong `last_masking` (violating Law K4 on that keeper; readers still reject the corrupted record on decrypt via `payload_aad`, returning `Corrupt`). Similarly, `InclusionProof` (`history`) does not bind `proof.record.masking` without `K_S`.
 - **Options:**
